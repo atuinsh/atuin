@@ -43,6 +43,12 @@ pub enum HistoryRecord {
 }
 
 impl HistoryRecord {
+    /// A record that changes nothing when applied: a `Delete` of an id no history entry has.
+    #[must_use]
+    pub fn nop() -> Self {
+        Self::Delete(HistoryId::from(atuin_common::utils::uuid_v7()))
+    }
+
     /// Serialize a history record, returning DecryptedData
     /// The record will be of a certain type
     /// We map those like so:
@@ -1055,5 +1061,42 @@ mod tests {
         assert!(db.load(histories[1].id).await.unwrap().is_some());
         assert!(db.load(histories[2].id).await.unwrap().is_none());
         assert!(history_store.delete_batch([]).await.unwrap().is_empty());
+    }
+
+    /// A nop is a `Delete`, and it is still the same `Delete` after a trip through the wire format.
+    #[rstest]
+    fn nop_is_a_delete_that_survives_serialization() {
+        let nop = HistoryRecord::nop();
+        assert!(matches!(nop, HistoryRecord::Delete(_)));
+
+        let bytes = nop.serialize().unwrap();
+        let decoded = HistoryRecord::deserialize(&bytes, Version::LATEST.name()).unwrap();
+        assert_eq!(decoded, nop);
+    }
+
+    /// Every nop targets its own id, so none can collide with a real history entry or each other.
+    #[rstest]
+    fn nop_targets_a_fresh_id_each_time() {
+        assert_ne!(HistoryRecord::nop(), HistoryRecord::nop());
+    }
+
+    /// Building history from a store that holds a nop leaves the real entries in place.
+    #[rstest]
+    #[tokio::test]
+    async fn nop_leaves_history_untouched(
+        #[future(awt)]
+        #[from(stores)]
+        parts: (SqliteStore, HostId, HistoryStore),
+        #[from(sample_history)] history: History,
+    ) {
+        let (_store, _host_id, history_store) = parts;
+        let id = history.id;
+        history_store.push(history).await.unwrap();
+        history_store.push_record(HistoryRecord::nop()).await.unwrap();
+
+        let db = memory_db().await;
+        history_store.build(&db).await.unwrap();
+
+        assert!(db.load(id).await.unwrap().is_some());
     }
 }
