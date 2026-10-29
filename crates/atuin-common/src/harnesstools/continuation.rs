@@ -260,7 +260,7 @@ pub fn opens_with_marker(content: &[Content]) -> bool {
 /// That `messages` hold something of the conversation, so a continuation or fork of them isn't
 /// empty.
 pub fn conversational(messages: &[RehydrateMessage]) -> Result<(), NothingToContinue> {
-    if turns(messages).0.is_empty() {
+    if turns(messages, DEFAULT_MAX_BYTES).0.is_empty() {
         return Err(NothingToContinue);
     }
     Ok(())
@@ -268,8 +268,11 @@ pub fn conversational(messages: &[RehydrateMessage]) -> Result<(), NothingToCont
 
 /// What continuing `original` in another harness would flatten or drop, whichever harness, or
 /// that there's nothing to continue.
-pub fn flattened(original: &RehydrateSession) -> Result<Flattened, NothingToContinue> {
-    let (turns, flattened) = turns(&original.messages);
+pub fn flattened(
+    original: &RehydrateSession,
+    max_bytes: usize,
+) -> Result<Flattened, NothingToContinue> {
+    let (turns, flattened) = turns(&original.messages, max_bytes);
     if turns.is_empty() {
         return Err(NothingToContinue);
     }
@@ -278,14 +281,16 @@ pub fn flattened(original: &RehydrateSession) -> Result<Flattened, NothingToCont
 
 /// `original`, recorded by `source`, as a new session of `target` resuming in `original.cwd`.
 /// Its marker names `original`'s atuin id too, when given. Refused, whatever the target, when
-/// `original` has no conversation to carry over.
+/// `original` has no conversation to carry over. `max_bytes` limits how much of the conversation
+/// it carries; zero means no limit.
 pub fn continue_in(
     source: AnyHarness,
     original: &RehydrateSession,
     atuin_id: Option<&str>,
     target: AnyHarness,
+    max_bytes: usize,
 ) -> Result<Continuation, NothingToContinue> {
-    continue_at(source, original, atuin_id, target, Timestamp::now())
+    continue_at(source, original, atuin_id, target, max_bytes, Timestamp::now())
 }
 
 /// [`continue_in`], its new session minted at `now`.
@@ -294,9 +299,10 @@ fn continue_at(
     original: &RehydrateSession,
     atuin_id: Option<&str>,
     target: AnyHarness,
+    max_bytes: usize,
     now: Timestamp,
 ) -> Result<Continuation, NothingToContinue> {
-    let (turns, flattened) = turns(&original.messages);
+    let (turns, flattened) = turns(&original.messages, max_bytes);
     let Some(start) = turns.first().map(|t| t.at) else {
         return Err(NothingToContinue);
     };
@@ -617,12 +623,9 @@ impl<'m> Turn<'m> {
     }
 }
 
-/// How much of a conversation a continuation carries, in bytes, about 100k tokens: more is past
-/// what a model takes, with room to go on.
-const CARRIED: usize = 400 * 1024;
-
-/// How much of [`CARRIED`] what was said may take. The rest is left for the latest calls.
-const SAID: usize = CARRIED / 2;
+/// How much of a conversation a continuation carries by default, in bytes, about 100k tokens:
+/// more is past what a model takes, with room to go on.
+pub const DEFAULT_MAX_BYTES: usize = 400 * 1024;
 
 /// How much of the prompts before where a continuation starts it carries, as Codex does after a
 /// compaction (codex-rs `compact.rs`, 20k tokens of them).
@@ -641,9 +644,10 @@ struct Cut {
 
 /// What a continuation of `messages` carries. After the last compaction whose summary couldn't be
 /// read ([`UNREADABLE_SUMMARY`]), the model saw only what came after it, so the conversation
-/// starts there. One that says more than [`SAID`] starts at the prompt it fits from. The latest
-/// calls fill what is left of [`CARRIED`].
-fn cut(messages: &[RehydrateMessage]) -> Cut {
+/// starts there. One that says more than half of `max_bytes` starts at the prompt it fits from.
+/// The latest calls fill what is left of `max_bytes`. Zero means no limit: every call is carried
+/// with its result.
+fn cut(messages: &[RehydrateMessage], max_bytes: usize) -> Cut {
     let compacted = messages.iter().rposition(|m| {
         m.content.iter().any(|c| matches!(c, Content::Summary(s) if s == UNREADABLE_SUMMARY))
     });
@@ -651,23 +655,32 @@ fn cut(messages: &[RehydrateMessage]) -> Cut {
         Some(at) => (at, Some(COMPACTED)),
         None => (0, None),
     };
+    if max_bytes == 0 {
+        return Cut {
+            from,
+            why,
+            calls: from,
+        };
+    }
+    // How much of `max_bytes` what was said may take. The rest is left for the latest calls.
+    let said_max = max_bytes / 2;
     let mut size = 0;
     // The prompt it fits from, and how much is said from there.
     let mut fits = None;
     for (at, m) in messages.iter().enumerate().skip(from).rev() {
         size += said_size(m);
         // The last prompt, at least, whatever its turn holds.
-        if m.role == Role::User && said(m) && (size <= SAID || fits.is_none()) {
+        if m.role == Role::User && said(m) && (size <= said_max || fits.is_none()) {
             fits = Some((at, size));
         }
-        if size > SAID && fits.is_some() {
+        if size > said_max && fits.is_some() {
             break;
         }
     }
-    if let Some((at, fitting)) = fits.filter(|(at, _)| size > SAID && *at > from) {
+    if let Some((at, fitting)) = fits.filter(|(at, _)| size > said_max && *at > from) {
         (from, why, size) = (at, Some(TOO_LONG), fitting);
     }
-    let mut left = CARRIED.saturating_sub(size);
+    let mut left = max_bytes.saturating_sub(size);
     let mut calls = messages.len();
     for (at, m) in messages.iter().enumerate().skip(from).rev() {
         let Some(rest) = left.checked_sub(calls_size(m)) else {
@@ -734,8 +747,8 @@ const TOO_LONG: &str = "[the conversation before this is too long to carry over:
 /// what was left out of it: as [`cut`] says. A conversation cut short opens with a note saying
 /// why, the last summary before the cut unless a later one stands for it, and the prompts before
 /// the cut (the latest [`PROMPTS`] of them).
-fn turns(messages: &[RehydrateMessage]) -> (Vec<Turn<'_>>, Flattened) {
-    let Cut { from, why, calls } = cut(messages);
+fn turns(messages: &[RehydrateMessage], max_bytes: usize) -> (Vec<Turn<'_>>, Flattened) {
+    let Cut { from, why, calls } = cut(messages, max_bytes);
     let mut opening = Vec::new();
     if let Some(why) = why {
         let mut budget = PROMPTS;

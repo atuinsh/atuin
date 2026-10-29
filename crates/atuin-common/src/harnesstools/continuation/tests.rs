@@ -467,7 +467,8 @@ async fn every_pair_continues_in_the_targets_shape(
     let calls = count(&original);
     assert!(calls > 0, "the {} fixture calls tools", source.name());
 
-    let continued = continue_in(source, &original, Some(ATUIN_ID), target).unwrap();
+    let continued =
+        continue_in(source, &original, Some(ATUIN_ID), target, DEFAULT_MAX_BYTES).unwrap();
     assert_ids(target, &continued.session);
     assert_shape(target, source, &original.id, &continued.session);
     assert_ne!(continued.session.id, original.id);
@@ -678,7 +679,8 @@ async fn the_target_reads_back_the_conversation_and_its_parent(
         return;
     }
     let original = recorded(source).await;
-    let continued = continue_in(source, &original, Some(ATUIN_ID), target).unwrap().session;
+    let continued =
+        continue_in(source, &original, Some(ATUIN_ID), target, DEFAULT_MAX_BYTES).unwrap().session;
     let rows = written(target, &continued).await;
 
     let expected = conversation(&continued.messages);
@@ -757,7 +759,8 @@ fn an_away_recap_is_not_carried_over() {
         msg(Role::Assistant, vec![text("Fixed.")], 2),
         msg(recap, vec![Content::Summary("You fixed the flaky test.".into())], 3),
     ]);
-    let c = continue_at(CLAUDE, &original, None, CODEX, Timestamp::UNIX_EPOCH).unwrap();
+    let c = continue_at(CLAUDE, &original, None, CODEX, DEFAULT_MAX_BYTES, Timestamp::UNIX_EPOCH)
+        .unwrap();
     let said: Vec<(Role, Vec<Content>)> =
         c.session.messages[1..].iter().map(|m| (m.role.clone(), m.content.clone())).collect();
     assert_eq!(said, vec![
@@ -798,7 +801,8 @@ fn calls_become_notes_and_turns_merge() {
         msg(Role::Assistant, vec![Content::Error("overloaded_error: Overloaded".into())], 10),
         msg(Role::System, vec![Content::Summary("We fixed the store.".into())], 11),
     ]);
-    let c = continue_at(CLAUDE, &original, None, CODEX, Timestamp::UNIX_EPOCH).unwrap();
+    let c = continue_at(CLAUDE, &original, None, CODEX, DEFAULT_MAX_BYTES, Timestamp::UNIX_EPOCH)
+        .unwrap();
     assert_eq!(c.flattened, Flattened {
         tool_calls: 2,
         tool_results: 3,
@@ -854,7 +858,8 @@ fn an_unreadable_compaction_starts_the_conversation() {
         msg(Role::System, vec![Content::Summary(String::new())], 7),
         msg(Role::Assistant, vec![text("Done.")], 8),
     ]);
-    let c = continue_at(CODEX, &original, None, CLAUDE, Timestamp::UNIX_EPOCH).unwrap();
+    let c = continue_at(CODEX, &original, None, CLAUDE, DEFAULT_MAX_BYTES, Timestamp::UNIX_EPOCH)
+        .unwrap();
     assert_eq!(c.flattened, Flattened::default());
     pretty_assertions::assert_eq!(texts(&c), vec![
         (Role::User, format!("{COMPACTED}\n\nfirst, a long task\n\nthen this\n\nand now this")),
@@ -872,7 +877,8 @@ fn the_prompts_before_a_cut_leave_out_a_marker() {
         msg(Role::User, vec![text("and now this")], 3),
         msg(Role::Assistant, vec![text("Done.")], 4),
     ]);
-    let c = continue_at(PI, &original, None, CLAUDE, Timestamp::UNIX_EPOCH).unwrap();
+    let c =
+        continue_at(PI, &original, None, CLAUDE, DEFAULT_MAX_BYTES, Timestamp::UNIX_EPOCH).unwrap();
     pretty_assertions::assert_eq!(texts(&c), vec![
         (Role::User, format!("{COMPACTED}\n\nfirst, a long task\n\nand now this")),
         (Role::Assistant, "Done.".to_owned()),
@@ -891,7 +897,7 @@ fn a_long_conversation_starts_where_it_fits(
     #[case] second: Option<i64>,
     #[case] carried: &str,
 ) {
-    let big = "x".repeat(SAID / 3);
+    let big = "x".repeat(DEFAULT_MAX_BYTES / 2 / 3);
     let mut rows = Vec::new();
     for n in 0..6 {
         if first == Some(n) || second == Some(n) {
@@ -902,7 +908,8 @@ fn a_long_conversation_starts_where_it_fits(
         rows.push(msg(Role::Assistant, vec![text(&big)], 3 * n + 2));
     }
     let original = session_of("orig", rows);
-    let c = continue_at(CODEX, &original, None, CLAUDE, Timestamp::UNIX_EPOCH).unwrap();
+    let c = continue_at(CODEX, &original, None, CLAUDE, DEFAULT_MAX_BYTES, Timestamp::UNIX_EPOCH)
+        .unwrap();
     let turns = texts(&c);
     // The last two turns fit; the third from last would not.
     assert_eq!(turns.len(), 4, "{turns:.200?}");
@@ -911,6 +918,22 @@ fn a_long_conversation_starts_where_it_fits(
         format!("{TOO_LONG}\n\n{carried}prompt 0\n\nprompt 1\n\nprompt 2\n\nprompt 3\n\nprompt 4")
     );
     assert!(turns[2].1.ends_with("prompt 5"));
+}
+
+/// A limit above the conversation's size, or none (zero), carries all of it.
+#[rstest]
+#[case::raised(DEFAULT_MAX_BYTES * 3)]
+#[case::unbounded(0)]
+fn a_larger_limit_carries_the_whole_conversation(#[case] max_bytes: usize) {
+    let big = "x".repeat(DEFAULT_MAX_BYTES / 2 / 3);
+    let mut rows = Vec::new();
+    for n in 0..6 {
+        rows.push(msg(Role::User, vec![text(&format!("prompt {n}"))], 2 * n));
+        rows.push(msg(Role::Assistant, vec![text(&big)], 2 * n + 1));
+    }
+    let original = session_of("orig", rows);
+    let c = continue_in(CODEX, &original, None, CLAUDE, max_bytes).unwrap();
+    assert_eq!(texts(&c), conversation(&original.messages));
 }
 
 /// Calls whose results don't fit become notes, the oldest first, even within one turn: all that
@@ -927,7 +950,7 @@ fn the_oldest_calls_of_a_long_session_become_notes() {
         });
         let result = Content::ToolResult(ToolResult {
             call: id,
-            output: json!("x".repeat(CARRIED / 4)),
+            output: json!("x".repeat(DEFAULT_MAX_BYTES / 4)),
             error: false,
         });
         rows.push(msg(Role::Assistant, vec![text(&format!("reply {n}")), call], 2 * n + 1));
@@ -935,7 +958,8 @@ fn the_oldest_calls_of_a_long_session_become_notes() {
     }
     rows.push(msg(Role::Assistant, vec![text("Done.")], 17));
     let original = session_of("orig", rows);
-    let c = continue_at(CLAUDE, &original, None, CODEX, Timestamp::UNIX_EPOCH).unwrap();
+    let c = continue_at(CLAUDE, &original, None, CODEX, DEFAULT_MAX_BYTES, Timestamp::UNIX_EPOCH)
+        .unwrap();
     assert_eq!(c.flattened, Flattened {
         tool_calls: 5,
         tool_results: 5
@@ -953,7 +977,10 @@ fn the_oldest_calls_of_a_long_session_become_notes() {
         assert_eq!(said.contains(&format!("[ran `step {n}`]")), n < 5, "{said}");
     }
     assert_eq!(content().filter(|c| matches!(c, Content::ToolResult(_))).count(), 3);
-    assert!(content().map(|c| serde_json::to_string(c).unwrap().len()).sum::<usize>() <= CARRIED);
+    assert!(
+        content().map(|c| serde_json::to_string(c).unwrap().len()).sum::<usize>()
+            <= DEFAULT_MAX_BYTES
+    );
 }
 
 /// Calls made together whose inputs don't fit become notes, though their results would fit.
@@ -964,7 +991,7 @@ fn calls_with_inputs_too_long_become_notes() {
         Content::ToolUse(ToolUse {
             id: id.clone(),
             name: "Write".to_owned(),
-            input: json!({"file_path": id.as_ref() as &str, "content": "x".repeat(CARRIED / 2)}),
+            input: json!({"file_path": id.as_ref() as &str, "content": "x".repeat(DEFAULT_MAX_BYTES / 2)}),
         })
     });
     let results = ids.iter().map(|id| {
@@ -980,7 +1007,8 @@ fn calls_with_inputs_too_long_become_notes() {
         msg(Role::Tool, results.collect(), 3),
         msg(Role::Assistant, vec![text("Done.")], 4),
     ]);
-    let c = continue_at(CLAUDE, &original, None, CODEX, Timestamp::UNIX_EPOCH).unwrap();
+    let c = continue_at(CLAUDE, &original, None, CODEX, DEFAULT_MAX_BYTES, Timestamp::UNIX_EPOCH)
+        .unwrap();
     assert_eq!(c.flattened, Flattened {
         tool_calls: 3,
         tool_results: 3
@@ -1000,7 +1028,7 @@ fn repeated_notes_are_counted() {
         msg(Role::Assistant, vec![call("apply_patch", Value::Null)], 5),
         msg(Role::Assistant, vec![call("exec_command", Value::Null), text("It's sparse.")], 6),
     ]);
-    let c = continue_in(CODEX, &original, None, CLAUDE).unwrap();
+    let c = continue_in(CODEX, &original, None, CLAUDE, DEFAULT_MAX_BYTES).unwrap();
     let [Content::Text(reply)] = c.session.messages[2].content.as_slice() else {
         panic!("{:?}", c.session.messages[2]);
     };
@@ -1086,7 +1114,7 @@ fn a_continuations_marker_is_not_carried_on(#[values(CLAUDE, PI)] target: AnyHar
         msg(Role::User, vec![text(&old)], 3),
         msg(Role::Assistant, vec![text("that's a marker")], 4),
     ]);
-    let c = continue_in(PI, &original, None, target).unwrap();
+    let c = continue_in(PI, &original, None, target, DEFAULT_MAX_BYTES).unwrap();
     let said: Vec<&str> = c
         .session
         .messages
@@ -1112,15 +1140,15 @@ fn a_continuations_marker_is_not_carried_on(#[values(CLAUDE, PI)] target: AnyHar
 #[case::only_blank(vec![msg(Role::User, vec![text("  ")], 1)])]
 fn an_empty_session_is_not_continued(#[case] messages: Vec<RehydrateMessage>) {
     let original = session_of("orig", messages);
-    let err = continue_in(CODEX, &original, Some(ATUIN_ID), PI).unwrap_err();
+    let err = continue_in(CODEX, &original, Some(ATUIN_ID), PI, DEFAULT_MAX_BYTES).unwrap_err();
     assert_eq!(err.to_string(), "nothing to continue: the session has no messages");
-    assert_eq!(flattened(&original), Err(NothingToContinue));
+    assert_eq!(flattened(&original, DEFAULT_MAX_BYTES), Err(NothingToContinue));
 }
 
 #[rstest]
 fn a_conversation_opening_with_a_reply_gets_a_user_turn_first() {
     let original = session_of("orig", vec![msg(Role::Assistant, vec![text("hello")], 1)]);
-    let c = continue_in(PI, &original, None, CLAUDE).unwrap();
+    let c = continue_in(PI, &original, None, CLAUDE, DEFAULT_MAX_BYTES).unwrap();
     let roles: Vec<Role> = c.session.messages.iter().map(|m| m.role.clone()).collect();
     assert_eq!(roles, vec![Role::System, Role::User, Role::Assistant]);
 }
@@ -1138,7 +1166,7 @@ fn rows_chain_where_the_target_keeps_a_tree(#[case] target: AnyHarness, #[case] 
         msg(Role::User, vec![text("a")], 1),
         msg(Role::Assistant, vec![text("b")], 2),
     ]);
-    let s = continue_in(CLAUDE, &original, None, target).unwrap().session;
+    let s = continue_in(CLAUDE, &original, None, target, DEFAULT_MAX_BYTES).unwrap().session;
     let parents: Vec<Option<&str>> =
         s.messages.iter().map(|m| m.parent_source_id.as_deref()).collect();
     if tree {
@@ -1270,7 +1298,7 @@ fn calls_carry_over_in_the_targets_rows(#[case] target: AnyHarness, #[case] want
         msg(Role::Tool, vec![answer("c2", "edited"), answer("c3", "cargo test")], 5),
         msg(Role::Assistant, vec![text("Fixed.")], 6),
     ]);
-    let c = continue_in(CLAUDE, &original, None, target).unwrap();
+    let c = continue_in(CLAUDE, &original, None, target, DEFAULT_MAX_BYTES).unwrap();
     pretty_assertions::assert_eq!(layout(&c.session), want);
     assert_eq!(c.flattened, Flattened::default());
     assert_eq!(c.flattened.summary(), "");
@@ -1287,7 +1315,7 @@ fn steps_keep_their_original_times(#[values(CLAUDE, CODEX, OPENCODE)] target: An
         msg(Role::Tool, vec![answer("c2", "fn a() {}")], 50),
         msg(Role::Assistant, vec![text("Fixed.")], 60),
     ]);
-    let c = continue_in(CLAUDE, &original, None, target).unwrap();
+    let c = continue_in(CLAUDE, &original, None, target, DEFAULT_MAX_BYTES).unwrap();
     let times: Vec<_> = c.session.messages.iter().map(|m| m.timestamp).collect();
     for at in [20, 40, 60] {
         let at = Timestamp::from_second(at).unwrap();
@@ -1320,7 +1348,7 @@ fn opencode_writes_each_step_as_a_message() {
         msg(Role::Tool, vec![answer("c2", "edited")], 5),
         msg(Role::Assistant, vec![text("Fixed.")], 6),
     ]);
-    let c = continue_in(CLAUDE, &original, None, OPENCODE).unwrap();
+    let c = continue_in(CLAUDE, &original, None, OPENCODE, DEFAULT_MAX_BYTES).unwrap();
     let export = opencode::rehydrate::export(&c.session);
     let messages: Vec<Vec<String>> = export["messages"]
         .as_array()
@@ -1366,7 +1394,7 @@ fn calls_that_cant_be_carried_become_notes() {
             5,
         ),
     ]);
-    let c = continue_in(CLAUDE, &original, None, OPENCODE).unwrap();
+    let c = continue_in(CLAUDE, &original, None, OPENCODE, DEFAULT_MAX_BYTES).unwrap();
     pretty_assertions::assert_eq!(layout(&c.session), vec![
         "System: marker".to_owned(),
         r#"User: "what changed?""#.to_owned(),
@@ -1397,7 +1425,7 @@ fn each_model_call_is_a_step_and_the_assistant_ends() {
         row(2, "1700:opencode/big-pickle", "c1", "read"),
         row(3, "1701:opencode/big-pickle", "c2", "read"),
     ]);
-    let c = continue_in(OPENCODE, &original, None, CLAUDE).unwrap();
+    let c = continue_in(OPENCODE, &original, None, CLAUDE, DEFAULT_MAX_BYTES).unwrap();
     pretty_assertions::assert_eq!(layout(&c.session), vec![
         "System: marker",
         r#"User: "read it""#,
