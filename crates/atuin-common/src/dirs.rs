@@ -77,6 +77,14 @@ pub fn try_atuin_home() -> Result<AtuinHome, HomeError> {
     Ok(AtuinHome::Default(try_home_dir()?.joined(".atuin")))
 }
 
+/// Returns Atuin's home path if something other than a directory is in the way there, such as a
+/// file left behind by an old install script.
+#[must_use]
+pub fn atuin_home_not_a_dir() -> Option<PathBuf> {
+    let path = PathBuf::from(try_atuin_home().ok()?);
+    (path.exists() && !path.is_dir()).then_some(path)
+}
+
 /// Variant of [`try_atuin_home`] that panics instead of returning a [`HomeError`].
 #[must_use]
 pub fn atuin_home() -> AtuinHome {

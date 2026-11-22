@@ -236,6 +236,13 @@ impl Cmd {
             _ => {}
         }
 
+        if let Some(path) = atuin_common::dirs::atuin_home_not_a_dir() {
+            eyre::bail!(
+                "{} is a file, but Atuin keeps its data in a directory there. Move or remove it, or set ATUIN_HOME to another directory.",
+                path.display()
+            );
+        }
+
         // Daemonize before creating the async runtime – fork() inside a live
         // tokio runtime corrupts its internal state.
         #[cfg(feature = "daemon")]
