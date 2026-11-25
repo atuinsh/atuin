@@ -58,3 +58,4 @@ Each entry has these fields:
 | `deleted_at` | When it was deleted, or `null` |
 | `shell` | The shell it ran in, or `null` |
 | `author_kind` | `user` or `agent` when whatever recorded it said so, otherwise `null` |
+| `workspace` | The repository it ran in, which all of its checkouts share, or `null` |
