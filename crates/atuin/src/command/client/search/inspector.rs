@@ -234,7 +234,7 @@ fn draw_charts(f: &mut Frame<'_>, area: Rect, stats: &Stats, styles: Styles) {
         1
     };
     let day_bars = &stats.weekdays[usize::from(day_width == 3)];
-    chart(f, top[1], " Runs by weekday (UTC) ".into(), day_bars, day_width, styles);
+    chart(f, top[1], " Runs by weekday ".into(), day_bars, day_width, styles);
 
     let months = &stats.months;
     let capacity = usize::from(areas[1].width.saturating_sub(2) / 8);
