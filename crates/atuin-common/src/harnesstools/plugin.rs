@@ -188,7 +188,8 @@ impl AnyHarness {
                 // The build is for pi's extension API, and nobody has run it in omp.
                 Flavour::Omp => None,
             },
-            Self::Amp(_)
+            Self::Agy(_)
+            | Self::Amp(_)
             | Self::Copilot(_)
             | Self::Grok(_)
             | Self::Hermes(_)

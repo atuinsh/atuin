@@ -493,6 +493,9 @@ impl Rows<'_> {
         }
         let calling = Some(StopReason::ToolUse);
         match self.target {
+            AnyHarness::Agy(_) => unreachable!(
+                "refused by continue_at and fork: Antigravity transcripts are never written"
+            ),
             // Copilot and Hermes answer each call with a result row of its own, as pi does.
             AnyHarness::Amp(_)
             | AnyHarness::ClaudeCode(_)
@@ -838,6 +841,9 @@ impl Ids {
     /// local; atuin's is UTC, and only the shape matters.
     fn session(&self) -> String {
         match self.target {
+            AnyHarness::Agy(_) => unreachable!(
+                "refused by continue_at and fork: Antigravity transcripts are never written"
+            ),
             AnyHarness::Hermes(_) => {
                 let stamp = self.now.strftime("%Y%m%d_%H%M%S");
                 format!("{stamp}_{}", &Uuid::new_v4().as_simple().to_string()[..6])
@@ -865,6 +871,9 @@ impl Ids {
     fn row(&mut self, at: Timestamp) -> String {
         loop {
             let id = match self.target {
+                AnyHarness::Agy(_) => unreachable!(
+                    "refused by continue_at and fork: Antigravity transcripts are never written"
+                ),
                 AnyHarness::Hermes(_) => Uuid::new_v4().as_simple().to_string(),
                 AnyHarness::Amp(_)
                 | AnyHarness::ClaudeCode(_)

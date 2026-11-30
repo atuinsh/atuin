@@ -27,6 +27,7 @@ pub use capture::CommandCapture;
 /// entry does not state it, and so when matching against [`AuthorPattern::AllAgent`] and
 /// [`AuthorPattern::AllUser`].
 pub const KNOWN_AGENTS: &[&str] = &[
+    "agy",
     "amp",
     "claude-code",
     "codex",

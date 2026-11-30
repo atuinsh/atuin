@@ -8,7 +8,7 @@ use super::*;
 use crate::harnesstools::ccode::session::CcodeSession;
 use crate::harnesstools::codex::session::CodexSession;
 use crate::harnesstools::continuation::tests::{
-    CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, pool, recorded, rows_of,
+    AGY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, pool, recorded, rows_of,
 };
 use crate::harnesstools::continuation::{fork_marker_text, linked_from_message};
 use crate::harnesstools::copilot::session::CopilotSession;
@@ -62,6 +62,7 @@ async fn written(
     let id = SessionId::from(session.id.clone());
     match harness {
         AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+        AnyHarness::Agy(_) => unreachable!("atuin writes no Antigravity conversations"),
         AnyHarness::Vibe(_) => unreachable!("only Vibe reads back what atuin writes for it"),
         AnyHarness::Hermes(_) => {
             let lines = hermes::rehydrate::tests::written(root, session).await;
@@ -327,4 +328,18 @@ async fn an_opencode_fork_of_only_replies_names_its_original() {
     let (rows, links) = written(OPENCODE, dir.path(), &forked).await;
     assert_eq!(rows[0].content, vec![Content::Text(marker)]);
     assert_eq!(links, vec![(original.id.clone(), ParentKind::Fork)]);
+}
+
+/// Antigravity conversations are never written: one is not forked, whatever its rows.
+#[rstest]
+#[tokio::test]
+async fn an_agy_conversation_is_not_forked() {
+    let original = recorded(AGY).await;
+    assert!(!original.messages.is_empty());
+    let of = ForkOf {
+        id: original.id.clone(),
+        atuin_id: Some(ATUIN_ID.to_owned()),
+        path: None,
+    };
+    assert!(fork(AGY, &original, of, None).is_none());
 }

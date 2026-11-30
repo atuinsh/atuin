@@ -265,6 +265,7 @@ mod tests {
     };
     use atuin_client::record::sqlite_store::SqliteStore;
     use atuin_common::encryption::paseto_v4::Key;
+    use atuin_common::harnesstools::agy::session::AgySessions;
     use atuin_common::harnesstools::copilot::session::CopilotSessions;
     use atuin_common::harnesstools::hermes::session::HermesSessions;
     use atuin_common::harnesstools::kiro::session::KiroSessions;
@@ -764,6 +765,61 @@ mod tests {
         let session = sink.sidecar.get_session(&handle).await.unwrap().unwrap();
         assert_eq!(session.title.as_deref(), Some("Read README and Run Probe Command"));
         assert_eq!(session.cwd.as_deref(), Some(Path::new("/tmp/kiro-play")));
+        assert_eq!(session.git_branch, None);
+    }
+
+    /// An Antigravity conversation's title and directory live in the CLI's summary database:
+    /// import carries them onto the session, and reads the rows the transcript holds.
+    #[rstest]
+    #[tokio::test]
+    async fn import_reads_an_agy_conversations_summary_and_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let id = "8141ce0a-5f2f-4a67-8f3b-3247c78f09fb";
+        let logs = home.path().join("brain").joined(id).joined(".system_generated").joined("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript_full.jsonl"),
+            include_str!("../../../atuin-common/tests/fixtures/agy/probe.jsonl"),
+        )
+        .unwrap();
+        let mut conn = <sqlx::SqliteConnection as sqlx::Connection>::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(home.path().join("conversation_summaries.db"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        // Not through `atuin_common::db::query`, which takes only static SQL: this stands for
+        // the CLI's own writes.
+        #[allow(clippy::disallowed_methods)]
+        sqlx::raw_sql(sqlx::AssertSqlSafe(include_str!(
+            "../../../atuin-common/tests/fixtures/agy/summaries.sql"
+        )))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::Connection::close(conn).await.unwrap();
+
+        let sink =
+            Arc::new(Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap()));
+        let sessions = AnySessions::from(
+            AgySessions::builder().home(home.path().to_path_buf()).pool(pool()).build(),
+        );
+        let progress: Vec<_> = SessionImporter::new(sink.clone(), pool())
+            .harness(HarnessKind::Agy, sessions)
+            .collect()
+            .await;
+        assert_eq!(sum_new(&progress), 11 + 1, "the conversation rows and the context");
+
+        let handle = HarnessSession {
+            harness: HarnessKind::Agy,
+            session: NativeSessionId::from(id.to_owned()),
+        };
+        let session = sink.sidecar.get_session(&handle).await.unwrap().unwrap();
+        assert_eq!(session.title.as_deref(), Some("Project Mascot And Secret Word"));
+        if cfg!(unix) {
+            assert_eq!(session.cwd.as_deref(), Some(Path::new("/tmp/agy-play/work")));
+        }
         assert_eq!(session.git_branch, None);
     }
 

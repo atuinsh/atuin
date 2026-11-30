@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use toml_edit::{DocumentMut, Item};
 
 use super::Harness;
+use super::agy::{self, Agy};
 use super::amp::{self, Amp};
 use super::ccode::Ccode;
 use super::cli::{self, CliError};
@@ -142,6 +143,30 @@ pub trait InstallMcp: Harness {
     /// was none.
     #[allow(async_fn_in_trait)]
     async fn uninstall_mcp(&self) -> Result<bool, InstallMcpError>;
+}
+
+impl InstallMcp for Agy {
+    fn mcp_config_path(&self) -> PathBuf {
+        agy::config_dir().joined("mcp_config.json")
+    }
+
+    /// `agy mcp add` replaces a server that is already there.
+    async fn install_mcp(&self) -> Result<(), InstallMcpError> {
+        let atuin = executable().await?;
+        run(self.program(), &["mcp", "add", "atuin", atuin, "mcp"]).await
+    }
+
+    async fn has_mcp(&self) -> Result<bool, InstallMcpError> {
+        json_has_server(&self.mcp_config_path(), "mcpServers").await
+    }
+
+    async fn uninstall_mcp(&self) -> Result<bool, InstallMcpError> {
+        if !self.has_mcp().await? {
+            return Ok(false);
+        }
+        run(self.program(), &["mcp", "remove", "atuin"]).await?;
+        Ok(true)
+    }
 }
 
 impl InstallMcp for Amp {
@@ -717,6 +742,7 @@ mod tests {
     }
 
     #[rstest]
+    #[case("agy", ".gemini/config/mcp_config.json")]
     #[case("amp", ".config/amp/settings.json")]
     #[case("claude-code", ".claude.json")]
     #[case("codex", ".codex/config.toml")]

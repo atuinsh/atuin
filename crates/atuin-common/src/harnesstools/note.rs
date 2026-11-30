@@ -95,7 +95,9 @@ pub fn tool_note(name: &str, input: &Value) -> String {
             _ => None,
         })
     };
-    let path = || field(&["file_path", "filePath", "target_file", "path", "notebook_path", "file"]);
+    let path = || {
+        field(&["file_path", "filePath", "target_file", "path", "notebook_path", "file", "Path"])
+    };
     // What was done, on what when the input says (unless `threads.capture_tools` is off or a policy
     // withheld it), else only what.
     let on = |what: Option<String>, detailed: &dyn Fn(&str) -> String, bare: &str| {
@@ -113,8 +115,9 @@ pub fn tool_note(name: &str, input: &Value) -> String {
         | "run_terminal_command"
         | "execute_bash"
         | "execute_pwsh"
-        | "terminal" => on(
-            field(&["command", "cmd"])
+        | "terminal"
+        | "run_command" => on(
+            field(&["command", "cmd", "CommandLine"])
                 .or_else(|| input["action"]["command"].as_array().map(|a| command_line(a))),
             &|c| format!("ran {}", code(c)),
             "ran a shell command",
@@ -271,6 +274,8 @@ mod tests {
     #[case::codex_exec("exec_command", json!(r#"{"cmd":"ls -la"}"#), "[ran `ls -la`]")]
     #[case::kiro_exec("execute_bash", json!({"command": "ls -la", "run_in_background": false}), "[ran `ls -la`]")]
     #[case::hermes_terminal("terminal", json!({"command": "ls -la", "background": false}), "[ran `ls -la`]")]
+    #[case::agy_run("run_command", json!({"CommandLine": "ls -la", "WaitMsBeforeAsync": 5000}), "[ran `ls -la`]")]
+    #[case::agy_edit("edit_file", json!({"Path": "/w/a.rs", "Target": "x", "Replacement": "y"}), "[edited `/w/a.rs`]")]
     #[case::codex_patch(
         "apply_patch",
         json!("*** Begin Patch\n*** Update File: src/a.rs\n@@\n-x\n+y\n*** Add File: src/b.rs\n+z\n*** End Patch"),

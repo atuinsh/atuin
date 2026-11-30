@@ -29,6 +29,8 @@
 //! - **Kiro** rows name the row before them since the reader learnt to, as Copilot's do, and
 //!   those captured before it did follow on from the row before them the same way. Its title
 //!   rows (`syn-`) are no node.
+//! - **Antigravity** rows name the row before them, as Kiro's do. Its context rows (`syn-`) are
+//!   no node.
 //! - Anything else is linear, in time order.
 //!
 //! A row whose parent is not stored (a line capture keeps no row of, or one not synced yet)
@@ -126,10 +128,12 @@ impl Model {
                 beside: true,
             },
             // Amp's title rows (an import's) are content-addressed, beside its messages.
-            HarnessKind::Copilot | HarnessKind::Amp | HarnessKind::Kiro => Self::Tree {
-                chained: true,
-                beside: true,
-            },
+            HarnessKind::Copilot | HarnessKind::Amp | HarnessKind::Kiro | HarnessKind::Agy => {
+                Self::Tree {
+                    chained: true,
+                    beside: true,
+                }
+            }
             HarnessKind::Codex | HarnessKind::Grok => Self::Tree {
                 chained: true,
                 beside: false,

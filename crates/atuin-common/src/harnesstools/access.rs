@@ -31,6 +31,8 @@ const PATH_KEYS: &[&str] = &[
     "notebook_path",
     "filename",
     "file",
+    // Antigravity's file tools.
+    "Path",
 ];
 const PATHS_KEYS: &[&str] = &["paths", "file_paths", "filePaths", "files"];
 
@@ -94,7 +96,8 @@ impl Access {
                 | "execute_pwsh"
                 | "terminal"
         ) {
-            let command = match input.get("command").or_else(|| input.get("cmd")) {
+            let command = match ["command", "cmd", "CommandLine"].iter().find_map(|k| input.get(*k))
+            {
                 Some(Value::String(line)) => Some(line.clone()),
                 Some(Value::Array(argv)) => Some(command_line(argv)),
                 _ => None,
@@ -106,7 +109,7 @@ impl Access {
                 .map(|command| patched(command).into_iter().chain(redirected(command)).collect())
                 .unwrap_or_default();
             access.command = command;
-            access.workdir = ["workdir", "working_directory", "cwd"]
+            access.workdir = ["workdir", "working_directory", "cwd", "Cwd"]
                 .iter()
                 .find_map(|k| input.get(*k)?.as_str().map(str::to_owned));
             return access;
@@ -260,6 +263,10 @@ mod tests {
     #[case::kiro_bash_redirect("execute_bash", json!({"command": "echo A=1 > .env", "cwd": null}), Access { writes: vec![".env".into()], ..shell("echo A=1 > .env", None) })]
     #[case::kiro_pwsh("execute_pwsh", json!({"command": "Get-Content .env"}), shell("Get-Content .env", None))]
     #[case::hermes_terminal("terminal", json!({"command": "cat .env", "workdir": "/w", "background": false}), shell("cat .env", Some("/w")))]
+    #[case::agy_run("run_command", json!({"CommandLine": "cat .env", "WaitMsBeforeAsync": 5000, "toolSummary": "x"}), shell("cat .env", None))]
+    #[case::agy_read("read_file", json!({"Path": "/w/.env"}), reads(&["/w/.env"]))]
+    #[case::agy_write("write_file", json!({"Path": "/w/.env", "Content": "A=1"}), writes(&["/w/.env"]))]
+    #[case::agy_edit("edit_file", json!({"Path": "/w/.env", "Target": "A=1", "Replacement": "A=2"}), writes(&["/w/.env"]))]
     #[case::vibe_bash("bash", json!({"command": "cat .env", "timeout_seconds": 120}), shell("cat .env", None))]
     #[case::claude_read("Read", json!({"file_path": "/w/.env"}), reads(&["/w/.env"]))]
     #[case::vibe_read("read_file", json!({"path": ".env", "offset": 0}), reads(&[".env"]))]

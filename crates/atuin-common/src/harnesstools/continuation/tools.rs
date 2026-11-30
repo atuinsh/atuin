@@ -107,6 +107,9 @@ impl Canonical {
     /// runs there first: within it, as the same place under the directory the continuation
     /// resumes in.
     fn parse(source: AnyHarness, name: &str, input: &Value, ran_in: &Path) -> Option<Self> {
+        if let AnyHarness::Agy(_) = source {
+            return Self::parse_agy(name, input);
+        }
         let kind = name.to_ascii_lowercase();
         // Before the input is looked at: most calls are of other tools. Kiro's `fs_append` (no
         // other harness appends), `file_search` (two schemas in its bundle: a substring, a glob)
@@ -274,6 +277,44 @@ impl Canonical {
             "glob" | "find" => Self::Glob {
                 pattern: string(&input, &["pattern"])?,
                 path: string(&input, &["path"]),
+            },
+            _ => return None,
+        })
+    }
+
+    /// What the call `name` with `input`, made in Antigravity, did, when it is one of these. Its
+    /// tools name their arguments in `PascalCase`, and its `read_file` reads from line
+    /// `StartLine` to line `EndLine`, both counted from 1. A read from a byte offset and a write
+    /// that appends stay the tools they were.
+    fn parse_agy(name: &str, input: &Value) -> Option<Self> {
+        let input = object(input)?;
+        let path = || string(&input, &["Path"]);
+        let number = |key: &str| input.get(key).and_then(Value::as_u64);
+        Some(match name {
+            "run_command" => Self::Shell {
+                command: command(input.get("CommandLine"))?,
+            },
+            "read_file" if input.get("ByteOffset").is_none_or(Value::is_null) => {
+                let (first, last) = (number("StartLine"), number("EndLine"));
+                Self::Read {
+                    path: path()?,
+                    offset: first.map(|n| json!(n)),
+                    limit: first
+                        .zip(last)
+                        .map(|(first, last)| json!(last.saturating_sub(first) + 1)),
+                }
+            }
+            "write_file" if input.get("Append").and_then(Value::as_bool) != Some(true) => {
+                Self::Write {
+                    path: path()?,
+                    content: string(&input, &["Content"])?,
+                }
+            }
+            "edit_file" => Self::Edit {
+                path: path()?,
+                old: string(&input, &["Target"])?,
+                new: string(&input, &["Replacement"])?,
+                all: false,
             },
             _ => return None,
         })
@@ -542,6 +583,7 @@ impl Canonical {
 /// The key a file tool of `target` names its file by.
 const fn path_key(target: AnyHarness) -> &'static str {
     match target {
+        AnyHarness::Agy(_) => "Path",
         AnyHarness::ClaudeCode(_) | AnyHarness::Grok(_) => "file_path",
         AnyHarness::Opencode(_) => "filePath",
         AnyHarness::Amp(_)
@@ -617,6 +659,11 @@ impl CallIds {
 /// items (Codex's): a call kept as the tool it was, under such a name, would read as that tool.
 fn native(target: AnyHarness, name: &str) -> bool {
     let names: &[&str] = match target {
+        AnyHarness::Agy(_) => {
+            unreachable!(
+                "refused by continue_at and fork: Antigravity transcripts are never written"
+            )
+        }
         // The `hermes-cli` toolset from `toolsets.py`, and the deferred tools it reaches.
         AnyHarness::Hermes(_) => &[
             "terminal",
@@ -957,7 +1004,7 @@ mod tests {
 
     use super::*;
     use crate::harnesstools::continuation::tests::{
-        CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI,
+        AGY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI,
     };
 
     /// Copilot as a target, for a case whose source must stay Claude Code (its name shows in
@@ -1068,6 +1115,39 @@ mod tests {
         #[case] want_input: Value,
     ) {
         assert_eq!(carried(name, input, target), (want_name.to_owned(), want_input));
+    }
+
+    /// Antigravity's tools carry over as the target's own, but a read from a byte offset and a
+    /// write that appends, which no other harness has: those stay the tools they were.
+    #[rstest]
+    #[case::run("run_command", json!({"CommandLine": "ls", "WaitMsBeforeAsync": 5000, "toolSummary": "x"}), CLAUDE, "Bash", json!({"command": "ls"}))]
+    #[case::read("read_file", json!({"Path": "/a.rs", "StartLine": 10, "EndLine": 14}), CLAUDE, "Read", json!({"file_path": "/a.rs", "offset": 10, "limit": 5}))]
+    #[case::whole_read("read_file", json!({"Path": "/a.rs"}), PI, "read", json!({"path": "/a.rs"}))]
+    #[case::write("write_file", json!({"Path": "/a.rs", "Content": "x", "Overwrite": true}), PI, "write", json!({"path": "/a.rs", "content": "x"}))]
+    #[case::edit("edit_file", json!({"Path": "/a.rs", "Target": "a", "Replacement": "b"}), CLAUDE, "Edit", json!({"file_path": "/a.rs", "old_string": "a", "new_string": "b"}))]
+    #[case::append_kept_foreign("write_file", json!({"Path": "/a.rs", "Content": "x", "Append": true}), CLAUDE, "write_file", json!({"Path": "/a.rs", "Content": "x", "Append": true}))]
+    #[case::byte_read_kept_foreign("read_file", json!({"Path": "/a.rs", "ByteOffset": 10}), CLAUDE, "read_file", json!({"Path": "/a.rs", "ByteOffset": 10}))]
+    fn agy_calls_translate(
+        #[case] name: &str,
+        #[case] input: Value,
+        #[case] target: AnyHarness,
+        #[case] want_name: &str,
+        #[case] want_input: Value,
+    ) {
+        let call = ToolUse {
+            id: ToolCallId::from("1:0".to_owned()),
+            name: name.to_owned(),
+            input,
+        };
+        let result = ToolResult {
+            call: call.id.clone(),
+            output: json!("ok"),
+            error: false,
+        };
+        let here = Path::new("/work");
+        let (call, _) =
+            carry(AGY, target, &call, &result, here, here, &mut CallIds::default()).remove(0);
+        assert_eq!((call.name, call.input), (want_name.to_owned(), want_input));
     }
 
     /// Kiro's `read_file` counts lines from 0, and Grok Build's, of the same name, from 1 as

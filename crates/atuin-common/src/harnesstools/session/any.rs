@@ -5,6 +5,7 @@ use enum_dispatch::enum_dispatch;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 
+use crate::harnesstools::agy::session::{AgyListener, AgySession, AgySessions};
 use crate::harnesstools::ccode::session::{CcodeListener, CcodeSession, CcodeSessions};
 use crate::harnesstools::codex::session::{CodexListener, CodexSession, CodexSessions};
 use crate::harnesstools::copilot::session::{CopilotListener, CopilotSession, CopilotSessions};
@@ -78,6 +79,7 @@ where
 #[enum_dispatch(SessionsExt)]
 #[derive(Debug, Clone)]
 pub enum AnySessions {
+    Agy(AgySessions),
     Ccode(CcodeSessions),
     Codex(CodexSessions),
     Copilot(CopilotSessions),
@@ -131,6 +133,7 @@ where
 #[enum_dispatch(ListenerExt)]
 #[derive(Debug)]
 pub enum AnyListener {
+    Agy(AgyListener),
     Ccode(CcodeListener),
     Codex(CodexListener),
     Copilot(CopilotListener),
@@ -177,6 +180,7 @@ where
 #[enum_dispatch(SessionExt)]
 #[derive(Debug)]
 pub enum AnySession {
+    Agy(AgySession),
     Ccode(CcodeSession),
     Codex(CodexSession),
     Copilot(CopilotSession),

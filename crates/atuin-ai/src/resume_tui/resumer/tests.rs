@@ -1733,3 +1733,56 @@ async fn a_hermes_session_not_here_restores(dirs: Dirs) {
     let claude = row(HarnessKind::ClaudeCode, "abc-123", &dirs.elsewhere, false);
     assert!(resumer.continue_targets(&claude).contains(&HarnessKind::Hermes));
 }
+
+/// An Antigravity copy here resumes as it is: atuin never writes Antigravity conversations, so
+/// there is no catching it up, whatever the copy reads as (here, not at all) and whatever sync
+/// holds.
+#[rstest]
+#[tokio::test]
+async fn an_agy_copy_resumes_as_it_is_without_catching_up(dirs: Dirs) {
+    let id = "8141ce0a-5f2f-4a67-8f3b-3247c78f09fb";
+    let machine = FakeMachine {
+        found: HashMap::from([(id.to_owned(), PathBuf::from("/h/brain/transcript_full.jsonl"))]),
+        tip_error: Some("Antigravity conversations can't be written here"),
+        ..FakeMachine::default()
+    };
+    let session = row(HarnessKind::Agy, id, &dirs.elsewhere, false);
+    let resumer = resumer(&dirs, &machine);
+    let resume = resumer.plan(&session).await.unwrap();
+    assert!(!resume.catch_up, "{resume:?}");
+    assert_eq!(resume.plan.program, "agy");
+    assert_eq!(resume.plan.args, ["--conversation", id]);
+
+    let source = fake::FakeSource::from_rows(vec![session.clone()])
+        .with_synced(&session.handle, fake::synced_rows(true));
+    let caught = resumer.catch_up(&source, &session, None).await.unwrap();
+    assert!(
+        matches!(&caught, CatchUp::Ready { plan, status: None } if plan.program == "agy"),
+        "{caught:?}"
+    );
+    assert!(machine.appended.lock().is_empty());
+}
+
+/// An Antigravity conversation that isn't here can't be restored, forked, or continued into
+/// (atuin never writes Antigravity conversations): each is refused up front, with nothing
+/// written, and Antigravity is never offered as a continuation target.
+#[rstest]
+#[tokio::test]
+async fn an_agy_conversation_not_here_is_not_resumable(dirs: Dirs) {
+    let machine = FakeMachine::default();
+    let resumer = resumer(&dirs, &machine);
+    let remote =
+        row(HarnessKind::Agy, "4d1a4e7c-7306-4edc-a958-76539bb0996b", &dirs.elsewhere, true);
+    let err = resumer.plan(&remote).await.unwrap_err();
+    assert_eq!(err, NotResumable::Unwritable("agy"));
+    assert!(!resumer.can_fork(&remote));
+    let err = resumer.fork(&Synced, &remote, ForkFrom::default()).await.unwrap_err();
+    assert_eq!(err, NotResumable::Unwritable("agy"));
+    assert!(machine.written.lock().is_empty());
+
+    let claude = row(HarnessKind::ClaudeCode, "abc-123", &dirs.elsewhere, false);
+    assert!(!resumer.continue_targets(&claude).contains(&HarnessKind::Agy));
+    let err = resumer.continue_in(&Worked, &claude, HarnessKind::Agy, None).await.unwrap_err();
+    assert!(matches!(err, NotResumable::Continue("Antigravity CLI", _)), "{err}");
+    assert!(machine.written.lock().is_empty());
+}

@@ -557,6 +557,7 @@ mod tests {
 
 pub mod any;
 
+use crate::harnesstools::agy::session::AgyMessage;
 use crate::harnesstools::ccode::session::CcodeMessage;
 use crate::harnesstools::codex::session::CodexMessage;
 use crate::harnesstools::copilot::session::CopilotMessage;
@@ -571,6 +572,7 @@ use crate::harnesstools::vibe::session::VibeMessage;
 #[enum_dispatch(Message)]
 #[derive(Debug, Clone)]
 pub enum AnyMessage {
+    Agy(AgyMessage),
     Ccode(CcodeMessage),
     Codex(CodexMessage),
     Copilot(CopilotMessage),

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use enum_dispatch::enum_dispatch;
 
 pub mod access;
+pub mod agy;
 pub mod amp;
 pub mod ccode;
 pub mod cli;
@@ -27,6 +28,7 @@ pub mod session;
 pub mod sync;
 pub mod vibe;
 
+use agy::Agy;
 use amp::Amp;
 use ccode::Ccode;
 use codex::Codex;
@@ -162,6 +164,7 @@ async fn remove_own_file(path: &Path) -> Result<bool, InstallHookError> {
 #[enum_dispatch(Harness, SessionSync, ObservableExt, InstallMcp)]
 #[derive(Debug, Clone, Copy)]
 pub enum AnyHarness {
+    Agy(Agy),
     Amp(Amp),
     ClaudeCode(Ccode),
     Codex(Codex),
@@ -275,6 +278,7 @@ impl AnyHarness {
     #[must_use]
     pub fn all() -> &'static [Self] {
         &[
+            Self::Agy(Agy),
             Self::Amp(Amp),
             Self::ClaudeCode(Ccode),
             Self::Codex(Codex),

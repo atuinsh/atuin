@@ -557,8 +557,18 @@ pub(super) fn withhold_written(input: &mut Value) {
 }
 
 /// The keys a call names a file under, kept when what it writes isn't.
-const PATH_KEYS: &[&str] =
-    &["file_path", "filePath", "path", "notebook_path", "filename", "file", "paths", "file_paths"];
+const PATH_KEYS: &[&str] = &[
+    "file_path",
+    "filePath",
+    "path",
+    "notebook_path",
+    "filename",
+    "file",
+    "paths",
+    "file_paths",
+    // Antigravity's file tools.
+    "Path",
+];
 
 /// About the length of [`clip`]'s note.
 const NOTE: usize = 40;
@@ -921,6 +931,10 @@ mod tests {
     #[case::kiro_str_replace(
         json!({"path": ".env", "oldStr": "A=1", "newStr": "A=hunter2"}),
         json!({"path": ".env", "oldStr": WITHHELD, "newStr": WITHHELD}),
+    )]
+    #[case::agy_edit(
+        json!({"Path": "/w/.env", "Target": "A=1", "Replacement": "A=hunter2"}),
+        json!({"Path": "/w/.env", "Target": WITHHELD, "Replacement": WITHHELD}),
     )]
     #[case::codex_arguments(
         json!(r#"{"path":".env","content":"A=1"}"#),
