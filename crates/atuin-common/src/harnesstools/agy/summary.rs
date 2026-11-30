@@ -53,19 +53,15 @@ impl Summary {
 }
 
 /// The row of conversation `id` in the database in the CLI's data directory `home`; `None` when
-/// there is none yet, or the database can't be read.
-pub async fn read(home: &Path, id: &str) -> Option<Summary> {
+/// there is none yet. `Err` when the database can't be read.
+async fn read(home: &Path, id: &str) -> Result<Option<Summary>, sqlx::Error> {
     let db = home.join(DB_FILE);
     if !db.is_file() {
-        return None;
+        return Ok(None);
     }
-    match read_from(&db, id).await {
-        Ok(summary) => summary,
-        Err(err) => {
-            tracing::debug!(db = %db.display(), %err, "reading an Antigravity summary failed");
-            None
-        }
-    }
+    read_from(&db, id).await.inspect_err(|err| {
+        tracing::debug!(db = %db.display(), %err, "reading an Antigravity summary failed");
+    })
 }
 
 async fn read_from(db: &Path, id: &str) -> Result<Option<Summary>, sqlx::Error> {
@@ -121,16 +117,20 @@ impl SummaryWatch {
         &self.summary
     }
 
-    /// Read the row again when the database changed since the last call (or on the first), and
-    /// say whether what it says changed. A row that can't be read keeps what was read before.
+    /// Read the row again when the database changed since the last read of it (or on the
+    /// first), and say whether what it says changed. A database that can't be read keeps what
+    /// was read before, and is read again on the next call.
     pub async fn refresh(&mut self) -> bool {
         let home = self.home.clone();
         let stamp = tokio::task::spawn_blocking(move || stamp(&home)).await.ok();
         if stamp.is_some() && stamp == self.stamp {
             return false;
         }
+        let Ok(read) = read(&self.home, &self.id).await else {
+            return false;
+        };
         self.stamp = stamp;
-        let Some(summary) = read(&self.home, &self.id).await else {
+        let Some(summary) = read else {
             return false;
         };
         if summary == self.summary {
@@ -150,9 +150,16 @@ pub mod tests {
     /// A data directory holding the summaries in `tests/fixtures/agy/summaries.sql`.
     pub async fn home_with_summaries() -> tempfile::TempDir {
         let home = tempfile::tempdir().unwrap();
+        write_summaries(home.path()).await;
+        home
+    }
+
+    /// Write the summaries in `tests/fixtures/agy/summaries.sql` to the data directory `home`, as
+    /// the CLI writes them once a turn ends.
+    pub async fn write_summaries(home: &Path) {
         let mut conn = SqliteConnection::connect_with(
             &SqliteConnectOptions::new()
-                .filename(home.path().join(DB_FILE))
+                .filename(home.join(DB_FILE))
                 .create_if_missing(true)
                 .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
         )
@@ -168,7 +175,6 @@ pub mod tests {
         .await
         .unwrap();
         conn.close().await.unwrap();
-        home
     }
 
     #[rstest]
@@ -186,7 +192,7 @@ pub mod tests {
         #[case] cwd: &str,
     ) {
         let home = home_with_summaries().await;
-        let summary = read(home.path(), id).await.unwrap();
+        let summary = read(home.path(), id).await.unwrap().unwrap();
         assert_eq!(summary.title.as_deref(), title);
         // A `file://` URI names a path with a drive on Windows.
         if cfg!(unix) {
@@ -198,9 +204,9 @@ pub mod tests {
     #[tokio::test]
     async fn a_conversation_without_a_row_has_no_summary() {
         let home = home_with_summaries().await;
-        assert_eq!(read(home.path(), "00000000-0000-0000-0000-000000000000").await, None);
+        assert_eq!(read(home.path(), "00000000-0000-0000-0000-000000000000").await.unwrap(), None);
         let empty = tempfile::tempdir().unwrap();
-        assert_eq!(read(empty.path(), "8141ce0a-5f2f-4a67-8f3b-3247c78f09fb").await, None);
+        assert_eq!(read(empty.path(), "8141ce0a-5f2f-4a67-8f3b-3247c78f09fb").await.unwrap(), None);
     }
 
     #[rstest]
@@ -248,5 +254,30 @@ pub mod tests {
 
         assert!(watch.refresh().await);
         assert_eq!(watch.current().title.as_deref(), Some("Named Later"));
+    }
+
+    /// A database that can't be read is read again on the next call, though it hasn't changed
+    /// since: the failure may have been passing.
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_read_is_tried_again() {
+        let good = home_with_summaries().await;
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join(DB_FILE);
+        std::fs::write(&db, "not a database").unwrap();
+        let at = SystemTime::now() - Duration::from_secs(60);
+        let pin = |path: &Path| {
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+        };
+        pin(&db);
+        let id = "8141ce0a-5f2f-4a67-8f3b-3247c78f09fb";
+        let mut watch = SummaryWatch::new(home.path().to_path_buf(), id.to_owned());
+        assert!(!watch.refresh().await);
+
+        // The database as it should have read, under the same modification time.
+        std::fs::copy(good.path().join(DB_FILE), &db).unwrap();
+        pin(&db);
+        assert!(watch.refresh().await);
+        assert_eq!(watch.current().title.as_deref(), Some("Project Mascot And Secret Word"));
     }
 }
