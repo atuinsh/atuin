@@ -94,6 +94,25 @@ where
         .reduce(|expr, term| format!("{expr} {term}"))
 }
 
+/// [`match_expression`] in which a trailing `*` on the final term makes its last token a prefix.
+/// The marker is removed before quoting the term, so it becomes FTS5 syntax rather than a literal.
+#[must_use]
+pub fn match_expression_with_prefix_last<I>(terms: I) -> Option<String>
+where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+{
+    let mut terms: Vec<String> = terms.into_iter().map(|term| term.as_ref().to_owned()).collect();
+    let Some(last) = terms.last_mut() else {
+        return None;
+    };
+    let Some(prefix) = last.strip_suffix('*').filter(|prefix| !prefix.trim().is_empty()) else {
+        return match_expression(terms);
+    };
+    *last = prefix.to_owned();
+    match_expression(terms).map(|expr| format!("{expr}*"))
+}
+
 /// A looser [`match_expression`]: any term may match, and each as a prefix (`"deploy"*` also
 /// matches `deployment`; in a phrase, its last word is the prefix). For a fallback when no single
 /// row contains every term.

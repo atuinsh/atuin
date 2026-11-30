@@ -107,8 +107,8 @@ pub enum Cmd {
             value_name = "QUERY",
             required = true,
             help = "Words to look for in thread titles, message text, reasoning, and tool calls; \
-                    all must appear. Quote words to find them together, in that order. Use `--` \
-                    before a query that starts with `-`"
+                    all must appear. Quote words to find them together, in that order. Add `*` to \
+                    the final word to match its prefix. Use `--` before a query that starts with `-`"
         )]
         query: Vec<String>,
         #[arg(long, value_enum, help = "Only search threads from this harness")]

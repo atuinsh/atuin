@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use atuin_common::db::sqlite::fts::{
-    TextHighlighter, match_any_expression, match_expression, prefix_match_expression,
+    TextHighlighter, match_any_expression, match_expression,
+    match_expression_with_prefix_last, prefix_match_expression,
 };
 use atuin_common::db::sqlite::{Access, Sqlite, SqliteOpenOrCreateError};
 use atuin_common::db::{self};
@@ -1167,7 +1168,7 @@ impl AiSessionDatabase {
         async_stream::try_stream! {
             let highlighter = TextHighlighter::default();
             let expr = match &terms {
-                SearchTerms::All(terms) => match_expression(terms),
+                SearchTerms::All(terms) => match_expression_with_prefix_last(terms),
                 SearchTerms::Typed(line) if QueryTerms::prefixes_last(line) => {
                     prefix_match_expression(line)
                 }
@@ -1871,7 +1872,8 @@ fn fts_token_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
 /// whitespace-separated word of a [`SearchTerms::Typed`] line) is a phrase of folded tokens that
 /// must appear consecutively (so `app` matches the token `app`, not the word `apple`, and
 /// `foo-bar` and `foo bar` match `foo bar` across words). A phrase's last token also matches as a prefix: every phrase's for
-/// [`SearchTerms::Any`], and the last term's for [`SearchTerms::Typed`] when
+/// [`SearchTerms::Any`], the last term's for [`SearchTerms::All`] when it ends in `*`, and the
+/// last term's for [`SearchTerms::Typed`] when
 /// [`Self::prefixes_last`].
 struct QueryTerms {
     /// Each phrase, and whether its last token is a prefix.
@@ -1889,14 +1891,27 @@ impl QueryTerms {
             SearchTerms::Typed(line) => line.split_whitespace().collect(),
         };
         let prefix = |i: usize| match search {
-            SearchTerms::All(_) => false,
+            SearchTerms::All(terms) => {
+                i + 1 == terms.len()
+                    && terms.last().is_some_and(|term| {
+                        term.strip_suffix('*').is_some_and(|prefix| !prefix.trim().is_empty())
+                    })
+            }
             SearchTerms::Typed(line) => i + 1 == terms.len() && Self::prefixes_last(line),
             SearchTerms::Any(_) => true,
         };
         let phrases = terms
             .iter()
             .enumerate()
-            .map(|(i, term)| (fts_tokens(term).collect::<Vec<_>>(), prefix(i)))
+            .map(|(i, term)| {
+                let prefix = prefix(i);
+                let term = if prefix && matches!(search, SearchTerms::All(_)) {
+                    term.strip_suffix('*').unwrap_or(term)
+                } else {
+                    term
+                };
+                (fts_tokens(term).collect::<Vec<_>>(), prefix)
+            })
             .filter(|(phrase, _)| !phrase.is_empty())
             .collect();
         Self {
