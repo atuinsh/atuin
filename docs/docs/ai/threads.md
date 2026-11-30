@@ -15,7 +15,7 @@ off, and `atuin setup --only --no-threads` turns it off again.
 
 With `enabled = true` under `[threads]`, the Atuin daemon records the
 sessions of your AI coding agents (Claude Code, Codex, Copilot, Grok Build,
-Hermes Agent, Kiro, Mistral Vibe, opencode, Pi and Amp) as threads into the encrypted record
+Hermes Agent, Kiro, Mistral Vibe, opencode, Pi, Amp and Antigravity CLI) as threads into the encrypted record
 store, and syncs them like your history.
 `atuin threads` lists, shows, searches and follows them.
 
@@ -68,6 +68,28 @@ push --help` describes the format. Pushing a message again changes nothing.
 fetches it from Amp's servers. An Amp thread can be continued in another
 agent, but Atuin can't write Amp threads, so it can't fork one or continue
 another agent's session in Amp.
+
+### Antigravity CLI
+
+Antigravity CLI (`agy`) keeps each conversation's transcript in
+`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`,
+and a summary of every conversation in `conversation_summaries.db` beside
+`brain/`. The transcript says what was said and which tools ran. The summary
+says which directory the conversation works in and what it's titled. The CLI
+writes the summary only once a turn ends, so a thread shows its directory and
+title a moment after its first turn. The CLI titles an interactive
+conversation, but not a print-mode one (`agy -p`). Atuin reads conversations
+from Antigravity CLI 1.5.20. The CLI doesn't document its files, so a newer
+CLI may change what Atuin can read. The Antigravity desktop app keeps its own
+conversations in `~/.gemini/antigravity`, which Atuin doesn't read.
+
+`atuin resume` reopens a conversation with `agy --conversation <id>`, in the
+directory the conversation worked in. The CLI finds a conversation from any
+directory, and goes on with it in the same transcript.
+
+Atuin only reads Antigravity conversations for now. It can't restore one
+recorded on another machine, fork one, or continue another agent's session in
+Antigravity. An Antigravity conversation can be continued in another agent.
 
 ### Hermes Agent
 
@@ -502,7 +524,7 @@ agent directly (an id prefix works too), writing it out from sync first when it
 isn't on this machine, and `atuin resume <id> --in codex` continues it in
 another (`claude-code`, `codex`, `copilot`, `grok`, `hermes`, `kiro`,
 `opencode`, `pi`, `omp` or `vibe`; `claude` is short for `claude-code` wherever Atuin
-takes an agent's name, and `kiro-cli` for `kiro`). `atuin resume
+takes an agent's name, `kiro-cli` for `kiro`, and `antigravity` for `agy`). `atuin resume
 <id> --fork` forks it. It catches the session up with sync as the picker does, and fails
 when that needs a choice, saying which: `--as-is` resumes this copy unchanged,
 `--switch` switches it to another branch, and `--fork` forks it from its newest
@@ -548,7 +570,7 @@ mouse = true
 
 To resume an agent's sessions with a command of your own in place of the
 built-in one, give a template per agent under `[threads.resume]` (`claude`,
-`codex`, `copilot`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp` or `amp`). It runs after `cd -- <cwd> &&`, with these
+`codex`, `copilot`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp`, `amp` or `agy`). It runs after `cd -- <cwd> &&`, with these
 substituted:
 
 - `{id}`: the agent's own id for the session;

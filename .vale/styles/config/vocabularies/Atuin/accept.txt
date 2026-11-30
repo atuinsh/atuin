@@ -27,6 +27,7 @@
 [Ww]orktrees?
 [Xx]onsh
 [Zz]sh
+Antigravity
 Artifactory
 Atlassian
 Atuin
