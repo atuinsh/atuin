@@ -36,7 +36,9 @@
 //! reader that follows the transcript holds its rows back while the summary names no directory,
 //! and lets them go, with the directory, once it does. A conversation whose summary still names
 //! none `SUMMARY_WAIT` after its last line lets them go without one. A read of the transcript as
-//! it stands, such as an import, holds nothing.
+//! it stands, such as an import, holds nothing. A row that goes without a directory goes without
+//! its tool calls' input and output too, as capture keeps a call when `threads.capture_tools` is
+//! off: the directory they ran in might be one history ignores.
 //!
 //! **Ids and links.** A row's id is its `step_index`, unique within the transcript and kept when
 //! the conversation is resumed. Steps name no parent, so the reader names each row's parent
@@ -254,6 +256,8 @@ pub struct AgySession {
     /// once.
     changes: Option<watch::Receiver<FileStat>>,
     pool: BlockingPool,
+    /// How long a followed transcript's rows wait for the summary to name the directory.
+    summary_wait: Duration,
 }
 
 impl AgySession {
@@ -267,7 +271,15 @@ impl AgySession {
             home,
             changes: None,
             pool,
+            summary_wait: SUMMARY_WAIT,
         }
+    }
+
+    /// This conversation, its rows waiting `wait` for the summary rather than `SUMMARY_WAIT`.
+    #[cfg(test)]
+    fn waiting_for_the_summary(mut self, wait: Duration) -> Self {
+        self.summary_wait = wait;
+        self
     }
 
     /// The messages of the transcript from byte `start`, each with the checkpoint just past its
@@ -337,7 +349,7 @@ impl AgySession {
                 let waiting = following
                     && last.is_some()
                     && (summary.current().cwd.is_none()
-                        || (summary.current().title.is_none() && last_read.elapsed() < SUMMARY_WAIT));
+                        || (summary.current().title.is_none() && last_read.elapsed() < self.summary_wait));
                 tokio::select! {
                     biased;
                     item = steps.next() => {
@@ -362,11 +374,14 @@ impl AgySession {
                             yield Ok(released);
                         }
                         let at = step.timestamp();
-                        if let Some(message) = reading.absorb(&step, &self.id, summary.current()) {
-                            if following && summary.current().cwd.is_none() {
-                                held.push((checkpoint, message));
-                            } else {
-                                yield Ok((checkpoint, message));
+                        if let Some(mut message) = reading.absorb(&step, &self.id, summary.current()) {
+                            match (summary.current().cwd.is_some(), following) {
+                                (true, _) => yield Ok((checkpoint, message)),
+                                (false, true) => held.push((checkpoint, message)),
+                                (false, false) => {
+                                    message.withhold_tool_payloads();
+                                    yield Ok((checkpoint, message));
+                                }
                             }
                         }
                         last = Some((checkpoint, at));
@@ -385,7 +400,7 @@ impl AgySession {
                         renamed |= summary.refresh().await;
                         // Gone quiet with no directory: the summary isn't coming, so the rows go
                         // on without one.
-                        let quiet = last_read.elapsed() >= SUMMARY_WAIT;
+                        let quiet = last_read.elapsed() >= self.summary_wait;
                         for released in release(&mut held, summary.current(), quiet) {
                             yield Ok(released);
                         }
@@ -407,7 +422,8 @@ impl AgySession {
 }
 
 /// The rows `held` while the conversation's directory was unknown, stamped with the directory
-/// `summary` names now: all of them once it names one, or when `anyway`; else none.
+/// `summary` names now: all of them once it names one, or when `anyway`; else none. Let go
+/// without a directory, they go without their tool calls' input and output (see the module docs).
 fn release(
     held: &mut Vec<(Checkpoint, AgyMessage)>,
     summary: &Summary,
@@ -419,6 +435,9 @@ fn release(
     let mut released = std::mem::take(held);
     for (_, message) in &mut released {
         message.cwd.clone_from(&summary.cwd);
+        if message.cwd.is_none() {
+            message.withhold_tool_payloads();
+        }
     }
     released
 }
@@ -713,6 +732,19 @@ pub struct AgyMessage {
     /// The row before this one; none on a context row.
     parent_row: Option<String>,
     title: Option<TitleChange>,
+}
+
+impl AgyMessage {
+    /// Drop what its tool calls were given and what they returned, keeping which tools ran.
+    fn withhold_tool_payloads(&mut self) {
+        for block in &mut self.content {
+            match block {
+                Content::ToolUse(call) => call.input = serde_json::Value::Null,
+                Content::ToolResult(result) => result.output = serde_json::Value::Null,
+                _ => {}
+            }
+        }
+    }
 }
 
 impl Message for AgyMessage {

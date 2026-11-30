@@ -100,7 +100,8 @@ async fn read(source: AnyHarness) -> RehydrateSession {
     match source {
         AnyHarness::Amp(_) => unreachable!("Amp keeps no transcript to read"),
         AnyHarness::Agy(_) => {
-            let home = tempfile::tempdir().unwrap();
+            // With its summary: a conversation in no known directory keeps no tool payloads.
+            let home = agy::summary::tests::home_with_summaries().await;
             let id = agy::session::tests::TOOLS_ID;
             let path =
                 agy::session::tests::write_transcript(home.path(), id, agy::session::tests::TOOLS);

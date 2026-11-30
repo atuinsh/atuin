@@ -823,6 +823,56 @@ mod tests {
         assert_eq!(session.git_branch, None);
     }
 
+    /// An Antigravity conversation whose summary names no directory is imported without its
+    /// tool calls' input and output: they may have run in a directory history ignores.
+    #[rstest]
+    #[tokio::test]
+    async fn import_keeps_no_tool_payloads_of_an_agy_conversation_in_no_known_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let id = "92b5bf1a-b490-485c-a98e-ae2965d1a41b";
+        let logs = home.path().join("brain").joined(id).joined(".system_generated").joined("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript_full.jsonl"),
+            include_str!("../../../atuin-common/tests/fixtures/agy/tools.jsonl"),
+        )
+        .unwrap();
+
+        let mut sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        sink.tools = crate::session_capture::ToolCapture::Payloads;
+        let sink = Arc::new(sink);
+        let sessions = AnySessions::from(
+            AgySessions::builder().home(home.path().to_path_buf()).pool(pool()).build(),
+        );
+        let progress: Vec<_> = SessionImporter::new(sink.clone(), pool())
+            .harness(HarnessKind::Agy, sessions)
+            .collect()
+            .await;
+        assert_eq!(sum_new(&progress), 10);
+
+        let handle = HarnessSession {
+            harness: HarnessKind::Agy,
+            session: NativeSessionId::from(id.to_owned()),
+        };
+        let mut messages = Box::pin(sink.sidecar.messages(&handle));
+        let (mut calls, mut kept) = (0, Vec::new());
+        while let Some(stored) = messages.next().await {
+            for block in stored.unwrap().content {
+                use atuin_common::harnesstools::session::Content;
+                match block {
+                    Content::ToolUse(call) => {
+                        calls += 1;
+                        kept.push(call.input);
+                    }
+                    Content::ToolResult(result) => kept.push(result.output),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(calls, 4);
+        assert!(kept.iter().all(serde_json::Value::is_null), "{kept:?}");
+    }
+
     /// Hermes keeps every session in one `state.db`: import reads its coding sessions, with each
     /// one's directory and the rows the store holds, and the subagent the probe delegated to, a
     /// child of the session that delegated.

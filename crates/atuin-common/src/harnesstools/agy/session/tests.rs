@@ -124,7 +124,7 @@ async fn replies_carry_their_model_usage_and_turn() {
 #[rstest]
 #[tokio::test]
 async fn outputs_answer_the_calls_in_order() {
-    let home = tempfile::tempdir().unwrap();
+    let home = home_with_summaries().await;
     let rows = read_all(home.path(), PARALLEL_ID, PARALLEL).await;
     let calls: Vec<ToolUse> = rows
         .iter()
@@ -439,4 +439,53 @@ async fn a_read_resumed_at_the_end_names_the_conversation_without_a_new_line() {
         Some(TitleChange::new(TitleSource::Generated, "Project Mascot And Secret Word"))
     );
     assert_eq!(row.timestamp(), read.last().unwrap().1.timestamp());
+}
+
+/// Every tool call's input and output in `rows`.
+fn payloads(rows: &[AgyMessage]) -> Vec<serde_json::Value> {
+    rows.iter()
+        .flat_map(Message::content)
+        .filter_map(|content| match content {
+            Content::ToolUse(call) => Some(call.input),
+            Content::ToolResult(result) => Some(result.output),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A conversation whose summary names no directory goes without its tool calls' input and
+/// output: they may have run in a directory history ignores. Which tools ran is kept.
+#[rstest]
+#[tokio::test]
+async fn a_read_without_a_directory_keeps_no_tool_payloads() {
+    let home = tempfile::tempdir().unwrap();
+    let rows = read_all(home.path(), TOOLS_ID, TOOLS).await;
+    let payloads = payloads(&rows);
+    assert_eq!(payloads.len(), 8);
+    assert!(payloads.iter().all(serde_json::Value::is_null), "{payloads:?}");
+    let names: Vec<String> = rows
+        .iter()
+        .flat_map(Message::content)
+        .filter_map(|content| match content {
+            Content::ToolUse(call) => Some(call.name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["write_file", "edit_file", "read_file", "run_command"]);
+}
+
+/// A followed transcript whose summary never comes lets its rows go once it has been quiet long
+/// enough, without a directory, and so without its tool calls' input and output.
+#[rstest]
+#[tokio::test]
+async fn a_followed_transcript_whose_summary_never_comes_keeps_no_tool_payloads() {
+    let home = tempfile::tempdir().unwrap();
+    let (session, _watching) = followed(home.path(), TOOLS_ID, TOOLS).await;
+    let rows = session.waiting_for_the_summary(SUMMARY_POLL).messages_from(None);
+    futures::pin_mut!(rows);
+    let rows = next_rows(&mut rows, 10).await;
+    assert!(rows.iter().all(|row| row.cwd().is_none()), "{rows:#?}");
+    let payloads = payloads(&rows);
+    assert_eq!(payloads.len(), 8);
+    assert!(payloads.iter().all(serde_json::Value::is_null), "{payloads:?}");
 }
