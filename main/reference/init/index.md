@@ -23,14 +23,14 @@ atuin setup --only --shell-history --shells zsh,bash,fish,powershell
 
 Setup leaves a startup file that already runs `atuin init` as it is. `atuin setup --only --no-shell-history` takes out the lines that setup wrote.
 
-For Nushell and xonsh, add the line to your startup file yourself. See [installation](https://docs.atuin.sh/guide/installation/#installing-the-shell-plugin) for the exact line to add for your shell — the syntax differs between shells.
+For Nushell and xonsh, add the line to your startup file yourself. See [installation](https://docs.atuin.sh/latest/guide/installation/#installing-the-shell-plugin) for the exact line to add for your shell — the syntax differs between shells.
 
-Supported shells: `zsh`, `bash`, `fish`, `nu`, `xonsh`, `powershell`. See [Supported platforms](https://docs.atuin.sh/support/index.md) for what each tier means.
+Supported shells: `zsh`, `bash`, `fish`, `nu`, `xonsh`, `powershell`. See [Supported platforms](https://docs.atuin.sh/latest/support/index.md) for what each tier means.
 
 ## What it sets up
 
-- **Hooks** that record each command, its exit code, and its duration. See [Shell Integration](https://docs.atuin.sh/guide/shell-integration/index.md).
-- **Key bindings** for `Ctrl`+`R` and the `Up` arrow, which open interactive search. If [`threads.enabled`](https://docs.atuin.sh/ai/threads/index.md) is true, `Ctrl`+`T` is also bound to `atuin resume`; see [Thread resume key](https://docs.atuin.sh/configuration/key-binding/#thread-resume-key).
+- **Hooks** that record each command, its exit code, and its duration. See [Shell Integration](https://docs.atuin.sh/latest/guide/shell-integration/index.md).
+- **Key bindings** for `Ctrl`+`R` and the `Up` arrow, which open interactive search. If [`threads.enabled`](https://docs.atuin.sh/latest/ai/threads/index.md) is true, `Ctrl`+`T` is also bound to `atuin resume`; see [Thread resume key](https://docs.atuin.sh/latest/configuration/key-binding/#thread-resume-key).
 
 ## Environment variables
 
@@ -48,4 +48,4 @@ eval "$(atuin init zsh)"
 bindkey '^r' atuin-search
 ```
 
-See [Key Binding](https://docs.atuin.sh/configuration/key-binding/index.md) for the widget and function names each shell exposes, and [Advanced Key Binding](https://docs.atuin.sh/configuration/advanced-key-binding/index.md) for customizing the keys *inside* the TUI.
+See [Key Binding](https://docs.atuin.sh/latest/configuration/key-binding/index.md) for the widget and function names each shell exposes, and [Advanced Key Binding](https://docs.atuin.sh/latest/configuration/advanced-key-binding/index.md) for customizing the keys *inside* the TUI.

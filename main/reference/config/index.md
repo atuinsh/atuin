@@ -70,7 +70,7 @@ $ atuin config set search_mode fuzzy
 $ atuin config set logs.level debug
 ```
 
-To turn on the daemon, run `atuin setup --only --daemon`, which sets `daemon.autostart` along with `daemon.enabled`. See [daemon](https://docs.atuin.sh/reference/daemon/#to-enable).
+To turn on the daemon, run `atuin setup --only --daemon`, which sets `daemon.autostart` along with `daemon.enabled`. See [daemon](https://docs.atuin.sh/latest/reference/daemon/#to-enable).
 
 #### Type detection
 

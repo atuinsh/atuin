@@ -10,13 +10,13 @@ Install hooks for your agents:
 atuin setup --only --agent-history
 ```
 
-This installs hooks for every coding agent that setup finds on this machine. An agent counts when its program is on your `PATH` or it has sessions here. To pick the agents, name them with `--agents`, as `atuin setup --only --agent-history --agents codex,claude-code`; the setup screen lists them under Connected agents, each of which gets its hooks and Atuin's [MCP server](https://docs.atuin.sh/ai/mcp/index.md). Amp, Kiro, opencode, pi and omp load hooks only as they start, so setup tells you to restart them. `atuin setup` without `--only` offers the same, among its other choices.
+This installs hooks for every coding agent that setup finds on this machine. An agent counts when its program is on your `PATH` or it has sessions here. To pick the agents, name them with `--agents`, as `atuin setup --only --agent-history --agents codex,claude-code`; the setup screen lists them under Connected agents, each of which gets its hooks and Atuin's [MCP server](https://docs.atuin.sh/latest/ai/mcp/index.md). Amp, Kiro, opencode, pi and omp load hooks only as they start, so setup tells you to restart them. `atuin setup` without `--only` offers the same, among its other choices.
 
 That's it. Commands your agents run will now appear in your Atuin history, tagged with the agent's name.
 
 To take the hooks out again, run `atuin setup --only --no-agent-history`, or name the agents with `--agents`. On the setup screen, clear an agent under Connected agents, or clear Shell history beneath it. Setup leaves the rest of each agent's config as it is.
 
-To let your agents search your history too, connect them to Atuin's [MCP server](https://docs.atuin.sh/ai/mcp/index.md) with `atuin setup --only --mcp`.
+To let your agents search your history too, connect them to Atuin's [MCP server](https://docs.atuin.sh/latest/ai/mcp/index.md) with `atuin setup --only --mcp`.
 
 ## How It Works
 
@@ -82,7 +82,7 @@ Currently recognized agent names are: `amp`, `claude-code`, `codex`, `copilot`, 
 
 ## Supported Agents
 
-For support tiers, see [Supported platforms](https://docs.atuin.sh/support/index.md).
+For support tiers, see [Supported platforms](https://docs.atuin.sh/latest/support/index.md).
 
 `atuin setup --only --agent-history` installs the hooks of each of these agents that it finds. The sections below say what the install writes for each one.
 
@@ -90,7 +90,7 @@ For support tiers, see [Supported platforms](https://docs.atuin.sh/support/index
 
 The install writes Atuin's plugin to `~/.config/amp/plugins/atuin.ts`, or to `$XDG_CONFIG_HOME/amp/plugins/atuin.ts` if you have set `XDG_CONFIG_HOME`. Then restart Amp.
 
-The plugin captures Amp's sessions as [threads](https://docs.atuin.sh/ai/threads/#amp). The commands that Amp runs don't reach your shell history.
+The plugin captures Amp's sessions as [threads](https://docs.atuin.sh/latest/ai/threads/#amp). The commands that Amp runs don't reach your shell history.
 
 ### Claude Code
 

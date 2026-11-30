@@ -6,7 +6,7 @@ IDEs like RustRover, PyCharm, VS Code, and others often start non-interactive sh
 
 To fix this, configure your IDE to start an interactive shell (for example, `/bin/bash -i` instead of `/bin/bash`).
 
-See [Shell Integration and Interoperability](https://docs.atuin.sh/guide/shell-integration/index.md) for detailed instructions.
+See [Shell Integration and Interoperability](https://docs.atuin.sh/latest/guide/shell-integration/index.md) for detailed instructions.
 
 ## How do I exclude certain commands from my history?
 
@@ -21,7 +21,7 @@ history_filter = [
 
 You can also exclude commands by directory with `cwd_filter`, or prefix individual commands with a space.
 
-See [Keeping Secrets Out of Atuin](https://docs.atuin.sh/guide/excluding-commands/index.md) for more options.
+See [Keeping Secrets Out of Atuin](https://docs.atuin.sh/latest/guide/excluding-commands/index.md) for more options.
 
 ## How do I remove the default up arrow binding?
 
@@ -33,7 +33,7 @@ atuin setup --only --no-up-arrow
 
 Setup writes `bind_up_arrow = false` to your config, and new shells pick it up.
 
-See [key binding](https://docs.atuin.sh/configuration/key-binding/index.md) for more
+See [key binding](https://docs.atuin.sh/latest/configuration/key-binding/index.md) for more
 
 ## How do I edit a command instead of running it immediately?
 
@@ -65,7 +65,7 @@ To turn it off, add this to `~/.atuin/config.toml`:
 update_check = false
 ```
 
-With the [update check](https://docs.atuin.sh/configuration/config/#update_check) turned off and sync not set up, Atuin makes no network requests of its own.
+With the [update check](https://docs.atuin.sh/latest/configuration/config/#update_check) turned off and sync not set up, Atuin makes no network requests of its own.
 
 If you'd rather the code wasn't in the binary at all, build from source without the default features:
 

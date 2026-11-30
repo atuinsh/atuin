@@ -2,7 +2,7 @@
 
 ## `atuin output search`
 
-Search the output of every captured command. Needs [output capture](https://docs.atuin.sh/guide/output-capture/index.md) set up; if the daemon isn't running and `autostart` is on, Atuin starts it.
+Search the output of every captured command. Needs [output capture](https://docs.atuin.sh/latest/guide/output-capture/index.md) set up; if the daemon isn't running and `autostart` is on, Atuin starts it.
 
 ```
 atuin output search <words>...

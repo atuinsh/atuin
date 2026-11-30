@@ -44,7 +44,7 @@ Warning
 
 This only touches the local record store on the current machine. It doesn't wipe your history, delete your sync account, or affect other machines.
 
-Run `atuin store verify` first, so you know you're clearing up a genuine key mismatch rather than deleting data blindly. See [Deleting History](https://docs.atuin.sh/guide/delete-history/#purging-undecryptable-local-store-records) for the full procedure.
+Run `atuin store verify` first, so you know you're clearing up a genuine key mismatch rather than deleting data blindly. See [Deleting History](https://docs.atuin.sh/latest/guide/delete-history/#purging-undecryptable-local-store-records) for the full procedure.
 
 ### `atuin store rekey [KEY]`
 
@@ -68,7 +68,7 @@ atuin store rebuild history
 
 Useful when the record store is intact but the local view of it isn't.
 
-`atuin store rebuild threads` rebuilds the daemon's index of captured [threads](https://docs.atuin.sh/ai/threads/index.md) from the thread records alone: the daemon (started for it if `daemon.autostart` is on) deletes it and replays every record in the background (`atuin threads` waits for it meanwhile). `atuin store purge` and `atuin store pull --force` do the same after deleting records, so their threads leave the index. The index belongs to the daemon, so this needs it enabled and running: without it, the command fails and leaves the index as it was, and a purge or forced pull says the index still lists the deleted threads until `atuin store rebuild threads` runs with the daemon up.
+`atuin store rebuild threads` rebuilds the daemon's index of captured [threads](https://docs.atuin.sh/latest/ai/threads/index.md) from the thread records alone: the daemon (started for it if `daemon.autostart` is on) deletes it and replays every record in the background (`atuin threads` waits for it meanwhile). `atuin store purge` and `atuin store pull --force` do the same after deleting records, so their threads leave the index. The index belongs to the daemon, so this needs it enabled and running: without it, the command fails and leaves the index as it was, and a purge or forced pull says the index still lists the deleted threads until `atuin store rebuild threads` runs with the daemon up.
 
 ### `atuin store push`
 
@@ -91,4 +91,4 @@ Download records from the sync server, one way.
 | `--force`    | Wipe the local store first, then download everything from the remote |
 | `--page`     | How many records to download at a time (default: 100)                |
 
-For ordinary two-way syncing, use [`atuin sync`](https://docs.atuin.sh/reference/sync/index.md) instead.
+For ordinary two-way syncing, use [`atuin sync`](https://docs.atuin.sh/latest/reference/sync/index.md) instead.

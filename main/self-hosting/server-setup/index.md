@@ -43,7 +43,7 @@ ATUIN_OPEN_REGISTRATION=true
 ATUIN_DB_URI="postgres://user:password@hostname/database"
 ```
 
-An `ATUIN_*` environment variable overrides the same key in `server.toml`. An empty one, such as `ATUIN_DB_URI=` left in a compose file, counts as unset. `ATUIN_PORT` in the `tcp://10.96.0.12:8888` form, which Kubernetes sets for a Service named `atuin`, is ignored with a warning; see [Kubernetes](https://docs.atuin.sh/self-hosting/kubernetes/#service-links).
+An `ATUIN_*` environment variable overrides the same key in `server.toml`. An empty one, such as `ATUIN_DB_URI=` left in a compose file, counts as unset. `ATUIN_PORT` in the `tcp://10.96.0.12:8888` form, which Kubernetes sets for a Service named `atuin`, is ignored with a warning; see [Kubernetes](https://docs.atuin.sh/latest/self-hosting/kubernetes/#service-links).
 
 | Parameter              | Description                                                                        |
 | ---------------------- | ---------------------------------------------------------------------------------- |
@@ -104,7 +104,7 @@ MySQL is currently considered a tier-two database meaning that, although we supp
 
 ### Keeping the password in a file
 
-Instead of writing the password into `db_uri`, you can keep it in a file, such as a [Docker](https://docs.atuin.sh/self-hosting/docker/#keeping-the-password-in-a-secret) or [Kubernetes](https://docs.atuin.sh/self-hosting/kubernetes/#keeping-the-password-in-a-secret) secret, and point `db_password_file` at it:
+Instead of writing the password into `db_uri`, you can keep it in a file, such as a [Docker](https://docs.atuin.sh/latest/self-hosting/docker/#keeping-the-password-in-a-secret) or [Kubernetes](https://docs.atuin.sh/latest/self-hosting/kubernetes/#keeping-the-password-in-a-secret) secret, and point `db_password_file` at it:
 
 ```
 db_uri="postgres://user@hostname/database"

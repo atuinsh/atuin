@@ -12,13 +12,13 @@ Modifier keys, F1-F24 keys, and some special characters work best - or *only* wo
 
 The Atuin TUI has multiple modes, each with its own keymap. You configure each one under a separate TOML table:
 
-| Config section        | When it's active                                                                                           |
-| --------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `[keymap.emacs]`      | Search tab, `keymap_mode = "emacs"`                                                                        |
-| `[keymap.vim-normal]` | Search tab, vim normal mode (see [`keymap_mode`](https://docs.atuin.sh/configuration/config/#keymap_mode)) |
-| `[keymap.vim-insert]` | Search tab, vim insert mode (see [`keymap_mode`](https://docs.atuin.sh/configuration/config/#keymap_mode)) |
-| `[keymap.inspector]`  | Inspector tab (opened with `ctrl-o`)                                                                       |
-| `[keymap.prefix]`     | After pressing the prefix key (`ctrl-a` by default)                                                        |
+| Config section        | When it's active                                                                                                  |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `[keymap.emacs]`      | Search tab, `keymap_mode = "emacs"`                                                                               |
+| `[keymap.vim-normal]` | Search tab, vim normal mode (see [`keymap_mode`](https://docs.atuin.sh/latest/configuration/config/#keymap_mode)) |
+| `[keymap.vim-insert]` | Search tab, vim insert mode (see [`keymap_mode`](https://docs.atuin.sh/latest/configuration/config/#keymap_mode)) |
+| `[keymap.inspector]`  | Inspector tab (opened with `ctrl-o`)                                                                              |
+| `[keymap.prefix]`     | After pressing the prefix key (`ctrl-a` by default)                                                               |
 
 Vim-insert mode inherits all Emacs bindings by default, then overrides `esc` and `ctrl-[` to enter normal mode instead of exiting.
 
@@ -197,26 +197,26 @@ Note: `select-next` and `select-previous` respect the `invert` setting. When `in
 
 ### Commands
 
-| Action               | Description                                                                                                                 |
-| -------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `accept`             | Accept the selected entry and **execute it immediately**                                                                    |
-| `accept-N`           | Accept the Nth entry below the selection and execute it (for example, `accept-1` through `accept-9`)                        |
-| `return-selection`   | Return the selected entry to the command line **without executing**                                                         |
-| `return-selection-N` | Return the Nth entry below the selection without executing (for example, `return-selection-1` through `return-selection-9`) |
-| `accept-cd`          | Change to the directory the selected entry ran in, **immediately**                                                          |
-| `return-cd`          | Put a command changing to the directory the selected entry ran in on the command line **without executing**                 |
-| `return-original`    | Close the TUI and return the original command line text                                                                     |
-| `return-query`       | Close the TUI and return the current search query                                                                           |
-| `copy`               | Copy the selected entry to the clipboard                                                                                    |
-| `delete`             | Delete the selected entry from history                                                                                      |
-| `delete-all`         | Delete **all** history entries matching the selected command text                                                           |
-| `exit`               | Exit the TUI (behavior depends on the `exit_mode` setting)                                                                  |
-| `redraw`             | Redraw the screen                                                                                                           |
-| `cycle-filter-mode`  | Cycle through the enabled [filter modes](https://docs.atuin.sh/configuration/config/#filter_mode)                           |
-| `cycle-search-mode`  | Cycle through [search modes](https://docs.atuin.sh/configuration/config/#search_mode) (prefix, fulltext, (daemon-)fuzzy)    |
-| `toggle-tab`         | Toggle between the search tab and inspector tab                                                                             |
-| `switch-context`     | Switch to the [context](https://docs.atuin.sh/guide/advanced-usage/#context-switch) of the currently selected command       |
-| `clear-context`      | Return to the initial [context](https://docs.atuin.sh/guide/advanced-usage/#context-switch)                                 |
+| Action               | Description                                                                                                                     |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `accept`             | Accept the selected entry and **execute it immediately**                                                                        |
+| `accept-N`           | Accept the Nth entry below the selection and execute it (for example, `accept-1` through `accept-9`)                            |
+| `return-selection`   | Return the selected entry to the command line **without executing**                                                             |
+| `return-selection-N` | Return the Nth entry below the selection without executing (for example, `return-selection-1` through `return-selection-9`)     |
+| `accept-cd`          | Change to the directory the selected entry ran in, **immediately**                                                              |
+| `return-cd`          | Put a command changing to the directory the selected entry ran in on the command line **without executing**                     |
+| `return-original`    | Close the TUI and return the original command line text                                                                         |
+| `return-query`       | Close the TUI and return the current search query                                                                               |
+| `copy`               | Copy the selected entry to the clipboard                                                                                        |
+| `delete`             | Delete the selected entry from history                                                                                          |
+| `delete-all`         | Delete **all** history entries matching the selected command text                                                               |
+| `exit`               | Exit the TUI (behavior depends on the `exit_mode` setting)                                                                      |
+| `redraw`             | Redraw the screen                                                                                                               |
+| `cycle-filter-mode`  | Cycle through the enabled [filter modes](https://docs.atuin.sh/latest/configuration/config/#filter_mode)                        |
+| `cycle-search-mode`  | Cycle through [search modes](https://docs.atuin.sh/latest/configuration/config/#search_mode) (prefix, fulltext, (daemon-)fuzzy) |
+| `toggle-tab`         | Toggle between the search tab and inspector tab                                                                                 |
+| `switch-context`     | Switch to the [context](https://docs.atuin.sh/latest/guide/advanced-usage/#context-switch) of the currently selected command    |
+| `clear-context`      | Return to the initial [context](https://docs.atuin.sh/latest/guide/advanced-usage/#context-switch)                              |
 
 The difference between `accept` and `return-selection`: `accept` runs the command immediately when the TUI closes, while `return-selection` places it on your command line for further editing before you press enter. The `enter_accept` setting controls which of these the default `enter` key uses.
 
@@ -224,7 +224,7 @@ The difference between `accept` and `return-selection`: `accept` runs the comman
 
 - The path is quoted for the current shell: `cd -- '<path>'` in bash, zsh and fish, `cd r#'<path>'#` in nushell (with more `#` when the path contains `'#`), `cd @('<path>')` in xonsh, and `Set-Location -LiteralPath '<path>'` in PowerShell.
 - In the inspector tab, they use the inspected entry.
-- With [`command_chaining`](https://docs.atuin.sh/configuration/config/#command_chaining), in the search tab, the command is appended to the chain and not executed, as with `accept`.
+- With [`command_chaining`](https://docs.atuin.sh/latest/configuration/config/#command_chaining), in the search tab, the command is appended to the chain and not executed, as with `accept`.
 - Atuin doesn't check that the directory still exists. If it's gone, for example because it came from another synced host, the shell reports the error.
 - They close the TUI like `return-original` when there is no safe command: the entry has no absolute directory (imported history records `unknown`), the path contains control or line-separator characters, the path contains `\` in PowerShell outside Windows, or the shell is unknown (`ATUIN_SHELL` unset: `atuin search -i` outside the shell integration, or nushell older than 0.106).
 

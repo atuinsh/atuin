@@ -2,13 +2,13 @@
 
 Atuin can back up your history to a server, and use this to make sure multiple machines have the same shell history. This is all encrypted end-to-end, so the server operator can *never* see your data!
 
-Anyone can host a server (see the [self-hosting docs](https://docs.atuin.sh/self-hosting/server-setup/index.md)), and we host one at <https://api.atuin.sh>. This is the default server address, which can be changed in the [config](https://docs.atuin.sh/configuration/config/#sync_address). Again, we *can't* see your data, and don't want to.
+Anyone can host a server (see the [self-hosting docs](https://docs.atuin.sh/latest/self-hosting/server-setup/index.md)), and we host one at <https://api.atuin.sh>. This is the default server address, which can be changed in the [config](https://docs.atuin.sh/latest/configuration/config/#sync_address). Again, we *can't* see your data, and don't want to.
 
 To sync with your own server, run `atuin setup --only --sync <URL>`, which sets that address.
 
 ## Sync frequency
 
-Syncing will happen automatically, unless configured otherwise. The sync frequency is configurable in [config](https://docs.atuin.sh/configuration/config/#sync_frequency)
+Syncing will happen automatically, unless configured otherwise. The sync frequency is configurable in [config](https://docs.atuin.sh/latest/configuration/config/#sync_frequency)
 
 ## Sync
 
@@ -54,7 +54,7 @@ Never share this with anyone!
 
 On a new machine, `atuin setup --sync cloud` signs in to Atuin Cloud through your browser. Setup asks for your encryption key only when your account has data that this machine's key can't read.
 
-To log in to a server of your own, you need your encryption key. `atuin key` prints it on a machine that's already logged in. For unattended logins, see [`atuin account login`](https://docs.atuin.sh/reference/account/#atuin-account-login).
+To log in to a server of your own, you need your encryption key. `atuin key` prints it on a machine that's already logged in. For unattended logins, see [`atuin account login`](https://docs.atuin.sh/latest/reference/account/#atuin-account-login).
 
 ```
 atuin login -u <USERNAME> -p <PASSWORD> -k <KEY>

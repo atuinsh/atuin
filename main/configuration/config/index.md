@@ -4,7 +4,7 @@ Atuin's files are stored in `~/.atuin` by default. Atuin's main config file is `
 
 You can configure Atuin to use a different directory by setting the `ATUIN_HOME` environment variable to that directory. The path must be absolute; otherwise it will be ignored. Note: if you're using `ATUIN_HOME` to switch between multiple profiles, make sure each one sets an explicit [`daemon.socket_path`](#socket_path), to avoid connecting to the wrong daemon.
 
-Additionally, if set, `ATUIN_CONFIG_DIR` will override the location of `config.toml` and [`server.toml`](https://docs.atuin.sh/self-hosting/server-setup/index.md): Atuin will look for those files in `$ATUIN_CONFIG_DIR` rather than `~/.atuin`.
+Additionally, if set, `ATUIN_CONFIG_DIR` will override the location of `config.toml` and [`server.toml`](https://docs.atuin.sh/latest/self-hosting/server-setup/index.md): Atuin will look for those files in `$ATUIN_CONFIG_DIR` rather than `~/.atuin`.
 
 Paths in the config may start with `~` and refer to environment variables, as in `$XDG_RUNTIME_DIR/atuin.sock`, or `${XDG_RUNTIME_DIR:-/tmp}/atuin.sock` to fall back to `/tmp` where the variable isn't set; write `$$` for a literal `$`. Atuin warns about a path that refers to a variable that isn't set, and uses it as written. An empty path is the setting's default. A relative path is relative to the directory holding `config.toml`, whatever directory Atuin runs in: with the default config, `socket_path = "atuin.sock"` is `~/.atuin/atuin.sock`. This holds for paths set through `ATUIN_*` environment variables too. A database path may also be SQLite's `:memory:`, or a `sqlite:` or `file:` URI, which SQLite opens as written.
 
@@ -53,7 +53,7 @@ atuin config set daemon.autostart true
 
 Default: `us`
 
-This configures how the [stats](https://docs.atuin.sh/reference/stats/index.md) command parses dates. It has two possible values
+This configures how the [stats](https://docs.atuin.sh/latest/reference/stats/index.md) command parses dates. It has two possible values
 
 ```
 dialect = "uk"
@@ -185,7 +185,7 @@ The "daemon-fuzzy" search mode doesn't currently support the bar character opera
 
 Default: `global`
 
-The filter mode that interactive search starts in. Accepted values are `global`, `host`, `session`, `directory`, `workspace`, and `session-preload` — see [Filter mode](https://docs.atuin.sh/guide/advanced-usage/#filter-mode) for what each one searches.
+The filter mode that interactive search starts in. Accepted values are `global`, `host`, `session`, `directory`, `workspace`, and `session-preload` — see [Filter mode](https://docs.atuin.sh/latest/guide/advanced-usage/#filter-mode) for what each one searches.
 
 Whichever mode you start in, you can still cycle through the rest with ctrl-r.
 
@@ -209,7 +209,7 @@ bind_up_arrow = false
 
 Default: `true`
 
-Whether `atuin init` binds ctrl+t to `atuin resume` when [`threads.enabled`](https://docs.atuin.sh/ai/threads/index.md) is true. The binding occurs in Zsh, Bash and fish, where it may replace the shell's built-in `transpose-chars` binding in emacs mode.
+Whether `atuin init` binds ctrl+t to `atuin resume` when [`threads.enabled`](https://docs.atuin.sh/latest/ai/threads/index.md) is true. The binding occurs in Zsh, Bash and fish, where it may replace the shell's built-in `transpose-chars` binding in emacs mode.
 
 `atuin setup --only --no-ai-resume` sets `bind_ai_resume = false`, and `--ai-resume` sets it back to `true`. This requires threads to be enabled, so pass `--threads` if they're not.
 
@@ -384,7 +384,7 @@ exit_mode = "return-query"
 
 The default format used by `history list`. It can also be specified per invocation with the `--format` argument, which takes precedence over this config value.
 
-More on [history list](https://docs.atuin.sh/reference/list/index.md)
+More on [history list](https://docs.atuin.sh/latest/reference/list/index.md)
 
 ```
 history_format = "{time}\t{command}\t{duration}"
@@ -405,7 +405,7 @@ history_filter = [
 ]
 ```
 
-A filtered command's output isn't captured either. To keep a command in history but not its output, use [`command_filter`](#command_filter) in `[output]`. The filter applies to the commands your AI agents run too: a matching call is [captured](https://docs.atuin.sh/ai/threads/#whats-captured) with its tool's name only.
+A filtered command's output isn't captured either. To keep a command in history but not its output, use [`command_filter`](#command_filter) in `[output]`. The filter applies to the commands your AI agents run too: a matching call is [captured](https://docs.atuin.sh/latest/ai/threads/#whats-captured) with its tool's name only.
 
 ### `cwd_filter`
 
@@ -421,9 +421,9 @@ This supports regular expressions, so you can hide pretty much whatever you want
 # ]
 ```
 
-After updating that parameter, you can run [the prune command](https://docs.atuin.sh/reference/prune/index.md) to remove old history entries that match the new filters.
+After updating that parameter, you can run [the prune command](https://docs.atuin.sh/latest/reference/prune/index.md) to remove old history entries that match the new filters.
 
-A [thread](https://docs.atuin.sh/ai/threads/#whats-captured) captured in a matching directory keeps only the names of the tools its agent called there.
+A [thread](https://docs.atuin.sh/latest/ai/threads/#whats-captured) captured in a matching directory keeps only the names of the tools its agent called there.
 
 ### `store_failed`
 
@@ -463,7 +463,7 @@ Matches each command against a set of built-in regular expressions, and refuses 
 
 Many of these come from the rules of [gitleaks](https://github.com/gitleaks/gitleaks). For the exact expressions, see [`secrets.rs`](https://github.com/atuinsh/atuin/blob/main/crates/atuin-common/src/secrets.rs).
 
-The same patterns are applied to captured command output, and to [threads](https://docs.atuin.sh/ai/threads/#whats-captured). A command whose own text is clean can still print a credential, so recognised values in the captured output are replaced with `****` before storage. Only the value is replaced; the variable name or flag beside it stays. Output is also checked for credentials recognised by where they sit, which never keep a command out of history:
+The same patterns are applied to captured command output, and to [threads](https://docs.atuin.sh/latest/ai/threads/#whats-captured). A command whose own text is clean can still print a credential, so recognised values in the captured output are replaced with `****` before storage. Only the value is replaced; the variable name or flag beside it stays. Output is also checked for credentials recognised by where they sit, which never keep a command out of history:
 
 - private keys (`-----BEGIN ... PRIVATE KEY-----`), JSON web tokens, `Authorization` headers and bearer tokens, and `curl -u user:password`
 - the password in a web address or connection string (`postgres://app:pw@db`, `password=...`)
@@ -473,7 +473,7 @@ A credential that color codes split apart in the output isn't recognised. Output
 
 Note
 
-This is a safety net, not a guarantee. It only catches credentials in recognized formats — use [`history_filter`](#history_filter) for anything else you need kept out, or [`command_filter`](#command_filter) to keep a command but not its output, and see [Keeping Secrets Out of Atuin](https://docs.atuin.sh/guide/excluding-commands/index.md).
+This is a safety net, not a guarantee. It only catches credentials in recognized formats — use [`history_filter`](#history_filter) for anything else you need kept out, or [`command_filter`](#command_filter) to keep a command but not its output, and see [Keeping Secrets Out of Atuin](https://docs.atuin.sh/latest/guide/excluding-commands/index.md).
 
 ### macOS Ctrl-n key shortcuts
 
@@ -608,7 +608,7 @@ prefers_reduced_motion = false
 
 ### `filters`
 
-The list of filter modes available in interactive search, in the order they cycle through when you press ctrl-r. By default, all modes are enabled. Removing a mode from this list disables it entirely. The `workspace` mode is skipped when not in a repository or when `workspaces = false`. See [Filter mode](https://docs.atuin.sh/guide/advanced-usage/#filter-mode) for a description of each mode.
+The list of filter modes available in interactive search, in the order they cycle through when you press ctrl-r. By default, all modes are enabled. Removing a mode from this list disables it entirely. The `workspace` mode is skipped when not in a repository or when `workspaces = false`. See [Filter mode](https://docs.atuin.sh/latest/guide/advanced-usage/#filter-mode) for a description of each mode.
 
 The `filter_mode` setting selects the initial mode from this list. If `filter_mode` is set to a mode not in the list, the first available mode is used instead.
 
@@ -682,9 +682,9 @@ frecency_score_multiplier = 2.0
 
 ### Filtering by author
 
-Interactive search shows only commands you ran yourself, hiding those recorded by AI coding agents through [agent hooks](https://docs.atuin.sh/guide/agent-hooks/index.md). This isn't currently configurable in `config.toml`.
+Interactive search shows only commands you ran yourself, hiding those recorded by AI coding agents through [agent hooks](https://docs.atuin.sh/latest/guide/agent-hooks/index.md). This isn't currently configurable in `config.toml`.
 
-To filter by author on the command line, use `atuin search --author`. See [Filtering by Author](https://docs.atuin.sh/guide/agent-hooks/#filtering-by-author) for the available values.
+To filter by author on the command line, use `atuin search --author`. See [Filtering by Author](https://docs.atuin.sh/latest/guide/agent-hooks/#filtering-by-author) for the available values.
 
 #### `shells`
 
@@ -796,7 +796,7 @@ Default: `a`
 
 Which key to use as the prefix. Prefix mode is a two-step shortcut system: you press `Ctrl` and the prefix key to enter prefix mode, then press a second key to trigger an action. For example, with the default prefix `a`, pressing `Ctrl`+`A` then `D` deletes the selected entry.
 
-See the [key binding page](https://docs.atuin.sh/configuration/key-binding/#prefix-mode) for the full list of default prefix shortcuts, or the [advanced key binding page](https://docs.atuin.sh/configuration/advanced-key-binding/#custom-prefix-bindings) to customize them.
+See the [key binding page](https://docs.atuin.sh/latest/configuration/key-binding/#prefix-mode) for the full list of default prefix shortcuts, or the [advanced key binding page](https://docs.atuin.sh/latest/configuration/advanced-key-binding/#custom-prefix-bindings) to customize them.
 
 ```
 prefix = "a"
@@ -1012,7 +1012,7 @@ tcp_port = 8889
 
 ## Output capture
 
-Settings for [capturing command output](https://docs.atuin.sh/guide/output-capture/index.md), which needs the [daemon](#daemon) and [pty-proxy](https://docs.atuin.sh/reference/pty-proxy/index.md).
+Settings for [capturing command output](https://docs.atuin.sh/latest/guide/output-capture/index.md), which needs the [daemon](#daemon) and [pty-proxy](https://docs.atuin.sh/latest/reference/pty-proxy/index.md).
 
 ```
 [output]
@@ -1075,7 +1075,7 @@ The filter applies to output captured after the daemon picks up the change; it d
 
 Some commands' output is never stored, whatever this filter says, because it can hold a credential: Atuin's own `atuin key`, `atuin login`, `atuin register` and `atuin account change-password`; commands that print a token or a password, such as `gh auth token`, `gcloud auth print-access-token`, `aws configure get`, `kubectl get secret`, `vault kv get`, `op read`, `pass show` and `security find-generic-password -w`; commands that print the environment (`printenv`, `env`); and commands that name a [sensitive file](#sensitive_files), such as `cat .env`.
 
-The filter also applies to the commands your AI agents run, whether or not output capture is enabled: a matching call is [captured](https://docs.atuin.sh/ai/threads/#whats-captured) without its output.
+The filter also applies to the commands your AI agents run, whether or not output capture is enabled: a matching call is [captured](https://docs.atuin.sh/latest/ai/threads/#whats-captured) without its output.
 
 ### `sync`
 
@@ -1085,7 +1085,7 @@ Reserved for syncing captured output between machines, which isn't implemented y
 
 ## Security
 
-Settings under `[security]` add to Atuin's built-in rules for keeping credentials out of what it stores: captured command output and [threads](https://docs.atuin.sh/ai/threads/#whats-captured). For which setting to reach for, see [Keeping Secrets Out of Atuin](https://docs.atuin.sh/guide/excluding-commands/index.md).
+Settings under `[security]` add to Atuin's built-in rules for keeping credentials out of what it stores: captured command output and [threads](https://docs.atuin.sh/latest/ai/threads/#whats-captured). For which setting to reach for, see [Keeping Secrets Out of Atuin](https://docs.atuin.sh/latest/guide/excluding-commands/index.md).
 
 ```
 [security]
@@ -1325,7 +1325,7 @@ Default: `true`
 
 Syntax highlight commands in the search results, parsed with the grammar for the shell that ran them: bash/zsh/sh use the bash grammar, fish uses the fish grammar, and shells without a grammar (nu, xonsh, PowerShell) are shown unhighlighted. The selected row keeps its usual single highlight color.
 
-The default colors are ANSI palette colors, so they automatically match your terminal's color scheme. They can also be customized via the `Syntax*` keys in a [theme](https://docs.atuin.sh/guide/theming/index.md).
+The default colors are ANSI palette colors, so they automatically match your terminal's color scheme. They can also be customized via the `Syntax*` keys in a [theme](https://docs.atuin.sh/latest/guide/theming/index.md).
 
 Not available on platforms where tree-sitter doesn't build, so commands are shown unhighlighted there.
 

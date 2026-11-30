@@ -19,13 +19,13 @@ At any time, you can open the TUI with the default keybindings of the up arrow, 
 
 Once in the TUI, press enter to immediately execute a command, or press tab to insert it into your shell for editing.
 
-While searching in the TUI, you can narrow the search scope by pressing `ctrl-r` to cycle through [filter modes](https://docs.atuin.sh/guide/advanced-usage/#filter-mode) — the full history, this machine, the current directory, the current repository, or the current shell session.
+While searching in the TUI, you can narrow the search scope by pressing `ctrl-r` to cycle through [filter modes](https://docs.atuin.sh/latest/guide/advanced-usage/#filter-mode) — the full history, this machine, the current directory, the current repository, or the current shell session.
 
-See the [advanced usage](https://docs.atuin.sh/guide/advanced-usage/index.md) page for more options.
+See the [advanced usage](https://docs.atuin.sh/latest/guide/advanced-usage/index.md) page for more options.
 
 ## Common config changes
 
-For a full set of config values, please see the [config reference page](https://docs.atuin.sh/configuration/config/index.md).
+For a full set of config values, please see the [config reference page](https://docs.atuin.sh/latest/configuration/config/index.md).
 
 The default configuration file is located at `~/.atuin/config.toml`.
 
@@ -37,7 +37,7 @@ If you don't like the up arrow opening Atuin, turn that binding off:
 atuin setup --only --no-up-arrow
 ```
 
-We've got a [full page dedicated to keybinding adjustments](https://docs.atuin.sh/configuration/key-binding/index.md). It covers a whole bunch of other options.
+We've got a [full page dedicated to keybinding adjustments](https://docs.atuin.sh/latest/configuration/key-binding/index.md). It covers a whole bunch of other options.
 
 ### Enter to run
 
@@ -73,4 +73,4 @@ If you use tmux, Atuin can open the search UI in a popup floating above your cur
 enabled = true
 ```
 
-See the [`tmux` config reference](https://docs.atuin.sh/configuration/config/#tmux) for sizing and requirements. If you use iTerm2's native tmux integration, keep the popup off — it can't display tmux popups.
+See the [`tmux` config reference](https://docs.atuin.sh/latest/configuration/config/#tmux) for sizing and requirements. If you use iTerm2's native tmux integration, keep the popup off — it can't display tmux popups.

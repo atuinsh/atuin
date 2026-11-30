@@ -78,16 +78,16 @@ Capture keeps the conversation (what you and the agent said) and its tool calls:
 
 When an agent edits a file, capture also keeps the diff the agent recorded for the edit (Claude Code, Codex, Copilot, Mistral Vibe, opencode and pi each keep one; for Grok Build, Atuin works it out from the file as the turn found it), so a resumed session shows its edits as the agent showed them, and `atuin threads show` prints them. A session continued in another agent keeps its diffs too, except in Hermes Agent and Kiro, which have nowhere to keep them. A diff names its file and the lines changed, with a few lines around them, not the whole file. Search covers the names of the files a session changed.
 
-Secrets Atuin recognises are replaced with `****`, in the conversation and the tool calls alike: the [same patterns](https://docs.atuin.sh/configuration/config/#secrets_filter) as for captured command output, and your own [`redact_patterns`](https://docs.atuin.sh/configuration/config/#redact_patterns). Images are left out, and the input or output of a single call is clipped to 64 KiB, keeping its start and its end. An edit's diff past 64 KiB keeps only the files it changed. Search covers a call's input, but not its output.
+Secrets Atuin recognises are replaced with `****`, in the conversation and the tool calls alike: the [same patterns](https://docs.atuin.sh/latest/configuration/config/#secrets_filter) as for captured command output, and your own [`redact_patterns`](https://docs.atuin.sh/latest/configuration/config/#redact_patterns). Images are left out, and the input or output of a single call is clipped to 64 KiB, keeping its start and its end. An edit's diff past 64 KiB keeps only the files it changed. Search covers a call's input, but not its output.
 
 The rules that keep things out of your history and your captured output apply to your agents' tool calls too:
 
-- A command [`history_filter`](https://docs.atuin.sh/configuration/config/#history_filter) excludes, or one [`secrets_filter`](https://docs.atuin.sh/configuration/config/#secrets_filter) recognises a credential in, is kept as the name of its tool only, without its input or output. Every call in a directory [`cwd_filter`](https://docs.atuin.sh/configuration/config/#cwd_filter) excludes is kept the same way.
-- A command whose output is never stored is kept without its output: one [`command_filter`](https://docs.atuin.sh/configuration/config/#command_filter) matches, one of Atuin's own credential commands (such as `atuin key` and `atuin login`), or another tool's that prints a credential, such as `gh auth token` or `kubectl get secret`.
-- A file holding credentials (`.env`, `~/.ssh/id_ed25519`, `~/.aws/credentials`, any of your [`sensitive_files`](https://docs.atuin.sh/configuration/config/#sensitive_files)) is never captured: a call that reads one, or a command naming one, is kept without its output, and a call that writes to one without what it wrote.
-- Codex runs its tools through a script, and each command and patch in the script is judged as above. A script Atuin can't read in full (one that builds a command or a file name as it runs) is kept as the name of its tool only. The commands it runs still reach your history, filtered, through [Codex's hooks](https://docs.atuin.sh/guide/agent-hooks/#codex).
+- A command [`history_filter`](https://docs.atuin.sh/latest/configuration/config/#history_filter) excludes, or one [`secrets_filter`](https://docs.atuin.sh/latest/configuration/config/#secrets_filter) recognises a credential in, is kept as the name of its tool only, without its input or output. Every call in a directory [`cwd_filter`](https://docs.atuin.sh/latest/configuration/config/#cwd_filter) excludes is kept the same way.
+- A command whose output is never stored is kept without its output: one [`command_filter`](https://docs.atuin.sh/latest/configuration/config/#command_filter) matches, one of Atuin's own credential commands (such as `atuin key` and `atuin login`), or another tool's that prints a credential, such as `gh auth token` or `kubectl get secret`.
+- A file holding credentials (`.env`, `~/.ssh/id_ed25519`, `~/.aws/credentials`, any of your [`sensitive_files`](https://docs.atuin.sh/latest/configuration/config/#sensitive_files)) is never captured: a call that reads one, or a command naming one, is kept without its output, and a call that writes to one without what it wrote.
+- Codex runs its tools through a script, and each command and patch in the script is judged as above. A script Atuin can't read in full (one that builds a command or a file name as it runs) is kept as the name of its tool only. The commands it runs still reach your history, filtered, through [Codex's hooks](https://docs.atuin.sh/latest/guide/agent-hooks/#codex).
 
-Text that can't be redacted quickly isn't kept. To keep more out, see [Keeping Secrets Out of Atuin](https://docs.atuin.sh/guide/excluding-commands/index.md).
+Text that can't be redacted quickly isn't kept. To keep more out, see [Keeping Secrets Out of Atuin](https://docs.atuin.sh/latest/guide/excluding-commands/index.md).
 
 Tool calls can be a lot of your codebase, not just your conversations. To keep only the name of each tool called (and whether the call failed), and no diffs, set `capture_tools = false` under `[threads]`:
 
@@ -112,7 +112,7 @@ atuin threads search "flaky test"
 
 ## Resuming
 
-`atuin resume` (or [a key bound to it](https://docs.atuin.sh/configuration/key-binding/#thread-resume-key)) opens a picker over your threads. It works like the history search: type to search, `Ctrl`+`O` inspects the selected thread, and `Esc` leaves. `atuin threads resume` is the same command, under its longer name.
+`atuin resume` (or [a key bound to it](https://docs.atuin.sh/latest/configuration/key-binding/#thread-resume-key)) opens a picker over your threads. It works like the history search: type to search, `Ctrl`+`O` inspects the selected thread, and `Esc` leaves. `atuin threads resume` is the same command, under its longer name.
 
 `Ctrl`+`T` opens `atuin resume` when `threads.enabled` is true. This key might replace your shell's built-in `transpose-chars` binding in emacs mode. To disable the keybinding, set `bind_ai_resume = false` in your config, or run `atuin setup --only --no-ai-resume`.
 

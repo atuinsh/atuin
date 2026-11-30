@@ -2,7 +2,7 @@
 
 ## `atuin history prune`
 
-This command deletes history entries matching the [`history_filter`](https://docs.atuin.sh/configuration/config/#history_filter) configuration parameter.
+This command deletes history entries matching the [`history_filter`](https://docs.atuin.sh/latest/configuration/config/#history_filter) configuration parameter.
 
 These may be commands that match the current `history_filter` configuration, but were saved to history before the filter excluded them.
 

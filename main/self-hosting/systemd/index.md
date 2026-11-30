@@ -2,7 +2,7 @@
 
 Note
 
-These instructions assume the `atuin-server` binary is on your `PATH`. Since v18.12.0, the server is distributed as a separate binary — install it from the [releases page](https://github.com/atuinsh/atuin/releases) (see [Server setup](https://docs.atuin.sh/self-hosting/server-setup/index.md) for the installer).
+These instructions assume the `atuin-server` binary is on your `PATH`. Since v18.12.0, the server is distributed as a separate binary — install it from the [releases page](https://github.com/atuinsh/atuin/releases) (see [Server setup](https://docs.atuin.sh/latest/self-hosting/server-setup/index.md) for the installer).
 
 First, create the service unit file [`atuin-server.service`](https://github.com/atuinsh/atuin/raw/main/systemd/atuin-server.service) at `/etc/systemd/system/atuin-server.service` with contents like this:
 

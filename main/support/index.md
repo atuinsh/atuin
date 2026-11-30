@@ -37,12 +37,12 @@ Atuin runs on a range of operating systems and CPU architectures. The matrix bel
 
 ## Terminals
 
-Some key bindings depend on the terminal, not the shell. Terminals that implement the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) can report modifier keys, function keys (`Fn1`–`Fn24`), media keys, and the super (Command) modifier to Atuin. Terminals without it — including the default macOS Terminal — are limited to basic key combinations. For details, see [Advanced key binding](https://docs.atuin.sh/configuration/advanced-key-binding/index.md).
+Some key bindings depend on the terminal, not the shell. Terminals that implement the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) can report modifier keys, function keys (`Fn1`–`Fn24`), media keys, and the super (Command) modifier to Atuin. Terminals without it — including the default macOS Terminal — are limited to basic key combinations. For details, see [Advanced key binding](https://docs.atuin.sh/latest/configuration/advanced-key-binding/index.md).
 
 ## AI agents
 
-Atuin records commands run by AI coding agents through their hook systems. See [AI agent hooks](https://docs.atuin.sh/guide/agent-hooks/index.md) for setup. The supported agents are *Claude Code*, *Codex*, *Copilot*, *Grok Build*, *Hermes Agent*, *Kiro*, *opencode*, *pi* and *omp*. For *Amp*, Atuin captures Amp's sessions as [threads](https://docs.atuin.sh/ai/threads/#amp) only.
+Atuin records commands run by AI coding agents through their hook systems. See [AI agent hooks](https://docs.atuin.sh/latest/guide/agent-hooks/index.md) for setup. The supported agents are *Claude Code*, *Codex*, *Copilot*, *Grok Build*, *Hermes Agent*, *Kiro*, *opencode*, *pi* and *omp*. For *Amp*, Atuin captures Amp's sessions as [threads](https://docs.atuin.sh/latest/ai/threads/#amp) only.
 
 ## Getting help
 
-If something isn't working, [`atuin doctor`](https://docs.atuin.sh/reference/doctor/index.md) collects the details we'll ask for. Then open a topic on the [forum](https://forum.atuin.sh), join our [Discord](https://discord.gg/Fq8bJSKPHh), or file an [issue](https://github.com/atuinsh/atuin/issues).
+If something isn't working, [`atuin doctor`](https://docs.atuin.sh/latest/reference/doctor/index.md) collects the details we'll ask for. Then open a topic on the [forum](https://forum.atuin.sh), join our [Discord](https://discord.gg/Fq8bJSKPHh), or file an [issue](https://github.com/atuinsh/atuin/issues).

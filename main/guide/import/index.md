@@ -19,6 +19,6 @@ atuin import bash
 atuin import zsh # etc
 ```
 
-Other sources need `atuin import <source>`. For example, run `atuin import nu` for Nushell, or `atuin import zsh-hist-db` for a zsh-histdb database. See the [import reference](https://docs.atuin.sh/reference/import/index.md) for every source.
+Other sources need `atuin import <source>`. For example, run `atuin import nu` for Nushell, or `atuin import zsh-hist-db` for a zsh-histdb database. See the [import reference](https://docs.atuin.sh/latest/reference/import/index.md) for every source.
 
 Your old shell history file will continue to be updated, regardless of Atuin usage.

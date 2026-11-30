@@ -28,9 +28,9 @@ curl --proto '=https' --tlsv1.2 -LsSf https://setup.atuin.sh | sh -s -- --no-up-
 
 Run `atuin setup --help` for every option. You can run `atuin setup` again at any time to change what it set up.
 
-If you skipped sync during setup, sign in to Atuin Cloud later with `atuin setup --sync cloud`. See [Setting up sync](https://docs.atuin.sh/guide/sync/index.md) for the details, including how to use your own server.
+If you skipped sync during setup, sign in to Atuin Cloud later with `atuin setup --sync cloud`. See [Setting up sync](https://docs.atuin.sh/latest/guide/sync/index.md) for the details, including how to use your own server.
 
-[**Basic usage** - Move on to the next step, or read on to manually install Atuin instead.](https://docs.atuin.sh/guide/basic-usage/index.md)
+[**Basic usage** - Move on to the next step, or read on to manually install Atuin instead.](https://docs.atuin.sh/latest/guide/basic-usage/index.md)
 
 ### On Windows
 
@@ -54,11 +54,11 @@ By default, WinGet installs Atuin for your user only, which doesn't need adminis
 winget install -e Atuinsh.Atuin --scope machine
 ```
 
-You may also want to try the `default-powershell` [theme](https://docs.atuin.sh/guide/theming/index.md), which uses the default PowerShell syntax colors.
+You may also want to try the `default-powershell` [theme](https://docs.atuin.sh/latest/guide/theming/index.md), which uses the default PowerShell syntax colors.
 
 If you skipped sync during setup, sign in to Atuin Cloud later with `atuin setup --sync cloud`.
 
-[**Basic usage** - Move on to the next step.](https://docs.atuin.sh/guide/basic-usage/index.md)
+[**Basic usage** - Move on to the next step.](https://docs.atuin.sh/latest/guide/basic-usage/index.md)
 
 ## Manual installation
 
@@ -287,4 +287,4 @@ If you used a package manager to install Atuin, then you should also use your pa
 
 ## Uninstall
 
-If you'd like to uninstall Atuin, please check out [the uninstall page](https://docs.atuin.sh/uninstall/index.md).
+If you'd like to uninstall Atuin, please check out [the uninstall page](https://docs.atuin.sh/latest/uninstall/index.md).

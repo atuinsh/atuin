@@ -16,7 +16,7 @@ To use a self hosted server with Atuin, point Atuin at your server:
 atuin setup --only --sync https://your.server
 ```
 
-Setup sets `sync_address` in the config file at `~/.atuin/config.toml`. If this machine is logged in to another server, setup logs it out. See the [config](https://docs.atuin.sh/configuration/config/#sync_address) page for more details on `sync_address`.
+Setup sets `sync_address` in the config file at `~/.atuin/config.toml`. If this machine is logged in to another server, setup logs it out. See the [config](https://docs.atuin.sh/latest/configuration/config/#sync_address) page for more details on `sync_address`.
 
 Alternatively you can set the environment variable `ATUIN_SYNC_ADDRESS` to the correct host, for example `ATUIN_SYNC_ADDRESS=https://api.atuin.sh`.
 
@@ -30,4 +30,4 @@ atuin register -u <USERNAME> -e <EMAIL>
 atuin login -u <USERNAME>
 ```
 
-Both commands ask for your password. `atuin login` also asks for your encryption key, which `atuin key` prints on a machine that's already logged in. See [`atuin account`](https://docs.atuin.sh/reference/account/index.md) for every flag.
+Both commands ask for your password. `atuin login` also asks for your encryption key, which `atuin key` prints on a machine that's already logged in. See [`atuin account`](https://docs.atuin.sh/latest/reference/account/index.md) for every flag.

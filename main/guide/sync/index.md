@@ -4,7 +4,7 @@ At this point, you have Atuin storing and searching your shell history! To sync 
 
 `atuin setup` offers to sign you in to Atuin Cloud when it sets Atuin up. If you skipped sync and don't have an account yet, please [register](#register). If you have already registered, proceed to [login](#login).
 
-**Note:** To use a [self hosted server](https://docs.atuin.sh/self-hosting/server-setup/index.md), first set your `sync_address` with setup:
+**Note:** To use a [self hosted server](https://docs.atuin.sh/latest/self-hosting/server-setup/index.md), first set your `sync_address` with setup:
 
 ```
 atuin setup --only --sync https://your.server
@@ -40,7 +40,7 @@ If you lose your key, we can do nothing to help you. We recommend you store this
 
 ## First sync
 
-By default, Atuin will sync your history once per hour. This can be [configured](https://docs.atuin.sh/configuration/config/#sync_frequency).
+By default, Atuin will sync your history once per hour. This can be [configured](https://docs.atuin.sh/latest/configuration/config/#sync_frequency).
 
 To run a sync manually, please run
 

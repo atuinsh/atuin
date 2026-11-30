@@ -1,8 +1,8 @@
 # MCP Server
 
-Atuin ships with a built-in [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server, giving AI agents like Claude Code, Codex, Hermes Agent, Kiro CLI, Mistral Vibe, opencode, pi and Cursor access to your shell history. Your agent can look up commands you've run before, check whether they succeeded, and — with [output capture](https://docs.atuin.sh/guide/output-capture/index.md) set up — read what they printed, or search that output for something it remembers seeing.
+Atuin ships with a built-in [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server, giving AI agents like Claude Code, Codex, Hermes Agent, Kiro CLI, Mistral Vibe, opencode, pi and Cursor access to your shell history. Your agent can look up commands you've run before, check whether they succeeded, and — with [output capture](https://docs.atuin.sh/latest/guide/output-capture/index.md) set up — read what they printed, or search that output for something it remembers seeing.
 
-The server exposes history search, command output and output search, and search over your agent [threads](https://docs.atuin.sh/ai/threads/index.md). All tools are read-only: nothing can modify or delete your history, and all data stays on your machine.
+The server exposes history search, command output and output search, and search over your agent [threads](https://docs.atuin.sh/latest/ai/threads/index.md). All tools are read-only: nothing can modify or delete your history, and all data stays on your machine.
 
 ## Quick start
 
@@ -16,7 +16,7 @@ This registers the MCP server with every coding agent that setup finds on this m
 
 Then restart the agents you connected. They can now search your shell history.
 
-To let them read and search what your commands printed, and your past [threads](https://docs.atuin.sh/ai/threads/index.md) with other agents, turn those on too, along with the [daemon](https://docs.atuin.sh/reference/daemon/index.md) they need:
+To let them read and search what your commands printed, and your past [threads](https://docs.atuin.sh/latest/ai/threads/index.md) with other agents, turn those on too, along with the [daemon](https://docs.atuin.sh/latest/reference/daemon/index.md) they need:
 
 ```
 atuin setup --only --output-capture --threads --daemon
@@ -142,9 +142,9 @@ Searches your shell history. Commands containing every search term come first, a
 
 Searches can be narrowed down in a few ways:
 
-- **Filter mode**: the same scopes as [interactive search](https://docs.atuin.sh/guide/advanced-usage/index.md) — `global` (the default), `host`, `directory`, `workspace`, or `session`. The `directory` and `workspace` scopes are relative to the directory your MCP client launched the server in, which for most editors is your project directory.
+- **Filter mode**: the same scopes as [interactive search](https://docs.atuin.sh/latest/guide/advanced-usage/index.md) — `global` (the default), `host`, `directory`, `workspace`, or `session`. The `directory` and `workspace` scopes are relative to the directory your MCP client launched the server in, which for most editors is your project directory.
 - **Failed commands only**: return only commands that exited with a non-zero exit code.
-- **Author**: filter to commands you ran yourself, commands run by AI agents, or commands run by one specific agent. See [AI Agent Hooks](https://docs.atuin.sh/guide/agent-hooks/index.md) for how Atuin records agent-run commands.
+- **Author**: filter to commands you ran yourself, commands run by AI agents, or commands run by one specific agent. See [AI Agent Hooks](https://docs.atuin.sh/latest/guide/agent-hooks/index.md) for how Atuin records agent-run commands.
 
 History search reads the Atuin database directly, so it works without any extra setup.
 
@@ -152,7 +152,7 @@ History search reads the Atuin database directly, so it works without any extra 
 
 Fetches the captured terminal output of a previous command, identified by a history ID from `atuin_history` results. The agent can fetch specific line ranges, so it doesn't need to read a huge log to find the error at the end.
 
-Output capture requires the [daemon](https://docs.atuin.sh/reference/daemon/index.md) and [pty-proxy](https://docs.atuin.sh/reference/pty-proxy/index.md) to be running — see [Capturing Command Output](https://docs.atuin.sh/guide/output-capture/index.md) for setup. Without them, the tool responds with an error explaining that no output is available.
+Output capture requires the [daemon](https://docs.atuin.sh/latest/reference/daemon/index.md) and [pty-proxy](https://docs.atuin.sh/latest/reference/pty-proxy/index.md) to be running — see [Capturing Command Output](https://docs.atuin.sh/latest/guide/output-capture/index.md) for setup. Without them, the tool responds with an error explaining that no output is available.
 
 ### `atuin_output_search`
 
@@ -164,7 +164,7 @@ Like `atuin_output`, this needs output capture set up and the daemon running.
 
 ### `atuin_threads_search`, `atuin_threads_list` and `atuin_threads_read`
 
-Search, list and read your [threads](https://docs.atuin.sh/ai/threads/index.md): the sessions of your coding agents (Claude Code, Codex, Copilot, Hermes Agent, Kiro CLI, Mistral Vibe, opencode and pi) that Atuin has captured. An agent can pick up where another left off, or check what was decided last time, without you explaining it again.
+Search, list and read your [threads](https://docs.atuin.sh/latest/ai/threads/index.md): the sessions of your coding agents (Claude Code, Codex, Copilot, Hermes Agent, Kiro CLI, Mistral Vibe, opencode and pi) that Atuin has captured. An agent can pick up where another left off, or check what was decided last time, without you explaining it again.
 
 These need thread capture, which `atuin setup --only --threads --daemon` turns on.
 

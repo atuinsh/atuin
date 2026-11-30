@@ -1,6 +1,6 @@
 # Keeping Secrets Out of Atuin
 
-Atuin records your commands, and can also record [what they print](https://docs.atuin.sh/guide/output-capture/index.md) and your AI agents' sessions as [threads](https://docs.atuin.sh/ai/threads/index.md). This page covers how to keep secrets, and anything else you don't want stored, out of all three.
+Atuin records your commands, and can also record [what they print](https://docs.atuin.sh/latest/guide/output-capture/index.md) and your AI agents' sessions as [threads](https://docs.atuin.sh/latest/ai/threads/index.md). This page covers how to keep secrets, and anything else you don't want stored, out of all three.
 
 | You want to keep out                       | Use                                                    |
 | ------------------------------------------ | ------------------------------------------------------ |
@@ -25,11 +25,11 @@ Most shells support "ignorespace": a command typed with a leading space isn't sa
 
 Bash with bash-preexec
 
-When using bash-preexec (not ble.sh), there's a known issue where ignorespace isn't fully honored. The command won't appear in Atuin, but may still appear in your bash history. See [installation](https://docs.atuin.sh/guide/installation/index.md) for details.
+When using bash-preexec (not ble.sh), there's a known issue where ignorespace isn't fully honored. The command won't appear in Atuin, but may still appear in your bash history. See [installation](https://docs.atuin.sh/latest/guide/installation/index.md) for details.
 
 ## Commands: `history_filter`
 
-[`history_filter`](https://docs.atuin.sh/configuration/config/#history_filter) keeps any command matching a regular expression out of your history:
+[`history_filter`](https://docs.atuin.sh/latest/configuration/config/#history_filter) keeps any command matching a regular expression out of your history:
 
 ```
 history_filter = [
@@ -45,7 +45,7 @@ A filtered command's output isn't captured. When an AI agent runs a matching com
 
 ## A directory: `cwd_filter`
 
-[`cwd_filter`](https://docs.atuin.sh/configuration/config/#cwd_filter) keeps out every command run from a matching directory:
+[`cwd_filter`](https://docs.atuin.sh/latest/configuration/config/#cwd_filter) keeps out every command run from a matching directory:
 
 ```
 cwd_filter = [
@@ -61,7 +61,7 @@ Nothing run there has its output captured. An AI agent working in a matching dir
 
 ## A command's output: `command_filter`
 
-To keep a command in your history but never store what it prints, use [`command_filter`](https://docs.atuin.sh/configuration/config/#command_filter) in `[output]`:
+To keep a command in your history but never store what it prints, use [`command_filter`](https://docs.atuin.sh/latest/configuration/config/#command_filter) in `[output]`:
 
 ```
 [output]
@@ -77,7 +77,7 @@ The filter applies to your AI agents' commands too, even if you don't capture yo
 
 ## A file's contents: `sensitive_files`
 
-Some files hold nothing but credentials: `.env` files, SSH keys, cloud logins. Atuin knows the common ones (see [`sensitive_files`](https://docs.atuin.sh/configuration/config/#sensitive_files) for the list) and keeps their contents out:
+Some files hold nothing but credentials: `.env` files, SSH keys, cloud logins. Atuin knows the common ones (see [`sensitive_files`](https://docs.atuin.sh/latest/configuration/config/#sensitive_files) for the list) and keeps their contents out:
 
 - the output of a command that names one, such as `cat .env` or `cat ~/.aws/credentials`
 - what an AI agent reads from one
@@ -110,7 +110,7 @@ Redaction replaces the value and keeps the text around it. To keep a whole comma
 
 ## AI agents' tool calls: `capture_tools`
 
-When Atuin [captures your AI agents' sessions as threads](https://docs.atuin.sh/ai/threads/index.md), it keeps their tool calls with what each was given and what it returned, after applying everything on this page. To keep only the name of each tool the agent called, turn that off:
+When Atuin [captures your AI agents' sessions as threads](https://docs.atuin.sh/latest/ai/threads/index.md), it keeps their tool calls with what each was given and what it returned, after applying everything on this page. To keep only the name of each tool the agent called, turn that off:
 
 ```
 [threads]
@@ -128,19 +128,19 @@ if [[ -z "${MY_TOOL_SESSION}" ]]; then
 fi
 ```
 
-Then configure the tool to set `MY_TOOL_SESSION=1` when it spawns a shell. See the [`atuin init` reference](https://docs.atuin.sh/reference/init/index.md) for the other ways to change what the plugin sets up.
+Then configure the tool to set `MY_TOOL_SESSION=1` when it spawns a shell. See the [`atuin init` reference](https://docs.atuin.sh/latest/reference/init/index.md) for the other ways to change what the plugin sets up.
 
 Commands from AI agents
 
-You don't need to exclude AI agent commands to keep them out of your way. Atuin tags them with the agent that ran them and hides them from interactive search by default; see [AI Agent Hooks](https://docs.atuin.sh/guide/agent-hooks/index.md).
+You don't need to exclude AI agent commands to keep them out of your way. Atuin tags them with the agent that ran them and hides them from interactive search by default; see [AI Agent Hooks](https://docs.atuin.sh/latest/guide/agent-hooks/index.md).
 
 ## What's kept out by default
 
 Without any of the settings above, Atuin:
 
-- **doesn't record commands containing a credential** it recognises, such as AWS, GitHub, OpenAI or Anthropic keys, while [`secrets_filter`](https://docs.atuin.sh/configuration/config/#secrets_filter) is on (the default). It also leaves those commands out of threads.
+- **doesn't record commands containing a credential** it recognises, such as AWS, GitHub, OpenAI or Anthropic keys, while [`secrets_filter`](https://docs.atuin.sh/latest/configuration/config/#secrets_filter) is on (the default). It also leaves those commands out of threads.
 - **redacts credentials in captured output and threads**, replacing them with `****`: the same formats, plus private keys, passwords in connection strings, and values assigned to names like `DB_PASSWORD` or `api_key`.
-- **never stores the output of commands that print a credential**: Atuin's own `atuin key` and `atuin login`, and others such as `gh auth token`, `aws configure get`, `kubectl get secret` and `printenv`. See [`command_filter`](https://docs.atuin.sh/configuration/config/#command_filter) for the list.
+- **never stores the output of commands that print a credential**: Atuin's own `atuin key` and `atuin login`, and others such as `gh auth token`, `aws configure get`, `kubectl get secret` and `printenv`. See [`command_filter`](https://docs.atuin.sh/latest/configuration/config/#command_filter) for the list.
 - **keeps the contents of credential files out**, as described under [`sensitive_files`](#a-files-contents-sensitive_files).
 - **doesn't store output it can't redact quickly**, rather than slow your shell down.
 
@@ -148,7 +148,7 @@ Recognising credentials is best-effort: it only knows common formats. For anythi
 
 ## Cleaning up what you already recorded
 
-Filters only apply going forward. To remove history entries recorded *before* you added a filter, run [`atuin history prune`](https://docs.atuin.sh/reference/prune/index.md):
+Filters only apply going forward. To remove history entries recorded *before* you added a filter, run [`atuin history prune`](https://docs.atuin.sh/latest/reference/prune/index.md):
 
 ```
 # See what would be removed
@@ -158,6 +158,6 @@ atuin history prune --dry-run
 atuin history prune
 ```
 
-This deletes existing entries matching your current `history_filter` and `cwd_filter`. For deleting entries that don't match a filter, see [Deleting History](https://docs.atuin.sh/guide/delete-history/index.md).
+This deletes existing entries matching your current `history_filter` and `cwd_filter`. For deleting entries that don't match a filter, see [Deleting History](https://docs.atuin.sh/latest/guide/delete-history/index.md).
 
 Threads and captured output already stored keep what they had. Changes to these settings apply to threads once the daemon restarts.
