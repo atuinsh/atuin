@@ -65,6 +65,7 @@ tonic-prost = { workspace = true }
 tower = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 zstd = { workspace = true, optional = true }
 

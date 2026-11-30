@@ -395,6 +395,7 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "unicode-width 0.2.2",
+ "url",
  "uuid",
  "xxhash-rust",
 ]
@@ -490,6 +491,7 @@ dependencies = [
  "dirs 6.0.0",
  "easy-cast",
  "enum_dispatch",
+ "flate2",
  "flume",
  "fs-err",
  "futures",
@@ -617,6 +619,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "zstd",
 ]

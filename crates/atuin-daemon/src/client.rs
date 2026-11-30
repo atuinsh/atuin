@@ -49,6 +49,10 @@ mod desktop_capture;
 pub use desktop_capture::{
     DesktopCaptureClient, MAX_SNIPPET_CHARS, SnapshotChoice, SnapshotsBudget, Tallied,
 };
+#[cfg(feature = "ai")]
+mod threads;
+#[cfg(feature = "ai")]
+pub use threads::ThreadsClient;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FromSettingsError {

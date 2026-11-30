@@ -51,7 +51,7 @@ mod sync;
 // Re-export core daemon types for convenience
 // Re-export client helpers
 #[cfg(feature = "ai")]
-pub use client::AiClient;
+pub use client::{AiClient, ThreadsClient};
 pub use client::{DaemonStatusError, HistoryClient};
 #[cfg(feature = "desktop-capture")]
 pub use client::{
@@ -261,17 +261,22 @@ pub async fn boot(
     });
 
     // Start the gRPC server in the background
-    server::run_grpc_server(
-        listener,
-        history_service,
-        search_service.build(handle.clone()),
+    let services = server::Services {
+        history: history_service,
+        search: search_service.build(handle.clone()),
         #[cfg(feature = "ai")]
-        ai_session_service,
-        UserIoServer::new(userio),
+        ai_session: ai_session_service,
+        userio: UserIoServer::new(userio),
         #[cfg(feature = "desktop-capture")]
-        DesktopCaptureServer::new(grpc::DesktopCaptureService::new(Arc::clone(&desktop_capture))),
-        handle,
-    )?;
+        desktop_capture: DesktopCaptureServer::new(grpc::DesktopCaptureService::new(Arc::clone(
+            &desktop_capture,
+        ))),
+        #[cfg(feature = "octavo")]
+        octavo: grpc::octavo::pb::threads_server::ThreadsServer::new(grpc::OctavoService::new(
+            octavo,
+        )),
+    };
+    server::run_grpc_server(listener, services, handle)?;
 
     // Run the daemon event loop
     daemon.run_event_loop().await?;

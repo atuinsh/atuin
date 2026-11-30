@@ -40,6 +40,8 @@ pub mod common;
 #[cfg(feature = "desktop-capture")]
 pub mod desktop_capture;
 pub mod history;
+#[cfg(feature = "ai")]
+pub mod octavo;
 pub mod request;
 pub mod userio;
 pub mod versioning;
@@ -49,4 +51,6 @@ pub use ai::session::Service as AiSessionService;
 #[cfg(feature = "desktop-capture")]
 pub use desktop_capture::Service as DesktopCaptureService;
 pub use history::Service as HistoryService;
+#[cfg(feature = "octavo")]
+pub use octavo::Service as OctavoService;
 pub use userio::Service as UserIoService;
