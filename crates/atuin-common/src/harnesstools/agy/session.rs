@@ -13,7 +13,9 @@
 //! - `GENERIC`: a tool's output. The steps after a reply answer its calls in order, one step per
 //!   call. No step names a call, so the reader names each call by its step and position
 //!   (`<step>:<n>`), and each output by the call it answers. The timing lines the CLI puts at the
-//!   top of an output (`Created At:`, `Completed At:`) are left out.
+//!   top of an output (`Created At:`, `Completed At:`) are left out. A step is `DONE` however its
+//!   tool fared, so an output is an error when its step isn't `DONE`, or when it is a command's
+//!   that exited with a code other than 0 (`Command exited with code 1.`).
 //! - `SYSTEM_MESSAGE`: context given to the model, such as a hook's output or a notice from the
 //!   CLI, read as a system row.
 //!
@@ -26,7 +28,15 @@
 //! was found after. Its id is made of the two, so a read started over names the
 //! conversation under the same row. The CLI writes the summary only once a turn ends, so a reader
 //! that follows the transcript also checks the summary every `SUMMARY_POLL` while it lacks the
-//! directory, or the title for a while after the last line.
+//! directory, or the title for a while after the last line. A read resumed past a checkpoint
+//! names the conversation at once, with the line the checkpoint was taken after.
+//!
+//! **Rows wait for the directory.** Capture leaves out the tool calls of a conversation in a
+//! directory history ignores (`cwd_filter`), which it can only tell from the directory. So a
+//! reader that follows the transcript holds its rows back while the summary names no directory,
+//! and lets them go, with the directory, once it does. A conversation whose summary still names
+//! none `SUMMARY_WAIT` after its last line lets them go without one. A read of the transcript as
+//! it stands, such as an import, holds nothing.
 //!
 //! **Ids and links.** A row's id is its `step_index`, unique within the transcript and kept when
 //! the conversation is resumed. Steps name no parent, so the reader names each row's parent
@@ -57,7 +67,7 @@ use crate::harnesstools::session::{
     Checkpoint, Listener, Message, MessageError, Observable, RuntimeError, Session, SessionId,
     Sessions, WatchError, checkpoint_offset, modified_after, scan_sessions,
 };
-use crate::io::{FollowLines, PathLineReader, PooledReadLines};
+use crate::io::{FollowLines, Line, PathLineReader, PooledReadLines};
 use crate::json::jsonl::JsonlExt;
 use crate::path::{AbsPathBuf, PathBufExt as _};
 use crate::sync::BlockingPool;
@@ -73,9 +83,10 @@ const LOGS_DIR: [&str; 2] = [".system_generated", "logs"];
 /// waits for it (see the module docs).
 const SUMMARY_POLL: Duration = Duration::from_secs(2);
 
-/// How long after a followed transcript's last line the reader goes on looking for a title. The
-/// CLI titles an interactive conversation as its first turn ends, and a print-mode one never.
-const TITLE_WAIT: Duration = Duration::from_secs(120);
+/// How long after a followed transcript's last line the reader goes on waiting for the summary: for
+/// a title, which the CLI gives an interactive conversation as its first turn ends and a
+/// print-mode one never; and for a directory, before the rows it held go on without one.
+const SUMMARY_WAIT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, TypedBuilder)]
 pub struct AgySessions {
@@ -284,6 +295,27 @@ impl AgySession {
             // The summary first: every row carries the directory it names.
             let mut renamed = summary.refresh().await;
             let following = self.changes.is_some();
+            // The checkpoint and time of the last line read, which a context row goes with: for a
+            // read resumed past a checkpoint, the line the checkpoint was taken after.
+            let mut last: Option<(Checkpoint, Option<Timestamp>)> = None;
+            if start > 0 {
+                let path = self.path.clone();
+                let before = pool
+                    .run(move || std::fs::File::open(path).and_then(|file| Line::ending_at(&file, start)))
+                    .await;
+                if let Ok(Ok(Some(line))) = before {
+                    let at = Step::decode(&line.bytes).ok().and_then(|step| step.timestamp());
+                    last = Some((Checkpoint::after(&line).started_over(over), at));
+                }
+            }
+            // A resumed read whose summary is there names the conversation at once, rather than
+            // with the next line, which may never come.
+            if let Some((checkpoint, at)) = last
+                && std::mem::take(&mut renamed)
+                && let Some(row) = context_row(summary.current(), at)
+            {
+                yield Ok((checkpoint, row));
+            }
             let lines = FollowLines::new(PooledReadLines::new(
                 PathLineReader::at(&self.path, start),
                 self.pool.clone(),
@@ -297,14 +329,15 @@ impl AgySession {
             let mut poll = tokio::time::interval(SUMMARY_POLL);
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut generation = None;
-            // The checkpoint and time of the last line read, which a context row goes with.
-            let mut last: Option<(Checkpoint, Option<Timestamp>)> = None;
             let mut last_read = tokio::time::Instant::now();
+            // The rows of a followed transcript read while its directory is unknown (see the
+            // module docs), each with its checkpoint.
+            let mut held: Vec<(Checkpoint, AgyMessage)> = Vec::new();
             loop {
                 let waiting = following
                     && last.is_some()
                     && (summary.current().cwd.is_none()
-                        || (summary.current().title.is_none() && last_read.elapsed() < TITLE_WAIT));
+                        || (summary.current().title.is_none() && last_read.elapsed() < SUMMARY_WAIT));
                 tokio::select! {
                     biased;
                     item = steps.next() => {
@@ -320,27 +353,45 @@ impl AgySession {
                         // counts, and the conversation is named again.
                         if generation.replace(line.generation).is_some_and(|seen| seen != line.generation) {
                             reading = Reading::default();
+                            held.clear();
                             renamed = true;
                         }
                         let checkpoint = Checkpoint::after(&line).started_over(over);
                         renamed |= summary.refresh().await;
+                        for released in release(&mut held, summary.current(), false) {
+                            yield Ok(released);
+                        }
                         let at = step.timestamp();
                         if let Some(message) = reading.absorb(&step, &self.id, summary.current()) {
-                            yield Ok((checkpoint, message));
+                            if following && summary.current().cwd.is_none() {
+                                held.push((checkpoint, message));
+                            } else {
+                                yield Ok((checkpoint, message));
+                            }
                         }
                         last = Some((checkpoint, at));
                         last_read = tokio::time::Instant::now();
                         // The context after the line's own row, so a crash between the two loses
-                        // only the context row, which the next read names again.
-                        if std::mem::take(&mut renamed)
+                        // only the context row, which the next read names again. Not past a held
+                        // row: its checkpoint would skip that row.
+                        if held.is_empty()
+                            && std::mem::take(&mut renamed)
                             && let Some(row) = context_row(summary.current(), at)
                         {
                             yield Ok((checkpoint, row));
                         }
                     }
                     _ = poll.tick(), if waiting => {
-                        if summary.refresh().await
+                        renamed |= summary.refresh().await;
+                        // Gone quiet with no directory: the summary isn't coming, so the rows go
+                        // on without one.
+                        let quiet = last_read.elapsed() >= SUMMARY_WAIT;
+                        for released in release(&mut held, summary.current(), quiet) {
+                            yield Ok(released);
+                        }
+                        if held.is_empty()
                             && let Some((checkpoint, at)) = last
+                            && std::mem::take(&mut renamed)
                             && let Some(row) = context_row(summary.current(), at)
                         {
                             yield Ok((checkpoint, row));
@@ -348,8 +399,28 @@ impl AgySession {
                     }
                 }
             }
+            for released in release(&mut held, summary.current(), true) {
+                yield Ok(released);
+            }
         }
     }
+}
+
+/// The rows `held` while the conversation's directory was unknown, stamped with the directory
+/// `summary` names now: all of them once it names one, or when `anyway`; else none.
+fn release(
+    held: &mut Vec<(Checkpoint, AgyMessage)>,
+    summary: &Summary,
+    anyway: bool,
+) -> Vec<(Checkpoint, AgyMessage)> {
+    if summary.cwd.is_none() && !anyway {
+        return Vec::new();
+    }
+    let mut released = std::mem::take(held);
+    for (_, message) in &mut released {
+        message.cwd.clone_from(&summary.cwd);
+    }
+    released
 }
 
 impl Session for AgySession {
@@ -466,6 +537,17 @@ fn tool_output(content: &str) -> &str {
     rest
 }
 
+/// Whether a tool's output is that of a command that exited with a code other than 0: the CLI
+/// opens a `run_command` output with `Command exited with code <n>.`, and marks its step `DONE`
+/// whatever the code.
+fn command_failed(output: &str) -> bool {
+    output
+        .strip_prefix("Command exited with code ")
+        .and_then(|rest| rest.split_once('.'))
+        .and_then(|(code, _)| code.parse::<i64>().ok())
+        .is_some_and(|code| code != 0)
+}
+
 /// The context a `SYSTEM_MESSAGE` step gave the model: the text inside its `<SYSTEM_MESSAGE>`
 /// block, or the whole content when it has none. The CLI names the tag in its preamble too, so
 /// the block is the last opening tag's.
@@ -542,10 +624,11 @@ impl Reading {
             "GENERIC" => {
                 let call =
                     self.pending.pop_front().unwrap_or_else(|| ToolCallId::from(index.to_string()));
+                let output = tool_output(text);
                 let result = ToolResult {
                     call,
-                    output: serde_json::Value::String(tool_output(text).to_owned()),
-                    error: !step.done(),
+                    output: serde_json::Value::String(output.to_owned()),
+                    error: !step.done() || command_failed(output),
                 };
                 (Role::Tool, vec![Content::ToolResult(result)])
             }

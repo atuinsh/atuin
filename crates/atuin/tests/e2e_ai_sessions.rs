@@ -486,20 +486,19 @@ fn a_hermes_profile_session_resumes_in_its_profile(project: TempDir) {
 }
 
 /// Antigravity CLI names a conversation's directory only in its summary, which it writes once the
-/// first turn ends: a conversation captured before that takes its directory and title from the
-/// summary as it appears, with no line after it.
+/// first turn ends: the daemon holds the turn until then, and captures it with the directory and
+/// title the summary names, with no line after it.
 #[rstest]
-fn an_agy_conversation_takes_its_directory_from_the_summary_written_after_it(
-    machine: Machine,
-    project: TempDir,
-) {
+fn an_agy_conversation_waits_for_the_summary_written_after_it(machine: Machine, project: TempDir) {
     let turns = [Turn::new()];
     let transcript = Transcript::agy_unsummarized(machine.home(), &turns);
-    machine.wait_until_said(&transcript.id, &said(&turns));
-    assert_eq!(machine.session(&transcript.id).unwrap()["cwd"], serde_json::Value::Null);
+    // Longer than the daemon takes to see a new transcript.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(machine.session(&transcript.id), None, "captured before its directory was known");
 
     transcript.agy_summarize(project.path());
-    ai::wait_for("the conversation's directory", || {
+    machine.wait_until_said(&transcript.id, &said(&turns));
+    ai::wait_for("the conversation's title", || {
         let session = machine.session(&transcript.id).unwrap();
         if session["cwd"] == project.path().to_str().unwrap() && session["title"].is_string() {
             Ok(())
@@ -507,6 +506,30 @@ fn an_agy_conversation_takes_its_directory_from_the_summary_written_after_it(
             Err(format!("it is listed as {session}"))
         }
     });
+}
+
+/// An Antigravity conversation in a directory history ignores (`cwd_filter`) keeps none of its
+/// tool calls' input or output, though the CLI names the directory only after the turn that made
+/// them.
+#[rstest]
+fn an_agy_conversation_in_an_ignored_directory_keeps_no_tool_payloads(project: TempDir) {
+    let top = format!("cwd_filter = [\"^{}\"]\n", project.path().display());
+    let mut machine = Machine::with_config(&top, "enabled = true\ncapture_tools = true\n");
+    machine.start_daemon();
+    let turns = [Turn::new()];
+    let transcript = Transcript::agy_unsummarized(machine.home(), &turns);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    transcript.agy_summarize(project.path());
+    machine.wait_until_said(&transcript.id, &said(&turns));
+
+    let show = machine.show(&transcript.id);
+    let calls = ai::calls_in(&show);
+    assert_eq!(calls.len(), 1, "{calls:#?}");
+    assert_eq!((calls[0].input.as_str(), calls[0].output.as_str()), ("", ""), "{calls:#?}");
+    let shown = show.to_string();
+    for kept_out in [&turns[0].command, &turns[0].output] {
+        assert!(!shown.contains(last_word(kept_out)), "{kept_out:?} was captured: {shown}");
+    }
 }
 
 /// Atuin only reads Antigravity conversations: one captured on another machine is listed here,

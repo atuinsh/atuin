@@ -4,7 +4,7 @@ use futures::TryStreamExt;
 use rstest::rstest;
 
 use super::*;
-use crate::harnesstools::agy::summary::tests::home_with_summaries;
+use crate::harnesstools::agy::summary::tests::{home_with_summaries, write_summaries};
 
 /// Three turns of an interactive conversation (Antigravity CLI 1.5.20), resumed once, with the
 /// context two hooks and the CLI gave the model.
@@ -169,6 +169,7 @@ async fn outputs_answer_the_calls_in_order() {
         .unwrap();
     assert_eq!(failed.call.as_ref(), "7:0");
     assert!(failed.output_text().unwrap().starts_with("Command exited with code 1."));
+    assert!(failed.error, "a command that exited 1 failed");
 }
 
 /// Each row names the row before it; the first names none.
@@ -342,4 +343,100 @@ fn reasoning_and_unfinished_outputs() {
     assert!(
         matches!(&output.content()[..], [Content::ToolResult(r)] if r.error && r.call.as_ref() == "1:0")
     );
+}
+
+#[rstest]
+#[case::failed("Command exited with code 1.\n\nCommand output:\nno such file", true)]
+#[case::killed("Command exited with code -1.", true)]
+#[case::succeeded("Command exited with code 0.\n\nCommand output:\nok", false)]
+#[case::not_a_command("Made 1 replacement in /w/a.rs", false)]
+#[case::mentions_a_code("Showing lines 1-1 of 1\n1: Command exited with code 2.", false)]
+fn a_command_that_exited_nonzero_failed(#[case] output: &str, #[case] failed: bool) {
+    assert_eq!(command_failed(output), failed);
+}
+
+/// The conversation `id` with transcript `transcript` in the data directory `home`, as the
+/// listener reports it: followed for as long as the listener's stream, returned beside it, lives.
+async fn followed(
+    home: &Path,
+    id: &str,
+    transcript: &str,
+) -> (AgySession, impl Stream<Item = Result<AgySession, WatchError>>) {
+    write_transcript(home, id, transcript);
+    let listener = AgySessions::builder().home(home.to_path_buf()).pool(pool()).build();
+    let mut sessions = Box::pin(listener.listener().unwrap().watch());
+    let session = tokio::time::timeout(Duration::from_secs(10), sessions.next())
+        .await
+        .expect("the listener reports the transcript")
+        .unwrap()
+        .unwrap();
+    assert!(session.changes.is_some());
+    (session, sessions)
+}
+
+/// The next `n` items of `rows`, which must come within a few polls of the summary.
+async fn next_rows(
+    rows: &mut (impl Stream<Item = Result<(Checkpoint, AgyMessage), MessageError>> + Unpin),
+    n: usize,
+) -> Vec<AgyMessage> {
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let next = tokio::time::timeout(SUMMARY_POLL * 4, rows.next()).await;
+        out.push(next.expect("a row in time").unwrap().unwrap().1);
+    }
+    out
+}
+
+/// The CLI writes a conversation's summary only once its first turn ends: a followed transcript
+/// holds every row, tool calls and results among them, until the summary names the directory,
+/// and then lets them all go, in order, each naming it, so capture can tell what to leave out.
+#[rstest]
+#[tokio::test]
+async fn a_followed_transcript_holds_its_rows_until_the_directory_is_known() {
+    let home = tempfile::tempdir().unwrap();
+    let (session, _watching) = followed(home.path(), TOOLS_ID, TOOLS).await;
+    let rows = session.messages_from(None);
+    futures::pin_mut!(rows);
+    let early = tokio::time::timeout(SUMMARY_POLL * 2, rows.next()).await;
+    assert!(early.is_err(), "a row went before the directory was known: {early:?}");
+
+    write_summaries(home.path()).await;
+    let rows = next_rows(&mut rows, 11).await;
+    let ids: Vec<String> = rows.iter().map(|row| row.id().unwrap().to_string()).collect();
+    assert_eq!(&ids[..10], (0..10).map(|n| n.to_string()).collect::<Vec<_>>());
+    assert!(ids[10].starts_with(SYNTHETIC), "{ids:?}");
+    if cfg!(unix) {
+        let cwd = Path::new("/tmp/agy-play/work");
+        assert!(rows.iter().all(|row| row.cwd().as_deref() == Some(cwd)), "{rows:#?}");
+    }
+}
+
+/// A read resumed past the transcript's last line, with no line to come, still names the
+/// conversation once the summary does: with the line the checkpoint was taken after.
+#[rstest]
+#[tokio::test]
+async fn a_read_resumed_at_the_end_names_the_conversation_without_a_new_line() {
+    let home = tempfile::tempdir().unwrap();
+    let path = write_transcript(home.path(), PROBE_ID, PROBE);
+    let id = SessionId::from(PROBE_ID.to_owned());
+    let read: Vec<(Checkpoint, AgyMessage)> =
+        AgySession::open(id, path, home.path().to_path_buf(), pool())
+            .messages_from(None)
+            .try_collect()
+            .await
+            .unwrap();
+    let (end, _) = read.last().unwrap().clone();
+
+    let (session, _watching) = followed(home.path(), PROBE_ID, PROBE).await;
+    let rows = session.messages_from(Some(end));
+    futures::pin_mut!(rows);
+    write_summaries(home.path()).await;
+    let next = tokio::time::timeout(SUMMARY_POLL * 4, rows.next()).await;
+    let (at, row) = next.expect("the context in time").unwrap().unwrap();
+    assert_eq!(at, end);
+    assert_eq!(
+        row.title(),
+        Some(TitleChange::new(TitleSource::Generated, "Project Mascot And Secret Word"))
+    );
+    assert_eq!(row.timestamp(), read.last().unwrap().1.timestamp());
 }
