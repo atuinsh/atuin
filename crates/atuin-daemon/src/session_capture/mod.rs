@@ -275,7 +275,10 @@ impl Sink {
     /// daemon (re)started is found among the session's stored rows, the first time the session
     /// comes in, which capture's locks (held) make trustworthy; so is where the session runs. A stored call whose input
     /// wasn't captured (made while `threads.capture_tools` was off, or dropped), or whose written
-    /// content was withheld, can't be checked, so its output is withheld too.
+    /// content was withheld, can't be checked, so its output is withheld too. A call that a
+    /// reader gives without its input can't be checked either, so its output is also withheld.
+    /// For example, the Antigravity reader gives a call without its input when the
+    /// conversation's directory is unknown.
     ///
     /// Judging a call is the costly part (its input, whole files at times, is searched for
     /// credential commands and files), so it is done across cores, off the runtime's thread;
@@ -314,6 +317,8 @@ impl Sink {
                 .iter()
                 .filter_map(|block| match block {
                     Content::ToolUse(_) if ignored_dir => Some(Verdict::Drop),
+                    // A call that comes without its input can't be checked.
+                    Content::ToolUse(call) if call.input.is_null() => Some(Verdict::WithholdOutput),
                     Content::ToolUse(call) => Some(policy.judge(call, cwd.as_deref())),
                     _ => None,
                 })
@@ -1844,6 +1849,45 @@ mod tests {
             tokio::task::yield_now().await;
         }
         drop(append);
+        sink.append(answer.clone()).await.unwrap();
+        assert_last_output_withheld(&sink.sidecar, &answer.session).await;
+    }
+
+    /// A call that a reader gives without its input has its later output withheld, although the
+    /// row of the output names a directory by then.
+    #[rstest]
+    #[tokio::test]
+    async fn a_call_given_without_its_input_withholds_its_later_output() {
+        let mut sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        sink.tools = ToolCapture::Payloads;
+        let row = |n: u32, role, content| {
+            let mut msg = sample_message();
+            msg.id = RecordId(atuin_common::utils::uuid_v7());
+            msg.source_id = SourceId::from(format!("line-{n}"));
+            msg.role = role;
+            msg.content = vec![content];
+            msg
+        };
+        let call = row(
+            1,
+            Role::Assistant,
+            Content::ToolUse(ToolUse {
+                id: ToolCallId::from("slow".to_owned()),
+                name: "run_command".to_owned(),
+                input: serde_json::Value::Null,
+            }),
+        );
+        let mut answer = row(
+            2,
+            Role::Tool,
+            Content::ToolResult(ToolResult {
+                call: ToolCallId::from("slow".to_owned()),
+                output: serde_json::json!("A=hunter2"),
+                error: false,
+            }),
+        );
+        answer.cwd = Some(PathBuf::from("/work/project"));
+        sink.append(call).await.unwrap();
         sink.append(answer.clone()).await.unwrap();
         assert_last_output_withheld(&sink.sidecar, &answer.session).await;
     }

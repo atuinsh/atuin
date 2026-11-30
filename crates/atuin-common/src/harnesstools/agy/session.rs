@@ -38,7 +38,10 @@
 //! none `SUMMARY_WAIT` after its last line lets them go without one. A read of the transcript as
 //! it stands, such as an import, holds nothing. A row that goes without a directory goes without
 //! its tool calls' input and output too, as capture keeps a call when `threads.capture_tools` is
-//! off: the directory they ran in might be one history ignores.
+//! off: the directory they ran in might be one history ignores. Capture also withholds the output
+//! of such a call when the output comes in a later row, because a call without its input can't be
+//! checked. A call that the transcript gives no arguments has an empty object as its input, so
+//! only a call the reader withheld has none.
 //!
 //! **Ids and links.** A row's id is its `step_index`, unique within the transcript and kept when
 //! the conversation is resumed. Steps name no parent, so the reader names each row's parent
@@ -635,7 +638,11 @@ impl Reading {
                     content.push(Content::ToolUse(ToolUse {
                         id: call_id,
                         name: call.name.clone(),
-                        input: call.args.clone(),
+                        input: if call.args.is_null() {
+                            serde_json::Value::Object(serde_json::Map::new())
+                        } else {
+                            call.args.clone()
+                        },
                     }));
                 }
                 (Role::Assistant, content)
