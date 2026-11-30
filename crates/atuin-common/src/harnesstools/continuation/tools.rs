@@ -825,6 +825,7 @@ pub(super) fn carry(
     ids: &mut CallIds,
 ) -> Vec<(ToolUse, ToolResult)> {
     let canonical = Canonical::parse(source, &call.name, &call.input, ran_in);
+    let result = &read_as_numbered(source, canonical.as_ref(), result);
     let calls = match canonical {
         Some(Canonical::MultiEdit { path, edits }) if matches!(target, AnyHarness::Hermes(_)) => {
             edits
@@ -885,6 +886,44 @@ pub(super) fn carry(
             (call, result)
         })
         .collect()
+}
+
+/// `result`, of a call made in `source` that did `canonical`, with an Antigravity read's output
+/// numbered as Claude Code numbers it (`    12\tline`), which the targets read as a file's lines.
+/// Antigravity opens a read with `Showing lines 1-12 of 40`, numbers its lines `12: line`, and
+/// can end it with `(no newline at end of file)`.
+fn read_as_numbered<'r>(
+    source: AnyHarness,
+    canonical: Option<&Canonical>,
+    result: &'r ToolResult,
+) -> Cow<'r, ToolResult> {
+    let (AnyHarness::Agy(_), Some(Canonical::Read { .. }), false) =
+        (source, canonical, result.error)
+    else {
+        return Cow::Borrowed(result);
+    };
+    let Some(text) = result.output_text() else {
+        return Cow::Borrowed(result);
+    };
+    let line = |line: &str| -> Option<String> {
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        let rest = line[digits..].strip_prefix(':')?;
+        (digits > 0).then(|| {
+            let n = &line[..digits];
+            format!("{n:>6}\t{}", rest.strip_prefix(' ').unwrap_or(rest))
+        })
+    };
+    let numbered: Vec<String> = text
+        .lines()
+        .enumerate()
+        .filter(|(n, l)| !(*n == 0 && l.starts_with("Showing lines ")))
+        .filter(|(_, l)| *l != "(no newline at end of file)")
+        .map(|(_, l)| line(l).unwrap_or_else(|| l.to_owned()))
+        .collect();
+    Cow::Owned(ToolResult {
+        output: Value::String(numbered.join("\n")),
+        ..result.clone()
+    })
 }
 
 /// `result`'s output as `target` writes it for a call to its tool `name`, which made `canonical`.
@@ -1148,6 +1187,32 @@ mod tests {
         let (call, _) =
             carry(AGY, target, &call, &result, here, here, &mut CallIds::default()).remove(0);
         assert_eq!((call.name, call.input), (want_name.to_owned(), want_input));
+    }
+
+    /// An Antigravity read's output reaches the target as the file's numbered lines, without the
+    /// header and note Antigravity puts around them: Hermes numbers them as its own `read_file`
+    /// does, and Claude Code reads them as its own.
+    #[rstest]
+    #[case::hermes(HERMES, json!({"content": "1|beta\n2|\n3|gamma: delta"}).to_string())]
+    #[case::claude(CLAUDE, "     1\tbeta\n     2\t\n     3\tgamma: delta".to_owned())]
+    fn an_agy_read_carries_its_lines(#[case] target: AnyHarness, #[case] want: String) {
+        let call = ToolUse {
+            id: ToolCallId::from("5:0".to_owned()),
+            name: "read_file".to_owned(),
+            input: json!({"Path": "/w/notes.txt"}),
+        };
+        let result = ToolResult {
+            call: call.id.clone(),
+            output: json!(
+                "Showing lines 1-3 of 3\n1: beta\n2: \n3: gamma: delta\n(no newline at end of \
+                 file)"
+            ),
+            error: false,
+        };
+        let here = Path::new("/w");
+        let (_, result) =
+            carry(AGY, target, &call, &result, here, here, &mut CallIds::default()).remove(0);
+        assert_eq!(result.output, Value::String(want));
     }
 
     /// Kiro's `read_file` counts lines from 0, and Grok Build's, of the same name, from 1 as
