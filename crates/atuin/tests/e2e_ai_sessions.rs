@@ -66,6 +66,7 @@ fn last_word(text: &str) -> &str {
 fn capture_keeps_the_conversation_and_tool_calls(
     project: TempDir,
     #[values(
+        Agent::Agy,
         Agent::Claude,
         Agent::Codex,
         Agent::Copilot,
@@ -218,6 +219,7 @@ fn capture_follows_a_transcript_exactly_once_across_restarts(
     mut machine: Machine,
     project: TempDir,
     #[values(
+        Agent::Agy,
         Agent::Claude,
         Agent::Codex,
         Agent::Copilot,
@@ -299,7 +301,7 @@ fn a_renamed_session_is_listed_under_its_new_title(
 #[rstest]
 fn capture_starts_when_the_config_turns_it_on(
     project: TempDir,
-    #[values(Agent::Claude, Agent::Hermes, Agent::Kiro)] agent: Agent,
+    #[values(Agent::Agy, Agent::Claude, Agent::Hermes, Agent::Kiro)] agent: Agent,
 ) {
     let mut machine = Machine::with_config("", "enabled = false\n");
     machine.start_daemon();
@@ -335,6 +337,7 @@ fn resume_line(transcript: &Transcript, cwd: &Path) -> String {
     let resume_arg = format!("--resume={id}");
     let profile = agents::hermes_profile(&transcript.path);
     let args = match transcript.agent {
+        Agent::Agy => vec!["--conversation", id],
         Agent::Claude => vec!["--resume", id],
         Agent::Codex => vec!["resume", id],
         Agent::Copilot => vec![resume_arg.as_str()],
@@ -421,6 +424,7 @@ fn the_picker_needs_a_terminal_to_read_keys_from(machine: Machine) {
 /// agent's id, by its atuin id, by enough of the start or end of that, and is left as it was. How a name is
 /// resolved is the same for every agent; where its transcript is, and how it resumes, isn't.
 #[rstest]
+#[case::agy(Agent::Agy, "agent id")]
 #[case::claude(Agent::Claude, "agent id")]
 #[case::codex(Agent::Codex, "agent id")]
 #[case::copilot(Agent::Copilot, "agent id")]
@@ -479,6 +483,48 @@ fn a_hermes_profile_session_resumes_in_its_profile(project: TempDir) {
     let (stdout, stderr) = succeeded(&machine.resume(&[&profiled.id, "--print"], machine.home()));
     assert_eq!(stdout.trim(), resume_line(&profiled, project.path()), "{stderr}");
     assert!(stdout.contains(" -p work "), "{stdout}");
+}
+
+/// Antigravity CLI names a conversation's directory only in its summary, which it writes once the
+/// first turn ends: a conversation captured before that takes its directory and title from the
+/// summary as it appears, with no line after it.
+#[rstest]
+fn an_agy_conversation_takes_its_directory_from_the_summary_written_after_it(
+    machine: Machine,
+    project: TempDir,
+) {
+    let turns = [Turn::new()];
+    let transcript = Transcript::agy_unsummarized(machine.home(), &turns);
+    machine.wait_until_said(&transcript.id, &said(&turns));
+    assert_eq!(machine.session(&transcript.id).unwrap()["cwd"], serde_json::Value::Null);
+
+    transcript.agy_summarize(project.path());
+    ai::wait_for("the conversation's directory", || {
+        let session = machine.session(&transcript.id).unwrap();
+        if session["cwd"] == project.path().to_str().unwrap() && session["title"].is_string() {
+            Ok(())
+        } else {
+            Err(format!("it is listed as {session}"))
+        }
+    });
+}
+
+/// Atuin only reads Antigravity conversations: one captured on another machine is listed here,
+/// but resuming it here is refused, with nothing written, and so is forking it.
+#[rstest]
+fn an_agy_conversation_from_another_machine_is_not_written_here(project: TempDir) {
+    let server = SyncServer::start();
+    let (there, here) = Machine::pair(&server);
+    let turns = [Turn::new()];
+    let original = Transcript::create(there.home(), Agent::Agy, project.path(), &turns);
+    there.wait_until_said(&original.id, &said(&turns));
+    here.wait_until_said(&original.id, &said(&turns));
+
+    for args in [&[original.id.as_str(), "--print"][..], &[&original.id, "--fork", "--print"]] {
+        let stderr = ai::failed(&here.resume(args, here.home()));
+        assert!(stderr.contains("atuin can't write agy sessions"), "{args:?}: {stderr}");
+    }
+    assert!(Transcript::find(here.home(), Agent::Agy, &original.id).is_none());
 }
 
 /// Two machines of one account, and a session captured on the first, on the second written back
@@ -1002,6 +1048,8 @@ fn forking_a_session_leaves_it_and_links_the_fork(
 #[case::claude_to_hermes(Agent::Claude, Agent::Hermes)]
 #[case::codex_to_hermes(Agent::Codex, Agent::Hermes)]
 #[case::kiro_to_claude(Agent::Kiro, Agent::Claude)]
+#[case::agy_to_claude(Agent::Agy, Agent::Claude)]
+#[case::agy_to_codex(Agent::Agy, Agent::Codex)]
 #[case::opencode_to_claude(Agent::Opencode, Agent::Claude)]
 #[case::opencode_to_codex(Agent::Opencode, Agent::Codex)]
 #[case::pi_to_claude(Agent::Pi, Agent::Claude)]

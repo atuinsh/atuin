@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 /// A coding agent atuin captures sessions from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agent {
+    Agy,
     Claude,
     Codex,
     Copilot,
@@ -28,7 +29,7 @@ pub enum Agent {
 }
 
 impl Agent {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Claude,
         Self::Codex,
         Self::Copilot,
@@ -37,11 +38,13 @@ impl Agent {
         Self::Kiro,
         Self::Opencode,
         Self::Pi,
+        Self::Agy,
     ];
 
     /// The `harness` atuin's JSON output names it by.
     pub fn harness(self) -> &'static str {
         match self {
+            Self::Agy => "agy",
             Self::Claude => "claude-code",
             Self::Codex => "codex",
             Self::Copilot => "copilot",
@@ -56,6 +59,7 @@ impl Agent {
     /// Its executable, and the name `atuin threads resume --in` takes.
     pub fn program(self) -> &'static str {
         match self {
+            Self::Agy => "agy",
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Copilot => "copilot",
@@ -70,6 +74,7 @@ impl Agent {
     /// The name it gives the shell tool every turn here calls.
     pub fn tool(self) -> &'static str {
         match self {
+            Self::Agy => "run_command",
             Self::Claude => "Bash",
             Self::Codex => "exec_command",
             Self::Grok => "run_terminal_command",
@@ -82,6 +87,7 @@ impl Agent {
     /// The name atuin's status lines give it.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Agy => "Antigravity CLI",
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
             Self::Copilot => "Copilot",
@@ -102,6 +108,7 @@ impl Agent {
             Self::Hermes => format!("local-{}", sha256_hex(uuid.as_simple().to_string())),
             Self::Kiro => format!("sess_{}", uuid::Uuid::new_v4()),
             Self::Opencode => format!("ses_{}", uuid.as_simple()),
+            Self::Agy => uuid::Uuid::new_v4().to_string(),
             _ => uuid.as_hyphenated().to_string(),
         }
     }
@@ -110,6 +117,7 @@ impl Agent {
     /// for a missing one again after a backoff.
     pub fn root(self, home: &Path) -> PathBuf {
         match self {
+            Self::Agy => home.join(".gemini/antigravity-cli/brain"),
             Self::Claude => home.join(".claude/projects"),
             Self::Codex => home.join(".codex/sessions"),
             Self::Copilot => home.join(".copilot/session-state"),
@@ -244,6 +252,7 @@ impl Transcript {
             Agent::Kiro => {
                 agent.root(home).joined(kiro_bucket(cwd)).joined(&id).joined("messages.jsonl")
             }
+            Agent::Agy => agy_transcript(home, &id),
             Agent::Hermes | Agent::Opencode => agent.root(home),
         };
         let transcript = Self { agent, id, path };
@@ -296,6 +305,8 @@ impl Transcript {
                     json!({"type": "user", "content": [{"type": "text", "text": format!("<user_info>\nWorkspace Path: {}\n</user_info>", cwd.display())}]}),
                 ]);
             }
+            // The CLI writes a conversation's summary, which names its directory, as a turn ends.
+            Agent::Agy => fs::create_dir_all(transcript.path.parent().unwrap()).unwrap(),
             Agent::Hermes => transcript.create_hermes(cwd, started),
             Agent::Kiro => transcript.create_kiro(home, cwd, started),
             Agent::Claude | Agent::Pi | Agent::Codex => {
@@ -428,6 +439,14 @@ impl Transcript {
                 path,
             });
         }
+        if agent == Agent::Agy {
+            let path = agy_transcript(home, id);
+            return path.is_file().then(|| Self {
+                agent,
+                id: id.to_owned(),
+                path,
+            });
+        }
         if agent == Agent::Copilot {
             let path = agent.root(home).joined(id).joined("events.jsonl");
             return path.is_file().then(|| Self {
@@ -545,6 +564,7 @@ impl Transcript {
     /// with, whoever wrote it.
     pub fn append(&self, cwd: &Path, turns: &[Turn]) {
         match self.agent {
+            Agent::Agy => self.append_agy(cwd, turns),
             Agent::Claude => self.append_claude(cwd, turns),
             Agent::Codex => self.append_codex(turns),
             Agent::Copilot => self.append_copilot(turns),
@@ -565,6 +585,85 @@ impl Transcript {
             .filter(|line| line["type"] != "session")
             .filter_map(|line| line[key].as_str().map(str::to_owned))
             .next_back()
+    }
+
+    /// Antigravity CLI's steps (1.5.20), with the summary that names the conversation's directory
+    /// and title written first, as the CLI has it from the end of the first turn on.
+    fn append_agy(&self, cwd: &Path, turns: &[Turn]) {
+        let steps = fs::read_to_string(&self.path).unwrap_or_default().lines().count();
+        agy_summarize(&self.path, &self.id, cwd, steps + 4 * turns.len());
+        self.append_agy_steps(turns);
+    }
+
+    /// A new Antigravity conversation of `turns` under `home`, without the summary the CLI writes
+    /// once its first turn ends, which [`Self::agy_summarize`] then writes.
+    pub fn agy_unsummarized(home: &Path, turns: &[Turn]) -> Self {
+        let id = Agent::Agy.new_id();
+        let transcript = Self {
+            agent: Agent::Agy,
+            path: agy_transcript(home, &id),
+            id,
+        };
+        fs::create_dir_all(transcript.path.parent().unwrap()).unwrap();
+        transcript.append_agy_steps(turns);
+        transcript
+    }
+
+    /// Write the CLI's summary of this Antigravity conversation, working in `cwd`.
+    pub fn agy_summarize(&self, cwd: &Path) {
+        let steps = fs::read_to_string(&self.path).unwrap_or_default().lines().count();
+        agy_summarize(&self.path, &self.id, cwd, steps);
+    }
+
+    /// Antigravity CLI's steps (1.5.20): each turn a prompt, the model's reasoning and its call to
+    /// `run_command`, the command's output, and the reply.
+    fn append_agy_steps(&self, turns: &[Turn]) {
+        let mut step = fs::read_to_string(&self.path).unwrap_or_default().lines().count();
+        let mut lines = Vec::new();
+        let mut push = |kind: &str, source: &str, fields: Value| {
+            // The CLI stamps steps to the second.
+            let at = tick().strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let mut line = json!({
+                "step_index": step,
+                "source": source,
+                "type": kind,
+                "status": "DONE",
+                "created_at": at,
+            });
+            line.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            lines.push(line);
+            step += 1;
+        };
+        let usage = json!({"model": "gemini-3.8-flash-low", "input_tokens": 10, "cache_read_tokens": 0, "output_tokens": 5});
+        for turn in turns {
+            push(
+                "USER_INPUT",
+                "USER_EXPLICIT",
+                json!({"content": format!(
+                    "<USER_REQUEST>\n{}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: now.\n</ADDITIONAL_METADATA>",
+                    turn.prompt
+                )}),
+            );
+            let mut call = usage.clone();
+            call["thinking"] = json!(turn.thinking);
+            call["tool_calls"] = json!([{
+                "name": "run_command",
+                "args": {"CommandLine": turn.command, "WaitMsBeforeAsync": 5000, "toolSummary": "Run it"},
+            }]);
+            push("PLANNER_RESPONSE", "MODEL", call);
+            push(
+                "GENERIC",
+                "MODEL",
+                json!({"content": format!(
+                    "Created At: now\nCompleted At: now\nCommand exited with code 0.\n\nCommand output:\n{}\r\n",
+                    turn.output
+                )}),
+            );
+            let mut reply = usage.clone();
+            reply["content"] = json!(turn.reply);
+            push("PLANNER_RESPONSE", "MODEL", reply);
+        }
+        write_lines(&self.path, &lines);
     }
 
     fn append_claude(&self, cwd: &Path, turns: &[Turn]) {
@@ -1512,6 +1611,47 @@ fn copilot_event(kind: &str, parent: Option<&str>, data: &Value) -> Value {
         "parentId": parent,
         "timestamp": rfc3339(tick()),
     })
+}
+
+/// Where Antigravity CLI keeps the transcript of conversation `id` under `home`.
+fn agy_transcript(home: &Path, id: &str) -> PathBuf {
+    Agent::Agy.root(home).joined(id).joined(".system_generated/logs/transcript_full.jsonl")
+}
+
+/// Write the CLI's summary of conversation `id`, whose transcript is `transcript`, working in
+/// `cwd`, as of its `steps`th step, to the summary database in the CLI's data directory: titled
+/// once, as the CLI titles an interactive conversation after its first turn.
+fn agy_summarize(transcript: &Path, id: &str, cwd: &Path, steps: usize) {
+    // `<data>/brain/<id>/.system_generated/logs/transcript_full.jsonl`.
+    let data = transcript.ancestors().nth(5).unwrap();
+    let db = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE IF NOT EXISTS conversation_summaries (
+             conversation_id text PRIMARY KEY,
+             title text NOT NULL DEFAULT '',
+             step_count integer NOT NULL DEFAULT 0,
+             last_modified_time datetime NOT NULL,
+             workspace_uris text NOT NULL,
+             status text NOT NULL DEFAULT ''
+         );",
+    )
+    .unwrap();
+    let uris = json!([url::Url::from_directory_path(cwd).unwrap().as_str().trim_end_matches('/')]);
+    db.execute(
+        "INSERT INTO conversation_summaries
+             (conversation_id, title, step_count, last_modified_time, workspace_uris, status)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'CASCADE_RUN_STATUS_IDLE')
+         ON CONFLICT (conversation_id) DO UPDATE SET step_count = ?3, last_modified_time = ?4",
+        rusqlite::params![
+            id,
+            format!("Antigravity conversation {}", word()),
+            i64::try_from(steps).unwrap(),
+            rfc3339(tick()),
+            uris.to_string()
+        ],
+    )
+    .unwrap();
 }
 
 fn write_lines(path: &Path, lines: &[Value]) {
