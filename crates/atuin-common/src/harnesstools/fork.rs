@@ -31,10 +31,12 @@
 use jiff::Timestamp;
 
 use super::rehydrate::{ForkOf, RehydrateMessage, RehydrateSession};
-use super::{AnyHarness, continuation};
+use super::{AnyHarness, Harness as _, continuation};
 
 /// `original`, recorded by `harness`, as a new session of it forked from `of`: its rows up to and
-/// including the row whose source id is `tip`, or all of them. `None` when no row is `tip`.
+/// including the row whose source id is `tip`, or all of them. `None` when no row is `tip`, and
+/// for a harness whose transcripts atuin never writes
+/// ([`Harness::writes_transcripts`](super::Harness::writes_transcripts)).
 #[must_use]
 pub fn fork(
     harness: AnyHarness,
@@ -42,6 +44,9 @@ pub fn fork(
     of: ForkOf,
     tip: Option<&str>,
 ) -> Option<RehydrateSession> {
+    if !harness.writes_transcripts() {
+        return None;
+    }
     let messages = match tip {
         Some(tip) => up_to(&original.messages, tip)?.to_vec(),
         None => original.messages.clone(),

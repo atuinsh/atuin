@@ -68,6 +68,14 @@ pub trait Harness: std::fmt::Debug {
         false
     }
 
+    /// Whether atuin writes this harness's transcripts: restoring a session here
+    /// ([`Self::rehydrate`]), catching a copy up or switching its branch (`SessionSync`), and
+    /// forking or continuing a session into it. A harness atuin only reads (Antigravity, until
+    /// its write side lands) says no, and every writer refuses it up front.
+    fn writes_transcripts(&self) -> bool {
+        true
+    }
+
     /// Whether a restore of a session that is a fork writes the fork's link to the session it came
     /// from, as the fork itself does. A restore is written from synced rows, which name no fork.
     /// Capture keeps the restored copy a fork either way, as it takes the parent sync stored for a

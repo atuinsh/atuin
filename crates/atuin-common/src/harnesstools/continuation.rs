@@ -102,6 +102,17 @@ const MARKER_ATUIN_ID: &str = " (atuin id ";
 #[error("nothing to continue: the session has no messages")]
 pub struct NothingToContinue;
 
+/// Why a session can't be continued in a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ContinueError {
+    #[error(transparent)]
+    NothingToContinue(#[from] NothingToContinue),
+    /// The target's transcripts are never written by atuin
+    /// ([`Harness::writes_transcripts`](crate::harnesstools::Harness::writes_transcripts)).
+    #[error("{0} sessions can't be written")]
+    Unwritable(&'static str),
+}
+
 /// A session to continue in another harness, and what was left out of it.
 #[derive(Clone, Debug)]
 pub struct Continuation {
@@ -275,13 +286,14 @@ pub fn flattened(original: &RehydrateSession) -> Result<Flattened, NothingToCont
 
 /// `original`, recorded by `source`, as a new session of `target` resuming in `original.cwd`.
 /// Its marker names `original`'s atuin id too, when given. Refused, whatever the target, when
-/// `original` has no conversation to carry over.
+/// `original` has no conversation to carry over; and whatever the original, for a target whose
+/// transcripts atuin never writes.
 pub fn continue_in(
     source: AnyHarness,
     original: &RehydrateSession,
     atuin_id: Option<&str>,
     target: AnyHarness,
-) -> Result<Continuation, NothingToContinue> {
+) -> Result<Continuation, ContinueError> {
     continue_at(source, original, atuin_id, target, Timestamp::now())
 }
 
@@ -292,10 +304,13 @@ fn continue_at(
     atuin_id: Option<&str>,
     target: AnyHarness,
     now: Timestamp,
-) -> Result<Continuation, NothingToContinue> {
+) -> Result<Continuation, ContinueError> {
+    if !target.writes_transcripts() {
+        return Err(ContinueError::Unwritable(target.name()));
+    }
     let (turns, flattened) = turns(&original.messages);
     let Some(start) = turns.first().map(|t| t.at) else {
-        return Err(NothingToContinue);
+        return Err(NothingToContinue.into());
     };
     let ids = Ids::new(target, now);
     let id = ids.session();
