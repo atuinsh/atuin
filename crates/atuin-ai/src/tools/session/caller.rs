@@ -40,6 +40,7 @@ pub struct Caller<'a> {
 impl Caller<'_> {
     fn harness(&self) -> Option<HarnessKind> {
         match self.client? {
+            "antigravity-client" => Some(HarnessKind::Antigravity),
             "claude-code" => Some(HarnessKind::ClaudeCode),
             "codex-mcp-client" => Some(HarnessKind::Codex),
             "grok" | "grok-cli" | "grok-build" => Some(HarnessKind::Grok),
@@ -224,6 +225,7 @@ mod tests {
     }
 
     #[rstest]
+    #[case::antigravity("antigravity-client", Some(HarnessKind::Antigravity))]
     #[case::claude("claude-code", Some(HarnessKind::ClaudeCode))]
     #[case::codex("codex-mcp-client", Some(HarnessKind::Codex))]
     #[case::grok("grok-cli", Some(HarnessKind::Grok))]

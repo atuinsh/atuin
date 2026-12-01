@@ -33,6 +33,7 @@ parking_lot = { workspace = true }
 pulldown-cmark = { workspace = true }
 ratatui = { workspace = true }
 regex = { workspace = true }
+reqwest = { workspace = true }
 rmcp = { workspace = true }
 rust-embed = { workspace = true }
 schemars = { workspace = true }
@@ -63,6 +64,7 @@ arboard = { workspace = true, features = ["wayland-data-control"] }
 atuin-common = { workspace = true, features = ["test-utils"] }
 proptest = { workspace = true }
 rstest = { workspace = true }
+wiremock = { workspace = true }
 
 [lints]
 workspace = true
