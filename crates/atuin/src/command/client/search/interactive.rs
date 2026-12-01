@@ -2,7 +2,7 @@ use std::fs;
 #[cfg(unix)]
 use std::io::Read as _;
 use std::io::{IsTerminal, Write, stdout};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -383,8 +383,11 @@ impl TtyReleased {
     }
 }
 
+/// Opens `original_command` in the user's editor and returns the edited text.
+/// Returns `None` when the editor exits unsuccessfully, which is how an editor
+/// says "abandon this edit" (for example `:cq` in vim).
 // `_tty` is never read — the caller holding one at all is the guarantee (see `TtyReleased`).
-fn visual_edit_command(_tty: &TtyReleased, original_command: &str) -> Result<String> {
+fn visual_edit_command(_tty: &TtyReleased, original_command: &str) -> Result<Option<String>> {
     // Write the command to a temp file, then close the write fd before the
     // editor opens it (same pattern as scripts.rs open_editor).
     let temp_file = NamedTempFile::new()?;
@@ -422,11 +425,17 @@ fn visual_edit_command(_tty: &TtyReleased, original_command: &str) -> Result<Str
 
     let status = cmd.status()?;
 
+    read_edit_result(status, &temp_path)
+}
+
+/// Reads the edited command back from `path`, unless the editor's exit
+/// `status` shows that the user abandoned the edit.
+fn read_edit_result(status: ExitStatus, path: &std::path::Path) -> Result<Option<String>> {
     if !status.success() {
-        return Ok(original_command.to_string());
+        return Ok(None);
     }
 
-    Ok(fs::read_to_string(&temp_path)?.trim_end().to_string())
+    Ok(Some(fs::read_to_string(path)?.trim_end().to_string()))
 }
 
 /// Prefixes `command` with the shell-integration accept marker when the shell
@@ -2576,8 +2585,10 @@ pub async fn history(
             Ok(selection_output(results.swap_remove(index), app.cd, accept, chain, &shell))
         }
         InputAction::EditAccept(index) if index < results.len() => {
-            let command = visual_edit_command(&tty_released, &results[index].command)?;
-            Ok(with_accept_prefix(command, accept))
+            // An abandoned edit returns nothing, so the shell runs nothing, as with `fc`.
+            Ok(visual_edit_command(&tty_released, &results[index].command)?
+                .map(|command| with_accept_prefix(command, accept))
+                .unwrap_or_default())
         }
         InputAction::ReturnOriginal => Ok(String::new()),
         InputAction::Copy(index) => {
@@ -3530,6 +3541,30 @@ mod tests {
     ) {
         let result = super::with_accept_prefix(command.to_string(), accept);
         assert_eq!(result, expected);
+    }
+
+    #[cfg(unix)]
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        std::os::unix::process::ExitStatusExt::from_raw(code << 8)
+    }
+
+    #[cfg(windows)]
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        std::os::windows::process::ExitStatusExt::from_raw(code as u32)
+    }
+
+    #[rstest]
+    #[case(0, Some("git log --oneline"))]
+    #[case(1, None)]
+    #[case(2, None)]
+    fn read_edit_result_follows_exit_status(#[case] code: i32, #[case] expected: Option<&str>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edited");
+        std::fs::write(&path, "git log --oneline\n").unwrap();
+
+        let result = super::read_edit_result(exit_status(code), &path).unwrap();
+
+        assert_eq!(result.as_deref(), expected);
     }
 
     // These names must never resolve to a real binary on the host running the
