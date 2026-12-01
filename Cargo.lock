@@ -372,6 +372,7 @@ dependencies = [
  "pulldown-cmark",
  "ratatui",
  "regex",
+ "reqwest",
  "rmcp",
  "rstest",
  "rust-embed",
@@ -390,6 +391,7 @@ dependencies = [
  "unicode-width 0.2.2",
  "url",
  "uuid",
+ "wiremock",
  "xxhash-rust",
 ]
 
