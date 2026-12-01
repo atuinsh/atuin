@@ -196,6 +196,9 @@ pub enum HarnessArg {
     #[value(alias = "mistral-vibe")]
     #[serde(alias = "mistral-vibe")]
     Vibe,
+    #[value(alias = "agy")]
+    #[serde(alias = "agy")]
+    Antigravity,
 }
 
 impl From<HarnessArg> for HarnessKind {
@@ -212,6 +215,7 @@ impl From<HarnessArg> for HarnessKind {
             HarnessArg::Omp => Self::Omp,
             HarnessArg::Amp => Self::Amp,
             HarnessArg::Vibe => Self::Vibe,
+            HarnessArg::Antigravity => Self::Antigravity,
         }
     }
 }
@@ -1320,6 +1324,7 @@ fn harness_color(harness: HarnessKind) -> Ansi {
         HarnessKind::Kiro => Ansi::White,
         HarnessKind::Hermes => Ansi::Yellow,
         HarnessKind::Vibe => Ansi::Red,
+        HarnessKind::Antigravity => Ansi::Blue,
         HarnessKind::Opencode => Ansi::Cyan,
         HarnessKind::Pi => Ansi::Yellow,
         HarnessKind::Omp => Ansi::Red,
@@ -1394,6 +1399,7 @@ pub fn harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Kiro => "kiro",
         HarnessKind::Hermes => "hermes",
         HarnessKind::Vibe => "vibe",
+        HarnessKind::Antigravity => "antigravity",
         HarnessKind::Opencode => "opencode",
         HarnessKind::Pi => "pi",
         HarnessKind::Omp => "omp",

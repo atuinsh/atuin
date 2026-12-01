@@ -1225,7 +1225,8 @@ fn agent_changes(plan: &Plan, found: &Found, scope: Scope<'_>) -> AgentChanges {
     let alone = named.is_some() && !hooks && !mcp;
     let hooks = (hooks || alone).then(|| {
         let (on, had) = (plan.agent_history.0, found.hooked_agents());
-        changes::<_, AgentHistory>(scope, on, agents, &had, named, same)
+        let hookable: Vec<_> = agents.iter().copied().filter(Harness::supports_hooks).collect();
+        changes::<_, AgentHistory>(scope, on, &hookable, &had, named, same)
     });
     let plugins = {
         let had = found.hooked_agents();
@@ -3241,6 +3242,28 @@ mod tests {
             |(add, remove): (&[&'static str], &[&'static str])| (add.to_vec(), remove.to_vec());
         assert_eq!(names(changes.hooks), hooks.map(as_vecs));
         assert_eq!(names(changes.mcp), mcp.map(as_vecs));
+    }
+
+    /// Agents without command-recording hooks are left out of the hook step, while still getting
+    /// MCP.
+    #[cfg(feature = "ai")]
+    #[rstest]
+    fn hookless_agents_are_left_out_of_hook_changes(mut found: Found) {
+        use atuin_common::harnesstools::antigravity::Antigravity;
+
+        found.connections = vec![(AnyHarness::Antigravity(Antigravity), Connection {
+            hooks: false,
+            mcp: false,
+            plugin: false,
+        })];
+        let cmd = setup(&["--only", "--agent-history", "--mcp"]);
+        let plan = cmd.plan(&found, true).unwrap().effective();
+        let changes = agent_changes(&plan, &found, cmd.scope());
+        let names = |c: Option<Changes<AnyHarness>>| {
+            c.map(|c| c.add.iter().map(Harness::name).collect::<Vec<_>>())
+        };
+        assert_eq!(names(changes.hooks), Some(vec![]));
+        assert_eq!(names(changes.mcp), Some(vec!["antigravity"]));
     }
 
     /// Only turning Atuin Hub on gives an agent Atuin's plugin, and only one with Atuin's hooks.

@@ -51,6 +51,10 @@ impl Harness for Vibe {
         &["mistral-vibe"]
     }
 
+    fn supports_hooks(&self) -> bool {
+        false
+    }
+
     async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
         Err(InstallHookError::Unsupported)
     }

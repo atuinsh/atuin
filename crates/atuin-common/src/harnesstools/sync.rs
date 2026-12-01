@@ -35,6 +35,7 @@ use crate::harnesstools::session::synthetic::{SYNTHETIC, content_hash, synthetic
 use crate::harnesstools::session::{Message, SessionId};
 
 mod amp;
+mod antigravity;
 mod ccode;
 mod codex;
 mod copilot;

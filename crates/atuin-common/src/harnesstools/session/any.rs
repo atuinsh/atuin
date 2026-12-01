@@ -5,6 +5,9 @@ use enum_dispatch::enum_dispatch;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 
+use crate::harnesstools::antigravity::session::{
+    AntigravityListener, AntigravitySession, AntigravitySessions,
+};
 use crate::harnesstools::ccode::session::{CcodeListener, CcodeSession, CcodeSessions};
 use crate::harnesstools::codex::session::{CodexListener, CodexSession, CodexSessions};
 use crate::harnesstools::copilot::session::{CopilotListener, CopilotSession, CopilotSessions};
@@ -83,6 +86,7 @@ pub enum AnySessions {
     Copilot(CopilotSessions),
     Grok(GrokSessions),
     Hermes(HermesSessions),
+    Antigravity(AntigravitySessions),
     Kiro(KiroSessions),
     Opencode(OpencodeSessions),
     Pi(PiSessions),
@@ -136,6 +140,7 @@ pub enum AnyListener {
     Copilot(CopilotListener),
     Grok(GrokListener),
     Hermes(HermesListener),
+    Antigravity(AntigravityListener),
     Kiro(KiroListener),
     Opencode(OpencodeListener),
     Pi(PiListener),
@@ -182,6 +187,7 @@ pub enum AnySession {
     Copilot(CopilotSession),
     Grok(GrokSession),
     Hermes(HermesSession),
+    Antigravity(AntigravitySession),
     Kiro(KiroSession),
     Opencode(OpencodeSession),
     Pi(PiSession),
