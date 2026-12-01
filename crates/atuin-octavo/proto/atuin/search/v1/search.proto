@@ -84,8 +84,13 @@ message Message {
   string role = 3;
   // Microseconds since the Unix epoch.
   int64 timestamp_us = 4;
-  // The searchable text, as `AtuinHub.Octavo.Threads.Words.searchable_text/1` makes it.
+  // The searchable text, as `AtuinHub.Octavo.Threads.Words.search_fields/2` makes it: text, summaries,
+  // failures and patched paths.
   string text = 5;
+  // Its tool calls' names and input values, but for Atuin's own thread tools; ranked below `text`.
+  string tool_input = 6;
+  // A capped slice of its tool results' output, but for Atuin's own thread tools; ranked below `text`.
+  string tool_output = 7;
 }
 
 message Title {
