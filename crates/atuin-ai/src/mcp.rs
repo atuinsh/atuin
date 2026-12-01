@@ -30,7 +30,7 @@ use rmcp::model::{
     Implementation, JsonObject, ListToolsResult, MetaObject, PaginatedRequestParams,
     ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
-use rmcp::service::{Peer, RequestContext, RunningService, ServiceError};
+use rmcp::service::{RequestContext, RunningService, ServiceError};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpError,
@@ -67,8 +67,9 @@ pub struct Octavo {
     pub orgs: Vec<String>,
 }
 
-/// An open connection to Octavo, and the caller it names.
-type Connection = (RunningService<RoleClient, ()>, Option<HarnessSession>);
+/// An open connection to Octavo, and the caller it names. Each call holds the connection it uses,
+/// so replacing it for another caller does not close it under a call in flight.
+type Connection = (Arc<RunningService<RoleClient, ()>>, Option<HarnessSession>);
 
 /// This is Octavo's MCP server, which is connected on first use. It holds Octavo's tools as the
 /// last session listed them.
@@ -95,6 +96,9 @@ fn listed_tools(octavo: Option<&[Tool]>) -> Vec<Tool> {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a forwarded call waits on the daemon to name the calling session.
+const DAEMON_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// A session trusts the cached tools for this long before it lists them again.
 const CACHE_FRESH: Duration = Duration::from_hours(1);
 
@@ -116,19 +120,21 @@ impl Remote {
 
     /// Returns the connection. It is made again when the last one has closed, or named another
     /// caller: the caller is decided afresh on every call, and the header is fixed per connection.
-    async fn peer(&self, caller: Option<&HarnessSession>) -> Result<Peer<RoleClient>> {
+    async fn peer(
+        &self,
+        caller: Option<&HarnessSession>,
+    ) -> Result<Arc<RunningService<RoleClient, ()>>> {
         let mut client = self.client.lock().await;
         if let Some((open, named)) = client.as_ref()
             && !open.is_transport_closed()
             && named.as_ref() == caller
         {
-            return Ok(open.peer().clone());
+            return Ok(Arc::clone(open));
         }
-        let open = self.connect(caller).await?;
-        let peer = open.peer().clone();
-        *client = Some((open, caller.cloned()));
+        let open = Arc::new(self.connect(caller).await?);
+        *client = Some((Arc::clone(&open), caller.cloned()));
         drop(client);
-        Ok(peer)
+        Ok(open)
     }
 
     /// Returns a new connection to Octavo, which names `caller` as the thread its calls come from.
@@ -150,10 +156,16 @@ impl Remote {
     ) -> CallToolResult {
         // A dropped session (Octavo restarted, or forgot it) is called once more on a new one.
         let call = async {
-            match self.peer(caller).await?.call_tool(request.clone()).await {
+            let open = self.peer(caller).await?;
+            match open.call_tool(request.clone()).await {
                 Err(e) if is_dropped(&e) => {
                     tracing::info!("Octavo dropped the session ({e}), reconnecting");
-                    self.client.lock().await.take();
+                    // Only this connection: another call may already have replaced it.
+                    let mut client = self.client.lock().await;
+                    if client.as_ref().is_some_and(|(c, _)| Arc::ptr_eq(c, &open)) {
+                        client.take();
+                    }
+                    drop(client);
                     eyre::Ok(self.peer(caller).await?.call_tool(request).await?)
                 }
                 result => Ok(result?),
@@ -306,10 +318,14 @@ impl ServerHandler for AtuinMcp {
         {
             let own = match caller.env_session() {
                 Some(own) => Some(own),
-                None => match AiClient::from_settings(&self.settings).await {
-                    Ok(mut daemon) => caller.own_session(&mut daemon).await,
-                    Err(_) => None,
-                },
+                // Naming the caller is optional, so a slow daemon does not hold up the call.
+                None => tokio::time::timeout(DAEMON_LOOKUP_TIMEOUT, async {
+                    let mut daemon = AiClient::from_settings(&self.settings).await.ok()?;
+                    caller.own_session(&mut daemon).await
+                })
+                .await
+                .ok()
+                .flatten(),
             };
             return Ok(remote.call(request, own.as_ref()).await.into());
         }
@@ -1057,6 +1073,20 @@ mod tests {
         };
         let named = remote.call(CallToolRequestParams::new("search_threads"), Some(&own)).await;
         assert_eq!(text(&named), "codex 019a");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_connection_replaced_for_another_caller_still_serves_its_call_in_flight() {
+        let (remote, _sessions, _server) = fake_octavo(0, 404).await;
+        let in_flight = remote.peer(None).await.unwrap();
+        let own = HarnessSession {
+            harness: atuin_client::ai_session::HarnessKind::Codex,
+            session: "019a".to_owned().into(),
+        };
+        remote.peer(Some(&own)).await.unwrap();
+        let result = in_flight.call_tool(CallToolRequestParams::new("search_threads")).await;
+        assert_eq!(text(&result.unwrap()), "none");
     }
 
     #[rstest]
