@@ -1,11 +1,12 @@
 use std::env;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
 use getrandom::fill;
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
 use uuid::Uuid;
+
+use crate::path::{AbsPathBuf, PathBufExt as _};
 
 /// Generate N random bytes, using a cryptographically secure source
 #[must_use]
@@ -35,22 +36,21 @@ pub fn uuid_v7() -> Uuid {
 }
 
 #[must_use]
-pub fn uuid_v4() -> String {
-    Uuid::new_v4().as_simple().to_string()
+pub fn has_git_dir(path: &Path) -> bool {
+    path.join(".git").exists()
 }
 
-#[must_use]
-pub fn has_git_dir(path: &str) -> bool {
-    let mut gitdir = PathBuf::from(path);
-    gitdir.push(".git");
-
-    gitdir.exists()
-}
-
-// in a git worktree, .git is a file containing "gitdir: <path>" pointing
-// to the main repo's .git/worktrees/<name> directory. follow the pointer
-// back to the main repo root so all worktrees share a workspace.
-fn resolve_git_worktree(path: &Path) -> Option<PathBuf> {
+/// in a linked worktree, .git is a file containing `gitdir: <path>` pointing to the main repo's
+/// `.git/worktrees/<name>` directory, whose `commondir` file points on to the main repo's .git.
+/// follow both back to the main repo root so all worktrees share a workspace. like git, resolve a
+/// relative pointer from the real location of its file: the `..` applies after symlinks.
+///
+/// TODO(markovejnovic): This is slop that should really not live here. It would be much better if
+/// we used some correct git library.
+///
+/// There are also bugs with this implementation---without shelling out to git, there's no correct
+/// way to actually resolve the git worktree. PR #3850 was supposed to fix this, but never landed.
+fn resolve_git_worktree(path: &Path) -> Option<AbsPathBuf> {
     let git_path = path.join(".git");
 
     if !git_path.is_file() {
@@ -58,112 +58,66 @@ fn resolve_git_worktree(path: &Path) -> Option<PathBuf> {
     }
 
     let contents = std::fs::read_to_string(&git_path).ok()?;
-    let gitdir_str = contents.strip_prefix("gitdir: ")?.trim();
+    let gitdir = contents.strip_prefix("gitdir: ")?.trim();
+    let gitdir = AbsPathBuf::canonicalize(path.join(gitdir)).ok()?;
 
-    let gitdir = PathBuf::from(gitdir_str);
-    let gitdir = if gitdir.is_absolute() {
-        gitdir
-    } else {
-        path.join(gitdir_str)
-    };
+    // a submodule's gitdir is a repository of its own, with no `commondir`
+    let commondir = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let commondir = AbsPathBuf::canonicalize(gitdir.join(commondir.trim())).ok()?;
 
-    // walk up from e.g. /repo/.git/worktrees/feature to find /repo
-    let mut candidate = gitdir.as_path();
-    while let Some(parent) = candidate.parent() {
-        if parent.join(".git").is_dir() {
-            return Some(parent.to_path_buf());
-        }
-        candidate = parent;
+    // a bare repository has no main worktree to share
+    if commondir.file_name()? != ".git" {
+        return None;
     }
-
-    None
+    commondir.parent().map(ToOwned::to_owned)
 }
 
-// detect if any parent dir has a git repo in it
 // I really don't want to bring in libgit for something simple like this
 // If we start to do anything more advanced, then perhaps
+/// The nearest repository above `path`, whichever VCS owns it.
+/// A git worktree resolves to the main repo; a jj workspace keeps its own root.
 #[must_use]
-pub fn in_git_repo(path: &str) -> Option<PathBuf> {
-    let mut gitdir = PathBuf::from(path);
-
-    while gitdir.parent().is_some() && !has_git_dir(gitdir.to_str().unwrap()) {
-        gitdir.pop();
-    }
-
-    // No parent? then we hit root, finding no git
-    if gitdir.parent().is_some() {
-        // if .git is a file (worktree), resolve to the main repo root
-        if let Some(main_repo) = resolve_git_worktree(&gitdir) {
-            return Some(main_repo);
+pub fn in_vcs_repo(path: &Path) -> Option<PathBuf> {
+    for dir in path.ancestors().take_while(|dir| !dir.as_os_str().is_empty()) {
+        if dir.join(".jj").joined("repo").exists() {
+            return Some(dir.to_path_buf());
         }
-        return Some(gitdir);
+
+        if dir.join(".git").exists() {
+            return Some(
+                resolve_git_worktree(dir)
+                    .map_or_else(|| dir.to_path_buf(), AbsPathBuf::into_path_buf),
+            );
+        }
     }
 
     None
 }
 
-// TODO: more reliable, more tested
-// I don't want to use ProjectDirs, it puts config in awkward places on
-// mac. Data too. Seems to be more intended for GUI apps.
-
+/// Find the main Git repository for `path`, including linked worktrees.
 #[must_use]
-pub fn home_dir() -> PathBuf {
-    directories::BaseDirs::new()
-        .map(|d| d.home_dir().to_path_buf())
-        .expect("could not determine home directory")
+pub fn in_git_repo(path: &Path) -> Option<PathBuf> {
+    let root = git_checkout_root(path)?;
+    Some(resolve_git_worktree(&root).map_or(root, AbsPathBuf::into_path_buf))
 }
 
-/// Read an environment variable that must be nonempty.
-///
-/// This function will never return an empty string: if the environment variable is set but empty,
-/// [`None`] is returned.
+/// The root of the checkout `path` is in: the nearest directory, `path` or above, with a `.git`
+/// entry. Unlike [`in_git_repo`], a linked worktree's root is the worktree's own, not its main
+/// repository's: the directory its files are checked out in, and whose `HEAD` is its branch.
 #[must_use]
-pub fn env_nonempty(name: &str) -> Option<OsString> {
-    std::env::var_os(name).filter(|value| !value.is_empty())
-}
-
-/// Read an environment variable that must be an absolute path.
-///
-/// This is usually done in the name of XDG-compliance which requires that paths given through
-/// environment variables are absolute.
-pub fn env_abspath(name: &str) -> Option<PathBuf> {
-    env_nonempty(name).map(PathBuf::from).filter(|s| s.is_absolute())
+pub fn git_checkout_root(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .take_while(|dir| !dir.as_os_str().is_empty())
+        .find(|dir| has_git_dir(dir))
+        .map(Path::to_path_buf)
 }
 
 #[must_use]
-pub fn config_dir() -> PathBuf {
-    let config_dir: PathBuf =
-        env_abspath("XDG_CONFIG_HOME").unwrap_or_else(|| home_dir().join(".config"));
-    config_dir.join("atuin")
-}
-
-#[must_use]
-pub fn data_dir() -> PathBuf {
-    let data_dir: PathBuf =
-        env_abspath("XDG_DATA_HOME").unwrap_or_else(|| home_dir().join(".local").join("share"));
-    data_dir.join("atuin")
-}
-
-#[must_use]
-pub fn logs_dir() -> PathBuf {
-    home_dir().join(".atuin").join("logs")
-}
-
-#[must_use]
-pub fn dotfiles_cache_dir() -> PathBuf {
-    // In most cases, this will be  ~/.local/share/atuin/dotfiles/cache
-    data_dir().join("dotfiles").join("cache")
-}
-
-#[must_use]
-pub fn get_current_dir() -> String {
+pub fn get_current_dir() -> PathBuf {
     // Prefer PWD environment variable over cwd if available to better support symbolic links
-    match env::var("PWD") {
-        Ok(v) => v,
-        Err(_) => match env::current_dir() {
-            Ok(dir) => dir.display().to_string(),
-            Err(_) => String::from(""),
-        },
+    match crate::env::var("PWD") {
+        Ok(v) => v.into(),
+        Err(_) => env::current_dir().unwrap_or_default(),
     }
 }
 
@@ -223,140 +177,360 @@ where
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_ne;
-    use rstest::rstest;
+    use rstest::{fixture, rstest};
+    use tempfile::TempDir;
 
     use super::*;
 
-    #[cfg(not(windows))]
-    #[rstest]
-    fn test_dirs() {
-        // these tests need to be run sequentially to prevent race condition
-        test_config_dir_xdg();
-        test_config_dir_xdg_empty();
-        test_config_dir();
-        test_data_dir_xdg();
-        test_data_dir_xdg_empty();
-        test_data_dir();
+    #[fixture]
+    fn tmp() -> TempDir {
+        tempfile::tempdir().expect("could not create a temp dir")
     }
 
-    #[cfg(not(windows))]
-    fn test_config_dir_xdg() {
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::remove_var("HOME") };
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::set_var("XDG_CONFIG_HOME", "/home/user/custom_config") };
-        assert_eq!(config_dir(), PathBuf::from("/home/user/custom_config/atuin"));
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::remove_var("XDG_CONFIG_HOME") };
+    /// `<root>/.git` as a directory: an ordinary clone.
+    fn make_git_repo(root: &Path) {
+        std::fs::create_dir_all(root.join(".git")).unwrap();
     }
 
-    /// An empty `XDG_CONFIG_HOME` has to be treated as unset: the alternative is a relative path.
-    #[cfg(not(windows))]
-    fn test_config_dir_xdg_empty() {
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::set_var("HOME", "/home/user") };
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::set_var("XDG_CONFIG_HOME", "") };
-        assert_eq!(config_dir(), PathBuf::from("/home/user/.config/atuin"));
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::remove_var("XDG_CONFIG_HOME") };
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::remove_var("HOME") };
+    /// `<root>/.git` as a file pointing into `<main>/.git/worktrees/<name>`.
+    fn make_git_worktree(root: &Path, main: &Path, name: &str) {
+        let git_dir = main.join(".git").joined("worktrees").joined(name);
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join(".git"), format!("gitdir: {}", git_dir.display())).unwrap();
     }
 
-    #[cfg(not(windows))]
-    fn test_config_dir() {
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::set_var("HOME", "/home/user") };
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::remove_var("XDG_CONFIG_HOME") };
-
-        assert_eq!(config_dir(), PathBuf::from("/home/user/.config/atuin"));
-
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::remove_var("HOME") };
+    /// `<root>/.jj/repo` as a directory: a main jj workspace.
+    fn make_jj_workspace(root: &Path) {
+        std::fs::create_dir_all(root.join(".jj").joined("repo")).unwrap();
     }
 
-    #[cfg(not(windows))]
-    fn test_data_dir_xdg() {
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::remove_var("HOME") };
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::set_var("XDG_DATA_HOME", "/home/user/custom_data") };
-        assert_eq!(data_dir(), PathBuf::from("/home/user/custom_data/atuin"));
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::remove_var("XDG_DATA_HOME") };
+    /// `<root>/.jj/repo` as a file that holds `pointer`: a secondary jj workspace.
+    fn make_jj_pointer(root: &Path, pointer: &str) {
+        let jj_dir = root.join(".jj");
+        std::fs::create_dir_all(&jj_dir).unwrap();
+        std::fs::write(jj_dir.join("repo"), pointer).unwrap();
     }
 
-    /// An empty `XDG_DATA_HOME` has to be treated as unset: the alternative is a relative path.
-    #[cfg(not(windows))]
-    fn test_data_dir_xdg_empty() {
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::set_var("HOME", "/home/user") };
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::set_var("XDG_DATA_HOME", "") };
-        assert_eq!(data_dir(), PathBuf::from("/home/user/.local/share/atuin"));
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::remove_var("XDG_DATA_HOME") };
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::remove_var("HOME") };
-    }
-
-    #[cfg(not(windows))]
-    fn test_data_dir() {
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::set_var("HOME", "/home/user") };
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::remove_var("XDG_DATA_HOME") };
-        assert_eq!(data_dir(), PathBuf::from("/home/user/.local/share/atuin"));
-        // SAFETY: Runs in a single-threaded test context, so no other thread accesses the environment concurrently.
-        unsafe { env::remove_var("HOME") };
+    /// A directory well below `root`.
+    fn subdir(root: &Path) -> PathBuf {
+        let deep = root.join("src").joined("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        deep
     }
 
     #[cfg(not(windows))]
     #[rstest]
-    fn in_git_repo_regular() {
-        // regular git repo should resolve to the directory containing .git
-        let tmp = std::env::temp_dir().join("atuin-test-regular-git");
-        let _ = std::fs::remove_dir_all(&tmp);
-        let subdir = tmp.join("src").join("deep");
-        std::fs::create_dir_all(&subdir).unwrap();
-        std::fs::create_dir_all(tmp.join(".git")).unwrap();
+    fn git_repo_resolves_to_its_root(tmp: TempDir) {
+        let root = tmp.path();
+        make_git_repo(root);
+        let deep = subdir(root);
 
-        let result = in_git_repo(subdir.to_str().unwrap());
-        assert_eq!(result, Some(tmp.clone()));
+        assert_eq!(in_git_repo(&deep), Some(root.to_path_buf()));
+        assert_eq!(in_vcs_repo(&deep), Some(root.to_path_buf()));
+    }
 
-        std::fs::remove_dir_all(&tmp).unwrap();
+    /// Following the pointer keeps every worktree of a repo in one workspace. A jj
+    /// workspace does not do this, see [`jj_secondary_workspace_resolves_to_its_own_root`].
+    #[cfg(not(windows))]
+    #[rstest]
+    fn git_worktree_resolves_to_the_main_repo(tmp: TempDir) {
+        let main = tmp.path().join("main");
+        make_git_repo(&main);
+        let worktree = tmp.path().join("worktree");
+        make_git_worktree(&worktree, &main, "feature");
+        let deep = subdir(&worktree);
+
+        let main = AbsPathBuf::canonicalize(main).unwrap().into_path_buf();
+        assert_eq!(in_git_repo(&deep), Some(main.clone()));
+        assert_eq!(in_vcs_repo(&deep), Some(main));
     }
 
     #[cfg(not(windows))]
     #[rstest]
-    fn in_git_repo_worktree_resolves_to_main_repo() {
-        // worktree .git is a file pointing back to the main repo —
-        // in_git_repo should follow it so all worktrees share a workspace
-        let tmp = std::env::temp_dir().join("atuin-test-worktree-git");
-        let _ = std::fs::remove_dir_all(&tmp);
+    fn jj_main_workspace_resolves_to_its_root(tmp: TempDir) {
+        let root = tmp.path();
+        make_jj_workspace(root);
+        let deep = subdir(root);
 
-        // main repo at tmp/main with a real .git directory
-        let main_repo = tmp.join("main");
-        let worktree_git_dir = main_repo.join(".git").join("worktrees").join("feature");
-        std::fs::create_dir_all(&worktree_git_dir).unwrap();
+        assert_eq!(in_vcs_repo(&deep), Some(root.to_path_buf()));
+    }
 
-        // worktree at tmp/worktree with a .git file
-        let worktree = tmp.join("worktree");
-        let worktree_subdir = worktree.join("src");
-        std::fs::create_dir_all(&worktree_subdir).unwrap();
-        std::fs::write(
-            worktree.join(".git"),
-            format!("gitdir: {}", worktree_git_dir.to_str().unwrap()),
-        )
-        .unwrap();
+    /// Pointer to the main workspace; scope stays on the tree where commands
+    /// run.
+    #[cfg(not(windows))]
+    #[rstest]
+    fn jj_secondary_workspace_resolves_to_its_own_root(
+        tmp: TempDir,
+        #[values(false, true)] colocated: bool,
+    ) {
+        let main = tmp.path().join("main");
+        make_jj_workspace(&main);
+        let workspace = tmp.path().join("workspace");
+        make_jj_pointer(&workspace, "../../main/.jj/repo");
+        if colocated {
+            make_git_repo(&main);
+            make_git_worktree(&workspace, &main, "workspace");
+        }
+        let deep = subdir(&workspace);
 
-        // should resolve to the main repo root, not the worktree root
-        let result = in_git_repo(worktree_subdir.to_str().unwrap());
-        assert_eq!(result, Some(main_repo));
+        assert_eq!(in_vcs_repo(&deep), Some(workspace));
+    }
 
-        std::fs::remove_dir_all(&tmp).unwrap();
+    #[cfg(not(windows))]
+    #[rstest]
+    fn colocated_repo_resolves_the_same_through_every_layer(tmp: TempDir) {
+        let root = tmp.path();
+        make_git_repo(root);
+        make_jj_workspace(root);
+        let deep = subdir(root);
+
+        assert_eq!(in_git_repo(&deep), Some(root.to_path_buf()));
+        assert_eq!(in_vcs_repo(&deep), Some(root.to_path_buf()));
+    }
+
+    /// The nearest repository wins.
+    #[cfg(not(windows))]
+    #[rstest]
+    fn a_nested_jj_workspace_wins_over_the_outer_git_repo(tmp: TempDir) {
+        let outer = tmp.path();
+        make_git_repo(outer);
+        let inner = outer.join("vendored");
+        make_jj_workspace(&inner);
+        let deep = subdir(&inner);
+
+        assert_eq!(in_vcs_repo(&deep), Some(inner));
+        assert_eq!(in_git_repo(&deep), Some(outer.to_path_buf()));
+    }
+
+    #[cfg(not(windows))]
+    #[rstest]
+    fn a_nested_git_repo_wins_over_the_outer_jj_repo(tmp: TempDir) {
+        let outer = tmp.path();
+        make_jj_workspace(outer);
+        let inner = outer.join("vendored");
+        make_git_repo(&inner);
+        let deep = subdir(&inner);
+
+        assert_eq!(in_vcs_repo(&deep), Some(inner));
+    }
+
+    /// The workspace root does not depend on the pointer.
+    #[cfg(not(windows))]
+    #[rstest]
+    #[case::dangling("../../missing/.jj/repo")]
+    #[case::garbage("this is not a path")]
+    #[case::empty("")]
+    fn a_jj_workspace_with_a_broken_pointer_keeps_its_root(tmp: TempDir, #[case] pointer: &str) {
+        let workspace = tmp.path().join("workspace");
+        make_jj_pointer(&workspace, pointer);
+        let deep = subdir(&workspace);
+
+        assert_eq!(in_vcs_repo(&deep), Some(workspace));
+    }
+
+    #[cfg(not(windows))]
+    #[rstest]
+    fn a_bare_jj_directory_is_not_a_workspace(tmp: TempDir) {
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".jj")).unwrap();
+        let deep = subdir(root);
+
+        assert_eq!(in_vcs_repo(&deep), None);
+    }
+
+    #[cfg(not(windows))]
+    #[rstest]
+    fn a_jj_tree_is_invisible_to_the_git_layer(tmp: TempDir) {
+        let root = tmp.path();
+        make_jj_workspace(root);
+        let deep = subdir(root);
+
+        assert_eq!(in_git_repo(&deep), None);
+        assert_eq!(in_vcs_repo(&deep), Some(root.to_path_buf()));
+    }
+
+    #[cfg(not(windows))]
+    #[rstest]
+    fn a_tree_with_no_repository_resolves_to_nothing(tmp: TempDir) {
+        let deep = subdir(tmp.path());
+
+        assert_eq!(in_git_repo(&deep), None);
+        assert_eq!(in_vcs_repo(&deep), None);
+    }
+
+    /// Empty root is a prefix for every recorded cwd.
+    #[rstest]
+    #[case::empty("")]
+    #[case::relative("src/deep")]
+    fn the_walk_never_probes_the_empty_path(#[case] path: &str) {
+        let path = Path::new(path);
+        assert_eq!(in_vcs_repo(path), None);
+        assert_eq!(in_git_repo(path), None);
+        assert_eq!(git_checkout_root(path), None);
+    }
+
+    #[rstest]
+    fn repo_walk_returns_the_nearest_marker() {
+        use proptest::prelude::*;
+
+        // The leading `d` keeps every segment clear of Windows' reserved device names
+        // (`nul`, `con`, `aux`, `prn`), which `create_dir_all` can't create.
+        let parts = prop::collection::vec("d[a-z]{0,11}", 0..16);
+        proptest!(|(parts in parts, index in any::<usize>())| {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().to_path_buf();
+            let mut path = root.clone();
+            let mut ancestors = vec![root.clone()];
+            for part in parts {
+                path.push(part);
+                ancestors.push(path.clone());
+            }
+            let expected = &ancestors[index % ancestors.len()];
+            make_jj_workspace(&root);
+            make_jj_workspace(expected);
+            let found = in_vcs_repo(&path);
+            prop_assert_eq!(found.as_ref(), Some(expected));
+        });
+    }
+
+    /// [`get_current_dir`] falls back to `""` when it cannot read the cwd, and that value
+    /// reaches these functions directly.
+    #[rstest]
+    fn an_empty_path_is_in_no_repository() {
+        assert_eq!(in_git_repo(Path::new("")), None);
+        assert_eq!(in_vcs_repo(Path::new("")), None);
+    }
+
+    #[cfg(not(windows))]
+    #[rstest]
+    fn repo_markers_resolve_to_their_roots(tmp: TempDir) {
+        let git = tmp.path().join("git");
+        make_git_repo(&git);
+        let jj = tmp.path().join("jj");
+        make_jj_workspace(&jj);
+        let bare = tmp.path().join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+
+        assert_eq!(in_git_repo(&git), Some(git.clone()));
+        assert_eq!(in_vcs_repo(&git), Some(git.clone()));
+
+        assert_eq!(in_git_repo(&jj), None);
+        assert_eq!(in_vcs_repo(&jj), Some(jj.clone()));
+
+        assert_eq!(in_git_repo(&bare), None);
+        assert_eq!(in_vcs_repo(&bare), None);
+    }
+
+    /// The layouts are the ones git 2.56 writes. A `.git` at the top stands for an unrelated
+    /// repository above the checkouts, like dotfiles in `$HOME`, which a pointer resolved the wrong
+    /// way lands in.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::repository(&[("repo/.git/HEAD", "")], &[], "repo/src", "repo")]
+    #[case::worktree_with_a_relative_gitdir(
+        &[
+            ("main/.git/worktrees/wt/commondir", "../..\n"),
+            ("wt/.git", "gitdir: ../main/.git/worktrees/wt\n"),
+        ],
+        &[],
+        "wt/src",
+        "main",
+    )]
+    // Git applies the `..` after following the symlink, so it leads out of `data/`, not `home/`.
+    #[case::worktree_with_a_relative_gitdir_through_a_symlink(
+        &[
+            (".git/HEAD", ""),
+            ("data/main/.git/worktrees/wt/commondir", "../..\n"),
+            ("data/wt/.git", "gitdir: ../main/.git/worktrees/wt\n"),
+        ],
+        &[("home/wt", "../data/wt")],
+        "home/wt/src",
+        "data/main",
+    )]
+    #[case::worktree_of_a_bare_repository(
+        &[
+            (".git/HEAD", ""),
+            ("repo.git/worktrees/wt/commondir", "../..\n"),
+            ("wt/.git", "gitdir: ../repo.git/worktrees/wt\n"),
+        ],
+        &[],
+        "wt/src",
+        "wt",
+    )]
+    #[case::submodule(
+        &[
+            ("super/.git/modules/sub/HEAD", ""),
+            ("super/sub/.git", "gitdir: ../.git/modules/sub\n"),
+        ],
+        &[],
+        "super/sub/src",
+        "super/sub",
+    )]
+    #[case::dangling_gitdir(
+        &[(".git/HEAD", ""), ("wt/.git", "gitdir: ../gone/.git/worktrees/wt\n")],
+        &[],
+        "wt/src",
+        "wt",
+    )]
+    fn only_a_linked_worktree_resolves_to_its_main_repository(
+        tmp: TempDir,
+        #[case] files: &[(&str, &str)],
+        #[case] symlinks: &[(&str, &str)],
+        #[case] cwd: &str,
+        #[case] workspace: &str,
+    ) {
+        // Resolved like the pointers are (on macOS, /var is /private/var).
+        let root = AbsPathBuf::canonicalize(tmp.path()).unwrap();
+        for (path, contents) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        for (link, target) in symlinks {
+            let link = root.join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        let cwd = root.join(cwd);
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        assert_eq!(in_git_repo(&cwd), Some(root.join(workspace)));
+        assert_eq!(in_vcs_repo(&cwd), Some(root.join(workspace)));
+    }
+
+    /// Runs `git` in `dir`, failing the test if it fails.
+    #[cfg(unix)]
+    fn git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=atuin", "-c", "user.email=atuin@example.com"])
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?} failed: {output:?}");
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    fn a_real_worktree_is_its_own_checkout_in_the_main_repository(tmp: TempDir) {
+        let main = tmp.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q", "-b", "trunk"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let worktree = tmp.path().join("feature-wt");
+        git(&main, &["worktree", "add", "-q", "-b", "feature", worktree.to_str().unwrap()]);
+        let deep = subdir(&worktree);
+
+        assert_eq!(git_checkout_root(&deep), Some(worktree));
+        assert_eq!(git_checkout_root(&main), Some(main.clone()));
+        // Through the `.git` file, whose path may be resolved (on macOS, /var is /private/var).
+        let repo = |path: &Path| in_git_repo(path).map(|p| AbsPathBuf::canonicalize(p).unwrap());
+        assert_eq!(repo(&deep), Some(AbsPathBuf::canonicalize(&main).unwrap()));
+        assert_eq!(repo(&main), Some(AbsPathBuf::canonicalize(&main).unwrap()));
     }
 
     #[rstest]

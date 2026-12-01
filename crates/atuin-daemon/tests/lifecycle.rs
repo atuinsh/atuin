@@ -4,14 +4,16 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use atuin_client::history::{History, HistoryId};
-use atuin_client::settings::Search;
+use atuin_client::settings::{CaptureLimits, CommandFilter, OutputCapture, Search};
 use atuin_common::range::PyStyleIdxRange;
 use atuin_daemon::grpc::history::pb::tail_history_reply::Event;
 use atuin_daemon::search::IndexFilterMode;
 use common::{TestEnv, history};
+use regex::RegexSet;
 use rstest::*;
 
 #[fixture]
@@ -21,21 +23,10 @@ async fn env() -> TestEnv {
 
 #[rstest]
 #[tokio::test]
-async fn test_status(#[future(awt)] env: TestEnv) {
-    let mut client = env.history_client().await;
-    let status = client.status().await.unwrap();
-    assert!(status.healthy);
-    assert_eq!(status.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(status.protocol, 5);
-    assert!(status.pid > 0);
-}
-
-#[rstest]
-#[tokio::test]
 async fn test_start_end_history(#[future(awt)] env: TestEnv) {
     let mut client = env.history_client().await;
     let history = History::daemon()
-        .timestamp(time::OffsetDateTime::now_utc())
+        .timestamp(jiff::Timestamp::now())
         .command("echo hello".to_string())
         .cwd("/tmp".to_string())
         .session("test-session".to_string())
@@ -57,9 +48,15 @@ async fn test_start_end_history(#[future(awt)] env: TestEnv) {
 #[rstest]
 #[case::key("atuin key", false)]
 #[case::account_login("atuin account login -u me", false)]
+#[case::gh_token("gh auth token", false)]
+#[case::kubectl_secret("kubectl get secret db -o yaml", false)]
+#[case::printenv("printenv", false)]
+#[case::dotenv("cat .env", false)]
+#[case::aws_credentials("cat ~/.aws/credentials", false)]
+#[case::ssh_key("cat id_ed25519", false)]
 #[case::ordinary("echo hello", true)]
 #[tokio::test]
-async fn output_is_stored_only_for_commands_that_cannot_print_the_key(
+async fn output_is_stored_only_for_commands_that_cannot_print_a_credential(
     #[future(awt)] env: TestEnv,
     #[case] command: &str,
     #[case] stored: bool,
@@ -67,7 +64,7 @@ async fn output_is_stored_only_for_commands_that_cannot_print_the_key(
 ) {
     let mut client = env.history_client().await;
     let history: History = History::daemon()
-        .timestamp(time::OffsetDateTime::now_utc())
+        .timestamp(jiff::Timestamp::now())
         .command(command.to_string())
         .cwd("/tmp".to_string())
         .session("test-session".to_string())
@@ -91,6 +88,77 @@ async fn output_is_stored_only_for_commands_that_cannot_print_the_key(
     assert_eq!(client.get_command_output(id, vec![]).await.unwrap().is_some(), stored);
 }
 
+/// `[output] command_filter` keeps a command's output out of the store, not the command out of
+/// history. The daemon reads the filter from its live settings, so a config reload applies to the
+/// next capture.
+#[rstest]
+#[case::filtered("cat .env", false)]
+#[case::not_filtered("echo hello", true)]
+#[tokio::test]
+async fn output_command_filter_drops_output_but_keeps_history(
+    #[future(awt)] env: TestEnv,
+    #[case] command: &str,
+    #[case] stored: bool,
+    #[values(false, true)] ended_before_capture: bool,
+) {
+    let mut settings = env.reload_settings();
+    settings.output = OutputCapture::Enabled(CaptureLimits {
+        command_filter: CommandFilter::from(RegexSet::new(["^cat "]).unwrap()),
+        ..CaptureLimits::default()
+    });
+    env.handle.apply_settings(Arc::new(settings)).await;
+
+    let mut client = env.history_client().await;
+    let id: HistoryId =
+        client.start_history(history(command)).await.unwrap().id.unwrap().try_into().unwrap();
+    let end = Some(Duration::from_nanos(1_000_000));
+    if ended_before_capture {
+        client.end_history(id, end, 0).await.unwrap();
+    }
+    client
+        .register_command_output(id, "adapt amused able anxiety mother", None, 32, 80, 24)
+        .await
+        .unwrap();
+    if !ended_before_capture {
+        client.end_history(id, end, 0).await.unwrap();
+    }
+
+    assert_eq!(client.get_command_output(id, vec![]).await.unwrap().is_some(), stored);
+    assert!(env.history_db.load(id).await.unwrap().is_some(), "{command} left history");
+}
+
+/// Turning `[output]` off on a running daemon stops it storing captures at once. Proxies started
+/// before the change keep sending them, and none may land -- least of all one `command_filter`
+/// excluded while capture was on.
+#[rstest]
+#[case::filtered("cat .env")]
+#[case::not_filtered("echo hello")]
+#[tokio::test]
+async fn disabling_output_on_a_live_daemon_stores_no_captures(
+    #[future(awt)] env: TestEnv,
+    #[case] command: &str,
+) {
+    let mut settings = env.reload_settings();
+    settings.output = OutputCapture::Enabled(CaptureLimits {
+        command_filter: CommandFilter::from(RegexSet::new(["^cat "]).unwrap()),
+        ..CaptureLimits::default()
+    });
+    env.handle.apply_settings(Arc::new(settings)).await;
+    let mut settings = env.reload_settings();
+    settings.output = OutputCapture::default();
+    env.handle.apply_settings(Arc::new(settings)).await;
+
+    let mut client = env.history_client().await;
+    let id: HistoryId =
+        client.start_history(history(command)).await.unwrap().id.unwrap().try_into().unwrap();
+    client
+        .register_command_output(id, "adapt amused able anxiety mother", None, 32, 80, 24)
+        .await
+        .unwrap();
+
+    assert!(client.get_command_output(id, vec![]).await.unwrap().is_none());
+}
+
 /// A capture whose middle was discarded has to survive the whole round trip -- proto, storage
 /// schema, and chunking -- with its two halves still distinguishable. Storing only the first
 /// bytes, as the capture used to, threw away the end of every long-running command's output.
@@ -99,7 +167,7 @@ async fn output_is_stored_only_for_commands_that_cannot_print_the_key(
 async fn a_capture_that_lost_its_middle_round_trips(#[future(awt)] env: TestEnv) {
     let mut client = env.history_client().await;
     let history: History = History::daemon()
-        .timestamp(time::OffsetDateTime::now_utc())
+        .timestamp(jiff::Timestamp::now())
         .command("seq 1 10000000".to_string())
         .cwd("/tmp".to_string())
         .session("test-session".to_string())
@@ -156,7 +224,7 @@ async fn a_capture_that_lost_its_middle_round_trips(#[future(awt)] env: TestEnv)
 async fn output_for_a_cancelled_command_is_not_stored(#[future(awt)] env: TestEnv) {
     let mut client = env.history_client().await;
     let history: History = History::daemon()
-        .timestamp(time::OffsetDateTime::now_utc())
+        .timestamp(jiff::Timestamp::now())
         .command("echo hello".to_string())
         .cwd("/tmp".to_string())
         .session("test-session".to_string())
@@ -193,7 +261,7 @@ async fn output_for_an_unknown_command_is_not_stored(#[future(awt)] env: TestEnv
 async fn end_history_without_duration_derives_from_start(#[future(awt)] env: TestEnv) {
     let mut client = env.history_client().await;
     let history: History = History::daemon()
-        .timestamp(time::OffsetDateTime::now_utc() - Duration::from_millis(20))
+        .timestamp(jiff::Timestamp::now() - Duration::from_millis(20))
         .command("sleep 0".to_string())
         .cwd("/tmp".to_string())
         .session("no-duration-session".to_string())
@@ -215,6 +283,41 @@ async fn end_history_without_duration_derives_from_start(#[future(awt)] env: Tes
     assert!(row.duration >= 20_000_000, "derived duration too small: {}", row.duration);
 }
 
+/// An end that the client abandons mid-call still runs to completion. Tonic drops the RPC future
+/// when the client disconnects. The entry is still saved to the history db and added to the search
+/// index.
+#[rstest]
+#[tokio::test]
+async fn abandoned_end_still_saves_and_indexes(#[future(awt)] env: TestEnv) {
+    let mut client = env.history_client().await;
+    let start_reply = client.start_history(history("echo abandoned")).await.unwrap();
+    let id: HistoryId = start_reply.id.unwrap().try_into().unwrap();
+
+    let lock = env.lock_history_db().await;
+    // Let the RPC reach the daemon and block on the locked history db. Then drop the client call.
+    // Dropping it resets the stream, which is how tonic learns that a client went away and drops
+    // the handler future.
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(200),
+        client.end_history(id, Some(Duration::from_millis(1)), 0),
+    )
+    .await;
+    assert!(abandoned.is_err(), "the end must still be waiting on the history db");
+    lock.release().await;
+
+    // The detached end finishes on its own.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while env.history_db.load(id).await.unwrap().is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "abandoned end never saved the entry");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while env.index_hits("echo abandoned") != [id] {
+        assert!(tokio::time::Instant::now() < deadline, "abandoned end never indexed the entry");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_tail_history_streams_started_and_ended_events(#[future(awt)] env: TestEnv) {
@@ -222,7 +325,7 @@ async fn test_tail_history_streams_started_and_ended_events(#[future(awt)] env: 
     let mut stream = client.tail_history().await.unwrap();
 
     let history = History::daemon()
-        .timestamp(time::OffsetDateTime::now_utc())
+        .timestamp(jiff::Timestamp::now())
         .command("git status".to_string())
         .cwd("/tmp/repo".to_string())
         .session("tail-session".to_string())
@@ -288,7 +391,6 @@ async fn test_delete_history_removes_entry(#[future(awt)] env: TestEnv) {
 
     let reply = client.delete_history(vec![id]).await.unwrap();
     assert_eq!(reply.deleted, 1);
-    assert_eq!(reply.protocol, 5);
     assert_eq!(env.active_rows().await, 0);
 
     // Deleting an already-deleted id still succeeds (idempotent), counting the record write.
@@ -302,8 +404,7 @@ async fn test_rebuild_history(#[future(awt)] env: TestEnv) {
     let mut client = env.history_client().await;
     env.record(&mut client, "echo before-rebuild").await;
 
-    let reply = client.rebuild_history().await.unwrap();
-    assert_eq!(reply.protocol, 5);
+    client.rebuild_history().await.unwrap();
 
     // The journal keeps working after a rebuild.
     let id = env.record(&mut client, "echo after-rebuild").await;
@@ -318,14 +419,14 @@ async fn journal_delete_removes_entry_and_rebuilds_index(#[future(awt)] env: Tes
     journal.finish(id_a, 0, Duration::from_millis(1)).await.unwrap();
     let id_b = journal.start_cmd(history("keep_me"));
     journal.finish(id_b, 0, Duration::from_millis(1)).await.unwrap();
-    assert_eq!(env.index_count().await, 2);
+    assert_eq!(env.index_count(), 2);
 
     assert_eq!(journal.delete(&[id_a], &Search::default()).await.unwrap(), 1);
 
-    let index = env.index.read().await;
+    let index = env.index.read();
     assert_eq!(index.command_count(), 1, "index should be rebuilt without the deleted command");
-    assert_eq!(index.search("delete_me", &IndexFilterMode::Global, 10).count(), 0);
-    assert_eq!(index.search("keep_me", &IndexFilterMode::Global, 10).count(), 1);
+    assert_eq!(index.search("delete_me", &IndexFilterMode::Global, 10).unwrap().count(), 0);
+    assert_eq!(index.search("keep_me", &IndexFilterMode::Global, 10).unwrap().count(), 1);
 }
 
 #[rstest]
@@ -336,19 +437,19 @@ async fn journal_rebuild_reloads_index(#[future(awt)] env: TestEnv) {
     journal.finish(id_a, 0, Duration::from_millis(1)).await.unwrap();
     let id_b = journal.start_cmd(history("second_cmd"));
     journal.finish(id_b, 0, Duration::from_millis(1)).await.unwrap();
-    assert_eq!(env.index_count().await, 2);
+    assert_eq!(env.index_count(), 2);
 
     // Wipe both the history db and the index; only the record store still holds the commands.
     env.history_db.delete_rows([id_a, id_b]).await.unwrap();
     assert_eq!(env.active_rows().await, 0);
-    *env.index.write().await = atuin_daemon::search::SearchIndex::default();
-    assert_eq!(env.index_count().await, 0);
+    env.clear_index().await;
+    assert_eq!(env.index_count(), 0);
 
     journal.rebuild(&Search::default()).await.unwrap();
 
     assert_eq!(env.active_rows().await, 2);
-    let index = env.index.read().await;
+    let index = env.index.read();
     assert_eq!(index.command_count(), 2, "rebuild should repopulate the index from the store");
-    assert_eq!(index.search("first_cmd", &IndexFilterMode::Global, 10).count(), 1);
-    assert_eq!(index.search("second_cmd", &IndexFilterMode::Global, 10).count(), 1);
+    assert_eq!(index.search("first_cmd", &IndexFilterMode::Global, 10).unwrap().count(), 1);
+    assert_eq!(index.search("second_cmd", &IndexFilterMode::Global, 10).unwrap().count(), 1);
 }

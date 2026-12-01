@@ -1,26 +1,64 @@
 # MCP Server
 
-Atuin ships with a built-in [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server, giving external AI tools like Claude Code and Cursor access to your shell history. Your agent can look up commands you've run before, check whether they succeeded, and — with [output capture](./command-output.md) set up — read what they printed, or search that output for something it remembers seeing.
+Atuin ships with a built-in [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server, giving AI agents like Claude Code, Codex, Hermes Agent, Kiro CLI, Mistral Vibe, opencode, pi and Cursor access to your shell history. Your agent can look up commands you've run before, check whether they succeeded, and — with [output capture](../guide/output-capture.md) set up — read what they printed, or search that output for something it remembers seeing.
 
-The server exposes the same history tools that [Atuin AI](./introduction.md) uses, plus output search. All tools are read-only: nothing can modify or delete your history, and all data stays on your machine.
+The server exposes history search, command output and output search, and search over your agent [threads](./threads.md). All tools are read-only: nothing can modify or delete your history, and all data stays on your machine.
 
-## Starting the server
+## Quick start
 
-The MCP server runs over stdio, so your MCP client starts it for you — there's nothing to keep running in the background. The command is:
+Connect your agents with one command:
+
+```shell
+atuin setup --only --mcp
+```
+
+This registers the MCP server with every coding agent that setup finds on this machine, such as Amp, Antigravity (`agy`), Claude Code, Codex, GitHub Copilot CLI (`copilot`), Grok Build (`grok`), Hermes Agent (`hermes`), Kiro CLI, Mistral Vibe (`vibe`), opencode, pi and oh-my-pi (`omp`). An agent counts when its program is on your `PATH` or it has sessions here. To connect only some, name them with `--agents`, as `atuin setup --only --mcp --agents claude-code`.
+
+Then restart the agents you connected. They can now search your shell history.
+
+To let them read and search what your commands printed, and your past [threads](./threads.md) with other agents, turn those on too, along with the [daemon](../reference/daemon.md) they need:
+
+```shell
+atuin setup --only --output-capture --threads --daemon
+```
+
+To check it worked, ask the agent *"What's the last command I ran that failed?"*
+
+Setup registers the server for your user, so it works in every project, and it uses the full path to `atuin`, so the agent doesn't need it on its `PATH`. Running it again is safe, and updates the path if `atuin` has moved.
+
+To disconnect your agents, run `atuin setup --only --no-mcp`, or clear them under Connected agents on the setup screen. Setup takes the server out of Hermes with `hermes config unset mcp_servers.atuin`. If `hermes` isn't on your `PATH`, or is too old to have `config unset`, setup tells you to remove `mcp_servers.atuin` from Hermes's `config.yaml` yourself.
+
+### Hermes Agent
+
+Setup adds the server to the `config.yaml` of the Hermes home that `hermes` uses. By default, that's `~/.hermes/config.yaml`, or the active profile's. A running Hermes gateway picks the server up within about a minute, with no restart. Check it with `hermes mcp list`. Hermes names the tools `mcp__atuin__atuin_history` and so on.
+
+Each profile has its own `config.yaml`. To add the server to another profile, run setup with `HERMES_HOME` set to the profile's directory:
+
+```shell
+HERMES_HOME=~/.hermes/profiles/work atuin setup --only --mcp --agents hermes
+```
+
+Hermes gives an MCP server only a few of its environment variables (`PATH`, `HOME`, `XDG_*` and some others), never `ATUIN_*` ones. To make up for that, setup copies the `ATUIN_*` settings in your shell that say where Atuin's config and data are into the server's `env`: those ending in `_HOME`, `_DIR` or `_PATH`, such as `ATUIN_HOME`, `ATUIN_CONFIG_DIR` or `ATUIN_DB_PATH`. It copies nothing else, so no secret reaches Hermes's config. Run `atuin setup --only --mcp` again after you change one. If your config's paths use other variables, such as `$HISTDIR`, add them to its `env` yourself, or it reads the default Atuin data:
+
+```shell
+hermes config set mcp_servers.atuin.env '{"ATUIN_CONFIG_DIR": "/path/to/config"}'
+```
+
+## Setting it up by hand
+
+The server runs over stdio: your agent starts it when it needs it, so there's nothing to keep running. Every agent just needs to run this command:
 
 ```shell
 atuin mcp
 ```
 
-### Claude Code
+Setup registers this command with the coding agents listed in [Quick start](#quick-start). To connect one of them, name it with `--agents`. For example, `atuin setup --only --mcp --agents codex` connects Codex. Add the server to the editors and desktop apps below yourself.
 
-```shell
-claude mcp add atuin -- atuin mcp
-```
+Editors and desktop apps often don't get your shell's `PATH`. If one can't find `atuin`, replace `atuin` below with the full path that `which atuin` prints.
 
-### Cursor, Claude Desktop, and other clients
+### Cursor
 
-Most MCP clients accept a JSON configuration like this:
+Add it to `~/.cursor/mcp.json`:
 
 ```json
 {
@@ -33,13 +71,74 @@ Most MCP clients accept a JSON configuration like this:
 }
 ```
 
-If the `atuin` binary isn't on your client's `PATH`, use the full path to the binary instead (for example, `~/.atuin/bin/atuin`).
+### VS Code (GitHub Copilot)
+
+```shell
+code --add-mcp '{"name":"atuin","command":"atuin","args":["mcp"]}'
+```
+
+### Gemini CLI
+
+```shell
+gemini mcp add --scope user atuin atuin mcp
+```
+
+### Claude Desktop
+
+Open **Settings → Developer → Edit Config**, and add the server to `claude_desktop_config.json`. Claude Desktop doesn't get your shell's `PATH`, so use the full path from `which atuin`:
+
+```json
+{
+  "mcpServers": {
+    "atuin": {
+      "command": "/full/path/to/atuin",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Then quit and reopen Claude Desktop.
+
+### Zed
+
+Add it to Zed's `settings.json`:
+
+```json
+{
+  "context_servers": {
+    "atuin": {
+      "command": "atuin",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Windsurf
+
+Add it to `~/.codeium/windsurf/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "atuin": {
+      "command": "atuin",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Anything else
+
+Most MCP clients take a config like Cursor's above: a server named `atuin` that runs the command `atuin` with the argument `mcp`.
 
 ## Tools
 
 ### `atuin_history`
 
-Searches your shell history, using the same fuzzy matching as the search TUI. Each result includes the command, when and where it ran, its exit code, and its duration, along with a history ID that can be passed to `atuin_output`.
+Searches your shell history. Commands containing every search term come first, and the rest of the page is filled with fuzzy matches (the same matching as the search TUI), marked as such. Each result includes the command, when and where it ran, its exit code, and its duration, along with a history ID that can be passed to `atuin_output`.
 
 Searches can be narrowed down in a few ways:
 
@@ -53,15 +152,21 @@ History search reads the Atuin database directly, so it works without any extra 
 
 Fetches the captured terminal output of a previous command, identified by a history ID from `atuin_history` results. The agent can fetch specific line ranges, so it doesn't need to read a huge log to find the error at the end.
 
-Output capture requires the [daemon](../reference/daemon.md) and [pty-proxy](../reference/pty-proxy.md) to be running — see [Reading Command Output](./command-output.md) for setup. Without them, the tool responds with an error explaining that no output is available.
+Output capture requires the [daemon](../reference/daemon.md) and [pty-proxy](../reference/pty-proxy.md) to be running — see [Capturing Command Output](../guide/output-capture.md) for setup. Without them, the tool responds with an error explaining that no output is available.
 
 ### `atuin_output_search`
 
-Searches the captured output of every command, for when the agent knows *what* was printed but not *which* command printed it — an error message, a version string, a hostname. It's the same search as `atuin output search`: terms are matched as whole words and all of them must appear.
+Searches the captured output of every command, for when the agent knows *what* was printed but not *which* command printed it — an error message, a version string, a hostname. It's the same search as `atuin output search`, with each term in place of an argument: terms are matched as whole words and all of them must appear, and the words of one term must appear together, in that order.
 
 Each result gives the command and its history metadata, followed by the output lines around each match with their line numbers, so the agent can pass the history ID and a line range to `atuin_output` to read more.
 
 Like `atuin_output`, this needs output capture set up and the daemon running.
+
+### `atuin_threads_search`, `atuin_threads_list` and `atuin_threads_read`
+
+Search, list and read your [threads](./threads.md): the sessions of your coding agents (Claude Code, Codex, Copilot, Hermes Agent, Kiro CLI, Mistral Vibe, opencode and pi) that Atuin has captured. An agent can pick up where another left off, or check what was decided last time, without you explaining it again.
+
+These need thread capture, which `atuin setup --only --threads --daemon` turns on.
 
 !!! note "Session scope"
 

@@ -4,10 +4,11 @@ use std::env::VarError;
 use std::ffi::OsString;
 use std::str::FromStr;
 
+use atuin_common::userio::log::UserFilterExt as _;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{ExporterBuildError, WithExportConfig as _};
 use tracing_subscriber::Layer;
-use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::registry::LookupSpan;
 use url::Url;
 
@@ -35,7 +36,7 @@ impl OtelCtx {
     pub fn try_enable(service_name: &'static str) -> Result<Option<Self>, OtelCtxEnableError> {
         // TODO(markovejnovic): We should really have our own env-var parsing logic to avoid
         // this annoying error handling here.
-        let otel_env: Option<String> = match std::env::var("ATUIN_OTEL") {
+        let otel_env: Option<String> = match atuin_common::env::var("ATUIN_OTEL") {
             Ok(v) => Some(v),
             Err(e) => match e {
                 VarError::NotPresent => None,
@@ -90,7 +91,7 @@ impl OtelCtx {
         tracing_opentelemetry::layer()
             .with_tracer(self.provider.tracer(service_name))
             .with_context_activation(false)
-            .with_filter(LevelFilter::TRACE)
+            .with_filter(Targets::new().with_default(LevelFilter::TRACE).without_user_messages())
     }
 }
 

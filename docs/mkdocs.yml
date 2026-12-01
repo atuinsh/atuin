@@ -59,6 +59,9 @@ theme:
     - content.tooltips             # improved tooltips for abbreviations
 
 plugins:
+  # Every version's canonical URL points at /latest/, so citations don't split across copies
+  - mike:
+      canonical_version: latest
   - search
   - macros # Read repo facts (e.g. the MSRV) into pages; see main.py
   - privacy # Download external assets at compile time for user privacy
@@ -79,15 +82,22 @@ plugins:
         - github-actions[bot]
   - redirects:
       redirect_maps:
-        "cli/ai/command-output.md": "ai/command-output.md"
-        "cli/ai/introduction.md": "ai/introduction.md"
+        "ai/sessions.md": "ai/threads.md"
+        "ai/command-output.md": "ai/mcp.md"
+        "ai/introduction.md": "ai/threads.md"
+        "ai/self-hosting.md": "ai/threads.md"
+        "ai/settings.md": "ai/threads.md"
+        "ai/skills.md": "ai/threads.md"
+        "ai/slash-commands.md": "ai/threads.md"
+        "ai/tools-permissions.md": "ai/threads.md"
+        "cli/ai/command-output.md": "ai/mcp.md"
+        "cli/ai/introduction.md": "ai/threads.md"
         "cli/ai/mcp.md": "ai/mcp.md"
-        "cli/ai/self-hosting.md": "ai/self-hosting.md"
-        "cli/ai/settings.md": "ai/settings.md"
-        "cli/ai/skills.md": "ai/skills.md"
-        "cli/ai/slash-commands.md": "ai/slash-commands.md"
-        "cli/ai/tools-permissions.md": "ai/tools-permissions.md"
-        "cli/ai/user-context.md": "ai/user-context.md"
+        "cli/ai/self-hosting.md": "ai/threads.md"
+        "cli/ai/settings.md": "ai/threads.md"
+        "cli/ai/skills.md": "ai/threads.md"
+        "cli/ai/slash-commands.md": "ai/threads.md"
+        "cli/ai/tools-permissions.md": "ai/threads.md"
         "cli/configuration/advanced-key-binding.md": "configuration/advanced-key-binding.md"
         "cli/configuration/config.md": "configuration/config.md"
         "cli/configuration/key-binding.md": "configuration/key-binding.md"
@@ -125,17 +135,22 @@ plugins:
         "cli/self-hosting/usage.md": "self-hosting/usage.md"
         "cli/uninstall.md": "uninstall.md"
   - llmstxt:
-      base_url: https://docs.atuin.sh
       full_output: llms-full.txt
       markdown_description: |
-        Atuin replaces your shell's built-in history with a SQLite database, adding context
-        (cwd, exit code, duration, hostname) and optionally syncing across machines with
-        end-to-end encryption. These docs cover the CLI tool - installation, configuration,
-        usage, self-hosting, and AI features.
+        Atuin records your shell history and your AI coding agent sessions (Atuin Threads) into
+        local SQLite databases. Threads captures every prompt, reply and tool call from Claude Code,
+        Codex, opencode and other agents, so you can search them and resume them on another machine
+        or in another agent. A built-in MCP server lets agents search all of it, and agent hooks
+        record the shell commands agents run. Shell history adds context (cwd, exit code, duration,
+        hostname), and everything can sync across machines with end-to-end encryption.
       sections:
         Overview:
           - index.md: Getting started with Atuin - quickstart, supported shells, and links.
           - support.md: Support tiers and the platform/shell/feature matrix - which shells, OSes, terminals, and AI agents are supported and how well.
+        AI agents:
+          - ai/threads.md: Threads - search and resume the AI coding-agent sessions the daemon captures, and rebuild their index.
+          - ai/mcp.md: Built-in MCP server exposing history search and command output to Claude Code, Cursor, and other AI tools.
+          - guide/agent-hooks.md: Capture commands from AI coding agents (Claude Code, Codex, opencode, pi) and filter by author.
         Guide:
           - guide/getting-started.md: First steps - install, import history, and start using Atuin.
           - guide/installation.md: Install via script, Homebrew, WinGet, Cargo, Nix, or from source.
@@ -144,12 +159,12 @@ plugins:
           - guide/basic-usage.md: What Atuin records, how to use the TUI, and common config tweaks.
           - guide/advanced-usage.md: Filter modes (global, host, session, directory, workspace) and search modes (prefix, fulltext, fuzzy, daemon-fuzzy).
           - guide/shell-integration.md: How shell hooks work, environment variables, and embedded terminals.
-          - guide/agent-hooks.md: Capture commands from AI coding agents (Claude Code, Codex, opencode, pi) and filter by author.
-          - guide/excluding-commands.md: Keep commands out of history with ignorespace, history_filter, and cwd_filter.
+          - guide/excluding-commands.md: Keep commands, their output, credential files and your own secrets out of history, captured output and threads, by goal - ignorespace, history_filter, cwd_filter, command_filter, sensitive_files, redact_patterns, capture_tools.
+          - guide/output-capture.md: Capture what each command printed - setup, reading and searching it, what's kept, privacy, and disk retention.
           - guide/delete-history.md: Delete single entries, bulk delete by query, remove duplicates, or wipe everything.
           - guide/theming.md: Customize the TUI with color themes.
         Configuration:
-          - configuration/config.md: Complete reference for ~/.config/atuin/config.toml - all settings with defaults and examples.
+          - configuration/config.md: Complete reference for ~/.atuin/config.toml - all settings with defaults and examples.
           - configuration/key-binding.md: Custom up-arrow filter mode, disable up-arrow or ctrl-r, vim mode.
           - configuration/advanced-key-binding.md: Full keymap customization with emacs, vim-normal, vim-insert, and inspector modes.
         Reference:
@@ -163,6 +178,7 @@ plugins:
           - reference/pty-proxy.md: Experimental PTY proxy with popup rendering over existing terminal output.
           - reference/import.md: Import history from bash, fish, zsh, replxx, mcfly, resh, and xonsh.
           - reference/info.md: Show config file paths, env vars, and version info.
+          - reference/output.md: The `atuin output search` command - full-text search over captured command output, with plain, pretty, and JSON output.
           - reference/list.md: List history entries with formatting, filtering by cwd/session, and custom output templates.
           - reference/prune.md: Delete entries matching history_filter config (useful after updating filters).
           - reference/search.md: Search history with wildcards, filters (cwd, exit code, before/after), and delete mode.
@@ -175,16 +191,6 @@ plugins:
           - self-hosting/docker.md: Deploy with Docker or Docker Compose.
           - self-hosting/kubernetes.md: Full Kubernetes deployment with Postgres, secrets, and ingress.
           - self-hosting/systemd.md: Systemd service unit with hardening options.
-        AI:
-          - ai/introduction.md: Atuin AI - command generation and lookup via LLM from your terminal.
-          - ai/settings.md: AI configuration in config.toml - enabled, endpoint, session timeout.
-          - ai/slash-commands.md: Slash commands available in Atuin AI.
-          - ai/user-context.md: Send additional context to the LLM via TERMINAL.md files and dynamic shell substitution.
-          - ai/skills.md: Reusable instruction sets (skills) for Atuin AI - playbooks, conventions, workflows.
-          - ai/tools-permissions.md: Tools the AI can use (shell, filesystem) and permission files to control access.
-          - ai/command-output.md: Let Atuin AI read command outputs - capture via pty-proxy and the daemon.
-          - ai/mcp.md: Built-in MCP server exposing history search and command output to Claude Code, Cursor, and other AI tools.
-          - ai/self-hosting.md: Self-hosting the Atuin AI backend.
         Misc:
           - known-issues.md: Known issues with ZFS and network filesystems.
           - integrations.md: Integrations with zsh-autosuggestions, zsh-vi-mode, ble.sh, and mcfly.
@@ -225,6 +231,7 @@ markdown_extensions:
   - pymdownx.emoji:
       emoji_index: !!python/name:material.extensions.emoji.twemoji
       emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - footnotes
 
 extra_css:
   - stylesheets/atuin.css
@@ -262,7 +269,8 @@ nav:
       - Advanced usage: guide/advanced-usage.md
       - Shell Integration: guide/shell-integration.md
       - AI Agent Hooks: guide/agent-hooks.md
-      - Excluding commands: guide/excluding-commands.md
+      - Keeping secrets out: guide/excluding-commands.md
+      - Capturing command output: guide/output-capture.md
       - Deleting history: guide/delete-history.md
       - Theming: guide/theming.md
   - Supported platforms: support.md
@@ -280,6 +288,7 @@ nav:
       - pty-proxy: reference/pty-proxy.md
       - import: reference/import.md
       - info: reference/info.md
+      - output: reference/output.md
       - history list: reference/list.md
       - history prune: reference/prune.md
       - search: reference/search.md
@@ -293,15 +302,8 @@ nav:
       - Kubernetes: self-hosting/kubernetes.md
       - Systemd: self-hosting/systemd.md
   - AI:
-      - Introduction: ai/introduction.md
-      - Settings: ai/settings.md
-      - "Slash Commands": ai/slash-commands.md
-      - "User-Defined Context": ai/user-context.md
-      - Skills: ai/skills.md
-      - "Tools & Permissions": ai/tools-permissions.md
-      - "Reading Command Output": ai/command-output.md
+      - Threads: ai/threads.md
       - "MCP Server": ai/mcp.md
-      - "Self Hosting & Local Models": ai/self-hosting.md
   - Known Issues: known-issues.md
   - Integrations: integrations.md
   - FAQ: faq.md

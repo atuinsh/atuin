@@ -19,6 +19,7 @@ use std::num::NonZeroU64;
 use atuin_common::encryption::paseto_v4;
 use atuin_common::range::{Chunks, RangeExt};
 use atuin_common::sync::MutEagerFutureCell;
+use atuin_common::userio;
 use atuin_domain::caps::{PackfileCap, PageSizeCap};
 use atuin_domain::record::{
     Diff, EncryptedData, Record, RecordId, RecordIdx, RecordSeriesKey, RecordStatus, RecordTag,
@@ -35,6 +36,7 @@ use super::sqlite_store::SqliteStore;
 use crate::api_client::Client;
 use crate::packfile::PackedPackfile;
 use crate::packfile::record::{PackManifestRecordView, ParsingError, UnpackError};
+use crate::settings::SyncMode;
 
 mod builder;
 pub use builder::{ClientSource, SyncSessionBuilder, SyncSessionInit};
@@ -54,22 +56,22 @@ pub enum SyncError {
     #[error("the local store is ahead of the remote, but for another host. has remote lost data?")]
     LocalAheadOtherHost,
 
-    #[error("an issue with the local database occurred: {msg:?}")]
+    #[error("an issue with the local database occurred: {msg}")]
     LocalStoreError {
         msg: String,
     },
 
-    #[error("something has gone wrong with the sync logic: {msg:?}")]
+    #[error("something has gone wrong with the sync logic: {msg}")]
     SyncLogicError {
         msg: String,
     },
 
-    #[error("operational error: {msg:?}")]
+    #[error("operational error: {msg}")]
     OperationalError {
         msg: String,
     },
 
-    #[error("a request to the sync server failed: {msg:?}")]
+    #[error("a request to the sync server failed: {msg}")]
     RemoteRequestError {
         msg: String,
     },
@@ -81,6 +83,11 @@ pub enum SyncError {
          machine with the value from the other machine"
     )]
     WrongKey,
+
+    #[error(
+        "sync is disabled: set `mode` under `[sync]` to `full`, `upload`, or `download` to sync"
+    )]
+    Disabled,
 }
 
 #[derive(Debug, Error)]
@@ -88,13 +95,13 @@ pub(crate) enum PackfileDownloadError {
     #[error("failed to load the packfile manifest: {0}")]
     PackManifest(#[from] ParsingError),
 
-    #[error("packfile download failed: {0}")]
+    #[error("packfile download failed: {0:#}")]
     Api(eyre::Report),
 
     #[error(transparent)]
     Unpack(#[from] UnpackError),
 
-    #[error("failed to store the unpacked history: {0}")]
+    #[error("failed to store the unpacked history: {0:#}")]
     Store(eyre::Report),
 }
 
@@ -134,6 +141,8 @@ pub struct SyncSession {
     /// An explicit page-size override set via [`Self::with_page_size`]. When `None`, the page size
     /// is negotiated from the server's capabilities. See [`Self::get_page_size`].
     page_size_override: Option<NonZeroU64>,
+    /// Whether sync uploads and downloads, uploads only, or refuses to run.
+    mode: SyncMode,
 }
 
 /// A [`SyncSession`] paired with an encryption key, for the operations that encrypt or decrypt.
@@ -150,6 +159,13 @@ impl SyncSession {
     #[must_use]
     pub fn with_page_size(mut self, page_size: NonZeroU64) -> Self {
         self.page_size_override = Some(page_size);
+        self
+    }
+
+    /// Set the sync mode, overriding the mode read from settings.
+    #[must_use]
+    pub const fn with_mode(mut self, mode: SyncMode) -> Self {
+        self.mode = mode;
         self
     }
 
@@ -214,10 +230,14 @@ impl SyncSession {
 
         let series = sample?;
 
-        let record = match self.client.records(&series).one().await {
+        let record = match self.client.records(&series).first_from(0).await {
             Ok(Some(record)) => record,
             Ok(None) => return None,
-            Err(e) => return Some(SyncError::RemoteRequestError { msg: e.to_string() }),
+            Err(e) => {
+                return Some(SyncError::RemoteRequestError {
+                    msg: format!("{e:#}"),
+                });
+            }
         };
 
         record.decrypt(key).err().map(|_| SyncError::WrongKey)
@@ -226,25 +246,21 @@ impl SyncSession {
     /// Fetch the remote's record status index.
     #[instrument(level = "trace", skip_all, err)]
     pub async fn record_status(&self) -> Result<RecordStatus, SyncError> {
-        self.client
-            .record_status()
-            .await
-            .map_err(|e| SyncError::RemoteRequestError { msg: e.to_string() })
+        self.client.record_status().await.map_err(|e| SyncError::RemoteRequestError {
+            msg: format!("{e:#}"),
+        })
     }
 
     #[instrument(level = "trace", skip_all, err)]
     pub async fn diff(&self) -> Result<(Vec<Diff>, RecordStatus), SyncError> {
-        let local_index = self
-            .store
-            .status()
-            .await
-            .map_err(|e| SyncError::LocalStoreError { msg: e.to_string() })?;
+        let local_index = self.store.status().await.map_err(|e| SyncError::LocalStoreError {
+            msg: format!("{e:#}"),
+        })?;
 
-        let remote_index = self
-            .client
-            .record_status()
-            .await
-            .map_err(|e| SyncError::RemoteRequestError { msg: e.to_string() })?;
+        let remote_index =
+            self.client.record_status().await.map_err(|e| SyncError::RemoteRequestError {
+                msg: format!("{e:#}"),
+            })?;
 
         let diff = local_index.diff(&remote_index);
 
@@ -355,11 +371,11 @@ impl Keyed<'_> {
             .progress_chars("#>-"),
         );
 
-        println!(
-            "Uploading {} records to {}/{}",
-            expected,
-            series.host_id.0.as_simple(),
-            series.tag
+        userio::log::info!(
+            "sync-upload-start",
+            count = expected,
+            host = series.host_id.0.as_simple().to_string(),
+            tag = series.tag.to_string()
         );
 
         while progress < expected {
@@ -369,7 +385,9 @@ impl Keyed<'_> {
                 .map_err(|e| {
                     error!("failed to read upload page: {e:?}");
 
-                    SyncError::LocalStoreError { msg: e.to_string() }
+                    SyncError::LocalStoreError {
+                        msg: format!("{e:#}"),
+                    }
                 })?;
 
             if page.is_empty() {
@@ -397,21 +415,27 @@ impl Keyed<'_> {
                     .await
                     .map_err(|e| {
                         error!("failed to pack packfile: {e}");
-                        SyncError::RemoteRequestError { msg: e.to_string() }
+                        SyncError::RemoteRequestError {
+                            msg: format!("{e:#}"),
+                        }
                     })?;
                 client
                     .upload_packfiles(stream::iter(packed.into_iter().map(Ok::<_, eyre::Report>)))
                     .await
                     .map_err(|e| {
                         error!("failed to upload packfile: {e}");
-                        SyncError::RemoteRequestError { msg: e.to_string() }
+                        SyncError::RemoteRequestError {
+                            msg: format!("{e:#}"),
+                        }
                     })?;
             }
 
             client.post_records(&page).await.map_err(|e| {
                 error!("failed to post records: {e:?}");
 
-                SyncError::RemoteRequestError { msg: e.to_string() }
+                SyncError::RemoteRequestError {
+                    msg: format!("{e:#}"),
+                }
             })?;
 
             progress += u64::conv(page.len());
@@ -442,42 +466,41 @@ impl Keyed<'_> {
         // pack whose history landed ABOVE a still-missing index; keying off the highest index would
         // never fetch the hole before it. Start from the actual missing index; records already
         // present above it will be "unnecessarily" redownloaded, but this is a no-op.
-        let first_missing_local = store
-            .first_gap(series)
-            .await
-            .map_err(|e| SyncError::LocalStoreError { msg: e.to_string() })?;
+        let first_missing_local =
+            store.first_gap(series, 0).await.map_err(|e| SyncError::LocalStoreError {
+                msg: format!("{e:#}"),
+            })?;
 
-        // One higher than the latest record index we have locally. The case described above where
-        // we have a hole in the sequence of record indices should not happen in practice; this
-        // variable is used to detect that situation so we can print a warning.
-        //
-        // TODO: This adds a slight runtime cost, but while the packfile feature is new, let's err
-        // on the side of catching potential problems.
+        // The latest record index we have locally. A hole below it should be rare, so we warn,
+        // then step over any holes the server can't fill instead of re-downloading everything
+        // above them on every sync.
         let latest = store
             .last(series)
             .await
-            .map_err(|e| SyncError::LocalStoreError { msg: e.to_string() })?
+            .map_err(|e| SyncError::LocalStoreError {
+                msg: format!("{e:#}"),
+            })?
             .map(|record| record.idx);
 
-        if first_missing_local != latest.map_or(0, |n| n + 1) {
-            tracing::warn!(
-                "first missing record index is {first_missing_local}, but latest record is {}",
-                std::fmt::from_fn(|f| {
-                    match latest {
-                        Some(n) => write!(f, "{n}"),
-                        None => write!(f, "(none)"),
-                    }
-                }),
-            );
-        }
+        let start = match latest {
+            Some(head) if first_missing_local < head => {
+                tracing::warn!(
+                    "first missing record index is {first_missing_local}, but latest record is \
+                     {head}"
+                );
+                // `None`: the server holds nothing from the hole up, so there is nothing to fetch.
+                self.first_fetchable(series, first_missing_local).await?.unwrap_or(remote + 1)
+            }
+            _ => first_missing_local,
+        };
 
-        let expected = (remote + 1).saturating_sub(first_missing_local);
+        let expected = (remote + 1).saturating_sub(start);
 
-        println!(
-            "Downloading {} records from {}/{}",
-            expected,
-            series.host_id.0.as_simple(),
-            series.tag
+        userio::log::info!(
+            "sync-download-start",
+            count = expected,
+            host = series.host_id.0.as_simple().to_string(),
+            tag = series.tag.to_string()
         );
 
         let pb = ProgressBar::new(expected);
@@ -493,12 +516,45 @@ impl Keyed<'_> {
             .progress_chars("#>-"),
         );
 
-        let chunks = (first_missing_local..first_missing_local + expected).chunks(page_size);
+        let chunks = (start..start + expected).chunks(page_size);
         let ret = self.download_pages(series, chunks, &pb).await?;
 
         pb.finish_with_message("Downloaded records");
 
         Ok(ret)
+    }
+
+    /// The first index at or after `gap` that we lack and the server has, if any. `gap` must be an
+    /// index we lack.
+    async fn first_fetchable(
+        &self,
+        series: &RecordSeriesKey,
+        mut gap: RecordIdx,
+    ) -> Result<Option<RecordIdx>, SyncError> {
+        loop {
+            let first = self.session.client.records(series).first_from(gap).await.map_err(|e| {
+                SyncError::RemoteRequestError {
+                    msg: format!("{e:#}"),
+                }
+            })?;
+            let Some(record) = first else {
+                return Ok(None);
+            };
+            // `<` only if the server ignores `start`; settle on `gap` rather than loop on it.
+            if record.idx <= gap {
+                return Ok(Some(gap));
+            }
+
+            gap = self.session.store.first_gap(series, record.idx).await.map_err(|e| {
+                SyncError::LocalStoreError {
+                    msg: format!("{e:#}"),
+                }
+            })?;
+            // The server just returned `record.idx`, so if we lack it, it's fetchable.
+            if gap == record.idx {
+                return Ok(Some(gap));
+            }
+        }
     }
 
     #[instrument(level = "trace", skip_all, fields(id = ?manifest.id), err)]
@@ -510,11 +566,12 @@ impl Keyed<'_> {
         let store = &self.session.store;
 
         // Skip only if this manifest's whole covered range is already present locally.
-        let first_gap = store
-            .first_gap(&RecordSeriesKey::new(view.record.host.id, RecordTag::History))
+        let range = view.range();
+        let present = store
+            .count_in(&RecordSeriesKey::new(view.record.host.id, RecordTag::History), &range)
             .await
             .map_err(PackfileDownloadError::Store)?;
-        if first_gap >= view.range().end {
+        if present == range.end - range.start {
             // Range already available locally. Return the IDs.
             let existing = view
                 .load_encrypted_packed_records(store)
@@ -553,7 +610,9 @@ impl Keyed<'_> {
         let pages = self.session.client.records(series).stream(chunks);
         futures::pin_mut!(pages);
         while let Some(page) = pages.next().await {
-            let page = page.map_err(|e| SyncError::RemoteRequestError { msg: e.to_string() })?;
+            let page = page.map_err(|e| SyncError::RemoteRequestError {
+                msg: format!("{e:#}"),
+            })?;
 
             // A packfile manifest's history must land in the store *before* the manifest itself, so
             // a stored manifest always has its records. Loose pages have no such step.
@@ -561,11 +620,11 @@ impl Keyed<'_> {
                 ret.extend(self.expand_manifests(&page).await?);
             }
 
-            self.session
-                .store
-                .push_batch(page.iter())
-                .await
-                .map_err(|e| SyncError::LocalStoreError { msg: e.to_string() })?;
+            self.session.store.push_batch(page.iter()).await.map_err(|e| {
+                SyncError::LocalStoreError {
+                    msg: format!("{e:#}"),
+                }
+            })?;
 
             ret.extend(page.iter().map(|f| f.id));
 
@@ -593,15 +652,18 @@ impl Keyed<'_> {
         while let Some((i, result)) = downloads.next().await {
             match result {
                 Ok(expanded) => ids.extend(expanded),
-                Err(e) if e.is_permanent() => error!(
-                    manifest_id = %page[i].id,
-                    host = %page[i].host.id,
+                Err(e) if e.is_permanent() => userio::log::error!(
+                    "sync-packfile-unexpandable",
+                    manifest = page[i].id.to_string(),
+                    host = page[i].host.id.to_string(),
                     idx = page[i].idx,
-                    "skipping unexpandable packfile manifest: {e}. you have lost data."
+                    error = e.to_string()
                 ),
                 Err(e) => {
                     error!("failed to download packfile: {e:?}");
-                    return Err(SyncError::RemoteRequestError { msg: e.to_string() });
+                    return Err(SyncError::RemoteRequestError {
+                        msg: format!("{e:#}"),
+                    });
                 }
             }
         }
@@ -676,17 +738,27 @@ impl Keyed<'_> {
         verdict
     }
 
-    /// Run a full sync: diff local against remote, verify the key can read the remote, resolve the
-    /// diff into operations, then apply them.
+    /// Run a sync according to the session's [`SyncMode`]: diff local against remote, verify the
+    /// key can read the remote, resolve the diff into operations, then apply them.
     #[instrument(level = "trace", skip_all, err)]
     pub async fn sync(&self) -> Result<(u64, Vec<RecordId>), SyncError> {
+        if self.session.mode == SyncMode::Off {
+            return Err(SyncError::Disabled);
+        }
+
         let (diff, remote_index) = self.session.diff().await?;
 
         if let Some(err) = self.key_valid_against(&remote_index).await {
             return Err(err);
         }
 
-        let operations = SyncSession::operations(diff)?;
+        let mut operations = SyncSession::operations(diff)?;
+        match self.session.mode {
+            SyncMode::Full => {}
+            SyncMode::Upload => operations.retain(|op| !matches!(op, Operation::Download { .. })),
+            SyncMode::Download => operations.retain(|op| !matches!(op, Operation::Upload { .. })),
+            SyncMode::Off => unreachable!("checked above"),
+        }
         self.sync_remote(operations).await
     }
 }
@@ -930,6 +1002,25 @@ mod tests {
         });
 
         assert_eq!(result_ops, operations);
+    }
+
+    /// reqwest's own message is only "error sending request for url (..)"; the reason it couldn't
+    /// connect is further down the chain.
+    #[rstest]
+    #[tokio::test]
+    async fn remote_error_keeps_the_connect_cause() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr: url::Url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        drop(listener);
+
+        let session = super::packfile_sync_tests::build_session(
+            super::packfile_sync_tests::mock_client(&addr),
+            super::packfile_sync_tests::memory_store().await,
+        )
+        .await;
+        let err = session.record_status().await.unwrap_err().to_string();
+
+        assert!(err.contains("tcp connect error"), "{err}");
     }
 }
 
@@ -1658,7 +1749,7 @@ mod packfile_sync_tests {
     /// already-local check. The lower manifest must NOT read the raised store head as proof its
     /// own range is present -- its range can still be an unfilled hole below the head, and it must
     /// download and fill it. The old head-index test (`last().idx >= end - 1`) got this wrong and
-    /// silently dropped the lower range ("packfiles not unpacking"); the `first_gap` check does not.
+    /// silently dropped the lower range ("packfiles not unpacking"); the `count_in` check does not.
     #[rstest]
     #[tokio::test]
     async fn download_packed_fills_a_hole_a_higher_range_masks(
@@ -2061,5 +2152,121 @@ mod page_size_tests {
             .with_page_size(NonZeroU64::new(7).unwrap());
 
         assert_eq!(session.get_page_size().await, NonZeroU64::new(7).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod sync_mode_tests {
+    use std::collections::HashMap;
+
+    use atuin_common::encryption::paseto_v4;
+    use atuin_common::utils::uuid_v7;
+    use atuin_domain::record::{
+        DecryptedData, Host, HostId, Record, RecordSeriesKey, RecordStatus, RecordTag,
+    };
+    use rstest::rstest;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::packfile_sync_tests::{build_session, key, memory_store, mock_client, seed_history};
+    use super::{SyncError, SyncMode};
+
+    #[rstest]
+    #[case::full(SyncMode::Full, 2, 2)]
+    #[case::upload(SyncMode::Upload, 2, 0)]
+    #[case::download(SyncMode::Download, 0, 2)]
+    #[tokio::test]
+    async fn sync_respects_mode(
+        key: paseto_v4::Key,
+        #[case] mode: SyncMode,
+        #[case] expected_uploaded: u64,
+        #[case] expected_downloaded: usize,
+    ) {
+        let local_host = HostId(uuid_v7());
+        let remote_host = HostId(uuid_v7());
+
+        let local_store = memory_store().await;
+        seed_history(&local_store, local_host, &key, 2).await;
+
+        let remote_0 = Record::builder()
+            .host(Host::new(remote_host))
+            .version("v1".into())
+            .tag(RecordTag::History)
+            .idx(0)
+            .data(DecryptedData(b"remote cmd 0".to_vec()))
+            .build()
+            .encrypt(&key);
+        let remote_1 = Record::builder()
+            .host(Host::new(remote_host))
+            .version("v1".into())
+            .tag(RecordTag::History)
+            .idx(1)
+            .data(DecryptedData(b"remote cmd 1".to_vec()))
+            .build()
+            .encrypt(&key);
+
+        let mut remote_tags = HashMap::new();
+        remote_tags.insert(RecordTag::History, 1);
+        let mut hosts = HashMap::new();
+        hosts.insert(remote_host, remote_tags);
+        let remote_status = RecordStatus { hosts };
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/record"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Atuin-Version", env!("CARGO_PKG_VERSION"))
+                    .set_body_json(&remote_status),
+            )
+            .mount(&server)
+            .await;
+        // Key check requests count=1; downloading the two remote records requests count=2.
+        Mock::given(method("GET"))
+            .and(path("/api/v0/record/next"))
+            .and(query_param("count", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![remote_0.clone()]))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/record/next"))
+            .and(query_param("count", "2"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![remote_0.clone(), remote_1.clone()]),
+            )
+            .expect(u64::from(expected_downloaded > 0))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v0/record"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(u64::from(expected_uploaded > 0))
+            .mount(&server)
+            .await;
+
+        let addr: url::Url = server.uri().parse().unwrap();
+        let session = build_session(mock_client(&addr), local_store.clone()).await.with_mode(mode);
+
+        let (uploaded, downloaded) = session.keyed(&key).sync().await.unwrap();
+        assert_eq!(uploaded, expected_uploaded);
+        assert_eq!(downloaded.len(), expected_downloaded);
+
+        let remote_series = RecordSeriesKey::new(remote_host, RecordTag::History);
+        assert_eq!(
+            local_store.last(&remote_series).await.unwrap().is_some(),
+            expected_downloaded > 0
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn sync_mode_off_refuses_to_sync(key: paseto_v4::Key) {
+        let server = MockServer::start().await;
+        let addr: url::Url = server.uri().parse().unwrap();
+        let session =
+            build_session(mock_client(&addr), memory_store().await).await.with_mode(SyncMode::Off);
+
+        let err = session.keyed(&key).sync().await.unwrap_err();
+        assert!(matches!(err, SyncError::Disabled), "expected Disabled, got {err:?}");
     }
 }

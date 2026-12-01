@@ -1,18 +1,17 @@
-use std::env;
 use std::sync::LazyLock;
 
 use atuin_common::filter::OrFilter;
 use atuin_common::rmp::decode::{self, Bytes, DecodeError};
 use atuin_common::rmp::encode::{self, ByteBuf, EncodeError};
 use atuin_common::secrets::contains_secret;
-use atuin_common::time::OffsetDateTimeExt;
+use atuin_common::time::TimestampExt;
 use atuin_common::utils::{normalize_optional_string, uuid_v7};
 use atuin_domain::record::{CmdOrigin, DecryptedData, UNKNOWN_USER};
 use easy_cast::Conv;
 use eyre::Result;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror;
-use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::settings::Settings;
@@ -21,12 +20,26 @@ pub(crate) mod builder;
 pub mod capture;
 pub mod store;
 
+pub use builder::HistoryImported;
 pub use capture::CommandCapture;
 
 /// Known AI agent author values. Used by [`History::is_agent`] to guess who ran a command when the
 /// entry does not state it, and so when matching against [`AuthorPattern::AllAgent`] and
 /// [`AuthorPattern::AllUser`].
-pub const KNOWN_AGENTS: &[&str] = &["claude-code", "codex", "copilot", "opencode", "pi"];
+pub const KNOWN_AGENTS: &[&str] = &[
+    "amp",
+    "antigravity",
+    "claude-code",
+    "codex",
+    "copilot",
+    "grok",
+    "hermes",
+    "kiro",
+    "omp",
+    "opencode",
+    "pi",
+    "vibe",
+];
 
 /// The spelling of [`AuthorPattern::AllUser`] on the command line and in the MCP tool schema.
 pub const AUTHOR_FILTER_ALL_USER: &str = "$all-user";
@@ -68,7 +81,7 @@ impl AuthorKind {
     /// The kind stated by the invoking integration's environment (`ATUIN_HISTORY_AUTHOR_KIND`).
     #[must_use]
     pub fn probe_current() -> Option<Self> {
-        let value = env::var(HISTORY_AUTHOR_KIND_ENV).ok()?;
+        let value = atuin_common::env::var(HISTORY_AUTHOR_KIND_ENV).ok()?;
         clap::ValueEnum::from_str(&value, true).ok()
     }
 }
@@ -124,7 +137,7 @@ const HISTORY_INTENT_ENV: &str = "ATUIN_HISTORY_INTENT";
 /// The author identity exported by the invoking integration (`ATUIN_HISTORY_AUTHOR`).
 #[must_use]
 pub fn probe_author() -> Option<String> {
-    normalize_optional_string(env::var(HISTORY_AUTHOR_ENV).ok())
+    normalize_optional_string(atuin_common::env::var(HISTORY_AUTHOR_ENV).ok())
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, derive_more::Display)]
@@ -296,6 +309,39 @@ impl HistoryId {
     }
 }
 
+/// The ID and start time of a shell [session](History::session).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellSession {
+    pub id: Uuid,
+    pub start: Timestamp,
+}
+
+impl ShellSession {
+    /// Parse a UUIDv7 session ID.
+    #[must_use]
+    pub fn parse(session: &str) -> Option<Self> {
+        // A session id is not guaranteed to be one of our UUIDv7s: ATUIN_SESSION comes from the
+        // environment, and a stray value whose version nibble reads as v1/v6/v7 can carry a
+        // timestamp far outside the unix-nanos range. Treat such a session as having no start time
+        // rather than overflowing.
+        let id = Uuid::parse_str(session).ok()?;
+        let (seconds, nanos) = id.get_timestamp()?.to_unix();
+        let start = i64::try_from(seconds)
+            .ok()?
+            .checked_mul(1_000_000_000)?
+            .checked_add(i64::from(nanos))?;
+
+        let start = Timestamp::from_nanosecond(start.into()).ok()?;
+        Some(Self { id, start })
+    }
+
+    /// The [start](Self::start) time, represented as nanoseconds since the Unix epoch.
+    #[must_use]
+    pub fn start_unix_nanos(&self) -> i64 {
+        i64::conv(self.start.as_nanosecond())
+    }
+}
+
 /// Client-side history entry.
 ///
 /// Client stores data unencrypted, and only encrypts it before sending to the server.
@@ -316,7 +362,7 @@ pub struct History {
     /// Stored as `client_id` in the database.
     pub id: HistoryId,
     /// When the command was run.
-    pub timestamp: OffsetDateTime,
+    pub timestamp: Timestamp,
     /// How long the command took to run.
     pub duration: i64,
     /// The exit code of the command.
@@ -334,7 +380,7 @@ pub struct History {
     /// Optional rationale for why the command was executed.
     pub intent: Option<String>,
     /// Timestamp, which is set when the entry is deleted, allowing a soft delete.
-    pub deleted_at: Option<OffsetDateTime>,
+    pub deleted_at: Option<Timestamp>,
     /// The shell used to run the command.
     pub shell: Option<String>,
     /// Whether a human or an agent wrote this command, if whatever captured it said so.
@@ -351,6 +397,19 @@ pub struct HistoryStats {
     pub exits: Vec<(i64, i64)>,
     pub day_of_week: Vec<(String, i64)>,
     pub duration_over_time: Vec<(String, i64)>,
+}
+
+/// How often a command ran, and when it first and last did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRuns {
+    pub command: String,
+    pub runs: u32,
+    /// How many of the runs exited non-zero, not counting the `-1` of a run whose exit is unknown.
+    pub failures: u32,
+    pub first: Timestamp,
+    pub last: Timestamp,
+    /// A directory the command ran in.
+    pub cwd: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -384,7 +443,7 @@ impl<'a> From<DecodeError<'a>> for HistoryDeserializeError<'a> {
 impl History {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        timestamp: OffsetDateTime,
+        timestamp: Timestamp,
         command: String,
         cwd: String,
         exit: i64,
@@ -393,19 +452,19 @@ impl History {
         cmd_origin: Option<CmdOrigin>,
         author: Option<String>,
         intent: Option<String>,
-        deleted_at: Option<OffsetDateTime>,
+        deleted_at: Option<Timestamp>,
         shell: Option<String>,
         author_kind: Option<AuthorKind>,
     ) -> Self {
         let session = session
-            .or_else(|| env::var("ATUIN_SESSION").ok())
+            .or_else(|| atuin_common::env::var("ATUIN_SESSION").ok())
             .unwrap_or_else(|| uuid_v7().as_simple().to_string());
         let cmd_origin = cmd_origin.unwrap_or_else(CmdOrigin::probe_current);
         let author = normalize_optional_string(author)
-            .or_else(|| normalize_optional_string(env::var(HISTORY_AUTHOR_ENV).ok()))
+            .or_else(|| normalize_optional_string(atuin_common::env::var(HISTORY_AUTHOR_ENV).ok()))
             .unwrap_or_else(|| cmd_origin.user().to_string());
         let intent = normalize_optional_string(intent)
-            .or_else(|| normalize_optional_string(env::var(HISTORY_INTENT_ENV).ok()));
+            .or_else(|| normalize_optional_string(atuin_common::env::var(HISTORY_INTENT_ENV).ok()));
         let shell = normalize_optional_string(shell);
 
         Self {
@@ -470,7 +529,7 @@ impl History {
         encode::write_array_len(&mut output, LATEST_SERIALIZED_FIELDS)?;
 
         encode::write_str(&mut output, &self.id.to_string())?;
-        encode::write_u64(&mut output, u64::conv(self.timestamp.unix_timestamp_nanos()))?;
+        encode::write_u64(&mut output, u64::conv(self.timestamp.as_nanosecond()))?;
         encode::write_sint(&mut output, self.duration)?;
         encode::write_sint(&mut output, self.exit)?;
         encode::write_str(&mut output, &self.command)?;
@@ -480,7 +539,7 @@ impl History {
 
         encode::write_optional(
             &mut output,
-            self.deleted_at.map(|d| u64::conv(d.unix_timestamp_nanos())),
+            self.deleted_at.map(|d| u64::conv(d.as_nanosecond())),
             encode::write_u64,
         )?;
         encode::write_str(&mut output, self.author.as_str())?;
@@ -567,7 +626,7 @@ impl History {
 
         Ok(Self {
             id: id.parse().map_err(HistoryDeserializeError::MalformedHistoryId)?,
-            timestamp: OffsetDateTime::from_unix_nanos_u64(timestamp),
+            timestamp: Timestamp::from_unix_nanos_u64(timestamp),
             duration,
             exit,
             command,
@@ -576,7 +635,7 @@ impl History {
             author: author.unwrap_or_else(|| cmd_origin.user().to_string()),
             cmd_origin,
             intent,
-            deleted_at: deleted_at.map(OffsetDateTime::from_unix_nanos_u64),
+            deleted_at: deleted_at.map(Timestamp::from_unix_nanos_u64),
             shell,
             author_kind,
         })
@@ -591,7 +650,7 @@ impl History {
     /// use atuin_client::history::History;
     ///
     /// let history: History = History::import()
-    ///     .timestamp(time::OffsetDateTime::now_utc())
+    ///     .timestamp(jiff::Timestamp::now())
     ///     .command("ls -la")
     ///     .build()
     ///     .into();
@@ -602,7 +661,7 @@ impl History {
     /// use atuin_client::history::History;
     ///
     /// let history: History = History::import()
-    ///     .timestamp(time::OffsetDateTime::now_utc())
+    ///     .timestamp(jiff::Timestamp::now())
     ///     .command("ls -la")
     ///     .cwd("/home/user")
     ///     .exit(0)
@@ -638,7 +697,7 @@ impl History {
     /// use atuin_client::history::History;
     ///
     /// let history: History = History::capture()
-    ///     .timestamp(time::OffsetDateTime::now_utc())
+    ///     .timestamp(jiff::Timestamp::now())
     ///     .command("ls -la")
     ///     .cwd("/home/user")
     ///     .build()
@@ -652,7 +711,7 @@ impl History {
     ///
     /// // this will not compile because `cwd` is missing
     /// let history: History = History::capture()
-    ///     .timestamp(time::OffsetDateTime::now_utc())
+    ///     .timestamp(jiff::Timestamp::now())
     ///     .command("ls -la")
     ///     .build()
     ///     .into();
@@ -676,7 +735,7 @@ impl History {
     /// use atuin_client::history::History;
     ///
     /// let history: History = History::daemon()
-    ///     .timestamp(time::OffsetDateTime::now_utc())
+    ///     .timestamp(jiff::Timestamp::now())
     ///     .command("ls -la")
     ///     .cwd("/home/user")
     ///     .session("018deb6e8287781f9973ef40e0fde76b")
@@ -692,7 +751,7 @@ impl History {
     ///
     /// // this will not compile because `hostname` is missing
     /// let history: History = History::daemon()
-    ///     .timestamp(time::OffsetDateTime::now_utc())
+    ///     .timestamp(jiff::Timestamp::now())
     ///     .command("ls -la")
     ///     .cwd("/home/user")
     ///     .session("018deb6e8287781f9973ef40e0fde76b")
@@ -712,7 +771,7 @@ impl History {
     ///
     /// // this will not compile because `id` field is missing
     /// let history: History = History::from_db()
-    ///     .timestamp(time::OffsetDateTime::now_utc())
+    ///     .timestamp(jiff::Timestamp::now())
     ///     .command("ls -la".to_string())
     ///     .cwd("/home/user".to_string())
     ///     .exit(0)
@@ -749,11 +808,13 @@ impl History {
 mod tests {
     use atuin_common::filter::OrFilter;
     use atuin_domain::record::CmdOrigin;
+    use jiff::Timestamp;
     use regex::RegexSet;
     use rstest::*;
-    use time::macros::datetime;
 
-    use super::{AuthorKind, AuthorPattern, History, all_user_author_filter, is_known_agent};
+    use super::{
+        AuthorKind, AuthorPattern, History, ShellSession, all_user_author_filter, is_known_agent,
+    };
     use crate::history::Version;
     use crate::settings::Settings;
 
@@ -774,7 +835,7 @@ mod tests {
     fn entry(author: &str, origin: &str, author_kind: Option<AuthorKind>) -> History {
         #[allow(deprecated, reason = "the bare-hostname test case has no `:` separator")]
         History::import()
-            .timestamp(time::OffsetDateTime::now_utc())
+            .timestamp(jiff::Timestamp::now())
             .command("git status")
             .cmd_origin(CmdOrigin::parse_lenient(origin))
             .author(author)
@@ -807,7 +868,7 @@ mod tests {
         #[case] expected: bool,
     ) {
         let history: History = History::capture()
-            .timestamp(time::OffsetDateTime::now_utc())
+            .timestamp(jiff::Timestamp::now())
             .command(command)
             .cwd(cwd)
             .build()
@@ -850,7 +911,7 @@ mod tests {
         #[case] expected: Option<AuthorKind>,
     ) {
         let history: History = History::capture()
-            .timestamp(time::OffsetDateTime::now_utc())
+            .timestamp(jiff::Timestamp::now())
             .command("git status")
             .cwd("/")
             .author(author)
@@ -924,7 +985,7 @@ mod tests {
         };
 
         let stripe_key: History = History::capture()
-            .timestamp(time::OffsetDateTime::now_utc())
+            .timestamp(jiff::Timestamp::now())
             .command("curl foo.com/bar?key=sk_test_1234567890abcdefghijklmnop")
             .cwd("/")
             .build()
@@ -936,7 +997,7 @@ mod tests {
     #[rstest]
     #[case::basic(History {
         id: "66d16cbee7cd47538e5c5b8b44e9006e".parse().unwrap(),
-        timestamp: datetime!(2023-05-28 18:35:40.633872 +00:00),
+        timestamp: "2023-05-28T18:35:40.633872+00:00".parse::<Timestamp>().unwrap(),
         duration: 49_206_000,
         exit: 0,
         command: "git status".to_owned(),
@@ -951,7 +1012,7 @@ mod tests {
     })]
     #[case::deleted(History {
         id: "66d16cbee7cd47538e5c5b8b44e9006e".parse().unwrap(),
-        timestamp: datetime!(2023-05-28 18:35:40.633872 +00:00),
+        timestamp: "2023-05-28T18:35:40.633872+00:00".parse::<Timestamp>().unwrap(),
         duration: 49_206_000,
         exit: 0,
         command: "git status".to_owned(),
@@ -960,13 +1021,13 @@ mod tests {
         cmd_origin: CmdOrigin::try_from("fvfg936c0kpf:conrad.ludgate").unwrap(),
         author: "conrad.ludgate".to_owned(),
         intent: None,
-        deleted_at: Some(datetime!(2023-11-19 20:18 +00:00)),
+        deleted_at: Some("2023-11-19T20:18:00+00:00".parse::<Timestamp>().unwrap()),
         shell: Some("bash".into()),
         author_kind: Some(AuthorKind::User),
     })]
     #[case::with_author_and_intent(History {
         id: "66d16cbee7cd47538e5c5b8b44e9006e".parse().unwrap(),
-        timestamp: datetime!(2023-05-28 18:35:40.633872 +00:00),
+        timestamp: "2023-05-28T18:35:40.633872+00:00".parse::<Timestamp>().unwrap(),
         duration: 49_206_000,
         exit: 0,
         command: "git status".to_owned(),
@@ -1017,7 +1078,7 @@ mod tests {
     fn expected_v2() -> History {
         History {
             id: "66d16cbee7cd47538e5c5b8b44e9006e".parse().unwrap(),
-            timestamp: datetime!(2023-05-28 18:35:40.633872 +00:00),
+            timestamp: "2023-05-28T18:35:40.633872+00:00".parse::<Timestamp>().unwrap(),
             duration: 49_206_000,
             exit: 0,
             command: "git status".to_owned(),
@@ -1026,7 +1087,7 @@ mod tests {
             cmd_origin: CmdOrigin::try_from("fvfg936c0kpf:conrad.ludgate").unwrap(),
             author: "conrad.ludgate".to_owned(),
             intent: Some("sample intent".to_owned()),
-            deleted_at: Some(time::OffsetDateTime::from_unix_timestamp(1_784_080_673).unwrap()),
+            deleted_at: Some(jiff::Timestamp::from_second(1_784_080_673).unwrap()),
             shell: Some("zsh".into()),
             author_kind: None,
         }
@@ -1084,5 +1145,19 @@ mod tests {
         } else {
             assert!(got.is_err(), "unexpected success deserializing as {decode_as}");
         }
+    }
+
+    /// `ATUIN_SESSION` comes from the environment: a stray value whose version nibble reads as a
+    /// timestamped UUID can carry a timestamp far outside the unix-nanos range, which must mean
+    /// "no start time" rather than an overflow.
+    #[rstest]
+    #[case::a_real_v7_session(atuin_common::utils::uuid_v7().to_string(), true)]
+    #[case::not_a_uuid("not-a-uuid".to_string(), false)]
+    #[case::out_of_range_timestamp("ffffffff-ffff-1fff-bfff-ffffffffffff".to_string(), false)]
+    fn shell_session_tolerates_hostile_session_ids(
+        #[case] session_id: String,
+        #[case] has_start: bool,
+    ) {
+        assert_eq!(ShellSession::parse(&session_id).is_some(), has_start);
     }
 }

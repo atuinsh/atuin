@@ -80,8 +80,8 @@ use sqlx::{Connection, Row, Sqlite};
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::{
-    Body, MessageInfo, Next, OpencodeMessage, POLL, Reads, epoch_millis, file_identity, json, text,
-    tokens, usage_of,
+    Body, MessageInfo, Next, OpencodeMessage, POLL, Reads, SOURCE, epoch_millis, exited_non_zero,
+    file_identity, json, text, tokens, tool_patch, usage_of,
 };
 use crate::db::sqlite::TransientResultCode;
 use crate::db::sqlite::observe::{ObserveError, ReplayBehavior};
@@ -89,127 +89,80 @@ use crate::db::{query_as, query_scalar};
 use crate::harnesstools::session::model::{
     Content, Role, StopReason, ToolCallId, ToolResult, ToolUse,
 };
-use crate::harnesstools::session::{Checkpoint, MessageError};
+use crate::harnesstools::session::{Checkpoint, Message as _, MessageError};
 use crate::os::fs::FdIdentity;
-
-/// The first line of the prompt a subagent session starts with (`tool/plugin/subagent.ts`,
-/// `config/plugin/command.ts`): written by opencode, not typed by anyone.
-const SUBAGENT_PROMPT: &str = "You are a subagent spawned by another session.";
 
 /// Light rows a pass reads at a time.
 const ROWS: usize = 256;
 
-/// A place in one layout of a session: the `seq` of the last row passed and a digest of its id.
+/// A place in one layout of a session: the `seq` of the last row passed and the low half of its
+/// id's xxh3, which is what a [`checkpoint`] holding both layouts has room for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Mark {
     pub(super) seq: i64,
-    digest: Digest,
-}
-
-/// How much of an id's xxh3 a mark keeps: all of it, or the low half a checkpoint holding both
-/// layouts has room for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Digest {
-    Full(u64),
-    Low(u32),
+    digest: u32,
 }
 
 impl Mark {
     pub(super) fn of(seq: i64, id: &str) -> Self {
         Self {
             seq,
-            digest: Digest::Full(xxh3_64(id.as_bytes())),
+            digest: Self::digest_of(id),
         }
     }
 
     /// Whether `id` is the id of the row this mark was taken at.
     pub(super) fn names(&self, id: &str) -> bool {
-        let hash = xxh3_64(id.as_bytes());
-        match self.digest {
-            Digest::Full(digest) => hash == digest,
-            Digest::Low(low) => Self::low_of(hash) == low,
-        }
-    }
-
-    const fn low(&self) -> u32 {
-        match self.digest {
-            Digest::Full(hash) => Self::low_of(hash),
-            Digest::Low(low) => low,
-        }
+        Self::digest_of(id) == self.digest
     }
 
     #[allow(clippy::cast_possible_truncation, reason = "the low half is the point")]
-    const fn low_of(hash: u64) -> u32 {
-        hash as u32
+    fn digest_of(id: &str) -> u32 {
+        xxh3_64(id.as_bytes()) as u32
     }
 }
 
-/// The bit a checkpoint holding both layouts sets.
-const BOTH: u64 = 1 << 63;
-/// How many bits of such a checkpoint hold the 2.0 layout's place.
+/// The top bit, which every checkpoint sets above the places it packs.
+const PACKED: u64 = 1 << 63;
+/// How many bits of a checkpoint hold the 2.0 layout's place.
 const NEXT_BITS: u32 = 31;
 
 /// The checkpoint of a session whose 1.x layout was read up to `legacy` and whose 2.0 layout up
-/// to `next`.
-///
-/// A session read in its 1.x layout alone keeps the checkpoint it always had: the row's `seq`
-/// and the full digest of its id, so a checkpoint stored before 2.0 support still resumes. Once
-/// the 2.0 layout has a place, both are packed into one: the top bit set, then each place's `seq`
-/// plus one (zero for none), the 1.x one above the 2.0 one, so that the checkpoint grows as
-/// either place does; the digest holds the low halves of both ids' digests. A place too far on
-/// to pack -- two billion events into one session -- is left out and read again.
+/// to `next`: the top bit set, then each place's `seq` plus one (zero for none), the 1.x one above
+/// the 2.0 one, so that the checkpoint grows as either place does; the digest holds both marks'
+/// digests. A place too far on to pack -- two billion events into one session -- is left out and
+/// read again.
 pub(super) fn checkpoint(legacy: Option<(i64, &str)>, next: Option<Mark>) -> Checkpoint {
-    let legacy = legacy.map(|(seq, id)| Mark::of(seq, id));
-    let Some(next) = next else {
-        return match legacy {
-            Some(mark) => Checkpoint {
-                at: u64::try_from(mark.seq).unwrap_or_default(),
-                digest: match mark.digest {
-                    Digest::Full(digest) => digest,
-                    Digest::Low(low) => u64::from(low),
-                },
-            },
-            None => Checkpoint {
-                at: BOTH,
-                digest: 0,
-            },
-        };
-    };
     let plus_one = |mark: Option<Mark>, bits: u32| {
         mark.and_then(|mark| u64::try_from(mark.seq).ok())
             .map(|seq| seq + 1)
             .filter(|place| *place < 1 << bits)
             .zip(mark)
     };
-    let (legacy_at, legacy_low) =
-        plus_one(legacy, 32).map_or((0, 0), |(at, mark)| (at, mark.low()));
-    let (next_at, next_low) =
-        plus_one(Some(next), NEXT_BITS).map_or((0, 0), |(at, mark)| (at, mark.low()));
+    let legacy = legacy.map(|(seq, id)| Mark::of(seq, id));
+    let (legacy_at, legacy_digest) =
+        plus_one(legacy, 32).map_or((0, 0), |(at, mark)| (at, mark.digest));
+    let (next_at, next_digest) =
+        plus_one(next, NEXT_BITS).map_or((0, 0), |(at, mark)| (at, mark.digest));
     Checkpoint {
-        at: BOTH | legacy_at << NEXT_BITS | next_at,
-        digest: u64::from(legacy_low) << 32 | u64::from(next_low),
+        at: PACKED | legacy_at << NEXT_BITS | next_at,
+        digest: u64::from(legacy_digest) << 32 | u64::from(next_digest),
+        generation: 0,
     }
 }
 
 /// The places a checkpoint names in each layout (see [`checkpoint`]).
 pub(super) fn unpack(from: Checkpoint) -> (Option<Mark>, Option<Mark>) {
-    if from.at & BOTH == 0 {
-        let legacy = i64::try_from(from.at).ok().map(|seq| Mark {
-            seq,
-            digest: Digest::Full(from.digest),
-        });
-        return (legacy, None);
-    }
     let place = |at: u64, low: u64| {
         let seq = i64::try_from(at.checked_sub(1)?).ok()?;
         Some(Mark {
             seq,
-            digest: Digest::Low(u32::try_from(low & 0xffff_ffff).unwrap_or_default()),
+            digest: u32::try_from(low & 0xffff_ffff).unwrap_or_default(),
         })
     };
     let next_mask = (1 << NEXT_BITS) - 1;
     (
-        place((from.at & !BOTH) >> NEXT_BITS, from.digest >> 32),
+        place((from.at & !PACKED) >> NEXT_BITS, from.digest >> 32),
         place(from.at & next_mask, from.digest),
     )
 }
@@ -288,7 +241,7 @@ impl Reader {
             self.delivered.insert(seq);
         } else {
             self.mark = Some(Mark::of(seq, id));
-            self.delivered = self.delivered.split_off(&(seq + 1));
+            self.delivered.retain(|&delivered| delivered > seq);
         }
     }
 }
@@ -346,7 +299,13 @@ impl Pass<'_> {
                     self.state = state;
                     self.stage = Stage::Rows;
                     if reader.info.as_ref().is_none_or(|said| !said.says(&info)) {
-                        let message = info.message();
+                        // A title read with the session from its start is the one it has; one
+                        // read past rows delivered before may be a rename since.
+                        let renamed = match &reader.info {
+                            Some(said) => said.title != info.title,
+                            None => reader.mark.is_some(),
+                        };
+                        let message = info.message(renamed);
                         reader.info = Some(info);
                         return Some((reader.mark, Ok(message)));
                     }
@@ -399,7 +358,9 @@ impl Pass<'_> {
             reader.passed(row.seq, &row.id, self.gap);
             return None;
         }
-        let Some(full) = reader.reads.row(&reader.session, row.seq, self.state.legacy).await else {
+        let Some(full) =
+            reader.reads.row(&reader.session, row.seq, self.state.legacy, self.state.parts).await
+        else {
             reader.failed = true;
             self.stage = Stage::Done;
             return None;
@@ -436,6 +397,8 @@ struct State {
     moves: Vec<Moved>,
     /// Whether the database keeps opencode 1.x's `message` table, whose copies are skipped.
     legacy: bool,
+    /// Whether the database has a `session_part` table (see [`data_of`]).
+    parts: bool,
 }
 
 impl State {
@@ -501,18 +464,23 @@ impl SessionInfo {
 
     /// The session info as the message a 1.x `session.updated.1` row would be: its title, its
     /// directory, and the session it came from -- a subagent's parent, or the session a fork
-    /// copied.
-    fn message(&self) -> OpencodeMessage {
+    /// copied. Stamped when the session was last updated if it was `renamed` since it was last
+    /// read, else when it was created (see `OpencodeMessage::session`).
+    fn message(&self, renamed: bool) -> OpencodeMessage {
         let mut info = serde_json::json!({
             "id": self.id,
             "title": self.title,
             "directory": self.directory,
             "time": {"created": self.created, "updated": self.updated},
         });
-        if let Some(parent) = self.parent.as_ref().or(self.fork.as_ref()) {
+        // `parentID` is a subagent's parent, as in 1.x; a fork's source (no 1.x equivalent) goes
+        // under its own key so the two stay apart.
+        if let Some(parent) = &self.parent {
             info["parentID"] = Value::from(parent.as_str());
+        } else if let Some(fork) = &self.fork {
+            info["forkedFrom"] = Value::from(fork.as_str());
         }
-        OpencodeMessage::session(serde_json::json!({ "info": info }))
+        OpencodeMessage::session(serde_json::json!({ "info": info }), renamed)
             .expect("the info is an object")
     }
 }
@@ -548,6 +516,8 @@ struct Full {
     data: Option<String>,
     /// Whether the row is opencode's copy of a 1.x message (see the module docs).
     migrated: bool,
+    /// For a session going idle, whether the call it ended on said why it failed already.
+    reported: bool,
 }
 
 impl<'r> sqlx::FromRow<'r, SqliteRow> for Full {
@@ -560,6 +530,7 @@ impl<'r> sqlx::FromRow<'r, SqliteRow> for Full {
             created: row.try_get_unchecked("time_created")?,
             data: text(row, "data")?,
             migrated: migrated.is_some_and(|migrated| migrated != 0),
+            reported: false,
         })
     }
 }
@@ -626,6 +597,7 @@ impl Full {
                 return Some(Err(MessageError::from(err)));
             }
         };
+        let session = info.id.as_str();
         let time = epoch_millis(&data["time"]["created"]).or(self.created);
         let said = |role: Role, content: Vec<Content>| Next {
             role,
@@ -635,16 +607,14 @@ impl Full {
             stop: None,
         };
         let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();
-        let (next, info) = match self.kind.as_str() {
-            "user" => {
-                let prompt = text("text");
-                let role = if prompt.starts_with(SUBAGENT_PROMPT) {
-                    Role::System
-                } else {
-                    Role::User
-                };
-                (said(role, vec![Content::Text(prompt)]), None)
+        let (mut next, info) = match self.kind.as_str() {
+            // a goal the user set, said in a kickoff opencode wrote
+            "user" | "synthetic" if let Some(goal) = goal_set(&data, &self.kind) => {
+                (said(Role::User, vec![Content::Text(goal)]), None)
             }
+            // a subagent's prompt included: opencode writes its first line, the rest is the task
+            // the subagent was given (`tool/plugin/subagent.ts`)
+            "user" => (said(Role::User, vec![Content::Text(text("text"))]), None),
             // text opencode wrote into the conversation itself
             "synthetic" | "system" | "skill" => {
                 (said(Role::System, vec![Content::Text(text("text"))]), None)
@@ -668,9 +638,14 @@ impl Full {
                     Some("interrupted") => StopReason::Aborted,
                     _ => return None,
                 };
+                // said already by the call the turn ended on, but for one that made none (a model
+                // that isn't there)
+                let error = &data["error"];
+                let error = (error.is_object() && !self.reported)
+                    .then(|| Content::Error(error_text(error)));
                 let next = Next {
                     stop: Some(stop),
-                    ..said(Role::System, Vec::new())
+                    ..said(Role::System, error.into_iter().collect())
                 };
                 (next, None)
             }
@@ -687,6 +662,10 @@ impl Full {
                 }));
             }
         };
+        // a message atuin wrote from rows of its own is read back as the first of them
+        if let Some(source) = written_from(&data, session)["source"].as_str() {
+            source.clone_into(&mut next.id);
+        }
         Some(Ok(OpencodeMessage {
             role: next.role.clone(),
             body: Body::Next(next),
@@ -702,6 +681,7 @@ impl Full {
             role: Role::Assistant,
             turn: Some(turn(epoch_millis(&data["time"]["created"]), model, of, &data["tokens"])),
             model: model["id"].as_str().map(str::to_owned),
+            provider: model["providerID"].as_str().map(str::to_owned),
             cwd: state.cwd_at(self.seq),
             ..MessageInfo::unknown()
         }
@@ -726,11 +706,15 @@ impl Full {
                         input: state["input"].clone(),
                     }));
                     match state["status"].as_str() {
-                        Some("completed") => content.push(Content::ToolResult(ToolResult {
-                            call,
-                            output: state["content"].clone(),
-                            error: false,
-                        })),
+                        Some("completed") => {
+                            let patch = tool_patch(&call, &state["metadata"]);
+                            content.push(Content::ToolResult(ToolResult {
+                                call,
+                                output: state["content"].clone(),
+                                error: exited_non_zero(&state["metadata"]),
+                            }));
+                            content.extend(patch.map(Content::Patch));
+                        }
                         Some("error") => content.push(Content::ToolResult(ToolResult {
                             call,
                             output: Value::from(error_text(&state["error"])),
@@ -768,7 +752,7 @@ impl Full {
         let (content, stop) = if data["status"] == "failed" {
             (vec![Content::Error(error_text(&data["error"]))], Some(StopReason::Error))
         } else {
-            (vec![Content::Summary(data["summary"].as_str().unwrap_or_default().to_owned())], None)
+            (vec![Content::Summary(summary_of(data))], None)
         };
         let next = Next {
             role: Role::Assistant,
@@ -781,14 +765,221 @@ impl Full {
     }
 }
 
+/// A completed compaction's summary: its `summary`, or, for a provider's own compaction, which
+/// leaves that empty, the summary in the window it replays instead (`native.messages`, as
+/// `compaction` parts). An encrypted one has no text to read.
+fn summary_of(data: &Value) -> String {
+    let summary = data["summary"].as_str().unwrap_or_default();
+    if !summary.is_empty() {
+        return summary.to_owned();
+    }
+    let messages = data["native"]["messages"].as_array().into_iter().flatten();
+    let parts = messages.flat_map(|message| message["content"].as_array().into_iter().flatten());
+    let texts: Vec<&str> = parts
+        .filter(|part| part["type"] == "compaction")
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    texts.join("\n\n")
+}
+
+/// The goal a user set with `/goal`, when `data` is the kickoff opencode sends the model for it
+/// (`plugin/goal.ts`): a `synthetic` row with a description, or a `user` one when the command
+/// carried attachments, holding the objective (trimmed, unquoted) escaped. The goal's
+/// continuations repeat the objective, but are `synthetic` rows without a description, and stay
+/// opencode's own text.
+fn goal_set(data: &Value, kind: &str) -> Option<String> {
+    let kickoff = kind == "user" || data["description"].is_string();
+    if data["metadata"]["source"] != "goal" || !kickoff {
+        return None;
+    }
+    let (_, rest) = data["text"].as_str()?.split_once("<untrusted_objective>\n")?;
+    let (objective, _) = rest.split_once("\n</untrusted_objective>")?;
+    let objective = objective.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    Some(format!("/goal {objective}"))
+}
+
+/// What a message atuin wrote of session `session` says it was written from (see [`SOURCE`]),
+/// `Null` for any other: opencode's own fork copies a message whole, `metadata` and all, into
+/// another session, where it is a row of that session's own.
+fn written_from<'a>(data: &'a Value, session: &str) -> &'a Value {
+    let written = &data["metadata"][SOURCE];
+    if written["session"] == session {
+        written
+    } else {
+        &Value::Null
+    }
+}
+
 /// The tables a read of the 2.0 layout looks for.
 async fn tables(conn: &mut SqliteConnection) -> Result<Vec<String>, sqlx::Error> {
     query_scalar::<Sqlite, String>(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_v2', \
-         'session_message', 'event_sequence', 'message')",
+         'session_message', 'session_part', 'event_sequence', 'message')",
     )
     .fetch_all(conn)
     .await
+}
+
+/// A `session_message` row's data (`m`), with, for an assistant's message whose parts opencode
+/// keeps as `session_part` rows (2.4+), those parts ahead of any it holds inline as its content,
+/// as opencode reads it (`withParts` in `session/history.ts`). `json()` keeps the array JSON
+/// through the subquery, which SQLite 3.50+ would otherwise hand `json_set` as a string.
+fn data_of(parts: bool) -> &'static str {
+    if parts {
+        "CASE WHEN m.type != 'assistant' OR json_valid(m.data) = 0 OR NOT EXISTS (SELECT 1 FROM \
+         session_part p WHERE p.message_id = m.id) THEN m.data ELSE json_set(m.data, '$.content', \
+         json((SELECT json_group_array(CASE WHEN j THEN json(v) ELSE v END) FROM (SELECT 0 AS k, \
+         p.ordinal AS o, p.data AS v, 1 AS j FROM session_part p WHERE p.message_id = m.id AND \
+         json_valid(p.data) UNION ALL SELECT 1, c.key, c.value, c.type IN ('object', 'array') FROM \
+         json_each(m.data, '$.content') c WHERE json_type(m.data, '$.content') = 'array' ORDER BY \
+         k, o)))) END AS data"
+    } else {
+        "m.data"
+    }
+}
+
+/// A 2.0 session as opencode holds it now, for sync (see `projection`).
+#[derive(Debug)]
+pub(super) struct Held {
+    pub(super) directory: Option<String>,
+    pub(super) created: Option<i64>,
+    /// When opencode last updated the session or any of its rows.
+    pub(super) updated: Option<i64>,
+    /// A revert is pending.
+    pub(super) reverting: bool,
+    /// Its rows, in `seq` order.
+    pub(super) rows: Vec<HeldRow>,
+}
+
+/// A row of a [`Held`] session.
+#[derive(Debug)]
+pub(super) struct HeldRow {
+    pub(super) id: String,
+    pub(super) kind: String,
+    pub(super) created: Option<i64>,
+    pub(super) data: Option<String>,
+    /// opencode is done writing it (see [`Reads::rows`]).
+    pub(super) settled: bool,
+    /// The id capture delivers the row under; `None` for a row it delivers nothing of: one with
+    /// no message, one not settled yet, or a copy of a 1.x message.
+    pub(super) delivered: Option<String>,
+    /// The other rows atuin wrote the message from, which it holds without a row of their own
+    /// (see [`SOURCE`]).
+    pub(super) merged: Vec<String>,
+}
+
+/// Session `id` as `conn`'s `session_v2` and `session_message` tables hold it; `None` when they
+/// hold no such session, or aren't there.
+pub(super) async fn held(
+    conn: &mut SqliteConnection,
+    id: &str,
+) -> Result<Option<Held>, sqlx::Error> {
+    let tables = tables(&mut *conn).await?;
+    let has = |name: &str| tables.iter().any(|table| table == name);
+    let data = data_of(has("session_part"));
+    let plain = format!(
+        "SELECT m.id, m.seq, m.type, m.time_created, {data}, 0 AS migrated FROM session_message m \
+         WHERE m.session_id = ?1 ORDER BY m.seq"
+    );
+    // as `Reads::row` tells a copy of a 1.x message
+    let legacy_sql = format!(
+        "SELECT m.id, m.seq, m.type, m.time_created, {data}, EXISTS (SELECT 1 FROM message l \
+         WHERE l.session_id = m.session_id AND (l.id = m.id OR (m.type = 'synthetic' AND \
+         substr(l.id, 1, 16) = substr(m.id, 1, 16)))) AS migrated FROM session_message m WHERE \
+         m.session_id = ?1 ORDER BY m.seq"
+    );
+    if !has("session_v2") || !has("session_message") {
+        return Ok(None);
+    }
+    let Some(info) = query_as::<Sqlite, SessionInfo>(
+        "SELECT id, title, parent_id, fork_session_id, directory, time_created, time_updated FROM \
+         session_v2 WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let revert =
+        query_scalar::<Sqlite, Option<String>>("SELECT revert FROM session_v2 WHERE id = ?1")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let updated = query_scalar::<Sqlite, Option<i64>>(if has("session_part") {
+        "SELECT MAX(t) FROM (SELECT time_updated AS t FROM session_v2 WHERE id = ?1 UNION ALL \
+         SELECT time_updated FROM session_message WHERE session_id = ?1 UNION ALL SELECT \
+         time_updated FROM session_part WHERE session_id = ?1)"
+    } else {
+        "SELECT MAX(t) FROM (SELECT time_updated AS t FROM session_v2 WHERE id = ?1 UNION ALL \
+         SELECT time_updated FROM session_message WHERE session_id = ?1)"
+    })
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let legacy = has("message");
+    let rows = query_as::<Sqlite, Full>(sqlx::AssertSqlSafe(if legacy {
+        legacy_sql
+    } else {
+        plain
+    }))
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let state = State {
+        info: Some(info.clone()),
+        legacy,
+        ..State::default()
+    };
+    // whether the call each row's turn ended on so far carries an error (see `Full::reported`)
+    let mut reported = false;
+    let rows = rows
+        .into_iter()
+        .map(|mut full| {
+            let parsed = full.data.as_deref().and_then(|data| json(data).ok()).unwrap_or_default();
+            full.reported = reported;
+            if matches!(full.kind.as_str(), "user" | "assistant" | "compaction") {
+                reported = parsed["error"].is_object();
+            }
+            let settled = match full.kind.as_str() {
+                "assistant" => !parsed["time"]["completed"].is_null(),
+                "compaction" => parsed["status"] != "running",
+                _ => true,
+            };
+            let (id, kind, created, data) =
+                (full.id.clone(), full.kind.clone(), full.created, full.data.clone());
+            let merged = written_from(&parsed, &info.id)["merged"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect();
+            let delivered = if settled && !full.migrated {
+                match full.message(&info, &state) {
+                    Some(Ok(message)) => message.id().map(String::from),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            HeldRow {
+                id,
+                kind,
+                created,
+                data,
+                settled,
+                delivered,
+                merged,
+            }
+        })
+        .collect();
+    Ok(Some(Held {
+        directory: info.directory,
+        created: info.created,
+        updated,
+        reverting: revert.is_some_and(|r| !r.trim().is_empty() && r != "null"),
+        rows,
+    }))
 }
 
 impl Reads {
@@ -863,6 +1054,7 @@ impl Reads {
                     restart,
                     moves,
                     legacy: has("message"),
+                    parts: has("session_part"),
                 })
             })
         })
@@ -896,27 +1088,56 @@ impl Reads {
 
     /// The row of `session` at `seq`, whole, and whether it is a copy of a 1.x message when the
     /// database keeps 1.x's `message` table (`legacy`). `Some(None)` for a row gone since.
-    async fn row(self: &Arc<Self>, session: &str, seq: i64, legacy: bool) -> Option<Option<Full>> {
-        const PLAIN: &str = "SELECT id, seq, type, time_created, data, 0 AS migrated FROM \
-                             session_message WHERE session_id = ?1 AND seq = ?2";
+    async fn row(
+        self: &Arc<Self>,
+        session: &str,
+        seq: i64,
+        legacy: bool,
+        parts: bool,
+    ) -> Option<Option<Full>> {
+        let data = data_of(parts);
+        let plain = format!(
+            "SELECT m.id, m.seq, m.type, m.time_created, {data}, 0 AS migrated FROM \
+             session_message m WHERE m.session_id = ?1 AND m.seq = ?2"
+        );
         // `syntheticID` keeps the first 16 characters of the 1.x message it splits off
-        const LEGACY: &str = "SELECT m.id, m.seq, m.type, m.time_created, m.data, EXISTS (SELECT \
-                              1 FROM message l WHERE l.session_id = m.session_id AND (l.id = m.id \
-                              OR (m.type = 'synthetic' AND substr(l.id, 1, 16) = substr(m.id, 1, \
-                              16)))) AS migrated FROM session_message m WHERE m.session_id = ?1 \
-                              AND m.seq = ?2";
+        let legacy_sql = format!(
+            "SELECT m.id, m.seq, m.type, m.time_created, {data}, EXISTS (SELECT 1 FROM message l \
+             WHERE l.session_id = m.session_id AND (l.id = m.id OR (m.type = 'synthetic' AND \
+             substr(l.id, 1, 16) = substr(m.id, 1, 16)))) AS migrated FROM session_message m \
+             WHERE m.session_id = ?1 AND m.seq = ?2"
+        );
+        // whether the call a turn ended on carries an error (see `Full::reported`)
+        const REPORTED: &str = "SELECT json_type(data, '$.error') = 'object' FROM session_message \
+                                WHERE session_id = ?1 AND seq < ?2 AND type IN ('user', \
+                                'assistant', 'compaction') ORDER BY seq DESC LIMIT 1";
         let session = session.to_owned();
         self.read("2.0 row read", move |conn| {
             Box::pin(async move {
-                query_as::<Sqlite, Full>(if legacy {
-                    LEGACY
+                let sql = if legacy {
+                    legacy_sql
                 } else {
-                    PLAIN
-                })
-                .bind(session)
-                .bind(seq)
-                .fetch_optional(conn)
-                .await
+                    plain
+                };
+                let full = query_as::<Sqlite, Full>(sqlx::AssertSqlSafe(sql))
+                    .bind(&session)
+                    .bind(seq)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                let Some(mut full) = full else {
+                    return Ok(None);
+                };
+                if full.kind != "idle" {
+                    return Ok(Some(full));
+                }
+                full.reported = query_scalar::<Sqlite, Option<bool>>(REPORTED)
+                    .bind(&session)
+                    .bind(seq)
+                    .fetch_optional(conn)
+                    .await?
+                    .flatten()
+                    .unwrap_or(false);
+                Ok(Some(full))
             })
         })
         .await

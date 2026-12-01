@@ -1,31 +1,78 @@
 # Config
 
-Atuin maintains two configuration files in `~/.config/atuin/`, and stores data
-in `~/.local/share/atuin` (unless overridden by XDG\_\*).
+Atuin's files are stored in `~/.atuin` by default. Atuin's main config file is
+`~/.atuin/config.toml`.
 
-The full path to the config file would be `~/.config/atuin/config.toml`
+You can configure Atuin to use a different directory by setting the
+`ATUIN_HOME` environment variable to that directory. The path must be absolute;
+otherwise it will be ignored. Note: if you're using `ATUIN_HOME` to switch
+between multiple profiles, make sure each one sets an explicit
+[`daemon.socket_path`](#socket_path), to avoid connecting to the wrong daemon.
 
-The config location can be overridden with ATUIN_CONFIG_DIR
+Additionally, if set, `ATUIN_CONFIG_DIR` will override the location of
+`config.toml` and [`server.toml`](../self-hosting/server-setup.md): Atuin will
+look for those files in `$ATUIN_CONFIG_DIR` rather than `~/.atuin`.
 
-### `db_path`
+Paths in the config may start with `~` and refer to environment variables, as
+in `$XDG_RUNTIME_DIR/atuin.sock`, or `${XDG_RUNTIME_DIR:-/tmp}/atuin.sock` to
+fall back to `/tmp` where the variable isn't set; write `$$` for a literal `$`.
+Atuin warns about a path that refers to a variable that isn't set, and uses it
+as written. An empty path is the setting's default. A relative path is relative
+to the directory holding `config.toml`, whatever directory Atuin runs in: with
+the default config, `socket_path = "atuin.sock"` is `~/.atuin/atuin.sock`. This
+holds for paths set through `ATUIN_*` environment variables too. A database
+path may also be SQLite's `:memory:`, or a `sqlite:` or `file:` URI, which
+SQLite opens as written.
 
-Default: `~/.local/share/atuin/history.db`
+??? note "Upgrading from older versions"
 
-The path to the Atuin SQLite database.
+    Older versions of Atuin stored data in `~/.config/atuin` (or
+    `$XDG_CONFIG_HOME/atuin`) and `~/.local/share/atuin` (or
+    `$XDG_DATA_HOME/atuin`). If `ATUIN_HOME` is unset (the default), Atuin will
+    continue to look for data in the old locations if it doesn't find it in
+    `~/.atuin`, so existing installations will keep working without any
+    modifications.
 
-```toml
-db_path = "~/.history.db"
-```
+    If you want to migrate to the new layout, run these commands in Bash, Zsh,
+    or fish (you'll have to adjust the paths if you have `XDG_CONFIG_HOME` or
+    `XDG_DATA_HOME` set).
 
-### `key_path`
+    Temporarily stop the daemon and disable autostart:
 
-Default: `~/.local/share/atuin/key`
+    ```sh
+    atuin config set daemon.autostart false
+    atuin daemon stop
+    ```
 
-The path to the Atuin encryption key.
+    Make sure `~/.atuin` exists:
 
-```toml
-key_path = "~/.atuin-key"
-```
+    ```sh
+    mkdir -p ~/.atuin
+    ```
+
+    Next, move your config items:
+
+    ```sh
+    cd ~/.config/atuin && mv -n $(ls | grep -Fxe config.toml -e server.toml \
+        -e themes) ~/.atuin/
+    ```
+
+    If you have `permissions.ai.toml` or `skills`, they were for Atuin AI,
+    which is gone. Nothing reads them now, so you can leave them where they
+    are.
+
+    Then, move your data:
+
+    ```sh
+    [ -e ~/.atuin/data ] && echo 'error: destination exists' || \
+        mv -n ~/.local/share/atuin ~/.atuin/data
+    ```
+
+    Finally, re-enable daemon autostart, if you had it enabled before:
+
+    ```sh
+    atuin config set daemon.autostart true
+    ```
 
 ### `dialect`
 
@@ -69,11 +116,30 @@ up, Atuin makes no network requests of its own.
 update_check = true/false
 ```
 
+### `show_whats_new`
+
+Default: `true`
+
+Configures whether search shows a short note about new features after you
+upgrade. The note appears once, over the search results. Your first key closes
+it, and that key still does what it normally does.
+
+Set to `false` to never show it.
+
+```toml
+show_whats_new = true/false
+```
+
 ### `sync_address`
 
 Default: `https://api.atuin.sh`
 
 The address of the server to sync with!
+
+`atuin setup --only --sync <URL>` sets this to the address of your own server.
+For example, run `atuin setup --only --sync https://atuin.example.com`. Then run
+`atuin register` to create an account on that server, or `atuin login` to sign
+in to an account you already have there.
 
 ```toml
 sync_address = "https://api.atuin.sh"
@@ -113,7 +179,9 @@ search_mode = "fuzzy"
 
     The "daemon-fuzzy" mode is new as of Atuin 18.13. This search mode uses an in-memory index, stored in the daemon, to perform fast and customizable searches.
 
-    To use the new `"daemon-fuzzy"` mode, enable the daemon, set autostart to true (unless you manage its lifecycle yourself), and set the search mode:
+    To use the new `"daemon-fuzzy"` mode, run `atuin setup --only --daemon`. Setup turns on the daemon with autostart, and sets the search mode to `"daemon-fuzzy"`.
+
+    To do it by hand, or if the daemon is on already, enable the daemon and set the search mode. Set autostart to true unless you manage the daemon's lifecycle yourself:
 
     ```toml
     search_mode = "daemon-fuzzy"
@@ -167,6 +235,30 @@ Whichever mode you start in, you can still cycle through the rest with ctrl-r.
 filter_mode = "host"
 ```
 
+### `bind_ctrl_r` and `bind_up_arrow`
+
+Default: `true`
+
+Whether `atuin init` binds ctrl-r and the up arrow to interactive search.
+
+`atuin setup --only --no-ctrl-r` sets `bind_ctrl_r = false`, and `atuin setup --only --no-up-arrow` sets `bind_up_arrow = false`. `--ctrl-r` and `--up-arrow` set them back to `true`.
+
+```toml
+bind_up_arrow = false
+```
+
+### `bind_ai_resume`
+
+Default: `true`
+
+Whether `atuin init` binds ctrl+t to `atuin resume` when [`threads.enabled`](../ai/threads.md) is true. The binding occurs in Zsh, Bash and fish, where it may replace the shell's built-in `transpose-chars` binding in emacs mode.
+
+`atuin setup --only --no-ai-resume` sets `bind_ai_resume = false`, and `--ai-resume` sets it back to `true`. This requires threads to be enabled, so pass `--threads` if they're not.
+
+```toml
+bind_ai_resume = false
+```
+
 ### `search_mode_shell_up_key_binding`
 
 Default: `fuzzy`
@@ -212,10 +304,12 @@ inline_height_shell_up_key_binding = 10
 Default: `true`
 
 This flag enables a pseudo filter-mode named "workspace": the filter is automatically
-activated when you're in a git repository.
+activated when you're in a Git or Jujutsu repository.
 
-With workspace filtering enabled, Atuin will filter for commands executed in any directory
-within a git repository tree.
+With workspace filtering enabled, Atuin filters commands executed in any directory
+within the repository tree. A plain Git worktree searches history under the main
+repository root. A Jujutsu workspace searches history under its own root, even when
+colocated with a Git worktree.
 
 Filter modes can still be toggled via ctrl-r.
 
@@ -363,6 +457,11 @@ history_filter = [
 ]
 ```
 
+A filtered command's output isn't captured either. To keep a command in history
+but not its output, use [`command_filter`](#command_filter) in `[output]`. The
+filter applies to the commands your AI agents run too: a matching call is
+[captured](../ai/threads.md#whats-captured) with its tool's name only.
+
 ### `cwd_filter`
 
 Use the `cwd` filter to exclude directories from history tracking.
@@ -378,6 +477,9 @@ This supports regular expressions, so you can hide pretty much whatever you want
 ```
 
 After updating that parameter, you can run [the prune command](../reference/prune.md) to remove old history entries that match the new filters.
+
+A [thread](../ai/threads.md#whats-captured) captured in a matching
+directory keeps only the names of the tools its agent called there.
 
 ### `store_failed`
 
@@ -402,37 +504,55 @@ to save it if any of them match. The patterns currently cover:
 
 | Service | Matches |
 |---------|---------|
-| AWS | Access key IDs, and commands setting `AWS_SECRET_ACCESS_KEY` or `AWS_SESSION_TOKEN` |
-| Azure | Commands setting `AZURE_*_KEY` |
-| Google Cloud | Commands setting `GOOGLE_SERVICE_ACCOUNT_KEY` |
+| AWS | Access key IDs, commands setting `AWS_SECRET_ACCESS_KEY` or `AWS_SESSION_TOKEN`, and Amazon Bedrock API keys |
+| Azure | Commands setting `AZURE_*_KEY`, and Entra ID client secrets |
+| Google Cloud | Commands setting `GOOGLE_SERVICE_ACCOUNT_KEY`, and API keys |
 | GitHub | Personal access tokens (old and new), OAuth access tokens (app and user), app installation tokens, and refresh tokens |
-| GitLab | Personal access tokens |
-| Slack | OAuth v2 bot and user tokens, and webhook URLs |
-| Stripe | Live and test keys |
-| Netlify | Authentication tokens |
-| npm | Tokens |
-| Pulumi | Personal access tokens |
+| GitLab | Personal, deploy, runner, CI/CD job, feed, SCIM, agent and OAuth tokens |
+| AI providers | Anthropic, OpenAI, OpenRouter, Groq, xAI, Perplexity, Pinecone, LangSmith and Hugging Face keys |
+| Slack | Bot, user, app and config tokens, and webhook URLs |
+| Stripe | Live, test and restricted keys |
+| Package registries | npm, PyPI, RubyGems, Clojars, Docker Hub and Artifactory tokens |
+| HashiCorp | Commands setting `NOMAD_TOKEN`, `CONSUL_HTTP_TOKEN` or `VAULT_TOKEN`, passing `-token` to `nomad` or `consul`, or sending an `X-Nomad-Token`, `X-Consul-Token` or `X-Vault-Token` header, each with the token itself rather than a reference like `$NOMAD_TOKEN` |
+| Infrastructure | DigitalOcean, Terraform Cloud, HashiCorp Vault, Fly.io, Heroku, Cloudflare origin CA, Databricks, PlanetScale, Supabase, Tailscale, Dynatrace, Grafana, Sentry, Doppler and OpenShift tokens |
+| Other services | Netlify, Pulumi, Atlassian, Linear, Notion, Postman, Shopify, SendGrid, Brevo, Square, EasyPost, Duffel, Frame.io, ReadMe, Prefect, Infracost and Telegram tokens, Discord and Microsoft Teams webhooks, 1Password service account tokens and age secret keys |
 | Atuin | `atuin login`, which takes your password and encryption key as arguments |
 
+Many of these come from the rules of [gitleaks](https://github.com/gitleaks/gitleaks).
 For the exact expressions, see
 [`secrets.rs`](https://github.com/atuinsh/atuin/blob/main/crates/atuin-common/src/secrets.rs).
 
-The same patterns are applied to captured command output. A command whose
-own text is clean can still print a credential — `cat .env`, `gh auth token`
-— so recognised values in the captured output are replaced with `****`
-before storage. Only the value is replaced; the variable name or flag
-beside it stays.
+The same patterns are applied to captured command output, and to
+[threads](../ai/threads.md#whats-captured). A command whose own text is
+clean can still print a credential, so recognised values in the captured
+output are replaced with `****` before storage. Only the value is replaced; the
+variable name or flag beside it stays. Output is also checked for credentials
+recognised by where they sit, which never keep a command out of history:
+
+- private keys (`-----BEGIN ... PRIVATE KEY-----`), JSON web tokens,
+  `Authorization` headers and bearer tokens, and `curl -u user:password`
+- the password in a web address or connection string (`postgres://app:pw@db`,
+  `password=...`)
+- a value assigned to a name that holds a credential, such as
+  `DB_PASSWORD=...`, `"client_secret": "..."` or `api_key: ...`. Placeholders
+  like `${TOKEN}`, `<password>` and `changeme` stay.
+
+A credential that color codes split apart in the output isn't recognised.
+Output that can't be redacted quickly (within a quarter of a second) isn't
+stored at all. Add patterns of your own with
+[`redact_patterns`](#redact_patterns).
 
 !!! note
 
     This is a safety net, not a guarantee. It only catches credentials in
     recognized formats — use [`history_filter`](#history_filter) for anything
-    else you need kept out, and see
-    [Excluding Commands from History](../guide/excluding-commands.md).
+    else you need kept out, or [`command_filter`](#command_filter) to keep a
+    command but not its output, and see
+    [Keeping Secrets Out of Atuin](../guide/excluding-commands.md).
 
 ### macOS Ctrl-n key shortcuts
 
-Default: `true`
+Default: `false`
 
 macOS doesn't have an ++alt++ key, although terminal emulators can often be configured to map the ++option++ key to be used as ++alt++. _However_, remapping ++option++ this way may prevent typing some characters, such as using ++option+3++ to type `#` on the British English layout. For such a scenario, set the `ctrl_n_shortcuts` option to `true` in your config file to replace ++alt+0++ to ++alt+9++ shortcuts with ++ctrl+0++ to ++ctrl+9++ instead:
 
@@ -599,7 +719,7 @@ prefers_reduced_motion = false
 
 ### `filters`
 
-The list of filter modes available in interactive search, in the order they cycle through when you press ctrl-r. By default, all modes are enabled. Removing a mode from this list disables it entirely. The `workspace` mode is skipped when not in a git repository or when `workspaces = false`. See [Filter mode](../guide/advanced-usage.md#filter-mode) for a description of each mode.
+The list of filter modes available in interactive search, in the order they cycle through when you press ctrl-r. By default, all modes are enabled. Removing a mode from this list disables it entirely. The `workspace` mode is skipped when not in a repository or when `workspaces = false`. See [Filter mode](../guide/advanced-usage.md#filter-mode) for a description of each mode.
 
 The `filter_mode` setting selects the initial mode from this list. If `filter_mode` is set to a mode not in the list, the first available mode is used instead.
 
@@ -934,15 +1054,37 @@ the terminal height, or an absolute number of rows.
 height = "60%"
 ```
 
+## Sync
+
+### `mode`
+
+Default: `"full"`
+
+How this machine syncs encrypted records with the sync server.
+
+- `"full"`: upload this machine's records and download records from other machines.
+- `"upload"`: upload this machine's records without downloading records from other machines.
+- `"download"`: download records from other machines without uploading this machine's records.
+- `"off"`: disable encrypted record sync.
+
+`atuin store pull` and `atuin store push` still transfer records regardless of this setting.
+
+```toml
+[sync]
+mode = "full"
+```
+
 ## Daemon
 
 ### enabled
 
 Default: `false`
 
-Enable the background daemon
+Enable the background daemon.
 
-Add the new section to the bottom of your config file
+`atuin setup --only --daemon` turns this on, along with
+[`autostart`](#autostart) and the `daemon-fuzzy` [search mode](#search_mode).
+To turn it on by hand, add the new section to the bottom of your config file:
 
 ```toml
 [daemon]
@@ -954,8 +1096,27 @@ enabled = true
 Default: `false`
 
 Automatically start and manage the daemon when needed.
+`atuin setup --only --daemon` turns this on along with the daemon.
 This isn't compatible with `systemd_socket = true`.
-If a legacy experimental daemon is already running, restart it manually once before using autostart.
+If a legacy experimental daemon is already running, restart it manually once
+before using autostart.
+On macOS, when you're logged in graphically, Atuin runs the daemon as a launchd
+agent at `~/Library/LaunchAgents/sh.atuin.daemon.plist`, and macOS tells you it
+added a background item the first time. With `ATUIN_HOME` or `ATUIN_CONFIG_DIR`
+set, Atuin starts the daemon itself instead.
+
+The agent is listed as `atuin` in System Settings, under General > Login Items.
+Switched off there, Atuin leaves it off and works without the daemon until you
+switch it back on. If the agent won't start, `daemon.stderr.log` in Atuin's
+logs directory says why. The agent gets the environment variables your
+config's paths use, such as `HISTDIR` for `db_path = "$HISTDIR/history.db"`.
+It also gets the ones that say where your coding agents keep their sessions,
+such as `CODEX_HOME` or `HERMES_HOME`. It keeps the values they had when Atuin
+installed it, so after you add or change one, run `atuin daemon restart`.
+
+`atuin daemon stop` stops the agent, but with `autostart` on, the next command
+that needs the daemon starts it again. `atuin setup --only --no-daemon` turns
+the daemon off and removes the agent.
 
 ```toml
 autostart = false
@@ -987,6 +1148,10 @@ Default if [`systemd_socket`] is true: `$XDG_RUNTIME_DIR/atuin.sock` if
 
 Where to bind a Unix socket for client -> daemon communication.
 
+The default doesn't depend on `ATUIN_HOME`. To run daemons for more than one
+`ATUIN_HOME` at the same time, set a different `socket_path` in each one's
+config.
+
 Older versions of Atuin used to listen on `$XDG_RUNTIME_DIR/atuin.sock` if
 `$XDG_RUNTIME_DIR` was set, otherwise `$XDG_DATA_HOME/atuin/atuin.sock` if
 `$XDG_DATA_HOME` was set, otherwise `~/.local/share/atuin/atuin.sock`. If you
@@ -999,7 +1164,7 @@ running there.
 Default:
 
 ```toml
-pidfile_path = "~/.local/share/atuin/atuin-daemon.pid"
+pidfile_path = "~/.atuin/data/atuin-daemon.pid"
 ```
 
 Path to the daemon `pidfile` used for process coordination.
@@ -1026,6 +1191,178 @@ The port to use for client -> daemon communication. Only used on non-Unix system
 ```toml
 tcp_port = 8889
 ```
+
+## Output capture
+
+Settings for [capturing command output](../guide/output-capture.md), which
+needs the [daemon](#daemon) and [pty-proxy](../reference/pty-proxy.md).
+
+```toml
+[output]
+enabled = true
+max_output_size = "1MB"
+max_disk_usage = "10%"
+command_filter = []
+```
+
+### `enabled`
+
+Default: `false`
+
+Capture and store the output of the commands you run. When `false`, nothing is
+captured and the other keys in this section are ignored. Turning it off stops
+the daemon storing output right away; turning it on takes a daemon restart and
+a new shell, or run `atuin setup --only --output-capture --daemon`, which also
+sets up the daemon and pty-proxy.
+
+```toml
+[output]
+enabled = true
+```
+
+### `max_output_size`
+
+Default: `"1MB"`
+
+The most output kept for a single command. When a command prints more, Atuin
+keeps the start and the end, half each, and drops the middle. Takes a size like
+`"512KB"` or `"2MB"`. pty-proxy reads it when your shell starts.
+
+```toml
+[output]
+max_output_size = "1MB"
+```
+
+### `max_disk_usage`
+
+Default: `"10%"`
+
+The most disk space captured output may use: a size (`"10GB"`), a share of
+the total size of the disk that holds Atuin's data directory (`"10%"`), or
+`"unlimited"`. Past the limit, the daemon deletes the oldest output first.
+Restart the daemon after changing it.
+
+```toml
+[output]
+max_disk_usage = "10%"
+```
+
+### `command_filter`
+
+Default: `[]`
+
+Commands whose output is never stored. Unlike
+[`history_filter`](#history_filter), a matching command is still recorded in
+your history -- only its output is dropped. Commands `history_filter` excludes
+never have their output stored either.
+
+```toml
+[output]
+## Note that these regular expressions are unanchored, i.e. if they don't start
+## with ^ or end with $, they'll match anywhere in the command.
+command_filter = [
+   "^cat ",
+   "^kubectl get secret",
+]
+```
+
+The filter applies to output captured after the daemon picks up the change; it
+doesn't remove output that's already stored.
+
+Some commands' output is never stored, whatever this filter says, because it
+can hold a credential: Atuin's own `atuin key`, `atuin login`, `atuin register`
+and `atuin account change-password`; commands that print a token or a password,
+such as `gh auth token`, `gcloud auth print-access-token`,
+`aws configure get`, `kubectl get secret`, `vault kv get`, `op read`,
+`pass show` and `security find-generic-password -w`; commands that print the
+environment (`printenv`, `env`); and commands that name a
+[sensitive file](#sensitive_files), such as `cat .env`.
+
+The filter also applies to the commands your AI agents run, whether or not
+output capture is enabled: a matching call is
+[captured](../ai/threads.md#whats-captured) without its output.
+
+### `sync`
+
+Default: `false`
+
+Reserved for syncing captured output between machines, which isn't
+implemented yet: captured output never leaves your machine, whatever this is
+set to.
+
+## Security
+
+Settings under `[security]` add to Atuin's built-in rules for keeping
+credentials out of what it stores: captured command output and
+[threads](../ai/threads.md#whats-captured). For which setting to reach for,
+see [Keeping Secrets Out of Atuin](../guide/excluding-commands.md).
+
+```toml
+[security]
+redact_patterns = []
+sensitive_files = []
+```
+
+### `redact_patterns`
+
+Default: `[]`
+
+Regular expressions for credentials of your own, redacted wherever Atuin
+redacts, alongside the [built-in patterns](#secrets_filter). Atuin replaces a
+pattern's `secret` group with `****` if it has one, otherwise everything the
+pattern matches.
+
+```toml
+[security]
+redact_patterns = [
+   "ACME-[0-9A-F]{32}",
+   "internal-api-key: (?<secret>\\S+)",
+]
+```
+
+These patterns don't keep a command out of history; use
+[`history_filter`](#history_filter) for that. When
+[`secrets_filter`](#secrets_filter) is off, captured command output is redacted
+with these patterns only.
+
+### `sensitive_files`
+
+Default: `[]`
+
+Files whose contents are credentials, on top of the built-in ones. The output
+of a command naming one isn't stored. An AI agent's reads of one aren't
+captured, and nor is what it writes to one.
+
+A glob without a `/` matches a file's name wherever it is. A glob with a `/`
+matches its path, from `~` or `/`, or anywhere below a directory for a relative
+one.
+
+```toml
+[security]
+sensitive_files = [
+   "*.secret",
+   "~/work/credentials/**",
+   "config/master.key",
+]
+```
+
+The built-in files are:
+
+- `.env` and `.env.*` (but not `.env.example`, `.env.sample`, `.env.template`
+  or `.env.dist`), `*.env` and `.envrc`
+- private keys: `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519` (not their
+  `.pub` halves), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks` and `*.keystore`
+- Terraform state and variables: `*.tfstate`, `*.tfvars`
+- `.netrc`, `.pgpass`, `.git-credentials`, `.npmrc`, `.pypirc`, `.htpasswd`
+  and `.vault-token`
+- cloud and registry logins: `~/.aws/credentials` and its SSO cache, the
+  gcloud credential files, `~/.kube/config`, `~/.docker/config.json`, the
+  `gh` and `glab` logins, and Cargo, RubyGems and Terraform Cloud credentials
+- `~/.gnupg/private-keys-v1.d` and `~/.password-store`
+- the AI agents' own logins: `~/.claude/.credentials.json`,
+  `~/.codex/auth.json`, opencode's and Pi's `auth.json`
+- Atuin's encryption key (typically `~/.atuin/data/key`, or
+  `~/.local/share/atuin/key` in older installs)
 
 ## logs
 
@@ -1141,8 +1478,6 @@ The theme to use for showing the terminal interface.
 ```toml
 [theme]
 name = "default"
-debug = false
-max_depth = 10
 ```
 
 ### `name`
@@ -1150,35 +1485,10 @@ max_depth = 10
 Default: `"default"`
 
 A theme name that must be present as a built-in (unset or `default` for the default,
-else `autumn` or `marine`), or found in the themes directory, with the suffix `.toml`.
-By default this is `~/.config/atuin/themes/` but can be overridden with the
-`ATUIN_THEME_DIR` environment variable.
+else `autumn` or `marine`), or found in `~/.atuin/themes/`, with the suffix `.toml`.
 
 ```toml
 name = "my-theme"
-```
-
-### `debug`
-
-Default: `false`
-
-Output information about why a theme won't load. Independent from other log
-levels as it can cause data from the theme file to be printed unfiltered to the
-terminal.
-
-```toml
-debug = false
-```
-
-### `max_depth`
-
-Default: 10
-
-Number of levels of "parenthood" that will be traversed for a theme. This shouldn't
-need to be added in or changed in normal usage.
-
-```toml
-max_depth = 10
 ```
 
 ## `ui`
@@ -1259,6 +1569,3 @@ so commands are shown unhighlighted there.
 syntax_highlight = false
 ```
 
-## ai
-
-The settings for Atuin AI are listed in [a separate section](../ai/settings.md).

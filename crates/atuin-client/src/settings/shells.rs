@@ -1,4 +1,7 @@
+use std::borrow::Cow;
+
 use atuin_common::filter::{self, OrFilter};
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Controls which shells' commands are included in interactive search.
@@ -28,7 +31,7 @@ impl Shells {
     /// allocating; see [`ShellFilter::as_filter`].
     #[must_use]
     pub fn to_filter(&self) -> ShellFilter<'_> {
-        self.to_filter_with(|| std::env::var("ATUIN_SHELL").ok())
+        self.to_filter_with(|| atuin_common::env::var("ATUIN_SHELL").ok())
     }
 
     /// Like [`Self::to_filter`], but takes the current shell as a parameter.
@@ -77,6 +80,21 @@ impl ShellFilter<'_> {
     #[must_use]
     pub fn to_vec_filter(&self) -> OrFilter<Vec<String>> {
         self.as_filter().to_vec_filter()
+    }
+}
+
+impl JsonSchema for Shells {
+    fn schema_name() -> Cow<'static, str> {
+        "Shells".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "anyOf": [
+                { "enum": ["all", "auto"] },
+                { "type": "array", "items": { "type": "string" } },
+            ],
+        })
     }
 }
 
@@ -147,7 +165,7 @@ mod tests {
         assert_eq!(result.as_ref().ok(), expected.as_ref(), "{result:?}");
     }
 
-    #[test]
+    #[rstest]
     fn all_and_the_empty_array_are_the_same_value() {
         assert_eq!(parse(r#""all""#).unwrap(), parse("[]").unwrap());
         assert_eq!(parse(r#""all""#).unwrap(), Shells::all());

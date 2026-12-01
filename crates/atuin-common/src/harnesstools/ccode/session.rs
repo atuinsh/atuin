@@ -1,29 +1,29 @@
 use std::fs::File;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use futures::{Stream, StreamExt};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use tokio::sync::watch;
 use typed_builder::TypedBuilder;
 
 use crate::fs::tree_watcher::{FileStat, TreeWatcher};
-use crate::harnesstools::ccode::Ccode;
+use crate::harnesstools::ccode::{Ccode, config_dir};
+use crate::harnesstools::resume;
 use crate::harnesstools::session::model::{
-    Content, MessageId, Role, StopReason, TitleChange, TitleSource, ToolCallId, ToolResult,
-    ToolUse, Usage,
+    Content, MessageId, ParentKind, Role, StopReason, TitleChange, TitleSource, ToolCallId,
+    ToolResult, ToolUse, Usage,
 };
 use crate::harnesstools::session::{
-    Checkpoint, Listener, Message, MessageError, Observable, RuntimeError, Session, SessionId,
-    Sessions, WatchError, scan_sessions,
+    Change, Checkpoint, FilePatch, Hunk, Listener, Message, MessageError, Observable, Patch,
+    RuntimeError, Session, SessionId, Sessions, WatchError, checkpoint_offset, modified_after,
+    scan_sessions,
 };
 use crate::io::{FollowLines, Line, PathLineReader, PooledReadLines};
 use crate::json::jsonl::JsonlExt;
+use crate::path::{AbsPathBuf, PathBufExt as _};
 use crate::sync::BlockingPool;
-use crate::utils::{env_nonempty, home_dir};
 
 #[derive(Debug, Clone, TypedBuilder)]
 pub struct CcodeSessions {
@@ -35,17 +35,39 @@ pub struct CcodeSessions {
 
 impl CcodeSessions {
     fn resolve_root(&self) -> PathBuf {
-        self.root.clone().unwrap_or_else(|| {
-            env_nonempty("CLAUDE_CONFIG_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home_dir().join(".claude"))
-                .join("projects")
-        })
+        self.root.clone().unwrap_or_else(default_root)
     }
+}
+
+/// Claude Code's projects directory: `$CLAUDE_CONFIG_DIR/projects`, else
+/// `~/.claude/projects`.
+pub(crate) fn default_root() -> PathBuf {
+    config_dir().joined("projects")
+}
+
+/// The transcript of session `id` under the projects directory `root`:
+/// `<project>/<id>.jsonl`, in whichever project holds it. `claude --resume <id>` looks in
+/// every project too, and gives up when more than one holds the id; the first found is
+/// returned here. A subagent's transcript, nested under its session, is not looked for.
+pub(crate) fn locate(root: &Path, id: &str) -> Option<PathBuf> {
+    if !resume::is_plain_name(id) {
+        return None;
+    }
+    let name = format!("{id}.jsonl");
+    std::fs::read_dir(root)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|project| project.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|project| project.path().joined(&name))
+        .find(|path| path.is_file())
 }
 
 impl Sessions for CcodeSessions {
     type Listener = CcodeListener;
+
+    fn last_active(&self) -> Option<std::time::SystemTime> {
+        crate::fs::newest_modified(self.resolve_root())
+    }
 
     fn listener(&self) -> Result<CcodeListener, RuntimeError> {
         let root = self.resolve_root();
@@ -151,7 +173,7 @@ impl Listener for CcodeListener {
         let pool = self.pool;
         async_stream::stream! {
             // The watcher reports paths under the canonical root.
-            let projects = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            let projects = AbsPathBuf::canonicalize(&root).map_or_else(|_| root.clone(), PathBuf::from);
             let files = TreeWatcher::builder()
                 .filter(move |path| is_transcript(&projects, path))
                 .watch(&root);
@@ -206,62 +228,36 @@ impl CcodeSession {
     /// before it (within the same second, in real sessions, and occasionally long after), so a
     /// followed transcript asks again with each line until it can.
     async fn spawned_by(&self) -> Option<Option<SessionId>> {
-        let Some(name) = self
-            .path
-            .file_name()
-            .and_then(|n| n.to_str()?.strip_suffix(".jsonl"))
-            .map(str::to_owned)
-        else {
+        let Some(meta) = meta_file(&self.path) else {
             return Some(None);
         };
-        if !name.starts_with("agent-") {
-            return Some(None);
-        }
-        let meta = self.path.with_file_name(format!("{name}.meta.json"));
-        self.pool
-            .run(move || {
-                let meta: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(meta).ok()?).ok()?;
-                Some(
-                    meta["parentAgentId"]
-                        .as_str()
-                        .map(|parent| SessionId::from(format!("agent-{parent}"))),
-                )
-            })
-            .await
-            .ok()
-            .flatten()
+        self.pool.run(move || spawner_in(&meta)).await.ok().flatten()
     }
 
-    /// The byte offset to read from: `from`'s, if the line ending there is still the one `from`
-    /// was taken after, else the transcript's start.
+    /// The byte offset to read from (see [`checkpoint_offset`]).
     async fn start(&self, from: Checkpoint) -> u64 {
-        let path = self.path.clone();
-        let found = self
-            .pool
-            .run(move || File::open(path).and_then(|file| Line::ending_at(&file, from.at)))
-            .await
-            .map_err(io::Error::other)
-            .and_then(|found| found);
-        match found {
-            Ok(Some(line)) if from.names(&line.bytes) => from.at,
-            Ok(_) => {
-                tracing::debug!(
-                    path = %self.path.display(),
-                    "the checkpoint no longer names its line; reading from the start"
-                );
-                0
-            }
-            Err(err) => {
-                tracing::warn!(
-                    ?err,
-                    path = %self.path.display(),
-                    "failed to read the line a checkpoint names; reading from the start"
-                );
-                0
-            }
-        }
+        checkpoint_offset(&self.path, &self.pool, from).await
     }
+}
+
+/// The metadata file beside a subagent's transcript at `path` (`agent-<id>.meta.json`); `None`
+/// for any other transcript.
+fn meta_file(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".jsonl")?;
+    name.starts_with("agent-").then(|| path.with_file_name(format!("{name}.meta.json")))
+}
+
+/// The subagent that spawned the one whose metadata file is `meta` (its `parentAgentId`), if
+/// any; `None` while the file can't be read.
+fn spawner_in(meta: &Path) -> Option<Option<SessionId>> {
+    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(meta).ok()?).ok()?;
+    Some(meta["parentAgentId"].as_str().map(|parent| SessionId::from(format!("agent-{parent}"))))
+}
+
+/// `CcodeSession::spawned_by`, blocking, for the transcript at `path`: the subagent that
+/// spawned it, as capture names it on its lines (none while its metadata can't be read).
+pub(crate) fn spawner_of(path: &Path) -> Option<SessionId> {
+    meta_file(path).and_then(|meta| spawner_in(&meta)).flatten()
 }
 
 impl Session for CcodeSession {
@@ -282,6 +278,8 @@ impl Session for CcodeSession {
                 Some(from) => self.start(from).await,
                 None => 0,
             };
+            // A checkpoint names a line's end, never 0: read from there, it no longer held.
+            let over = from.is_some() && start == 0;
             let lines = FollowLines::new(PooledReadLines::new(
                 PathLineReader::at(&self.path, start),
                 self.pool,
@@ -291,16 +289,19 @@ impl Session for CcodeSession {
                 None => lines.read_to_end().right_stream(),
             }
             .json_with(CcodeMessage::decode);
+            let mut before = LineBefore::new(&probe, start);
             for await item in messages {
                 if spawner.is_none() && item.is_ok() {
                     spawner = probe.spawned_by().await;
                 }
                 let known = spawner.clone().flatten();
-                yield item
-                    .map(|(line, message)| {
-                        (Checkpoint::new(line.end, &line.bytes), message.with_spawner(known))
-                    })
-                    .map_err(MessageError::from);
+                yield match item {
+                    Ok((line, message)) => {
+                        let message = before.stamp(&line, message).await;
+                        Ok((Checkpoint::after(&line).started_over(over), message.with_spawner(known)))
+                    }
+                    Err(err) => Err(MessageError::from(err)),
+                };
             }
         }
     }
@@ -309,6 +310,7 @@ impl Session for CcodeSession {
         let session = self.clone();
         async_stream::stream! {
             let spawner = session.spawned_by().await.flatten();
+            let mut before = LineBefore::new(&session, 0);
             let messages = FollowLines::new(PooledReadLines::new(
                 PathLineReader::new(&session.path),
                 session.pool,
@@ -316,12 +318,81 @@ impl Session for CcodeSession {
             .read_to_end()
             .json_with(CcodeMessage::decode);
             for await item in messages {
-                yield item
-                    .map(|(_, message)| message.with_spawner(spawner.clone()))
-                    .map_err(MessageError::from);
+                yield match item {
+                    Ok((line, message)) => {
+                        Ok(before.stamp(&line, message).await.with_spawner(spawner.clone()))
+                    }
+                    Err(err) => Err(MessageError::from(err)),
+                };
             }
         }
     }
+
+    async fn changed_after(mut self, since: std::time::SystemTime) -> Option<Self> {
+        modified_after(self.changes.as_mut(), since).await?;
+        Some(self)
+    }
+}
+
+/// The id of the last line read that has one, which a `compact_boundary` that kept messages
+/// follows (see [`CcodeMessage::kept_messages`]).
+struct LineBefore {
+    path: PathBuf,
+    pool: BlockingPool,
+    /// Where reading started: lines before it were never seen, so the one with an id is looked
+    /// up in the file, once, when a boundary needs it.
+    start: u64,
+    generation: u32,
+    uuid: Option<String>,
+}
+
+impl LineBefore {
+    fn new(session: &CcodeSession, start: u64) -> Self {
+        Self {
+            path: session.path.clone(),
+            pool: session.pool.clone(),
+            start,
+            generation: 0,
+            uuid: None,
+        }
+    }
+
+    async fn stamp(&mut self, line: &Line, mut message: CcodeMessage) -> CcodeMessage {
+        // Started over from the file's first byte: nothing before this line counts.
+        if line.generation != self.generation {
+            self.generation = line.generation;
+            self.start = 0;
+            self.uuid = None;
+        }
+        if message.kept_messages() {
+            if self.uuid.is_none() && self.start > 0 {
+                let (path, start) = (self.path.clone(), self.start);
+                self.uuid =
+                    self.pool.run(move || last_uuid_before(&path, start)).await.ok().flatten();
+                self.start = 0;
+            }
+            message.line_before.clone_from(&self.uuid);
+        }
+        if message.uuid.is_some() {
+            self.uuid.clone_from(&message.uuid);
+        }
+        message
+    }
+}
+
+/// The id of the last line with one in the transcript at `path` ending before byte `end`.
+fn last_uuid_before(path: &Path, mut end: u64) -> Option<String> {
+    let file = File::open(path).ok()?;
+    while let Some(line) = Line::ending_at(&file, end).ok()? {
+        if let Ok(CcodeMessage {
+            uuid: Some(uuid), ..
+        }) = CcodeMessage::decode(&line.bytes)
+        {
+            return Some(uuid);
+        }
+        end = line.end.checked_sub(line.bytes.len() as u64 + 1)?;
+    }
+    None
 }
 
 /// One line of a Claude Code transcript (`~/.claude/projects/<project>/<session>.jsonl`).
@@ -348,6 +419,9 @@ pub struct CcodeMessage {
     parent_uuid: Option<String>,
     /// The predecessor of a line written with a null `parentUuid`: a `compact_boundary`.
     logical_parent_uuid: Option<String>,
+    /// On a `compact_boundary`: what it replaced, and the recent messages it kept, if any
+    /// (`preservedSegment`, `preservedMessages`).
+    compact_metadata: Option<Box<serde_json::Value>>,
     session_id: Option<String>,
     /// `{sessionId, messageUuid}` on every line `/branch` copied. `--fork-session` (and a
     /// `--resume` Claude Code turns into a fork) copies lines without it: only `sessionId` is
@@ -357,18 +431,215 @@ pub struct CcodeMessage {
     /// Who submitted a user line: absent or `{"kind": "human"}` for the user.
     origin: Option<Box<serde_json::Value>>,
     is_meta: Option<bool>,
+    /// Set on every line of a subagent's transcript.
+    is_sidechain: Option<bool>,
     is_compact_summary: Option<bool>,
     is_api_error_message: Option<bool>,
-    /// The error class of an API error line (`rate_limit`, `unknown`, ...).
+    /// The error class of an API error line (`rate_limit`, `unknown`, ...), or what went wrong
+    /// on an `api_error` system line (`{message, formatted, ...}`).
     error: Option<Box<serde_json::Value>>,
+    /// On an assistant line whose response stream was cut off.
+    is_aborted_mid_stream: Option<bool>,
     /// Present on the user lines that carry a tool's result (the tool's own record of it).
-    tool_use_result: Option<IgnoredAny>,
+    tool_use_result: Option<ToolUseResult>,
     /// What the user typed when rejecting a tool call, on the line with its `tool_result`.
     user_feedback: Option<Box<serde_json::Value>>,
     /// The subagent that spawned a nested subagent, from its transcript's metadata file (see
     /// `CcodeSession::spawned_by`): no line names it.
     #[serde(skip)]
     spawner: Option<SessionId>,
+    /// The id of the transcript's last line with one before this, from its reader: set on a
+    /// `compact_boundary` that kept messages (see [`Self::kept_messages`]).
+    #[serde(skip)]
+    line_before: Option<String>,
+}
+
+/// What capture reads of a tool's own record of its result (`toolUseResult`): the file an edit or
+/// write changed and its diff (`structuredPatch`), or the files a shell command changed and
+/// their diffs (`bashEditDiff`), and nothing else. The rest of the record can
+/// hold the whole file before and after (`originalFile`, `content`), which is never parsed.
+#[derive(Debug, Clone, Default)]
+struct ToolUseResult {
+    /// `create` or `update`, on a `Write`'s record.
+    kind: Option<String>,
+    file_path: Option<String>,
+    /// Kept as JSON until read: a record whose patch has a shape this build doesn't know still
+    /// leaves the line readable.
+    structured_patch: Option<Box<serde_json::Value>>,
+    /// Kept as JSON until read, as `structured_patch` is.
+    bash_edit_diff: Option<Box<serde_json::Value>>,
+}
+
+impl<'de> Deserialize<'de> for ToolUseResult {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = ToolUseResult;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a tool's record of its result")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ToolUseResult, A::Error> {
+                let mut out = ToolUseResult::default();
+                let text = |value: serde_json::Value| value.as_str().map(str::to_owned);
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => out.kind = text(map.next_value()?),
+                        "filePath" => out.file_path = text(map.next_value()?),
+                        "structuredPatch" => out.structured_patch = Some(map.next_value()?),
+                        "bashEditDiff" => out.bash_edit_diff = Some(map.next_value()?),
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            // Any other record (a string, a list) says nothing of a patch.
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<ToolUseResult, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ToolUseResult::default())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<ToolUseResult, E> {
+                Ok(ToolUseResult::default())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<ToolUseResult, E> {
+                Ok(ToolUseResult::default())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<ToolUseResult, E> {
+                Ok(ToolUseResult::default())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<ToolUseResult, E> {
+                Ok(ToolUseResult::default())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<ToolUseResult, E> {
+                Ok(ToolUseResult::default())
+            }
+
+            fn visit_unit<E>(self) -> Result<ToolUseResult, E> {
+                Ok(ToolUseResult::default())
+            }
+        }
+
+        deserializer.deserialize_any(Fields)
+    }
+}
+
+/// A hunk of a `structuredPatch` (jsdiff's `structuredPatch`).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StructuredHunk {
+    old_start: u64,
+    old_lines: u64,
+    new_start: u64,
+    new_lines: u64,
+    lines: Vec<String>,
+}
+
+/// The files a shell command changed (`bashEditDiff`): diffs of the first few (`files`, five in
+/// CC 2.1.311, each flagged `created` or `deleted` when it was), and the path of every one
+/// (`changedFiles`). A command Claude Code could not diff has `unavailable` and no files.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BashEditDiff {
+    files: Vec<BashFileDiff>,
+    #[serde(default)]
+    changed_files: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BashFileDiff {
+    file_path: String,
+    hunks: Vec<StructuredHunk>,
+    #[serde(default)]
+    created: bool,
+    #[serde(default)]
+    deleted: bool,
+}
+
+impl From<StructuredHunk> for Hunk {
+    fn from(h: StructuredHunk) -> Self {
+        Self {
+            old_start: h.old_start,
+            old_lines: h.old_lines,
+            new_start: h.new_start,
+            new_lines: h.new_lines,
+            lines: h.lines,
+        }
+    }
+}
+
+impl ToolUseResult {
+    /// The files the call `call` changed, when the record has a diff of them: the one file of an
+    /// `Edit`, `MultiEdit` or `Write` (a new file's diff is empty: its content is the call's
+    /// input), or those of a shell command, where the ones past those Claude Code kept a diff of
+    /// have no hunks.
+    fn patch(&self, call: &ToolCallId) -> Option<Patch> {
+        if let Some(diff) = &self.bash_edit_diff {
+            let diff: BashEditDiff = serde_json::from_value((**diff).clone()).ok()?;
+            let mut files: Vec<FilePatch> = diff
+                .files
+                .into_iter()
+                .map(|f| FilePatch {
+                    path: f.file_path,
+                    change: match (f.created, f.deleted) {
+                        (true, _) => Change::Add,
+                        (_, true) => Change::Delete,
+                        _ => Change::Update,
+                    },
+                    moved_to: None,
+                    hunks: f.hunks.into_iter().map(Hunk::from).collect(),
+                })
+                .collect();
+            for path in diff.changed_files {
+                if !files.iter().any(|f| f.path == path) {
+                    files.push(FilePatch {
+                        path,
+                        change: Change::Update,
+                        moved_to: None,
+                        hunks: Vec::new(),
+                    });
+                }
+            }
+            return (!files.is_empty()).then(|| Patch {
+                call: call.clone(),
+                files,
+            });
+        }
+        let path = self.file_path.clone()?;
+        let hunks: Vec<StructuredHunk> =
+            serde_json::from_value((**self.structured_patch.as_ref()?).clone()).ok()?;
+        let change = if self.kind.as_deref() == Some("create") {
+            Change::Add
+        } else {
+            Change::Update
+        };
+        let hunks = hunks.into_iter().map(Hunk::from).collect();
+        Some(Patch {
+            call: call.clone(),
+            files: vec![FilePatch {
+                path,
+                change,
+                moved_to: None,
+                hunks,
+            }],
+        })
+    }
 }
 
 /// The model Claude Code names on the assistant lines it writes itself (API errors, canned
@@ -393,7 +664,7 @@ const HARNESS_TAGS: [&str; 8] = [
 /// Prefixes of user-role text that Claude Code wrote itself (its own `Dre` / `W_e`
 /// classification in CC 2.1.281): command output, background task notifications and teammate
 /// messages, the local-command caveat, the interrupt marker.
-const INJECTED_PREFIXES: [&str; 9] = [
+const INJECTED_PREFIXES: [&str; 10] = [
     "<local-command-stdout>",
     "<local-command-stderr>",
     "<bash-stdout>",
@@ -403,6 +674,8 @@ const INJECTED_PREFIXES: [&str; 9] = [
     "<teammate-message",
     "<tick>",
     "[Request interrupted by user",
+    // The directive a forked worker is started with.
+    "<fork-boilerplate>",
 ];
 
 /// The sentence Claude Code puts before the model's summary on a compaction summary line: the
@@ -543,7 +816,7 @@ impl CcodeMessage {
     /// 2.1.281): as `JSON.parse` would (see [`crate::json::js`]; its 2.1.132 changelog notes
     /// sessions holding a lone surrogate from a tool error cut mid-emoji), and without a leading
     /// byte order mark. The error is the original line's.
-    fn decode(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         crate::json::js::from_slice(bytes).or_else(|err| {
             match bytes.strip_prefix(b"\xef\xbb\xbf") {
                 Some(rest) => crate::json::js::from_slice(rest).map_err(|_| err),
@@ -553,8 +826,32 @@ impl CcodeMessage {
     }
 
     /// The line, as read from a transcript whose subagent `spawner` spawned it.
-    fn with_spawner(self, spawner: Option<SessionId>) -> Self {
+    /// The session [`Message::parent_session`] names, and how this one relates to it. A main
+    /// session's own lines name it too; the enricher drops a parent equal to the session.
+    fn parent(&self) -> Option<(SessionId, ParentKind)> {
+        if let Some(id) = self.forked_from.as_ref().and_then(|f| f["sessionId"].as_str()) {
+            return Some((SessionId::from(id.to_owned()), ParentKind::Fork));
+        }
+        self.spawner
+            .clone()
+            .or_else(|| self.session_id.clone().map(SessionId::from))
+            .map(|parent| (parent, ParentKind::Subagent))
+    }
+
+    pub(crate) fn with_spawner(self, spawner: Option<SessionId>) -> Self {
         Self { spawner, ..self }
+    }
+
+    /// A `compact_boundary` that kept recent messages verbatim, which Claude Code hangs after the
+    /// summary (as its loader tells, in CC 2.1.291). Its `logicalParentUuid` names the last of
+    /// them, which Claude Code writes after the summary when it was not in the file yet: the
+    /// kept run then hangs off the summary, the summary off the boundary, and the boundary off
+    /// the run, a loop.
+    fn kept_messages(&self) -> bool {
+        self.subtype.as_deref() == Some("compact_boundary")
+            && self.compact_metadata.as_deref().is_some_and(|meta| {
+                !meta["preservedSegment"].is_null() || !meta["preservedMessages"].is_null()
+            })
     }
 
     fn block(value: &serde_json::Value) -> Content {
@@ -598,12 +895,19 @@ impl CcodeMessage {
         }
     }
 
+    /// The line's `message`, on a user or assistant line. Other lines that carry one are
+    /// bookkeeping: an `api-request-blob` (2.1.300+) logs a message of an API request, which
+    /// repeats the conversation and the context Claude Code sent with it.
+    fn message(&self) -> Option<&serde_json::Value> {
+        self.message.as_deref().filter(|_| matches!(self.kind.as_str(), "user" | "assistant"))
+    }
+
     /// The line's raw content: `message.content`, or a system line's top-level `content`.
     /// Other lines' top-level `content` is bookkeeping: a `queue-operation` copies the prompt it
     /// queued, which reaches the transcript again as the user line or `queued_command` it
     /// becomes.
     fn raw_content(&self) -> Option<&serde_json::Value> {
-        match &self.message {
+        match self.message() {
             Some(message) => Some(&message["content"]),
             None => self.content.as_deref().filter(|_| self.kind == "system"),
         }
@@ -611,7 +915,7 @@ impl CcodeMessage {
 
     /// The line's role as written: `message.role`, else its `type`.
     fn raw_role(&self) -> &str {
-        self.message.as_deref().and_then(|m| m["role"].as_str()).unwrap_or(self.kind.as_str())
+        self.message().and_then(|m| m["role"].as_str()).unwrap_or(self.kind.as_str())
     }
 
     /// The text a line opens with, peeked without cloning its blocks.
@@ -631,7 +935,7 @@ impl CcodeMessage {
     /// Claude Code wrote this assistant line itself (an API error, a canned reply).
     fn is_synthetic(&self) -> bool {
         self.is_api_error()
-            || self.message.as_deref().is_some_and(|m| m["model"].as_str() == Some(SYNTHETIC_MODEL))
+            || self.message().is_some_and(|m| m["model"].as_str() == Some(SYNTHETIC_MODEL))
     }
 
     /// A `queued_command` attachment: a prompt delivered while the agent was busy (the user's,
@@ -649,9 +953,18 @@ impl CcodeMessage {
             && human_origin(queued.get("origin"))
     }
 
-    /// A user-role line Claude Code wrote itself rather than the user typing it.
+    /// Whether a queued command is a message from another agent: the one that spawned this one
+    /// (`coordinator`) or a `peer`, through `SendMessage`. It prompts this agent, as a subagent's
+    /// task does.
+    fn queued_by_agent(queued: &serde_json::Value) -> bool {
+        matches!(queued["origin"]["kind"].as_str(), Some("coordinator" | "peer"))
+    }
+
+    /// A user-role line Claude Code wrote itself rather than the user typing it. A subagent's
+    /// first line is its task, even when it is `isMeta` (a forked skill's prompt).
     fn injected_user_line(&self) -> bool {
-        self.is_meta == Some(true)
+        let task = self.is_sidechain == Some(true) && self.parent_uuid.is_none();
+        (self.is_meta == Some(true) && !task)
             || !human_origin(self.origin.as_deref())
             || self.first_text().is_some_and(|text| {
                 let text = text.trim_start();
@@ -683,9 +996,14 @@ impl CcodeMessage {
             && self.first_text().is_some_and(|text| text.trim_start().starts_with("<command-"))
     }
 
+    /// The subtype of a system line.
+    fn system_subtype(&self) -> Option<&str> {
+        self.subtype.as_deref().filter(|_| self.kind == "system")
+    }
+
     /// Thinking tokens the call reported (`usage.output_tokens_details.thinking_tokens`).
     fn thinking_tokens(&self) -> Option<u64> {
-        self.message.as_deref()?["usage"]["output_tokens_details"]["thinking_tokens"].as_u64()
+        self.message()?["usage"]["output_tokens_details"]["thinking_tokens"].as_u64()
     }
 }
 
@@ -697,13 +1015,20 @@ impl Message for CcodeMessage {
     fn role(&self) -> Role {
         if self.kind == "attachment" {
             return match self.queued_command() {
-                Some(queued) if Self::queued_by_user(queued) => Role::User,
+                Some(queued) if Self::queued_by_user(queued) || Self::queued_by_agent(queued) => {
+                    Role::User
+                }
                 Some(_) => Role::System,
                 None => Role::Other(self.kind.clone()),
             };
         }
         if self.is_compact_summary == Some(true) {
             return Role::System;
+        }
+        // A recap of the session Claude Code shows the user on their return: not context the
+        // model is given, nor a compaction summary, as a system row with a summary is taken for.
+        if self.system_subtype() == Some("away_summary") {
+            return Role::Other("away_summary".to_owned());
         }
         if self.typed_local_command() {
             return Role::User;
@@ -720,8 +1045,8 @@ impl Message for CcodeMessage {
         }
     }
 
-    fn timestamp(&self) -> Option<OffsetDateTime> {
-        self.timestamp.as_deref().and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+    fn timestamp(&self) -> Option<Timestamp> {
+        self.timestamp.as_deref().and_then(|s| s.parse::<Timestamp>().ok())
     }
 
     fn content(&self) -> Vec<Content> {
@@ -741,9 +1066,26 @@ impl Message for CcodeMessage {
                 _ => Vec::new(),
             };
         }
+        // A failed request Claude Code is retrying: no content, only what went wrong.
+        if self.system_subtype() == Some("api_error") {
+            let error = self.error.as_deref();
+            let text = error.and_then(|e| e["formatted"].as_str().or(e["message"].as_str()));
+            return text.map(|text| Content::Error(text.to_owned())).into_iter().collect();
+        }
         let Some(raw) = self.raw_content() else {
             return Vec::new();
         };
+        let wrapped =
+            |wrap: fn(String) -> Content| joined_text(raw).map(wrap).into_iter().collect();
+        match self.system_subtype() {
+            Some("away_summary") => return wrapped(Content::Summary),
+            // The notice that the model's safeguards stopped a response. Other notices (an idle
+            // compaction, auto mode) are not part of the conversation.
+            Some("informational") if joined_text(raw).is_some_and(|t| t.contains("safeguards")) => {
+                return wrapped(Content::Error);
+            }
+            _ => {}
+        }
         if self.is_compact_summary == Some(true) {
             return joined_text(raw)
                 .map(|text| Content::Summary(compact_summary(&text).to_owned()))
@@ -786,6 +1128,14 @@ impl Message for CcodeMessage {
         if let Some(feedback) = self.user_feedback() {
             content.push(Content::Text(feedback.to_owned()));
         }
+        // The diff an edit's record keeps, beside the result it is the record of.
+        let call = content.iter().find_map(|block| match block {
+            Content::ToolResult(result) => Some(&result.call),
+            _ => None,
+        });
+        if let Some(patch) = call.zip(self.tool_use_result.as_ref()).and_then(|(c, r)| r.patch(c)) {
+            content.push(Content::Patch(patch));
+        }
         content
     }
 
@@ -793,7 +1143,7 @@ impl Message for CcodeMessage {
         if self.is_synthetic() {
             return None;
         }
-        self.message.as_deref()?.get("model")?.as_str().map(str::to_owned)
+        self.message()?.get("model")?.as_str().map(str::to_owned)
     }
 
     fn usage(&self) -> Option<Usage> {
@@ -801,7 +1151,7 @@ impl Message for CcodeMessage {
         if self.is_synthetic() {
             return None;
         }
-        let usage = self.message.as_deref()?.get("usage")?;
+        let usage = self.message()?.get("usage")?;
         if usage.is_null() {
             return None;
         }
@@ -824,6 +1174,9 @@ impl Message for CcodeMessage {
         if self.is_api_error() {
             return Some(StopReason::Error);
         }
+        if self.is_aborted_mid_stream == Some(true) {
+            return Some(StopReason::Aborted);
+        }
         // An interrupt is recorded as a user line; it is the turn that it ends.
         if self.raw_role() == "user"
             && self
@@ -832,7 +1185,7 @@ impl Message for CcodeMessage {
         {
             return Some(StopReason::Aborted);
         }
-        Some(ccode_stop_reason(self.message.as_deref()?.get("stop_reason")?.as_str()?))
+        Some(ccode_stop_reason(self.message()?.get("stop_reason")?.as_str()?))
     }
 
     fn cwd(&self) -> Option<PathBuf> {
@@ -844,18 +1197,26 @@ impl Message for CcodeMessage {
     }
 
     fn parent_id(&self) -> Option<MessageId> {
-        self.parent_uuid.clone().or_else(|| self.logical_parent_uuid.clone()).map(MessageId::from)
+        // A `compact_boundary` that kept messages follows the line before it in the file, the
+        // last it did not keep or one of the kept already written, rather than its
+        // `logicalParentUuid` (see `kept_messages`).
+        let line_before = self.line_before.as_ref().filter(|_| self.kept_messages());
+        self.parent_uuid
+            .as_ref()
+            .or(line_before)
+            .or(self.logical_parent_uuid.as_ref())
+            .cloned()
+            .map(MessageId::from)
     }
 
     /// The session a fork was copied from (`forkedFrom`), else the subagent that spawned a nested
     /// subagent, else the session the line names: a subagent's lines name the root session.
     fn parent_session(&self) -> Option<SessionId> {
-        self.forked_from
-            .as_ref()
-            .and_then(|f| f["sessionId"].as_str())
-            .map(|id| SessionId::from(id.to_owned()))
-            .or_else(|| self.spawner.clone())
-            .or_else(|| self.session_id.clone().map(SessionId::from))
+        self.parent().map(|(parent, _)| parent)
+    }
+
+    fn parent_kind(&self) -> Option<ParentKind> {
+        self.parent().map(|(_, kind)| kind)
     }
 
     /// The API message id: one per model call, shared by every line the response is split
@@ -864,7 +1225,7 @@ impl Message for CcodeMessage {
         if self.is_synthetic() {
             return None;
         }
-        self.message.as_deref()?.get("id")?.as_str().map(str::to_owned)
+        self.message()?.get("id")?.as_str().map(str::to_owned)
     }
 
     /// The title a metadata line sets: `custom-title` (`/rename`), `agent-name` (the name
@@ -980,7 +1341,7 @@ mod tests {
     async fn existing_skips_files_that_are_not_transcripts(projects: Projects) {
         let workflow = projects.project.join("0b3c/subagents/workflows/run1");
         std::fs::create_dir_all(&workflow).unwrap();
-        for path in [projects.project.join("0b3c.jsonl"), workflow.join("journal.jsonl")] {
+        for path in [projects.project.join("0b3c.jsonl"), workflow.joined("journal.jsonl")] {
             std::fs::write(path, line("user", "user", serde_json::json!("hi")) + "\n").unwrap();
         }
         let sessions =
@@ -1111,6 +1472,8 @@ mod tests {
         .unwrap();
         assert_eq!(m.parent_id(), Some(MessageId::from("aaaa".to_owned())));
         assert_eq!(m.parent_session(), Some(SessionId::from("p".to_owned())));
+        // A line naming another session is a subagent's (the enricher drops a session's own).
+        assert_eq!(m.parent_kind(), Some(ParentKind::Subagent));
         assert_eq!(m.turn_id().as_deref(), Some("msg_01"));
     }
 
@@ -1244,7 +1607,10 @@ mod tests {
             .unwrap();
         let events: Vec<SessionEvent<CcodeMessage>> = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            listener.events(|_| std::future::ready(None)).take(2).try_collect(),
+            listener
+                .events(std::time::SystemTime::UNIX_EPOCH, |_| std::future::ready(None))
+                .take(2)
+                .try_collect(),
         )
         .await
         .expect("events() did not produce within 10s")
@@ -1280,13 +1646,97 @@ mod tests {
             Checkpoint::new(u64::try_from(first.len()).unwrap(), first.trim_end().as_bytes());
         let events: Vec<SessionEvent<CcodeMessage>> = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            listener.events(move |_| std::future::ready(Some(from))).take(1).try_collect(),
+            listener
+                .events(std::time::SystemTime::UNIX_EPOCH, move |_| std::future::ready(Some(from)))
+                .take(1)
+                .try_collect(),
         )
         .await
         .expect("events() did not produce within 10s")
         .unwrap();
         assert_eq!(events[0].message.role(), Role::Assistant);
         assert_eq!(events[0].checkpoint.at, u64::try_from(body.len()).unwrap());
+    }
+
+    /// A transcript with nothing stored of it that nobody has written to since `since` is history,
+    /// left alone until it is written to, and then read whole; or, stored meanwhile (imported),
+    /// from where that left off.
+    #[rstest]
+    #[case::untouched(false, vec![Role::User, Role::Assistant])]
+    #[case::imported_meanwhile(true, vec![Role::Assistant])]
+    #[tokio::test]
+    async fn events_leave_an_untouched_transcript_alone_until_it_changes(
+        projects: Projects,
+        #[case] imported: bool,
+        #[case] read: Vec<Role>,
+    ) {
+        use std::io::Write as _;
+
+        let path = projects.project.join("77777777-7777-7777-7777-777777777777.jsonl");
+        let first = line("user", "user", serde_json::json!("hi"));
+        std::fs::write(&path, first.clone() + "\n").unwrap();
+        let since = std::time::SystemTime::now();
+        // Older than the clock slack allows for, but not so old the content poll stops looking
+        // at it (filesystem events alone are slow on macOS).
+        let minute_ago = since - std::time::Duration::from_secs(60);
+        File::options().write(true).open(&path).unwrap().set_modified(minute_ago).unwrap();
+
+        let listener = CcodeSessions::builder()
+            .root(projects.root.path().to_path_buf())
+            .pool(pool())
+            .build()
+            .listener()
+            .unwrap();
+        let stored = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let checkpoint = {
+            let stored = std::sync::Arc::clone(&stored);
+            move |_: &SessionId| std::future::ready(*stored.lock())
+        };
+        let mut events = Box::pin(listener.events(since, checkpoint));
+        let early = tokio::time::timeout(std::time::Duration::from_secs(1), events.next()).await;
+        assert!(early.is_err(), "read before it changed");
+
+        if imported {
+            let end = u64::try_from(first.len() + 1).unwrap();
+            *stored.lock() = Some(Checkpoint::new(end, first.as_bytes()));
+        }
+        let reply =
+            line("assistant", "assistant", serde_json::json!([{"type": "text", "text": "yo"}]));
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{reply}").unwrap();
+        let events: Vec<SessionEvent<CcodeMessage>> = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            events.take(read.len()).try_collect(),
+        )
+        .await
+        .expect("events() did not produce within 10s")
+        .unwrap();
+        let roles: Vec<Role> = events.iter().map(|event| event.message.role()).collect();
+        assert_eq!(roles, read);
+    }
+
+    /// File times come from a coarser clock: one written just before `since` may be new.
+    #[rstest]
+    #[tokio::test]
+    async fn events_read_a_transcript_written_just_before_since_at_once(projects: Projects) {
+        let path = projects.project.join("88888888-8888-8888-8888-888888888888.jsonl");
+        std::fs::write(&path, line("user", "user", serde_json::json!("hi")) + "\n").unwrap();
+        let since = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
+
+        let listener = CcodeSessions::builder()
+            .root(projects.root.path().to_path_buf())
+            .pool(pool())
+            .build()
+            .listener()
+            .unwrap();
+        let events: Vec<SessionEvent<CcodeMessage>> = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            listener.events(since, |_| std::future::ready(None)).take(1).try_collect(),
+        )
+        .await
+        .expect("events() did not produce within 10s")
+        .unwrap();
+        assert_eq!(events[0].message.role(), Role::User);
     }
 
     /// A nested subagent's transcript followed before Claude Code wrote its metadata takes its
@@ -1442,11 +1892,30 @@ mod tests {
         assert!(m.content().is_empty());
     }
 
+    /// An `api-request-blob` (2.1.300+) logs one message of an API request: it repeats the
+    /// conversation, so it is no row of its own.
+    #[rstest]
+    #[case::user("user")]
+    #[case::assistant("assistant")]
+    #[case::system("system")]
+    fn api_request_blob_is_no_message(#[case] role: &str) {
+        let m = parse(&serde_json::json!({
+            "type": "api-request-blob", "hash": "5e19c0ffee",
+            "message": {"role": role, "content": [{"type": "text", "text": "Tool loaded."}]},
+        }));
+        assert!(m.content().is_empty());
+        assert!(m.id().is_none() && m.usage().is_none() && m.model().is_none());
+    }
+
     /// A prompt the user types while the agent is busy is written only as a `queued_command`
     /// attachment (`attachment.prompt`); Claude Code treats it as the user's turn.
     #[rstest]
     #[case::origin_human(serde_json::json!({"origin": {"kind": "human"}}))]
     #[case::prompt_mode(serde_json::json!({"commandMode": "prompt"}))]
+    // From another agent through `SendMessage` (CC 2.1.310): it prompts this one.
+    #[case::coordinator(serde_json::json!({"isMeta": true, "origin": {"kind": "coordinator"}}))]
+    #[case::peer(serde_json::json!({"commandMode": "prompt", "isMeta": true,
+        "origin": {"kind": "peer", "from": "a1", "senderTaskId": "a1"}}))]
     fn queued_prompt_is_user_text(#[case] extra: serde_json::Value) {
         let mut attachment =
             serde_json::json!({"type": "queued_command", "prompt": "also check forks please"});
@@ -1462,7 +1931,6 @@ mod tests {
     /// Background task results are delivered through the same queue; they are not the user's.
     #[rstest]
     #[case::task_notification(serde_json::json!({"commandMode": "task-notification"}))]
-    #[case::peer(serde_json::json!({"origin": {"kind": "peer", "from": "a1"}}))]
     #[case::meta(serde_json::json!({"isMeta": true}))]
     fn queued_harness_message_is_system(#[case] extra: serde_json::Value) {
         let mut attachment = serde_json::json!({"type": "queued_command",
@@ -1503,6 +1971,84 @@ mod tests {
         assert_eq!(m.parent_id(), Some(MessageId::from("u41".to_owned())));
     }
 
+    /// A compaction that kept the conversation's last message, an attachment Claude Code had not
+    /// written yet, as in a real session (CC 2.1.291): the boundary names it as its logical parent
+    /// but it is written after the summary, hung off it. Lines `[0]` to `[3]` come before the
+    /// boundary, `[4]`.
+    fn kept_compaction() -> Vec<String> {
+        let segment = serde_json::json!({"headUuid": "k1", "anchorUuid": "s1", "tailUuid": "k1"});
+        [
+            serde_json::json!({"type": "user", "uuid": "u1", "parentUuid": null,
+                "message": {"role": "user", "content": "hi"}}),
+            serde_json::json!({"type": "assistant", "uuid": "a1", "parentUuid": "u1",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "yo"}]}}),
+            serde_json::json!({"type": "custom-title", "customTitle": "t", "sessionId": "s"}),
+            serde_json::json!({"type": "ai-title", "aiTitle": "t", "sessionId": "s"}),
+            serde_json::json!({"type": "system", "subtype": "compact_boundary", "uuid": "b1",
+                "parentUuid": null, "logicalParentUuid": "k1",
+                "compactMetadata": {"trigger": "auto", "preservedSegment": segment}}),
+            serde_json::json!({"type": "attachment", "uuid": "x1", "parentUuid": "b1"}),
+            serde_json::json!({"type": "user", "uuid": "s1", "parentUuid": "x1",
+                "isCompactSummary": true, "message": {"role": "user", "content": "Summary"}}),
+            serde_json::json!({"type": "attachment", "uuid": "k1", "parentUuid": "s1"}),
+        ]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect()
+    }
+
+    fn parents(messages: &[CcodeMessage]) -> Vec<(String, Option<String>)> {
+        messages
+            .iter()
+            .filter_map(|m| Some((String::from(m.id()?), m.parent_id().map(String::from))))
+            .collect()
+    }
+
+    /// A compaction that kept messages follows the line before it, so the transcript stays one
+    /// line rather than a loop through the kept message, however far in reading began: from the
+    /// start, or resumed at the boundary past lines with no id.
+    #[rstest]
+    #[tokio::test]
+    async fn a_compaction_that_kept_messages_follows_the_line_before_it(
+        projects: Projects,
+        #[values(0, 2, 4)] resumed_after: usize,
+    ) {
+        let lines = kept_compaction();
+        let path = projects.project.join("s.jsonl");
+        std::fs::write(&path, lines.concat()).unwrap();
+        let session = CcodeSession::open(SessionId::from("s".to_owned()), path, pool());
+        let from = (resumed_after > 0).then(|| {
+            let at = lines[..resumed_after].concat().len();
+            let last = lines[resumed_after - 1].trim_end();
+            Checkpoint::new(u64::try_from(at).unwrap(), last.as_bytes())
+        });
+        let read: Vec<CcodeMessage> =
+            session.messages_from(from).map(|item| item.unwrap().1).collect().await;
+        assert_eq!(read.len(), lines.len() - resumed_after, "read from the checkpoint");
+        let boundary = parents(&read).into_iter().find(|(id, _)| id == "b1");
+        assert_eq!(boundary, Some(("b1".to_owned(), Some("a1".to_owned()))));
+    }
+
+    /// The whole transcript read at once: the boundary follows the line before it, the rest the
+    /// parents they name.
+    #[rstest]
+    #[tokio::test]
+    async fn a_compaction_that_kept_messages_reads_as_one_line(projects: Projects) {
+        let path = projects.project.join("s.jsonl");
+        std::fs::write(&path, kept_compaction().concat()).unwrap();
+        let session = CcodeSession::open(SessionId::from("s".to_owned()), path, pool());
+        let read: Vec<CcodeMessage> = session.read().map(Result::unwrap).collect().await;
+        let parent = |of: &str| Some(of.to_owned());
+        assert_eq!(parents(&read), vec![
+            ("u1".to_owned(), None),
+            ("a1".to_owned(), parent("u1")),
+            ("b1".to_owned(), parent("a1")),
+            ("x1".to_owned(), parent("b1")),
+            ("s1".to_owned(), parent("x1")),
+            ("k1".to_owned(), parent("s1")),
+        ]);
+    }
+
     /// The compaction summary is the only record of the conversation it replaced.
     #[rstest]
     #[case(serde_json::json!("Summary: fixed forks"))]
@@ -1525,6 +2071,7 @@ mod tests {
             "message": {"role": "user", "content": "hi"},
         }));
         assert_eq!(m.parent_session(), Some(SessionId::from("old".to_owned())));
+        assert_eq!(m.parent_kind(), Some(ParentKind::Fork));
     }
 
     /// Synthetic API-error assistant lines (`isApiErrorMessage`, model `<synthetic>`,
@@ -1547,6 +2094,72 @@ mod tests {
         assert_eq!(m.content(), vec![Content::Error("API Error: 529 Overloaded".into())]);
     }
 
+    /// A request Claude Code retries is recorded as an `api_error` system line with no content
+    /// (real line, CC 2.1.291).
+    #[rstest]
+    fn retried_api_error_keeps_what_went_wrong() {
+        let m = parse(&serde_json::json!({
+            "type": "system", "subtype": "api_error", "level": "error", "uuid": "b078",
+            "parentUuid": "1688", "error": {"message": "Connection error.",
+                "formatted": "Connection dropped (ECONNRESET)",
+                "connection": {"code": "ECONNRESET"}, "isNetworkDown": false},
+            "retryInMs": 606, "retryAttempt": 1, "maxRetries": 10, "source": "connection_retry",
+        }));
+        assert_eq!(m.role(), Role::System);
+        assert_eq!(m.content(), vec![Content::Error("Connection dropped (ECONNRESET)".into())]);
+    }
+
+    /// The notice that the safeguards stopped a response is kept (real line, CC 2.1.296).
+    #[rstest]
+    #[case::refusal(
+        "Opus 5.5's safeguards stopped the response above · continuing once with that noted"
+    )]
+    fn safeguard_notice_is_kept(#[case] text: &str) {
+        let m = parse(&serde_json::json!({
+            "type": "system", "subtype": "informational", "content": text, "isMeta": false,
+            "level": "notice", "uuid": "0f06", "parentUuid": "f6f9",
+        }));
+        assert_eq!(m.content(), vec![Content::Error(text.into())]);
+    }
+
+    /// The recap Claude Code writes when the user comes back (CC 2.1.296 to 2.1.310) is a summary,
+    /// but no system row: those with a summary are compaction summaries, which resume writes back.
+    #[rstest]
+    fn away_recap_is_a_summary_of_its_own_role() {
+        let text = "You asked whether deleting a Hub account leaves the linked CLI account \
+                    behind. Next, run the two lookup queries. (disable recaps in /config)";
+        let m = parse(&serde_json::json!({
+            "parentUuid": "2eaa", "isSidechain": false, "type": "system",
+            "subtype": "away_summary", "content": text, "uuid": "f065", "isMeta": false,
+        }));
+        assert_eq!(m.role(), Role::Other("away_summary".into()));
+        assert_eq!(m.content(), vec![Content::Summary(text.into())]);
+    }
+
+    /// A forked skill's subagent starts on the skill's prompt, written `isMeta` like the skill
+    /// text Claude Code injects into the main thread (real shape, CC 2.1.300): it is the task.
+    #[rstest]
+    fn subagent_task_prompt_is_user_text() {
+        let prompt = "`high effort → 8 inline angles`\n\nYou are reviewing for **recall**.";
+        let m = parse(&serde_json::json!({
+            "parentUuid": null, "isSidechain": true, "agentId": "a12b", "type": "user",
+            "message": {"role": "user", "content": prompt}, "isMeta": true, "uuid": "d477",
+        }));
+        assert_eq!(m.role(), Role::User);
+        assert_eq!(m.content(), vec![Content::Text(prompt.into())]);
+    }
+
+    /// A response whose stream was cut off was aborted (real line, CC 2.1.296).
+    #[rstest]
+    fn response_aborted_mid_stream_is_aborted() {
+        let m = parse(&serde_json::json!({
+            "type": "assistant", "uuid": "9009", "isAbortedMidStream": true,
+            "message": {"id": "msg_1", "role": "assistant", "stop_reason": null,
+                "content": [{"type": "text", "text": "## Layer 3"}]},
+        }));
+        assert_eq!(m.stop_reason(), Some(StopReason::Aborted));
+    }
+
     /// Lines Claude Code writes into the user's side of the conversation are not user text.
     #[rstest]
     #[case::meta(serde_json::json!({"isMeta": true,
@@ -1559,6 +2172,10 @@ mod tests {
         "message": {"role": "user", "content": "<local-command-stdout>ok</local-command-stdout>"}}))]
     #[case::interrupt(serde_json::json!({
         "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}}))]
+    #[case::fork_directive(serde_json::json!({
+        "message": {"role": "user", "content": "<fork-boilerplate>\nYou are a worker fork."}}))]
+    #[case::subagent_meta(serde_json::json!({"isMeta": true, "isSidechain": true,
+        "parentUuid": "d477", "message": {"role": "user", "content": "Base directory for this skill"}}))]
     fn injected_user_line_is_system(#[case] extra: serde_json::Value) {
         let mut raw = serde_json::json!({"type": "user", "uuid": "m1"});
         raw.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -1823,6 +2440,109 @@ mod tests {
         let mut raw = serde_json::json!({"type": "user", "uuid": "t1"});
         raw.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         assert_eq!(parse(&raw).role(), Role::Tool);
+    }
+
+    /// An edit's or write's record of its result keeps the file it changed and the diff, beside
+    /// the result; the rest of the record (the file before and after) is not read.
+    #[rstest]
+    #[case::edit(
+        serde_json::json!({"filePath": "/w/a.rs", "oldString": "b", "newString": "c",
+            "originalFile": "a\nb\n", "structuredPatch": [{"oldStart": 1, "oldLines": 2,
+            "newStart": 1, "newLines": 2, "lines": [" a", "-b", "+c"]}],
+            "userModified": false, "replaceAll": false}),
+        Some((Change::Update, vec![Hunk { old_start: 1, old_lines: 2, new_start: 1,
+            new_lines: 2, lines: vec![" a".into(), "-b".into(), "+c".into()] }]))
+    )]
+    #[case::created(
+        serde_json::json!({"type": "create", "filePath": "/w/a.rs", "content": "x\n",
+            "structuredPatch": [], "originalFile": null}),
+        Some((Change::Add, vec![]))
+    )]
+    #[case::shell(serde_json::json!({"stdout": "ok", "stderr": ""}), None)]
+    #[case::shell_unknown_diff_shape(
+        serde_json::json!({"stdout": "ok", "bashEditDiff": {"files": "@@ -1 +1 @@"}}),
+        None
+    )]
+    #[case::text(serde_json::json!("Error: rejected"), None)]
+    #[case::unknown_patch_shape(
+        serde_json::json!({"filePath": "/w/a.rs", "structuredPatch": "@@ -1 +1 @@"}),
+        None
+    )]
+    #[case::path_not_text(serde_json::json!({"filePath": 1, "structuredPatch": []}), None)]
+    fn an_edits_record_keeps_its_patch(
+        #[case] record: serde_json::Value,
+        #[case] expected: Option<(Change, Vec<Hunk>)>,
+    ) {
+        let m = parse(&serde_json::json!({"type": "user", "uuid": "t1", "toolUseResult": record,
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "done"}]}}));
+        let patch = m.content().into_iter().find_map(|c| match c {
+            Content::Patch(patch) => Some(patch),
+            _ => None,
+        });
+        let expected = expected.map(|(change, hunks)| Patch {
+            call: ToolCallId::from("toolu_1".to_owned()),
+            files: vec![FilePatch {
+                path: "/w/a.rs".into(),
+                change,
+                moved_to: None,
+                hunks,
+            }],
+        });
+        assert_eq!(patch, expected);
+        assert_eq!(m.role(), Role::Tool);
+    }
+
+    /// A shell command's record of its result keeps the diffs of the files it changed
+    /// (`bashEditDiff`), as Claude Code writes them (diffs of the first five, flagged `created` or
+    /// `deleted`, every path in `changedFiles`); the files past the diffs are kept without hunks.
+    #[rstest]
+    fn a_shell_commands_record_keeps_its_diffs() {
+        let record = serde_json::json!({"stdout": "", "stderr": "", "interrupted": false,
+            "isImage": false, "noOutputExpected": false, "bashEditDiff": {
+                "files": [{"filePath": "/w/a.rs", "hunks": [{"oldStart": 1, "oldLines": 2,
+                    "newStart": 1, "newLines": 2, "lines": [" a", "-b", "+c"]}]},
+                    {"filePath": "/w/new.txt", "hunks": [], "created": true},
+                    {"filePath": "/w/old.txt", "hunks": [{"oldStart": 1, "oldLines": 1,
+                    "newStart": 0, "newLines": 0, "lines": ["-x"]}], "deleted": true}],
+                "moreFiles": 1, "changedFiles": ["/w/a.rs", "/w/new.txt", "/w/old.txt", "/w/b.rs"]}});
+        let m = parse(&serde_json::json!({"type": "user", "uuid": "t1", "toolUseResult": record,
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": ""}]}}));
+        let patch = m.content().into_iter().find_map(|c| match c {
+            Content::Patch(patch) => Some(patch),
+            _ => None,
+        });
+        let file = |path: &str, change, hunks| FilePatch {
+            path: path.into(),
+            change,
+            moved_to: None,
+            hunks,
+        };
+        assert_eq!(
+            patch,
+            Some(Patch {
+                call: ToolCallId::from("toolu_1".to_owned()),
+                files: vec![
+                    file("/w/a.rs", Change::Update, vec![Hunk {
+                        old_start: 1,
+                        old_lines: 2,
+                        new_start: 1,
+                        new_lines: 2,
+                        lines: vec![" a".into(), "-b".into(), "+c".into()]
+                    }]),
+                    file("/w/new.txt", Change::Add, Vec::new()),
+                    file("/w/old.txt", Change::Delete, vec![Hunk {
+                        old_start: 1,
+                        old_lines: 1,
+                        new_start: 0,
+                        new_lines: 0,
+                        lines: vec!["-x".into()]
+                    }]),
+                    file("/w/b.rs", Change::Update, Vec::new()),
+                ],
+            })
+        );
     }
 
     /// What the user typed when rejecting a tool call is their turn (`userFeedback`, CC

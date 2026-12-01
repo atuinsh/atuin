@@ -62,10 +62,13 @@ filter_unconventional = true
 split_commits = false
 # regex for preprocessing the commit messages
 commit_preprocessors = [
-  { pattern = '\((\w+\s)?#([0-9]+)\)', replace = "([#${2}](<REPO>/issues/${2}))" }, # replace issue numbers
+  { pattern = '\((\w+\s)?(?:atuinsh/atuin)?#([0-9]+)\)', replace = "([#${2}](<REPO>/issues/${2}))" }, # replace issue numbers
 ]
 # regex for parsing and grouping commits
 commit_parsers = [
+  # Commits scoped to `hub`, or to its earlier names `octavo` and `teams`, are about uploading to
+  # Atuin Hub, so they stay out of the changelog until uploading ships.
+  { message = "^\\w+\\((hub|octavo|teams)\\)", skip = true },
   { message = "^feat", group = "Features" },
   { message = "^fix", group = "Bug Fixes" },
   { message = "^doc", group = "Documentation" },

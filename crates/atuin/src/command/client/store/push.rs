@@ -1,10 +1,12 @@
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use atuin_client::api_client::Client;
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::record::sync::{ClientSource, Operation, SyncSession};
 use atuin_client::settings::Settings;
 use atuin_common::encryption::paseto_v4;
+use atuin_common::userio;
 use atuin_domain::record::{HostId, RecordTag};
 use clap::Args;
 use eyre::{Context as _, Result};
@@ -38,12 +40,12 @@ pub struct Push {
 }
 
 impl Push {
-    pub async fn run(&self, settings: &Settings, store: SqliteStore) -> Result<()> {
-        let host_id = Settings::host_id().await?;
+    pub async fn run(&self, settings: &Arc<Settings>, store: SqliteStore) -> Result<()> {
+        let host_id = settings.host_id().await?;
 
         if self.force {
-            println!("Forcing remote store overwrite!");
-            println!("Clearing remote store");
+            userio::log::info!("store-push-force");
+            userio::log::info!("store-push-clear");
 
             let caps = atuin_client::api_client::caps_client(settings)?;
             let client = Client::new(
@@ -86,7 +88,7 @@ impl Push {
         if !self.force
             && let Some(err) = keyed.key_valid_against(&remote_index).await
         {
-            return Err(crate::print_error::format_sync_error(err));
+            return Err(err.into());
         }
 
         let operations = SyncSession::operations(diff)?;
@@ -124,7 +126,7 @@ impl Push {
 
         let (uploaded, _) = keyed.sync_remote(operations).await?;
 
-        println!("Uploaded {uploaded} records");
+        userio::log::info!("store-push-uploaded", count = uploaded);
 
         Ok(())
     }

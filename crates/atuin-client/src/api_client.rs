@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::env;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,6 +6,7 @@ use std::time::Duration;
 use async_stream::try_stream;
 use atuin_common::range::{Chunks, RangeExt};
 use atuin_common::url::UrlAppendExt;
+use atuin_common::userio;
 use atuin_domain::api::{
     ATUIN_CARGO_VERSION, ATUIN_HEADER_VERSION, ATUIN_VERSION, ChangePasswordRequest, ErrorResponse,
     LoginRequest, LoginResponse, MeResponse, PackfileDownloadResponse, PackfileResponse,
@@ -225,17 +225,22 @@ pub fn ensure_version(response: &Response) -> Result<bool> {
             }
         }
     } else {
-        bail!("Server not reporting its version: it is either too old or unhealthy");
+        let mut url = response.url().clone();
+        url.set_query(None);
+        bail!(
+            "{url} did not respond like an Atuin sync server: its response has no \
+             {ATUIN_HEADER_VERSION} header. Check that `sync_address` points at your sync server; \
+             if it does, the server is too old or unhealthy"
+        );
     }?;
 
     // If the client is newer than the server
     if version.major < ATUIN_VERSION.major {
-        println!(
-            "Atuin version mismatch! In order to successfully sync, the server needs to run a \
-             newer version of Atuin"
+        userio::log::warn!(
+            "sync-version-mismatch",
+            client = ATUIN_CARGO_VERSION,
+            server = version.to_string()
         );
-        println!("Client: {ATUIN_CARGO_VERSION}");
-        println!("Server: {version}");
 
         return Ok(false);
     }
@@ -277,8 +282,8 @@ async fn handle_resp_error(resp: Response) -> Result<Response> {
         }
 
         bail!(
-            "There was an error with the atuin sync service at {url}, Status \
-             {status:?}.\nResponse body: {body}\nIf the problem persists, contact the host"
+            "There was an error with the atuin sync service at {url}, Status {status}.\nResponse \
+             body: {body}\nIf the problem persists, contact the host"
         );
     }
 
@@ -287,8 +292,8 @@ async fn handle_resp_error(resp: Response) -> Result<Response> {
 
 /// Build the capability reader for a sync server.
 #[instrument(level = "trace", skip_all, err)]
-pub fn caps_client(settings: &Settings) -> Result<Arc<CapClient>> {
-    let auth_settings = Arc::new(settings.clone());
+pub fn caps_client(settings: &Arc<Settings>) -> Result<Arc<CapClient>> {
+    let auth_settings = Arc::clone(settings);
 
     let auth = AuthHeaderProvider::new(move || {
         let settings = auth_settings.clone();
@@ -297,9 +302,14 @@ pub fn caps_client(settings: &Settings) -> Result<Arc<CapClient>> {
         })
     });
 
+    let http = caps_http(&settings.extra_headers)?
+        .connect_timeout(settings.network_connect_timeout)
+        .timeout(settings.network_timeout)
+        .build()?;
+
     Ok(CapClient::new_with_auth(
         settings.sync_address.append_path("api/v0/capabilities")?,
-        caps_http(&settings.extra_headers)?,
+        http,
         Some(auth),
     ))
 }
@@ -310,21 +320,24 @@ pub fn caps_client_anonymous(
     sync_addr: &Url,
     extra_headers: &HashMap<String, SecretString>,
 ) -> Result<Arc<CapClient>> {
-    Ok(CapClient::new(sync_addr.append_path("api/v0/capabilities")?, caps_http(extra_headers)?))
+    Ok(CapClient::new(
+        sync_addr.append_path("api/v0/capabilities")?,
+        caps_http(extra_headers)?.build()?,
+    ))
 }
 
-fn caps_http(extra_headers: &HashMap<String, SecretString>) -> Result<reqwest::Client> {
+fn caps_http(extra_headers: &HashMap<String, SecretString>) -> Result<reqwest::ClientBuilder> {
     let mut headers = extra_headers_map(extra_headers)?;
     headers.insert(USER_AGENT, APP_USER_AGENT.parse()?);
     headers.insert(ATUIN_HEADER_VERSION, ATUIN_CARGO_VERSION.parse()?);
 
-    Ok(client_builder(extra_headers).default_headers(headers).build()?)
+    Ok(client_builder(extra_headers).default_headers(headers))
 }
 
 /// A pending records download for one series, produced by [`Client::records`].
 ///
 /// Owns a cheap [`Client`] clone and the [`RecordSeriesKey`] so the streams it produces are
-/// `'static` (spawnable). Choose [`Self::one`] to fetch just the first record, or [`Self::stream`]
+/// `'static` (spawnable). Choose [`Self::first_from`] to fetch just one record, or [`Self::stream`]
 /// to stream the pages a plan covers.
 #[must_use]
 pub struct RecordsRequest {
@@ -333,9 +346,9 @@ pub struct RecordsRequest {
 }
 
 impl RecordsRequest {
-    /// Fetch the first record of the series, if it has any.
-    pub async fn one(self) -> Result<Option<Record<EncryptedData>>> {
-        let pages = self.stream((0..1).chunks(1));
+    /// Fetch the series' first record at or after `start`, if it has any.
+    pub async fn first_from(self, start: RecordIdx) -> Result<Option<Record<EncryptedData>>> {
+        let pages = self.stream((start..start + 1).chunks(1));
         futures::pin_mut!(pages);
         match pages.next().await {
             Some(page) => Ok(page?.into_iter().next()),
@@ -490,6 +503,10 @@ impl Client {
 
         let resp = self.client.get(url).send().await?;
         let resp = handle_resp_error(resp).await?;
+
+        if !ensure_version(&resp)? {
+            bail!("could not fetch account status due to version mismatch");
+        }
 
         let status = resp.json::<MeResponse>().await?;
 
@@ -650,21 +667,6 @@ impl Client {
         debug!("got remote index {index:?}");
 
         Ok(index)
-    }
-
-    #[instrument(level = "trace", skip_all, err)]
-    pub async fn delete(&self) -> Result<()> {
-        let url = self.sync_addr.append(["account"])?;
-
-        let resp = self.client.delete(url).send().await?;
-
-        if resp.status() == 403 {
-            bail!("invalid login details");
-        } else if resp.status() == 200 {
-            Ok(())
-        } else {
-            bail!("Unknown error");
-        }
     }
 
     #[instrument(level = "trace", skip_all, err)]
@@ -829,6 +831,43 @@ mod tests {
         let err = handle_resp_error(resp).await.unwrap_err();
 
         assert!(!format!("{err:#}").contains("sekrit"), "{err:#}");
+    }
+
+    /// A `sync_address` pointing at a website or a proxy's placeholder page gets a 2xx that isn't
+    /// JSON; that has to read as a wrong address, not a decode error.
+    #[rstest]
+    #[case::empty_body("")]
+    #[case::website("<!doctype html><html><body>Welcome to nginx!</body></html>")]
+    #[tokio::test]
+    async fn me_names_a_server_that_is_not_atuin(#[case] body: &str) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+
+        let addr: Url = server.uri().parse().unwrap();
+        let caps = caps_client_anonymous(&addr, &HashMap::new()).unwrap();
+        let client = Client::new(
+            addr.clone(),
+            &AuthToken::Token("t".into()),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            &HashMap::new(),
+            caps,
+        )
+        .unwrap();
+        let err = client.me().await.unwrap_err().to_string();
+
+        assert!(
+            err.starts_with(&format!("{addr}api/v0/me did not respond like an Atuin")),
+            "{err}"
+        );
+        assert!(err.contains("`sync_address`"), "{err}");
     }
 
     #[rstest]

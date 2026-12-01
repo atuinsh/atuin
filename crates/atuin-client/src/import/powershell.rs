@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use directories::BaseDirs;
+use atuin_common::path::PathBufExt as _;
 use easy_cast::Conv;
 use eyre::{Result, eyre};
-use time::{Duration, OffsetDateTime};
+use jiff::{SignedDuration, Timestamp};
 
 use super::{Importer, Loader, count_lines, unix_byte_lines};
 use crate::history::History;
@@ -17,8 +17,6 @@ pub struct PowerShell {
 }
 
 fn get_history_path() -> Result<PathBuf> {
-    let base = BaseDirs::new().ok_or_else(|| eyre!("could not determine data directory"))?;
-
     // The command line history in PowerShell is maintained by the PSReadLine module:
     // https://learn.microsoft.com/en-us/powershell/module/psreadline/about/about_psreadline#command-history
     //
@@ -29,19 +27,31 @@ fn get_history_path() -> Result<PathBuf> {
     // > or `$Env:HOME/.local/share/powershell/PSReadLine`.
 
     let dir = if cfg!(windows) {
-        base.data_dir().join("Microsoft").join("Windows").join("PowerShell").join("PSReadLine")
+        dirs::data_dir()
+            .ok_or_else(|| eyre!("could not determine data directory"))?
+            .joined("Microsoft")
+            .joined("Windows")
+            .joined("PowerShell")
+            .joined("PSReadLine")
     } else {
-        std::env::var("XDG_DATA_HOME")
-            .map_or_else(|_| base.home_dir().join(".local").join("share"), PathBuf::from)
-            .join("powershell")
-            .join("PSReadLine")
+        atuin_common::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .ok_or(())
+            .or_else(|_| {
+                let Some(home) = dirs::home_dir() else {
+                    eyre::bail!("could not determine home directory");
+                };
+                Ok(home.joined(".local").joined("share"))
+            })?
+            .joined("powershell")
+            .joined("PSReadLine")
     };
 
     // The history is stored in a file named `$($Host.Name)_history.txt`.
     // For the default console host shipped by Microsoft,`$Host.Name` is `ConsoleHost`:
     // https://learn.microsoft.com/en-us/dotnet/api/system.management.automation.host.pshost.name#remarks
 
-    let file = dir.join("ConsoleHost_history.txt");
+    let file = dir.joined("ConsoleHost_history.txt");
 
     if file.is_file() {
         Ok(file)
@@ -74,7 +84,7 @@ impl Importer for PowerShell {
 
     async fn load(mut self, h: &mut impl Loader) -> Result<()> {
         let line_count = self.entries().await?;
-        let start = OffsetDateTime::now_utc() - Duration::milliseconds(i64::conv(line_count));
+        let start = Timestamp::now() - SignedDuration::from_millis(i64::conv(line_count));
 
         let mut counter = 0;
         let mut iter = unix_byte_lines(&self.bytes);
@@ -105,7 +115,7 @@ impl Importer for PowerShell {
                 continue;
             }
 
-            let offset = Duration::milliseconds(counter);
+            let offset = SignedDuration::from_millis(counter);
             counter += 1;
 
             let entry =

@@ -1,14 +1,18 @@
 //! OS-specific utilities.
 
-pub mod fs;
-
-#[cfg(feature = "os")]
 pub mod disk;
-#[cfg(feature = "os")]
+pub mod fs;
 pub mod process;
+pub mod umask;
 
-#[cfg(all(unix, feature = "os"))]
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+#[cfg(unix)]
 pub mod unix;
 
-#[cfg(all(windows, feature = "os"))]
+#[cfg(windows)]
 pub mod windows;

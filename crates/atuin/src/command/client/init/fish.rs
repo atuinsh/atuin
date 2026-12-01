@@ -29,13 +29,21 @@ fn print_bindings(
     }
 }
 
+/// ctrl-t opens `atuin threads resume`, in the default and insert modes.
+fn print_ai_resume_bindings(indent: &str, options: &StaticInitOptions<'_>, key: &str) {
+    if cfg!(feature = "ai") && options.enable_ai_resume {
+        println!("{indent}bind {key} _atuin_ai_resume");
+        println!("{indent}bind -M insert {key} _atuin_ai_resume");
+    }
+}
+
 pub fn init_static(options: &StaticInitOptions<'_>) {
     let indent = " ".repeat(4);
 
     print_tmux_config(options.tmux);
     println!("{}", crate::shell::FISH);
 
-    if std::env::var("ATUIN_NOBIND").is_err() {
+    if atuin_common::env::var("ATUIN_NOBIND").is_err() {
         println!("if string match -q '4.*' $version");
 
         // In fish 4.0 and above the option bind -k doesn't exist anymore,
@@ -48,6 +56,7 @@ pub fn init_static(options: &StaticInitOptions<'_>) {
             "bind -M insert ctrl-r _atuin_search",
             "bind -M insert up _atuin_bind_up",
         );
+        print_ai_resume_bindings(&indent, options, "ctrl-t");
 
         println!("else");
 
@@ -70,12 +79,8 @@ pub fn init_static(options: &StaticInitOptions<'_>) {
             ]
             .join("; "),
         );
+        print_ai_resume_bindings(&indent, options, r"\ct");
 
         println!("end");
-
-        #[cfg(feature = "ai")]
-        if options.enable_ai {
-            println!("{}", atuin_ai::shell::FISH_INIT);
-        }
     }
 }

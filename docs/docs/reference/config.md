@@ -47,7 +47,7 @@ dotted key=value pairs:
 $ atuin config get logs --resolved
 logs.ai.file = ai.log
 logs.daemon.file = daemon.log
-logs.dir = /home/user/.local/share/atuin/logs
+logs.dir = /home/user/.atuin/logs
 logs.enabled = true
 logs.level = info
 logs.search.file = search.log
@@ -69,12 +69,22 @@ Resolved:
 ### `atuin config set <key> <value>`
 
 Set a configuration value in your `config.toml`. The file's existing
-formatting and comments are preserved.
+formatting and comments are preserved.[^1]
+
+[^1]: If your config doesn't already contain the key, Atuin searches for an
+intelligent place to insert it. If your config has a commented-out assignment
+of the key like `# style = "compact"`, Atuin may uncomment the example and
+update the value, or insert a new assignment nearby, depending on whether it's
+safe to replace the comment.
 
 ```shell
 $ atuin config set search_mode fuzzy
-$ atuin config set daemon.enabled true
+$ atuin config set logs.level debug
 ```
+
+To turn on the daemon, run `atuin setup --only --daemon`, which sets
+`daemon.autostart` along with `daemon.enabled`. See
+[daemon](daemon.md#to-enable).
 
 #### Type detection
 
@@ -111,6 +121,11 @@ to use a dotted key instead:
 $ atuin config set logs true
 Error: 'logs' is a table; use a dotted key like 'logs.key' to set a value within it
 ```
+
+### `atuin config check`
+
+Atuin ignores keys and tables in `config.toml` that it doesn't recognize. To
+check if your configuration contains any such items, run `atuin config check`.
 
 ### `atuin config print [key]`
 

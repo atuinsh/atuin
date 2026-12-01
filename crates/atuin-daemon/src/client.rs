@@ -1,74 +1,68 @@
 use std::num::NonZeroU32;
-#[cfg(unix)]
-use std::path::PathBuf;
 
-use atuin_client::ai_session::{HarnessKind, HarnessSession};
 use atuin_client::database::Context;
 use atuin_client::history::{History, HistoryId};
 use atuin_client::settings::{FilterMode, Settings};
 use atuin_common::filter::{self, OrFilter};
 use atuin_common::range::PyStyleIdxRange;
+use atuin_common::userio::log::{Message, SINK};
 use easy_cast::Conv;
-use eyre::{Context as EyreContext, Result};
+use eyre::Result;
 use futures::{Stream, StreamExt};
-use hyper_util::rt::TokioIo;
 use itertools::Itertools;
-#[cfg(windows)]
-use tokio::net::TcpStream;
-#[cfg(unix)]
-use tokio::net::UnixStream;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tonic::Code;
-use tonic::transport::{Channel, Endpoint, Uri};
-use tower::service_fn;
-use tracing::{Level, instrument, span};
+use tonic::service::interceptor::InterceptedService;
+use tonic::transport::Channel;
+use tracing::{Level, instrument, span, warn};
 
-use crate::grpc::ai::agent::pb::Session as AiSession;
-use crate::grpc::ai::session::pb::ai_session_client::AiSessionClient as AiSessionServiceClient;
-use crate::grpc::ai::session::pb::{
-    GetSessionEvent, GetSessionRequest, GetTranscriptChunk, GetTranscriptRequest,
-    ImportSessionsEvent, ImportSessionsRequest, ListSessionsRequest, SearchSessionsMatch,
-    SearchSessionsRequest, TailSessionsEvent, TailSessionsRequest,
-};
 use crate::grpc::history::pb::history_client::HistoryClient as HistoryServiceClient;
 use crate::grpc::history::pb::{
     AuthorKind, CancelHistoryReply, CancelHistoryRequest, CommandCapture, CommandCaptureMeta,
     CompactStoreReply, CompactStoreRequest, DeleteHistoryReply, DeleteHistoryRequest,
     EndHistoryReply, EndHistoryRequest, GetCommandOutputRequest, GetCommandOutputResponse,
-    RebuildHistoryReply, RebuildHistoryRequest, RegisterCommandOutputRequest, ShutdownRequest,
-    StartHistoryReply, StartHistoryRequest, StatusReply, StatusRequest, TailHistoryReply,
-    TailHistoryRequest,
+    ImportHistoryRequest, LoggedInRequest, RebuildHistoryReply, RebuildHistoryRequest,
+    RegisterCommandOutputRequest, ShutdownRequest, StartHistoryReply, StartHistoryRequest,
+    StatusReply, StatusRequest, TailHistoryReply, TailHistoryRequest,
 };
+use crate::grpc::request::ClientInterceptor;
+use crate::grpc::userio::pb::ListenLogsRequest;
+use crate::grpc::userio::pb::user_io_client::UserIoClient;
+use crate::grpc::versioning::{VersionMatchError, VersionedExt as _};
 use crate::output_capture::OutputMatch;
 use crate::search::search_client::SearchClient as SearchServiceClient;
 use crate::search::{
-    FilterMode as RpcFilterMode, PrepareIndexRequest, SearchCommandOutputRequest,
-    SearchContext as RpcSearchContext, SearchRequest, SearchResponse,
+    FilterMode as RpcFilterMode, PrepareIndexRequest, RebuildIndexRequest,
+    SearchCommandOutputRequest, SearchContext as RpcSearchContext, SearchRequest, SearchResponse,
 };
+use crate::service::address::{ConnectError, DaemonAddress};
+use crate::service::{ActiveService, FindError};
 
-/// The path to the daemon's socket.
-///
-/// If the daemon is running and has recorded its socket path in the pidfile, this function returns
-/// that. Otherwise, this function returns [`settings.daemon.existing_socket_path()`][0].
-///
-/// As an exception, if [`systemd_socket`][1] is true, the pidfile isn't consulted, as the socket
-/// path comes from systemd directly through a file descriptor.
-///
-/// [0]: atuin_client::settings::Daemon::existing_socket_path
-/// [1]: atuin_client::settings::Daemon::systemd_socket
-#[cfg(unix)]
-#[must_use]
-pub fn socket_path(settings: &atuin_client::settings::Settings) -> PathBuf {
-    (!settings.daemon.systemd_socket)
-        .then(|| {
-            crate::pidfile::PidfileInfo::read(settings.daemon.pidfile_path.as_ref())
-                .and_then(|info| info.socket_path)
-        })
-        .flatten()
-        .unwrap_or_else(|| settings.daemon.existing_socket_path().into_owned())
+#[cfg(feature = "ai")]
+mod ai;
+#[cfg(feature = "ai")]
+pub use ai::AiClient;
+#[cfg(feature = "ai")]
+mod threads;
+#[cfg(feature = "ai")]
+pub use threads::ThreadsClient;
+
+#[derive(Debug, thiserror::Error)]
+pub enum FromSettingsError {
+    #[error(transparent)]
+    Find(#[from] FindError),
+    #[error(transparent)]
+    Connect(#[from] ConnectError),
 }
 
+/// A connection to the daemon that stamps every request with this client's
+/// [`BUILD_STR`](crate::grpc::versioning::BUILD_STR).
+type DaemonChannel = InterceptedService<Channel, ClientInterceptor>;
+
+#[derive(Clone)]
 pub struct HistoryClient {
-    client: HistoryServiceClient<Channel>,
+    client: HistoryServiceClient<DaemonChannel>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,6 +70,8 @@ pub enum DaemonClientErrorKind {
     Connect,
     Unavailable,
     Unimplemented,
+    /// The daemon is another build and refused the call.
+    BuildMismatch,
     OtherGrpc,
     NonGrpc,
 }
@@ -88,6 +84,17 @@ pub fn classify_error(error: &eyre::Report) -> DaemonClientErrorKind {
         }
 
         if let Some(status) = cause.downcast_ref::<tonic::Status>() {
+            // A status with no build isn't a refusal: tonic makes one up when a call never reaches
+            // the daemon, and a daemon from before builds were exchanged sends none.
+            if let Err(
+                mismatch @ (VersionMatchError::Mismatched { .. }
+                | VersionMatchError::Malformed { .. }),
+            ) = status.check_version()
+            {
+                warn!(err = ?mismatch, "daemon version mismatch");
+                return DaemonClientErrorKind::BuildMismatch;
+            }
+
             return match status.code() {
                 Code::Unavailable => DaemonClientErrorKind::Unavailable,
                 Code::Unimplemented => DaemonClientErrorKind::Unimplemented,
@@ -99,65 +106,22 @@ pub fn classify_error(error: &eyre::Report) -> DaemonClientErrorKind {
     DaemonClientErrorKind::NonGrpc
 }
 
+impl From<Channel> for HistoryClient {
+    fn from(channel: Channel) -> Self {
+        Self {
+            client: HistoryServiceClient::with_interceptor(channel, ClientInterceptor),
+        }
+    }
+}
+
 // Wrap the grpc client
 impl HistoryClient {
-    #[cfg(unix)]
-    pub async fn new(path: PathBuf) -> Result<Self> {
-        use eyre::Context;
-
-        let log_path = path.clone();
-        let channel =
-            Endpoint::try_from("http://atuin_local_daemon:0")?
-                .connect_with_connector(service_fn(move |_: Uri| {
-                    let path = path.clone();
-
-                    async move {
-                        Ok::<_, std::io::Error>(TokioIo::new(UnixStream::connect(path).await?))
-                    }
-                }))
-                .await
-                .wrap_err_with(|| {
-                    format!(
-                        "failed to connect to local atuin daemon at {}. Is it running?",
-                        log_path.display()
-                    )
-                })?;
-
-        let client = HistoryServiceClient::new(channel);
-
-        Ok(Self { client })
+    pub async fn new(address: impl Into<DaemonAddress>) -> Result<Self, ConnectError> {
+        Ok(Self::from(address.into().channel().await?))
     }
 
-    #[cfg(not(unix))]
-    pub async fn new(port: u64) -> Result<Self> {
-        let channel = Endpoint::try_from("http://atuin_local_daemon:0")?
-            .connect_with_connector(service_fn(move |_: Uri| {
-                let url = format!("127.0.0.1:{port}");
-
-                async move {
-                    Ok::<_, std::io::Error>(TokioIo::new(TcpStream::connect(url.clone()).await?))
-                }
-            }))
-            .await
-            .wrap_err_with(|| {
-                format!(
-                    "failed to connect to local atuin daemon at 127.0.0.1:{port}. Is it running?"
-                )
-            })?;
-
-        let client = HistoryServiceClient::new(channel);
-
-        Ok(HistoryClient { client })
-    }
-
-    #[cfg(unix)]
-    pub async fn from_settings(settings: &Settings) -> Result<Self> {
-        Self::new(socket_path(settings)).await
-    }
-
-    #[cfg(not(unix))]
-    pub async fn from_settings(settings: &Settings) -> Result<Self> {
-        Self::new(settings.daemon.tcp_port).await
+    pub async fn from_settings(settings: &Settings) -> Result<Self, FromSettingsError> {
+        Ok(Self::new(ActiveService::locate(&settings.daemon)?).await?)
     }
 
     pub async fn start_history(&mut self, h: History) -> Result<StartHistoryReply> {
@@ -166,7 +130,7 @@ impl HistoryClient {
             cwd: h.cwd,
             hostname: h.cmd_origin.into_string(),
             session: h.session,
-            timestamp: i64::conv(h.timestamp.unix_timestamp_nanos()),
+            timestamp: i64::conv(h.timestamp.as_nanosecond()),
             author: h.author,
             intent: h.intent.unwrap_or_default(),
             shell: h.shell.unwrap_or_default(),
@@ -235,17 +199,59 @@ impl HistoryClient {
         Ok(self.client.compact_store(CompactStoreRequest {}).await?.into_inner())
     }
 
-    pub async fn status(&mut self) -> Result<StatusReply> {
+    /// Have the daemon import `shell`'s history file, replying straight away unless `wait`, then
+    /// once it's imported.
+    pub async fn import_history(
+        &mut self,
+        shell: &str,
+        histfile: Option<String>,
+        fish_history: Option<String>,
+        wait: bool,
+    ) -> Result<()> {
+        let request = ImportHistoryRequest {
+            shell: shell.to_owned(),
+            histfile,
+            fish_history,
+            wait,
+        };
+        self.client.import_history(request).await?;
+        Ok(())
+    }
+
+    pub async fn status(&mut self) -> Result<StatusReply, tonic::Status> {
         Ok(self.client.status(StatusRequest {}).await?.into_inner())
+    }
+
+    /// Checks the daemon's build against ours. `Err` means the daemon couldn't be asked.
+    ///
+    /// A daemon of another build refuses `Status`, stamping the refusal with its build. One from
+    /// before builds were exchanged answers, unstamped.
+    pub async fn check_daemon_version(
+        &mut self,
+    ) -> Result<Result<(), VersionMatchError>, tonic::Status> {
+        match self.client.status(StatusRequest {}).await {
+            Ok(response) => Ok(response.check_version()),
+            Err(status) => match status.check_version() {
+                // Not a refusal: the daemon is our build and failed, or the call never reached it.
+                Ok(()) | Err(VersionMatchError::Unannounced) => Err(status),
+                mismatch => Ok(mismatch),
+            },
+        }
     }
 
     pub async fn tail_history(&mut self) -> Result<tonic::Streaming<TailHistoryReply>> {
         Ok(self.client.tail_history(TailHistoryRequest {}).await?.into_inner())
     }
 
-    pub async fn shutdown(&mut self) -> Result<bool> {
+    pub async fn shutdown(&mut self) -> Result<bool, tonic::Status> {
         let resp = self.client.shutdown(ShutdownRequest {}).await?.into_inner();
         Ok(resp.accepted)
+    }
+
+    /// Tells the daemon `atuin login` saved a session, so the uploads it holds back for one go now.
+    pub async fn logged_in(&mut self) -> Result<(), tonic::Status> {
+        self.client.logged_in(LoggedInRequest {}).await?;
+        Ok(())
     }
 
     pub async fn register_command_output(
@@ -320,65 +326,24 @@ impl From<SearchParams> for SearchRequest {
 }
 
 pub struct SearchClient {
-    client: SearchServiceClient<Channel>,
+    client: SearchServiceClient<DaemonChannel>,
+}
+
+impl From<Channel> for SearchClient {
+    fn from(channel: Channel) -> Self {
+        Self {
+            client: SearchServiceClient::with_interceptor(channel, ClientInterceptor),
+        }
+    }
 }
 
 impl SearchClient {
-    #[cfg(unix)]
-    pub async fn new(path: PathBuf) -> Result<Self> {
-        let log_path = path.clone();
-        let channel =
-            Endpoint::try_from("http://atuin_local_daemon:0")?
-                .connect_with_connector(service_fn(move |_: Uri| {
-                    let path = path.clone();
-
-                    async move {
-                        Ok::<_, std::io::Error>(TokioIo::new(UnixStream::connect(path).await?))
-                    }
-                }))
-                .await
-                .wrap_err_with(|| {
-                    format!(
-                        "failed to connect to local atuin daemon at {}. Is it running?",
-                        log_path.display()
-                    )
-                })?;
-
-        let client = SearchServiceClient::new(channel);
-
-        Ok(Self { client })
+    pub async fn new(address: impl Into<DaemonAddress>) -> Result<Self, ConnectError> {
+        Ok(Self::from(address.into().channel().await?))
     }
 
-    #[cfg(not(unix))]
-    pub async fn new(port: u64) -> Result<Self> {
-        let channel = Endpoint::try_from("http://atuin_local_daemon:0")?
-            .connect_with_connector(service_fn(move |_: Uri| {
-                let url = format!("127.0.0.1:{port}");
-
-                async move {
-                    Ok::<_, std::io::Error>(TokioIo::new(TcpStream::connect(url.clone()).await?))
-                }
-            }))
-            .await
-            .wrap_err_with(|| {
-                format!(
-                    "failed to connect to local atuin daemon at 127.0.0.1:{port}. Is it running?"
-                )
-            })?;
-
-        let client = SearchServiceClient::new(channel);
-
-        Ok(SearchClient { client })
-    }
-
-    #[cfg(unix)]
-    pub async fn from_settings(settings: &Settings) -> Result<Self> {
-        Self::new(socket_path(settings)).await
-    }
-
-    #[cfg(not(unix))]
-    pub async fn from_settings(settings: &Settings) -> Result<Self> {
-        Self::new(settings.daemon.tcp_port).await
+    pub async fn from_settings(settings: &Settings) -> Result<Self, FromSettingsError> {
+        Ok(Self::new(ActiveService::locate(&settings.daemon)?).await?)
     }
 
     #[instrument(
@@ -405,16 +370,17 @@ impl SearchClient {
         level = Level::TRACE,
         name = "search_command_output",
     )]
-    /// Relevance-ranked hits, each reduced to the lines within `context` of a match, or whole
-    /// when `context` is `None`.
+    /// Relevance-ranked hits for output holding every one of `terms` (a term of several words
+    /// as a phrase), each reduced to the lines within `context` of a match, or whole when
+    /// `context` is `None`.
     pub async fn search_command_output(
         &mut self,
-        query: String,
+        terms: Vec<String>,
         limit: Option<NonZeroU32>,
         context: Option<u32>,
     ) -> Result<impl Stream<Item = Result<OutputMatch>> + Send + use<>> {
         let request = SearchCommandOutputRequest {
-            query,
+            terms,
             limit: limit.map_or(0, NonZeroU32::get),
             context,
         };
@@ -432,6 +398,12 @@ impl SearchClient {
             },
         };
         self.client.prepare_index(request).await?;
+        Ok(())
+    }
+
+    /// Tell the daemon to rebuild the search index from the history DB.
+    pub async fn rebuild_index(&mut self) -> Result<()> {
+        self.client.rebuild_index(RebuildIndexRequest {}).await?;
         Ok(())
     }
 }
@@ -456,196 +428,135 @@ impl From<Context> for RpcSearchContext {
             cwd: context.cwd,
             hostname: context.cmd_origin.into_string(),
             host_id: context.host_id,
-            git_root: context.git_root.map(|path| path.to_string_lossy().to_string()),
+            vcs_root: context.vcs_root.map(|path| path.to_string_lossy().to_string()),
         }
     }
 }
 
-/// Client for the daemon's `ai.session.AiSession` service. Wraps the generated tonic stub the same
-/// way [`HistoryClient`] and [`SearchClient`] do, returning the raw protobuf messages so callers can
-/// render them however they like.
-pub struct AiClient {
-    client: AiSessionServiceClient<Channel>,
+#[cfg(test)]
+mod search_tests {
+    use std::path::PathBuf;
+
+    use atuin_domain::record::CmdOrigin;
+    use rstest::rstest;
+
+    use crate::client::{
+        Context, FilterMode, OrFilter, RpcFilterMode, SearchParams, SearchRequest,
+    };
+
+    #[rstest]
+    #[case::no_repository(None)]
+    #[case::repository(Some("/work/repo"))]
+    #[case::unicode_repository(Some("/work/répo"))]
+    fn search_request_preserves_vcs_context(#[case] root: Option<&str>) {
+        let request = SearchRequest::from(SearchParams {
+            query: "cargo build".to_string(),
+            query_id: 42,
+            filter_mode: FilterMode::Workspace,
+            context: Some(Context {
+                session: "session".to_string(),
+                cwd: "/work/repo/sub".to_string(),
+                cmd_origin: CmdOrigin::try_from("host:user").unwrap(),
+                host_id: "host-id".to_string(),
+                vcs_root: root.map(PathBuf::from),
+            }),
+            shells: OrFilter::default(),
+        });
+
+        assert_eq!(request.query, "cargo build");
+        assert_eq!(request.query_id, 42);
+        assert_eq!(request.filter_mode, i32::from(RpcFilterMode::Workspace));
+        assert!(request.shells.is_empty());
+        let context = request.context.unwrap();
+        assert_eq!(context.session_id, "session");
+        assert_eq!(context.cwd, "/work/repo/sub");
+        assert_eq!(context.hostname, "host:user");
+        assert_eq!(context.host_id, "host-id");
+        assert_eq!(context.vcs_root.as_deref(), root);
+    }
 }
 
-impl AiClient {
-    #[cfg(unix)]
-    pub async fn new(path: PathBuf) -> Result<Self> {
-        let log_path = path.clone();
-        let channel =
-            Endpoint::try_from("http://atuin_local_daemon:0")?
-                .connect_with_connector(service_fn(move |_: Uri| {
-                    let path = path.clone();
+/// Shows on [`SINK`] what the daemon logs for the user while serving a request, from
+/// [`listen`](Self::listen) until [`finish`](Self::finish).
+pub(crate) struct LogListener {
+    /// Dropped to close this side of the stream, which has the daemon send the messages it has
+    /// left and end it.
+    close: Option<oneshot::Sender<()>>,
+    shown: JoinHandle<()>,
+}
 
-                    async move {
-                        Ok::<_, std::io::Error>(TokioIo::new(UnixStream::connect(path).await?))
-                    }
-                }))
-                .await
-                .wrap_err_with(|| {
-                    format!(
-                        "failed to connect to local atuin daemon at {}. Is it running?",
-                        log_path.display()
-                    )
-                })?;
+impl LogListener {
+    /// Listens to the daemon over `channel` for the request of the current
+    /// [`scope`](crate::grpc::request::scope),
+    /// showing every message it logs for it from when this returns on.
+    pub(crate) async fn listen(channel: Channel) -> Result<Self, tonic::Status> {
+        let (close, closed) = oneshot::channel::<()>();
+        let requests = futures::stream::once(closed)
+            .filter_map(|_| std::future::ready(None::<ListenLogsRequest>));
+        let mut replies = UserIoClient::with_interceptor(channel, ClientInterceptor)
+            .listen_logs(requests)
+            .await?
+            .into_inner();
 
-        Ok(Self {
-            client: AiSessionServiceClient::new(channel),
-        })
-    }
-
-    #[cfg(not(unix))]
-    pub async fn new(port: u64) -> Result<Self> {
-        let channel = Endpoint::try_from("http://atuin_local_daemon:0")?
-            .connect_with_connector(service_fn(move |_: Uri| {
-                let url = format!("127.0.0.1:{port}");
-
-                async move {
-                    Ok::<_, std::io::Error>(TokioIo::new(TcpStream::connect(url.clone()).await?))
+        // Runs until the daemon ends the stream, which dropping `close` asks for.
+        let shown = tokio::spawn(async move {
+            while let Ok(Some(reply)) = replies.message().await {
+                let Some(message) = reply.message else {
+                    continue;
+                };
+                match Message::try_from(message) {
+                    Ok(message) => SINK.show(message),
+                    Err(err) => warn!(?err, "dropped a message from the daemon"),
                 }
-            }))
-            .await
-            .wrap_err_with(|| {
-                format!(
-                    "failed to connect to local atuin daemon at 127.0.0.1:{port}. Is it running?"
-                )
-            })?;
+            }
+        });
 
         Ok(Self {
-            client: AiSessionServiceClient::new(channel),
+            close: Some(close),
+            shown,
         })
     }
 
-    #[cfg(unix)]
-    pub async fn from_settings(settings: &Settings) -> Result<Self> {
-        Self::new(socket_path(settings)).await
-    }
+    /// Shows the messages the daemon has logged until now, then stops listening.
+    pub(crate) async fn finish(mut self) {
+        /// How long the daemon has to send what it queued for the request.
+        const FINISH_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-    #[cfg(not(unix))]
-    pub async fn from_settings(settings: &Settings) -> Result<Self> {
-        Self::new(settings.daemon.tcp_port).await
+        drop(self.close.take());
+        // One that panicked has shown what it could, and one still running is aborted on drop.
+        let _ = tokio::time::timeout(FINISH_WAIT, &mut self.shown).await;
     }
+}
 
-    /// Stream captured session summaries, newest first. `harness` filters to a single harness when
-    /// set. The daemon sends one session per message (so a long list never trips the gRPC
-    /// message-size limit); callers that want the whole set collect it with `try_collect`, and ones
-    /// that only want the newest can take the first item without draining the rest.
-    pub async fn list_sessions(
-        &mut self,
-        harness: Option<HarnessKind>,
-    ) -> Result<tonic::Streaming<AiSession>> {
-        let request = ListSessionsRequest {
-            harness: harness.map(|h| h as i32),
-        };
-        Ok(self.client.list_sessions(request).await?.into_inner())
-    }
-
-    /// Stream one session: the first event carries the [`AiSession`], each event after it a message.
-    pub async fn get_session(
-        &mut self,
-        session: HarnessSession,
-    ) -> Result<tonic::Streaming<GetSessionEvent>> {
-        let request = GetSessionRequest {
-            session: Some(session.into()),
-        };
-        Ok(self.client.get_session(request).await?.into_inner())
-    }
-
-    /// Stream a rendered plain-text transcript in chunks; concatenate them in arrival order.
-    pub async fn get_transcript(
-        &mut self,
-        session: HarnessSession,
-    ) -> Result<tonic::Streaming<GetTranscriptChunk>> {
-        let request = GetTranscriptRequest {
-            session: Some(session.into()),
-        };
-        Ok(self.client.get_transcript(request).await?.into_inner())
-    }
-
-    /// Follow sessions and messages as they are recorded. `harness` filters to one harness when set.
-    pub async fn tail_sessions(
-        &mut self,
-        harness: Option<HarnessKind>,
-    ) -> Result<tonic::Streaming<TailSessionsEvent>> {
-        let request = TailSessionsRequest {
-            harness: harness.map(|h| h as i32),
-        };
-        Ok(self.client.tail_sessions(request).await?.into_inner())
-    }
-
-    pub async fn search_sessions(
-        &mut self,
-        query: &str,
-        harness: Option<HarnessKind>,
-        limit: u32,
-    ) -> Result<tonic::Streaming<SearchSessionsMatch>> {
-        let request = SearchSessionsRequest {
-            query: query.to_owned(),
-            limit,
-            harness: harness.map(|h| h as i32),
-        };
-        Ok(self.client.search_sessions(request).await?.into_inner())
-    }
-
-    pub async fn import_sessions(
-        &mut self,
-        harness: Option<HarnessKind>,
-    ) -> Result<tonic::Streaming<ImportSessionsEvent>> {
-        let request = ImportSessionsRequest {
-            harness: harness.map(|h| h as i32),
-        };
-        Ok(self.client.import_sessions(request).await?.into_inner())
+impl Drop for LogListener {
+    fn drop(&mut self) {
+        self.shown.abort();
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::path::Path;
-
     use rstest::rstest;
 
     use super::*;
-    use crate::pidfile::PidfileGuard;
+    use crate::grpc::versioning::{BUILD_HEADER_KEY, BUILD_STR};
 
-    /// Settings for a client whose daemon socket is configured at `socket_path`.
-    fn settings(pidfile: &Path, socket_path: &Path, systemd_socket: bool) -> Settings {
-        let mut settings = Settings::default();
-        settings.daemon.pidfile_path = pidfile.to_str().unwrap().to_string();
-        settings.daemon.socket_path = Some(socket_path.to_owned());
-        settings.daemon.systemd_socket = systemd_socket;
-        settings
-    }
-
-    /// A daemon configured for `old.sock` has exited, leaving its pidfile behind, and the client is
-    /// now configured for `new.sock`.
+    /// Services return `FAILED_PRECONDITION` for their own reasons too: a refusal is known by the
+    /// other build on it.
     #[rstest]
-    #[case::pidfile_path_is_used(false, false, "old.sock")]
-    #[case::systemd_client_ignores_pidfile(false, true, "new.sock")]
-    #[case::systemd_daemon_records_no_path(true, false, "new.sock")]
-    #[case::both_systemd(true, true, "new.sock")]
-    fn test_socket_path_with_stale_pidfile(
-        #[case] daemon_systemd_socket: bool,
-        #[case] client_systemd_socket: bool,
-        #[case] expected: &str,
+    #[case::other_build(Some("0.0.0"), DaemonClientErrorKind::BuildMismatch)]
+    #[case::our_build(Some(BUILD_STR), DaemonClientErrorKind::OtherGrpc)]
+    #[case::no_build(None, DaemonClientErrorKind::OtherGrpc)]
+    fn a_refusal_is_known_by_its_build(
+        #[case] build: Option<&'static str>,
+        #[case] expected: DaemonClientErrorKind,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let pidfile = dir.path().join("atuin-daemon.pid");
-
-        let old = settings(&pidfile, &dir.path().join("old.sock"), daemon_systemd_socket);
-        drop(PidfileGuard::acquire(&old.daemon).unwrap());
-
-        let new = settings(&pidfile, &dir.path().join("new.sock"), client_systemd_socket);
-        assert_eq!(socket_path(&new), dir.path().join(expected));
-    }
-
-    #[rstest]
-    fn test_socket_path_without_pidfile(#[values(false, true)] systemd_socket: bool) {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = settings(
-            &dir.path().join("atuin-daemon.pid"),
-            &dir.path().join("a.sock"),
-            systemd_socket,
-        );
-        assert_eq!(socket_path(&settings), dir.path().join("a.sock"));
+        let mut status = tonic::Status::failed_precondition("refused");
+        if let Some(build) = build {
+            status
+                .metadata_mut()
+                .insert(BUILD_HEADER_KEY, tonic::metadata::MetadataValue::from_static(build));
+        }
+        assert_eq!(classify_error(&status.into()), expected);
     }
 }

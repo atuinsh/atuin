@@ -14,8 +14,11 @@ pub mod bounded_buffer;
 pub mod ellipsis;
 pub mod highlighted;
 pub mod trim;
+#[cfg(feature = "unicode")]
+mod wrap;
 
 mod auto_os_string;
+mod bounded;
 mod escape_non_printable_posix_ext;
 mod non_blank;
 mod non_nul_str;
@@ -26,6 +29,7 @@ mod normalize;
 #[cfg(feature = "unicode")]
 pub use align::{AlignExt, Alignment};
 pub use auto_os_string::AutoOsString;
+pub use bounded::{Bounded, TooLong};
 pub use bounded_buffer::BoundedBuffer;
 #[cfg(feature = "unicode")]
 pub use ellipsis::EllipsizeExt;
@@ -34,36 +38,130 @@ pub use non_blank::{Blank, NonBlank, NonBlankString};
 pub use non_nul_str::{ContainsNul, NonNulStr};
 pub use normalize::normalize;
 pub use trim::TrimExt;
+#[cfg(feature = "unicode")]
+pub use wrap::{Wrap, wrap};
 
-pub trait TruncateCharsExt: AsRef<str> {
-    fn truncate_chars(&self, max_chars: usize) -> &str {
-        let s = self.as_ref();
-        if s.len() <= max_chars {
-            return s;
-        }
+pub trait StrExt {
+    /// Like [`str::lines`], but also returns the byte index of each line.
+    fn line_indices(&self) -> impl Iterator<Item = (usize, &str)>;
 
-        match s.char_indices().nth(max_chars) {
-            Some((end, _)) => &s[..end],
-            None => s,
-        }
-    }
-}
+    /// Truncate the string to a specified number of Unicode scalar values.
+    fn truncate_chars(&self, max_chars: usize) -> &str;
 
-impl<T: AsRef<str> + ?Sized> TruncateCharsExt for T {}
-
-/// Extension trait adding diacritic normalization to string slices.
-pub trait NormalizeDiacriticsExt: AsRef<str> {
     /// Normalize Latin diacritics to their ASCII equivalents (`é` -> `e`).
-    fn normalize_diacritics(&self) -> Cow<'_, str> {
-        let s = self.as_ref();
-        if s.is_ascii() || !s.chars().any(|c| normalize(c) != c) {
-            return Cow::Borrowed(s);
-        }
-        Cow::Owned(s.chars().map(normalize).collect())
+    fn normalize_diacritics(&self) -> Cow<'_, str>;
+
+    /// Check whether the string consists entirely of whitespace or is empty.
+    fn is_space_or_empty(&self) -> bool;
+
+    /// Like [`str::strip_prefix`], for dotted keys such as `a.b.c`, matching whole segments.
+    ///
+    /// Returns the segments after `prefix`, which are empty when the key is `prefix` itself. For
+    /// example, `"a.b.c"` strips `"a"` to `"b.c"`. `"ab.c"` doesn't strip `"a"`, because `"ab"` is
+    /// a different segment. An empty `prefix` is the root, which every key is inside.
+    fn strip_dotted_prefix(&self, prefix: &str) -> Option<&str>;
+
+    /// Whether the dotted key is `prefix`, or a key inside `prefix`.
+    ///
+    /// See [`Self::strip_dotted_prefix`].
+    fn has_dotted_prefix(&self, prefix: &str) -> bool {
+        self.strip_dotted_prefix(prefix).is_some()
     }
 }
 
-impl<T: AsRef<str> + ?Sized> NormalizeDiacriticsExt for T {}
+#[allow(clippy::use_self, reason = "`str` is more readable")]
+impl StrExt for str {
+    fn line_indices(&self) -> impl Iterator<Item = (usize, &str)> {
+        let mut newlines = self.match_indices('\n').map(|(i, _)| i);
+        let mut start = 0;
+
+        std::iter::from_fn(move || {
+            let (line, next) = if let Some(i) = newlines.next() {
+                let line = &self[start..i];
+                (line.strip_suffix('\r').unwrap_or(line), i + 1)
+            } else if start < self.len() {
+                (&self[start..], self.len())
+            } else {
+                return None;
+            };
+            Some((std::mem::replace(&mut start, next), line))
+        })
+    }
+
+    fn truncate_chars(&self, max_chars: usize) -> &str {
+        if self.len() <= max_chars {
+            return self;
+        }
+
+        match self.char_indices().nth(max_chars) {
+            Some((end, _)) => &self[..end],
+            None => self,
+        }
+    }
+
+    fn normalize_diacritics(&self) -> Cow<'_, str> {
+        if self.is_ascii() || !self.chars().any(|c| normalize(c) != c) {
+            return Cow::Borrowed(self);
+        }
+        Cow::Owned(self.chars().map(normalize).collect())
+    }
+
+    fn is_space_or_empty(&self) -> bool {
+        self.chars().all(char::is_whitespace)
+    }
+
+    fn strip_dotted_prefix(&self, prefix: &str) -> Option<&str> {
+        if prefix.is_empty() {
+            return Some(self);
+        }
+        let rest = self.strip_prefix(prefix)?;
+        if rest.is_empty() {
+            Some(rest)
+        } else {
+            rest.strip_prefix('.')
+        }
+    }
+}
+
+/// Extension methods for [`String`].
+// TODO(taylordotfish): fold `TrimExt` into this trait.
+pub trait StringExt {
+    /// Replace `old` with `new` within the first occurrence of `context` in `self`, in place.
+    ///
+    /// # Errors
+    ///
+    /// If `self` doesn't contain `context`, or `context` doesn't contain `old`. `self` is then
+    /// left as it was.
+    fn replace_within(
+        &mut self,
+        context: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ReplaceWithinError>;
+}
+
+impl StringExt for String {
+    fn replace_within(
+        &mut self,
+        context: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ReplaceWithinError> {
+        let context_start = self.find(context).ok_or(ReplaceWithinError::MissingContext)?;
+        let start = context_start + context.find(old).ok_or(ReplaceWithinError::MissingOld)?;
+        self.replace_range(start..start + old.len(), new);
+        Ok(())
+    }
+}
+
+/// Error returned by [`StringExt::replace_within`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ReplaceWithinError {
+    #[error("the string doesn't contain the context")]
+    MissingContext,
+    #[error("the context doesn't contain the text to replace")]
+    MissingOld,
+}
 
 /// Extension trait for owned strings providing an empty-string fallback.
 pub trait NonEmptyOrExt: Sized {
@@ -174,10 +272,102 @@ impl Measure {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use rstest::rstest;
     use url::Url;
 
-    use super::{FormatSafeUrlExt, NonEmptyOrExt, NormalizeDiacriticsExt, TruncateCharsExt};
+    use super::{FormatSafeUrlExt, NonEmptyOrExt, ReplaceWithinError, StrExt, StringExt as _};
+
+    /// Only the text within the context changes, even when the same text comes earlier in the
+    /// string.
+    #[rstest]
+    #[case::alone("const A = \"pi\";\n", "const A = \"omp\";\n")]
+    #[case::earlier_in_the_string("pipe();\nconst A = \"pi\";\n", "pipe();\nconst A = \"omp\";\n")]
+    #[case::first_of_two_contexts(
+        "const A = \"pi\";\nconst A = \"pi\";\n",
+        "const A = \"omp\";\nconst A = \"pi\";\n"
+    )]
+    fn replace_within_changes_only_the_context(#[case] s: &str, #[case] want: &str) {
+        let mut s = s.to_owned();
+        s.replace_within(r#"const A = "pi";"#, "pi", "omp").unwrap();
+        assert_eq!(s, want);
+    }
+
+    /// Without the context, or without the old text in it, the string stays as it was.
+    #[rstest]
+    #[case::no_context(r#"const B = "pi";"#, "pi", ReplaceWithinError::MissingContext)]
+    #[case::no_old_text(r#"const A = "pi";"#, "omp", ReplaceWithinError::MissingOld)]
+    fn replace_within_without_the_text_changes_nothing(
+        #[case] context: &str,
+        #[case] old: &str,
+        #[case] want: ReplaceWithinError,
+    ) {
+        let mut s = r#"const A = "pi";"#.to_owned();
+        assert_eq!(s.replace_within(context, old, "new"), Err(want));
+        assert_eq!(s, r#"const A = "pi";"#);
+    }
+
+    #[rstest]
+    #[case::the_key_itself("a.b", "a.b", Some(""))]
+    #[case::a_parent_table("a.b.c", "a", Some("b.c"))]
+    #[case::a_nested_parent_table("a.b.c", "a.b", Some("c"))]
+    #[case::the_root("a.b", "", Some("a.b"))]
+    #[case::a_longer_segment("ab.c", "a", None)]
+    #[case::a_shorter_segment("a.c", "ab", None)]
+    #[case::a_child("a", "a.b", None)]
+    #[case::a_sibling("a.c", "a.b", None)]
+    fn strip_dotted_prefix(
+        #[case] key: &str,
+        #[case] prefix: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(key.strip_dotted_prefix(prefix), expected);
+        assert_eq!(key.has_dotted_prefix(prefix), expected.is_some());
+    }
+
+    proptest! {
+        #[test]
+        fn strip_dotted_prefix_returns_the_segments_after_the_prefix(
+            prefix in "[a-z_]{1,8}(\\.[a-z_]{1,8}){0,3}",
+            rest in "[a-z_]{1,8}(\\.[a-z_]{1,8}){0,3}",
+        ) {
+            let key = format!("{prefix}.{rest}");
+            prop_assert_eq!(key.strip_dotted_prefix(&prefix), Some(rest.as_str()));
+            prop_assert_eq!(prefix.strip_dotted_prefix(&prefix), Some(""));
+        }
+    }
+
+    #[rstest]
+    #[case::empty("", &[])]
+    #[case::one_line("a", &[(0, "a")])]
+    #[case::trailing_newline("a\n", &[(0, "a")])]
+    #[case::two_lines("a\nbc", &[(0, "a"), (2, "bc")])]
+    #[case::blank_lines("\n\na\n", &[(0, ""), (1, ""), (2, "a")])]
+    #[case::crlf("a\r\nb\r\n", &[(0, "a"), (3, "b")])]
+    #[case::bare_carriage_return("a\rb\r", &[(0, "a\rb\r")])]
+    #[case::multibyte("é\nü", &[(0, "é"), (3, "ü")])]
+    fn line_indices(#[case] input: &str, #[case] expected: &[(usize, &str)]) {
+        // Bounded so a non-terminating iterator fails rather than exhausting memory.
+        let indexed: Vec<_> = input.line_indices().take(expected.len() + 1).collect();
+        assert_eq!(indexed, expected);
+    }
+
+    proptest! {
+        /// The lines are those of [`str::lines`], each at the index it starts at.
+        #[test]
+        fn line_indices_are_the_lines_and_where_they_start(input in "[a\r\n é]{0,20}") {
+            // A string has at most one line per byte; the bound stops a
+            // non-terminating iterator from exhausting memory.
+            let indexed: Vec<_> = input.line_indices().take(input.len() + 1).collect();
+            let lines: Vec<_> = indexed.iter().map(|&(_, line)| line).collect();
+            prop_assert_eq!(lines, input.lines().collect::<Vec<_>>());
+
+            for (i, line) in indexed {
+                prop_assert!(input[i..].starts_with(line));
+                prop_assert!(i == 0 || input[..i].ends_with('\n'));
+            }
+        }
+    }
 
     #[rstest]
     #[case::empty("", "")]

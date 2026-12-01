@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use atuin_client::history::HistoryId;
 use atuin_client::history::store::HistoryRecord;
-use atuin_client::settings::Search;
+use atuin_client::settings::{CaptureLimits, OutputCapture, Search};
+use atuin_common::secrets::files::SensitiveFiles;
 use atuin_daemon::grpc::history::pb::RegisterCommandOutputRequest;
 use atuin_daemon::grpc::history::pb::tail_history_reply::Event;
-use atuin_daemon::search::SearchIndex;
 use atuin_daemon::{CmdDeleteError, CmdFinishError, RegisterOutputError};
 use common::{TestEnv, capture, history};
 use easy_cast::Conv;
@@ -92,7 +92,6 @@ async fn delete_reports_every_id_it_processed(
     let reply = client.delete_history(ids.clone()).await.unwrap();
 
     assert_eq!(reply.deleted, expected_deleted);
-    assert_eq!(reply.protocol, 5);
     assert_eq!(env.active_rows().await, 0, "no named row may survive");
     for id in &persisted {
         assert!(env.history_db.load(*id).await.unwrap().is_none());
@@ -132,13 +131,13 @@ async fn delete_reports_every_id_it_processed(
 async fn empty_delete_does_nothing(#[future(awt)] env: TestEnv) {
     let mut client = env.history_client().await;
     env.record(&mut client, "echo real").await;
-    env.index.read().await.add_history(&history("index-only sentinel"));
-    assert_eq!(env.index_count().await, 2);
+    env.index_only(&[history("index-only sentinel")]).await;
+    assert_eq!(env.index_count(), 2);
 
     let reply = client.delete_history(vec![]).await.unwrap();
 
     assert_eq!(reply.deleted, 0);
-    assert_eq!(env.index_count().await, 2, "no rebuild may run for an empty batch");
+    assert_eq!(env.index_count(), 2, "no rebuild may run for an empty batch");
     assert!(env.history_records().await.iter().all(|r| matches!(r, HistoryRecord::Create(_))));
 }
 
@@ -149,7 +148,7 @@ async fn empty_delete_does_nothing(#[future(awt)] env: TestEnv) {
 async fn search_follows_the_surviving_invocations(#[future(awt)] env: TestEnv) {
     let mut client = env.history_client().await;
     let mut search = env.search_client().await;
-    let now = time::OffsetDateTime::now_utc();
+    let now = jiff::Timestamp::now();
     let first =
         env.record_at(&mut client, "cargo build --release", now - Duration::from_secs(3)).await;
     let second =
@@ -163,7 +162,54 @@ async fn search_follows_the_surviving_invocations(#[future(awt)] env: TestEnv) {
 
     client.delete_history(vec![second, first]).await.unwrap();
     assert!(env.rpc_hits(&mut search, "cargo build").await.is_empty());
-    assert_eq!(env.index_count().await, 0);
+    assert_eq!(env.index_count(), 0);
+}
+
+/// A delete rebuilds just the commands that it touched in the index, however many there are. A
+/// sentinel that exists only in the index then survives, because the index wasn't reloaded from the
+/// db. Search forgets the deleted commands and keeps the rest.
+#[rstest]
+#[case::one_command(1)]
+#[case::many_commands(101)]
+#[tokio::test]
+async fn delete_rebuilds_only_the_commands_it_touched(
+    #[future(awt)] env: TestEnv,
+    #[case] commands: usize,
+) {
+    let mut client = env.history_client().await;
+    let mut doomed = Vec::new();
+    for i in 0..commands {
+        doomed.push(env.record(&mut client, &format!("echo doomed {i}")).await);
+    }
+    let kept = env.record(&mut client, "echo kept").await;
+    env.index_only(&[history("index-only sentinel")]).await;
+
+    client.delete_history(doomed).await.unwrap();
+
+    assert!(env.index_hits("doomed").is_empty());
+    assert_eq!(env.index_hits("kept"), vec![kept]);
+    assert!(!env.index_hits("sentinel").is_empty(), "the index wasn't reloaded");
+}
+
+/// A delete reloads the index when some of its rows are already gone from the history db. A retry
+/// after a partial failure is one such delete. The earlier attempt removed some rows, but their
+/// commands are still in the index.
+#[rstest]
+#[tokio::test]
+async fn delete_reloads_the_index_when_rows_are_already_gone(#[future(awt)] env: TestEnv) {
+    let mut client = env.history_client().await;
+    let gone = env.record(&mut client, "echo vanished").await;
+    let doomed = env.record(&mut client, "echo doomed").await;
+    let kept = env.record(&mut client, "echo kept").await;
+    // An earlier attempt removed this row, but it failed before it updated the index.
+    env.history_db.delete_rows([gone]).await.unwrap();
+    assert_eq!(env.index_hits("vanished"), vec![gone]);
+
+    client.delete_history(vec![gone, doomed]).await.unwrap();
+
+    assert!(env.index_hits("vanished").is_empty());
+    assert!(env.index_hits("doomed").is_empty());
+    assert_eq!(env.index_hits("kept"), vec![kept]);
 }
 
 /// Every delete appends exactly one tombstone per id, contiguously after the creates, and a
@@ -209,7 +255,7 @@ async fn tombstones_are_contiguous_and_replay_identically(
     let survivors: HashSet<HistoryId> = [ids[1], ids[3]].into();
     assert_eq!(env.active_ids().await, survivors);
     let other_machine = env.fresh_db_from_store().await;
-    let mut pager = other_machine.all_paged(100, false, false);
+    let mut pager = other_machine.all_paged(100, false);
     let mut replayed = HashSet::new();
     while let Some(page) = pager.next().await.unwrap() {
         replayed.extend(page.into_iter().map(|h| h.id));
@@ -233,12 +279,12 @@ async fn deletion_survives_restart_and_rebuild(#[future(awt)] env: TestEnv) {
     // Reset the in-memory index and rebuild it from the same db and store -- not a real process
     // restart (no new journal, db, or store connections), but it does exercise the codepath a
     // restart's fresh `rebuild()` call would take.
-    *env.index.write().await = SearchIndex::default();
+    env.clear_index().await;
     env.journal.rebuild(&Search::default()).await.unwrap();
 
     assert_eq!(env.active_ids().await, HashSet::from([kept]));
-    assert!(env.index_hits("doomed").await.is_empty());
-    assert_eq!(env.index_hits("kept").await, vec![kept]);
+    assert!(env.index_hits("doomed").is_empty());
+    assert_eq!(env.index_hits("kept"), vec![kept]);
 }
 
 /// When the record store cannot be written, the delete fails, no row is touched, the index is
@@ -255,52 +301,117 @@ async fn delete_failure_keeps_rows_until_retry() {
     let err = env.journal.delete(&[a, b], &Search::default()).await.unwrap_err();
     assert!(matches!(err, CmdDeleteError::HistoryStoreFailed(_)), "{err}");
     assert_eq!(env.active_ids().await, HashSet::from([a, b]));
-    assert_eq!(env.index_count().await, 2);
+    assert_eq!(env.index_count(), 2);
     lock.release().await;
 
     assert_eq!(env.journal.delete(&[a, b], &Search::default()).await.unwrap(), 2);
     assert!(env.active_ids().await.is_empty());
-    assert_eq!(env.index_count().await, 0);
+    assert_eq!(env.index_count(), 0);
 }
 
-/// A command whose persistence fails stays in flight (the lease rolls it back), so the shell's
-/// retry, or a later delete, still finds it.
+/// A command whose record can't be stored stays in flight, so the shell's retry, or a later delete,
+/// still finds it.
 #[rstest]
-#[case::history_db_down(true)]
-#[case::record_store_down(false)]
 #[tokio::test]
-async fn failed_finish_keeps_the_command_in_flight(#[case] lock_history_db: bool) {
-    let env = TestEnv::builder().build().await;
+async fn failed_store_write_keeps_the_command_in_flight(#[future(awt)] env: TestEnv) {
     let id = env.journal.start_cmd(history("echo flaky"));
 
-    let lock = if lock_history_db {
-        env.lock_history_db().await
-    } else {
-        env.lock_record_store().await
-    };
+    let lock = env.lock_record_store().await;
     let Err(err) = env.journal.finish(id, 0, Duration::from_millis(1)).await else {
-        panic!("finish must fail while the write is locked")
+        panic!("finish must fail while the record store is locked")
     };
-    match (lock_history_db, &err) {
-        (true, CmdFinishError::HistoryDbFailed(_))
-        | (false, CmdFinishError::HistoryStoreFailed(_)) => {}
-        other => panic!("unexpected error class: {other:?}"),
-    }
+    assert!(matches!(err, CmdFinishError::HistoryStoreFailed(_)), "{err:?}");
     assert!(env.journal.get(id).is_ok(), "the command must still be in flight");
-    assert_eq!(env.index_count().await, 0, "nothing may be indexed before persistence succeeds");
+    assert_eq!(env.index_count(), 0, "nothing may be indexed before persistence succeeds");
     lock.release().await;
 
     env.journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
     assert!(env.journal.get(id).is_err());
     assert_eq!(env.active_ids().await, HashSet::from([id]));
-    let creates = env
+    assert_eq!(creates(&env).await, 1, "exactly one create record after the retry");
+    assert_eq!(env.index_count(), 1);
+}
+
+/// Once the record is stored, a failed history.db write doesn't lose the command: it's recorded,
+/// and rebuilding history.db from the store brings the row back.
+#[rstest]
+#[tokio::test]
+async fn failed_history_db_write_still_records_the_command(#[future(awt)] env: TestEnv) {
+    let id = env.journal.start_cmd(history("echo flaky"));
+
+    let lock = env.lock_history_db().await;
+    env.journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
+    lock.release().await;
+
+    assert!(env.journal.get(id).is_err(), "a recorded command is no longer in flight");
+    assert_eq!(creates(&env).await, 1);
+    assert!(env.active_ids().await.is_empty(), "the history.db write failed");
+
+    env.journal.rebuild(&Search::default()).await.unwrap();
+    assert_eq!(env.active_ids().await, HashSet::from([id]));
+    assert_eq!(env.index_count(), 1);
+}
+
+/// Output arriving after a command whose history.db write failed is still kept, until the command
+/// is deleted.
+#[rstest]
+#[tokio::test]
+async fn output_after_a_failed_history_db_write_is_kept(#[future(awt)] env: TestEnv) {
+    let output = OutputCapture::Enabled(CaptureLimits::default());
+    let files = SensitiveFiles::default();
+    let id = env.journal.start_cmd(history("echo flaky"));
+
+    let lock = env.lock_history_db().await;
+    env.journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
+    lock.release().await;
+
+    env.journal
+        .register_command_output(id, capture("flaky output"), &output, &files)
+        .await
+        .unwrap();
+    assert!(env.journal.get_command_output(id).await.unwrap().is_some());
+
+    assert_eq!(env.journal.delete(&[id], &Search::default()).await.unwrap(), 1);
+    let err = env
+        .journal
+        .register_command_output(id, capture("late"), &output, &files)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RegisterOutputError::NotLive(_)), "{err:?}");
+    assert!(env.journal.get_command_output(id).await.unwrap().is_none());
+}
+
+/// A finish dropped while it waits on history.db (the client went away) has already stored the
+/// record, so the command is no longer in flight: a delete must tombstone it, and the output that
+/// follows is still kept.
+#[rstest]
+#[tokio::test]
+async fn a_finish_dropped_after_its_record_is_stored_is_not_in_flight(#[future(awt)] env: TestEnv) {
+    let output = OutputCapture::Enabled(CaptureLimits::default());
+    let files = SensitiveFiles::default();
+    let id = env.journal.start_cmd(history("echo dropped"));
+
+    let lock = env.lock_history_db().await;
+    let finish = env.journal.finish(id, 0, Duration::from_millis(1));
+    assert!(tokio::time::timeout(Duration::from_secs(1), finish).await.is_err());
+    lock.release().await;
+    assert_eq!(creates(&env).await, 1, "the record was stored before the finish was dropped");
+
+    assert!(env.journal.get(id).is_err(), "a recorded command is no longer in flight");
+    env.journal.register_command_output(id, capture("output"), &output, &files).await.unwrap();
+
+    assert_eq!(env.journal.delete(&[id], &Search::default()).await.unwrap(), 1);
+    let deletes = env
         .history_records()
         .await
         .iter()
-        .filter(|r| matches!(r, HistoryRecord::Create(_)))
+        .filter(|r| matches!(r, HistoryRecord::Delete(_)))
         .count();
-    assert_eq!(creates, 1, "exactly one create record after the retry");
-    assert_eq!(env.index_count().await, 1);
+    assert_eq!(deletes, 1, "the delete must tombstone the stored record");
+}
+
+async fn creates(env: &TestEnv) -> usize {
+    env.history_records().await.iter().filter(|r| matches!(r, HistoryRecord::Create(_))).count()
 }
 
 /// Deleting an entry also forgets its captured output, whether the command had finished or was
@@ -315,7 +426,15 @@ async fn delete_forgets_captured_output(
     if finished {
         env.journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
     }
-    env.journal.register_command_output(id, capture("secret output")).await.unwrap();
+    env.journal
+        .register_command_output(
+            id,
+            capture("secret output"),
+            &OutputCapture::Enabled(CaptureLimits::default()),
+            &atuin_common::secrets::files::SensitiveFiles::default(),
+        )
+        .await
+        .unwrap();
     assert!(env.journal.get_command_output(id).await.unwrap().is_some());
 
     assert_eq!(env.journal.delete(&[id], &Search::default()).await.unwrap(), 1);
@@ -365,7 +484,16 @@ async fn output_for_a_deleted_or_unknown_id_is_refused(
     let unknown = HistoryId::from_bytes([0xCD; 16]);
 
     for id in [deleted, unknown] {
-        let err = env.journal.register_command_output(id, capture("late")).await.unwrap_err();
+        let err = env
+            .journal
+            .register_command_output(
+                id,
+                capture("late"),
+                &OutputCapture::Enabled(CaptureLimits::default()),
+                &atuin_common::secrets::files::SensitiveFiles::default(),
+            )
+            .await
+            .unwrap_err();
         assert!(matches!(err, RegisterOutputError::NotLive(_)), "{id}: {err}");
         assert!(env.journal.get_command_output(id).await.unwrap().is_none(), "{id}");
     }
@@ -392,13 +520,30 @@ async fn refused_output_is_not_found_over_the_wire(#[future(awt)] env: TestEnv) 
 #[tokio::test]
 async fn cancel_discards_captured_output(#[future(awt)] env: TestEnv) {
     let id = env.journal.start_cmd(history("echo failed"));
-    env.journal.register_command_output(id, capture("boom")).await.unwrap();
+    env.journal
+        .register_command_output(
+            id,
+            capture("boom"),
+            &OutputCapture::Enabled(CaptureLimits::default()),
+            &atuin_common::secrets::files::SensitiveFiles::default(),
+        )
+        .await
+        .unwrap();
     assert!(env.journal.get_command_output(id).await.unwrap().is_some());
 
     env.journal.cancel(id).await.unwrap();
 
     assert!(env.journal.get_command_output(id).await.unwrap().is_none());
-    let err = env.journal.register_command_output(id, capture("late")).await.unwrap_err();
+    let err = env
+        .journal
+        .register_command_output(
+            id,
+            capture("late"),
+            &OutputCapture::Enabled(CaptureLimits::default()),
+            &atuin_common::secrets::files::SensitiveFiles::default(),
+        )
+        .await
+        .unwrap_err();
     assert!(matches!(err, RegisterOutputError::NotLive(_)), "{err}");
 }
 
@@ -418,7 +563,16 @@ async fn output_arriving_mid_delete_is_refused(#[future(awt)] env: TestEnv) {
     // store. The harness's default db timeout is 5s, far beyond this wait.
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let err = env.journal.register_command_output(id, capture("late")).await.unwrap_err();
+    let err = env
+        .journal
+        .register_command_output(
+            id,
+            capture("late"),
+            &OutputCapture::Enabled(CaptureLimits::default()),
+            &atuin_common::secrets::files::SensitiveFiles::default(),
+        )
+        .await
+        .unwrap_err();
     assert!(matches!(err, RegisterOutputError::NotLive(_)), "{err}");
 
     lock.release().await;
@@ -457,6 +611,15 @@ async fn abandoned_delete_still_completes(#[future(awt)] env: TestEnv) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(env.journal.get_command_output(id).await.unwrap().is_none());
-    let err = env.journal.register_command_output(id, capture("late")).await.unwrap_err();
+    let err = env
+        .journal
+        .register_command_output(
+            id,
+            capture("late"),
+            &OutputCapture::Enabled(CaptureLimits::default()),
+            &atuin_common::secrets::files::SensitiveFiles::default(),
+        )
+        .await
+        .unwrap_err();
     assert!(matches!(err, RegisterOutputError::NotLive(_)), "{err}");
 }

@@ -47,21 +47,14 @@ message CancelHistoryRequest {
 
 message StartHistoryReply {
   common.HistoryId id = 1;
-  string version = 2;
-  uint32 protocol = 3;
 }
 
 message EndHistoryReply {
   common.RecordId record_id = 1;
   uint64 record_idx = 2;
-  string version = 3;
-  uint32 protocol = 4;
 }
 
-message CancelHistoryReply {
-  string version = 1;
-  uint32 protocol = 2;
-}
+message CancelHistoryReply {}
 
 // One chunk of a client-streamed delete.
 message DeleteHistoryRequest {
@@ -71,26 +64,36 @@ message DeleteHistoryRequest {
 message DeleteHistoryReply {
   // Number of entries processed for deletion.
   uint64 deleted = 1;
-  string version = 2;
-  uint32 protocol = 3;
 }
 
 // The daemon rebuilds the history db from the record store and reloads its search index.
 message RebuildHistoryRequest {}
 
-message RebuildHistoryReply {
-  string version = 1;
-  uint32 protocol = 2;
-}
+message RebuildHistoryReply {}
 
 // The daemon rewrites record store rows into the compact on-disk encoding and vacuums.
 message CompactStoreRequest {}
 
 message CompactStoreReply {
   uint64 rewritten = 1;
-  string version = 2;
-  uint32 protocol = 3;
 }
+
+// Import a shell's history file in the background, as `atuin setup` offers to. The reply comes
+// straight away, unless `wait` asks for it once the import is done; the daemon logs how the import
+// went.
+message ImportHistoryRequest {
+  // The shell, as `atuin import <shell>` takes it.
+  string shell = 1;
+  // Its history file, when the client's `HISTFILE` names one.
+  optional string histfile = 2;
+  // Fish's history session, when the client's `fish_history` names one.
+  optional string fish_history = 3;
+  // Reply once the import is done, failing as it failed. A client that stops waiting leaves the
+  // import going.
+  bool wait = 4;
+}
+
+message ImportHistoryReply {}
 
 // Do **not** change this RPC, ever. Updating the daemon **requires** this RPC to be stable.
 message StatusRequest {}
@@ -100,7 +103,6 @@ message StatusReply {
   bool healthy = 1;
   string version = 2;
   uint32 pid = 3;
-  uint32 protocol = 4;
 }
 
 // Do **not** change this RPC, ever. Updating the daemon **requires** this RPC to be stable.
@@ -110,6 +112,10 @@ message ShutdownRequest {}
 message ShutdownReply {
   bool accepted = 1;
 }
+
+message LoggedInRequest {}
+
+message LoggedInReply {}
 
 message TailHistoryRequest {}
 
@@ -257,6 +263,8 @@ service History {
 
   rpc CompactStore(CompactStoreRequest) returns (CompactStoreReply);
 
+  rpc ImportHistory(ImportHistoryRequest) returns (ImportHistoryReply);
+
   rpc TailHistory(TailHistoryRequest) returns (stream TailHistoryReply);
 
   // Do **not** change this RPC, ever. Updating the daemon **requires** this RPC to be stable.
@@ -264,6 +272,9 @@ service History {
 
   // Do **not** change this RPC, ever. Updating the daemon **requires** this RPC to be stable.
   rpc Shutdown(ShutdownRequest) returns (ShutdownReply);
+
+  // Tells the daemon `atuin login` saved a session, so the uploads it holds back for one go now.
+  rpc LoggedIn(LoggedInRequest) returns (LoggedInReply);
 
   // Store a completed command's captured output. Errors if output already exists for this id.
   rpc RegisterCommandOutput(RegisterCommandOutputRequest) returns (RegisterCommandOutputResponse);

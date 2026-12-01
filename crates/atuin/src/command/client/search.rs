@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{IsTerminal as _, Write, stderr, stdout};
+use std::sync::Arc;
 
 use atuin_client::database::{OptFilters, Sqlite, current_context};
 use atuin_client::history::store::HistoryStore;
@@ -7,25 +8,27 @@ use atuin_client::history::{AuthorPattern, History};
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::{FilterMode, KeymapMode, RequestedSearchMode, Settings};
 use atuin_client::theme::Theme;
+use atuin_client::tui::cursor;
 use atuin_common::encryption::paseto_v4;
 use atuin_common::filter::OrFilter;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
-use atuin_common::utils;
+use atuin_common::userio::log::Held;
+use atuin_common::{userio, utils};
 use clap::Parser;
 use eyre::{Context as _, Result};
 use tracing::instrument;
 
 use super::history::ListMode;
 
-mod cursor;
 mod engines;
 mod history_list;
 mod inspector;
 mod interactive;
 pub mod keybindings;
 mod syntax;
+mod whats_new;
 
-use atuin_common::time::UtcOffsetSpec;
+use atuin_common::time::TimeZoneSpec;
 
 use crate::i18n::fl;
 
@@ -112,7 +115,7 @@ pub struct Cmd {
     // `Option<Option<T>>` field type), so let's keep supporting it to avoid breaking existing
     // scripts.
     #[arg(allow_hyphen_values = true, num_args = 0..=1)]
-    timezone: Option<UtcOffsetSpec>,
+    timezone: Option<TimeZoneSpec>,
 
     #[arg(
         long,
@@ -152,12 +155,13 @@ impl Cmd {
     pub async fn run(
         self,
         db: Sqlite,
-        settings: &mut Settings,
+        mut settings: Settings,
         store: SqliteStore,
         theme: &Theme,
+        held: &Held,
     ) -> Result<()> {
         let query = if self.query.is_empty() {
-            std::env::var("ATUIN_QUERY").map_or_else(
+            atuin_common::env::var("ATUIN_QUERY").map_or_else(
                 |_| vec![],
                 |query| query.split(' ').map(std::string::ToString::to_string).collect(),
             )
@@ -211,15 +215,17 @@ impl Cmd {
             value => value,
         };
         settings.keymap_mode_shell = self.keymap_mode;
+        let settings = Arc::new(settings);
 
         let encryption_key = paseto_v4::Key::try_load_or_generate(&settings.key_path)
             .context("could not load or generate encryption key")?;
 
-        let host_id = Settings::host_id().await?;
+        let host_id = settings.host_id().await?;
         let history_store = HistoryStore::new(store.clone(), host_id, encryption_key);
 
         if self.interactive {
-            let item = interactive::history(&query, settings, db, &history_store, theme).await?;
+            let item =
+                interactive::history(&query, &settings, db, &history_store, theme, held).await?;
 
             if let Some(result_file) = self.result_file {
                 let mut file = File::create(result_file)?;
@@ -238,7 +244,7 @@ impl Cmd {
             // An empty `--author` / `--shell` list means no filtering on that field.
             let authors = OrFilter::from_list(self.author).unwrap_or_default();
             let shells = OrFilter::from_list(self.shell).unwrap_or_default();
-            let tz = self.timezone.unwrap_or(settings.timezone);
+            let tz = self.timezone.unwrap_or_else(|| settings.timezone.clone());
 
             let opt_filter = OptFilters {
                 exit: &self.exit,
@@ -254,11 +260,12 @@ impl Cmd {
                 include_duplicates: self.include_duplicates,
                 authors: authors.as_slice_filter(),
                 shells: shells.as_slice_filter(),
-                timezone: tz,
+                timezone: tz.clone(),
                 dialect: settings.dialect,
             };
 
-            let mut entries = run_non_interactive(settings, opt_filter, &query, &db).await?;
+            let mut entries =
+                run_non_interactive(&settings, opt_filter.clone(), &query, &db).await?;
 
             if entries.is_empty() {
                 std::process::exit(1)
@@ -271,13 +278,14 @@ impl Cmd {
                 // sorry
                 while !entries.is_empty() {
                     for entry in &entries {
-                        eprintln!("deleting {}", entry.id);
+                        userio::log::info!("history-deleting", id = entry.id.to_string());
                     }
 
-                    super::history::delete_history_entries(settings, &history_store, &db, entries)
+                    super::history::delete_history_entries(&settings, &history_store, &db, entries)
                         .await?;
 
-                    entries = run_non_interactive(settings, opt_filter, &query, &db).await?;
+                    entries =
+                        run_non_interactive(&settings, opt_filter.clone(), &query, &db).await?;
                 }
             } else {
                 let format = self.format.as_deref().unwrap_or(settings.history_format.as_str());
@@ -288,7 +296,7 @@ impl Cmd {
                     Some(format),
                     self.print0,
                     true,
-                    tz,
+                    &tz,
                 );
             }
         }
@@ -305,21 +313,24 @@ async fn run_non_interactive(
     db: &Sqlite,
 ) -> Result<Vec<History>> {
     let current_dir;
+    let current_dir_str;
+
     let dir = if filter_options.cwd == Some(".") {
         current_dir = utils::get_current_dir();
-        Some(current_dir.as_str())
+        current_dir_str = current_dir.to_string_lossy();
+        Some(&*current_dir_str)
     } else {
         filter_options.cwd
     };
 
-    let context = current_context().await?;
+    let context = current_context(settings).await?;
 
     let opt_filter = OptFilters {
         cwd: dir,
         ..filter_options
     };
 
-    let filter_mode = settings.default_filter_mode(context.git_root.is_some());
+    let filter_mode = settings.default_filter_mode(context.vcs_root.is_some());
 
     let results = db
         .search(
@@ -335,7 +346,7 @@ async fn run_non_interactive(
 }
 
 #[instrument(level = "trace", skip_all, err)]
-pub async fn prepare_index(settings: &Settings) -> Result<()> {
+pub async fn prepare_index(settings: &Arc<Settings>) -> Result<()> {
     use engines::AnySearchEngine;
     #[cfg(feature = "daemon")]
     if let AnySearchEngine::Daemon(mut search) = engines::engine(settings.search_mode(), settings) {

@@ -15,7 +15,8 @@ impl FdIdentity {
     /// Matches [`FdIdentityExt::identity`] for the same file, but lets a caller that already has
     /// (or can cheaply `stat`) the path avoid an extra open + fd dup.
     #[cfg(unix)]
-    pub(crate) fn from_metadata(meta: &std::fs::Metadata) -> Self {
+    #[must_use]
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
 
         Self {
@@ -25,7 +26,7 @@ impl FdIdentity {
     }
 
     /// An identity from raw parts, for tests that need one without a file behind it.
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, unix, feature = "fs-watcher"))]
     pub(crate) const fn from_raw(device: u64, inode: u64) -> Self {
         Self { device, inode }
     }

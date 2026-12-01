@@ -1,11 +1,15 @@
 use std::io::{self, IsTerminal};
+use std::sync::Arc;
 
 use atuin_client::auth::{self, AuthClient, AuthResponse};
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::record::sync::{ClientSource, SyncError, SyncSession};
 use atuin_client::settings::{Settings, SyncAuth};
 use atuin_common::encryption::paseto_v4;
-use atuin_common::utils::env_nonempty;
+use atuin_common::env::var_nonempty;
+use atuin_common::userio;
+#[cfg(feature = "daemon")]
+use atuin_daemon::service::ActiveService;
 use clap::Parser;
 use eyre::{Context, Result, bail};
 use rpassword::prompt_password;
@@ -13,6 +17,7 @@ use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 
 use super::PasswordArg;
+use crate::error::CliError;
 use crate::i18n::fl;
 
 const KEY_ENV: &str = "ATUIN_ENCRYPTION_KEY";
@@ -47,20 +52,20 @@ fn get_input<T: for<'a> From<&'a str>>() -> Result<Option<T>> {
 }
 
 impl Cmd {
-    pub async fn run(&self, settings: &Settings, store: &SqliteStore) -> Result<()> {
+    pub async fn run(&self, settings: &Arc<Settings>, store: &SqliteStore) -> Result<()> {
         match settings.resolve_sync_auth().await {
             SyncAuth::Hub { .. } => {
-                println!("{}", fl!("account-hub-authenticated"));
-                println!("{}", fl!("account-run-logout"));
+                userio::log::info!("account-hub-authenticated");
+                userio::log::info!("account-run-logout");
                 return Ok(());
             }
             SyncAuth::Legacy { .. } => {
-                println!("{}", fl!("login-legacy-logged-in"));
-                println!("{}", fl!("account-run-logout"));
+                userio::log::info!("login-legacy-logged-in");
+                userio::log::info!("account-run-logout");
                 return Ok(());
             }
             SyncAuth::HubViaCli { .. } => {
-                println!("{}", fl!("login-upgrading-legacy"));
+                userio::log::info!("login-upgrading-legacy");
             }
             SyncAuth::NotLoggedIn { .. } => {}
         }
@@ -70,6 +75,8 @@ impl Cmd {
         } else {
             self.run_legacy_login(settings, store).await?;
         }
+        #[cfg(feature = "daemon")]
+        tell_daemon_logged_in(settings).await;
 
         verify_key_against_remote(settings, store, self.interactive()).await
     }
@@ -82,7 +89,7 @@ impl Cmd {
     fn scripted_key(&self) -> Option<SecretString> {
         self.key
             .clone()
-            .or_else(|| env_nonempty(KEY_ENV)?.into_string().ok().map(SecretString::from))
+            .or_else(|| var_nonempty(KEY_ENV)?.into_string().ok().map(SecretString::from))
     }
 
     /// Hub login: use the browser flow unless the username was provided for headless use.
@@ -100,11 +107,15 @@ impl Cmd {
 
             let mut totp_code = self.totp_code.clone();
 
-            let (session, auth_type) = loop {
+            let (session, auth_type, user_id) = loop {
                 let response = client.login(username, &password, totp_code.as_ref()).await?;
 
                 match response {
-                    AuthResponse::Success { session, auth_type } => break (session, auth_type),
+                    AuthResponse::Success {
+                        session,
+                        auth_type,
+                        user_id,
+                    } => break (session, auth_type, user_id),
                     AuthResponse::TwoFactorRequired => {
                         let Some(code) = read_user_input(&fl!("prompt-two-factor-code")) else {
                             bail!(fl!("login-totp-required"));
@@ -114,16 +125,16 @@ impl Cmd {
                 }
             };
 
-            let meta = Settings::meta_store().await?;
+            let meta = settings.meta_store().await?;
             let is_hub_token =
                 auth_type.as_deref() == Some("hub") || atuin_client::meta::is_hub_token(&session);
 
             if is_hub_token {
-                meta.save_hub_session(&session).await?;
+                meta.save_hub_session(&session, user_id.as_deref()).await?;
             } else {
                 meta.save_session(&session).await?;
-                println!("\n{}", fl!("account-not-migrated-note"));
-                println!("{}", fl!("account-not-migrated-hint"));
+                userio::log::info!("account-not-migrated-note");
+                userio::log::info!("account-not-migrated-hint");
             }
         } else {
             // Interactive login via browser OAuth flow.
@@ -139,12 +150,12 @@ impl Cmd {
 
         // Silently attempt to link CLI account to Hub if one exists
         if let Ok(cli_token) = settings.session_token().await
-            && let Err(e) = atuin_client::hub::link_account(&endpoint, &cli_token).await
+            && let Err(e) = atuin_client::hub::link_account(&endpoint, &cli_token, settings).await
         {
             tracing::debug!("Could not link CLI account to Hub: {}", e);
         }
 
-        println!("{}", fl!("login-success"));
+        userio::log::info!("login-success");
         Ok(())
     }
 
@@ -162,7 +173,7 @@ impl Cmd {
 
         match response {
             AuthResponse::Success { session, .. } => {
-                Settings::meta_store().await?.save_session(&session).await?;
+                settings.meta_store().await?.save_session(&session).await?;
             }
             AuthResponse::TwoFactorRequired => {
                 // Legacy server doesn't support 2FA, so this shouldn't happen.
@@ -170,27 +181,39 @@ impl Cmd {
             }
         }
 
-        println!("{}", fl!("login-legacy-success"));
+        userio::log::info!("login-legacy-success");
         Ok(())
     }
 
-    async fn ensure_hub_session(&self, _settings: &Settings, hub_address: &url::Url) -> Result<()> {
-        tracing::info!("Authenticating with Atuin Hub...");
+    async fn ensure_hub_session(&self, settings: &Settings, hub_address: &url::Url) -> Result<()> {
+        userio::log::info!("login-hub-authenticating");
 
-        let session = atuin_client::hub::HubAuthSession::start(hub_address).await?;
-        println!("{}", fl!("account-hub-open-url"));
+        let mut session = atuin_client::hub::HubAuthSession::start(hub_address).await?;
+
+        // Asks the Hub to show signed-out users its signup page rather than its login page.
+        if self.from_registration {
+            session.auth_url.query_pairs_mut().append_pair("signup", "1");
+        }
+
+        if session.open_in_browser() {
+            println!("{}", fl!("account-hub-browser-opened"));
+        } else {
+            println!("{}", fl!("account-hub-open-url"));
+        }
         println!("{}", session.auth_url);
+        println!("{}", fl!("account-hub-check-code", code = session.short_code()));
 
-        let token = session
+        let new_session = session
             .wait_for_completion(
                 atuin_client::hub::DEFAULT_AUTH_TIMEOUT,
                 atuin_client::hub::DEFAULT_POLL_INTERVAL,
+                &fl!("account-hub-waiting"),
             )
             .await?;
 
-        tracing::info!("Authentication complete, saving session token");
+        userio::log::info!("login-hub-saving-session");
 
-        atuin_client::hub::save_session(&token).await?;
+        atuin_client::hub::save_session(&new_session, settings).await?;
 
         Ok(())
     }
@@ -198,13 +221,13 @@ impl Cmd {
     async fn prompt_and_store_key(&self, settings: &Settings, store: &SqliteStore) -> Result<()> {
         let key_path = &settings.key_path;
 
-        println!("{}", fl!("login-key-important"));
-        println!("{}", fl!("login-key-same-everywhere"));
-        println!("{}", fl!("login-key-find"));
-        println!("{}", fl!("login-key-secret"));
-        println!(
-            "\n{} \n",
-            fl!("login-key-read-more", url = atuin_common::docs::url("guide/sync/#login"))
+        userio::log::info!("login-key-important");
+        userio::log::info!("login-key-same-everywhere");
+        userio::log::info!("login-key-find");
+        userio::log::info!("login-key-secret");
+        userio::log::info!(
+            "login-key-read-more",
+            url = atuin_common::docs::url("guide/sync/#login")
         );
 
         let interactive = self.interactive();
@@ -222,11 +245,10 @@ impl Cmd {
 
             if key.expose_secret().is_empty() {
                 if !key_path.exists() {
-                    let msg = fl!("login-no-key-found");
                     if !interactive {
-                        bail!(msg);
+                        bail!(fl!("login-no-key-found"));
                     }
-                    println!("\n{msg}\n");
+                    userio::log::warn!("login-no-key-found");
                     continue;
                 }
 
@@ -242,7 +264,7 @@ impl Cmd {
             match paseto_v4::Key::try_from_mnemonic(key.expose_secret()) {
                 Ok(key) => return store_key(settings, store, &key).await,
                 Err(err) if interactive => {
-                    println!("\n{}\n", fl!("login-key-try-again", error = err.to_string()));
+                    userio::log::warn!("login-key-try-again", error = err.to_string());
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -252,7 +274,11 @@ impl Cmd {
 
 /// Write the key to the key file, re-encrypting the local store first if it was
 /// previously encrypted with a different key.
-async fn store_key(settings: &Settings, store: &SqliteStore, key: &paseto_v4::Key) -> Result<()> {
+pub async fn store_key(
+    settings: &Settings,
+    store: &SqliteStore,
+    key: &paseto_v4::Key,
+) -> Result<()> {
     let key_path = &settings.key_path;
 
     if !key_path.exists() {
@@ -265,17 +291,68 @@ async fn store_key(settings: &Settings, store: &SqliteStore, key: &paseto_v4::Ke
         return Ok(());
     }
 
-    println!("\n{}", fl!("login-reencrypting"));
-    store.re_encrypt(&current_key, key).await?;
+    // The daemon holds the key in memory, so stop it before it writes records under the old one
+    // while the store is rewritten, and start it again once the new key is written. A daemon systemd
+    // or launchd runs can't be stopped from here, only restarted after. One can be running without
+    // `daemon.enabled`, started by `atuin threads`.
+    #[cfg(feature = "daemon")]
+    let stopped = match ActiveService::find(settings).await {
+        Ok(Some(daemon)) => daemon.stop().await.is_ok(),
+        _ => false,
+    };
 
-    println!("{}", fl!("login-writing-key"));
+    userio::log::info!("login-reencrypting");
+    store.re_encrypt(&current_key, key).await?;
+    crate::command::client::store::invalidate_ai_sessions(settings).await;
+
+    userio::log::info!("login-writing-key");
     key.overwrite_path(key_path)?;
+
+    #[cfg(feature = "daemon")]
+    if let Err(e) = start_daemon(settings, stopped).await {
+        eprintln!("{}", fl!("login-daemon-start-failed", error = format!("{e:#}")));
+    }
 
     Ok(())
 }
 
+/// Tells a running daemon of the session just saved, so the uploads it holds back for one go now.
+/// Starts none itself.
+#[cfg(feature = "daemon")]
+pub async fn tell_daemon_logged_in(settings: &Settings) {
+    let daemon = match ActiveService::find(settings).await {
+        Ok(Some(daemon)) => daemon,
+        Ok(None) => return,
+        Err(err) => {
+            tracing::debug!(?err, "not telling the daemon of the login");
+            return;
+        }
+    };
+    if let Err(status) = daemon.history_client().logged_in().await {
+        tracing::debug!(?status, "the daemon didn't hear of the login");
+    }
+}
+
+/// Start the daemon on the new key if it was stopped, and restart one running on the old key, such
+/// as one a shell hook started while it was stopped.
+#[cfg(feature = "daemon")]
+async fn start_daemon(settings: &Settings, stopped: bool) -> Result<()> {
+    let running = ActiveService::find(settings).await?;
+    if running.is_none() && !stopped {
+        return Ok(());
+    }
+
+    println!("{}", fl!("login-starting-daemon"));
+    if let Some(daemon) = running {
+        daemon.restart().await?;
+    } else {
+        ActiveService::find_or_spawn(settings).await?;
+    }
+    Ok(())
+}
+
 async fn verify_key_against_remote(
-    settings: &Settings,
+    settings: &Arc<Settings>,
     store: &SqliteStore,
     interactive: bool,
 ) -> Result<()> {
@@ -301,11 +378,11 @@ async fn verify_key_against_remote(
             None => return store_key(settings, store, &key).await,
             Some(SyncError::WrongKey) => {
                 if !interactive {
-                    logout_wrong_key().await;
+                    return Err(logout_wrong_key(settings).await.into());
                 }
 
-                println!("\n{}", fl!("login-key-mismatch"));
-                println!("{}", fl!("login-key-find-correct"));
+                userio::log::warn!("login-key-mismatch");
+                userio::log::info!("login-key-find-correct");
 
                 let input = read_user_input::<SecretString>(&fl!("prompt-key-or-logout"));
                 match input {
@@ -313,22 +390,19 @@ async fn verify_key_against_remote(
                         match paseto_v4::Key::try_from_mnemonic(input.expose_secret()) {
                             Ok(candidate) => key = candidate,
                             Err(err) => {
-                                println!(
-                                    "\n{}",
-                                    fl!("login-key-try-again", error = err.to_string())
-                                );
+                                userio::log::warn!("login-key-try-again", error = err.to_string());
                             }
                         }
                     }
                     // A blank line or exhausted stdin both mean "give up".
-                    _ => logout_wrong_key().await,
+                    _ => return Err(logout_wrong_key(settings).await.into()),
                 }
             }
             Some(e) => {
                 // Non-key error (e.g. transient network issue). Don't fail the
                 // login — the user is authenticated and can sync later when the
                 // network recovers.
-                tracing::warn!("could not verify encryption key against remote: {e}");
+                userio::log::warn!("login-key-verify-failed", error = e.to_string());
                 return Ok(());
             }
         }
@@ -336,14 +410,13 @@ async fn verify_key_against_remote(
 }
 
 /// Roll back the saved session so the user is not left in a half-authenticated
-/// state with a key that can't read the data, then exit.
-async fn logout_wrong_key() -> ! {
-    if let Ok(meta) = Settings::meta_store().await {
+/// state with a key that can't read the data, and get the error that says so.
+async fn logout_wrong_key(settings: &Settings) -> CliError {
+    if let Ok(meta) = settings.meta_store().await {
         let _ = meta.delete_session().await;
         let _ = meta.delete_hub_session().await;
     }
-    crate::print_error::print_error(&fl!("login-wrong-key-title"), &fl!("login-wrong-key-body"));
-    std::process::exit(1);
+    CliError::LoginWrongKey
 }
 
 #[must_use]

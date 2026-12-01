@@ -1,5 +1,7 @@
 use std::fmt::{self, Display};
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use atuin_client::database::{Sqlite, current_context};
@@ -13,9 +15,9 @@ use atuin_client::settings::Settings;
 use atuin_common::encryption::paseto_v4;
 use atuin_common::logs::LogConfig;
 use atuin_common::string::{EscapeNonPrintablePosixExt as _, NonNulStr};
-use atuin_common::time::{DurationExt, OffsetDateTimeExt, UtcOffsetSpec};
-use atuin_common::utils;
+use atuin_common::time::{DateTimeExt, DurationExt, TimeZoneSpec, TimestampExt};
 use atuin_common::utils::normalize_optional_string;
+use atuin_common::{userio, utils};
 #[cfg(feature = "daemon")]
 use atuin_daemon::grpc::history::pb::{
     TailHistoryReply, tail_history_reply::Event as TailEventProto,
@@ -25,10 +27,11 @@ use clap::Subcommand;
 #[cfg(feature = "daemon")]
 use colored::Colorize;
 use eyre::{Context, Result, bail};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use runtime_format::{FormatKey, FormatKeyError, ParseSegment, ParsedFmt};
 #[cfg(feature = "daemon")]
 use serde::Serialize;
-use time::OffsetDateTime;
 use tracing::{debug, instrument, warn};
 
 #[cfg(feature = "daemon")]
@@ -108,7 +111,7 @@ pub enum Cmd {
             help = fl!("arg-history-timezone"),
             long_help = fl!("arg-history-timezone", "long")
         )]
-        timezone: Option<UtcOffsetSpec>,
+        timezone: Option<TimeZoneSpec>,
 
         #[arg(
             long,
@@ -133,7 +136,7 @@ pub enum Cmd {
             help = fl!("arg-history-timezone"),
             long_help = fl!("arg-history-timezone", "long")
         )]
-        timezone: Option<UtcOffsetSpec>,
+        timezone: Option<TimeZoneSpec>,
 
         #[arg(
             long,
@@ -191,7 +194,7 @@ pub fn print_list(
     format: Option<&str>,
     print0: bool,
     reverse: bool,
-    tz: UtcOffsetSpec,
+    tz: &TimeZoneSpec,
 ) {
     let w = std::io::stdout();
     let mut w = w.lock();
@@ -221,6 +224,7 @@ pub fn print_list(
     };
     let flush_each_line = print0;
 
+    let tz = tz.time_zone();
     for history in iterator {
         let fh = FmtHistory {
             history,
@@ -231,7 +235,7 @@ pub fn print_list(
 
         // Check for formatting errors before attempting to write
         if let Err(err) = args.status() {
-            eprintln!("ERROR: history output failed with: {err}");
+            userio::log::error!("history-output-failed", error = err.to_string());
             std::process::exit(1);
         }
 
@@ -245,20 +249,14 @@ pub fn print_list(
             }
             Ok(Err(err)) => {
                 if err.kind() != io::ErrorKind::BrokenPipe {
-                    eprintln!("ERROR: Failed to write history output: {err}");
+                    userio::log::error!("history-output-write-failed", error = err.to_string());
                     std::process::exit(1);
                 }
             }
             Err(_) => {
-                eprintln!("ERROR: Format string caused a formatting error.");
-                eprintln!(
-                    "This may be due to an unsupported format string containing special \
-                     characters."
-                );
-                eprintln!(
-                    "Please check your format string syntax and ensure literal braces are \
-                     properly escaped."
-                );
+                userio::log::error!("history-format-error");
+                userio::log::info!("history-format-error-special-chars");
+                userio::log::info!("history-format-error-check-syntax");
                 std::process::exit(1);
             }
         }
@@ -276,7 +274,7 @@ fn check_for_write_errors(write: Result<(), io::Error>) {
     if let Err(err) = write {
         // Ignore broken pipe (issue #626)
         if err.kind() != io::ErrorKind::BrokenPipe {
-            eprintln!("ERROR: History output failed with the following error: {err}");
+            userio::log::error!("history-output-error", error = err.to_string());
             std::process::exit(1);
         }
     }
@@ -287,7 +285,7 @@ fn check_for_write_errors(write: Result<(), io::Error>) {
 struct FmtHistory<'a> {
     history: &'a History,
     cmd_format: CmdFormat,
-    tz: &'a UtcOffsetSpec,
+    tz: &'a TimeZone,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -322,10 +320,10 @@ impl FormatKey for FmtHistory<'_> {
                 write!(f, "{}", dur.display().largest_unit())?;
             }
             "time" => {
-                self.history.timestamp.to_offset(self.tz.0).display().ymd_hms().fmt(f)?;
+                self.tz.to_datetime(self.history.timestamp).display().ymd_hms().fmt(f)?;
             }
             "relativetime" => {
-                let d = OffsetDateTime::now_utc().saturating_duration_since(self.history.timestamp);
+                let d = Timestamp::now().saturating_duration_since(self.history.timestamp);
                 write!(f, "{}", d.display().largest_unit())?;
             }
             "host" => f.write_str(self.history.cmd_origin.host().into_inner())?,
@@ -344,18 +342,15 @@ fn parse_fmt(format: &str) -> ParsedFmt<'_> {
     match ParsedFmt::new(format) {
         Ok(fmt) => fmt,
         Err(err) => {
-            eprintln!("ERROR: History formatting failed with the following error: {err}");
+            userio::log::error!("history-format-parse-failed", error = err.to_string());
 
             if format.contains('"') && (format.contains(":{") || format.contains(",{")) {
-                eprintln!("It looks like you're trying to create JSON output.");
-                eprintln!("For JSON, you need to escape literal braces by doubling them:");
-                eprintln!("Example: '{{\"command\":\"{{command}}\",\"time\":\"{{time}}\"}}'");
+                userio::log::info!("history-format-json-hint");
+                userio::log::info!("history-format-json-escape");
+                userio::log::info!("history-format-json-example");
             } else {
-                eprintln!(
-                    "If your formatting string contains literal curly braces, you need to escape \
-                     them by doubling:"
-                );
-                eprintln!("Use {{{{ for literal {{ and }}}} for literal }}");
+                userio::log::info!("history-format-braces-hint");
+                userio::log::info!("history-format-braces-example");
             }
             std::process::exit(1)
         }
@@ -382,16 +377,20 @@ fn normalize_command_for_storage<'a>(command: &'a str, settings: &Settings) -> &
     }
 }
 
+/// `cwd` is where the command runs when that isn't atuin's own directory: an agent whose hooks run
+/// elsewhere says it in its event.
 fn make_starting_history(
     settings: &Settings,
     command: &str,
     author: Option<&str>,
     author_kind: Option<AuthorKind>,
     intent: Option<&str>,
+    cwd: Option<&Path>,
+    at: Option<Timestamp>,
 ) -> Option<History> {
     // It's better for atuin to silently fail here and attempt to
     // store whatever is ran, than to throw an error to the terminal
-    let cwd = utils::get_current_dir();
+    let cwd = cwd.map_or_else(utils::get_current_dir, Path::to_path_buf);
     let command = normalize_command_for_storage(command, settings);
 
     // A command containing a NUL byte could never have been executed by a shell
@@ -411,13 +410,13 @@ fn make_starting_history(
         author_kind.or_else(|| author.is_some().then(AuthorKind::probe_current).flatten());
 
     let h: History = History::capture()
-        .timestamp(OffsetDateTime::now_utc())
+        .timestamp(at.unwrap_or_else(Timestamp::now))
         .command(command)
-        .cwd(cwd)
+        .cwd(cwd.to_string_lossy().into_owned())
         .author_opt(author)
         .author_kind_opt(author_kind)
         .intent_opt(intent.map(String::from))
-        .shell_opt(std::env::var("ATUIN_SHELL").ok())
+        .shell_opt(atuin_common::env::var("ATUIN_SHELL").ok())
         .build()
         .into();
 
@@ -445,7 +444,7 @@ async fn handle_end(
     db: &Sqlite,
     store: SqliteStore,
     history_store: HistoryStore,
-    settings: &Settings,
+    settings: &Arc<Settings>,
     id: HistoryId,
     exit: i64,
     duration: Option<u64>,
@@ -474,7 +473,7 @@ async fn handle_end(
     h.exit = exit;
     h.duration = match duration {
         Some(value) => i64::try_from(value).context("command took over 292 years")?,
-        None => i64::try_from((OffsetDateTime::now_utc() - h.timestamp).whole_nanoseconds())
+        None => i64::try_from((Timestamp::now() - h.timestamp).as_nanos())
             .context("command took over 292 years")?,
     };
 
@@ -494,9 +493,11 @@ async fn handle_end(
                 .connect()
                 .await?;
             let (_, downloaded) = session.keyed(&history_store.encryption_key).sync().await?;
-            Settings::save_sync_time().await?;
+            settings.save_sync_time().await?;
 
-            crate::sync::build(settings, &store, db, Some(&downloaded)).await?;
+            if !downloaded.is_empty() || settings.sync.mode.downloads() {
+                crate::sync::build(settings, &store, db, Some(&downloaded)).await?;
+            }
         }
         #[cfg(not(feature = "sync"))]
         debug!("not compiled with sync support");
@@ -533,8 +534,11 @@ pub(super) async fn start_history_entry(
     author: Option<&str>,
     author_kind: Option<AuthorKind>,
     intent: Option<&str>,
+    cwd: Option<&Path>,
+    at: Option<Timestamp>,
 ) -> Result<Option<HistoryId>> {
-    let Some(h) = make_starting_history(settings, command, author, author_kind, intent) else {
+    let Some(h) = make_starting_history(settings, command, author, author_kind, intent, cwd, at)
+    else {
         return Ok(None);
     };
 
@@ -545,7 +549,7 @@ pub(super) async fn start_history_entry(
         match handle_daemon_start(settings, h.clone()).await {
             Ok(id) => return Ok(Some(id)),
             Err(e) => {
-                warn!("failed to start history via the daemon; saving it locally instead: {e:#}");
+                userio::log::warn!("history-start-daemon-failed", error = format!("{e:#}"));
             }
         }
     }
@@ -559,7 +563,7 @@ pub(super) async fn start_history_entry(
 
 #[instrument(level = "trace", skip_all, fields(id = %id, exit, duration = ?duration), err)]
 pub(super) async fn end_history_entry(
-    settings: &Settings,
+    settings: &Arc<Settings>,
     id: HistoryId,
     exit: i64,
     duration: Option<u64>,
@@ -571,7 +575,7 @@ pub(super) async fn end_history_entry(
         match handle_daemon_end(settings, id, exit, duration).await {
             Ok(()) => return Ok(()),
             Err(e) => {
-                warn!("failed to end history via the daemon; ending it locally instead: {e:#}");
+                userio::log::warn!("history-end-daemon-failed", error = format!("{e:#}"));
             }
         }
     }
@@ -584,10 +588,34 @@ pub(super) async fn end_history_entry(
 
     let encryption_key = paseto_v4::Key::try_load_or_generate(&settings.key_path)
         .context("could not load or generate encryption key")?;
-    let host_id = Settings::host_id().await?;
+    let host_id = settings.host_id().await?;
     let history_store = HistoryStore::new(store.clone(), host_id, encryption_key);
 
     handle_end(&db, store, history_store, settings, id, exit, duration).await
+}
+
+/// Drop the entry [`start_history_entry`] opened, for a command whose end will never be known. Like
+/// an entry [`end_history_entry`] drops for failing when `store_failed` is off, it was never
+/// stored, so there is nothing to sync.
+#[instrument(level = "trace", skip_all, fields(id = %id), err)]
+pub(super) async fn cancel_history_entry(settings: &Settings, id: HistoryId) -> Result<()> {
+    // `history start` may have saved it locally, when the daemon couldn't take it.
+    #[cfg(feature = "daemon")]
+    if settings.daemon.enabled {
+        match daemon::cancel_history(settings, id).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                userio::log::warn!("history-cancel-daemon-failed", error = format!("{e:#}"));
+            }
+        }
+    }
+
+    let db = Sqlite::new(&settings.db_path, settings.local_timeout).await?;
+    match db.load(id).await? {
+        Some(h) if h.duration <= 0 => db.delete(h).await?,
+        _ => debug!("no unfinished history entry to cancel"),
+    }
+    Ok(())
 }
 
 /// Delete history entries, routing through the daemon when it owns the store.
@@ -676,7 +704,7 @@ impl TailEvent {
             }
             None => bail!("daemon sent an unspecified history tail event"),
         };
-        let timestamp = OffsetDateTime::from_unix_nanos_i64(history.timestamp);
+        let timestamp = Timestamp::from_unix_nanos_i64(history.timestamp);
         let author_kind = history.author_kind();
 
         Ok(Self {
@@ -703,7 +731,7 @@ impl TailEvent {
         })
     }
 
-    fn render(&self, tty: bool, tz: UtcOffsetSpec) -> Result<String> {
+    fn render(&self, tty: bool, tz: &TimeZoneSpec) -> Result<String> {
         if tty {
             Ok(self.render_pretty(tz))
         } else {
@@ -713,13 +741,14 @@ impl TailEvent {
         }
     }
 
-    fn render_json(&self, tz: UtcOffsetSpec) -> Result<String> {
+    fn render_json(&self, tz: &TimeZoneSpec) -> Result<String> {
+        let tz = tz.time_zone();
         let payload = TailJsonEvent {
             event: self.kind.as_str(),
             history: TailJsonHistory {
                 id: self.history.id,
-                timestamp: self.history.timestamp.to_offset(tz.0).display().ymd_hms().to_string(),
-                timestamp_unix_ns: u64::try_from(self.history.timestamp.unix_timestamp_nanos())
+                timestamp: tz.to_datetime(self.history.timestamp).display().ymd_hms().to_string(),
+                timestamp_unix_ns: u64::try_from(self.history.timestamp.as_nanosecond())
                     .context("history timestamp predates unix epoch")?,
                 command: &self.history.command,
                 cwd: &self.history.cwd,
@@ -737,14 +766,15 @@ impl TailEvent {
                 success: self.success_value(),
                 finished_at: self
                     .finished_at()
-                    .map(|time| time.to_offset(tz.0).display().ymd_hms().to_string()),
+                    .map(|time| tz.to_datetime(time).display().ymd_hms().to_string()),
             },
         };
 
         Ok(serde_json::to_string(&payload)?)
     }
 
-    fn render_pretty(&self, tz: UtcOffsetSpec) -> String {
+    fn render_pretty(&self, tz: &TimeZoneSpec) -> String {
+        let tz = tz.time_zone();
         let mut out = String::new();
         let border = match self.kind {
             TailKind::Started => "-".repeat(72).bright_blue().to_string(),
@@ -776,7 +806,7 @@ impl TailEvent {
         push_pretty_field(
             &mut out,
             "start",
-            &self.history.timestamp.to_offset(tz.0).display().ymd_hms().to_string(),
+            &tz.to_datetime(self.history.timestamp).display().ymd_hms().to_string(),
         );
         push_pretty_field(&mut out, "history", &self.history.id.to_string());
         push_pretty_field(&mut out, "session", &self.history.session);
@@ -796,7 +826,7 @@ impl TailEvent {
         }
 
         if let Some(finished) = self.finished_at() {
-            let finished = finished.to_offset(tz.0).display().ymd_hms().to_string();
+            let finished = tz.to_datetime(finished).display().ymd_hms().to_string();
             push_pretty_field(&mut out, "finished", &finished);
         }
 
@@ -825,11 +855,11 @@ impl TailEvent {
         matches!(self.kind, TailKind::Ended).then_some(self.history.exit == 0)
     }
 
-    fn finished_at(&self) -> Option<OffsetDateTime> {
+    fn finished_at(&self) -> Option<Timestamp> {
         self.duration_value()
             .filter(|duration| *duration >= 0)
-            .map(time::Duration::nanoseconds)
-            .and_then(|duration| self.history.timestamp.checked_add(duration))
+            .map(jiff::SignedDuration::from_nanos)
+            .and_then(|duration| self.history.timestamp.checked_add(duration).ok())
     }
 
     fn exit_display(&self) -> String {
@@ -904,15 +934,12 @@ impl Cmd {
 
         while let Some(reply) = stream.message().await? {
             if let Some(TailEventProto::Lagged(lagged)) = &reply.event {
-                eprintln!(
-                    "WARNING: atuin daemon dropped {} history events; tail fell behind",
-                    lagged.dropped
-                );
+                userio::log::warn!("history-tail-lagged", dropped = lagged.dropped);
                 continue;
             }
 
             let event = TailEvent::from_proto(reply)?;
-            let rendered = event.render(tty, settings.timezone)?;
+            let rendered = event.render(tty, &settings.timezone)?;
             let mut out = stdout.lock();
 
             match out.write_all(rendered.as_bytes()) {
@@ -940,13 +967,13 @@ impl Cmd {
         include_deleted: bool,
         print0: bool,
         reverse: bool,
-        tz: UtcOffsetSpec,
+        tz: &TimeZoneSpec,
     ) -> Result<()> {
         let filters = match (session, cwd) {
             (true, true) => [Session, Directory],
             (true, false) => [Session, Global],
             (false, true) => [Global, Directory],
-            (false, false) => [settings.default_filter_mode(context.git_root.is_some()), Global],
+            (false, false) => [settings.default_filter_mode(context.vcs_root.is_some()), Global],
         };
 
         let history = db.list(filters, &context, None, false, include_deleted, None).await?;
@@ -983,14 +1010,11 @@ impl Cmd {
             .filter(|h| !h.should_save(settings))
             .collect();
 
-        match matches.len() {
-            0 => {
-                println!("No entries to prune.");
-                return Ok(());
-            }
-            1 => println!("Found 1 entry to prune."),
-            n => println!("Found {n} entries to prune."),
+        if matches.is_empty() {
+            userio::log::info!("history-prune-none");
+            return Ok(());
         }
+        userio::log::info!("history-prune-found", count = matches.len());
 
         if dry_run {
             print_list(
@@ -999,16 +1023,16 @@ impl Cmd {
                 Some(settings.history_format.as_str()),
                 false,
                 false,
-                settings.timezone,
+                &settings.timezone,
             );
         } else {
             let encryption_key = paseto_v4::Key::try_load_or_generate(&settings.key_path)
                 .context("could not load or generate encryption key")?;
-            let host_id = Settings::host_id().await?;
+            let host_id = settings.host_id().await?;
             let history_store = HistoryStore::new(store.clone(), host_id, encryption_key);
 
             for entry in &matches {
-                eprintln!("deleting {}", entry.id);
+                userio::log::info!("history-deleting", id = entry.id.to_string());
             }
 
             delete_history_entries(settings, &history_store, db, matches).await?;
@@ -1026,23 +1050,17 @@ impl Cmd {
         dry_run: bool,
     ) -> Result<()> {
         if dupkeep == 0 {
-            eprintln!(
-                "\"--dupkeep 0\" would keep 0 copies of duplicate commands and thus delete all of \
-                 them! Use \"atuin search --delete ...\" if you really want that."
-            );
+            userio::log::error!("history-dedup-keep-zero");
             std::process::exit(1);
         }
 
         let matches: Vec<History> = db.get_dups(before, dupkeep).await?;
 
-        match matches.len() {
-            0 => {
-                println!("No duplicates to delete.");
-                return Ok(());
-            }
-            1 => println!("Found 1 duplicate to delete."),
-            n => println!("Found {n} duplicates to delete."),
+        if matches.is_empty() {
+            userio::log::info!("history-dedup-none");
+            return Ok(());
         }
+        userio::log::info!("history-dedup-found", count = matches.len());
 
         if dry_run {
             print_list(
@@ -1051,16 +1069,16 @@ impl Cmd {
                 Some(settings.history_format.as_str()),
                 false,
                 false,
-                settings.timezone,
+                &settings.timezone,
             );
         } else {
             let encryption_key = paseto_v4::Key::try_load_or_generate(&settings.key_path)
                 .context("could not load or generate encryption key")?;
-            let host_id = Settings::host_id().await?;
+            let host_id = settings.host_id().await?;
             let history_store = HistoryStore::new(store.clone(), host_id, encryption_key);
 
             for entry in &matches {
-                eprintln!("deleting {}", entry.id);
+                userio::log::info!("history-deleting", id = entry.id.to_string());
             }
 
             delete_history_entries(settings, &history_store, db, matches).await?;
@@ -1070,7 +1088,7 @@ impl Cmd {
 
     #[allow(clippy::too_many_lines)]
     #[instrument(level = "trace", skip_all, err)]
-    pub async fn run(self, settings: &Settings) -> Result<()> {
+    pub async fn run(self, settings: &Arc<Settings>) -> Result<()> {
         match self {
             Self::Start {
                 cmd_env,
@@ -1081,7 +1099,7 @@ impl Cmd {
                 ..
             } => {
                 let command = if cmd_env {
-                    std::env::var("ATUIN_COMMAND_LINE").unwrap_or_default()
+                    atuin_common::env::var("ATUIN_COMMAND_LINE").unwrap_or_default()
                 } else {
                     command.join(" ")
                 };
@@ -1092,6 +1110,8 @@ impl Cmd {
                     author.as_deref(),
                     author_kind,
                     intent.as_deref(),
+                    None,
+                    None,
                 )
                 .await?
                 {
@@ -1113,8 +1133,6 @@ impl Cmd {
                 bail!("`atuin history tail` requires Atuin to be built with the `daemon` feature");
             }
             cmd => {
-                let context = current_context().await?;
-
                 let db_path = &settings.db_path;
                 let record_store_path = &settings.record_store_path;
 
@@ -1124,7 +1142,7 @@ impl Cmd {
                 let encryption_key = paseto_v4::Key::try_load_or_generate(&settings.key_path)
                     .context("could not load or generate encryption key")?;
 
-                let host_id = Settings::host_id().await?;
+                let host_id = settings.host_id().await?;
                 let history_store = HistoryStore::new(store.clone(), host_id, encryption_key);
 
                 match cmd {
@@ -1138,11 +1156,12 @@ impl Cmd {
                         timezone,
                         format,
                     } => {
+                        let context = current_context(settings).await?;
                         let mode = ListMode::from_flags(human, cmd_only);
-                        let tz = timezone.unwrap_or(settings.timezone);
+                        let tz = timezone.unwrap_or_else(|| settings.timezone.clone());
                         Self::handle_list(
                             &db, settings, context, session, cwd, mode, format, false, print0,
-                            reverse, tz,
+                            reverse, &tz,
                         )
                         .await
                     }
@@ -1155,7 +1174,7 @@ impl Cmd {
                     } => {
                         let last = db.last().await?;
                         let last = last.as_slice();
-                        let tz = timezone.unwrap_or(settings.timezone);
+                        let tz = timezone.unwrap_or_else(|| settings.timezone.clone());
                         print_list(
                             last,
                             ListMode::from_flags(human, cmd_only),
@@ -1165,15 +1184,16 @@ impl Cmd {
                             },
                             false,
                             true,
-                            tz,
+                            &tz,
                         );
 
                         Ok(())
                     }
 
-                    Self::InitStore => history_store.init_store(&db).await,
+                    Self::InitStore => history_store.init_store(&db, settings).await,
 
                     Self::Prune { dry_run } => {
+                        let context = current_context(settings).await?;
                         Self::handle_prune(&db, settings, store, context, dry_run).await
                     }
 
@@ -1182,13 +1202,13 @@ impl Cmd {
                         before,
                         dupkeep,
                     } => {
+                        let now = Timestamp::now().to_zoned_datetime(settings.timezone.time_zone());
                         let before = i64::try_from(
-                            interim::parse_date_string(
-                                before.as_str(),
-                                OffsetDateTime::now_utc().to_offset(settings.timezone.0),
-                                settings.dialect.into(),
-                            )?
-                            .unix_timestamp_nanos(),
+                            settings
+                                .dialect
+                                .parse_date(before.as_str(), &now)?
+                                .timestamp()
+                                .as_nanosecond(),
                         )?;
                         Self::handle_dedup(&db, settings, store, before, dupkeep, dry_run).await
                     }
@@ -1199,25 +1219,21 @@ impl Cmd {
         }
     }
 
-    fn logs_enabled(&self) -> bool {
-        match self {
-            // Enable logs if not invoked from a shell hook. History commands invoked from shell
-            // hooks are performance-sensitive, so we want to skip any unnecessary initialization.
-            Self::Start { hook, .. } | Self::End { hook, .. } => !*hook,
-            _ => true,
-        }
+    /// Whether a shell hook ran the command.
+    pub const fn is_hook(&self) -> bool {
+        matches!(self, Self::Start { hook: true, .. } | Self::End { hook: true, .. })
     }
 
     pub fn log_config(&self) -> Option<LogConfig> {
-        self.logs_enabled().then(LogConfig::stderr_only)
+        // History commands invoked from shell hooks are performance-sensitive, so we want to skip
+        // any unnecessary initialization.
+        (!self.is_hook()).then(LogConfig::stderr_only)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use rstest::{fixture, rstest};
-    #[cfg(feature = "daemon")]
-    use time::macros::datetime;
 
     use super::*;
 
@@ -1259,11 +1275,11 @@ mod tests {
             ..Settings::utc()
         };
 
-        let h = make_starting_history(&settings, "ls   \t", None, None, None).unwrap();
+        let h = make_starting_history(&settings, "ls   \t", None, None, None, None, None).unwrap();
         handle_start(&db, &h).await;
 
         let history = db
-            .before(OffsetDateTime::now_utc() + time::Duration::SECOND, 1)
+            .before(Timestamp::now() + jiff::SignedDuration::from_secs(1), 1)
             .await
             .unwrap()
             .pop()
@@ -1275,7 +1291,10 @@ mod tests {
     fn make_starting_history_drops_command_with_nul_byte(settings: Settings) {
         // A command containing a NUL byte can never have been executed by a shell;
         // it should be dropped rather than committed to history.
-        assert!(make_starting_history(&settings, "hello\0world", None, None, None).is_none());
+        assert!(
+            make_starting_history(&settings, "hello\0world", None, None, None, None, None)
+                .is_none()
+        );
     }
 
     #[rstest]
@@ -1294,7 +1313,7 @@ mod tests {
             kind,
             history: History {
                 id: "018f011c-9a0a-7000-8000-000000000001".parse().unwrap(),
-                timestamp: datetime!(2026-04-09 17:18:19 UTC),
+                timestamp: "2026-04-09T17:18:19Z".parse::<Timestamp>().unwrap(),
                 duration: 12_345_678,
                 exit: 0,
                 command: "git status".to_owned(),
@@ -1313,7 +1332,7 @@ mod tests {
     #[cfg(feature = "daemon")]
     #[rstest]
     fn test_tail_json_output_contains_history_fields(tail_event: TailEvent) {
-        let json = tail_event.render(false, UtcOffsetSpec(time::UtcOffset::UTC)).unwrap();
+        let json = tail_event.render(false, &TimeZoneSpec::default()).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
 
         assert_eq!(value["event"], "ended");
@@ -1328,7 +1347,7 @@ mod tests {
     fn test_tail_pretty_output_shows_pending_fields_for_started_events(
         #[with(TailKind::Started)] tail_event: TailEvent,
     ) {
-        let rendered = tail_event.render(true, UtcOffsetSpec(time::UtcOffset::UTC)).unwrap();
+        let rendered = tail_event.render(true, &TimeZoneSpec::default()).unwrap();
         let plain = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap().replace_all(&rendered, "");
 
         assert!(plain.contains("STARTED git status"));
@@ -1353,6 +1372,7 @@ mod tests {
         #[case] rows_left: i64,
     ) {
         use atuin_client::record::sqlite_store::SqliteStore;
+        use atuin_common::path::AbsPathBuf;
         use atuin_common::utils::uuid_v7;
         use atuin_domain::record::HostId;
 
@@ -1360,20 +1380,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = SqliteStore::in_memory(Duration::from_secs(2)).await.unwrap();
         let history_store = HistoryStore::new(store, HostId(uuid_v7()), paseto_v4::Key::generate());
-        let settings = Settings {
-            daemon: atuin_client::settings::Daemon {
-                enabled: daemon_enabled,
-                autostart: false,
-                socket_path: Some(tmp.path().join("no-daemon-here.sock")),
-                ..Default::default()
-            },
-            ..Settings::utc()
-        };
+        let mut settings = Settings::utc();
+        settings.daemon.enabled = daemon_enabled;
+        settings.daemon.autostart = false;
+        settings.daemon.socket_path = AbsPathBuf::new(tmp.path().join("no-daemon-here.sock")).ok();
+        // Set the pidfile path; otherwise we could connect to the user's own daemon.
+        settings.daemon.pidfile_path =
+            AbsPathBuf::new(tmp.path().join("no-daemon-here.pid")).unwrap();
         let entries: Vec<History> = ["echo one", "echo two"]
             .into_iter()
             .map(|cmd| {
                 History::capture()
-                    .timestamp(time::OffsetDateTime::now_utc())
+                    .timestamp(jiff::Timestamp::now())
                     .command(cmd)
                     .cwd("/")
                     .build()

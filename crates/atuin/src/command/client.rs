@@ -1,14 +1,21 @@
+use std::sync::Arc;
+
 use atuin_client::database::Sqlite;
+use atuin_client::history::store::HistoryStore;
 use atuin_client::logs::FromSettings;
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::Settings;
 use atuin_client::theme;
+use atuin_common::encryption::paseto_v4;
 use atuin_common::logs::{self, LogConfig};
+use atuin_common::userio;
+use atuin_common::userio::log::{Held, Nop, SINK};
 use clap::Subcommand;
+use clap_couture::Couture;
 use eyre::{Result, WrapErr};
 
 use crate::i18n::fl;
-use crate::logs::LogCtx;
+use crate::logs::{HeldEvents, LogCtx};
 
 #[cfg(feature = "sync")]
 mod sync;
@@ -19,17 +26,24 @@ mod account;
 #[cfg(feature = "daemon")]
 mod daemon;
 
+#[cfg(all(feature = "ai", feature = "daemon"))]
+mod ai_sessions;
+
 mod config;
 mod default_config;
 mod doctor;
 mod dotfiles;
+mod halloween;
 mod history;
+#[cfg(feature = "ai")]
 mod hook;
 mod import;
 mod info;
 mod init;
 mod internal;
 mod kv;
+#[cfg(feature = "ai")]
+mod mcp;
 #[cfg(feature = "daemon")]
 mod output;
 mod scripts;
@@ -37,12 +51,16 @@ mod search;
 mod setup;
 mod stats;
 mod store;
+mod trick_or_treat;
 #[cfg(feature = "self-update")]
 mod update;
+#[cfg(feature = "octavo")]
+mod workspace;
 mod wrapped;
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Couture)]
 #[command(infer_subcommands = true)]
+#[couture(inherit = ["ai", "sync", "data", "setup", "advanced"])]
 pub enum Cmd {
     // Variant order sets the `--help` command list order, so keep the commands users reach for
     // most (search, sync, stats) at the top and the plumbing/config commands lower down.
@@ -63,6 +81,7 @@ pub enum Cmd {
 
     #[command(about = fl!("cmd-account"))]
     #[cfg(feature = "sync")]
+    #[couture(category = "sync")]
     Account(account::Cmd),
 
     /// Manipulate shell history
@@ -70,49 +89,79 @@ pub enum Cmd {
     History(history::Cmd),
 
     #[command(about = fl!("cmd-setup"))]
-    Setup,
+    #[couture(category = "setup")]
+    Setup(setup::Cmd),
 
     #[command(about = fl!("cmd-init"))]
+    #[couture(category = "setup")]
     Init(init::Cmd),
 
     /// Import shell history from file
     #[command(subcommand)]
+    #[couture(category = "setup")]
     Import(import::Cmd),
 
     #[command(about = fl!("cmd-doctor"))]
+    #[couture(category = "setup")]
     Doctor,
 
     #[cfg(feature = "self-update")]
     #[command(about = fl!("cmd-update"))]
+    #[couture(category = "setup")]
     Update(update::Cmd),
 
     /// Get or set small key-value pairs
     #[command(subcommand)]
+    #[couture(category = "data")]
     Kv(kv::Cmd),
 
     /// Manage the atuin data store
     #[command(subcommand)]
+    #[couture(category = "data")]
     Store(store::Cmd),
 
     /// List legacy synced dotfiles data
     #[command(subcommand)]
+    #[couture(category = "data")]
     Dotfiles(dotfiles::Cmd),
 
     /// Manage your scripts with Atuin
     #[command(subcommand)]
+    #[couture(category = "data")]
     Scripts(scripts::Cmd),
 
+    #[cfg(feature = "ai")]
     #[command(about = fl!("cmd-hook"))]
+    #[couture(category = "advanced")]
     Hook(hook::Cmd),
 
-    /// Run the AI assistant
+    /// `atuin threads`, as it was called before, and what old shell init scripts call.
+    #[cfg(feature = "ai")]
+    #[command(subcommand, hide = true)]
+    #[couture(category = "ai")]
+    Ai(atuin_ai::commands::Command),
+
+    /// Search, read and resume your coding agents' captured threads
     #[cfg(feature = "ai")]
     #[command(subcommand)]
-    Ai(atuin_ai::commands::Command),
+    #[couture(category = "ai")]
+    Threads(atuin_ai::commands::ThreadsCmd),
+
+    /// Manage who can open your threads on Atuin Hub
+    #[cfg(feature = "ai")]
+    #[command(subcommand)]
+    #[couture(category = "ai")]
+    Hub(atuin_ai::commands::HubCmd),
+
+    /// Pick a captured coding-agent thread and resume it (short for `atuin threads resume`)
+    #[cfg(feature = "ai")]
+    #[couture(category = "ai")]
+    Resume(atuin_ai::commands::ResumeCmd),
 
     #[cfg(feature = "ai")]
     #[command(about = fl!("cmd-mcp"))]
-    Mcp,
+    #[couture(category = "ai")]
+    Mcp(mcp::Cmd),
 
     #[command(about = fl!("cmd-wrapped"))]
     Wrapped {
@@ -120,18 +169,30 @@ pub enum Cmd {
         year: Option<i32>,
     },
 
+    #[command(about = fl!("cmd-trick-or-treat"), hide = true)]
+    TrickOrTreat(trick_or_treat::Cmd),
+
     #[command(about = fl!("cmd-default-config"))]
+    #[couture(category = "advanced")]
     DefaultConfig,
 
     /// Get, set, or print values in your atuin config file
     #[command(subcommand)]
+    #[couture(category = "setup")]
     Config(config::Cmd),
 
+    #[cfg(feature = "octavo")]
+    #[command(subcommand, about = fl!("cmd-workspace"))]
+    #[couture(category = "setup")]
+    Workspace(workspace::Cmd),
+
     #[command(about = fl!("cmd-info"))]
+    #[couture(category = "advanced")]
     Info,
 
     #[cfg(feature = "daemon")]
     #[command(about = fl!("cmd-daemon"))]
+    #[couture(category = "advanced")]
     Daemon(daemon::Cmd),
 
     /// Internal subcommands, not for direct use by users.
@@ -145,27 +206,52 @@ pub enum Cmd {
     )]
     Internal(internal::Cmd),
 
+    /// We want to exclude the `__internal` subcommand from Clap's `infer_subcommands`; otherwise,
+    /// a user could access it simply by typing `atuin _`. However, Clap has no way to disable
+    /// `infer_subcommands` for a single command. As a workaround, we define a dummy command with
+    /// the same name but with an extra understore, which forces `__internal` to be typed out in
+    /// entirety, since any prefix of the name would be ambiguous.
     #[command(
         hide = true,
         name = "__internal_",
         disable_help_flag = true,
-        disable_help_subcommand = true,
-        about = fl!("cmd-__internal_")
+        disable_help_subcommand = true
     )]
     InternalDecoy,
 }
 
+/// Where a command that keeps messages for the user off stderr shows them instead.
+enum Quiet {
+    /// Nowhere.
+    Drop,
+    /// In its TUI, which takes them from the [`Held`] sink.
+    Hold,
+}
+
 impl Cmd {
     pub fn run(self) -> Result<()> {
+        // `atuin threads` and `atuin resume` are `atuin ai`'s, so they run exactly as those do.
+        #[cfg(feature = "ai")]
+        match self {
+            Self::Ai(atuin_ai::commands::Command::Inline { args }) => {
+                atuin_ai::commands::inline(&args);
+                return Ok(());
+            }
+            Self::Threads(cmd) => return Self::Ai(cmd.into()).run(),
+            Self::Resume(cmd) => return Self::Ai(atuin_ai::commands::Command::Resume(cmd)).run(),
+            _ => {}
+        }
+
         // Daemonize before creating the async runtime – fork() inside a live
         // tokio runtime corrupts its internal state.
-        #[cfg(all(unix, feature = "daemon"))]
+        #[cfg(feature = "daemon")]
         if let Self::Daemon(ref cmd) = self
             && cmd.should_daemonize()
         {
-            daemon::daemonize_current_process()?;
+            atuin_daemon::service::Subproc::daemonize()?;
         }
 
+        // The resume picker's search, transcript and detail workers run alongside its UI.
         #[cfg(feature = "ai")]
         let use_multi_thread_runtime = matches!(&self, Self::Ai(_));
         #[cfg(not(feature = "ai"))]
@@ -196,7 +282,7 @@ impl Cmd {
     /// `Ok(Some(future))` where `future` will run the command when awaited. Returns `Err` on error.
     fn run_inner(self) -> Result<Option<impl Future<Output = Result<()>>>> {
         let run_internal = if let Self::Internal(cmd) = &self {
-            match cmd.run() {
+            match cmd.run()? {
                 Some(func) => Some(func),
                 None => return Ok(None),
             }
@@ -204,43 +290,64 @@ impl Cmd {
             None
         };
 
-        let settings = Settings::new().wrap_err("could not load client settings")?;
-        let _logging = self
-            .log_config(&settings)
-            .map(|c| LogCtx::try_enable("atuin", &c))
-            .transpose()
-            .wrap_err("failed to enable logging")?;
+        // Before the settings load, so what loading them tells the user goes there too.
+        let messages = Held::default();
+        let sink = self.quiet().map(|quiet| match quiet {
+            Quiet::Drop => SINK.push(Nop),
+            Quiet::Hold => SINK.push(messages.clone()),
+        });
 
-        Ok(Some(async {
-            if let Some(func) = run_internal {
+        // Logging is set up from the settings, so what loading them logs waits for it.
+        let (settings, held) = HeldEvents::hold(Settings::new);
+        let settings = settings.wrap_err("could not load client settings")?;
+        let logging = self
+            .log_config(&settings)
+            .map_or_else(LogCtx::without_logs, |config| LogCtx::try_enable("atuin", &config))
+            .wrap_err("failed to enable logging")?;
+        held.emit();
+
+        Ok(Some(async move {
+            let result = if let Some(func) = run_internal {
                 func(settings).await
             } else {
-                Box::pin(self.run_async(settings)).await
-            }
+                Box::pin(self.run_async(settings, messages)).await
+            };
+            // Dropping the guard flushes and shuts down the OTEL exporter, so it must outlive the
+            // command rather than this function.
+            #[allow(
+                clippy::drop_non_drop,
+                reason = "LogCtx has drop glue only with OTEL compiled in"
+            )]
+            drop(logging);
+            drop(sink);
+            result
         }))
     }
 
     #[allow(clippy::too_many_lines)]
-    // `atuin_ai::commands::run` is not `Send` because `eye_declare` holds a `StdoutLock` across
-    // await points.
-    #[allow(clippy::future_not_send)]
-    async fn run_async(self, mut settings: Settings) -> Result<()> {
+    async fn run_async(self, mut settings: Settings, messages: Held) -> Result<()> {
         tracing::trace!(command = ?self, "client command");
-        let mut theme_manager = theme::ThemeManager::new(settings.theme.debug, None);
+        let mut theme_manager = theme::ThemeManager::default();
 
         // Skip initializing any databases for history
         // This is a pretty hot path, as it runs before and after every single command the user
         // runs
         match self {
-            Self::History(history) => return history.run(&settings).await,
-            Self::Hook(hook) => return hook.run(&settings).await,
+            Self::History(history) => return history.run(&Arc::new(settings)).await,
+            #[cfg(feature = "ai")]
+            Self::Hook(hook) => return hook.run(&Arc::new(settings)).await,
             Self::Init(init) => return init.run(&settings).await,
             Self::Doctor => return doctor::run(&settings).await,
             #[cfg(feature = "self-update")]
             Self::Update(update) => return update.run(&settings).await,
-            Self::Config(config) => return config.run(&settings).await,
+            Self::Config(config) => return config.run(&Arc::new(settings)).await,
+            #[cfg(feature = "octavo")]
+            Self::Workspace(workspace) => return workspace.run(),
+            // Opens the databases itself, once no other daemon can be using them.
+            #[cfg(feature = "daemon")]
+            Self::Daemon(cmd) => return cmd.run(Arc::new(settings)).await,
             Self::InternalDecoy => {
-                eprintln!("error: this command is not meant to be accessed directly");
+                userio::log::error!("client-internal-decoy");
                 std::process::exit(1);
             }
             _ => {}
@@ -253,33 +360,41 @@ impl Cmd {
         let sqlite_store = SqliteStore::new(record_store_path, settings.local_timeout).await?;
 
         let theme_name = settings.theme.name.clone();
-        let theme = theme_manager.load_theme(theme_name.as_str(), settings.theme.max_depth);
+        let theme = theme_manager.load_theme(theme_name.as_str());
 
         match self {
-            Self::Setup => setup::run(&settings).await,
-            Self::Import(import) => import.run(&db).await,
+            Self::Setup(setup) => setup.run(&settings, &db, &sqlite_store).await,
+            Self::Import(import) => {
+                import.run(&db).await?;
+                // Sync sends the record store, and the importers only write the history database.
+                let key = paseto_v4::Key::try_load_or_generate(&settings.key_path)?;
+                let history = HistoryStore::new(sqlite_store, settings.host_id().await?, key);
+                history.init_store(&db, &settings).await
+            }
             Self::Stats(stats) => stats.run(&db, &settings, theme).await,
-            Self::Search(search) => search.run(db, &mut settings, sqlite_store, theme).await,
+            Self::Search(search) => {
+                Box::pin(search.run(db, settings, sqlite_store, theme, &messages)).await
+            }
 
             #[cfg(feature = "daemon")]
             Self::Output(cmd) => cmd.run(&db, &settings, theme).await,
 
             #[cfg(feature = "sync")]
-            Self::Sync(sync) => sync.run(settings, &db, sqlite_store).await,
+            Self::Sync(sync) => sync.run(&Arc::new(settings), &db, sqlite_store).await,
 
             #[cfg(feature = "sync")]
-            Self::Account(account) => account.run(settings, sqlite_store).await,
+            Self::Account(account) => account.run(&Arc::new(settings), sqlite_store).await,
 
             Self::Kv(kv) => kv.run(&settings, &sqlite_store).await,
 
-            Self::Store(store) => store.run(&settings, &db, sqlite_store).await,
+            Self::Store(store) => store.run(&Arc::new(settings), &db, sqlite_store).await,
 
             Self::Dotfiles(dotfiles) => dotfiles.run(&settings, sqlite_store).await,
 
             Self::Scripts(scripts) => scripts.run(&settings, sqlite_store, &db).await,
 
             Self::Info => {
-                info::run(&settings);
+                info::run(&settings).await;
                 Ok(())
             }
 
@@ -290,11 +405,9 @@ impl Cmd {
 
             Self::Wrapped { year } => wrapped::run(year, &db, &settings, sqlite_store, theme).await,
 
-            #[cfg(feature = "daemon")]
-            Self::Daemon(cmd) => cmd.run(settings, sqlite_store, db).await,
+            Self::TrickOrTreat(cmd) => cmd.run(&db, &settings).await,
 
             Self::History(_)
-            | Self::Hook(_)
             | Self::Init(_)
             | Self::Doctor
             | Self::Config(_)
@@ -306,11 +419,83 @@ impl Cmd {
             #[cfg(feature = "self-update")]
             Self::Update(_) => unreachable!(),
 
-            #[cfg(feature = "ai")]
-            Self::Ai(cli) => atuin_ai::commands::run(cli, &settings).await,
+            #[cfg(feature = "daemon")]
+            Self::Daemon(_) => unreachable!(),
+
+            #[cfg(feature = "octavo")]
+            Self::Workspace(_) => unreachable!(),
 
             #[cfg(feature = "ai")]
-            Self::Mcp => Box::pin(atuin_ai::mcp::run(&db, &settings)).await,
+            Self::Hook(_) | Self::Threads(_) | Self::Resume(_) => unreachable!(),
+
+            #[cfg(feature = "ai")]
+            Self::Ai(cli) => {
+                // Resume is what threads are for, so while capture is off it offers to turn it
+                // on, every time.
+                #[cfg(feature = "daemon")]
+                if let atuin_ai::commands::Command::Resume(cmd) = &cli
+                    && !settings.threads.enabled
+                    && cmd.is_interactive()
+                    && let Some(mut term) = ai_sessions::Terminal::tty()
+                {
+                    match ai_sessions::offer(&settings, &mut term).await {
+                        ai_sessions::Offer::Enabled(enabled) => settings = *enabled,
+                        // Threads captured before capture was turned off can still be resumed.
+                        ai_sessions::Offer::Declined
+                            if !atuin_ai::commands::has_anything_to_resume(&settings).await =>
+                        {
+                            return Ok(());
+                        }
+                        ai_sessions::Offer::Declined => {}
+                        ai_sessions::Offer::Cancelled => return Ok(()),
+                    }
+                }
+
+                // Resume reads the threads database itself, which a daemon of an older build
+                // keeps at an older schema: replace one, as history does, when Atuin manages it.
+                #[cfg(feature = "daemon")]
+                if matches!(cli, atuin_ai::commands::Command::Resume(_))
+                    && settings.daemon.enabled
+                    && settings.daemon.autostart
+                    && let Err(e) = daemon::ready_client(&settings).await
+                {
+                    tracing::debug!(?e, "couldn't make the daemon ready before resuming");
+                }
+
+                // Threads commands talk to the daemon: start or replace it as history does,
+                // instead of failing against a stopped or stale one.
+                #[cfg(feature = "daemon")]
+                if matches!(cli, atuin_ai::commands::Command::Threads(_)) {
+                    daemon::ready_client(&settings).await?;
+                }
+
+                Box::pin(atuin_ai::commands::run(cli, settings)).await
+            }
+
+            #[cfg(feature = "ai")]
+            Self::Hub(cmd) => {
+                // Hub commands talk to the daemon, as threads commands do.
+                #[cfg(feature = "daemon")]
+                daemon::ready_client(&settings).await?;
+
+                cmd.run(settings).await
+            }
+
+            #[cfg(feature = "ai")]
+            Self::Mcp(cmd) => cmd.run(&db, settings).await,
+        }
+    }
+
+    /// Where the command shows messages for the user, if not on stderr: a shell hook stays quiet,
+    /// and a widget answers the shell there.
+    fn quiet(&self) -> Option<Quiet> {
+        match self {
+            Self::History(cmd) if cmd.is_hook() => Some(Quiet::Drop),
+            Self::Search(cmd) if cmd.is_interactive() => Some(Quiet::Hold),
+            #[cfg(feature = "ai")]
+            Self::Ai(cmd) if cmd.is_widget() => Some(Quiet::Drop),
+            Self::Internal(_) => Some(Quiet::Drop),
+            _ => None,
         }
     }
 
@@ -369,10 +554,33 @@ mod tests {
         case::change_new(&["account", "change-password", "--new-password", SECRET])
     )]
     #[case::rekey(&["store", "rekey", SECRET])]
-    #[cfg_attr(feature = "ai", case::ai_token(&["ai", "inline", "--api-token", SECRET]))]
     fn debug_redacts_argv_secrets(#[case] args: &[&str]) {
         let cli = Cli::try_parse_from(std::iter::once("atuin").chain(args.iter().copied()))
             .expect("the argv parses");
         assert!(!format!("{:?}", cli.cmd).contains(SECRET));
+    }
+
+    /// `atuin resume`, `atuin threads resume` and (as it was) `atuin ai resume` take the same.
+    #[cfg(feature = "ai")]
+    #[rstest]
+    #[case::short(&["resume"])]
+    #[case::threads(&["threads", "resume"])]
+    #[case::ai(&["ai", "resume"])]
+    fn resume_parses_everywhere(#[case] command: &[&str]) {
+        let args = std::iter::once(&"atuin").chain(command).chain(&["0199abcdef", "--in", "codex"]);
+        Cli::try_parse_from(args).expect("the argv parses");
+    }
+
+    /// `atuin ai session` is still `atuin threads`.
+    #[cfg(feature = "ai")]
+    #[rstest]
+    fn ai_session_is_still_threads() {
+        let cli = Cli::try_parse_from(["atuin", "ai", "session", "list", "--style", "json"])
+            .expect("the argv parses");
+        assert!(
+            matches!(cli.cmd, Cmd::Ai(atuin_ai::commands::Command::Threads(_))),
+            "{:?}",
+            cli.cmd
+        );
     }
 }

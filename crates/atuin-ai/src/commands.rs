@@ -1,42 +1,18 @@
 use atuin_client::logs::FromSettings;
 use atuin_client::settings::Settings;
-use atuin_common::logs::{FileConfig, LogConfig, StderrConfig};
-use atuin_common::shell::Shell;
-use clap::{Args, Subcommand};
-use secrecy::SecretString;
-pub(crate) mod inline;
+use atuin_common::logs::{FileConfig, LogConfig};
+use clap::Subcommand;
+
+pub(crate) mod hub;
+pub(crate) mod resume;
 pub(crate) mod session;
 
-#[derive(Args, Debug)]
-pub struct AiArgs {
-    /// Enable verbose logging
-    #[arg(short, long, global = true)]
-    verbose: bool,
-
-    /// Custom API endpoint; defaults to reading from the `ai.endpoint` setting.
-    #[arg(long, global = true)]
-    api_endpoint: Option<String>,
-
-    /// Custom API token; defaults to reading from the `ai.api_token` setting.
-    #[arg(long, global = true)]
-    api_token: Option<SecretString>,
-}
+pub use hub::Cmd as HubCmd;
+pub use resume::{Cmd as ResumeCmd, has_anything_to_resume};
+pub use session::{Cmd as ThreadsCmd, Recent, import_all, one_line, recent};
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Inline completion mode with small TUI overlay
-    Inline {
-        #[command(flatten)]
-        args: AiArgs,
-
-        /// Current command line to complete
-        #[arg(value_name = "COMMAND")]
-        command: Option<String>,
-
-        /// Use the hook mode
-        #[arg(long, hide = true)]
-        hook: bool,
-    },
     #[command(hide = true)]
     /// This command is no longer necessary. If you have it in your shell init file, feel free to
     /// remove it.
@@ -45,30 +21,72 @@ pub enum Command {
         _shell: Option<std::ffi::OsString>,
     },
 
-    /// Browse AI sessions captured by the daemon
-    Session(session::Cmd),
+    /// The `?` widget from a shell started before Atuin AI was removed.
+    #[command(hide = true)]
+    Inline {
+        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+
+    /// `atuin threads`, as it was called before.
+    #[command(subcommand, name = "session", hide = true)]
+    Threads(session::Cmd),
+
+    /// `atuin threads resume`, as it was called before.
+    #[command(hide = true)]
+    Resume(resume::Cmd),
 }
 
-impl Command {
-    pub fn log_config(&self, settings: &Settings) -> Option<LogConfig> {
-        match self {
-            Self::Inline { args, .. } => Some(LogConfig {
-                file: FileConfig::from_settings(&settings.logs, &settings.logs.ai),
-                stderr: args.verbose.then(StderrConfig::default),
-            }),
-            Self::Init { .. } | Self::Session(_) => None,
+/// `atuin threads resume` is `atuin ai resume`, so it is set up and run in one place.
+impl From<session::Cmd> for Command {
+    fn from(cmd: session::Cmd) -> Self {
+        match cmd {
+            session::Cmd::Resume(cmd) => Self::Resume(cmd),
+            cmd => Self::Threads(cmd),
         }
     }
 }
 
-pub async fn run(command: Command, settings: &Settings) -> eyre::Result<()> {
+impl Command {
+    /// Whether the command is a widget, which draws on the terminal and answers the shell on
+    /// stderr.
+    #[must_use]
+    pub const fn is_widget(&self) -> bool {
+        matches!(self, Self::Resume(_))
+    }
+
+    #[must_use]
+    pub fn log_config(&self, settings: &Settings) -> Option<LogConfig> {
+        match self {
+            // File only: the shell widget reads the result from stderr.
+            Self::Resume(_) => Some(LogConfig {
+                file: FileConfig::from_settings(&settings.logs, &settings.logs.ai),
+                stderr: None,
+            }),
+            Self::Inline { .. } | Self::Init { .. } | Self::Threads(_) => None,
+        }
+    }
+}
+
+/// Tells the user that Atuin AI is gone. Runs before the settings load, so that nothing else
+/// reaches the old widget, which reads its answer from stderr.
+pub fn inline(args: &[std::ffi::OsString]) {
+    const DEPRECATED: &str = "Atuin AI has been deprecated. The ? key binding will be gone in a \
+                              new shell, or if you saved what `atuin init` prints, once you save \
+                              it again.";
+    if args.iter().any(|arg| arg == "--hook") {
+        eprintln!("__atuin_ai_print__:{DEPRECATED}");
+    } else {
+        eprintln!("{DEPRECATED}");
+    }
+}
+
+pub async fn run(command: Command, settings: Settings) -> eyre::Result<()> {
     match command {
-        Command::Inline {
-            command,
-            hook,
-            args,
-            ..
-        } => inline::run(command, args.api_endpoint, args.api_token, settings, hook).await,
+        Command::Inline { args } => {
+            inline(&args);
+            Ok(())
+        }
         Command::Init { .. } => {
             // This is valid comment syntax in all the shells we support and thus a no-op: bash,
             // zsh, fish, nushell, xonsh, and powershell.
@@ -78,10 +96,7 @@ pub async fn run(command: Command, settings: &Settings) -> eyre::Result<()> {
             );
             Ok(())
         }
-        Command::Session(cmd) => session::run(cmd, settings).await,
+        Command::Threads(cmd) => session::run(cmd, settings).await,
+        Command::Resume(cmd) => resume::run(cmd, settings).await,
     }
-}
-
-pub(crate) fn detect_shell() -> String {
-    Shell::current().to_string()
 }

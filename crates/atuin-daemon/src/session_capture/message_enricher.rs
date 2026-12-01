@@ -3,14 +3,14 @@ use std::collections::{BTreeMap, HashMap};
 use atuin_client::ai_session::{
     HarnessKind, HarnessSession, Message, NativeSessionId, Session, SourceId,
 };
+use atuin_common::harnesstools::continuation;
+pub(super) use atuin_common::harnesstools::session::synthetic::SYNTHETIC;
+use atuin_common::harnesstools::session::synthetic::{self, content_hash};
 use atuin_common::harnesstools::session::{
-    AnyMessage, Message as HarnessMessage, SessionId, TitleChange, TitleSource,
+    AnyMessage, Content, Message as HarnessMessage, ParentKind, SessionId, TitleChange, TitleSource,
 };
 use atuin_domain::record::RecordId;
-use time::OffsetDateTime;
-
-/// Prefix of a content-addressed [`SourceId`], for lines the harness gave no id.
-pub(super) const SYNTHETIC: &str = "syn-";
+use jiff::Timestamp;
 
 /// Builds the canonical [`Message`] rows for one harness's lines, carrying the per-session
 /// bookkeeping (title, timestamps, parent, synthetic id ordinals) that a single line cannot
@@ -22,6 +22,8 @@ pub(super) const SYNTHETIC: &str = "syn-";
 pub struct MessageEnricher {
     harness: HarnessKind,
     sessions: HashMap<String, SessionState>,
+    /// Whether capture keeps the patches of calls (`threads.capture_tools`).
+    patches: bool,
 }
 
 impl MessageEnricher {
@@ -29,7 +31,17 @@ impl MessageEnricher {
         Self {
             harness,
             sessions: HashMap::new(),
+            patches: true,
         }
+    }
+
+    /// With `patches` false (capture keeps no patches), a line holding nothing but a call's patch
+    /// (Codex records one per applied patch) makes no row, rather than an empty one. Left out
+    /// here, not when appended: a Codex row is chained to the row before it, which must exist.
+    #[must_use]
+    pub fn keeping_patches(mut self, patches: bool) -> Self {
+        self.patches = patches;
+        self
     }
 
     pub fn handle(&self, session: &SessionId) -> HarnessSession {
@@ -42,6 +54,23 @@ impl MessageEnricher {
     /// Forget a session's bookkeeping: its transcript is about to be read from the beginning.
     pub fn restart(&mut self, session: &SessionId) {
         self.sessions.remove(session.as_ref());
+    }
+
+    /// Set a session up for a transcript about to be read from its start. Every line replays, so
+    /// nothing of an earlier read carries over but the parent the session's stored `row` names,
+    /// which counts as one the harness named: a continuation's marker the lines carry can't
+    /// replace it. A restored fork written without its link (pi's) holds no parent of its own,
+    /// but its first prompt opens with the marker of the continuation it was forked from; the
+    /// parent sync stored for it is the fork's. A parent the lines name still replaces the stored
+    /// one, and with none stored a marker links the session as it did.
+    pub fn begin(&mut self, session: &SessionId, row: Option<&Session>) {
+        let parent = row.and_then(|r| r.parent.clone());
+        self.sessions.insert(session.to_string(), SessionState {
+            native_parent: parent.is_some(),
+            parent,
+            parent_kind: row.and_then(|r| r.parent_kind),
+            ..SessionState::default()
+        });
     }
 
     /// Warm a session's bookkeeping from what the sidecar holds, for a transcript about to be
@@ -60,9 +89,12 @@ impl MessageEnricher {
     ) {
         let mut occurrences = HashMap::new();
         for id in synthetic {
-            if let Some((hash, ordinal)) = parse_synthetic(id) {
+            // The last ordinal there is can't be counted past: no read made it, so it is malformed.
+            if let Some((hash, ordinal)) = parse_synthetic(id)
+                && let Some(after) = ordinal.checked_add(1)
+            {
                 let next = occurrences.entry(hash).or_insert(0);
-                *next = (*next).max(ordinal + 1);
+                *next = (*next).max(after);
             }
         }
         let mut replayed = BTreeMap::new();
@@ -78,9 +110,14 @@ impl MessageEnricher {
         self.sessions.insert(session.to_string(), SessionState {
             titles: replayed,
             last_ts: last.map(|m| m.timestamp),
-            parent: row.and_then(|r| r.parent.as_ref().map(|p| p.session.clone())),
+            parent: row.and_then(|r| r.parent.clone()),
+            parent_kind: row.and_then(|r| r.parent_kind),
+            // What an earlier read settled on: a marker naming another parent was passed over
+            // for it, and one naming the same changes nothing.
+            native_parent: row.is_some_and(|r| r.parent.is_some()),
             occurrences,
             untimed: Vec::new(),
+            previous: None,
         });
     }
 
@@ -96,11 +133,50 @@ impl MessageEnricher {
         if let Some(change) = m.title() {
             apply(&mut state.titles, change);
         }
+        if let Some(follows) = m.follows() {
+            let follows = SourceId::from(String::from(follows));
+            state.previous = match parse_synthetic(&follows) {
+                // A line keyed on its content: the reader cannot know which of identical lines it
+                // is, and names the first; the newest row of that content captured is the one
+                // (none: the line made no row, and there is nothing to follow).
+                Some((hash, _)) => state
+                    .occurrences
+                    .get(&hash)
+                    .and_then(|n| n.checked_sub(1))
+                    .map(|n| synthetic_id(hash, n)),
+                None => Some(follows),
+            };
+        }
         if let Some(parent) = m.parent_session().filter(|p| p != session) {
-            state.parent = Some(NativeSessionId::from(parent.to_string()));
+            state.parent = Some(HarnessSession {
+                harness: handle.harness,
+                session: NativeSessionId::from(parent.to_string()),
+            });
+            state.parent_kind = m.parent_kind();
+            state.native_parent = true;
+        }
+        // A session continued from another (`atuin threads resume --in`), maybe another harness's:
+        // its first line, which the harness wrote itself, names it. Unless the harness names a
+        // parent itself: a fork of a continuation (Claude Code `--fork-session`, Codex and
+        // opencode forks, Pi `/fork`) copies the marker with the rest, but forks the
+        // continuation, not the session the marker names. An opencode fork's marker
+        // (`atuin threads resume --fork`) stands for the link opencode can't write: it names the parent
+        // as a harness would, and a marker copied in after it doesn't replace it.
+        if !state.native_parent
+            && let Some((harness, parent, kind)) = continuation::linked_from_message(m)
+        {
+            let parent = HarnessSession {
+                harness: HarnessKind::from(&harness),
+                session: NativeSessionId::from(parent),
+            };
+            if parent != handle {
+                state.parent = Some(parent);
+                state.parent_kind = Some(kind);
+                state.native_parent = kind == ParentKind::Fork;
+            }
         }
 
-        let row = build(handle, session, m, state);
+        let row = build(handle, session, m, state, self.patches);
         let Some(ts) = state.last_ts else {
             state.untimed.extend(row);
             return Vec::new();
@@ -124,7 +200,7 @@ impl MessageEnricher {
         let Some(state) = self.sessions.get_mut(session.as_ref()) else {
             return Vec::new();
         };
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         let mut rows = std::mem::take(&mut state.untimed);
         for row in &mut rows {
             row.timestamp = now;
@@ -160,11 +236,16 @@ fn build(
     session: &SessionId,
     m: &AnyMessage,
     state: &mut SessionState,
+    patches: bool,
 ) -> Option<Message> {
     let content = m.content();
+    if !patches && !content.is_empty() && content.iter().all(|c| matches!(c, Content::Patch(_))) {
+        return None;
+    }
     let usage = m.usage();
     let stop_reason = m.stop_reason();
     let model = m.model();
+    let provider = m.provider();
     let cwd = m.cwd();
     let git_branch = m.git_branch();
     if m.id().is_none()
@@ -185,23 +266,43 @@ fn build(
             let hash = content_hash(session, m);
             let ordinal = state.occurrences.entry(hash).or_insert(0);
             let id = synthetic_id(hash, *ordinal);
-            *ordinal += 1;
+            *ordinal = ordinal.saturating_add(1);
             id
         }
     };
-    let harness = handle.harness;
+    // Codex and Grok Build lines name no parent: each row follows the row captured before it, so
+    // the rows of two hosts continuing one transcript part where they did (see
+    // `AiSessionDatabase::analyse`). An applied Codex patch row or a Grok title-change row hangs
+    // beside the chain rather than on it, so the conversational rows around it link the same
+    // regardless of when it arrived.
+    let patch_only = !content.is_empty() && content.iter().all(|c| matches!(c, Content::Patch(_)));
+    // A pushed message names its own parent, whatever the harness's transcripts do.
+    let pushed = matches!(m, AnyMessage::Pushed(_));
+    let chained = !pushed && matches!(handle.harness, HarnessKind::Codex | HarnessKind::Grok);
+    let beside_chain = !pushed
+        && ((handle.harness == HarnessKind::Codex && patch_only)
+            || (handle.harness == HarnessKind::Grok && m.parent_id().is_some()));
+    let parent_source_id = if beside_chain {
+        m.parent_id().map(|id| SourceId::from(String::from(id))).or_else(|| state.previous.clone())
+    } else if chained {
+        state.previous.replace(source_id.clone())
+    } else {
+        m.parent_id().map(|id| SourceId::from(String::from(id)))
+    };
     Some(
         Message::builder()
             .id(RecordId(atuin_common::utils::uuid_v7()))
             .session(handle)
             .source_id(source_id)
-            .parent(state.parent.clone().map(|session| HarnessSession { harness, session }))
-            .parent_source_id(m.parent_id().map(|id| SourceId::from(String::from(id))))
+            .parent(state.parent.clone())
+            .parent_kind(state.parent_kind)
+            .parent_source_id(parent_source_id)
             .turn_id(m.turn_id())
-            .timestamp(state.last_ts.unwrap_or(OffsetDateTime::UNIX_EPOCH))
+            .timestamp(state.last_ts.unwrap_or(Timestamp::UNIX_EPOCH))
             .role(m.role())
             .content(content)
             .model(model)
+            .provider(provider)
             .usage(usage)
             .stop_reason(stop_reason)
             .cwd(cwd)
@@ -221,49 +322,21 @@ fn apply(titles: &mut BTreeMap<TitleSource, String>, change: TitleChange) {
     };
 }
 
-/// A hash of everything a row takes from an id-less line, so lines that differ in any of it
-/// (two usage records written in one millisecond) never share an id.
-fn content_hash(session: &SessionId, m: &AnyMessage) -> u64 {
-    let canonical = serde_json::json!([
-        session.as_ref(),
-        m.timestamp().map(OffsetDateTime::unix_timestamp_nanos).map(|ns| ns.to_string()),
-        m.role(),
-        m.content(),
-        m.title(),
-        m.model(),
-        m.usage(),
-        m.stop_reason(),
-        m.cwd(),
-        m.git_branch(),
-        m.parent_id(),
-        m.parent_session(),
-        m.turn_id(),
-    ]);
-    xxhash_rust::xxh3::xxh3_64(canonical.to_string().as_bytes())
-}
-
-/// The first occurrence keeps the bare hash; the nth identical line after it is `-n`.
+/// A content-addressed source id (see [`synthetic::synthetic_id`]).
 fn synthetic_id(hash: u64, ordinal: u32) -> SourceId {
-    SourceId::from(match ordinal {
-        0 => format!("{SYNTHETIC}{hash:016x}"),
-        n => format!("{SYNTHETIC}{hash:016x}-{n}"),
-    })
+    SourceId::from(synthetic::synthetic_id(hash, ordinal))
 }
 
 fn parse_synthetic(id: &SourceId) -> Option<(u64, u32)> {
-    let rest = id.as_ref().strip_prefix(SYNTHETIC)?;
-    let (hash, ordinal) = match rest.split_once('-') {
-        Some((hash, n)) => (hash, n.parse().ok()?),
-        None => (rest, 0),
-    };
-    Some((u64::from_str_radix(hash, 16).ok()?, ordinal))
+    synthetic::parse_synthetic(id.as_ref())
 }
 
 /// What the capture pipeline carries from one line to the next, per native session id.
 ///
 /// Warm for any session whose lines have all streamed past this run. A session resumed past its
 /// start (the engine's checkpoints) is warmed from the sidecar first, via
-/// [`MessageEnricher::resume`], or titles and synthetic ids would silently break after a restart.
+/// [`MessageEnricher::resume`], or titles and synthetic ids would silently break after a restart;
+/// one read from its start keeps only its stored parent ([`MessageEnricher::begin`]).
 #[derive(Default)]
 struct SessionState {
     /// The newest title from each source. The highest-ranked is stamped onto each captured
@@ -271,15 +344,26 @@ struct SessionState {
     titles: BTreeMap<TitleSource, String>,
     /// Timestamp of the last line that had one. Lines without (Claude Code `ai-title` and
     /// friends) take it, so a replayed session is not stamped with capture time.
-    last_ts: Option<OffsetDateTime>,
-    /// Session this one was spawned from, when it has one (subagents, forks).
-    parent: Option<NativeSessionId>,
+    last_ts: Option<Timestamp>,
+    /// Session this one was spawned from, when it has one (subagents, forks), or continues
+    /// (maybe another harness's).
+    parent: Option<HarnessSession>,
+    /// How this session relates to [`Self::parent`], when the line naming it said: always
+    /// [`ParentKind::Continuation`] for a continuation's marker.
+    parent_kind: Option<ParentKind>,
+    /// Whether [`Self::parent`] is one the harness named (a fork's, a subagent's), which a
+    /// continuation's marker never replaces.
+    native_parent: bool,
     /// How many rows each content hash has produced, so identical id-less lines (the same
     /// prompt twice in one millisecond) get distinct, re-read-stable ids.
     occurrences: HashMap<u64, u32>,
     /// Rows from before the first timestamped line, waiting to take its timestamp: the session
     /// started no earlier, and capture time would make an old session look new.
     untimed: Vec<Message>,
+    /// The source id of the row captured last, which a Codex row names as its parent; what the
+    /// reader says a line [follows](HarnessMessage::follows) where capture has seen no row yet
+    /// (a read resumed past its checkpoint, a reverted thread's rollout).
+    previous: Option<SourceId>,
 }
 
 impl SessionState {
@@ -294,7 +378,7 @@ mod tests {
     use atuin_common::harnesstools::ccode::session::CcodeMessage;
     use atuin_common::harnesstools::codex::session::CodexMessage;
     use atuin_common::harnesstools::pi::session::PiMessage;
-    use atuin_common::harnesstools::session::{Content, Role};
+    use atuin_common::harnesstools::session::Role;
     use rstest::rstest;
 
     use super::*;
@@ -316,6 +400,29 @@ mod tests {
         let mut out: Vec<Message> = lines.iter().flat_map(|m| n.capture(session, m)).collect();
         out.extend(n.finish(session));
         out
+    }
+
+    /// Pushed messages keep the parents they name, under a harness whose transcripts capture
+    /// chains instead: two answers to one prompt are siblings, not one after the other.
+    #[rstest]
+    fn pushed_messages_keep_their_parents(
+        #[values(HarnessKind::Codex, HarnessKind::Grok, HarnessKind::Amp)] harness: HarnessKind,
+    ) {
+        let line = |id: &str, parent: Option<&str>| {
+            AnyMessage::Pushed(
+                serde_json::from_value(serde_json::json!({
+                    "v": 1, "id": id, "parent": parent, "role": "user",
+                    "time": "2026-11-03T10:00:00Z", "content": [{"type": "text", "text": id}]
+                }))
+                .unwrap(),
+            )
+        };
+        let lines = [line("m1", None), line("m2", Some("m1")), line("m3", Some("m1"))];
+        let parents: Vec<_> = rows(&mut MessageEnricher::new(harness), &session(), &lines)
+            .into_iter()
+            .map(|m| m.parent_source_id.map(String::from))
+            .collect();
+        assert_eq!(parents, [None, Some("m1".to_owned()), Some("m1".to_owned())]);
     }
 
     /// The row a one-line transcript produces.
@@ -366,6 +473,19 @@ mod tests {
         assert_eq!(parse_synthetic(&id), Some((0x00ab_cdef_0123_4567, ordinal)));
     }
 
+    /// A row keeps the provider its line names.
+    #[rstest]
+    fn rows_keep_their_provider(#[values(HarnessKind::Pi, HarnessKind::Omp)] harness: HarnessKind) {
+        let raw = serde_json::json!({
+            "type": "message", "id": "a1", "timestamp": "2026-10-16T18:39:48.190Z",
+            "message": {"role": "assistant", "content": "hi", "provider": "openai-codex",
+                "model": "gpt-5.6-luna"},
+        });
+        let line = AnyMessage::from(serde_json::from_value::<PiMessage>(raw).unwrap());
+        let msg = one(harness, &line).unwrap();
+        assert_eq!(msg.provider.as_deref(), Some("openai-codex"));
+    }
+
     #[rstest]
     fn enrich_stamps_handle_from_harness_kind() {
         let n = MessageEnricher::new(HarnessKind::Pi);
@@ -397,7 +517,7 @@ mod tests {
 
     #[rstest]
     fn title_lines_keep_a_row_stamped_with_the_given_timestamp() {
-        let ts = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let ts = Timestamp::from_second(1_700_000_000).unwrap();
         let m = ccode(&serde_json::json!({
             "type": "ai-title", "aiTitle": "Fix it", "timestamp": "2023-11-14T22:13:20Z",
         }));
@@ -422,7 +542,7 @@ mod tests {
         assert!(n.capture(&session(), &title("first")).is_empty(), "waits for a timestamp");
         let flushed = n.capture(&session(), &at("2020-01-01T00:00:00Z"));
         let later = n.capture(&session(), &title("second"));
-        let expected = OffsetDateTime::from_unix_timestamp(1_577_836_800).unwrap();
+        let expected = Timestamp::from_second(1_577_836_800).unwrap();
         assert_eq!(flushed.iter().map(|m| m.timestamp).collect::<Vec<_>>(), vec![
             expected, expected
         ]);
@@ -574,7 +694,7 @@ mod tests {
     #[rstest]
     fn a_resumed_capture_keeps_the_stored_titles_rank() {
         let mut n = MessageEnricher::new(HarnessKind::ClaudeCode);
-        let ts = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let ts = Timestamp::from_second(1_700_000_000).unwrap();
         let row = Session::builder()
             .handle(n.handle(&session()))
             .title(Some("Mine".to_owned()))
@@ -625,6 +745,7 @@ mod tests {
             msg.parent.map(|p| p.session),
             parent.map(|p| NativeSessionId::from(p.to_owned()))
         );
+        assert_eq!(msg.parent_kind, parent.map(|_| ParentKind::Subagent));
         assert_eq!(msg.turn_id.as_deref(), Some("msg_01"));
         assert_eq!(msg.role, Role::Assistant);
         assert_eq!(msg.content, vec![Content::Text("hi".into())]);
@@ -656,7 +777,7 @@ mod tests {
     #[rstest]
     fn resumed_state_carries_over_a_restart() {
         let mut n = MessageEnricher::new(HarnessKind::ClaudeCode);
-        let ts = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let ts = Timestamp::from_second(1_700_000_000).unwrap();
         let parent = HarnessSession {
             harness: HarnessKind::ClaudeCode,
             session: NativeSessionId::from("p".to_owned()),
@@ -693,6 +814,83 @@ mod tests {
         let again = rows(&mut n, &session(), &[untimed]);
         assert_eq!(again[0].source_id, synthetic_id(hash, 0));
         assert_eq!(again[0].parent, None);
+    }
+
+    /// A stored id that reads as content-keyed at the last ordinal there is (a native id made to
+    /// look like one: Claude Code takes any `uuid`) can't be counted past: it is passed over as
+    /// malformed, and capture goes on.
+    #[rstest]
+    fn a_stored_synthetic_id_at_the_last_ordinal_is_passed_over() {
+        let mut n = MessageEnricher::new(HarnessKind::ClaudeCode);
+        let untimed = ccode(&serde_json::json!({"type": "ai-title", "aiTitle": "Renamed"}));
+        let (hash, _) = parse_synthetic(&MessageEnricher::source_id(&session(), &untimed)).unwrap();
+        n.resume(&session(), None, &[], None, &[synthetic_id(hash, u32::MAX)]);
+
+        let rows = rows(&mut n, &session(), &[untimed.clone(), untimed]);
+        let ids: Vec<_> = rows.into_iter().map(|m| m.source_id).collect();
+        assert_eq!(ids, [synthetic_id(hash, 0), synthetic_id(hash, 1)]);
+    }
+
+    /// Codex lines name no parent: each row names the row captured before it, a content-keyed
+    /// one included, passing over lines capture keeps no row of.
+    #[rstest]
+    fn codex_rows_follow_the_row_captured_before() {
+        let at = "2026-09-24T03:00:00.000Z";
+        let lines = [
+            codex(&serde_json::json!({"timestamp": at, "type": "session_meta",
+                "payload": {"id": "s1", "cwd": "/work"}})),
+            codex(&serde_json::json!({"timestamp": at, "type": "turn_context",
+                "payload": {"cwd": "/work", "model": "gpt-5"}})),
+            codex(&serde_json::json!({"timestamp": at, "type": "event_msg",
+                "payload": {"type": "task_started"}})),
+            codex(&serde_json::json!({"timestamp": at, "type": "response_item",
+                "payload": {"type": "message", "id": "msg_1", "role": "user",
+                    "content": [{"type": "input_text", "text": "hi"}]}})),
+        ];
+        let rows = rows(&mut MessageEnricher::new(HarnessKind::Codex), &session(), &lines);
+        let ids: Vec<&str> = rows.iter().map(|r| r.source_id.as_ref()).collect();
+        assert_eq!(ids.len(), 3, "{ids:?}");
+        assert!(ids[1].starts_with(SYNTHETIC));
+        let parents: Vec<Option<&str>> =
+            rows.iter().map(|r| r.parent_source_id.as_ref().map(AsRef::as_ref)).collect();
+        assert_eq!(parents, [None, Some(ids[0]), Some(ids[1])]);
+    }
+
+    /// An applied Codex patch is a row of its own, hanging from the row before it beside the
+    /// line, which goes on from that row as it would without it; with patches not kept it makes
+    /// no row.
+    #[rstest]
+    #[case::kept(true)]
+    #[case::not_kept(false)]
+    fn a_codex_patch_row_is_chained_or_left_out(#[case] kept: bool) {
+        let at = "2026-09-24T03:00:00.000Z";
+        let lines = [
+            codex(&serde_json::json!({"timestamp": at, "type": "response_item",
+                "payload": {"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1",
+                    "name": "apply_patch", "input": "*** Begin Patch\n*** End Patch"}})),
+            codex(&serde_json::json!({"timestamp": at, "type": "event_msg",
+                "payload": {"type": "patch_apply_end", "call_id": "call_1", "stdout": "",
+                    "stderr": "", "success": true, "status": "completed",
+                    "changes": {"/w/a.rs": {"type": "add", "content": "a\n"}}}})),
+            codex(&serde_json::json!({"timestamp": at, "type": "response_item",
+                "payload": {"type": "custom_tool_call_output", "id": "ctco_1",
+                    "call_id": "call_1", "output": "Done"}})),
+        ];
+        let mut n = MessageEnricher::new(HarnessKind::Codex).keeping_patches(kept);
+        let rows = rows(&mut n, &session(), &lines);
+        let chain: Vec<(&str, Option<&str>)> = rows
+            .iter()
+            .map(|r| (r.source_id.as_ref(), r.parent_source_id.as_ref().map(AsRef::as_ref)))
+            .collect();
+        if kept {
+            assert_eq!(chain, [
+                ("ctc_1", None),
+                ("call_1#patch", Some("ctc_1")),
+                ("ctco_1", Some("ctc_1"))
+            ]);
+        } else {
+            assert_eq!(chain, [("ctc_1", None), ("ctco_1", Some("ctc_1"))]);
+        }
     }
 
     /// Codex has no turn id: a bookkeeping line must not make the accounting line that follows
@@ -761,6 +959,7 @@ mod tests {
 mod parser_contract {
     use atuin_common::harnesstools::ccode::session::CcodeMessage;
     use atuin_common::harnesstools::pi::session::PiMessage;
+    use atuin_common::harnesstools::session::Role;
     use rstest::rstest;
 
     use super::*;
@@ -869,5 +1068,461 @@ mod parser_contract {
             MessageEnricher::source_id(&s, &pi(&before)),
             MessageEnricher::source_id(&s, &pi(&after))
         );
+    }
+
+    // ---- Continuations (`atuin threads resume --in`) ----
+
+    const ORIGINAL: &str = "019a0d14-f276-77d3-b955-89d5b0151306";
+
+    fn marker() -> String {
+        use atuin_common::harnesstools::AnyHarness;
+        continuation::marker_text(
+            AnyHarness::from_name("codex").unwrap(),
+            ORIGINAL,
+            Some("019a0d14f27677d3b95589d5b0151306"),
+        )
+    }
+
+    /// The marker line each target's writer puts first (see `harnesstools::continuation`), then
+    /// a prompt. opencode's (a `synthetic` part) is read back the same way by atuin-common's
+    /// round-trip tests.
+    fn continued(harness: HarnessKind, prompt: &str) -> Vec<AnyMessage> {
+        let marker = marker();
+        match harness {
+            HarnessKind::ClaudeCode => vec![
+                ccode(&serde_json::json!({"type": "user", "uuid": "u0", "parentUuid": null,
+                    "sessionId": "new", "isMeta": true, "timestamp": "2026-09-27T10:00:00Z",
+                    "message": {"role": "user", "content": marker}})),
+                ccode(&serde_json::json!({"type": "user", "uuid": "u1", "parentUuid": "u0",
+                    "sessionId": "new", "timestamp": "2026-09-27T10:00:01Z",
+                    "message": {"role": "user", "content": prompt}})),
+            ],
+            HarnessKind::Pi => vec![
+                pi(&serde_json::json!({"type": "session", "version": 3, "id": "new",
+                    "timestamp": "2026-09-27T10:00:00Z", "cwd": "/w"})),
+                // pi's marker is the first block of the first prompt.
+                pi(&serde_json::json!({"type": "message", "id": "a1", "parentId": null,
+                    "timestamp": "2026-09-27T10:00:01Z",
+                    "message": {"role": "user", "content": [
+                        {"type": "text", "text": marker}, {"type": "text", "text": prompt}]}})),
+                pi(&serde_json::json!({"type": "message", "id": "a2", "parentId": "a1",
+                    "timestamp": "2026-09-27T10:00:02Z",
+                    "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}})),
+            ],
+            _ => unreachable!("no other harness in these tests"),
+        }
+    }
+
+    /// A continuation's rows name the session it continues as their parent, of the harness it
+    /// was recorded in, and say they continue it; a marker the user typed is only text.
+    #[rstest]
+    #[case::claude(HarnessKind::ClaudeCode)]
+    #[case::pi(HarnessKind::Pi)]
+    fn a_continuation_names_the_session_it_continues(#[case] harness: HarnessKind) {
+        let new = SessionId::from("new".to_owned());
+        let mut n = MessageEnricher::new(harness);
+        let rows: Vec<Message> =
+            continued(harness, "go on").iter().flat_map(|m| n.capture(&new, m)).collect();
+        let parent = HarnessSession {
+            harness: HarnessKind::Codex,
+            session: NativeSessionId::from(ORIGINAL.to_owned()),
+        };
+        let prompt = rows.last().unwrap();
+        assert_eq!(prompt.role, Role::User);
+        assert_eq!(prompt.parent, Some(parent));
+        assert_eq!(prompt.parent_kind, Some(ParentKind::Continuation));
+
+        let mut n = MessageEnricher::new(harness);
+        let typed: Vec<Message> = continued(harness, &marker())
+            .iter()
+            .skip(harness_skip(harness))
+            .flat_map(|m| n.capture(&new, m))
+            .collect();
+        assert!(typed.iter().all(|m| m.parent.is_none()), "{typed:?}");
+    }
+
+    /// A fork of a continuation copies its marker along with the rest. The harness names the
+    /// continuation it forked as its parent, and that parent stands: the fork is not a
+    /// continuation of the session the marker names.
+    #[rstest]
+    #[case::claude(HarnessKind::ClaudeCode)]
+    #[case::codex(HarnessKind::Codex)]
+    #[case::pi(HarnessKind::Pi)]
+    fn a_fork_of_a_continuation_keeps_its_own_parent(#[case] harness: HarnessKind) {
+        const CONTINUATION: &str = "0199cccc-0000-7000-8000-000000000003";
+        fn codex(raw: &serde_json::Value) -> AnyMessage {
+            use atuin_common::harnesstools::codex::session::CodexMessage;
+            AnyMessage::Codex(serde_json::from_str::<CodexMessage>(&raw.to_string()).unwrap())
+        }
+        let marker = marker();
+        let lines = match harness {
+            // Every copied line names the session it was forked from.
+            HarnessKind::ClaudeCode => {
+                let forked = serde_json::json!({"sessionId": CONTINUATION, "messageUuid": "u0"});
+                vec![
+                    ccode(&serde_json::json!({"type": "user", "uuid": "u0", "parentUuid": null,
+                        "sessionId": "fork", "isMeta": true, "timestamp": "2026-09-27T10:00:00Z",
+                        "forkedFrom": forked, "message": {"role": "user", "content": marker}})),
+                    ccode(&serde_json::json!({"type": "user", "uuid": "u1", "parentUuid": "u0",
+                        "sessionId": "fork", "timestamp": "2026-09-27T10:00:01Z",
+                        "forkedFrom": forked, "message": {"role": "user", "content": "go on"}})),
+                ]
+            }
+            HarnessKind::Codex => vec![
+                codex(&serde_json::json!({"type": "session_meta",
+                    "timestamp": "2026-09-27T10:00:00Z",
+                    "payload": {"id": "fork", "forked_from_id": CONTINUATION}})),
+                codex(&serde_json::json!({"type": "response_item",
+                    "timestamp": "2026-09-27T10:00:00Z",
+                    "payload": {"type": "message", "role": "developer",
+                        "content": [{"type": "input_text", "text": marker}]}})),
+                codex(&serde_json::json!({"type": "response_item",
+                    "timestamp": "2026-09-27T10:00:01Z",
+                    "payload": {"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": "go on"}]}})),
+            ],
+            HarnessKind::Pi => vec![
+                pi(&serde_json::json!({"type": "session", "version": 3, "id": "fork",
+                    "timestamp": "2026-09-27T10:00:00Z", "cwd": "/w",
+                    "parentSession": format!(
+                        "/home/u/.pi/agent/sessions/--w--/2026-09-27T09-00-00-000Z_{CONTINUATION}.jsonl")})),
+                pi(&serde_json::json!({"type": "message", "id": "a1", "parentId": null,
+                    "timestamp": "2026-09-27T10:00:01Z",
+                    "message": {"role": "user", "content": [
+                        {"type": "text", "text": marker}, {"type": "text", "text": "go on"}]}})),
+            ],
+            _ => unreachable!("no other harness in these tests"),
+        };
+        let fork = SessionId::from("fork".to_owned());
+        let mut n = MessageEnricher::new(harness);
+        let rows: Vec<Message> = lines.iter().flat_map(|m| n.capture(&fork, m)).collect();
+        let parent = HarnessSession {
+            harness,
+            session: NativeSessionId::from(CONTINUATION.to_owned()),
+        };
+        assert!(!rows.is_empty());
+        for row in &rows {
+            assert_eq!(row.parent.as_ref(), Some(&parent), "{row:?}");
+            assert_eq!(row.parent_kind, Some(ParentKind::Fork), "{row:?}");
+        }
+    }
+
+    /// An opencode fork (`atuin threads resume --fork`) names its original in a fork marker, in text
+    /// opencode wrote itself (here a Claude Code `isMeta` line, read the same way): its rows are a
+    /// fork of the original, and a continuation's marker copied in after it doesn't move them.
+    #[rstest]
+    fn a_fork_marker_names_the_original_as_a_harness_would() {
+        use atuin_common::harnesstools::AnyHarness;
+        let opencode = AnyHarness::from_name("opencode").unwrap();
+        let forked = continuation::fork_marker_text(opencode, "ses_original", Some("01a0"));
+        let line = |uuid: &str, meta: bool, text: &str| {
+            ccode(&serde_json::json!({"type": "user", "uuid": uuid, "parentUuid": null,
+                "sessionId": "fork", "isMeta": meta, "timestamp": "2026-09-27T10:00:00Z",
+                "message": {"role": "user", "content": text}}))
+        };
+        let lines =
+            [line("u0", true, &forked), line("u1", true, &marker()), line("u2", false, "go")];
+        let fork = SessionId::from("fork".to_owned());
+        let mut n = MessageEnricher::new(HarnessKind::ClaudeCode);
+        let rows: Vec<Message> = lines.iter().flat_map(|m| n.capture(&fork, m)).collect();
+        let parent = HarnessSession {
+            harness: HarnessKind::Opencode,
+            session: NativeSessionId::from("ses_original".to_owned()),
+        };
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            assert_eq!(row.parent.as_ref(), Some(&parent), "{row:?}");
+            assert_eq!(row.parent_kind, Some(ParentKind::Fork), "{row:?}");
+        }
+    }
+
+    /// A pi fork as a restore without its link writes it: a header naming no parent, then the
+    /// first prompt it copied, opening with the marker of the continuation it was forked from.
+    /// With `parent_session`, the header names that session's file as pi's `/fork` does.
+    fn restored_pi_fork(parent_session: Option<&str>) -> Vec<AnyMessage> {
+        let mut header = serde_json::json!({"type": "session", "version": 3, "id": "fork",
+            "timestamp": "2026-09-27T10:00:00Z", "cwd": "/w"});
+        if let Some(parent) = parent_session {
+            header["parentSession"] = serde_json::json!(format!(
+                "/home/u/.pi/agent/sessions/--w--/2026-09-27T09-00-00-000Z_{parent}.jsonl"
+            ));
+        }
+        vec![
+            pi(&header),
+            pi(&serde_json::json!({"type": "message", "id": "a1", "parentId": null,
+                "timestamp": "2026-09-27T10:00:01Z",
+                "message": {"role": "user", "content": [
+                    {"type": "text", "text": marker()}, {"type": "text", "text": "go on"}]}})),
+        ]
+    }
+
+    /// A transcript read from its start keeps the parent stored for its session, as one the
+    /// harness named: the marker its first prompt carries doesn't replace it, so a fork restored
+    /// from sync stays the fork it was, and a continuation read again stays one. A parent the
+    /// lines name replaces it. With no stored row, or one naming no parent (a continuation's first
+    /// read), the marker links the session.
+    #[rstest]
+    #[case::restored_fork(Some(("0199cccc", ParentKind::Fork)), None, Some(("0199cccc", ParentKind::Fork)))]
+    #[case::continuation_read_again(
+        Some((ORIGINAL, ParentKind::Continuation)),
+        None,
+        Some((ORIGINAL, ParentKind::Continuation)),
+    )]
+    #[case::no_stored_row(None, None, Some((ORIGINAL, ParentKind::Continuation)))]
+    #[case::stored_without_a_parent(Some(("", ParentKind::Fork)), None, Some((ORIGINAL, ParentKind::Continuation)))]
+    #[case::the_lines_name_another(
+        Some(("0199cccc", ParentKind::Fork)),
+        Some("0199dddd"),
+        Some(("0199dddd", ParentKind::Fork)),
+    )]
+    fn a_read_from_the_start_keeps_the_stored_parent(
+        #[case] stored: Option<(&str, ParentKind)>,
+        #[case] named: Option<&str>,
+        #[case] want: Option<(&str, ParentKind)>,
+    ) {
+        let fork = SessionId::from("fork".to_owned());
+        let mut n = MessageEnricher::new(HarnessKind::Pi);
+        let ts = Timestamp::from_second(1_700_000_000).unwrap();
+        let harness_of = |id: &str| {
+            if id == ORIGINAL {
+                HarnessKind::Codex
+            } else {
+                HarnessKind::Pi
+            }
+        };
+        let row = stored.map(|(parent, kind)| {
+            Session::builder()
+                .handle(n.handle(&fork))
+                .parent((!parent.is_empty()).then(|| HarnessSession {
+                    harness: harness_of(parent),
+                    session: NativeSessionId::from(parent.to_owned()),
+                }))
+                .parent_kind((!parent.is_empty()).then_some(kind))
+                .started_at(ts)
+                .updated_at(ts)
+                .usage(atuin_common::harnesstools::session::Usage::default())
+                .build()
+        });
+        n.begin(&fork, row.as_ref());
+
+        let rows: Vec<Message> =
+            restored_pi_fork(named).iter().flat_map(|m| n.capture(&fork, m)).collect();
+        let prompt = rows.last().unwrap();
+        assert_eq!(prompt.role, Role::User);
+        let want = want.map(|(parent, kind)| {
+            let parent = HarnessSession {
+                harness: harness_of(parent),
+                session: NativeSessionId::from(parent.to_owned()),
+            };
+            (parent, kind)
+        });
+        assert_eq!(prompt.parent.clone().zip(prompt.parent_kind), want);
+    }
+
+    /// How many lines lead up to the marker (Pi's header).
+    fn harness_skip(harness: HarnessKind) -> usize {
+        match harness {
+            HarnessKind::Pi => 2,
+            _ => 1,
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn grok_rows_chain_across_checkpoint_and_hang_titles_beside_chain() {
+        use std::num::NonZeroUsize;
+
+        use atuin_common::harnesstools::grok::session::GrokSession;
+        use atuin_common::harnesstools::session::Session as _;
+        use atuin_common::path::PathBufExt as _;
+        use atuin_common::sync::BlockingPool;
+        use futures::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sid = "01a18221-a7b8-75e0-b6ef-b2a5cc95d2c9";
+        let sdir = dir.path().join("%2Fwork").joined(sid);
+        std::fs::create_dir_all(&sdir).unwrap();
+
+        let summary_path = sdir.join("summary.json");
+        std::fs::write(
+            &summary_path,
+            serde_json::json!({
+                "info": {"id": sid, "cwd": "/work"},
+                "generated_title": "Initial title",
+                "created_at": "2026-10-28T10:00:00Z",
+                "updated_at": "2026-10-28T10:00:05Z",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let path = sdir.join("chat_history.jsonl");
+        let turn1 = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({"type": "system", "content": "You are Grok."}),
+            serde_json::json!({"type": "user", "content": [{"type": "text", "text": "<user_query>\nhi\n</user_query>"}], "prompt_index": 0}),
+            serde_json::json!({"type": "assistant", "content": "hello"}),
+        );
+        std::fs::write(&path, &turn1).unwrap();
+
+        let pool = BlockingPool::new(NonZeroUsize::MIN);
+        let session_id = SessionId::from(sid.to_owned());
+        let gs = GrokSession::open(session_id.clone(), path.clone(), pool);
+        let batch1: Vec<_> = gs.clone().messages_from(None).try_collect().await.unwrap();
+        let checkpoint = batch1.last().unwrap().0;
+
+        let mut enricher = MessageEnricher::new(HarnessKind::Grok);
+        let rows1: Vec<Message> = batch1
+            .into_iter()
+            .flat_map(|(_, m)| enricher.capture(&session_id, &AnyMessage::Grok(m)))
+            .collect();
+        // meta + title + user + assistant = 4 rows; system prompt produces no row.
+        assert_eq!(rows1.len(), 4);
+        assert_eq!(rows1[0].source_id.as_ref(), format!("atuin-meta-{sid}"));
+        assert_eq!(rows1[0].parent_source_id, None);
+        assert!(rows1[1].source_id.as_ref().starts_with("atuin-title-"));
+        assert_eq!(rows1[1].parent_source_id, Some(rows1[0].source_id.clone()));
+        assert_eq!(rows1[2].parent_source_id, Some(rows1[0].source_id.clone()));
+        assert_eq!(rows1[3].parent_source_id, Some(rows1[2].source_id.clone()));
+
+        // Simulate daemon restart + checkpointed resume onto a second turn.
+        let turn2 = format!(
+            "{turn1}{}\n",
+            serde_json::json!({"type": "user", "content": [{"type": "text", "text": "<user_query>\nnext\n</user_query>"}], "prompt_index": 1}),
+        );
+        std::fs::write(&path, turn2).unwrap();
+
+        let batch2: Vec<_> = gs.messages_from(Some(checkpoint)).try_collect().await.unwrap();
+        let mut resumed_enricher = MessageEnricher::new(HarnessKind::Grok);
+        resumed_enricher.resume(&session_id, None, &[], rows1.last(), &[]);
+        let rows2: Vec<Message> = batch2
+            .into_iter()
+            .flat_map(|(_, m)| resumed_enricher.capture(&session_id, &AnyMessage::Grok(m)))
+            .collect();
+        // Checkpointed restart re-emits the current title idempotently (hanging off session meta)
+        // and chains the new user prompt directly onto `rows1[3]`.
+        assert_eq!(rows2.len(), 2);
+        assert_eq!(rows2[0].source_id, rows1[1].source_id);
+        assert_eq!(rows2[0].parent_source_id, Some(rows1[0].source_id.clone()));
+        assert_eq!(rows2[1].parent_source_id, Some(rows1[3].source_id.clone()));
+    }
+
+    /// A session compacted while capture was stopped goes on from where its conversation was,
+    /// not from its first line, which the compaction's `<user_info>` repeats the same day.
+    #[rstest]
+    #[tokio::test]
+    async fn grok_rows_go_on_from_a_compaction_made_while_capture_was_stopped() {
+        use std::num::NonZeroUsize;
+
+        use atuin_common::harnesstools::grok::session::GrokSession;
+        use atuin_common::harnesstools::session::Session as _;
+        use atuin_common::path::PathBufExt as _;
+        use atuin_common::sync::BlockingPool;
+        use futures::TryStreamExt;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sid = "01a18221-a7b8-75e0-b6ef-b2a5cc95d2c9";
+        let sdir = dir.path().join("%2Fwork").joined(sid);
+        std::fs::create_dir_all(sdir.join("compaction_requests")).unwrap();
+        std::fs::write(
+            sdir.join("summary.json"),
+            json!({"info": {"id": sid, "cwd": "/work"}, "created_at": "2026-10-28T10:00:00Z"})
+                .to_string(),
+        )
+        .unwrap();
+        let info = "<user_info>\nWorkspace Path: /work\n</user_info>";
+        let user =
+            |text: &str| json!({"type": "user", "content": [{"type": "text", "text": text}]});
+        let before = [
+            json!({"type": "system", "content": "You are Grok."}),
+            user(info),
+            json!({"type": "user", "content": [{"type": "text", "text": "<user_query>\nhi\n</user_query>"}], "prompt_index": 0}),
+            json!({"type": "assistant", "content": "hello"}),
+        ];
+        let lines = |lines: &[serde_json::Value]| -> String {
+            lines.iter().map(|l| format!("{l}\n")).collect()
+        };
+        let path = sdir.join("chat_history.jsonl");
+        std::fs::write(&path, lines(&before)).unwrap();
+
+        let pool = BlockingPool::new(NonZeroUsize::MIN);
+        let session_id = SessionId::from(sid.to_owned());
+        let gs = GrokSession::open(session_id.clone(), path.clone(), pool);
+        let batch1: Vec<_> = gs.clone().messages_from(None).try_collect().await.unwrap();
+        let checkpoint = batch1.last().unwrap().0;
+        let mut enricher = MessageEnricher::new(HarnessKind::Grok);
+        let rows1: Vec<Message> = batch1
+            .into_iter()
+            .flat_map(|(_, m)| enricher.capture(&session_id, &AnyMessage::Grok(m)))
+            .collect();
+
+        // `/compact`: the transcript is replaced, and what it held kept in the request.
+        let mut request = before.to_vec();
+        request.push(user("Your task is to produce a faithful, concise summary"));
+        std::fs::write(
+            sdir.join("compaction_requests").joined("r1.json"),
+            json!({"created_at": "2026-10-28T10:05:00Z", "chat_history": request}).to_string(),
+        )
+        .unwrap();
+        let meta = |text: &str| {
+            let mut line = user(text);
+            line["synthetic_reason"] = json!("compaction_meta");
+            line
+        };
+        let after = [
+            json!({"type": "system", "content": "You are Grok."}),
+            meta(info),
+            json!({"type": "user", "content": [{"type": "text", "text": "<user_query>\nhi\n</user_query>"}]}),
+            meta("This session is being continued from a previous conversation."),
+            json!({"type": "user", "content": [{"type": "text", "text": "<user_query>\nnext\n</user_query>"}], "prompt_index": 1}),
+        ];
+        std::fs::write(&path, lines(&after)).unwrap();
+
+        let batch2: Vec<_> =
+            gs.clone().messages_from(Some(checkpoint)).try_collect().await.unwrap();
+        let mut resumed = MessageEnricher::new(HarnessKind::Grok);
+        resumed.resume(&session_id, None, &[], rows1.last(), &[]);
+        let stored: std::collections::HashSet<_> =
+            rows1.iter().map(|r| r.source_id.clone()).collect();
+        let new: Vec<Message> = batch2
+            .into_iter()
+            .flat_map(|(_, m)| resumed.capture(&session_id, &AnyMessage::Grok(m)))
+            .filter(|r| !stored.contains(&r.source_id))
+            .collect();
+        // The repeated prompt, the summary and the next prompt, in a line from the reply.
+        assert_eq!(new.len(), 3, "{new:#?}");
+        assert_eq!(new[0].parent_source_id, Some(rows1.last().unwrap().source_id.clone()));
+        assert_eq!(new[1].parent_source_id, Some(new[0].source_id.clone()));
+        assert_eq!(new[2].parent_source_id, Some(new[1].source_id.clone()));
+
+        // Compacted again before another prompt: the same `<user_info>` and prompt are repeated,
+        // and the second summary goes on from the first's line, not from the prompt before it.
+        let after_first = &after[..4];
+        std::fs::write(&path, lines(after_first)).unwrap();
+        // Captured from where it was, which the file no longer has.
+        let second_checkpoint = atuin_common::harnesstools::session::Checkpoint::new(1, b"");
+        let mut request = after_first.to_vec();
+        request.push(user("Your task is to produce a faithful, concise summary"));
+        std::fs::write(
+            sdir.join("compaction_requests").joined("r2.json"),
+            json!({"created_at": "2026-10-28T10:10:00Z", "chat_history": request}).to_string(),
+        )
+        .unwrap();
+        let mut again = after_first.to_vec();
+        again[3] = meta("This session is being continued, a second time.");
+        std::fs::write(&path, lines(&again)).unwrap();
+        let batch3: Vec<_> = gs.messages_from(Some(second_checkpoint)).try_collect().await.unwrap();
+        let mut third = MessageEnricher::new(HarnessKind::Grok);
+        third.resume(&session_id, None, &[], Some(&new[1]), &[]);
+        let stored: std::collections::HashSet<_> =
+            rows1.iter().chain(&new).map(|r| r.source_id.clone()).collect();
+        let newer: Vec<Message> = batch3
+            .into_iter()
+            .flat_map(|(_, m)| third.capture(&session_id, &AnyMessage::Grok(m)))
+            .filter(|r| !stored.contains(&r.source_id))
+            .collect();
+        assert_eq!(newer.len(), 1, "{newer:#?}");
+        assert_eq!(newer[0].parent_source_id, Some(new[1].source_id.clone()));
     }
 }
