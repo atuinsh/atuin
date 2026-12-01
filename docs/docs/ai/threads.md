@@ -15,7 +15,8 @@ off, and `atuin setup --only --no-threads` turns it off again.
 
 With `enabled = true` under `[threads]`, the Atuin daemon records the
 sessions of your AI coding agents (Claude Code, Codex, Copilot, Grok Build,
-Hermes Agent, Kiro, Mistral Vibe, opencode, Pi, Amp and Antigravity) as threads into the encrypted record
+Hermes Agent, Kiro, Mistral Vibe, opencode, Pi, Amp, Antigravity and Factory
+Droid) as threads into the encrypted record
 store, and syncs them like your history.
 `atuin threads` lists, shows, searches and follows them.
 
@@ -184,6 +185,19 @@ behind, or gone another way, forks.
 agy's store isn't documented, and Atuin writes it as agy 1.5 does. If a later
 agy can't open a conversation Atuin wrote, `agy --conversation` starts a new
 one instead, and the thread is still in Atuin.
+
+### Factory Droid
+
+Atuin reads the sessions of Factory's CLI, `droid`, from
+`~/.factory/sessions/<project>/<id>.jsonl`. The first line of each transcript
+names the session's title and directory. A compaction's summary is captured
+beside the conversation, which goes on from the message before it. Droid's
+`<id>.settings.json` beside the transcript isn't read.
+
+`atuin resume` reopens a session with `droid --resume <id>`, from the directory
+it worked in. Atuin doesn't write Droid's transcripts yet, so a Droid session
+can't be restored from another machine, forked, or continued from another
+agent. A copy here that is behind is resumed as it is.
 
 ## What's captured
 
@@ -489,7 +503,8 @@ Atuin never merges branches, and never writes to a session its agent has open.
 Claude Code, Copilot, and Codex where it keeps session locks, say which session
 they have open. Kiro says while a turn runs (its header's status), and so
 does Hermes Agent (a turn's lease in its database). Antigravity holds a lock on
-`presence/<id>.lock` while a conversation is open. Grok Build,
+`presence/<id>.lock` while a conversation is open. Droid leaves no such mark,
+so Atuin treats each Droid session as possibly open. Grok Build,
 opencode, Pi, Kiro between turns and other Codex installs don't, so Atuin treats a
 session as possibly open, and doesn't catch it up, while one of that agent's
 processes works in the session's directory or below it: the directory this
@@ -575,8 +590,8 @@ mouse = true
 
 To resume an agent's sessions with a command of your own in place of the
 built-in one, give a template per agent under `[threads.resume]` (`claude`,
-`codex`, `copilot`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp`, `amp` or
-`antigravity`). It runs after `cd -- <cwd> &&`, with these
+`codex`, `copilot`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp`, `amp`,
+`antigravity` or `droid`). It runs after `cd -- <cwd> &&`, with these
 substituted:
 
 - `{id}`: the agent's own id for the session;

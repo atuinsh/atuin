@@ -33,6 +33,8 @@ const PATH_KEYS: &[&str] = &[
     "AbsolutePath",
     "DirectoryPath",
     "SearchPath",
+    "directory_path",
+    "folder",
     "notebook_path",
     "filename",
     "file",
@@ -66,7 +68,7 @@ impl Access {
         let lower = name.to_ascii_lowercase();
         let tool = lower.rsplit("__").next().unwrap_or(&lower);
         let mut access = Self::default();
-        if tool == "apply_patch" {
+        if matches!(tool, "apply_patch" | "applypatch") {
             let patch = match input {
                 Value::String(text) => object(input)
                     .and_then(|o| o.get("input").and_then(Value::as_str).map(str::to_owned))
@@ -97,6 +99,7 @@ impl Access {
                 | "run_command"
                 | "execute_bash"
                 | "execute_pwsh"
+                | "execute"
                 | "terminal"
         ) {
             let command = match ["command", "cmd", "CommandLine"].iter().find_map(|k| input.get(*k))
@@ -275,6 +278,10 @@ mod tests {
     #[case::antigravity_read("read_file", json!({"Path": "/work/.pgpass"}), reads(&["/work/.pgpass"]))]
     #[case::antigravity_write("write_file", json!({"Path": "/work/.env", "Content": "A=1"}), writes(&["/work/.env"]))]
     #[case::antigravity_edit("edit_file", json!({"Path": "/work/.env", "Target": "A=1", "Replacement": "A=2"}), writes(&["/work/.env"]))]
+    #[case::droid_shell("Execute", json!({"command": "cat .pgpass", "riskLevel": "low"}), shell("cat .pgpass", None))]
+    #[case::droid_ls("LS", json!({"directory_path": "/work"}), reads(&["/work"]))]
+    #[case::droid_glob("Glob", json!({"folder": "/work", "patterns": ["*.env"]}), reads(&["/work"]))]
+    #[case::droid_patch("ApplyPatch", json!({"input": "*** Begin Patch\n*** Update File: .env\n@@\n-A=1\n+A=2\n*** End Patch"}), writes(&[".env"]))]
     #[case::opencode_read("read", json!({"filePath": "/w/.env"}), reads(&["/w/.env"]))]
     #[case::grep("Grep", json!({"pattern": "x", "path": "/w"}), reads(&["/w"]))]
     #[case::claude_write("Write", json!({"file_path": "/w/.env", "content": "A=1"}), writes(&["/w/.env"]))]

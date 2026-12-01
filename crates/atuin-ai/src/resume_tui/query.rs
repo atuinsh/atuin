@@ -67,12 +67,13 @@ pub fn parse_harness(s: &str) -> Option<HarnessKind> {
         "hermes" | "hermes-agent" | "he" => Some(HarnessKind::Hermes),
         "vibe" | "mistral-vibe" | "vi" => Some(HarnessKind::Vibe),
         "antigravity" | "agy" | "ag" => Some(HarnessKind::Antigravity),
+        "droid" | "factory-droid" | "dr" => Some(HarnessKind::Droid),
         _ => None,
     }
 }
 
 /// The harnesses ctrl-t cycles through, after "all".
-const HARNESS_CYCLE: [HarnessKind; 12] = [
+const HARNESS_CYCLE: [HarnessKind; 13] = [
     HarnessKind::ClaudeCode,
     HarnessKind::Codex,
     HarnessKind::Opencode,
@@ -85,6 +86,7 @@ const HARNESS_CYCLE: [HarnessKind; 12] = [
     HarnessKind::Hermes,
     HarnessKind::Vibe,
     HarnessKind::Antigravity,
+    HarnessKind::Droid,
 ];
 
 /// Whitespace-separated words with their byte ranges.
@@ -339,9 +341,10 @@ mod tests {
     #[case("agent:kiro", "agent:hermes")]
     #[case("agent:hermes", "agent:vibe")]
     #[case("agent:vibe", "agent:antigravity")]
-    #[case("agent:antigravity", "")]
-    #[case("a agent:antigravity b", "a b")]
-    #[case("flaky agent:antigravity", "flaky")]
+    #[case("agent:antigravity", "agent:droid")]
+    #[case("agent:droid", "")]
+    #[case("a agent:droid b", "a b")]
+    #[case("flaky agent:droid", "flaky")]
     #[case("agent:codex,pi x", "agent:claude-code x")]
     #[case("agent:vim", "agent:claude-code")]
     #[case("a:claude flaky", "agent:codex flaky")]
@@ -352,7 +355,8 @@ mod tests {
     #[case("a:ki", "agent:hermes")]
     #[case("a:he", "agent:vibe")]
     #[case("a:vi", "agent:antigravity")]
-    #[case("a:ag", "")]
+    #[case("a:ag", "agent:droid")]
+    #[case("a:dr", "")]
     #[case("a:", "agent:claude-code")]
     #[case("h:codex", "h:codex agent:claude-code")]
     fn alt_a_cycles_the_harness_token(#[case] input: &str, #[case] want: &str) {

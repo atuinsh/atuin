@@ -490,6 +490,7 @@ impl Rows<'_> {
             | AnyHarness::ClaudeCode(_)
             | AnyHarness::Pi(_)
             | AnyHarness::Copilot(_)
+            | AnyHarness::Droid(_)
             | AnyHarness::Grok(_)
             | AnyHarness::Hermes(_)
             | AnyHarness::Vibe(_) => {
@@ -838,6 +839,7 @@ impl Ids {
             | AnyHarness::Antigravity(_)
             | AnyHarness::ClaudeCode(_)
             | AnyHarness::Copilot(_)
+            | AnyHarness::Droid(_)
             | AnyHarness::Vibe(_) => Uuid::new_v4().to_string(),
             AnyHarness::Kiro(_) => format!("sess_{}", Uuid::new_v4()),
             AnyHarness::Codex(_) | AnyHarness::Grok(_) | AnyHarness::Pi(_) => {
@@ -863,6 +865,7 @@ impl Ids {
                 | AnyHarness::Antigravity(_)
                 | AnyHarness::ClaudeCode(_)
                 | AnyHarness::Copilot(_)
+                | AnyHarness::Droid(_)
                 | AnyHarness::Grok(_)
                 | AnyHarness::Kiro(_)
                 | AnyHarness::Vibe(_) => Uuid::new_v4().to_string(),

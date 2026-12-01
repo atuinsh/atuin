@@ -561,6 +561,7 @@ use crate::harnesstools::antigravity::session::AntigravityMessage;
 use crate::harnesstools::ccode::session::CcodeMessage;
 use crate::harnesstools::codex::session::CodexMessage;
 use crate::harnesstools::copilot::session::CopilotMessage;
+use crate::harnesstools::droid::session::DroidMessage;
 use crate::harnesstools::grok::session::GrokMessage;
 use crate::harnesstools::hermes::session::HermesMessage;
 use crate::harnesstools::kiro::session::KiroMessage;
@@ -578,6 +579,7 @@ pub enum AnyMessage {
     Grok(GrokMessage),
     Hermes(HermesMessage),
     Antigravity(AntigravityMessage),
+    Droid(DroidMessage),
     Kiro(KiroMessage),
     Opencode(OpencodeMessage),
     Pi(PiMessage),

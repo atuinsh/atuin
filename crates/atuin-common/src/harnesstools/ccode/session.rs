@@ -854,7 +854,7 @@ impl CcodeMessage {
             })
     }
 
-    fn block(value: &serde_json::Value) -> Content {
+    pub(crate) fn block(value: &serde_json::Value) -> Content {
         match value["type"].as_str() {
             Some("text") => Content::Text(value["text"].as_str().unwrap_or_default().to_owned()),
             Some("thinking" | "redacted_thinking") => Content::ReasoningSummary { tokens: None },

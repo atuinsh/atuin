@@ -12,6 +12,7 @@ pub mod cli;
 pub mod codex;
 pub mod continuation;
 pub mod copilot;
+pub mod droid;
 pub mod fork;
 pub mod grok;
 pub mod hermes;
@@ -33,6 +34,7 @@ use antigravity::Antigravity;
 use ccode::Ccode;
 use codex::Codex;
 use copilot::Copilot;
+use droid::Droid;
 use grok::Grok;
 use hermes::Hermes;
 use kiro::Kiro;
@@ -168,6 +170,7 @@ pub enum AnyHarness {
     Grok(Grok),
     Hermes(Hermes),
     Antigravity(Antigravity),
+    Droid(Droid),
     Kiro(Kiro),
     Opencode(Opencode),
     Pi(Pi),
@@ -282,6 +285,7 @@ impl AnyHarness {
             Self::Grok(Grok),
             Self::Hermes(Hermes),
             Self::Antigravity(Antigravity),
+            Self::Droid(Droid),
             Self::Kiro(Kiro),
             Self::Opencode(Opencode),
             Self::Pi(Pi::PI),

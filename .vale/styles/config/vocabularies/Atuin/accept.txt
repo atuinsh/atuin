@@ -45,6 +45,8 @@ devcontainers
 dirs
 Dockerfiles
 dotdir
+Droid
+droid
 Dynatrace
 Entra
 enum

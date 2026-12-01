@@ -584,7 +584,7 @@ impl Canonical {
 /// The key a file tool of `target` names its file by.
 const fn path_key(target: AnyHarness) -> &'static str {
     match target {
-        AnyHarness::ClaudeCode(_) | AnyHarness::Grok(_) => "file_path",
+        AnyHarness::ClaudeCode(_) | AnyHarness::Droid(_) | AnyHarness::Grok(_) => "file_path",
         AnyHarness::Opencode(_) => "filePath",
         AnyHarness::Amp(_)
         | AnyHarness::Antigravity(_)
@@ -802,6 +802,26 @@ fn native(target: AnyHarness, name: &str) -> bool {
             "search_web",
             "call_mcp_tool",
             "invoke_subagent",
+        ],
+        // Droid 1.23.0's built-in tools, as the model calls them.
+        AnyHarness::Droid(_) => &[
+            "execute",
+            "read",
+            "create",
+            "edit",
+            "multiedit",
+            "applypatch",
+            "grep",
+            "glob",
+            "ls",
+            "fetchurl",
+            "websearch",
+            "todowrite",
+            "task",
+            "skill",
+            "askuser",
+            "script",
+            "toolsearch",
         ],
         // Kiro CLI 2.36.0's built-in tool ids (`execute_pwsh` is the shell on Windows).
         AnyHarness::Kiro(_) => &[

@@ -11,6 +11,7 @@ use crate::harnesstools::antigravity::session::{
 use crate::harnesstools::ccode::session::{CcodeListener, CcodeSession, CcodeSessions};
 use crate::harnesstools::codex::session::{CodexListener, CodexSession, CodexSessions};
 use crate::harnesstools::copilot::session::{CopilotListener, CopilotSession, CopilotSessions};
+use crate::harnesstools::droid::session::{DroidListener, DroidSession, DroidSessions};
 use crate::harnesstools::grok::session::{GrokListener, GrokSession, GrokSessions};
 use crate::harnesstools::hermes::session::{HermesListener, HermesSession, HermesSessions};
 use crate::harnesstools::kiro::session::{KiroListener, KiroSession, KiroSessions};
@@ -87,6 +88,7 @@ pub enum AnySessions {
     Grok(GrokSessions),
     Hermes(HermesSessions),
     Antigravity(AntigravitySessions),
+    Droid(DroidSessions),
     Kiro(KiroSessions),
     Opencode(OpencodeSessions),
     Pi(PiSessions),
@@ -141,6 +143,7 @@ pub enum AnyListener {
     Grok(GrokListener),
     Hermes(HermesListener),
     Antigravity(AntigravityListener),
+    Droid(DroidListener),
     Kiro(KiroListener),
     Opencode(OpencodeListener),
     Pi(PiListener),
@@ -188,6 +191,7 @@ pub enum AnySession {
     Grok(GrokSession),
     Hermes(HermesSession),
     Antigravity(AntigravitySession),
+    Droid(DroidSession),
     Kiro(KiroSession),
     Opencode(OpencodeSession),
     Pi(PiSession),

@@ -942,8 +942,8 @@ impl Resumer for HarnessResumer {
     }
 
     fn can_fork(&self, session: &SessionRow) -> bool {
-        // Forking writes the fork out as a transcript, which atuin can't for Amp.
-        session.handle.harness != HarnessKind::Amp
+        // Forking writes the fork out as a transcript, which atuin can't for Amp or Droid.
+        !matches!(session.handle.harness, HarnessKind::Amp | HarnessKind::Droid)
             && self.runs_here(session.handle.harness, session)
     }
 

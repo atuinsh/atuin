@@ -39,6 +39,7 @@ mod antigravity;
 mod ccode;
 mod codex;
 mod copilot;
+mod droid;
 mod grok;
 mod hermes;
 mod kiro;

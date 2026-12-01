@@ -18,7 +18,7 @@ use uuid::{Builder, Uuid};
 
 /// Records name the harness (the variant's name), and a name this build doesn't know reads as
 /// [`Self::Unknown`]. A new variant needs no new record version. It does need a sidecar migration
-/// that rebuilds the projection from the record store, as `0008_reproject_for_antigravity.sql` does.
+/// that rebuilds the projection from the record store, as `0009_reproject_for_droid.sql` does.
 /// Rows projected while the harness was unknown are then projected again under its name.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -36,6 +36,7 @@ pub enum HarnessKind {
     Hermes = 10,
     Vibe = 11,
     Antigravity = 12,
+    Droid = 13,
     /// No harness atuin knows: unstated, or one a newer atuin added, whose records name it.
     #[serde(other)]
     Unknown = 0,
@@ -49,6 +50,7 @@ impl From<&AnyHarness> for HarnessKind {
             AnyHarness::ClaudeCode(_) => Self::ClaudeCode,
             AnyHarness::Codex(_) => Self::Codex,
             AnyHarness::Copilot(_) => Self::Copilot,
+            AnyHarness::Droid(_) => Self::Droid,
             AnyHarness::Grok(_) => Self::Grok,
             AnyHarness::Hermes(_) => Self::Hermes,
             AnyHarness::Kiro(_) => Self::Kiro,
@@ -68,7 +70,7 @@ impl HarnessKind {
     #[must_use]
     pub fn harness(self) -> Option<AnyHarness> {
         use atuin_common::harnesstools::{
-            amp, antigravity, ccode, codex, copilot, grok, hermes, kiro, opencode, pi, vibe,
+            amp, antigravity, ccode, codex, copilot, droid, grok, hermes, kiro, opencode, pi, vibe,
         };
         match self {
             Self::Amp => Some(AnyHarness::Amp(amp::Amp)),
@@ -76,6 +78,7 @@ impl HarnessKind {
             Self::ClaudeCode => Some(AnyHarness::ClaudeCode(ccode::Ccode)),
             Self::Codex => Some(AnyHarness::Codex(codex::Codex)),
             Self::Copilot => Some(AnyHarness::Copilot(copilot::Copilot)),
+            Self::Droid => Some(AnyHarness::Droid(droid::Droid)),
             Self::Grok => Some(AnyHarness::Grok(grok::Grok)),
             Self::Hermes => Some(AnyHarness::Hermes(hermes::Hermes)),
             Self::Kiro => Some(AnyHarness::Kiro(kiro::Kiro)),
@@ -643,6 +646,7 @@ mod tests {
     #[case::hermes(HarnessKind::Hermes, true)]
     #[case::vibe(HarnessKind::Vibe, true)]
     #[case::antigravity(HarnessKind::Antigravity, true)]
+    #[case::droid(HarnessKind::Droid, true)]
     #[case::unknown(HarnessKind::Unknown, false)]
     fn a_kind_has_harness_tools_only_when_atuin_knows_the_harness(
         #[case] kind: HarnessKind,

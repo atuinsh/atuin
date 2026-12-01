@@ -338,6 +338,7 @@ pub fn harness_badge(harness: HarnessKind) -> &'static str {
         HarnessKind::Hermes => "HE",
         HarnessKind::Vibe => "VI",
         HarnessKind::Antigravity => "AG",
+        HarnessKind::Droid => "DR",
         HarnessKind::Unknown => "??",
     }
 }
@@ -356,7 +357,7 @@ pub fn harness_arg(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Hermes => Some("hermes"),
         HarnessKind::Vibe => Some("vibe"),
         HarnessKind::Antigravity => Some("antigravity"),
-        HarnessKind::Amp | HarnessKind::Unknown => None,
+        HarnessKind::Amp | HarnessKind::Droid | HarnessKind::Unknown => None,
     }
 }
 
@@ -375,6 +376,7 @@ pub fn harness_label(harness: HarnessKind) -> &'static str {
         HarnessKind::Hermes => "Hermes Agent",
         HarnessKind::Vibe => "Mistral Vibe",
         HarnessKind::Antigravity => "Antigravity",
+        HarnessKind::Droid => "Factory Droid",
         HarnessKind::Unknown => "unknown",
     }
 }

@@ -14,6 +14,7 @@ use super::ccode::Ccode;
 use super::cli::{self, CliError};
 use super::codex::{self, Codex};
 use super::copilot::{self, Copilot};
+use super::droid::{self, Droid};
 use super::grok::{self, Grok};
 use super::hermes::cli::{HermesCliError, HermesCommand};
 use super::hermes::{self, Hermes};
@@ -179,6 +180,28 @@ impl InstallMcp for Antigravity {
     /// `agy mcp add` replaces a server already there.
     async fn install_mcp(&self) -> Result<(), InstallMcpError> {
         let atuin = executable().await?;
+        run(self.program(), &["mcp", "add", "atuin", atuin, "mcp"]).await
+    }
+
+    async fn has_mcp(&self) -> Result<bool, InstallMcpError> {
+        json_has_server(&self.mcp_config_path(), "mcpServers").await
+    }
+
+    async fn uninstall_mcp(&self) -> Result<bool, InstallMcpError> {
+        remove_from_config(&self.mcp_config_path(), "mcpServers").await
+    }
+}
+
+impl InstallMcp for Droid {
+    /// Droid keeps its user-scope MCP servers in `~/.factory/mcp.json`.
+    fn mcp_config_path(&self) -> PathBuf {
+        droid::factory_dir().joined("mcp.json")
+    }
+
+    async fn install_mcp(&self) -> Result<(), InstallMcpError> {
+        let atuin = executable().await?;
+        // `droid mcp add` refuses a name that's taken.
+        cli::run_ignoring_failure(self.program(), &["mcp", "remove", "atuin"]).await;
         run(self.program(), &["mcp", "add", "atuin", atuin, "mcp"]).await
     }
 
@@ -669,6 +692,7 @@ mod tests {
     #[case("pi", ".pi/agent/mcp.json", "mcpServers")]
     #[case("kiro", ".kiro/settings/mcp.json", "mcpServers")]
     #[case("antigravity", ".gemini/config/mcp_config.json", "mcpServers")]
+    #[case("droid", ".factory/mcp.json", "mcpServers")]
     #[case("opencode", ".config/opencode/opencode.json", "mcp")]
     #[tokio::test]
     async fn unregistering_keeps_the_other_servers(
@@ -745,6 +769,7 @@ mod tests {
     #[case("claude-code", ".claude.json")]
     #[case("codex", ".codex/config.toml")]
     #[case("copilot", ".copilot/mcp-config.json")]
+    #[case("droid", ".factory/mcp.json")]
     #[case("grok", ".grok/config.toml")]
     #[case("hermes", HERMES_CONFIG)]
     #[case("kiro", ".kiro/settings/mcp.json")]

@@ -61,7 +61,9 @@ async fn written(
 ) -> (Vec<RehydrateMessage>, Vec<(String, ParentKind)>) {
     let id = SessionId::from(session.id.clone());
     match harness {
-        AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+        AnyHarness::Amp(_) | AnyHarness::Droid(_) => {
+            unreachable!("atuin writes no Amp threads or Droid sessions")
+        }
         AnyHarness::Antigravity(_) => {
             let lines = antigravity::rehydrate::tests::written(root, session).await;
             (rows_of(&lines), links(&session.id, &lines))
