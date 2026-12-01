@@ -42,7 +42,7 @@ const SNIPPET_TOKENS: usize = 32;
 
 /// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
 /// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 /// How much more a title match weighs than a body match in bm25.
 const TITLE_WEIGHT: f64 = 5.0;
@@ -2154,6 +2154,44 @@ mod tests {
         }
     }
 
+    /// Four rows: assistant rows at 0 and 3 with no context or preview, and user rows at 1 (old
+    /// context, the preview) and 2 (new context). Whatever order they are stored in, the session
+    /// shows the newest context and the oldest preview.
+    #[rstest]
+    #[case::chronological([0, 1, 2, 3])]
+    #[case::reversed([3, 2, 1, 0])]
+    #[case::newest_row_before_new_context([1, 3, 2, 0])]
+    #[case::oldest_row_before_older_preview([0, 2, 1, 3])]
+    #[tokio::test]
+    async fn session_context_follows_timestamps_not_insert_order(#[case] order: [usize; 4]) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let handle = sample_handle();
+        let mut old = message_in(&handle, 1, "first");
+        old.cwd = Some(PathBuf::from("/old"));
+        old.git_branch = Some("old-branch".to_owned());
+        old.model = Some("old-model".to_owned());
+        let mut new = message_in(&handle, 2, "second");
+        new.cwd = Some(PathBuf::from("/new"));
+        new.git_branch = Some("new-branch".to_owned());
+        new.model = Some("new-model".to_owned());
+        let rows = [
+            message_with(&handle, 0, Role::Assistant, vec![Content::Text("hi".to_owned())]),
+            old,
+            new,
+            message_with(&handle, 3, Role::Assistant, vec![Content::Text("done".to_owned())]),
+        ];
+
+        for i in order {
+            db.append(&rows[i]).await.unwrap();
+        }
+
+        let s = db.get_session(&handle).await.unwrap().unwrap();
+        assert_eq!(s.cwd.as_deref(), Some(Path::new("/new")));
+        assert_eq!(s.git_branch.as_deref(), Some("new-branch"));
+        assert_eq!(s.model.as_deref(), Some("new-model"));
+        assert_eq!(s.preview.as_deref(), Some("first"));
+    }
+
     fn three_sessions_oldest_first() -> Vec<Message> {
         (0..3)
             .map(|i| {
@@ -2975,11 +3013,13 @@ mod tests {
     }
 
     /// Migrations 6, 7 and 8 empty the projection again, for the rows earlier builds read as an
-    /// unknown harness before they knew Hermes, Vibe and Antigravity.
+    /// unknown harness before they knew Hermes, Vibe and Antigravity, and 9 for sessions whose
+    /// context was taken from whichever row came last.
     #[rstest]
     #[case::hermes(5)]
     #[case::vibe(6)]
     #[case::antigravity(7)]
+    #[case::context_timestamps(8)]
     fn a_harness_migration_empties_the_projection_for_a_rebuild(#[case] before: usize) {
         let migrations = [
             include_str!("migrations/0001_init.sql"),
@@ -2990,6 +3030,7 @@ mod tests {
             include_str!("migrations/0006_reproject_for_hermes.sql"),
             include_str!("migrations/0007_reproject_for_vibe.sql"),
             include_str!("migrations/0008_reproject_for_antigravity.sql"),
+            include_str!("migrations/0009_context_timestamps.sql"),
         ];
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         for migration in &migrations[..before] {

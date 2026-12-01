@@ -376,13 +376,18 @@ impl AiSessionDatabase {
 
         // Usage is not folded in here: it is attributed per model call below. A structural row
         // (usage, title, session context, a tree node with nothing to show) is no message.
+        //
+        // Rows arrive out of timestamp order, so each context column takes a row's value only when
+        // it is the newest yet to have one, and the preview only from the oldest. A row without
+        // the value binds NULL for its `_at`, which compares false and never displaces one.
         let counted = i64::from(!msg.content.is_empty());
         query(
             "INSERT INTO sessions (
                 harness, session_id, parent_harness, parent_session_id, cwd, git_branch, model,
                 started_at, updated_at, message_count, title, title_source, preview, last_reply,
-                last_reply_at, parent_kind, host_id, atuin_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_reply_at, parent_kind, host_id, atuin_id, cwd_at, git_branch_at, model_at,
+                preview_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(harness, session_id) DO UPDATE SET
                 host_id = COALESCE(sessions.host_id, excluded.host_id),
                 atuin_id = MIN(sessions.atuin_id, excluded.atuin_id),
@@ -390,9 +395,18 @@ impl AiSessionDatabase {
                 parent_session_id = COALESCE(excluded.parent_session_id, \
              sessions.parent_session_id),
                 parent_kind = COALESCE(excluded.parent_kind, sessions.parent_kind),
-                cwd = COALESCE(excluded.cwd, sessions.cwd),
-                git_branch = COALESCE(excluded.git_branch, sessions.git_branch),
-                model = COALESCE(excluded.model, sessions.model),
+                cwd = CASE WHEN excluded.cwd_at >= COALESCE(sessions.cwd_at, excluded.cwd_at) THEN \
+             excluded.cwd ELSE sessions.cwd END,
+                cwd_at = MAX(COALESCE(sessions.cwd_at, excluded.cwd_at), COALESCE(excluded.cwd_at, \
+             sessions.cwd_at)),
+                git_branch = CASE WHEN excluded.git_branch_at >= COALESCE(sessions.git_branch_at, \
+             excluded.git_branch_at) THEN excluded.git_branch ELSE sessions.git_branch END,
+                git_branch_at = MAX(COALESCE(sessions.git_branch_at, excluded.git_branch_at), \
+             COALESCE(excluded.git_branch_at, sessions.git_branch_at)),
+                model = CASE WHEN excluded.model_at >= COALESCE(sessions.model_at, \
+             excluded.model_at) THEN excluded.model ELSE sessions.model END,
+                model_at = MAX(COALESCE(sessions.model_at, excluded.model_at), \
+             COALESCE(excluded.model_at, sessions.model_at)),
                 started_at = MIN(sessions.started_at, excluded.started_at),
                 updated_at = MAX(sessions.updated_at, excluded.updated_at),
                 message_count = sessions.message_count + excluded.message_count,
@@ -400,7 +414,10 @@ impl AiSessionDatabase {
              ELSE sessions.title END,
                 title_source = CASE WHEN excluded.updated_at >= sessions.updated_at THEN \
              excluded.title_source ELSE sessions.title_source END,
-                preview = COALESCE(sessions.preview, excluded.preview),
+                preview = CASE WHEN excluded.preview_at < COALESCE(sessions.preview_at, \
+             excluded.preview_at + 1) THEN excluded.preview ELSE sessions.preview END,
+                preview_at = MIN(COALESCE(sessions.preview_at, excluded.preview_at), \
+             COALESCE(excluded.preview_at, sessions.preview_at)),
                 last_reply = CASE WHEN excluded.last_reply_at >= COALESCE(sessions.last_reply_at, \
              excluded.last_reply_at) THEN excluded.last_reply ELSE sessions.last_reply END,
                 last_reply_at = MAX(COALESCE(sessions.last_reply_at, excluded.last_reply_at), \
@@ -424,6 +441,10 @@ impl AiSessionDatabase {
         .bind(msg.parent.as_ref().and(msg.parent_kind).map(Self::parent_kind_repr))
         .bind(host.as_deref())
         .bind(atuin_id)
+        .bind(msg.cwd.as_ref().map(|_| timestamp))
+        .bind(msg.git_branch.as_ref().map(|_| timestamp))
+        .bind(msg.model.as_ref().map(|_| timestamp))
+        .bind(preview.as_ref().map(|_| timestamp))
         .execute(conn)?;
 
         // A session is on the host of its earliest row, whatever order its rows arrive in (a
