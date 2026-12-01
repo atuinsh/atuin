@@ -2,182 +2,182 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
     <url>
          <loc>https://docs.atuin.sh/latest/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/faq/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/integrations/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/known-issues/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/support/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/uninstall/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/ai/mcp/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/ai/threads/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/configuration/advanced-key-binding/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/configuration/config/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/configuration/key-binding/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/guide/advanced-usage/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/guide/agent-hooks/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/guide/basic-usage/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/guide/delete-history/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/guide/excluding-commands/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/guide/getting-started/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/guide/import/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/guide/installation/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/guide/output-capture/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/guide/shell-integration/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/guide/sync/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/guide/theming/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/account/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/config/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/daemon/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/doctor/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/gen-completions/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/hex/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/import/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/info/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/init/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/list/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/output/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/prune/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/pty-proxy/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/search/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/stats/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/store/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/reference/sync/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/self-hosting/docker/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/self-hosting/kubernetes/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/self-hosting/server-setup/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/self-hosting/systemd/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
     <url>
          <loc>https://docs.atuin.sh/latest/self-hosting/usage/</loc>
-         <lastmod>2026-11-30</lastmod>
+         <lastmod>2026-12-01</lastmod>
     </url>
 </urlset>
