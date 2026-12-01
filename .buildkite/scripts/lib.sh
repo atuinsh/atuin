@@ -23,9 +23,21 @@ verify_sha256() { # <sha256> <file>
   fi
 }
 
+# What fetch_verified downloaded, by checksum. The `downloads` cache keeps it
+# between builds, so GitHub's rate limits only bite when a pinned version
+# changes, and then only until main has cached the new one.
+DOWNLOADS_DIR="$HOME/.cache/downloads"
+mkdir -p "$DOWNLOADS_DIR"
+
 fetch_verified() { # <url> <sha256> <file>
-  curl -fsSL --retry 3 --retry-all-errors -o "$3" "$1"
-  verify_sha256 "$2" "$3"
+  if [ -f "$DOWNLOADS_DIR/$2" ] && verify_sha256 "$2" "$DOWNLOADS_DIR/$2" >/dev/null 2>&1; then
+    cp "$DOWNLOADS_DIR/$2" "$3"
+    return
+  fi
+  # Explicit returns: `section` runs this on the left of &&, where set -e is off.
+  curl -fsSL --retry 5 --retry-all-errors -o "$3" "$1" || return
+  verify_sha256 "$2" "$3" || return
+  cp "$3" "$DOWNLOADS_DIR/$2"
 }
 
 # Downloaded .debs, kept by the `apt_debs` cache so later jobs can install
