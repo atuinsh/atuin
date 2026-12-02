@@ -194,13 +194,18 @@ steps:
     timeout_in_minutes: 45
     env:
       <<: *test-engine
-      CARGO_TOOLS: nextest bktec
+      # pnpm: --all-features builds atuin's agent plugin.
+      CARGO_TOOLS: nextest bktec pnpm
       BREW_PACKAGES: "bash fish"
       ATUIN_E2E_REQUIRE_SHELLS: "1"
     command:
       - *restore-macos
       - *toolchain
       - .buildkite/scripts/build-tests.sh macos --lib --bins --test "e2e_*"
+      # Here rather than in the macOS check, so a PR build takes one macOS
+      # agent. No system libssl on macOS: --all-features builds vendored
+      # OpenSSL, as the old GitHub Actions job did.
+      - 'section ":mag: check (all features)" cargo check --all-features --workspace'
       - *prune
       - *save-target
       # Test with Homebrew's bash, not macOS's /bin/bash 3.2.
@@ -236,25 +241,20 @@ steps:
       - *prune
       - *save-target
 
+  # The macOS tests step checks --all-features. This step checks the other
+  # feature sets, which PR builds check on Linux only.
   - label: ":mag: Check (macOS)"
     key: check-macos
+    if: build.pull_request.id == null
     agents: *macos-large
     timeout_in_minutes: 45
-    env:
-      # --all-features builds atuin's agent plugin, which takes pnpm.
-      CARGO_TOOLS: pnpm
     command:
       - *restore-macos
       - *toolchain
       - 'section ":package: cargo fetch" cargo fetch --locked'
       # The registry key includes the OS, so macOS saves its own.
       - .buildkite/scripts/cache-save.sh --name cargo_registry --name downloads
-      # No system libssl on macOS: --all-features builds vendored OpenSSL,
-      # as the old GitHub Actions job did.
-      - 'section ":mag: check (all features)" cargo check --all-features --workspace'
-      # PR builds check the other feature sets on Linux only. Land, main and
-      # nightly builds check them here too.
-      - 'if [ "$$BUILDKITE_PULL_REQUEST" = false ]; then .buildkite/scripts/check-variants.sh; fi'
+      - .buildkite/scripts/check-variants.sh
       - *prune
       - *save-target
 
