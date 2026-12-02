@@ -1,7 +1,7 @@
 # The ai-harness feature builds atuin's agent plugin (integrations/ai-harness)
 # from build.rs, with pnpm.
 - name: Install Node
-  uses: actions/setup-node@v6
+  uses: actions/setup-node@v7
   with:
     node-version: "24"
 - name: Install pnpm
