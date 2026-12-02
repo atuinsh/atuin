@@ -282,6 +282,12 @@ fn filter_switching_changes_results(
     None,
     Some("before")
 )]
+#[case::zsh_up_key_without_sharehistory_ignores_the_search_filter_list(
+    "--disable-up-arrow",
+    "unsetopt sharehistory",
+    Some("[search]\nfilters = ['global', 'host', 'session']\n"),
+    Some("before")
+)]
 #[case::zsh_up_key_with_sharehistory_recalls_every_shell(
     "--disable-up-arrow",
     "setopt sharehistory",
