@@ -3592,6 +3592,27 @@ mod tests {
     }
 
     #[rstest]
+    #[tokio::test]
+    async fn an_explicit_prefix_marker_only_applies_to_the_final_term() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        db.append(&message_in(&sample_handle(), 0, "refactor parser"))
+            .await
+            .unwrap();
+
+        // The first term is still a whole word; only the final term gets prefix matching.
+        let hits: Vec<SessionMatch> = db
+            .search(
+                SearchTerms::All(vec!["refac".into(), "pars*".into()]),
+                &SessionFilter::default(),
+                0,
+            )
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(hits.is_empty());
+    }
+
+    #[rstest]
     #[case::whole_token(
         SearchTerms::All(words("error")),
         "An Error and an error.",
@@ -3665,21 +3686,35 @@ mod tests {
     #[case::all(
         SearchTerms::All(words("parser")),
         "[Parser] refactor",
-        (0, 6),
+        &[(0, 6)],
         "we refactored the [parser]",
         "parser"
+    )]
+    #[case::all_single_prefix(
+        SearchTerms::All(words("refac*")),
+        "Parser [refactor]",
+        &[(7, 15)],
+        "we [refactored] the parser",
+        "refactored"
+    )]
+    #[case::all_prefix_in_final_phrase(
+        SearchTerms::All(vec!["Parser refac*".into()]),
+        "[Parser] [refactor]",
+        &[(0, 6), (7, 15)],
+        "we [refactored] the parser",
+        "refactored"
     )]
     #[case::any(
         SearchTerms::Any(words("refac nothing")),
         "Parser [refactor]",
-        (7, 15),
+        &[(7, 15)],
         "we [refactored] the parser",
         "refactored"
     )]
     #[case::typed(
         SearchTerms::Typed("refac".into()),
         "Parser [refactor]",
-        (7, 15),
+        &[(7, 15)],
         "we [refactored] the parser",
         "refactored"
     )]
@@ -3687,7 +3722,7 @@ mod tests {
     async fn search_highlights_the_title_and_snippet(
         #[case] terms: SearchTerms,
         #[case] title: &str,
-        #[case] title_span: (usize, usize),
+        #[case] title_spans: &[(usize, usize)],
         #[case] snippet: &str,
         #[case] snippet_match: &str,
     ) {
@@ -3701,7 +3736,7 @@ mod tests {
             db.search(terms, &SessionFilter::default(), 0).try_collect().await.unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(marked(&hits[0].title), title);
-        assert_eq!(spans(&hits[0].title), [title_span]);
+        assert_eq!(spans(&hits[0].title), title_spans);
         let preview = marked(&hits[0].preview);
         assert!(preview.contains(snippet), "{preview:?}");
         assert!(!preview.contains("filler-000"), "{preview:?}");
