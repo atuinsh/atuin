@@ -25,8 +25,11 @@
 # Linux queue also made for this pipeline.
 #
 # Scheduled builds (the nightly schedule, set in the pipeline settings) run
-# everything plus the nightly tests, which also keeps main's cache entries
-# from expiring.
+# everything plus the nightly tests. They are the atuin pipeline's only main
+# builds: its filter condition skips pushes to main, which come from mono's
+# subtree-sync after mono's land and main builds have built the same tree.
+# The nightly saves the main cache entries that atuin's PR builds restore,
+# and keeps them from expiring.
 
 # YAML anchors for what the steps below repeat; Buildkite ignores this key.
 common:
