@@ -123,8 +123,8 @@ can do so either in `server.toml` or via the environment variable:
 ### Keeping the password in a file
 
 Instead of writing the password into `db_uri`, you can keep it in a file, such
-as a [Docker](docker.md#keeping-the-password-in-a-secret) or
-[Kubernetes](kubernetes.md#keeping-the-password-in-a-secret) secret, and point
+as a [Docker](docker.md) or
+[Kubernetes](kubernetes.md) secret, and point
 `db_password_file` at it:
 
 ```toml
