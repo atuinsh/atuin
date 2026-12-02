@@ -3,35 +3,82 @@ name = "atuin-server"
 edition = "2024"
 description = "server library for atuin"
 
-rust-version = { workspace = true }
-version = { workspace = true }
-authors = { workspace = true }
-license = { workspace = true }
-homepage = { workspace = true }
-repository = { workspace = true }
+authors.workspace = true
+homepage.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+# The server keeps the workspace's installers without the Windows MSI, which
+# is for the shell-integrated client.
+[package.metadata.dist]
+installers = ["shell", "powershell"]
+
+[lib]
+name = "atuin_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atuin-server"
+path = "src/bin/main.rs"
+
+[features]
+# Statically link (vendor) OpenSSL for native-tls instead of using the system
+# libssl. Used for portable release artifacts; a no-op on macOS/Windows.
+vendored-tls = ["reqwest/native-tls-vendored"]
 
 [dependencies]
-atuin-common = { path = "../atuin-common", version = "18.8.0" }
-atuin-server-database = { path = "../atuin-server-database", version = "18.8.0" }
+atuin-common = { workspace = true, features = ["cli-reference", "db"] }
+atuin-domain = { workspace = true, features = ["axum"] }
 
-tracing = { workspace = true }
-time = { workspace = true }
-eyre = { workspace = true }
+argon2 = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+clap = { workspace = true }
 config = { workspace = true }
+derive_more = { workspace = true }
+easy-cast = { workspace = true }
+eyre = { workspace = true }
+fs-err = { workspace = true }
+i18n-embed = { workspace = true }
+ipnet = { workspace = true }
+jiff = { workspace = true }
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+rpassword = { workspace = true }
+rust-embed = { workspace = true }
+secrecy = { workspace = true }
+schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-rand = { workspace = true }
+sqlx = { workspace = true, features = ["postgres", "sqlite", "mysql", "regexp", "tls-native-tls"] }
+thiserror = { workspace = true }
 tokio = { workspace = true }
-async-trait = { workspace = true }
-axum = "0.7"
-axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
-fs-err = { workspace = true }
 tower = { workspace = true }
-tower-http = { version = "0.6", features = ["trace"] }
-reqwest = { workspace = true }
-rustls = { version = "0.23", features = ["ring"], default-features = false }
-argon2 = "0.5"
-semver = { workspace = true }
-metrics-exporter-prometheus = "0.12.1"
-metrics = "0.21.1"
-postmark = {version= "0.11", features=["reqwest", "reqwest-rustls-tls"]}
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+# Integration tests in tests/ spin up a real server and drive it with the
+# client's api_client. atuin-client is only a dev dependency here so the client
+# binary crate stays free of server/postgres deps (see issue #2884).
+[dev-dependencies]
+# TODO(taylordotfish): in Rust 1.99 we can change this to `workspace = true`
+atuin-client = { path = "../atuin-client", version = "18.25.1", default-features = false, features = ["sync"] }
+futures-util = { workspace = true }
+percent-encoding = { workspace = true }
+proptest = { workspace = true }
+regex = { workspace = true }
+rstest = { workspace = true }
+tempfile = { workspace = true }
+tower = { workspace = true, features = ["util"] }
+tracing-tree = { workspace = true }
+
+[lints]
+workspace = true

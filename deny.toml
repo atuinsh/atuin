@@ -1,103 +1,83 @@
-# This template contains all of the possible sections and their default values
-
-# Note that all fields that take a lint level have these possible values:
-# * deny - An error will be produced and the check will fail
-# * warn - A warning will be produced, but the check will not fail
-# * allow - No warning or error will be produced, though in some cases a note
-# will be
-
-# The values provided in this template are the default values that will be used
-# when any section or field is not specified in your own configuration
-
-# Root options
-
+[graph]
 targets = []
 all-features = true
 no-default-features = false
 
-# This section is considered when running `cargo deny check advisories`
-# More documentation for the advisories section can be found here:
-# https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
 [advisories]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
-vulnerability = "deny"
-unmaintained = "warn"
-yanked = "warn"
-notice = "warn"
+unmaintained = "workspace"
+yanked = "deny"
 ignore = [
-    # potential to misuse ed25519-dalek 1.0
-    # used by rusty-paseto. not in a vulnerable way
-    # and we don't even use paseto public key crypto so we don't use this
-    "RUSTSEC-2022-0093",
-    # DoS with untrusted input. Only runs on the client so not a concern
-    "RUSTSEC-2021-0041",
+    # Pulled in through
+    #   arboard ->
+    #     wl-clipboard-rs ->
+    #       wayland-client ->
+    #         wayland-scanner ->
+    #           quick-xml 0.39.4 <-- problematic
+    #
+    # No upstream patch. Runs only on client, no severe concern.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+    # The bundled SQLite (libsqlite3-sys < 0.39) can return stale memory when it opens a crafted
+    # database and `-wal` pair. The fix needs libsqlite3-sys 0.39, which sqlx 0.9.0 forbids
+    # (`<0.38`); sqlx main allows it (launchbadge/sqlx#4502) but has not released it. Atuin
+    # opens only files the same user's processes wrote. Remove this, and bump sqlx, rusqlite
+    # (0.41) and our own libsqlite3-sys range, once sqlx 0.9.1 ships.
+    "RUSTSEC-2026-0459",
+    # chrono is unmaintained, and no version is patched. It is no vulnerability. rmcp needs it on
+    # every target but wasm, so it stays until rmcp drops it.
+    "RUSTSEC-2026-0543",
+    # humantime is unmaintained, as chrono is, since the same maintainers left both. It has no
+    # dependencies of its own. atuin-common parses and prints duration settings with it, and a
+    # replacement has to accept exactly what users' configs hold now. jiff's friendly format
+    # does not: it rejects fractional days (`1.5d`), units out of order (`30m 1h`) and `M` for
+    # months.
+    "RUSTSEC-2026-0542",
+    # curve25519-dalek's AVX-512 backend can compute wrong scalar multiplications. 5.1.0 fixes
+    # it, but rusty_paserk and rusty_paseto still need 4.x. 4.1.3 builds that backend only on
+    # nightly, and atuin-common's build.rs refuses an x86_64 nightly build that would get it.
+    # Atuin uses only v4.local, so it never calls curve code. Remove once rusty_paserk lets us
+    # drop the v4 public half.
+    "RUSTSEC-2026-0620",
 ]
 
-# This section is considered when running `cargo deny check licenses`
-# More documentation for the licenses section can be found here:
-# https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html
 [licenses]
-unlicensed = "deny"
 allow = [
     "Apache-2.0",
+    "BSL-1.0",
     "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
     "MPL-2.0",
-    "OpenSSL",
-    "Unicode-DFS-2016",
+    "Unicode-3.0",
+    "Zlib",
 ]
-deny = []
-copyleft = "warn"
-allow-osi-fsf-free = "neither"
-default = "deny"
 confidence-threshold = 0.8
-exceptions = []
+exceptions = [
+    # CC0-1.0 waives copyright but not patents; allow it only for notify.
+    { crate = "notify", allow = ["CC0-1.0"] },
+    # 0BSD is a permissive, public-domain-equivalent license; it reaches us only
+    # through varint-rs (a transitive dependency of fjall's lsm-tree).
+    { crate = "varint-rs", allow = ["0BSD"] },
+]
 
-# Some crates don't have (easily) machine readable licensing information,
-# adding a clarification entry for it allows you to manually specify the
-# licensing information
-[[licenses.clarify]]
-name = "ring"
-version = "*"
-expression = "MIT AND ISC AND OpenSSL"
-license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
-
-# This section is considered when running `cargo deny check bans`.
-# More documentation about the 'bans' section can be found here:
-# https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html
 [bans]
-multiple-versions = "allow"
-wildcards = "warn"
+multiple-versions = "warn"
+wildcards = "deny"
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"
 allow = []
-deny = []
+deny = [
+    # Unmaintained with an unfixed UB bug (RUSTSEC-2025-0069). Replaced by daemonix.
+    { crate = "daemonize", use-instead = "daemonix" },
+]
 skip = []
 skip-tree = []
 
-# This section is considered when running `cargo deny check sources`.
-# More documentation about the 'sources' section can be found here:
-# https://embarkstudios.github.io/cargo-deny/checks/sources/cfg.html
 [sources]
-# Lint level for what to happen when a crate from a crate registry that is not
-# in the allow list is encountered
-unknown-registry = "warn"
-# Lint level for what to happen when a crate from a git repository that is not
-# in the allow list is encountered
-unknown-git = "warn"
-# List of URLs for allowed crate registries. Defaults to the crates.io index
-# if not specified. If it is specified but empty, no registries are allowed.
+unknown-registry = "deny"
+unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# List of URLs for allowed Git repositories
-allow-git = []
-
-[sources.allow-org]
-# 1 or more github.com organizations to allow git sources for
-github = []
-# 1 or more gitlab.com organizations to allow git sources for
-gitlab = []
-# 1 or more bitbucket.org organizations to allow git sources for
-bitbucket = []

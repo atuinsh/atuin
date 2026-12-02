@@ -4,10 +4,14 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use directories::BaseDirs;
+use atuin_common::db;
+use atuin_common::path::PathBufExt as _;
+use atuin_common::time::TimestampExt;
+use atuin_domain::record::{CmdHost, CmdOrigin, CmdUser};
 use eyre::{Result, eyre};
-use sqlx::{Pool, sqlite::SqlitePool};
-use time::{Duration, OffsetDateTime};
+use jiff::Timestamp;
+use sqlx::Pool;
+use sqlx::sqlite::SqlitePool;
 
 use super::Importer;
 use crate::history::History;
@@ -30,17 +34,24 @@ impl From<HistDbEntry> for History {
     fn from(histdb_item: HistDbEntry) -> Self {
         let ts_secs = histdb_item.start_timestamp / 1000;
         let ts_ns = (histdb_item.start_timestamp % 1000) * 1_000_000;
-        let imported = History::import()
-            .timestamp(
-                OffsetDateTime::from_unix_timestamp(ts_secs).unwrap()
-                    + Duration::nanoseconds(ts_ns),
-            )
-            .command(String::from_utf8(histdb_item.command_line).unwrap())
-            .cwd(String::from_utf8(histdb_item.cwd).unwrap())
+        // a corrupt row must not take down the whole import. the epoch sorts to the
+        // bottom of history and is obviously not a real time
+        let timestamp = Timestamp::from_timespec(i128::from(ts_secs), i128::from(ts_ns))
+            .unwrap_or(Timestamp::UNIX_EPOCH);
+
+        let imported = Self::import()
+            .shell("nu")
+            .timestamp(timestamp)
+            // nushell stores raw bytes: keep the entry even if it is not valid utf8
+            .command(String::from_utf8_lossy(&histdb_item.command_line).into_owned())
+            .cwd(String::from_utf8_lossy(&histdb_item.cwd).into_owned())
             .exit(histdb_item.exit_status)
             .duration(histdb_item.duration_ms)
             .session(format!("{:x}", histdb_item.session_id))
-            .hostname(String::from_utf8(histdb_item.hostname).unwrap());
+            .cmd_origin(CmdOrigin::new(
+                &CmdHost::from(String::from_utf8_lossy(&histdb_item.hostname).into_owned()),
+                &CmdUser::default(),
+            ));
 
         imported.build().into()
     }
@@ -53,30 +64,33 @@ pub struct NuHistDb {
 
 /// Read db at given file, return vector of entries.
 async fn hist_from_db(dbpath: PathBuf) -> Result<Vec<HistDbEntry>> {
-    let pool = SqlitePool::connect(dbpath.to_str().unwrap()).await?;
+    let connection_str = dbpath
+        .to_str()
+        .ok_or_else(|| eyre!("Invalid path for SQLite database: {}", dbpath.to_string_lossy()))?;
+    let pool = SqlitePool::connect(connection_str).await?;
     hist_from_db_conn(pool).await
 }
 
 async fn hist_from_db_conn(pool: Pool<sqlx::Sqlite>) -> Result<Vec<HistDbEntry>> {
-    let query = r#"
+    let query = r"
         SELECT
             id, command_line, start_timestamp, session_id, hostname, cwd, duration_ms, exit_status,
             more_info
         FROM history
         ORDER BY start_timestamp
-    "#;
-    let histdb_vec: Vec<HistDbEntry> = sqlx::query_as::<_, HistDbEntry>(query)
-        .fetch_all(&pool)
-        .await?;
+    ";
+    let histdb_vec: Vec<HistDbEntry> =
+        db::query_as::<_, HistDbEntry>(query).fetch_all(&pool).await?;
     Ok(histdb_vec)
 }
 
 impl NuHistDb {
     pub fn histpath() -> Result<PathBuf> {
-        let base = BaseDirs::new().ok_or_else(|| eyre!("could not determine data directory"))?;
-        let config_dir = base.config_dir().join("nushell");
+        let config_dir = dirs::config_dir()
+            .ok_or_else(|| eyre!("could not determine config directory"))?
+            .joined("nushell");
 
-        let histdb_path = config_dir.join("history.sqlite3");
+        let histdb_path = config_dir.joined("history.sqlite3");
         if histdb_path.exists() {
             Ok(histdb_path)
         } else {
@@ -93,7 +107,7 @@ impl Importer for NuHistDb {
     /// Creates a new NuHistDb and populates the history based on the pre-populated data
     /// structure.
     async fn new() -> Result<Self> {
-        let dbpath = NuHistDb::histpath()?;
+        let dbpath = Self::histpath()?;
         let histdb_entry_vec = hist_from_db(dbpath).await?;
         Ok(Self {
             histdb: histdb_entry_vec,
@@ -109,5 +123,46 @@ impl Importer for NuHistDb {
             h.push(i.into()).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use rstest::rstest;
+
+    use super::*;
+
+    fn entry(start_timestamp: i64, command_line: Vec<u8>) -> HistDbEntry {
+        HistDbEntry {
+            id: 1,
+            command_line,
+            start_timestamp,
+            session_id: 1,
+            hostname: b"host".to_vec(),
+            cwd: b"/tmp".to_vec(),
+            duration_ms: 100,
+            exit_status: 0,
+            more_info: Vec::new(),
+        }
+    }
+
+    /// A corrupt row must degrade to something representable rather than
+    /// panicking; the command is what matters and must always survive.
+    #[rstest]
+    #[case::valid(1_639_162_832_500, b"echo hello", 1_639_162_832, 500_000_000, "echo hello")]
+    #[case::out_of_range_timestamp(i64::MAX, b"echo hello", 0, 0, "echo hello")]
+    #[case::invalid_utf8_command(0, &[0x65, 0x63, 0x68, 0x6f, 0xff], 0, 0, "echo\u{fffd}")]
+    fn corrupt_rows_degrade(
+        #[case] start_timestamp: i64,
+        #[case] command_line: &[u8],
+        #[case] seconds: i64,
+        #[case] nanoseconds: i32,
+        #[case] command: &str,
+    ) {
+        let h: History = entry(start_timestamp, command_line.to_vec()).into();
+
+        assert_eq!(h.timestamp.as_second(), seconds);
+        assert_eq!(h.timestamp.subsec_nanosecond(), nanoseconds);
+        assert_eq!(h.command, command);
     }
 }

@@ -1,62 +1,148 @@
+use std::sync::Arc;
+
+use atuin_client::auth::{self, AuthClient, AuthResponse};
+use atuin_client::record::sqlite_store::SqliteStore;
+use atuin_client::settings::{Settings, SyncAuth};
+use atuin_common::encryption::paseto_v4;
+use atuin_common::userio;
 use clap::Parser;
 use eyre::{Result, bail};
-use tokio::{fs::File, io::AsyncWriteExt};
+use secrecy::ExposeSecret;
 
-use atuin_client::{api_client, settings::Settings};
+use super::PasswordArg;
+use super::login::or_user_input;
+use crate::i18n::fl;
 
 #[derive(Parser, Debug)]
 pub struct Cmd {
     #[clap(long, short)]
     pub username: Option<String>,
 
-    #[clap(long, short)]
-    pub password: Option<String>,
+    #[clap(long, short, help = fl!("arg-password"))]
+    pub password: Option<PasswordArg>,
 
     #[clap(long, short)]
     pub email: Option<String>,
 }
 
 impl Cmd {
-    pub async fn run(self, settings: &Settings) -> Result<()> {
-        run(settings, self.username, self.email, self.password).await
+    #[allow(clippy::too_many_lines)]
+    pub async fn run(&self, settings: &Arc<Settings>, store: &SqliteStore) -> Result<()> {
+        match settings.resolve_sync_auth().await {
+            SyncAuth::Hub { .. } => {
+                userio::log::info!("account-hub-authenticated");
+                userio::log::info!("account-run-logout");
+                return Ok(());
+            }
+            SyncAuth::Legacy { .. } => {
+                userio::log::info!("register-legacy-already");
+                userio::log::info!("account-run-logout");
+                return Ok(());
+            }
+            SyncAuth::HubViaCli { .. } => {
+                userio::log::info!("register-has-legacy-session");
+                userio::log::info!("register-logout-first");
+                return Ok(());
+            }
+            SyncAuth::NotLoggedIn { .. } => {}
+        }
+
+        if settings.is_hub_sync() {
+            // Only resolved once headless registration is reachable, so that
+            // `--password -` does not swallow stdin before the browser flow.
+            let password = match (&self.username, &self.email) {
+                (Some(_), Some(_)) => {
+                    PasswordArg::resolve(self.password.as_ref(), std::io::stdin().lock())?
+                }
+                _ => None,
+            };
+
+            if let (Some(username), Some(email), Some(password)) =
+                (&self.username, &self.email, &password)
+            {
+                // Headless registration via v0 API (for CI / scripting).
+                let client = auth::auth_client(settings).await;
+
+                if password.expose_secret().is_empty() {
+                    bail!(fl!("account-provide-password"));
+                }
+
+                let response = client.register(username, email, password).await?;
+
+                match response {
+                    AuthResponse::Success {
+                        session,
+                        auth_type,
+                        user_id,
+                    } => {
+                        let meta = settings.meta_store().await?;
+                        let is_hub_token = auth_type.as_deref() == Some("hub")
+                            || atuin_client::meta::is_hub_token(&session);
+
+                        if is_hub_token {
+                            meta.save_hub_session(&session, user_id.as_deref()).await?;
+                        } else {
+                            meta.save_session(&session).await?;
+                            userio::log::info!("account-not-migrated-note");
+                            userio::log::info!("account-not-migrated-hint");
+                        }
+                    }
+                    AuthResponse::TwoFactorRequired => {
+                        bail!(fl!("register-unexpected-2fa"));
+                    }
+                }
+
+                let _key = paseto_v4::Key::try_load_or_generate(&settings.key_path)?;
+
+                userio::log::info!("register-success-key");
+                userio::log::info!("register-key-warning");
+            } else {
+                userio::log::info!("register-headless-incomplete");
+
+                // Interactive registration: delegate to the browser OAuth flow.
+                // Registration on Hub happens on the website; the CLI just needs
+                // to authenticate afterwards.
+                super::login::Cmd {
+                    username: None,
+                    password: None,
+                    key: None,
+                    totp_code: None,
+                    from_registration: true,
+                }
+                .run(settings, store)
+                .await?;
+            }
+        } else {
+            // Legacy registration flow
+            userio::log::info!("register-legacy-start");
+
+            let username = or_user_input(self.username.clone(), &fl!("prompt-username"));
+            let email = or_user_input(self.email.clone(), &fl!("prompt-email"));
+            let password = PasswordArg::resolve(self.password.as_ref(), std::io::stdin().lock())?
+                .unwrap_or_else(super::login::read_user_password);
+
+            if password.expose_secret().is_empty() {
+                bail!(fl!("account-provide-password"));
+            }
+
+            let session = atuin_client::api_client::register(
+                &settings.sync_address,
+                &username,
+                &email,
+                &password,
+                &settings.extra_headers,
+            )
+            .await?;
+
+            let meta = settings.meta_store().await?;
+            meta.save_session(&session.session).await?;
+
+            let _key = paseto_v4::Key::try_load_or_generate(&settings.key_path)?;
+
+            userio::log::info!("register-success-key");
+            userio::log::info!("register-key-warning");
+        }
+
+        Ok(())
     }
-}
-
-pub async fn run(
-    settings: &Settings,
-    username: Option<String>,
-    email: Option<String>,
-    password: Option<String>,
-) -> Result<()> {
-    use super::login::or_user_input;
-    println!("Registering for an Atuin Sync account");
-
-    let username = or_user_input(username, "username");
-    let email = or_user_input(email, "email");
-
-    let password = password
-        .clone()
-        .unwrap_or_else(super::login::read_user_password);
-
-    if password.is_empty() {
-        bail!("please provide a password");
-    }
-
-    let session =
-        api_client::register(settings.sync_address.as_str(), &username, &email, &password).await?;
-
-    let path = settings.session_path.as_str();
-    let mut file = File::create(path).await?;
-    file.write_all(session.session.as_bytes()).await?;
-
-    let _key = atuin_client::encryption::load_key(settings)?;
-
-    println!(
-        "Registration successful! Please make a note of your key (run 'atuin key') and keep it safe."
-    );
-    println!(
-        "You will need it to log in on other devices, and we cannot help recover it if you lose it."
-    );
-
-    Ok(())
 }

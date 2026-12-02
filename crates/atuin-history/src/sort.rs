@@ -6,6 +6,7 @@ type ScoredHistory = (f64, History);
 // This sorting should be applicable to all search modes, and solve the more "obvious" issues
 // first.
 // Later on, we can pass in context and do some boosts there too.
+#[must_use]
 pub fn sort(query: &str, input: Vec<History>) -> Vec<History> {
     // This can totally be extended. We need to be _careful_ that it's not slow.
     // We also need to balance sorting db-side with sorting here. SQLite can do a lot,
@@ -24,8 +25,8 @@ pub fn sort(query: &str, input: Vec<History>) -> Vec<History> {
             };
 
             // calculate how long ago the history was, in seconds
-            let now = time::OffsetDateTime::now_utc().unix_timestamp();
-            let time = h.timestamp.unix_timestamp();
+            let now = jiff::Timestamp::now().as_second();
+            let time = h.timestamp.as_second();
             let diff = std::cmp::max(1, now - time); // no /0 please
 
             // prefer newer history, but not hugely so as to offset the other scoring

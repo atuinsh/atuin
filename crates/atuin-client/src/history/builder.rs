@@ -1,38 +1,59 @@
+use atuin_common::utils::normalize_optional_string;
+use atuin_domain::record::CmdOrigin;
 use typed_builder::TypedBuilder;
 
-use super::History;
+use super::{AuthorKind, History, HistoryId, is_known_agent};
 
 /// Builder for a history entry that is imported from shell history.
 ///
 /// The only two required fields are `timestamp` and `command`.
 #[derive(Debug, Clone, TypedBuilder)]
 pub struct HistoryImported {
-    timestamp: time::OffsetDateTime,
+    timestamp: jiff::Timestamp,
     #[builder(setter(into))]
     command: String,
-    #[builder(default = "unknown".into(), setter(into))]
+    #[builder(default = Self::UNKNOWN_CWD.into(), setter(into))]
     cwd: String,
-    #[builder(default = -1)]
+    #[builder(default = Self::DEFAULT_EXIT)]
     exit: i64,
-    #[builder(default = -1)]
+    #[builder(default = Self::DEFAULT_DURATION)]
     duration: i64,
     #[builder(default, setter(strip_option, into))]
     session: Option<String>,
     #[builder(default, setter(strip_option, into))]
-    hostname: Option<String>,
+    cmd_origin: Option<CmdOrigin>,
+    #[builder(default, setter(strip_option, into))]
+    author: Option<String>,
+    #[builder(default, setter(strip_option, into))]
+    intent: Option<String>,
+    #[builder(default, setter(strip_option, into))]
+    shell: Option<String>,
+    #[builder(default)]
+    author_kind: Option<AuthorKind>,
+}
+
+impl HistoryImported {
+    pub const DEFAULT_EXIT: i64 = -1;
+    pub const DEFAULT_DURATION: i64 = -1;
+    /// The directory of an imported command whose shell history didn't record one.
+    pub const UNKNOWN_CWD: &str = "unknown";
 }
 
 impl From<HistoryImported> for History {
     fn from(imported: HistoryImported) -> Self {
-        History::new(
+        Self::new(
             imported.timestamp,
             imported.command,
             imported.cwd,
             imported.exit,
             imported.duration,
             imported.session,
-            imported.hostname,
+            imported.cmd_origin,
+            imported.author,
+            imported.intent,
             None,
+            imported.shell,
+            imported.author_kind,
         )
     }
 }
@@ -43,25 +64,55 @@ impl From<HistoryImported> for History {
 /// so it doesn't have any fields which are known only after
 /// the command is finished, such as `exit` or `duration`.
 #[derive(Debug, Clone, TypedBuilder)]
+#[builder(field_defaults(setter(strip_option(ignore_invalid, fallback_suffix = "_opt"))))]
 pub struct HistoryCaptured {
-    timestamp: time::OffsetDateTime,
+    timestamp: jiff::Timestamp,
     #[builder(setter(into))]
     command: String,
     #[builder(setter(into))]
     cwd: String,
+    #[builder(default, setter(into))]
+    author: Option<String>,
+    #[builder(default, setter(into))]
+    cmd_origin: Option<CmdOrigin>,
+    #[builder(default, setter(into))]
+    intent: Option<String>,
+    #[builder(default, setter(into))]
+    shell: Option<String>,
+    #[builder(default)]
+    author_kind: Option<AuthorKind>,
 }
 
 impl From<HistoryCaptured> for History {
     fn from(captured: HistoryCaptured) -> Self {
-        History::new(
+        // Only agent integrations state an author; humans never do. That makes a stated
+        // known-agent name a far stronger signal that an agent ran this than anything we can
+        // infer after the fact — unless it is also the current username, which says nothing
+        // (see [`History::is_agent`]). An explicit kind still wins.
+        let author = normalize_optional_string(captured.author);
+        let cmd_origin = captured.cmd_origin.unwrap_or_else(CmdOrigin::probe_current);
+        let author_kind = captured.author_kind.or_else(|| {
+            author
+                .as_deref()
+                .is_some_and(|author| {
+                    is_known_agent(author) && author != cmd_origin.user().into_inner()
+                })
+                .then_some(AuthorKind::Agent)
+        });
+
+        Self::new(
             captured.timestamp,
             captured.command,
             captured.cwd,
             -1,
             -1,
             None,
+            Some(cmd_origin),
+            author,
+            captured.intent,
             None,
-            None,
+            captured.shell,
+            author_kind,
         )
     }
 }
@@ -71,29 +122,39 @@ impl From<HistoryCaptured> for History {
 /// All fields are required, as they are all present in the database.
 #[derive(Debug, Clone, TypedBuilder)]
 pub struct HistoryFromDb {
-    id: String,
-    timestamp: time::OffsetDateTime,
+    id: HistoryId,
+    timestamp: jiff::Timestamp,
     command: String,
     cwd: String,
     exit: i64,
     duration: i64,
     session: String,
     hostname: String,
-    deleted_at: Option<time::OffsetDateTime>,
+    author: String,
+    intent: Option<String>,
+    deleted_at: Option<jiff::Timestamp>,
+    shell: Option<String>,
+    author_kind: Option<AuthorKind>,
 }
 
 impl From<HistoryFromDb> for History {
+    // Reads a `hostname` column that predates the strict `host:user` format.
     fn from(from_db: HistoryFromDb) -> Self {
-        History {
-            id: from_db.id.into(),
+        Self {
+            id: from_db.id,
             timestamp: from_db.timestamp,
             exit: from_db.exit,
             command: from_db.command,
             cwd: from_db.cwd,
             duration: from_db.duration,
             session: from_db.session,
-            hostname: from_db.hostname,
+            #[allow(deprecated)]
+            cmd_origin: CmdOrigin::parse_lenient(from_db.hostname),
+            author: from_db.author,
+            intent: from_db.intent,
             deleted_at: from_db.deleted_at,
+            shell: from_db.shell,
+            author_kind: from_db.author_kind,
         }
     }
 }
@@ -105,7 +166,7 @@ impl From<HistoryFromDb> for History {
 /// data. This is no longer the case.
 #[derive(Debug, Clone, TypedBuilder)]
 pub struct HistoryDaemonCapture {
-    timestamp: time::OffsetDateTime,
+    timestamp: jiff::Timestamp,
     #[builder(setter(into))]
     command: String,
     #[builder(setter(into))]
@@ -113,20 +174,32 @@ pub struct HistoryDaemonCapture {
     #[builder(setter(into))]
     session: String,
     #[builder(setter(into))]
-    hostname: String,
+    cmd_origin: CmdOrigin,
+    #[builder(default, setter(strip_option, into))]
+    author: Option<String>,
+    #[builder(default, setter(strip_option, into))]
+    intent: Option<String>,
+    #[builder(default, setter(strip_option, into))]
+    shell: Option<String>,
+    #[builder(default)]
+    author_kind: Option<AuthorKind>,
 }
 
 impl From<HistoryDaemonCapture> for History {
     fn from(captured: HistoryDaemonCapture) -> Self {
-        History::new(
+        Self::new(
             captured.timestamp,
             captured.command,
             captured.cwd,
             -1,
             -1,
             Some(captured.session),
-            Some(captured.hostname),
+            Some(captured.cmd_origin),
+            captured.author,
+            captured.intent,
             None,
+            captured.shell,
+            captured.author_kind,
         )
     }
 }

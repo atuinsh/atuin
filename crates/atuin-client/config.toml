@@ -1,25 +1,12 @@
-## where to store your database, default is your system data directory
-## linux/mac: ~/.local/share/atuin/history.db
-## windows: %USERPROFILE%/.local/share/atuin/history.db
-# db_path = "~/.history.db"
-
-## where to store your encryption key, default is your system data directory
-## linux/mac: ~/.local/share/atuin/key
-## windows: %USERPROFILE%/.local/share/atuin/key
-# key_path = "~/.key"
-
-## where to store your auth session token, default is your system data directory
-## linux/mac: ~/.local/share/atuin/session
-## windows: %USERPROFILE%/.local/share/atuin/session
-# session_path = "~/.session"
-
 ## date format used, either "us" or "uk"
 # dialect = "us"
 
-## default timezone to use when displaying time
-## either "l", "local" to use the system's current local timezone, or an offset
-## from UTC in the format of "<+|->H[H][:M[M][:S[S]]]"
+## default timezone to use when displaying time, and when reading date filters
+## (e.g. `--before`/`--after`) that don't carry an explicit offset
+## either "l", "local" to use the system's timezone, a timezone name such as
+## "Europe/Berlin", or an offset from UTC in the format of "<+|->H[H][:M[M][:S[S]]]"
 ## for example: "+9", "-05", "+03:30", "-01:23:45", etc.
+## a named timezone, including the system's, follows daylight saving time
 # timezone = "local"
 
 ## enable or disable automatic sync
@@ -28,48 +15,60 @@
 ## enable or disable automatic update checks
 # update_check = true
 
+## which release channel to follow with `atuin update` and update checks
+## "stable" for stable releases only, "nightly" to also receive prereleases
+# update_channel = "stable"
+
 ## address of the sync server
 # sync_address = "https://api.atuin.sh"
 
 ## how often to sync history. note that this is only triggered when a command
 ## is ran, so sync intervals may well be longer
 ## set it to 0 to sync after every command
-# sync_frequency = "10m"
+# sync_frequency = "5m"
 
-## which search mode to use
-## possible values: prefix, fulltext, fuzzy, skim
+## which search mode to use for interactive search
+## possible values: prefix, fulltext, fuzzy, daemon-fuzzy
 # search_mode = "fuzzy"
 
-## which filter mode to use by default
-## possible values: "global", "host", "session", "directory", "workspace"
-## consider using search.filters to customize the enablement and order of filter modes
-# filter_mode = "global"
+## which keys `atuin init` binds to interactive search
+# bind_ctrl_r = true
+# bind_up_arrow = true
 
-## With workspace filtering enabled, Atuin will filter for commands executed
-## in any directory within a git repository tree (default: false).
-##
-## To use workspace mode by default when available, set this to true and
-## set filter_mode to "workspace" or leave it unspecified and 
-## set search.filters to include "workspace" before other filter modes.
-# workspaces = false
-
-## which filter mode to use when atuin is invoked from a shell up-key binding
-## the accepted values are identical to those of "filter_mode"
-## leave unspecified to use same mode set in "filter_mode"
-# filter_mode_shell_up_key_binding = "global"
+## whether `atuin init` binds ctrl-t to `atuin resume`. only applies when
+## `threads.enabled` is true.
+# bind_ai_resume = true
 
 ## which search mode to use when atuin is invoked from a shell up-key binding
 ## the accepted values are identical to those of "search_mode"
 ## leave unspecified to use same mode set in "search_mode"
 # search_mode_shell_up_key_binding = "fuzzy"
 
-## which style to use
+## which filter mode to use for interactive search
+## possible values: "global", "host", "session", "session-preload", "directory", "workspace"
+## consider using search.filters to customize the enablement and order of filter modes
+# filter_mode = "global"
+
+## which filter mode to use when atuin is invoked from a shell up-key binding
+## the accepted values are identical to those of "filter_mode"
+## leave unspecified to use same mode set in "filter_mode"
+# filter_mode_shell_up_key_binding = "global"
+
+## With workspace filtering enabled, Atuin will filter for commands executed
+## in any directory within a repository tree, Git or Jujutsu (default: true).
+##
+## To use workspace mode by default when available, set filter_mode to
+## "workspace" or leave it unspecified and set search.filters to include
+## "workspace" before other filter modes.
+# workspaces = true
+
+## which display style to use
 ## possible values: auto, full, compact
-# style = "auto"
+# style = "compact"
 
 ## the maximum number of lines the interface should take up
 ## set it to 0 to always go full screen
-# inline_height = 0
+# inline_height = 40
 
 ## the maximum number of lines the interface should take up
 ## when atuin is invoked from a shell up-key binding
@@ -107,6 +106,11 @@
 ## default history list format - can also be specified with the --format arg
 # history_format = "{time}\t{command}\t{duration}"
 
+## Defaults to true. If enabled, strip trailing spaces and tabs from commands
+## before saving them to history.
+## Escaped trailing spaces (for example `printf foo\\ `) are preserved.
+# strip_trailing_whitespace = true
+
 ## prevent commands matching any of these regexes from being written to history.
 ## Note that these regular expressions are unanchored, i.e. if they don't start
 ## with ^ or end with $, they'll match anywhere in the command.
@@ -139,6 +143,10 @@
 ## Configure whether or not to show tabs for search and inspect
 # show_tabs = true
 
+## Show a short, hand-written note in search after an upgrade that has one. It never takes
+## a keypress: it closes on your first input, which search handles as usual.
+# show_whats_new = true
+
 ## Configure whether or not the tabs row may be auto-hidden, which includes the current Atuin
 ## tab, such as Search or Inspector, and other tabs you may wish to see. This will
 ## only be hidden if there are fewer than this count of lines available, and does not affect the use
@@ -154,35 +162,46 @@
 ## 5. Stripe live/test keys
 # secrets_filter = true
 
-## Defaults to true. If enabled, upon hitting enter Atuin will immediately execute the command. Press tab to return to the shell and edit.
-# This applies for new installs. Old installs will keep the old behaviour unless configured otherwise.
+## If enabled, upon hitting enter Atuin will immediately execute the command,
+## whereas tab will put the command in the prompt for editing.
+## If set to false, both enter and tab will place the command in the prompt for editing.
+## This applies for new installs. Old installs will keep the old behaviour unless configured otherwise.
 enter_accept = true
 
-## Defaults to false. If enabled, when triggered after && or ||, Atuin will complete commands to chain rather than replace the current line.
+## Defaults to false. If enabled, when triggered after &&, || or |, Atuin will complete commands to chain rather than replace the current line.
 # command_chaining = false
 
-## Defaults to "emacs".  This specifies the keymap on the startup of `atuin
-## search`.  If this is set to "auto", the startup keymap mode in the Atuin
-## search is automatically selected based on the shell's keymap where the
-## keybinding is defined.  If this is set to "emacs", "vim-insert", or
-## "vim-normal", the startup keymap mode in the Atuin search is forced to be
-## the specified one.
-# keymap_mode = "auto"
+## This specifies the keymap on the startup of `atuin search`. If this is set
+## to "auto", the startup keymap mode in the Atuin search is automatically
+## selected based on the shell's keymap where the keybinding is defined. If
+## this is set to "emacs", "vim-insert", or "vim-normal", the startup keymap
+## mode in the Atuin search is forced to be the specified one.
+# keymap_mode = "emacs"
 
-## Cursor style in each keymap mode.  If specified, the cursor style is changed
-## in entering the cursor shape.  Available values are "default" and
+## Cursor style in each keymap mode. If specified, the cursor style is changed
+## in entering the cursor shape. Available values are "default" and
 ## "{blink,steady}-{block,underline,bar}".
 # keymap_cursor = { emacs = "blink-block", vim_insert = "blink-block", vim_normal = "steady-block" }
 
 # network_connect_timeout = 5
-# network_timeout = 5
+# network_timeout = 30
+
+## Extra HTTP headers to send on every request to the sync server. Useful when
+## a self-hosted server sits behind a proxy that requires its own auth header,
+## e.g. Cloudflare Access. Headers that Atuin sets itself (e.g. Authorization)
+## cannot be overridden. When set, cross-origin redirects are refused so these
+## headers are never sent to a different origin.
+# extra_headers = { "CF-Access-Client-Id" = "...", "CF-Access-Client-Secret" = "..." }
 
 ## Timeout (in seconds) for acquiring a local database connection (sqlite)
-# local_timeout = 5
+# local_timeout = 2
 
 ## Set this to true and Atuin will minimize motion in the UI - timers will not update live, etc.
 ## Alternatively, set env NO_MOTION=true
 # prefers_reduced_motion = false
+
+## Defaults to true. Configures whether to store commands that failed (those with non-zero exit status) or not.
+# store_failed = true
 
 [stats]
 ## Set commands where we should consider the subcommand for statistics. Eg, kubectl get vs just kubectl
@@ -192,6 +211,7 @@ enter_accept = true
 #   "composer",
 #   "dnf",
 #   "docker",
+#   "dotnet",
 #   "git",
 #   "go",
 #   "ip",
@@ -220,18 +240,20 @@ enter_accept = true
 # ]
 
 [keys]
-# Defaults to true. If disabled, using the up/down key won't exit the TUI when scrolled past the first/last entry.
+## Defaults to true. If disabled, using the up/down key won't exit the TUI when scrolled past the first/last entry.
 # scroll_exits = true
-# Defaults to true. The left arrow key will exit the TUI when scrolling before the first character
+
+## Defaults to true. The left arrow key will exit the TUI when scrolling before the first character
 # exit_past_line_start = true
-# Defaults to true. The right arrow key performs the same functionality as Tab and copies the selected line to the command line to be modified.
+
+## Defaults to true. The right arrow key performs the same functionality as Tab and copies the selected line to the command line to be modified.
 # accept_past_line_end = true
 
-[sync]
-# Enable sync v2 by default
-# This ensures that sync v2 is enabled for new installs only
-# In a later release it will become the default across the board
-records = true
+## Defaults to false. The left arrow key performs the same functionality as Tab and copies the selected line to the command line to be modified.
+# accept_past_line_start = false
+
+## Defaults to false. The backspace key performs the same functionality as Tab and copies the selected line to the command line to be modified when at the start of the line.
+# accept_with_backspace = false
 
 [preview]
 ## which preview strategy to use to calculate the preview height (respects max_preview_height).
@@ -241,19 +263,38 @@ records = true
 ## fixed: use max_preview_height as fixed height.
 # strategy = "auto"
 
+[sync]
+## How this machine syncs encrypted records with the sync server.
+## possible values: full, upload, download, off
+## full: upload this machine's records and download records from other machines
+## upload: upload this machine's records without downloading records from other machines
+## download: download records from other machines without uploading this machine's records
+## off: do not sync encrypted records
+# mode = "full"
+
 [daemon]
-## Enables using the daemon to sync. Requires the daemon to be running in the background. Start it with `atuin daemon`
+## Enables using the daemon to sync.
 # enabled = false
+
+## Automatically start and manage the daemon when needed.
+## Not compatible with `systemd_socket = true`.
+# autostart = false
 
 ## How often the daemon should sync in seconds
 # sync_frequency = 300
 
 ## The path to the unix socket used by the daemon (on unix systems)
-## linux/mac: ~/.local/share/atuin/atuin.sock
+## linux/mac default:
+## - if systemd_socket is false: $TMPDIR/atuin-$UID/atuin.sock
+## - if systemd_socket is true: $XDG_RUNTIME_DIR/atuin.sock
 ## windows: Not Supported
-# socket_path = "~/.local/share/atuin/atuin.sock"
+# socket_path = "/custom/path/to/atuin.sock"
 
-## Use systemd socket activation rather than opening the given path (the path must still be correct for the client)
+## The daemon pidfile used for lifecycle management.
+# pidfile_path = "~/.atuin/data/atuin-daemon.pid"
+
+## Use systemd socket activation rather than opening the given path (the path must still be correct).
+## Note: setting this to true changes the default value of socket_path; see above.
 ## linux: false
 ## mac/windows: Not Supported
 # systemd_socket = false
@@ -261,24 +302,154 @@ records = true
 ## The port that should be used for TCP on non unix systems
 # tcp_port = 8889
 
-# [theme]
+[pty_proxy]
+## If enabled, `atuin init` will first re-exec your shell inside `atuin pty-proxy`,
+## so you don't need a separate `eval "$(atuin pty-proxy init)"` line in your shell
+## config. Supported for bash, zsh, fish and nu on unix platforms.
+## For the fastest startup, keep your `atuin init` line near the top of your shell
+## config: everything sourced before it runs again inside the proxy.
+## Safe to combine with an existing `atuin pty-proxy init` line — the proxy only
+## starts once.
+# enabled = false
+
+[theme]
 ## Color theme to use for rendering in the terminal.
 ## There are some built-in themes, including the base theme ("default"),
-## "autumn" and "marine". You can add your own themes to the "./themes" subdirectory of your
-## Atuin config (or ATUIN_THEME_DIR, if provided) as TOML files whose keys should be one or
-## more of AlertInfo, AlertWarn, AlertError, Annotation, Base, Guidance, Important, and
-## the string values as lowercase entries from this list:
+## "autumn" and "marine". You can add your own themes to `~/.atuin/themes/` as
+## TOML files whose keys should be one or more of AlertInfo, AlertWarn,
+## AlertError, Annotation, Base, Guidance, Important, and the string values as
+## lowercase entries from this list:
 ##    https://ogeon.github.io/docs/palette/master/palette/named/index.html
-## If you provide a custom theme file, it should be  called "NAME.toml" and the theme below
+## If you provide a custom theme file, it should be called "NAME.toml" and the theme below
 ## should be the stem, i.e. `theme = "NAME"` for your chosen NAME.
 # name = "autumn"
-
-## Whether the theme manager should output normal or extra information to help fix themes.
-## Boolean, true or false. If unset, left up to the theme manager.
-# debug = true
 
 [search]
 ## The list of enabled filter modes, in order of priority.
 ## The "workspace" mode is skipped when not in a workspace or workspaces = false.
 ## Default filter mode can be overridden with the filter_mode setting.
-# filters = [ "global", "host", "session", "workspace", "directory" ]
+# filters = ["global", "host", "session", "workspace", "directory", "session-preload"]
+
+## Filter interactive search results by the shell used to run the command:
+##
+## - "all": show all commands
+##
+## - "auto": show commands run by the current type of shell, or commands that
+##   have no shell recorded (for example, from before Atuin started tracking it)
+##
+## - array of strings: show commands run by any shell in the array; "" includes
+##   commands that have no recorded shell
+# shells = "auto"
+
+[threads]
+## Threads are your AI coding agents' sessions (Claude Code, Codex, opencode and Pi),
+## captured by the daemon so you can search and resume them, here or on another machine.
+## These were `ai.capture_sessions`, `ai.capture_tools` and `[ai.sessions]`, which are
+## still read when not set here.
+
+## Capture threads into the encrypted record store, and sync them like your history.
+## `atuin setup --only --threads --daemon` turns this on, with the daemon it needs.
+# enabled = false
+
+## Also capture what each tool call was given and returned (commands and their output,
+## files read and written), with secrets redacted. Off keeps only each tool's name.
+# capture_tools = true
+
+## The rest are settings for `atuin threads resume`, the picker over captured threads.
+## It follows the history search's style, invert, show_preview, max_preview_height,
+## enter_accept, keymap_mode and theme settings.
+
+## The filter the picker opens in. Unset: "global". "workspace" and "branch" open
+## in "global" outside a git repository, "branch" opens in "workspace" on a
+## detached HEAD, and "workspace" opens in "global" when the workspace has no
+## threads at all. ctrl-r cycles through global, workspace, branch, directory and
+## host.
+# filter_mode = "global"
+
+## Height of the inline picker. Defaults to the top-level inline_height.
+# inline_height = 40
+
+## Ask where to resume a thread once it's chosen: in its own agent (the default
+## choice, so enter-enter resumes it), or continued in another agent installed here.
+## When false, enter and tab resume in its own agent straight away; the chooser still
+## opens for a thread that can't be resumed there.
+# resume_chooser = true
+
+## Take the mouse: the wheel scrolls the preview under it, or moves the selection over the
+## list. While the picker has it, most terminals select text with shift held while dragging.
+## Defaults to the top-level no_mouse (so on, unless that is set).
+# mouse = true
+
+## Per-agent resume commands, in place of the built-in ones (run after `cd -- <cwd> &&`).
+## {id} is the native session id, {path} its transcript on this machine and {cwd} its
+## working directory. Each is substituted within its word, unquoted, so don't quote them.
+## Don't pass them through another shell either (e.g. `sh -c "cd {cwd} && ..."`): that
+## shell would split and expand them, so a directory with a space or `;` in it breaks the
+## command or runs part of it as a separate one.
+[threads.resume]
+# claude = "claude --resume {id}"
+# codex = "codex resume {id}"
+# grok = "grok --resume {id}"
+# opencode = "opencode --session {id}"
+# pi = "pi --session {id}"
+
+[tmux]
+## Enable using atuin with tmux popup (requires tmux >= 3.2)
+## When enabled and running inside tmux, Atuin will use a popup window for interactive search.
+## Set to false to disable the popup.
+## This can also be controlled with the ATUIN_TMUX_POPUP environment variable.
+## Note: The tmux popup is currently supported in zsh, bash, and fish shells. This currently doesn't work with iTerm native tmux integration.
+# enabled = false
+
+## Width of the tmux popup window
+## Can be a percentage, or integer (e.g. "100" means 100 characters wide)
+# width = "80%"
+
+## Height of the tmux popup window
+## Can be a percentage, or integer (e.g. "100" means 100 lines tall)
+# height = "60%"
+
+[ui]
+## Columns to display in the interactive search, from left to right.
+## The selection indicator (" > ") is always shown first implicitly.
+##
+## Each column can be specified as a simple string (uses default width)
+## or as an object with type, width, and expand:
+##   { type = "directory", width = 30, expand = true }
+##
+## Available column types (with default widths):
+##   duration  (5)  - Command execution duration (e.g., "123ms")
+##   time      (8)  - Relative time since execution (e.g., "59m ago")
+##   datetime  (16) - Absolute timestamp (e.g., "2025-01-22 14:35")
+##   directory (20) - Working directory (truncated if too long)
+##   host      (15) - Hostname where command was run
+##   user      (10) - Username
+##   exit      (3)  - Exit code (colored by success/failure)
+##   command   (*)  - The command itself (expands by default)
+##
+## The "expand" option (default: true for command, false for others) makes a
+## column fill remaining space. Only one column should have expand = true.
+##
+## Default:
+# columns = ["duration", "time", "command"]
+##
+## Examples:
+##
+## Minimal - more space for commands:
+# columns = ["duration", "command"]
+##
+## With wider directory column:
+# columns = ["duration", { type = "directory", width = 30 }, "command"]
+##
+## Show host for multi-machine sync users:
+# columns = ["duration", "time", "host", "command"]
+##
+## Show exit codes prominently:
+# columns = ["exit", "duration", "command"]
+##
+## Make directory expand instead of command:
+# columns = ["duration", "time", { type = "directory", expand = true }, { type = "command", expand = false }]
+
+## Syntax highlight commands in the search results, using the theme's colors.
+## Not available on all platforms (e.g. Windows).
+# syntax_highlight = true

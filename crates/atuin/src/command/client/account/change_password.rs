@@ -1,57 +1,69 @@
+use atuin_client::auth::{self, AuthClient, MutateResponse};
+use atuin_client::settings::Settings;
+use atuin_common::userio;
 use clap::Parser;
 use eyre::{Result, bail};
+use secrecy::{ExposeSecret, SecretString};
 
-use atuin_client::{api_client, settings::Settings};
-use rpassword::prompt_password;
+use super::login::read_secret;
+use crate::i18n::fl;
 
 #[derive(Parser, Debug)]
 pub struct Cmd {
     #[clap(long, short)]
-    pub current_password: Option<String>,
+    pub current_password: Option<SecretString>,
 
     #[clap(long, short)]
-    pub new_password: Option<String>,
+    pub new_password: Option<SecretString>,
+
+    #[clap(long, short, help = fl!("arg-totp-code"))]
+    pub totp_code: Option<SecretString>,
 }
 
 impl Cmd {
-    pub async fn run(self, settings: &Settings) -> Result<()> {
-        run(settings, self.current_password, self.new_password).await
+    pub async fn run(&self, settings: &Settings) -> Result<()> {
+        if !settings.logged_in().await? {
+            bail!(fl!("account-not-logged-in"));
+        }
+
+        let client = auth::auth_client(settings).await;
+
+        let current_password = self
+            .current_password
+            .clone()
+            .unwrap_or_else(|| read_secret(&fl!("prompt-current-password")));
+
+        if current_password.expose_secret().is_empty() {
+            bail!(fl!("change-password-provide-current"));
+        }
+
+        let new_password =
+            self.new_password.clone().unwrap_or_else(|| read_secret(&fl!("prompt-new-password")));
+
+        if new_password.expose_secret().is_empty() {
+            bail!(fl!("change-password-provide-new"));
+        }
+
+        let mut totp_code = self.totp_code.clone();
+
+        loop {
+            let response = client
+                .change_password(&current_password, &new_password, totp_code.as_ref())
+                .await?;
+
+            match response {
+                MutateResponse::Success => break,
+                MutateResponse::TwoFactorRequired => {
+                    totp_code = Some(
+                        super::login::read_user_input(&fl!("prompt-two-factor-code"))
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+        }
+
+        userio::log::info!("change-password-success");
+
+        Ok(())
     }
-}
-
-pub async fn run(
-    settings: &Settings,
-    current_password: Option<String>,
-    new_password: Option<String>,
-) -> Result<()> {
-    let client = api_client::Client::new(
-        &settings.sync_address,
-        settings.session_token()?.as_str(),
-        settings.network_connect_timeout,
-        settings.network_timeout,
-    )?;
-
-    let current_password = current_password.clone().unwrap_or_else(|| {
-        prompt_password("Please enter the current password: ").expect("Failed to read from input")
-    });
-
-    if current_password.is_empty() {
-        bail!("please provide the current password");
-    }
-
-    let new_password = new_password.clone().unwrap_or_else(|| {
-        prompt_password("Please enter the new password: ").expect("Failed to read from input")
-    });
-
-    if new_password.is_empty() {
-        bail!("please provide a new password");
-    }
-
-    client
-        .change_password(current_password, new_password)
-        .await?;
-
-    println!("Account password successfully changed!");
-
-    Ok(())
 }

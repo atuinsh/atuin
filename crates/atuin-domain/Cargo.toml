@@ -1,0 +1,54 @@
+[package]
+name = "atuin-domain"
+edition = "2024"
+description = "Core domain and API types shared across Atuin's client, daemon, and server"
+
+authors.workspace = true
+homepage.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+atuin-common = { workspace = true }
+
+async-trait = { workspace = true }
+axum = { workspace = true, optional = true }
+derive_more = { workspace = true }
+easy-cast = { workspace = true }
+http = { workspace = true }
+jiff = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+reqwest-middleware = { workspace = true }
+secrecy = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+strum = { workspace = true }
+strum_macros = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+typed-builder = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+whoami = { workspace = true }
+xxhash-rust = { workspace = true }
+
+[features]
+# Feature-gated axum integration for the server-side capability handlers (`caps::axum`).
+axum = ["dep:axum"]
+octavo = []
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+proptest = { workspace = true }
+rstest = { workspace = true }
+tower = { workspace = true, features = ["util"] }
+wiremock = { workspace = true }
+
+[lints]
+workspace = true

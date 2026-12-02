@@ -1,64 +1,38 @@
+use atuin_client::record::sqlite_store::SqliteStore;
+use atuin_client::settings::Settings;
+use atuin_common::encryption::paseto_v4;
+use atuin_common::userio;
 use clap::Args;
-use eyre::{Result, bail};
-use tokio::{fs::File, io::AsyncWriteExt};
+use eyre::{Context as _, Result};
+use secrecy::{ExposeSecret, SecretString};
 
-use atuin_client::{
-    encryption::{Key, decode_key, encode_key, generate_encoded_key, load_key},
-    record::sqlite_store::SqliteStore,
-    record::store::Store,
-    settings::Settings,
-};
+use crate::i18n::fl;
 
 #[derive(Args, Debug)]
 pub struct Rekey {
-    /// The new key to use for encryption. Omit for a randomly-generated key
-    key: Option<String>,
+    #[arg(help = fl!("arg-store-rekey-key"))]
+    key: Option<SecretString>,
 }
 
 impl Rekey {
     pub async fn run(&self, settings: &Settings, store: SqliteStore) -> Result<()> {
-        let key = if let Some(key) = self.key.clone() {
-            println!("Re-encrypting store with specified key");
+        let key: paseto_v4::Key = if let Some(key_str) = &self.key {
+            userio::log::info!("store-rekey-specified-key");
 
-            match bip39::Mnemonic::from_phrase(&key, bip39::Language::English) {
-                Ok(mnemonic) => encode_key(Key::from_slice(mnemonic.entropy()))?,
-                Err(err) => {
-                    match err.downcast_ref::<bip39::ErrorKind>() {
-                        Some(err) => {
-                            match err {
-                                // assume they copied in the base64 key
-                                bip39::ErrorKind::InvalidWord => key,
-                                bip39::ErrorKind::InvalidChecksum => {
-                                    bail!("key mnemonic was not valid")
-                                }
-                                bip39::ErrorKind::InvalidKeysize(_)
-                                | bip39::ErrorKind::InvalidWordLength(_)
-                                | bip39::ErrorKind::InvalidEntropyLength(_, _) => {
-                                    bail!("key was not the correct length")
-                                }
-                            }
-                        }
-                        _ => {
-                            // unknown error. assume they copied the base64 key
-                            key
-                        }
-                    }
-                }
-            }
+            paseto_v4::Key::try_from_mnemonic(key_str.expose_secret())?
         } else {
-            println!("Re-encrypting store with freshly-generated key");
-            let (_, encoded) = generate_encoded_key()?;
-            encoded
+            userio::log::info!("store-rekey-generated-key");
+            paseto_v4::Key::generate()
         };
 
-        let current_key: [u8; 32] = load_key(settings)?.into();
-        let new_key: [u8; 32] = decode_key(key.clone())?.into();
+        let current_key = paseto_v4::Key::try_load_from_path(&settings.key_path)
+            .context("could not load encryption key")?;
 
-        store.re_encrypt(&current_key, &new_key).await?;
+        store.re_encrypt(&current_key, &key).await?;
+        super::invalidate_ai_sessions(settings).await;
 
-        println!("Store rewritten. Saving new key");
-        let mut file = File::create(settings.key_path.clone()).await?;
-        file.write_all(key.as_bytes()).await?;
+        userio::log::info!("store-rekey-saving-key");
+        key.overwrite_path(&settings.key_path)?;
 
         Ok(())
     }

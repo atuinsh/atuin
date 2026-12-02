@@ -1,59 +1,47 @@
 #![deny(unsafe_code)]
 
-/// Defines a new UUID type wrapper
-macro_rules! new_uuid {
-    ($name:ident) => {
-        #[derive(
-            Debug,
-            Copy,
-            Clone,
-            PartialEq,
-            Eq,
-            Hash,
-            PartialOrd,
-            Ord,
-            serde::Serialize,
-            serde::Deserialize,
-        )]
-        #[serde(transparent)]
-        pub struct $name(pub Uuid);
-
-        impl<DB: sqlx::Database> sqlx::Type<DB> for $name
-        where
-            Uuid: sqlx::Type<DB>,
-        {
-            fn type_info() -> <DB as sqlx::Database>::TypeInfo {
-                Uuid::type_info()
-            }
-        }
-
-        impl<'r, DB: sqlx::Database> sqlx::Decode<'r, DB> for $name
-        where
-            Uuid: sqlx::Decode<'r, DB>,
-        {
-            fn decode(
-                value: DB::ValueRef<'r>,
-            ) -> std::result::Result<Self, sqlx::error::BoxDynError> {
-                Uuid::decode(value).map(Self)
-            }
-        }
-
-        impl<'q, DB: sqlx::Database> sqlx::Encode<'q, DB> for $name
-        where
-            Uuid: sqlx::Encode<'q, DB>,
-        {
-            fn encode_by_ref(
-                &self,
-                buf: &mut DB::ArgumentBuffer<'q>,
-            ) -> Result<sqlx::encode::IsNull, Box<(dyn std::error::Error + Send + Sync + 'static)>>
-            {
-                self.0.encode_by_ref(buf)
-            }
-        }
-    };
-}
-
-pub mod api;
-pub mod record;
+#[cfg(feature = "ansi")]
+pub mod ansi;
+#[cfg(feature = "os")]
+pub mod atuin_exe;
+#[cfg(feature = "cli-reference")]
+pub mod cli_reference;
+#[cfg(feature = "clipboard")]
+pub mod clipboard;
+#[cfg(feature = "config")]
+pub mod config;
+#[cfg(feature = "db")]
+pub mod db;
+pub mod dirs;
+pub mod docs;
+pub mod encryption;
+pub mod env;
+pub mod executable;
+pub mod filter;
+pub mod fs;
+pub mod futures;
+#[cfg(feature = "ai")]
+pub mod harnesstools;
+pub mod i18n;
+#[cfg(feature = "io")]
+pub mod io;
+pub mod json;
+pub mod logs;
+pub mod num;
+#[cfg(feature = "os")]
+pub mod os;
+pub mod path;
+pub mod range;
+pub mod rmp;
+pub mod secrets;
 pub mod shell;
+pub mod slice;
+pub mod string;
+pub mod sync;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_utils;
+pub mod time;
+pub mod units;
+pub mod url;
+pub mod userio;
 pub mod utils;

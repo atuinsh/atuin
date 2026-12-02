@@ -1,67 +1,78 @@
-use std::env;
-
 use async_trait::async_trait;
+use atuin_client::database::Sqlite;
+use atuin_client::history::History;
+use atuin_client::import::bash::Bash;
+use atuin_client::import::fish::Fish;
+use atuin_client::import::nu::Nu;
+use atuin_client::import::nu_histdb::NuHistDb;
+use atuin_client::import::powershell::PowerShell;
+use atuin_client::import::replxx::Replxx;
+use atuin_client::import::resh::Resh;
+use atuin_client::import::xonsh::Xonsh;
+use atuin_client::import::xonsh_sqlite::XonshSqlite;
+use atuin_client::import::zsh::Zsh;
+use atuin_client::import::zsh_histdb::ZshHistDb;
+use atuin_client::import::{Importer, Loader};
+use atuin_common::{env, userio};
 use clap::Parser;
+use easy_cast::Conv;
 use eyre::Result;
 use indicatif::ProgressBar;
+use tracing::instrument;
 
-use atuin_client::{
-    database::Database,
-    history::History,
-    import::{
-        Importer, Loader, bash::Bash, fish::Fish, nu::Nu, nu_histdb::NuHistDb, replxx::Replxx,
-        resh::Resh, xonsh::Xonsh, xonsh_sqlite::XonshSqlite, zsh::Zsh, zsh_histdb::ZshHistDb,
-    },
-};
+use crate::i18n::fl;
 
 #[derive(Parser, Debug)]
 #[command(infer_subcommands = true)]
 pub enum Cmd {
-    /// Import history for the current shell
+    #[command(about = fl!("cmd-import-auto"))]
     Auto,
 
-    /// Import history from the zsh history file
+    #[command(about = fl!("cmd-import-shell", shell = "zsh"))]
     Zsh,
-    /// Import history from the zsh history file
+    #[command(about = fl!("cmd-import-zsh-hist-db"))]
     ZshHistDb,
-    /// Import history from the bash history file
+    #[command(about = fl!("cmd-import-shell", shell = "bash"))]
     Bash,
-    /// Import history from the replxx history file
+    #[command(about = fl!("cmd-import-shell", shell = "replxx"))]
     Replxx,
-    /// Import history from the resh history file
+    #[command(about = fl!("cmd-import-shell", shell = "resh"))]
     Resh,
-    /// Import history from the fish history file
+    #[command(about = fl!("cmd-import-shell", shell = "fish"))]
     Fish,
-    /// Import history from the nu history file
+    #[command(about = fl!("cmd-import-shell", shell = "nu"))]
     Nu,
-    /// Import history from the nu history file
+    #[command(about = fl!("cmd-import-nu-hist-db"))]
     NuHistDb,
-    /// Import history from xonsh json files
+    #[command(about = fl!("cmd-import-xonsh"))]
     Xonsh,
-    /// Import history from xonsh sqlite db
+    #[command(about = fl!("cmd-import-xonsh-sqlite"))]
     XonshSqlite,
+    #[command(about = fl!("cmd-import-shell", shell = "powershell"))]
+    Powershell,
 }
 
 const BATCH_SIZE: usize = 100;
 
 impl Cmd {
     #[allow(clippy::cognitive_complexity)]
-    pub async fn run<DB: Database>(&self, db: &DB) -> Result<()> {
-        println!("        Atuin         ");
-        println!("======================");
-        println!("          \u{1f30d}          ");
-        println!("       \u{1f418}\u{1f418}\u{1f418}\u{1f418}       ");
-        println!("          \u{1f422}          ");
-        println!("======================");
-        println!("Importing history...");
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn run(&self, db: &Sqlite) -> Result<()> {
+        userio::log::info!("import-banner");
+        userio::log::info!("import-start");
 
         match self {
             Self::Auto => {
                 if cfg!(windows) {
-                    println!(
-                        "This feature does not work on windows. Please run atuin import <SHELL>. To view a list of shells, run atuin import."
-                    );
-                    return Ok(());
+                    return if env::var("PSModulePath").is_ok() {
+                        userio::log::info!("import-detected-powershell");
+                        import::<PowerShell>(db).await
+                    } else {
+                        userio::log::error!("import-detect-shell-failed");
+                        userio::log::info!("import-run-with-shell");
+                        userio::log::info!("import-list-shells");
+                        Ok(())
+                    };
                 }
 
                 // $XONSH_HISTORY_BACKEND isn't always set, but $XONSH_HISTORY_FILE is
@@ -70,85 +81,87 @@ impl Cmd {
                 let shell = env::var("SHELL").unwrap_or_else(|_| String::from("NO_SHELL"));
 
                 if xonsh_histfile.to_lowercase().ends_with(".json") {
-                    println!("Detected Xonsh",);
-                    import::<Xonsh, DB>(db).await
+                    userio::log::info!("import-detected-xonsh");
+                    import::<Xonsh>(db).await
                 } else if xonsh_histfile.to_lowercase().ends_with(".sqlite") {
-                    println!("Detected Xonsh (SQLite backend)");
-                    import::<XonshSqlite, DB>(db).await
+                    userio::log::info!("import-detected-xonsh-sqlite");
+                    import::<XonshSqlite>(db).await
                 } else if shell.ends_with("/zsh") {
-                    if ZshHistDb::histpath().is_ok() {
-                        println!(
-                            "Detected Zsh-HistDb, using :{}",
-                            ZshHistDb::histpath().unwrap().to_str().unwrap()
+                    if let Ok(path) = ZshHistDb::histpath() {
+                        userio::log::info!(
+                            "import-detected-zsh-histdb",
+                            path = path.display().to_string()
                         );
-                        import::<ZshHistDb, DB>(db).await
+                        import::<ZshHistDb>(db).await
                     } else {
-                        println!("Detected ZSH");
-                        import::<Zsh, DB>(db).await
+                        userio::log::info!("import-detected-zsh");
+                        import::<Zsh>(db).await
                     }
                 } else if shell.ends_with("/fish") {
-                    println!("Detected Fish");
-                    import::<Fish, DB>(db).await
+                    userio::log::info!("import-detected-fish");
+                    import::<Fish>(db).await
                 } else if shell.ends_with("/bash") {
-                    println!("Detected Bash");
-                    import::<Bash, DB>(db).await
+                    userio::log::info!("import-detected-bash");
+                    import::<Bash>(db).await
                 } else if shell.ends_with("/nu") {
-                    if NuHistDb::histpath().is_ok() {
-                        println!(
-                            "Detected Nu-HistDb, using :{}",
-                            NuHistDb::histpath().unwrap().to_str().unwrap()
+                    if let Ok(path) = NuHistDb::histpath() {
+                        userio::log::info!(
+                            "import-detected-nu-histdb",
+                            path = path.display().to_string()
                         );
-                        import::<NuHistDb, DB>(db).await
+                        import::<NuHistDb>(db).await
                     } else {
-                        println!("Detected Nushell");
-                        import::<Nu, DB>(db).await
+                        userio::log::info!("import-detected-nushell");
+                        import::<Nu>(db).await
                     }
+                } else if shell.ends_with("/pwsh") {
+                    userio::log::info!("import-detected-powershell");
+                    import::<PowerShell>(db).await
                 } else {
-                    println!("cannot import {shell} history");
+                    userio::log::error!("import-shell-unsupported", shell = shell.as_str());
                     Ok(())
                 }
             }
 
-            Self::Zsh => import::<Zsh, DB>(db).await,
-            Self::ZshHistDb => import::<ZshHistDb, DB>(db).await,
-            Self::Bash => import::<Bash, DB>(db).await,
-            Self::Replxx => import::<Replxx, DB>(db).await,
-            Self::Resh => import::<Resh, DB>(db).await,
-            Self::Fish => import::<Fish, DB>(db).await,
-            Self::Nu => import::<Nu, DB>(db).await,
-            Self::NuHistDb => import::<NuHistDb, DB>(db).await,
-            Self::Xonsh => import::<Xonsh, DB>(db).await,
-            Self::XonshSqlite => import::<XonshSqlite, DB>(db).await,
+            Self::Zsh => import::<Zsh>(db).await,
+            Self::ZshHistDb => import::<ZshHistDb>(db).await,
+            Self::Bash => import::<Bash>(db).await,
+            Self::Replxx => import::<Replxx>(db).await,
+            Self::Resh => import::<Resh>(db).await,
+            Self::Fish => import::<Fish>(db).await,
+            Self::Nu => import::<Nu>(db).await,
+            Self::NuHistDb => import::<NuHistDb>(db).await,
+            Self::Xonsh => import::<Xonsh>(db).await,
+            Self::XonshSqlite => import::<XonshSqlite>(db).await,
+            Self::Powershell => import::<PowerShell>(db).await,
         }
     }
 }
 
-pub struct HistoryImporter<'db, DB: Database> {
+pub struct HistoryImporter<'db> {
     pb: ProgressBar,
     buf: Vec<History>,
-    db: &'db DB,
+    db: &'db Sqlite,
 }
 
-impl<'db, DB: Database> HistoryImporter<'db, DB> {
-    fn new(db: &'db DB, len: usize) -> Self {
+impl<'db> HistoryImporter<'db> {
+    fn new(db: &'db Sqlite, len: usize) -> Self {
         Self {
-            pb: ProgressBar::new(len as u64),
+            pb: ProgressBar::new(u64::conv(len)),
             buf: Vec::with_capacity(BATCH_SIZE),
             db,
         }
     }
 
     async fn flush(self) -> Result<()> {
-        if !self.buf.is_empty() {
-            self.db.save_bulk(&self.buf).await?;
-        }
+        self.db.save_bulk(&self.buf).await?;
         self.pb.finish();
         Ok(())
     }
 }
 
 #[async_trait]
-impl<DB: Database> Loader for HistoryImporter<'_, DB> {
+impl Loader for HistoryImporter<'_> {
     async fn push(&mut self, hist: History) -> Result<()> {
         self.pb.inc(1);
         self.buf.push(hist);
@@ -160,15 +173,15 @@ impl<DB: Database> Loader for HistoryImporter<'_, DB> {
     }
 }
 
-async fn import<I: Importer + Send, DB: Database>(db: &DB) -> Result<()> {
-    println!("Importing history from {}", I::NAME);
+async fn import<I: Importer + Send>(db: &Sqlite) -> Result<()> {
+    userio::log::info!("import-from", name = I::NAME);
 
     let mut importer = I::new().await?;
-    let len = importer.entries().await.unwrap();
+    let len = importer.entries().await?;
     let mut loader = HistoryImporter::new(db, len);
     importer.load(&mut loader).await?;
     loader.flush().await?;
 
-    println!("Import complete!");
+    userio::log::info!("import-complete");
     Ok(())
 }

@@ -2,11 +2,21 @@
 #![allow(clippy::use_self, clippy::missing_const_for_fn)] // not 100% reliable
 
 use clap::Parser;
+use clap::builder::Styles;
+use clap::builder::styling::{AnsiColor, Effects};
+use clap_couture::{Couture, CoutureParser};
+use command::AtuinCmd;
 use eyre::Result;
 
-use command::AtuinCmd;
+use crate::error::CliError;
+use crate::i18n::fl;
 
 mod command;
+mod error;
+mod i18n;
+pub(crate) mod logs;
+#[cfg(feature = "client")]
+pub(crate) mod shell;
 
 #[cfg(feature = "sync")]
 mod sync;
@@ -14,22 +24,21 @@ mod sync;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SHA: &str = env!("GIT_HASH");
 
-static HELP_TEMPLATE: &str = "\
-{before-help}{name} {version}
-{author}
-{about}
+const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_HASH"), ")");
 
-{usage-heading}
-  {usage}
+const STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Yellow.on_default().effects(Effects::BOLD))
+    .usage(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .literal(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .placeholder(AnsiColor::Green.on_default());
 
-{all-args}{after-help}";
-
-/// Magical shell history
-#[derive(Parser)]
+#[derive(Parser, Couture)]
 #[command(
     author = "Ellie Huxtable <ellie@atuin.sh>",
     version = VERSION,
-    help_template(HELP_TEMPLATE),
+    long_version = LONG_VERSION,
+    styles = STYLES,
+    about = fl!("cmd-atuin"),
 )]
 struct Atuin {
     #[command(subcommand)]
@@ -42,6 +51,6 @@ impl Atuin {
     }
 }
 
-fn main() -> Result<()> {
-    Atuin::parse().run()
+fn main() -> Result<(), CliError> {
+    Ok(Atuin::couture_parse().run()?)
 }

@@ -7,8 +7,32 @@
 result
 publish.sh
 .envrc
+.planning/
+.antigravitycli/
 
 ui/backend/target
 ui/backend/gen
 
 sqlite-server.db*
+
+.atuin/permissions.*.toml
+
+__pycache__/
+*.py[codz]
+*$py.class
+test-behavior.sh
+
+# Vale: downloaded style packages are machine-local build state. The
+# vocabulary under .vale/styles/config/ is source.
+/.vale/styles/*
+!/.vale/styles/config/
+test-results/
+
+/crates/atuin/wix/License.rtf
+
+# devenv (devenv.nix): per-checkout state, including the Atuin sandbox profile.
+/.devenv/
+/devenv.local.nix
+
+# demos/render.sh output.
+/demos/out/

@@ -1,11 +1,17 @@
+use std::collections::{HashMap, HashSet};
+
+use atuin_client::database::Sqlite;
+use atuin_client::record::sqlite_store::SqliteStore;
+use atuin_client::settings::Settings;
+use atuin_client::theme::Theme;
+use atuin_common::userio;
+use atuin_history::stats::{Stats, compute, split_common_prefix};
 use crossterm::style::{ResetColor, SetAttribute};
 use eyre::Result;
-use std::collections::{HashMap, HashSet};
-use time::{Date, Duration, Month, OffsetDateTime, Time};
-
-use atuin_client::{database::Database, settings::Settings, theme::Theme};
-
-use atuin_history::stats::{Stats, compute};
+use jiff::Timestamp;
+use jiff::civil::date;
+use jiff::tz::TimeZone;
+use tracing::instrument;
 
 #[derive(Debug)]
 struct WrappedStats {
@@ -20,7 +26,21 @@ struct WrappedStats {
 
 impl WrappedStats {
     #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
-    fn new(settings: &Settings, stats: &Stats, history: &[atuin_client::history::History]) -> Self {
+    fn new(
+        settings: &Settings,
+        stats: &Stats,
+        history: &[atuin_client::history::History],
+        alias_map: &HashMap<String, String>,
+        second_half_start: Timestamp,
+    ) -> Self {
+        // Helper to expand alias to its first command word
+        let expand_alias = |cmd: &str| -> String {
+            alias_map.get(cmd).map_or_else(
+                || cmd.to_string(),
+                |expanded| expanded.split_whitespace().next().unwrap_or(cmd).to_string(),
+            )
+        };
+
         let nav_commands = stats
             .top
             .iter()
@@ -89,19 +109,24 @@ impl WrappedStats {
 
         // Error analysis
         let mut command_errors: HashMap<String, (usize, usize)> = HashMap::new(); // (total_uses, errors)
-        let midyear = history[0].timestamp + Duration::days(182); // Split year in half
 
         let mut first_half_commands: HashMap<String, usize> = HashMap::new();
         let mut second_half_commands: HashMap<String, usize> = HashMap::new();
         let mut hours: HashMap<String, usize> = HashMap::new();
+        let local = TimeZone::try_system().unwrap_or_else(|_| settings.timezone.time_zone());
 
         for entry in history {
-            let cmd = entry
-                .command
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let command = entry.command.trim_start();
+            let command =
+                split_common_prefix(settings, command).map_or(command, |(prefix, rest)| {
+                    if rest.is_empty() {
+                        prefix
+                    } else {
+                        rest
+                    }
+                });
+            let raw_cmd = command.split_whitespace().next().unwrap_or("");
+            let cmd = expand_alias(raw_cmd);
             let (total, errors) = command_errors.entry(cmd.clone()).or_insert((0, 0));
             *total += 1;
             if entry.exit != 0 {
@@ -109,17 +134,14 @@ impl WrappedStats {
             }
 
             // Track command evolution
-            if entry.timestamp < midyear {
+            if entry.timestamp < second_half_start {
                 *first_half_commands.entry(cmd.clone()).or_default() += 1;
             } else {
                 *second_half_commands.entry(cmd).or_default() += 1;
             }
 
             // Track hourly distribution
-            let local_time = entry
-                .timestamp
-                .to_offset(time::UtcOffset::current_local_offset().unwrap_or(settings.timezone.0));
-            let hour = format!("{:02}:00", local_time.time().hour());
+            let hour = format!("{:02}:00", local.to_datetime(entry.timestamp).hour());
             *hours.entry(hour).or_default() += 1;
         }
 
@@ -177,7 +199,8 @@ fn print_fun_facts(wrapped_stats: &WrappedStats, stats: &Stats, year: i32) {
 
     if wrapped_stats.git_percentage > 0.05 {
         println!(
-            "{bold}🌟 You're a Git Power User!{reset} {bold}{:.1}%{reset} of your commands were Git operations\n",
+            "{bold}🌟 You're a Git Power User!{reset} {bold}{:.1}%{reset} of your commands were \
+             Git operations\n",
             wrapped_stats.git_percentage * 100.0
         );
     }
@@ -185,7 +208,8 @@ fn print_fun_facts(wrapped_stats: &WrappedStats, stats: &Stats, year: i32) {
     let nav_percentage = wrapped_stats.nav_commands as f64 / stats.total_commands as f64 * 100.0;
     if nav_percentage > 0.05 {
         println!(
-            "{bold}🚀 You're a Navigator!{reset} {bold}{nav_percentage:.1}%{reset} of your time was spent navigating directories\n",
+            "{bold}🚀 You're a Navigator!{reset} {bold}{nav_percentage:.1}%{reset} of your time \
+             was spent navigating directories\n",
         );
     }
 
@@ -204,29 +228,30 @@ fn print_fun_facts(wrapped_stats: &WrappedStats, stats: &Stats, year: i32) {
     // Error patterns
     let error_percentage = wrapped_stats.error_rate * 100.0;
     println!(
-        "{bold}🚨 Error Analysis{reset}: Your commands failed {bold}{error_percentage:.1}%{reset} of the time\n",
+        "{bold}🚨 Error Analysis{reset}: Your commands failed {bold}{error_percentage:.1}%{reset} \
+         of the time\n",
     );
 
     // Command evolution
     println!("🔍 Command Evolution:");
 
-    // print stats for each half and compare
-    println!("  {bold}Top Commands{reset} in the first half of {year}:");
-    for (cmd, count) in wrapped_stats.first_half_commands.iter().take(3) {
-        println!("    {bold}{cmd}{reset} ({count} times)");
-    }
-
-    println!("  {bold}Top Commands{reset} in the second half of {year}:");
-    for (cmd, count) in wrapped_stats.second_half_commands.iter().take(3) {
-        println!("    {bold}{cmd}{reset} ({count} times)");
+    let halves = [
+        ("first", &wrapped_stats.first_half_commands),
+        ("second", &wrapped_stats.second_half_commands),
+    ];
+    for (half, commands) in halves {
+        if commands.is_empty() {
+            continue;
+        }
+        println!("  {bold}Top Commands{reset} in the {half} half of {year}:");
+        for (cmd, count) in commands.iter().take(3) {
+            println!("    {bold}{cmd}{reset} ({count} times)");
+        }
     }
 
     // Find new favorite commands (in top 5 of second half but not in first half)
-    let first_half_set: HashSet<_> = wrapped_stats
-        .first_half_commands
-        .iter()
-        .map(|(cmd, _)| cmd)
-        .collect();
+    let first_half_set: HashSet<_> =
+        wrapped_stats.first_half_commands.iter().map(|(cmd, _)| cmd).collect();
     let new_favorites: Vec<_> = wrapped_stats
         .second_half_commands
         .iter()
@@ -234,7 +259,8 @@ fn print_fun_facts(wrapped_stats: &WrappedStats, stats: &Stats, year: i32) {
         .take(2)
         .collect();
 
-    if !new_favorites.is_empty() {
+    // With no history in the first half, every second-half command would count as new.
+    if !new_favorites.is_empty() && !wrapped_stats.first_half_commands.is_empty() {
         println!("  {bold}New favorites{reset} in the second half:");
         for (cmd, count) in new_favorites {
             println!("    {bold}{cmd}{reset} ({count} times)");
@@ -243,15 +269,10 @@ fn print_fun_facts(wrapped_stats: &WrappedStats, stats: &Stats, year: i32) {
 
     // Time patterns
     if let Some((hour, count)) = &wrapped_stats.busiest_hour {
-        println!("\n🕘 Most Productive Hour: {bold}{hour}{reset} ({count} commands)",);
+        println!("\n🕘 Most Productive Hour: {bold}{hour}{reset} ({count} commands)");
 
         // Night owl or early bird
-        let hour_num = hour
-            .split(':')
-            .next()
-            .unwrap_or("0")
-            .parse::<u32>()
-            .unwrap_or(0);
+        let hour_num = hour.split(':').next().unwrap_or("0").parse::<u32>().unwrap_or(0);
         if hour_num >= 22 || hour_num <= 4 {
             println!("  You're quite the night owl! 🦉");
         } else if (5..=7).contains(&hour_num) {
@@ -262,55 +283,52 @@ fn print_fun_facts(wrapped_stats: &WrappedStats, stats: &Stats, year: i32) {
     println!();
 }
 
+#[instrument(level = "trace", skip_all, err)]
 pub async fn run(
     year: Option<i32>,
-    db: &impl Database,
+    db: &Sqlite,
     settings: &Settings,
+    _store: SqliteStore,
     theme: &Theme,
 ) -> Result<()> {
-    let now = OffsetDateTime::now_utc().to_offset(settings.timezone.0);
-    let month = now.month();
+    let tz = &settings.timezone.time_zone();
+    let now = tz.to_datetime(Timestamp::now());
 
     // If we're in December, then wrapped is for the current year. If not, it's for the previous year
     let year = year.unwrap_or_else(|| {
-        if month == Month::December {
-            now.year()
+        let year = i32::from(now.year());
+        if now.month() == 12 {
+            year
         } else {
-            now.year() - 1
+            year - 1
         }
     });
 
-    let start = OffsetDateTime::new_in_offset(
-        Date::from_calendar_date(year, Month::January, 1).unwrap(),
-        Time::MIDNIGHT,
-        now.offset(),
-    );
-    let end = OffsetDateTime::new_in_offset(
-        Date::from_calendar_date(year, Month::December, 31).unwrap(),
-        Time::MIDNIGHT + Duration::days(1) - Duration::nanoseconds(1),
-        now.offset(),
-    );
+    let in_range = i16::try_from(year)?;
+    let start = date(in_range, 1, 1).to_zoned_datetime(tz.clone())?.timestamp();
+    let second_half_start = date(in_range, 7, 1).to_zoned_datetime(tz.clone())?.timestamp();
+    let end = date(in_range, 12, 31).at(23, 59, 59, 999_999_999).to_zoned_datetime(tz.clone())?;
+    let end = end.timestamp();
 
     let history = db.range(start, end).await?;
     if history.is_empty() {
-        println!(
-            "Your history for {year} is empty!\nMaybe 'atuin import' could help you import your previous history 🪄"
-        );
+        userio::log::info!("wrapped-history-empty", year = year);
         return Ok(());
     }
 
-    // Compute overall stats using existing functionality
-    let stats = compute(settings, &history, 10, 1).expect("Failed to compute stats");
-    let wrapped_stats = WrappedStats::new(settings, &stats, &history);
+    let Some(stats) = compute(settings, &history, 10, 1) else {
+        userio::log::info!("wrapped-no-commands", year = year);
+        return Ok(());
+    };
+    let alias_map = HashMap::new();
+    let wrapped_stats =
+        WrappedStats::new(settings, &stats, &history, &alias_map, second_half_start);
 
     // Print wrapped format
     print_wrapped_header(year);
 
     println!("🎉 In {year}, you typed {} commands!", stats.total_commands);
-    println!(
-        "   That's ~{} commands every day\n",
-        stats.total_commands / 365
-    );
+    println!("   That's ~{} commands every day\n", stats.total_commands / 365);
 
     println!("Your Top Commands:");
     atuin_history::stats::pretty_print(stats.clone(), 1, theme);
@@ -319,4 +337,101 @@ pub async fn run(
     print_fun_facts(&wrapped_stats, &stats, year);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use atuin_client::history::History;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::default_prefix(None, "sudo echo hello", "echo")]
+    #[case::default_doas(None, "doas echo hello", "echo")]
+    #[case::custom_prefix(Some(vec!["please"]), "please echo hello", "echo")]
+    #[case::longest_prefix(Some(vec!["sudo", "sudo -u root"]), "sudo -u root echo hello", "echo")]
+    #[case::empty_prefixes(Some(vec![]), "sudo echo hello", "sudo")]
+    #[case::unconfigured_prefix(Some(vec!["please"]), "sudo echo hello", "sudo")]
+    #[case::prefix_only(None, "sudo", "sudo")]
+    #[case::whitespace(None, " \t sudo \t echo hello", "echo")]
+    #[case::empty(None, " \t ", "")]
+    #[case::subcommand(None, "sudo git status", "git")]
+    #[case::alias(None, "ll /tmp", "ls")]
+    #[case::prefixed_alias(None, "sudo ll /tmp", "ls")]
+    #[case::multiword_prefix_only(Some(vec!["sudo -u root"]), "sudo -u root  ", "sudo")]
+    #[case::one_removal(None, "sudo doas echo hello", "doas")]
+    #[case::partial_word(None, "sudoedit file", "edit")]
+    fn evolution_respects_common_prefix(
+        #[case] prefixes: Option<Vec<&str>>,
+        #[case] command: &str,
+        #[case] expected: &str,
+    ) {
+        let mut settings = Settings::utc();
+        if let Some(prefixes) = prefixes {
+            settings.stats.common_prefix = prefixes.into_iter().map(str::to_owned).collect();
+        }
+        let history: Vec<History> = [
+            "2024-01-01T00:00:00Z".parse::<Timestamp>().unwrap(),
+            "2024-10-01T00:00:00Z".parse::<Timestamp>().unwrap(),
+        ]
+        .into_iter()
+        .flat_map(|timestamp| {
+            [(command, 0), (expected, 1)].map(|(command, exit)| {
+                History::import().timestamp(timestamp).command(command).exit(exit).build().into()
+            })
+        })
+        .collect();
+        let stats = Stats {
+            total_commands: 4,
+            unique_commands: 2,
+            top: vec![],
+        };
+        let aliases = HashMap::from([("ll".to_string(), "ls -l".to_string())]);
+        let second_half_start = "2024-07-01T00:00:00Z".parse().unwrap();
+
+        let wrapped = WrappedStats::new(&settings, &stats, &history, &aliases, second_half_start);
+
+        assert_eq!(wrapped.first_half_commands, vec![(expected.to_string(), 2)]);
+        assert_eq!(wrapped.second_half_commands, vec![(expected.to_string(), 2)]);
+        assert!((wrapped.error_rate - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[rstest]
+    #[case::full_year(&["2024-01-15T00:00:00Z", "2024-12-15T00:00:00Z"], 1, 1)]
+    #[case::started_after_midyear(&["2024-08-01T00:00:00Z", "2024-11-01T00:00:00Z"], 0, 2)]
+    #[case::started_in_july(&["2024-07-15T00:00:00Z", "2024-09-01T00:00:00Z", "2024-12-15T00:00:00Z"], 0, 3)]
+    #[case::stopped_before_midyear(&["2024-01-15T00:00:00Z", "2024-06-15T00:00:00Z"], 2, 0)]
+    #[case::boundary(&["2024-06-30T23:59:59Z", "2024-07-01T00:00:00Z"], 1, 1)]
+    fn evolution_splits_at_calendar_midyear(
+        #[case] timestamps: &[&str],
+        #[case] first_half: usize,
+        #[case] second_half: usize,
+    ) {
+        let settings = Settings::utc();
+        let history: Vec<History> = timestamps
+            .iter()
+            .map(|timestamp| {
+                History::import()
+                    .timestamp(timestamp.parse::<Timestamp>().unwrap())
+                    .command("ls")
+                    .exit(0)
+                    .build()
+                    .into()
+            })
+            .collect();
+        let stats = Stats {
+            total_commands: timestamps.len(),
+            unique_commands: 1,
+            top: vec![],
+        };
+        let second_half_start = "2024-07-01T00:00:00Z".parse().unwrap();
+
+        let wrapped =
+            WrappedStats::new(&settings, &stats, &history, &HashMap::new(), second_half_start);
+
+        let count = |half: &[(String, usize)]| half.iter().map(|(_, n)| n).sum::<usize>();
+        assert_eq!(count(&wrapped.first_half_commands), first_half);
+        assert_eq!(count(&wrapped.second_half_commands), second_half);
+    }
 }

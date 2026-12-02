@@ -1,12 +1,21 @@
-use atuin_dotfiles::store::{AliasStore, var::VarStore};
-use eyre::Result;
+use atuin_client::settings::Tmux;
 
-pub fn init_static(disable_up_arrow: bool, disable_ctrl_r: bool) {
-    let base = include_str!("../../../shell/atuin.zsh");
+use super::StaticInitOptions;
 
-    println!("{base}");
+fn print_tmux_config(tmux: &Tmux) {
+    if tmux.enabled {
+        println!("export ATUIN_TMUX_POPUP_WIDTH='{}'", tmux.width);
+        println!("export ATUIN_TMUX_POPUP_HEIGHT='{}'", tmux.height);
+    } else {
+        println!("export ATUIN_TMUX_POPUP=false");
+    }
+}
 
-    if std::env::var("ATUIN_NOBIND").is_err() {
+pub fn init_static(options: &StaticInitOptions<'_>) {
+    print_tmux_config(options.tmux);
+    println!("{}", crate::shell::ZSH);
+
+    if atuin_common::env::var("ATUIN_NOBIND").is_err() {
         const BIND_CTRL_R: &str = r"bindkey -M emacs '^r' atuin-search
 bindkey -M viins '^r' atuin-search-viins
 bindkey -M vicmd '/' atuin-search";
@@ -19,28 +28,20 @@ bindkey -M vicmd '^[OA' atuin-up-search-vicmd
 bindkey -M viins '^[OA' atuin-up-search-viins
 bindkey -M vicmd 'k' atuin-up-search-vicmd";
 
-        if !disable_ctrl_r {
+        if options.enable_ctrl_r {
             println!("{BIND_CTRL_R}");
         }
-        if !disable_up_arrow {
+        if options.enable_up_arrow {
             println!("{BIND_UP_ARROW}");
         }
+
+        #[cfg(feature = "ai")]
+        if options.enable_ai_resume {
+            println!(
+                r"bindkey -M emacs '^T' atuin-ai-resume
+bindkey -M viins '^T' atuin-ai-resume-viins
+bindkey -M vicmd '^T' atuin-ai-resume-vicmd"
+            );
+        }
     }
-}
-
-pub async fn init(
-    aliases: AliasStore,
-    vars: VarStore,
-    disable_up_arrow: bool,
-    disable_ctrl_r: bool,
-) -> Result<()> {
-    init_static(disable_up_arrow, disable_ctrl_r);
-
-    let aliases = atuin_dotfiles::shell::zsh::alias_config(&aliases).await;
-    let vars = atuin_dotfiles::shell::zsh::var_config(&vars).await;
-
-    println!("{aliases}");
-    println!("{vars}");
-
-    Ok(())
 }

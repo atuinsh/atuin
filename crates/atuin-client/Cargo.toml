@@ -3,78 +3,112 @@ name = "atuin-client"
 edition = "2024"
 description = "client library for atuin"
 
-rust-version = { workspace = true }
-version = { workspace = true }
-authors = { workspace = true }
-license = { workspace = true }
-homepage = { workspace = true }
-repository = { workspace = true }
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+authors.workspace = true
+homepage.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
 
 [features]
-default = ["sync", "daemon"]
-sync = ["urlencoding", "reqwest", "sha2", "hex"]
+default = ["sync", "hub", "daemon"]
+sync = ["reqwest", "dep:reqwest-middleware"]
+hub = ["reqwest"]
 daemon = []
 check-update = []
+ai = ["atuin-common/ai"]
+octavo = ["ai", "dep:mlua"]
+# Derive the protobuf enum traits on domain enums the daemon and atuin-octavo extern-path into
+# their codegen.
+proto = ["dep:prost"]
+# Statically link (vendor) OpenSSL for native-tls instead of using the system
+# libssl. Used for portable release artifacts; a no-op on macOS/Windows.
+vendored-tls = ["reqwest?/native-tls-vendored"]
 
 [dependencies]
-atuin-common = { path = "../atuin-common", version = "18.8.0" }
+atuin-common = { workspace = true, features = ["config", "os", "sqlite"] }
+atuin-domain = { workspace = true }
+atuin-vt100 = { workspace = true }
 
-log = { workspace = true }
-base64 = { workspace = true }
-time = { workspace = true, features = ["macros", "formatting", "parsing"] }
-clap = { workspace = true }
-eyre = { workspace = true }
-directories = { workspace = true }
-uuid = { workspace = true }
-whoami = { workspace = true }
-interim = { workspace = true }
-config = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-humantime = "2.1.0"
+async-stream = { workspace = true }
 async-trait = { workspace = true }
-itertools = { workspace = true }
-rand = { workspace = true }
-shellexpand = "3"
-sqlx = { workspace = true, features = ["sqlite", "regexp"] }
-minspan = "0.1.5"
-regex = "1.10.5"
-serde_regex = "1.1.0"
+base64 = { workspace = true }
+clap = { workspace = true }
+config = { workspace = true }
+derive_more = { workspace = true }
+dirs = { workspace = true }
+easy-cast = { workspace = true }
+enum_dispatch = { workspace = true }
+eyre = { workspace = true }
 fs-err = { workspace = true }
-sql-builder = { workspace = true }
-memchr = "2.7"
-rmp = { version = "0.8.14" }
-typed-builder = { workspace = true }
-tokio = { workspace = true }
+futures = { workspace = true }
+i18n-embed = { workspace = true }
+interim = { workspace = true }
+itertools = { workspace = true }
+jiff = { workspace = true }
+libsqlite3-sys = { workspace = true }
+memchr = { workspace = true }
+minspan = { workspace = true }
+mlua = { workspace = true, optional = true }
+notify = { workspace = true }
+prost = { workspace = true, optional = true }
+rand = { workspace = true }
+regex = { workspace = true }
+rmp-serde = { workspace = true }
+rust-embed = { workspace = true }
+secrecy = { workspace = true }
 semver = { workspace = true }
+serde = { workspace = true }
+serde_ignored = { workspace = true }
+serde_json = { workspace = true }
+serde_regex = { workspace = true }
+schemars = { workspace = true }
+serde_with = { workspace = true }
+sql-builder = { workspace = true }
+sqlx = { workspace = true, features = ["sqlite", "regexp"] }
+rusqlite = { workspace = true }
+parking_lot = { workspace = true }
 thiserror = { workspace = true }
-futures = "0.3"
-crypto_secretbox = "0.1.1"
-generic-array = { version = "0.14", features = ["serde"] }
-serde_with = "3.8.1"
+time = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-futures = { workspace = true }
+unicode-normalization = { workspace = true }
+typed-builder = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
 
 # encryption
-rusty_paseto = { version = "0.7.0", default-features = false }
-rusty_paserk = { version = "0.4.0", default-features = false, features = ["v4", "serde"] }
+rusty_paserk = { workspace = true }
+rusty_paseto = { workspace = true }
 
 # sync
-urlencoding = { version = "2.1.0", optional = true }
+indicatif = { workspace = true }
 reqwest = { workspace = true, optional = true }
-hex = { version = "0.4", optional = true }
-sha2 = { version = "0.10", optional = true }
-indicatif = "0.18.0"
-tiny-bip39 = "=1.0.0"
+reqwest-middleware = { workspace = true, optional = true, features = ["json", "query"] }
 
 # theme
-crossterm = { version = "0.28.1", features = ["serde"] }
-palette = { version = "0.7.5", features = ["serializing"] }
-lazy_static = "1.4.0"
-strum_macros = "0.26.3"
-strum = { version = "0.26.2", features = ["strum_macros"] }
+crossterm = { workspace = true, features = ["serde"] }
+palette = { workspace = true }
+strum = { workspace = true }
+strum_macros = { workspace = true }
+terminal-colorsaurus = { workspace = true }
+
+# packfiles, and ai-session record bodies
+zstd = { workspace = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["full"] }
+# This crate's tests require the `test-utils` feature in atuin-common.
+atuin-common = { workspace = true, features = ["test-utils"] }
 pretty_assertions = { workspace = true }
-testing_logger = "0.1.1"
+proptest = { workspace = true }
+rmp-serde = { workspace = true }
+rstest = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+wiremock = { workspace = true }
+
+[lints]
+workspace = true

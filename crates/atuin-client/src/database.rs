@@ -1,256 +1,577 @@
-use std::{
-    borrow::Cow,
-    env,
-    path::{Path, PathBuf},
-    str::FromStr,
-    time::Duration,
-};
+use std::collections::HashSet;
+use std::env;
+use std::ffi::OsStr;
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+use std::time::Duration;
 
-use async_trait::async_trait;
-use atuin_common::utils;
-use fs_err as fs;
+use atuin_common::db::sqlite::{Access, Sqlite as CommonSqlite, SqliteBuilder};
+use atuin_common::filter::{self, OrFilter};
+use atuin_common::path::DisplayRichExt;
+use atuin_common::time::{TimeZoneSpec, TimestampExt};
+use atuin_common::{db, utils};
+use atuin_domain::record::{CmdOrigin, UNKNOWN_USER};
+use easy_cast::{CastFloat, Conv};
+use futures::stream::BoxStream;
+use futures::{TryStreamExt as _, future};
 use itertools::Itertools;
-use rand::{Rng, distributions::Alphanumeric};
-use sql_builder::{SqlBuilder, SqlName, bind::Bind, esc, quote};
-use sqlx::{
-    Result, Row,
-    sqlite::{
-        SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
-        SqliteSynchronous,
-    },
-};
-use time::OffsetDateTime;
+use jiff::Timestamp;
+use sql_builder::bind::Bind;
+use sql_builder::{SqlBuilder, SqlName, esc, quote};
+use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::{Result, Row};
+use thiserror::Error;
+use tracing::instrument;
 
-use crate::{
-    history::{HistoryId, HistoryStats},
-    utils::get_host_user,
-};
-
-use super::{
-    history::History,
-    ordering,
-    settings::{FilterMode, SearchMode, Settings},
+use super::history::History;
+use super::ordering;
+use super::settings::{Dialect, FilterMode, SearchMode, Settings};
+use crate::history::{
+    AuthorKind, AuthorPattern, CommandRuns, HistoryId, HistoryStats, KNOWN_AGENTS, ShellSession,
+    all_user_author_filter,
 };
 
+#[derive(Clone)]
 pub struct Context {
     pub session: String,
     pub cwd: String,
-    pub hostname: String,
+    pub cmd_origin: CmdOrigin,
     pub host_id: String,
-    pub git_root: Option<PathBuf>,
+    pub vcs_root: Option<PathBuf>,
 }
 
-#[derive(Default, Clone)]
-pub struct OptFilters {
-    pub exit: Option<i64>,
-    pub exclude_exit: Option<i64>,
-    pub cwd: Option<String>,
-    pub exclude_cwd: Option<String>,
-    pub before: Option<String>,
-    pub after: Option<String>,
+#[derive(Clone, Default)]
+pub struct OptFilters<'a> {
+    /// Include any of these exit codes. An empty slice means no restriction.
+    pub exit: &'a [i64],
+    /// Exclude all of these exit codes. An empty slice means no restriction.
+    pub exclude_exit: &'a [i64],
+    /// Only commands that recorded a non-zero exit. Unlike `exclude_exit: &[0]`,
+    /// this also skips the `exit = -1` sentinel rows for commands still
+    /// running (or whose end hook never fired).
+    pub only_failed: bool,
+    pub cwd: Option<&'a str>,
+    pub exclude_cwd: Option<&'a str>,
+    pub before: Option<&'a str>,
+    pub after: Option<&'a str>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
     pub reverse: bool,
     pub include_duplicates: bool,
+    /// Author filter.
+    pub authors: OrFilter<&'a [AuthorPattern]>,
+    /// Shell filter. The empty string matches commands that have no recorded shell.
+    pub shells: OrFilter<&'a [String]>,
+    /// Time zone that `before`/`after` strings without an explicit offset are interpreted in,
+    /// and that relative phrases like "today" are anchored to. Pass `settings.timezone`; the
+    /// `Default` is UTC.
+    pub timezone: TimeZoneSpec,
+    /// Date dialect (day/month order) for parsing `before`/`after`. Pass `settings.dialect`.
+    pub dialect: Dialect,
 }
 
-pub fn current_context() -> Context {
-    let Ok(session) = env::var("ATUIN_SESSION") else {
-        eprintln!(
-            "ERROR: Failed to find $ATUIN_SESSION in the environment. Check that you have correctly set up your shell."
-        );
-        std::process::exit(1);
-    };
-    let hostname = get_host_user();
+/// Build a query [`Context`] without requiring a live shell session.
+///
+/// Outside of an atuin-hooked shell (e.g. when running as an MCP server),
+/// `ATUIN_SESSION` is unset; the session is left empty so session-scoped
+/// filters simply match nothing.
+#[instrument(level = "trace", skip_all, err)]
+pub async fn query_context(settings: &Settings) -> eyre::Result<Context> {
+    let session = atuin_common::env::var("ATUIN_SESSION").unwrap_or_default();
+    let cmd_origin = CmdOrigin::probe_current();
     let cwd = utils::get_current_dir();
-    let host_id = Settings::host_id().expect("failed to load host ID");
-    let git_root = utils::in_git_repo(cwd.as_str());
+    let host_id = settings.host_id().await?;
+    let vcs_root = utils::in_vcs_repo(&cwd);
 
-    Context {
+    Ok(Context {
         session,
-        hostname,
-        cwd,
-        git_root,
+        cmd_origin,
+        cwd: cwd.to_string_lossy().into(),
+        vcs_root,
         host_id: host_id.0.as_simple().to_string(),
+    })
+}
+
+#[instrument(level = "trace", skip_all, err)]
+pub async fn current_context(settings: &Settings) -> eyre::Result<Context> {
+    if atuin_common::env::var("ATUIN_SESSION").is_err() {
+        return Err(eyre::eyre!(
+            "Failed to find $ATUIN_SESSION in the environment. Check that you have correctly set \
+             up your shell."
+        ));
+    }
+
+    query_context(settings).await
+}
+
+impl Context {
+    #[must_use]
+    pub fn from_history(entry: &History) -> Self {
+        Self {
+            session: entry.session.clone(),
+            cwd: entry.cwd.clone(),
+            cmd_origin: entry.cmd_origin.clone(),
+            host_id: String::new(),
+            vcs_root: utils::in_vcs_repo(entry.cwd.as_ref()),
+        }
+    }
+
+    /// The [`FilterMode::Workspace`] prefix: repo root when there is one, cwd otherwise.
+    fn workspace_root(&self) -> String {
+        match &self.vcs_root {
+            Some(vcs_root) => vcs_root.to_string_lossy().into_owned(),
+            None => self.cwd.clone(),
+        }
     }
 }
 
-#[async_trait]
-pub trait Database: Send + Sync + 'static {
-    async fn save(&self, h: &History) -> Result<()>;
-    async fn save_bulk(&self, h: &[History]) -> Result<()>;
+/// Each entry is OR'd: [`AuthorPattern::AllUser`] → not an agent, [`AuthorPattern::AllAgent`] → an
+/// agent, [`AuthorPattern::Name`] → exact match.
+fn apply_author_filter(sql: &mut SqlBuilder, authors: OrFilter<&[AuthorPattern]>) {
+    let authors = match authors.items() {
+        filter::Items::All => return,
+        filter::Items::Some(a) => a,
+    };
 
-    async fn load(&self, id: &str) -> Result<Option<History>>;
-    async fn list(
-        &self,
-        filters: &[FilterMode],
-        context: &Context,
-        max: Option<usize>,
-        unique: bool,
-        include_deleted: bool,
-    ) -> Result<Vec<History>>;
-    async fn range(&self, from: OffsetDateTime, to: OffsetDateTime) -> Result<Vec<History>>;
+    // The username half of `hostname`, which is what `author` falls back to when nothing set it.
+    let user_expr = "CASE WHEN instr(hostname, ':') > 0 THEN substr(hostname, instr(hostname, \
+                     ':') + 1) ELSE hostname END";
 
-    async fn update(&self, h: &History) -> Result<()>;
-    async fn history_count(&self, include_deleted: bool) -> Result<i64>;
+    let author_expr = std::fmt::from_fn(|f| {
+        write!(f, "CASE WHEN author IS NULL OR trim(author) = '' THEN {user_expr} ELSE author END")
+    });
 
-    async fn last(&self) -> Result<Option<History>>;
-    async fn before(&self, timestamp: OffsetDateTime, count: i64) -> Result<Vec<History>>;
+    let defaulted_expr = format!(
+        "CASE WHEN instr(hostname, ':') = 0 THEN hostname WHEN substr(hostname, instr(hostname, \
+         ':') + 1) = {unknown} THEN substr(hostname, 1, instr(hostname, ':') - 1) ELSE \
+         substr(hostname, instr(hostname, ':') + 1) END",
+        unknown = quote(UNKNOWN_USER),
+    );
 
-    async fn delete(&self, h: History) -> Result<()>;
-    async fn delete_rows(&self, ids: &[HistoryId]) -> Result<()>;
-    async fn deleted(&self) -> Result<Vec<History>>;
+    // Mirrors [`History::is_agent`]: a recorded kind wins, and without one a known agent name means
+    // an agent, unless the author is only the name it defaulted to — a NULL/blank author *is* only
+    // that name, so it is never an agent. A kind we don't recognise (written by a newer version)
+    // falls through to the name heuristic, exactly like [`AuthorKind::from_repr`] mapping it to
+    // `None` — and so does a NULL kind, because `NULL IN (...)` is not true.
+    let is_agent = || {
+        format!(
+            "CASE WHEN author_kind IN ({kinds}) THEN author_kind = {agent} WHEN author IS NULL OR \
+             trim(author) = '' THEN 0 ELSE author IN ({names}) AND author <> {defaulted_expr} END",
+            kinds = AuthorKind::VARIANTS.iter().map(|kind| kind.as_u8()).join(", "),
+            agent = AuthorKind::Agent.as_u8(),
+            names = KNOWN_AGENTS.iter().map(quote).join(", "),
+        )
+    };
 
-    // Yes I know, it's a lot.
-    // Could maybe break it down to a searchparams struct or smth but that feels a little... pointless.
-    // Been debating maybe a DSL for search? eg "before:time limit:1 the query"
-    #[allow(clippy::too_many_arguments)]
-    async fn search(
-        &self,
-        search_mode: SearchMode,
-        filter: FilterMode,
-        context: &Context,
-        query: &str,
-        filter_options: OptFilters,
-    ) -> Result<Vec<History>>;
+    let mut conditions = authors.iter().map(|author| match author {
+        AuthorPattern::AllUser => format!("NOT ({})", is_agent()),
+        AuthorPattern::AllAgent => is_agent(),
+        AuthorPattern::Name(name) => {
+            format!("{author_expr} = {}", quote(name))
+        }
+    });
 
-    async fn query_history(&self, query: &str) -> Result<Vec<History>>;
+    // Note: `conditions` cannot be empty; `OrFilter::items` is always non-empty.
+    sql.and_where(format!("({})", conditions.join(" OR ")));
+}
 
-    async fn all_with_count(&self) -> Result<Vec<(History, i32)>>;
+fn apply_shell_filter(sql: &mut SqlBuilder, shells: OrFilter<&[String]>) {
+    let shells = match shells.items() {
+        filter::Items::All => return,
+        filter::Items::Some(s) => s,
+    };
 
-    async fn stats(&self, h: &History) -> Result<HistoryStats>;
+    let mut include_null = false;
+    let nonempty_shells = shells.iter().filter(|s| {
+        let is_empty = s.is_empty();
+        if is_empty {
+            include_null = true;
+        }
+        !is_empty
+    });
 
-    async fn get_dups(&self, before: i64, dupkeep: u32) -> Result<Vec<History>>;
+    let shell_list = nonempty_shells.map(quote).join(", ");
+    let mut cond = (!shell_list.is_empty()).then(|| format!("shell in ({shell_list})"));
+
+    if include_null {
+        // `SqlBuilder::and_where` wraps the whole expression in parentheses; we don't need to add
+        // them here.
+        cond = Some(cond.map_or_else(String::new, |s| s + " OR ") + "shell IS NULL");
+    }
+
+    // `OrFilter::items` is always non-empty.
+    sql.and_where(cond.expect("nonempty list of shells must result in at least one condition"));
+}
+
+/// SQL predicate and bound values for [`FilterMode::Workspace`]: `cwd` is `root` or below it.
+fn workspace_sql_filter(root: &str) -> (&'static str, [String; 2]) {
+    const WORKSPACE_SQL_FILTER: &str = "(cwd = ?1 or cwd like ?2 escape '\\')";
+
+    // Bare `cwd LIKE 'root%'` also matches a sibling with that same prefix.
+    // The trailing separator ensures that won't happen.
+    let prefix = Path::new(root).display_rich().trailing_slash(true).to_string();
+
+    // Keep filesystem roots intact, including Windows drive and UNC roots.
+    let exact = if Path::new(root).parent().is_none() {
+        root
+    } else {
+        prefix.strip_suffix(MAIN_SEPARATOR).unwrap_or(&prefix)
+    };
+
+    // The escape character goes first, or the later arms escape the backslashes it adds.
+    let escaped = prefix.replace('\\', r"\\").replace('%', r"\%").replace('_', r"\_");
+    (WORKSPACE_SQL_FILTER, [exact.to_owned(), format!("{escaped}%")])
+}
+
+/// SQL predicate to match for a [`CmdOrigin`].
+fn origin_sql_filter(origin: &CmdOrigin) -> String {
+    // This helper implements logic to support host-only matching against a combined host:user pair.
+    // Normally, you'd think we could just do
+    // `lower(hostname) = {origin.host().into_inner().to_lowercase()}`, but that does not work.
+    //
+    // Normally, `CmdOrigin` is intended to be serialized as a string "<host>:<user>", but, certain
+    // parsing logic we historically had would parse a string "<host>", rather than
+    // "<host>:unknown-user" (which other logic did). An example offender is the `nushell` importer.
+    //
+    // The database column `hostname` is a misnomer -- it actually refers to the `cmd_origin`. Some
+    // importers, have parsed it as "<host>:<user>", others as "<host>" and others yet as "<host>:".
+    //
+    // In effect, there's this crappy data in the database. Another case for writing
+    // application-specific types.
+    //
+    // You'd think that we could apply a migration and call it a day, but unfortunately that doesn't
+    // work -- the `history` table is actually a cache over the `records` table, and the records
+    // table only holds this information in encrypted, synced form. If we want to get it, we need to
+    // decrypt all the local `records` rows, patch them up, re-encrypt them and then sync that to
+    // the cloud. Recipe for disaster.
+    //
+    // So this function exists.
+    let host = origin.host().into_inner().to_lowercase();
+    format!(
+        "(lower(hostname) = {eq} OR (lower(hostname) >= {lo} AND lower(hostname) < {hi}))",
+        eq = quote(&host),
+        lo = quote(format!("{host}:")),
+        hi = quote(format!("{host};")),
+    )
+}
+
+/// Controls the type of search [`Sqlite::search`] performs.
+///
+/// This is a narrower set of modes than [`SearchMode`], which also contains modes that apply only
+/// to interactive searches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DbSearchMode {
+    Prefix,
+    FullText,
+    Fuzzy,
+}
+
+impl From<DbSearchMode> for SearchMode {
+    fn from(mode: DbSearchMode) -> Self {
+        match mode {
+            DbSearchMode::Prefix => Self::Prefix,
+            DbSearchMode::FullText => Self::FullText,
+            DbSearchMode::Fuzzy => Self::Fuzzy,
+        }
+    }
+}
+
+// This impl is here rather than in settings.rs where `SearchMode` is defined to avoid having
+// modules that cyclicly import each other, which isn't strictly disallowed but could be confusing.
+impl SearchMode {
+    /// Get the [`DbSearchMode`] that most closely matches this [`SearchMode`].
+    ///
+    /// This maps [`SearchMode::DaemonFuzzy`], which is interactive-only, to
+    /// [`DbSearchMode::Fuzzy`].
+    #[must_use]
+    pub fn closest_db_mode(self) -> DbSearchMode {
+        match self {
+            Self::Prefix => DbSearchMode::Prefix,
+            Self::FullText => DbSearchMode::FullText,
+            Self::Fuzzy | Self::DaemonFuzzy => DbSearchMode::Fuzzy,
+        }
+    }
+}
+
+pub const HISTORY_COLUMNS: &str = "id, timestamp, duration, exit, command, cwd, session, \
+                                   hostname, deleted_at, author, intent, shell, author_kind";
+
+/// The live entries that a delete removed.
+///
+/// Only [`Sqlite::delete_rows`] records a deleted row. Other code can only add an entry that was
+/// never saved, with [`Self::add_unsaved`].
+#[derive(Debug, Default)]
+pub struct DeletedLiveRows {
+    ids: HashSet<HistoryId>,
+    commands: HashSet<String>,
+}
+
+impl DeletedLiveRows {
+    /// How many distinct live entries were deleted.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Whether no live entry was deleted.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// Whether the entry `id` was deleted.
+    #[must_use]
+    pub fn contains(&self, id: HistoryId) -> bool {
+        self.ids.contains(&id)
+    }
+
+    /// The distinct commands of the deleted entries.
+    #[must_use]
+    pub const fn commands(&self) -> &HashSet<String> {
+        &self.commands
+    }
+
+    /// Take the distinct commands of the deleted entries.
+    #[must_use]
+    pub fn into_commands(self) -> HashSet<String> {
+        self.commands
+    }
+
+    /// Record that the entry `id` of `command` was deleted, when that entry's save to the database
+    /// failed. If the entry has a row after all, it still counts once.
+    pub fn add_unsaved(&mut self, id: HistoryId, command: String) {
+        self.add(id, command);
+    }
+
+    /// Merge the result of another chunk of a delete into this one.
+    pub fn extend(&mut self, other: Self) {
+        self.ids.extend(other.ids);
+        self.commands.extend(other.commands);
+    }
+
+    fn add(&mut self, id: HistoryId, command: String) {
+        self.ids.insert(id);
+        self.commands.insert(command);
+    }
+}
+
+/// A row that [`Sqlite::delete_rows`] removed.
+#[derive(sqlx::FromRow)]
+struct RemovedRow {
+    id: HistoryId,
+    command: String,
+    live: bool,
 }
 
 // Intended for use on a developer machine and not a sync server.
 // TODO: implement IntoIterator
 #[derive(Debug, Clone)]
 pub struct Sqlite {
-    pub pool: SqlitePool,
+    sqlite: CommonSqlite,
+}
+
+impl From<CommonSqlite> for Sqlite {
+    fn from(value: CommonSqlite) -> Self {
+        Self { sqlite: value }
+    }
+}
+
+impl<'r> ::sqlx::FromRow<'r, SqliteRow> for History {
+    fn from_row(row: &'r SqliteRow) -> ::sqlx::Result<Self> {
+        let deleted_at: Option<i64> = row.try_get("deleted_at")?;
+        let hostname: String = row.try_get("hostname")?;
+        let author: Option<String> = row.try_get("author").ok().flatten();
+        let author = author.filter(|author| !author.trim().is_empty()).unwrap_or_else(|| {
+            CmdOrigin::try_from(hostname.clone())
+                .map_or_else(|err| err.0, |origin| origin.user().into_inner().to_owned())
+        });
+        let intent: Option<String> = row.try_get("intent").ok().flatten();
+        let intent = intent.filter(|intent| !intent.trim().is_empty());
+        let shell: Option<String> = row.try_get("shell").ok().flatten();
+        let author_kind: Option<i64> = row.try_get("author_kind").ok().flatten();
+        let author_kind =
+            author_kind.and_then(|kind| u8::try_from(kind).ok()).and_then(AuthorKind::from_repr);
+
+        Ok(Self::from_db()
+            .id(row.try_get("id")?)
+            .timestamp(Timestamp::from_unix_nanos_i64(row.try_get("timestamp")?))
+            .duration(row.try_get("duration")?)
+            .exit(row.try_get("exit")?)
+            .command(row.try_get("command")?)
+            .cwd(row.try_get("cwd")?)
+            .session(row.try_get("session")?)
+            .hostname(hostname)
+            .author(author)
+            .intent(intent)
+            .deleted_at(deleted_at.map(Timestamp::from_unix_nanos_i64))
+            .shell(shell)
+            .author_kind(author_kind)
+            .build()
+            .into())
+    }
+}
+
+/// A grouped history row plus its aggregate `count(*)`, used by the deduplicated
+/// list/search query. `#[sqlx(flatten)]` reuses `History`'s `FromRow` impl.
+#[derive(sqlx::FromRow)]
+struct HistoryWithCount {
+    #[sqlx(flatten)]
+    history: History,
+    count: i32,
+}
+
+/// A failure while migrating a local sqlite database on startup.
+#[derive(Debug, Error)]
+pub enum DbSetupError {
+    #[error(
+        "This copy of Atuin cannot open a database likely updated by a newer version.\nYou may \
+         have multiple versions of Atuin installed, and your shell is running an older \
+         copy.\nRunning executable: {}\n\nCheck `atuin --version` and `which -a atuin` \
+         (`where.exe atuin` on Windows).\nUpdate Atuin and remove older copies from your PATH, \
+         then restart your shells and any Atuin daemon.\nDo not delete your database files or \
+         migration records: this may lose your history.",
+        .executable.display()
+    )]
+    IncompatibleVersion {
+        executable: PathBuf,
+        #[source]
+        source: sqlx::migrate::MigrateError,
+    },
+    #[error(transparent)]
+    Migrate(sqlx::migrate::MigrateError),
+}
+
+impl From<sqlx::migrate::MigrateError> for DbSetupError {
+    fn from(error: sqlx::migrate::MigrateError) -> Self {
+        match error {
+            sqlx::migrate::MigrateError::VersionMissing(_) => Self::IncompatibleVersion {
+                executable: env::current_exe()
+                    .unwrap_or_else(|_| PathBuf::from("<unable to determine executable path>")),
+                source: error,
+            },
+            other => Self::Migrate(other),
+        }
+    }
 }
 
 impl Sqlite {
-    pub async fn new(path: impl AsRef<Path>, timeout: f64) -> Result<Self> {
+    #[instrument(level = "trace", skip_all, fields(timeout = ?timeout), err)]
+    pub async fn new(path: impl AsRef<OsStr>, timeout: Duration) -> eyre::Result<Self> {
         let path = path.as_ref();
         debug!("opening sqlite database at {path:?}");
 
-        if utils::broken_symlink(path) {
-            eprintln!(
-                "Atuin: Sqlite db path ({path:?}) is a broken symlink. Unable to read or create replacement."
-            );
-            std::process::exit(1);
-        }
-
-        if !path.exists()
-            && let Some(dir) = path.parent()
-        {
-            fs::create_dir_all(dir)?;
-        }
-
-        let opts = SqliteConnectOptions::from_str(path.as_os_str().to_str().unwrap())?
-            .journal_mode(SqliteJournalMode::Wal)
-            .optimize_on_close(true, None)
-            .synchronous(SqliteSynchronous::Normal)
-            .with_regexp()
-            .create_if_missing(true);
-
-        let pool = SqlitePoolOptions::new()
-            .acquire_timeout(Duration::from_secs_f64(timeout))
-            .connect_with(opts)
-            .await?;
-
-        Self::setup_db(&pool).await?;
-        Ok(Self { pool })
-    }
-
-    pub async fn sqlite_version(&self) -> Result<String> {
-        sqlx::query_scalar("SELECT sqlite_version()")
-            .fetch_one(&self.pool)
+        Self::from_builder(CommonSqlite::builder(path).access(Access::PreferReadWrite), timeout)
             .await
     }
 
-    async fn setup_db(pool: &SqlitePool) -> Result<()> {
+    pub async fn in_memory(timeout: Duration) -> eyre::Result<Self> {
+        Self::from_builder(CommonSqlite::builder_in_memory(), timeout).await
+    }
+
+    async fn from_builder(builder: SqliteBuilder<'_>, timeout: Duration) -> eyre::Result<Self> {
+        let sqlite = builder.timeout(timeout).regexp().open().await?;
+
+        Self::setup_db(sqlite.pool()).await?;
+
+        Ok(Self { sqlite })
+    }
+
+    /// Close the underlying connection pool. Test-only: used to force query errors.
+    #[cfg(test)]
+    pub(crate) async fn close(&self) {
+        self.sqlite.pool().close().await;
+    }
+
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn sqlite_version(&self) -> eyre::Result<semver::Version> {
+        Ok(self.sqlite.info().await.version?)
+    }
+
+    #[instrument(level = "trace", skip_all, err)]
+    async fn setup_db(pool: &SqlitePool) -> std::result::Result<(), DbSetupError> {
         debug!("running sqlite database setup");
 
-        sqlx::migrate!("./migrations").run(pool).await?;
+        db::migrate!(pool, "./migrations").await?;
 
         Ok(())
     }
 
+    #[instrument(level = "trace", skip_all, fields(id = ?h.id), err)]
     async fn save_raw(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, h: &History) -> Result<()> {
-        sqlx::query(
-            "insert or ignore into history(id, timestamp, duration, exit, command, cwd, session, hostname, deleted_at)
-                values(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        db::query(
+            "insert or ignore into history(
+                id, timestamp, duration, exit, command, cwd, session, hostname, author, intent,
+                deleted_at, shell, author_kind
+            ) values(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )
-        .bind(h.id.0.as_str())
-        .bind(h.timestamp.unix_timestamp_nanos() as i64)
+        .bind(h.id)
+        .bind(i64::conv(h.timestamp.as_nanosecond()))
         .bind(h.duration)
         .bind(h.exit)
         .bind(h.command.as_str())
         .bind(h.cwd.as_str())
         .bind(h.session.as_str())
-        .bind(h.hostname.as_str())
-        .bind(h.deleted_at.map(|t|t.unix_timestamp_nanos() as i64))
+        .bind(h.cmd_origin.as_str())
+        .bind(h.author.as_str())
+        .bind(h.intent.as_deref())
+        .bind(h.deleted_at.map(|t| i64::conv(t.as_nanosecond())))
+        .bind(h.shell.as_deref())
+        .bind(h.author_kind.map(|kind| i64::from(kind.as_u8())))
         .execute(&mut **tx)
         .await?;
 
         Ok(())
     }
 
-    async fn delete_row_raw(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        id: HistoryId,
-    ) -> Result<()> {
-        sqlx::query("delete from history where id = ?1")
-            .bind(id.0.as_str())
-            .execute(&mut **tx)
-            .await?;
-
-        Ok(())
-    }
-
-    fn query_history(row: SqliteRow) -> History {
-        let deleted_at: Option<i64> = row.get("deleted_at");
-
-        History::from_db()
-            .id(row.get("id"))
-            .timestamp(
-                OffsetDateTime::from_unix_timestamp_nanos(row.get::<i64, _>("timestamp") as i128)
-                    .unwrap(),
-            )
-            .duration(row.get("duration"))
-            .exit(row.get("exit"))
-            .command(row.get("command"))
-            .cwd(row.get("cwd"))
-            .session(row.get("session"))
-            .hostname(row.get("hostname"))
-            .deleted_at(
-                deleted_at.and_then(|t| OffsetDateTime::from_unix_timestamp_nanos(t as i128).ok()),
-            )
-            .build()
-            .into()
-    }
-}
-
-#[async_trait]
-impl Database for Sqlite {
-    async fn save(&self, h: &History) -> Result<()> {
+    #[instrument(level = "trace", skip_all, fields(id = ?h.id), err)]
+    pub async fn save(&self, h: &History) -> Result<()> {
         debug!("saving history to sqlite");
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite.pool().begin().await?;
         Self::save_raw(&mut tx, h).await?;
         tx.commit().await?;
 
         Ok(())
     }
 
-    async fn save_bulk(&self, h: &[History]) -> Result<()> {
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn save_bulk<'a>(&self, h: impl IntoIterator<Item = &'a History>) -> Result<()> {
+        let mut h = h.into_iter().peekable();
+        if h.peek().is_none() {
+            return Ok(());
+        }
+
         debug!("saving history to sqlite");
 
-        let mut tx = self.pool.begin().await?;
+        const HISTORY_INSERT_COLUMNS: usize = 13;
+        let rows_per_insert =
+            (self.sqlite.info().await.variable_number_limit() / HISTORY_INSERT_COLUMNS).max(1);
 
-        for i in h {
-            Self::save_raw(&mut tx, i).await?;
+        let mut tx = self.sqlite.pool().begin().await?;
+
+        while h.peek().is_some() {
+            let mut builder = sqlx::QueryBuilder::new(
+                "insert or ignore into history(
+                    id, timestamp, duration, exit, command, cwd, session, hostname, author, intent,
+                    deleted_at, shell, author_kind
+                ) ",
+            );
+
+            builder.push_values(h.by_ref().take(rows_per_insert), |mut b, h| {
+                b.push_bind(h.id)
+                    .push_bind(i64::conv(h.timestamp.as_nanosecond()))
+                    .push_bind(h.duration)
+                    .push_bind(h.exit)
+                    .push_bind(h.command.as_str())
+                    .push_bind(h.cwd.as_str())
+                    .push_bind(h.session.as_str())
+                    .push_bind(h.cmd_origin.as_str())
+                    .push_bind(h.author.as_str())
+                    .push_bind(h.intent.as_deref())
+                    .push_bind(h.deleted_at.map(|t| i64::conv(t.as_nanosecond())))
+                    .push_bind(h.shell.as_deref())
+                    .push_bind(h.author_kind.map(|kind| i64::from(kind.as_u8())));
+            });
+
+            builder.build().execute(&mut *tx).await?;
         }
 
         tx.commit().await?;
@@ -258,71 +579,88 @@ impl Database for Sqlite {
         Ok(())
     }
 
-    async fn load(&self, id: &str) -> Result<Option<History>> {
+    #[instrument(level = "trace", skip_all, fields(id = ?id), err)]
+    pub async fn load(&self, id: HistoryId) -> Result<Option<History>> {
         debug!("loading history item {}", id);
 
-        let res = sqlx::query("select * from history where id = ?1")
-            .bind(id)
-            .map(Self::query_history)
-            .fetch_optional(&self.pool)
-            .await?;
+        let res = db::query_as::<_, History>(sqlx::AssertSqlSafe(format!(
+            "select {HISTORY_COLUMNS} from history where id = ?1"
+        )))
+        .bind(id)
+        .fetch_optional(self.sqlite.pool())
+        .await?;
 
         Ok(res)
     }
 
-    async fn update(&self, h: &History) -> Result<()> {
+    #[instrument(level = "trace", skip_all, fields(id = ?h.id), err)]
+    pub async fn update(&self, h: &History) -> Result<()> {
         debug!("updating sqlite history");
 
-        sqlx::query(
+        db::query(
             "update history
-                set timestamp = ?2, duration = ?3, exit = ?4, command = ?5, cwd = ?6, session = ?7, hostname = ?8, deleted_at = ?9
+                set timestamp = ?2, duration = ?3, exit = ?4, command = ?5, cwd = ?6, session = \
+             ?7, hostname = ?8, author = ?9, intent = ?10, deleted_at = ?11, author_kind = ?12
                 where id = ?1",
         )
-        .bind(h.id.0.as_str())
-        .bind(h.timestamp.unix_timestamp_nanos() as i64)
+        .bind(h.id)
+        .bind(i64::conv(h.timestamp.as_nanosecond()))
         .bind(h.duration)
         .bind(h.exit)
         .bind(h.command.as_str())
         .bind(h.cwd.as_str())
         .bind(h.session.as_str())
-        .bind(h.hostname.as_str())
-        .bind(h.deleted_at.map(|t|t.unix_timestamp_nanos() as i64))
-        .execute(&self.pool)
+        .bind(h.cmd_origin.as_str())
+        .bind(h.author.as_str())
+        .bind(h.intent.as_deref())
+        .bind(h.deleted_at.map(|t| i64::conv(t.as_nanosecond())))
+        .bind(h.author_kind.map(|kind| i64::from(kind.as_u8())))
+        .execute(self.sqlite.pool())
         .await?;
 
         Ok(())
     }
 
     // make a unique list, that only shows the *newest* version of things
-    async fn list(
+    #[instrument(level = "trace", skip_all, fields(unique, include_deleted), err)]
+    pub async fn list(
         &self,
-        filters: &[FilterMode],
+        filters: impl IntoIterator<Item = FilterMode>,
         context: &Context,
         max: Option<usize>,
         unique: bool,
         include_deleted: bool,
+        range: Option<(Timestamp, Timestamp)>,
     ) -> Result<Vec<History>> {
         debug!("listing history");
 
         let mut query = SqlBuilder::select_from(SqlName::new("history").alias("h").baquoted());
-        query.field("*").order_desc("timestamp");
+        query.field(HISTORY_COLUMNS).order_desc("timestamp");
         if !include_deleted {
             query.and_where_is_null("deleted_at");
         }
 
-        let git_root = if let Some(git_root) = context.git_root.clone() {
-            git_root.to_str().unwrap_or("/").to_string()
-        } else {
-            context.cwd.clone()
-        };
+        let mut workspace_values = None;
+        let session_start = ShellSession::parse(&context.session).map(|s| s.start_unix_nanos());
 
         for filter in filters {
             match filter {
                 FilterMode::Global => &mut query,
-                FilterMode::Host => query.and_where_eq("hostname", quote(&context.hostname)),
+                FilterMode::Host => query.and_where(origin_sql_filter(&context.cmd_origin)),
                 FilterMode::Session => query.and_where_eq("session", quote(&context.session)),
+                FilterMode::SessionPreload => {
+                    query.and_where_eq("session", quote(&context.session));
+                    if let Some(session_start) = session_start {
+                        query.or_where_lt("timestamp", session_start);
+                    }
+                    &mut query
+                }
                 FilterMode::Directory => query.and_where_eq("cwd", quote(&context.cwd)),
-                FilterMode::Workspace => query.and_where_like_left("cwd", &git_root),
+                FilterMode::Workspace => {
+                    let (filter, values) = workspace_sql_filter(&context.workspace_root());
+                    workspace_values = Some(values);
+                    query.and_where(filter)
+                }
             };
         }
 
@@ -334,195 +672,163 @@ impl Database for Sqlite {
             query.limit(max);
         }
 
+        // Inclusive on both ends, matching `range()`. `stats` relies on this to count a
+        // command recorded exactly on a period boundary (e.g. at midnight).
+        if let Some((from, to)) = range {
+            query.and_where_ge("timestamp", i64::conv(from.as_nanosecond()));
+            query.and_where_le("timestamp", i64::conv(to.as_nanosecond()));
+        }
+
         let query = query.sql().expect("bug in list query. please report");
 
-        let res = sqlx::query(&query)
-            .map(Self::query_history)
-            .fetch_all(&self.pool)
-            .await?;
+        let mut query = db::query_as::<_, History>(sqlx::AssertSqlSafe(query));
+        for value in workspace_values.into_iter().flatten() {
+            query = query.bind(value);
+        }
+        let res = query.fetch_all(self.sqlite.pool()).await?;
 
         Ok(res)
     }
 
-    async fn range(&self, from: OffsetDateTime, to: OffsetDateTime) -> Result<Vec<History>> {
+    #[instrument(level = "trace", skip_all, fields(from = ?from, to = ?to), err)]
+    pub async fn range(&self, from: Timestamp, to: Timestamp) -> Result<Vec<History>> {
         debug!("listing history from {:?} to {:?}", from, to);
 
-        let res = sqlx::query(
-            "select * from history where timestamp >= ?1 and timestamp <= ?2 order by timestamp asc",
-        )
-        .bind(from.unix_timestamp_nanos() as i64)
-        .bind(to.unix_timestamp_nanos() as i64)
-            .map(Self::query_history)
-        .fetch_all(&self.pool)
+        let res = db::query_as::<_, History>(sqlx::AssertSqlSafe(format!(
+            "select {HISTORY_COLUMNS} from history where timestamp >= ?1 and timestamp <= ?2 \
+             order by timestamp asc"
+        )))
+        .bind(i64::conv(from.as_nanosecond()))
+        .bind(i64::conv(to.as_nanosecond()))
+        .fetch_all(self.sqlite.pool())
         .await?;
 
         Ok(res)
     }
 
-    async fn last(&self) -> Result<Option<History>> {
-        let res = sqlx::query(
-            "select * from history where duration >= 0 order by timestamp desc limit 1",
-        )
-        .map(Self::query_history)
-        .fetch_optional(&self.pool)
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn last(&self) -> Result<Option<History>> {
+        let res = db::query_as::<_, History>(sqlx::AssertSqlSafe(format!(
+            "select {HISTORY_COLUMNS} from history where duration >= 0 order by timestamp desc \
+             limit 1"
+        )))
+        .fetch_optional(self.sqlite.pool())
         .await?;
 
         Ok(res)
     }
 
-    async fn before(&self, timestamp: OffsetDateTime, count: i64) -> Result<Vec<History>> {
-        let res = sqlx::query(
-            "select * from history where timestamp < ?1 order by timestamp desc limit ?2",
-        )
-        .bind(timestamp.unix_timestamp_nanos() as i64)
+    #[instrument(level = "trace", skip_all, fields(count), err)]
+    pub async fn before(&self, timestamp: Timestamp, count: i64) -> Result<Vec<History>> {
+        let res = db::query_as::<_, History>(sqlx::AssertSqlSafe(format!(
+            "select {HISTORY_COLUMNS} from history where timestamp < ?1 order by timestamp desc \
+             limit ?2"
+        )))
+        .bind(i64::conv(timestamp.as_nanosecond()))
         .bind(count)
-        .map(Self::query_history)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite.pool())
         .await?;
 
         Ok(res)
     }
 
-    async fn deleted(&self) -> Result<Vec<History>> {
-        let res = sqlx::query("select * from history where deleted_at is not null")
-            .map(Self::query_history)
-            .fetch_all(&self.pool)
-            .await?;
-
-        Ok(res)
-    }
-
-    async fn history_count(&self, include_deleted: bool) -> Result<i64> {
+    #[instrument(level = "trace", skip_all, fields(include_deleted), err)]
+    pub async fn history_count(&self, include_deleted: bool) -> Result<i64> {
         let query = if include_deleted {
             "select count(1) from history"
         } else {
             "select count(1) from history where deleted_at is null"
         };
 
-        let res: (i64,) = sqlx::query_as(query).fetch_one(&self.pool).await?;
+        let res: (i64,) = db::query_as(query).fetch_one(self.sqlite.pool()).await?;
         Ok(res.0)
     }
 
-    async fn search(
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn search(
         &self,
-        search_mode: SearchMode,
+        search_mode: DbSearchMode,
         filter: FilterMode,
         context: &Context,
         query: &str,
-        filter_options: OptFilters,
+        filter_options: OptFilters<'_>,
     ) -> Result<Vec<History>> {
+        // Build the inner query holding all of the user's filters (filter mode,
+        // fuzzy/regex command matches, exit/cwd/date filters, author, deleted_at).
+        // Deduplication, ordering and limiting are applied by the outer query
+        // built below, so that the timestamp-ordered scan can early-terminate.
         let mut sql = SqlBuilder::select_from("history");
+        sql.field(HISTORY_COLUMNS);
 
-        if !filter_options.include_duplicates {
-            sql.group_by("command").having("max(timestamp)");
-        }
-
-        if let Some(limit) = filter_options.limit {
-            sql.limit(limit);
-        }
-
-        if let Some(offset) = filter_options.offset {
-            sql.offset(offset);
-        }
-
-        if filter_options.reverse {
-            sql.order_asc("timestamp");
-        } else {
-            sql.order_desc("timestamp");
-        }
-
-        let git_root = if let Some(git_root) = context.git_root.clone() {
-            git_root.to_str().unwrap_or("/").to_string()
-        } else {
-            context.cwd.clone()
-        };
+        let mut workspace_values = None;
+        let session_start = ShellSession::parse(&context.session).map(|s| s.start_unix_nanos());
 
         match filter {
             FilterMode::Global => &mut sql,
-            FilterMode::Host => {
-                sql.and_where_eq("lower(hostname)", quote(context.hostname.to_lowercase()))
-            }
+            FilterMode::Host => sql.and_where(origin_sql_filter(&context.cmd_origin)),
             FilterMode::Session => sql.and_where_eq("session", quote(&context.session)),
+            FilterMode::SessionPreload => {
+                sql.and_where_eq("session", quote(&context.session));
+                if let Some(session_start) = session_start {
+                    sql.or_where_lt("timestamp", session_start);
+                }
+                &mut sql
+            }
             FilterMode::Directory => sql.and_where_eq("cwd", quote(&context.cwd)),
-            FilterMode::Workspace => sql.and_where_like_left("cwd", git_root),
+            FilterMode::Workspace => {
+                let (filter, values) = workspace_sql_filter(&context.workspace_root());
+                workspace_values = Some(values);
+                sql.and_where(filter)
+            }
         };
 
         let orig_query = query;
 
         let mut regexes = Vec::new();
         match search_mode {
-            SearchMode::Prefix => sql.and_where_like_left("command", query.replace('*', "%")),
-            _ => {
+            DbSearchMode::Prefix => sql.and_where_like_left("command", query.replace('*', "%")),
+            DbSearchMode::FullText | DbSearchMode::Fuzzy => {
                 let mut is_or = false;
-                let mut regex = None;
-                for part in query.split_inclusive(' ') {
-                    let query_part: Cow<str> = match (&mut regex, part.starts_with("r/")) {
-                        (None, false) => {
-                            if part.trim_end().is_empty() {
-                                continue;
-                            }
-                            Cow::Owned(part.trim_end().replace('*', "%")) // allow wildcard char
-                        }
-                        (None, true) => {
-                            if part[2..].trim_end().ends_with('/') {
-                                let end_pos = part.trim_end().len() - 1;
-                                regexes.push(String::from(&part[2..end_pos]));
-                            } else {
-                                regex = Some(String::from(&part[2..]));
-                            }
-                            continue;
-                        }
-                        (Some(r), _) => {
-                            if part.trim_end().ends_with('/') {
-                                let end_pos = part.trim_end().len() - 1;
-                                r.push_str(&part.trim_end()[..end_pos]);
-                                regexes.push(regex.take().unwrap());
-                            } else {
-                                r.push_str(part);
-                            }
-                            continue;
-                        }
-                    };
-
+                for token in QueryTokenizer::new(query) {
                     // TODO smart case mode could be made configurable like in fzf
-                    let (is_glob, glob) = if query_part.contains(char::is_uppercase) {
+                    let (is_glob, glob) = if token.has_uppercase() {
                         (true, "*")
                     } else {
                         (false, "%")
                     };
-
-                    let (is_inverse, query_part) = match query_part.strip_prefix('!') {
-                        Some(stripped) => (true, Cow::Borrowed(stripped)),
-                        None => (false, query_part),
-                    };
-
-                    #[allow(clippy::if_same_then_else)]
-                    let param = if query_part == "|" {
-                        if !is_or {
-                            is_or = true;
+                    let param = match token {
+                        QueryToken::Regex(r) => {
+                            regexes.push(String::from(r));
                             continue;
-                        } else {
-                            format!("{glob}|{glob}")
                         }
-                    } else if let Some(term) = query_part.strip_prefix('^') {
-                        format!("{term}{glob}")
-                    } else if let Some(term) = query_part.strip_suffix('$') {
-                        format!("{glob}{term}")
-                    } else if let Some(term) = query_part.strip_prefix('\'') {
-                        format!("{glob}{term}{glob}")
-                    } else if is_inverse {
-                        format!("{glob}{query_part}{glob}")
-                    } else if search_mode == SearchMode::FullText {
-                        format!("{glob}{query_part}{glob}")
-                    } else {
-                        query_part.split("").join(glob)
+                        QueryToken::Or => {
+                            if is_or {
+                                format!("{glob}|{glob}")
+                            } else {
+                                is_or = true;
+                                continue;
+                            }
+                        }
+                        QueryToken::MatchStart(term, _) => {
+                            format!("{term}{glob}")
+                        }
+                        QueryToken::MatchEnd(term, _) => {
+                            format!("{glob}{term}")
+                        }
+                        QueryToken::MatchFull(term, _) => {
+                            format!("{glob}{term}{glob}")
+                        }
+                        QueryToken::Match(term, _) => {
+                            if search_mode == DbSearchMode::FullText {
+                                format!("{glob}{term}{glob}")
+                            } else {
+                                term.split("").join(glob)
+                            }
+                        }
                     };
 
-                    sql.fuzzy_condition("command", param, is_inverse, is_glob, is_or);
+                    sql.fuzzy_condition("command", param, token.is_inverse(), is_glob, is_or);
                     is_or = false;
-                }
-                if let Some(r) = regex {
-                    regexes.push(r);
                 }
 
                 &mut sql
@@ -533,64 +839,217 @@ impl Database for Sqlite {
             sql.and_where("command regexp ?".bind(&regex));
         }
 
-        filter_options
-            .exit
-            .map(|exit| sql.and_where_eq("exit", exit));
+        if !filter_options.exit.is_empty() {
+            sql.and_where(format!("exit in ({})", filter_options.exit.iter().join(", ")));
+        }
 
-        filter_options
-            .exclude_exit
-            .map(|exclude_exit| sql.and_where_ne("exit", exclude_exit));
+        if !filter_options.exclude_exit.is_empty() {
+            sql.and_where(format!(
+                "exit not in ({})",
+                filter_options.exclude_exit.iter().join(", ")
+            ));
+        }
 
-        filter_options
-            .cwd
-            .map(|cwd| sql.and_where_eq("cwd", quote(cwd)));
+        if filter_options.only_failed {
+            sql.and_where("exit != 0 AND exit != -1");
+        }
 
-        filter_options
-            .exclude_cwd
-            .map(|exclude_cwd| sql.and_where_ne("cwd", quote(exclude_cwd)));
+        filter_options.cwd.map(|cwd| sql.and_where_eq("cwd", quote(cwd)));
 
-        filter_options.before.map(|before| {
-            interim::parse_date_string(
-                before.as_str(),
-                OffsetDateTime::now_utc(),
-                interim::Dialect::Uk,
-            )
-            .map(|before| {
-                sql.and_where_lt("timestamp", quote(before.unix_timestamp_nanos() as i64))
-            })
-        });
+        filter_options.exclude_cwd.map(|exclude_cwd| sql.and_where_ne("cwd", quote(exclude_cwd)));
 
-        filter_options.after.map(|after| {
-            interim::parse_date_string(
-                after.as_str(),
-                OffsetDateTime::now_utc(),
-                interim::Dialect::Uk,
-            )
-            .map(|after| sql.and_where_gt("timestamp", quote(after.unix_timestamp_nanos() as i64)))
-        });
+        let now = Timestamp::now().to_zoned_datetime(filter_options.timezone.time_zone());
+        let dialect = filter_options.dialect;
+
+        if let Some(before) = filter_options.before {
+            let parsed = dialect.parse_date(before, &now).map_err(|e| {
+                sqlx::Error::Decode(format!("invalid `before` filter {before:?}: {e}").into())
+            })?;
+            sql.and_where_lt("timestamp", quote(i64::conv(parsed.timestamp().as_nanosecond())));
+        }
+
+        if let Some(after) = filter_options.after {
+            let parsed = dialect.parse_date(after, &now).map_err(|e| {
+                sqlx::Error::Decode(format!("invalid `after` filter {after:?}: {e}").into())
+            })?;
+            sql.and_where_gt("timestamp", quote(i64::conv(parsed.timestamp().as_nanosecond())));
+        }
+
+        apply_author_filter(&mut sql, filter_options.authors);
+        apply_shell_filter(&mut sql, filter_options.shells);
 
         sql.and_where_is_null("deleted_at");
 
-        let query = sql.sql().expect("bug in search query. please report");
+        // sql_builder inlines every bound value, so the inner query carries no
+        // positional parameters and is safe to embed (twice) as a derived table.
+        let inner = sql.sql().expect("bug in search query. please report");
+        let inner = inner.trim().trim_end_matches(';');
 
-        let res = sqlx::query(&query)
-            .map(Self::query_history)
-            .fetch_all(&self.pool)
-            .await?;
+        let order = if filter_options.reverse {
+            "ASC"
+        } else {
+            "DESC"
+        };
 
-        Ok(ordering::reorder_fuzzy(search_mode, orig_query, res))
+        let tail = match (filter_options.limit, filter_options.offset) {
+            (Some(limit), Some(offset)) => format!(" LIMIT {limit} OFFSET {offset}"),
+            (Some(limit), None) => format!(" LIMIT {limit}"),
+            // SQLite requires a LIMIT before OFFSET; -1 means "no limit".
+            (None, Some(offset)) => format!(" LIMIT -1 OFFSET {offset}"),
+            (None, None) => String::new(),
+        };
+
+        // Deduplicate by keeping, for each command, only its most recent entry
+        // within the filtered set. Expressed as a correlated NOT EXISTS rather
+        // than GROUP BY so that the timestamp-ordered scan can stop as soon as
+        // `limit` distinct commands have been emitted, instead of aggregating
+        // the entire table on every keystroke. The `(timestamp, id)` row-value
+        // comparison both breaks timestamp ties (one row per command) and stays
+        // a sargable range scan on the (command, timestamp) index.
+        let query = if filter_options.include_duplicates {
+            format!("SELECT {HISTORY_COLUMNS} FROM ({inner}) f ORDER BY f.timestamp {order}{tail}")
+        } else {
+            format!(
+                "SELECT {HISTORY_COLUMNS} FROM ({inner}) f WHERE NOT EXISTS ( SELECT 1 FROM \
+                 ({inner}) f2 WHERE f2.command = f.command AND (f2.timestamp, f2.id) > \
+                 (f.timestamp, f.id) ) ORDER BY f.timestamp {order}{tail}"
+            )
+        };
+
+        let mut query = db::query_as::<_, History>(sqlx::AssertSqlSafe(query));
+        for value in workspace_values.into_iter().flatten() {
+            query = query.bind(value);
+        }
+        let res = query.fetch_all(self.sqlite.pool()).await?;
+
+        Ok(ordering::reorder_fuzzy(search_mode, &ranking_query(orig_query), res))
     }
 
-    async fn query_history(&self, query: &str) -> Result<Vec<History>> {
-        let res = sqlx::query(query)
-            .map(Self::query_history)
-            .fetch_all(&self.pool)
+    /// Get each distinct user-run command that was run at or after `since` and was also run before
+    /// `before`.
+    ///
+    /// Only considers user-run commands that match the given shell filter. Returns a vector of
+    /// command strings.
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn commands_run_since_and_before(
+        &self,
+        since: Timestamp,
+        before: Timestamp,
+        shells: OrFilter<&[String]>,
+    ) -> Result<Vec<String>> {
+        let (Ok(since), Ok(before)) =
+            (i64::try_from(since.as_nanosecond()), i64::try_from(before.as_nanosecond()))
+        else {
+            return Ok(Vec::new());
+        };
+
+        // This subquery checks whether a command `h` that was run at or after `since` was also run
+        // before `before`.
+        let mut earlier = SqlBuilder::select_from("history");
+        earlier
+            .field("1")
+            .and_where("command = h.command")
+            .and_where_lt("timestamp", before)
+            .and_where_is_null("deleted_at");
+        apply_author_filter(&mut earlier, all_user_author_filter());
+        apply_shell_filter(&mut earlier, shells);
+        let earlier =
+            earlier.sql().expect("bug in commands_run_since_and_before query. please report");
+        let earlier = earlier.trim().trim_end_matches(';');
+
+        // `INDEXED BY` forces SQLite to read only the rows since `since`. We expect those rows to be
+        // a small part of the whole DB.
+        let mut sql = SqlBuilder::select_from("history h INDEXED BY idx_history_active_timestamp");
+        sql.distinct()
+            .field("command")
+            .and_where_ge("timestamp", since)
+            .and_where_is_null("deleted_at")
+            .and_where(format!("EXISTS ({earlier})"));
+        apply_author_filter(&mut sql, all_user_author_filter());
+        apply_shell_filter(&mut sql, shells);
+        let sql = sql.sql().expect("bug in commands_run_since_and_before query. please report");
+
+        db::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql)).fetch_all(self.sqlite.pool()).await
+    }
+
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn query_history(&self, query: &str) -> Result<Vec<History>> {
+        let res = db::query_as::<_, History>(sqlx::AssertSqlSafe(query))
+            .fetch_all(self.sqlite.pool())
             .await?;
 
         Ok(res)
     }
 
-    async fn all_with_count(&self) -> Result<Vec<(History, i32)>> {
+    /// A bounded window of undeduplicated occurrences of this exact command.
+    /// Includes up to 100 entries on either side; callers can re-center when reaching an edge.
+    /// Ordering includes the ID so equal timestamps remain stable while browsing.
+    pub async fn inspector_runs(&self, history: &History) -> Result<Vec<History>> {
+        let query = format!(
+            "select {HISTORY_COLUMNS} from (
+                 select {HISTORY_COLUMNS} from history
+                 where command = ?1 and deleted_at is null and (timestamp, id) <= (?2, ?3)
+                 order by timestamp desc, id desc limit 101)
+             union all
+             select {HISTORY_COLUMNS} from (
+                 select {HISTORY_COLUMNS} from history
+                 where command = ?1 and deleted_at is null and (timestamp, id) > (?2, ?3)
+                 order by timestamp, id limit 100)
+             order by timestamp, id"
+        );
+        db::query_as::<_, History>(sqlx::AssertSqlSafe(query.as_str()))
+            .bind(&history.command)
+            .bind(i64::conv(history.timestamp.as_nanosecond()))
+            .bind(history.id)
+            .fetch_all(self.sqlite.pool())
+            .await
+    }
+
+    /// A window of entries in this session, bounded and ordered as in [`Self::inspector_runs`].
+    pub async fn inspector_session(&self, history: &History) -> Result<Vec<History>> {
+        // Imported entries may have no session. Do not group unrelated imports together.
+        if history.session.is_empty() {
+            return Ok(vec![history.clone()]);
+        }
+
+        let query = format!(
+            "select {HISTORY_COLUMNS} from (
+                 select {HISTORY_COLUMNS} from history
+                 where session = ?1 and deleted_at is null and (timestamp, id) <= (?2, ?3)
+                 order by timestamp desc, id desc limit 101)
+             union all
+             select {HISTORY_COLUMNS} from (
+                 select {HISTORY_COLUMNS} from history
+                 where session = ?1 and deleted_at is null and (timestamp, id) > (?2, ?3)
+                 order by timestamp, id limit 100)
+             order by timestamp, id"
+        );
+        db::query_as::<_, History>(sqlx::AssertSqlSafe(query.as_str()))
+            .bind(&history.session)
+            .bind(i64::conv(history.timestamp.as_nanosecond()))
+            .bind(history.id)
+            .fetch_all(self.sqlite.pool())
+            .await
+    }
+
+    /// Stream every live entry of this exact command, in no particular order.
+    ///
+    /// The entries come straight from the command's index as they are read, so a command that was
+    /// run a million times is never held in memory at once.
+    #[must_use = "the stream reads nothing until polled"]
+    pub fn history_of_command<'a>(&'a self, command: &'a str) -> BoxStream<'a, Result<History>> {
+        // An `order by` would make SQLite sort all of the command's rows before it returns the
+        // first one.
+        let query = format!(
+            "select {HISTORY_COLUMNS} from history where command = ?1 and deleted_at is null"
+        );
+        db::query_as::<_, History>(sqlx::AssertSqlSafe(query))
+            .bind(command)
+            .fetch(self.sqlite.pool())
+    }
+
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn all_with_count(&self) -> Result<Vec<(History, i32)>> {
         debug!("listing history");
 
         let mut query = SqlBuilder::select_from(SqlName::new("history").alias("h").baquoted());
@@ -603,6 +1062,9 @@ impl Database for Sqlite {
                 "exit",
                 "command",
                 "deleted_at",
+                "null as author",
+                "null as intent",
+                "null as author_kind",
                 "group_concat(cwd, ':') as cwd",
                 "group_concat(session) as session",
                 "group_concat(hostname, ',') as hostname",
@@ -615,71 +1077,163 @@ impl Database for Sqlite {
 
         let query = query.sql().expect("bug in list query. please report");
 
-        let res = sqlx::query(&query)
-            .map(|row: SqliteRow| {
-                let count: i32 = row.get("count");
-                (Self::query_history(row), count)
-            })
-            .fetch_all(&self.pool)
+        let res = db::query_as::<_, HistoryWithCount>(sqlx::AssertSqlSafe(query))
+            .fetch_all(self.sqlite.pool())
             .await?;
 
-        Ok(res)
+        Ok(res.into_iter().map(|r| (r.history, r.count)).collect())
     }
 
-    // deleted_at doesn't mean the actual time that the user deleted it,
-    // but the time that the system marks it as deleted
-    async fn delete(&self, mut h: History) -> Result<()> {
-        let now = OffsetDateTime::now_utc();
-        h.command = rand::thread_rng()
-            .sample_iter(&Alphanumeric)
-            .take(32)
-            .map(char::from)
-            .collect(); // overwrite with random string
-        h.deleted_at = Some(now); // delete it
+    /// Every command in history run by one of `authors`, with how often and when it ran.
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn command_runs(
+        &self,
+        authors: OrFilter<&[AuthorPattern]>,
+    ) -> Result<Vec<CommandRuns>> {
+        let mut sql = SqlBuilder::select_from("history");
+        sql.fields(&[
+            "command",
+            "count(*)",
+            "sum(exit != 0 AND exit != -1)",
+            "min(timestamp)",
+            "max(timestamp)",
+            "cwd",
+        ])
+        .and_where_is_null("deleted_at")
+        .group_by("command");
+        apply_author_filter(&mut sql, authors);
+        let sql = sql.sql().expect("bug in command runs query. please report");
 
-        self.update(&h).await?; // save it
+        let rows: Vec<(String, u32, u32, i64, i64, String)> =
+            db::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(self.sqlite.pool()).await?;
 
+        Ok(rows
+            .into_iter()
+            .map(|(command, runs, failures, first, last, cwd)| CommandRuns {
+                command,
+                runs,
+                failures,
+                first: Timestamp::from_unix_nanos_i64(first),
+                last: Timestamp::from_unix_nanos_i64(last),
+                cwd,
+            })
+            .collect())
+    }
+
+    #[must_use]
+    pub fn all_paged(&self, page_size: usize, include_deleted: bool) -> Paged {
+        Paged::new(self.clone(), page_size, include_deleted)
+    }
+
+    // This used to scramble the command and set deleted_at, so that sync v1 could
+    // propagate the deletion. Sync v2 propagates deletions through the record store
+    // instead (HistoryRecord::Delete), and the only remaining caller deletes entries
+    // that were never pushed to the store - so just delete the row.
+    // deleted_at is still read to keep tombstones from older versions working.
+    #[instrument(level = "trace", skip_all, fields(id = ?h.id), err)]
+    pub async fn delete(&self, h: History) -> Result<()> {
+        self.delete_rows([h.id]).await?;
         Ok(())
     }
 
-    async fn delete_rows(&self, ids: &[HistoryId]) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+    /// Find which of `ids` have a row in the history table. A tombstone from an older version
+    /// counts as a row.
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn existing_ids(
+        &self,
+        ids: impl IntoIterator<Item = HistoryId>,
+    ) -> Result<HashSet<HistoryId>> {
+        let mut ids = ids.into_iter().peekable();
+        let mut existing = HashSet::new();
+        if ids.peek().is_none() {
+            return Ok(existing);
+        }
 
-        for id in ids {
-            Self::delete_row_raw(&mut tx, id.clone()).await?;
+        let ids_per_select = self.sqlite.info().await.variable_number_limit().max(1);
+        while ids.peek().is_some() {
+            let mut builder = sqlx::QueryBuilder::new("select id from history where id in (");
+            let mut list = builder.separated(", ");
+            for id in ids.by_ref().take(ids_per_select) {
+                list.push_bind(id);
+            }
+            builder.push(")");
+
+            builder
+                .build_query_scalar::<HistoryId>()
+                .fetch(self.sqlite.pool())
+                .try_for_each(|id| {
+                    existing.insert(id);
+                    future::ready(Ok(()))
+                })
+                .await?;
+        }
+
+        Ok(existing)
+    }
+
+    /// Delete the rows with these ids in one transaction.
+    ///
+    /// Returns the live rows that were deleted. A tombstone from an older version is not a live
+    /// row. Ids that have no row are ignored.
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn delete_rows(
+        &self,
+        ids: impl IntoIterator<Item = HistoryId>,
+    ) -> Result<DeletedLiveRows> {
+        let mut ids = ids.into_iter().peekable();
+        let mut deleted = DeletedLiveRows::default();
+        if ids.peek().is_none() {
+            return Ok(deleted);
+        }
+
+        // One `in (...)` statement per chunk that fits the bind-parameter limit, not one
+        // statement per id: per-row deletes made removing 200k entries take ~13s.
+        let ids_per_delete = self.sqlite.info().await.variable_number_limit().max(1);
+
+        let mut tx = self.sqlite.pool().begin().await?;
+
+        while ids.peek().is_some() {
+            let mut builder = sqlx::QueryBuilder::new("delete from history where id in (");
+            let mut list = builder.separated(", ");
+            for id in ids.by_ref().take(ids_per_delete) {
+                list.push_bind(id);
+            }
+            builder.push(") returning id, command, deleted_at is null as live");
+
+            builder
+                .build_query_as::<RemovedRow>()
+                .fetch(&mut *tx)
+                .try_for_each(|row| {
+                    if row.live {
+                        deleted.add(row.id, row.command);
+                    }
+                    future::ready(Ok(()))
+                })
+                .await?;
         }
 
         tx.commit().await?;
 
-        Ok(())
+        Ok(deleted)
     }
 
-    async fn stats(&self, h: &History) -> Result<HistoryStats> {
-        // We select the previous in the session by time
-        let mut prev = SqlBuilder::select_from("history");
-        prev.field("*")
-            .and_where("timestamp < ?1")
-            .and_where("session = ?2")
-            .order_by("timestamp", true)
-            .limit(1);
-
-        let mut next = SqlBuilder::select_from("history");
-        next.field("*")
-            .and_where("timestamp > ?1")
-            .and_where("session = ?2")
-            .order_by("timestamp", false)
-            .limit(1);
-
+    #[instrument(level = "trace", skip_all, fields(id = ?h.id), err)]
+    pub async fn stats(&self, h: &History) -> Result<HistoryStats> {
         let mut total = SqlBuilder::select_from("history");
-        total.field("count(1)").and_where("command = ?1");
+        total.field("count(1)").and_where("command = ?1").and_where_is_null("deleted_at");
 
         let mut average = SqlBuilder::select_from("history");
-        average.field("avg(duration)").and_where("command = ?1");
+        average
+            .field("coalesce(avg(duration), 0.0)")
+            .and_where("command = ?1")
+            .and_where_is_null("deleted_at")
+            .and_where("duration >= 0");
 
         let mut exits = SqlBuilder::select_from("history");
         exits
             .fields(&["exit", "count(1) as count"])
             .and_where("command = ?1")
+            .and_where_is_null("deleted_at")
             .group_by("exit");
 
         // rewrite the following with sqlbuilder
@@ -690,6 +1244,7 @@ impl Database for Sqlite {
                 "count(1) as count",
             ])
             .and_where("command = ?1")
+            .and_where_is_null("deleted_at")
             .group_by("day_of_week");
 
         // Intentionally format the string with 01 hardcoded. We want the average runtime for the
@@ -703,92 +1258,116 @@ impl Database for Sqlite {
                 "avg(duration) as duration",
             ])
             .and_where("command = ?1")
+            .and_where_is_null("deleted_at")
+            .and_where("duration >= 0")
             .group_by("month_year")
             .having("duration > 0");
 
-        let prev = prev.sql().expect("issue in stats previous query");
-        let next = next.sql().expect("issue in stats next query");
-        let total = total.sql().expect("issue in stats average query");
-        let average = average.sql().expect("issue in stats previous query");
+        let total = total.sql().expect("issue in stats total query");
+        let average = average.sql().expect("issue in stats average query");
         let exits = exits.sql().expect("issue in stats exits query");
         let day_of_week = day_of_week.sql().expect("issue in stats day of week query");
-        let duration_over_time = duration_over_time
-            .sql()
-            .expect("issue in stats duration over time query");
+        let duration_over_time =
+            duration_over_time.sql().expect("issue in stats duration over time query");
 
-        let prev = sqlx::query(&prev)
-            .bind(h.timestamp.unix_timestamp_nanos() as i64)
-            .bind(&h.session)
-            .map(Self::query_history)
-            .fetch_optional(&self.pool)
-            .await?;
+        // The queries are all independent, so run them concurrently on the pool.
+        #[allow(clippy::type_complexity)]
+        let (total, average, exits, day_of_week, duration_over_time): (
+            (i64,),
+            (f64,),
+            Vec<(i64, i64)>,
+            Vec<(String, i64)>,
+            Vec<(String, f64)>,
+        ) = tokio::try_join!(
+            db::query_as(sqlx::AssertSqlSafe(total)).bind(&h.command).fetch_one(self.sqlite.pool()),
+            db::query_as(sqlx::AssertSqlSafe(average))
+                .bind(&h.command)
+                .fetch_one(self.sqlite.pool()),
+            db::query_as(sqlx::AssertSqlSafe(exits)).bind(&h.command).fetch_all(self.sqlite.pool()),
+            db::query_as(sqlx::AssertSqlSafe(day_of_week))
+                .bind(&h.command)
+                .fetch_all(self.sqlite.pool()),
+            db::query_as(sqlx::AssertSqlSafe(duration_over_time))
+                .bind(&h.command)
+                .fetch_all(self.sqlite.pool()),
+        )?;
 
-        let next = sqlx::query(&next)
-            .bind(h.timestamp.unix_timestamp_nanos() as i64)
-            .bind(&h.session)
-            .map(Self::query_history)
-            .fetch_optional(&self.pool)
-            .await?;
-
-        let total: (i64,) = sqlx::query_as(&total)
-            .bind(&h.command)
-            .fetch_one(&self.pool)
-            .await?;
-
-        let average: (f64,) = sqlx::query_as(&average)
-            .bind(&h.command)
-            .fetch_one(&self.pool)
-            .await?;
-
-        let exits: Vec<(i64, i64)> = sqlx::query_as(&exits)
-            .bind(&h.command)
-            .fetch_all(&self.pool)
-            .await?;
-
-        let day_of_week: Vec<(String, i64)> = sqlx::query_as(&day_of_week)
-            .bind(&h.command)
-            .fetch_all(&self.pool)
-            .await?;
-
-        let duration_over_time: Vec<(String, f64)> = sqlx::query_as(&duration_over_time)
-            .bind(&h.command)
-            .fetch_all(&self.pool)
-            .await?;
-
-        let duration_over_time = duration_over_time
-            .iter()
-            .map(|f| (f.0.clone(), f.1.round() as i64))
-            .collect();
+        let duration_over_time =
+            duration_over_time.iter().map(|f| (f.0.clone(), f.1.cast_nearest())).collect();
 
         Ok(HistoryStats {
-            next,
-            previous: prev,
-            total: total.0 as u64,
-            average_duration: average.0 as u64,
+            total: u64::conv(total.0),
+            average_duration: average.0.cast_trunc(),
             exits,
             day_of_week,
             duration_over_time,
         })
     }
 
-    async fn get_dups(&self, before: i64, dupkeep: u32) -> Result<Vec<History>> {
-        let res = sqlx::query(
-            "SELECT * FROM (
-                SELECT *, ROW_NUMBER()
+    #[instrument(level = "trace", skip_all, fields(before, dupkeep), err)]
+    pub async fn get_dups(&self, before: i64, dupkeep: u32) -> Result<Vec<History>> {
+        let res = db::query_as::<_, History>(sqlx::AssertSqlSafe(format!(
+            "SELECT {HISTORY_COLUMNS} FROM (
+                SELECT {HISTORY_COLUMNS}, ROW_NUMBER()
                   OVER (PARTITION BY command, cwd, hostname ORDER BY timestamp DESC)
                   AS rn
                   FROM history
                 ) sub
               WHERE rn > ?1 and timestamp < ?2;
-            ",
-        )
+            "
+        )))
         .bind(dupkeep)
         .bind(before)
-        .map(Self::query_history)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite.pool())
         .await?;
 
         Ok(res)
+    }
+}
+
+pub struct Paged {
+    database: Sqlite,
+    page_size: usize,
+    last_id: Option<String>,
+    include_deleted: bool,
+}
+
+impl Paged {
+    #[must_use]
+    pub fn new(database: Sqlite, page_size: usize, include_deleted: bool) -> Self {
+        Self {
+            database,
+            page_size,
+            last_id: None,
+            include_deleted,
+        }
+    }
+
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn next(&mut self) -> Result<Option<Vec<History>>> {
+        let mut query = SqlBuilder::select_from(SqlName::new("history").alias("h").baquoted());
+
+        query.field(HISTORY_COLUMNS).order_desc("id");
+
+        if !self.include_deleted {
+            query.and_where_is_null("deleted_at");
+        }
+
+        query.limit(self.page_size);
+
+        if let Some(last_id) = &self.last_id {
+            query.and_where_lt("id", quote(last_id));
+        }
+
+        let query = query.sql().expect("bug in list query. please report");
+        let res = self.database.query_history(&query).await?;
+
+        if res.is_empty() {
+            Ok(None)
+        } else {
+            self.last_id = Some(res.last().unwrap().id.to_string());
+            Ok(Some(res))
+        }
     }
 }
 
@@ -832,39 +1411,312 @@ impl SqlBuilderExt for SqlBuilder {
     }
 }
 
+/// The characters fuzzy results are ranked against: the same ones the SQL matched, without
+/// spaces, operators or negated terms.
+#[must_use]
+pub fn ranking_query(query: &str) -> String {
+    QueryTokenizer::new(query)
+        .filter(|token| !token.is_inverse())
+        .filter_map(|token| match token {
+            QueryToken::Match(term, _)
+            | QueryToken::MatchStart(term, _)
+            | QueryToken::MatchEnd(term, _)
+            | QueryToken::MatchFull(term, _) => Some(term),
+            QueryToken::Or | QueryToken::Regex(_) => None,
+        })
+        .collect()
+}
+
+/// Whether fuzzy and full-text search differ for `query`: only plain terms match differently
+/// (spread out or as a substring); operators such as `^prefix` and `'exact` match the same.
+#[must_use]
+pub fn has_fuzzy_terms(query: &str) -> bool {
+    QueryTokenizer::new(query).any(|token| matches!(token, QueryToken::Match(..)))
+}
+
+pub struct QueryTokenizer<'a> {
+    query: &'a str,
+    last_pos: usize,
+}
+
+pub enum QueryToken<'a> {
+    Match(&'a str, bool),
+    MatchStart(&'a str, bool),
+    MatchEnd(&'a str, bool),
+    MatchFull(&'a str, bool),
+    Or,
+    Regex(&'a str),
+}
+
+impl QueryToken<'_> {
+    pub fn has_uppercase(&self) -> bool {
+        match self {
+            Self::Match(term, _)
+            | Self::MatchStart(term, _)
+            | Self::MatchEnd(term, _)
+            | Self::MatchFull(term, _) => term.contains(char::is_uppercase),
+            _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn is_inverse(&self) -> bool {
+        match self {
+            Self::Match(_, inv)
+            | Self::MatchStart(_, inv)
+            | Self::MatchEnd(_, inv)
+            | Self::MatchFull(_, inv) => *inv,
+            _ => false,
+        }
+    }
+}
+
+impl<'a> QueryTokenizer<'a> {
+    #[must_use]
+    pub fn new(query: &'a str) -> Self {
+        Self { query, last_pos: 0 }
+    }
+}
+
+impl<'a> Iterator for QueryTokenizer<'a> {
+    type Item = QueryToken<'a>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let remaining = &self.query[self.last_pos..];
+        if remaining.is_empty() {
+            return None;
+        }
+
+        if let Some(remaining) = remaining.strip_prefix("r/") {
+            let (regex, next_pos) = if let Some(end) = remaining.find("/ ") {
+                (&remaining[..end], self.last_pos + 2 + end + 2)
+            } else if let Some(remaining) = remaining.strip_suffix('/') {
+                (remaining, self.query.len())
+            } else {
+                (remaining, self.query.len())
+            };
+            self.last_pos = next_pos;
+            Some(QueryToken::Regex(regex))
+        } else {
+            let (mut part, next_pos) = if let Some(sp) = remaining.find(' ') {
+                (&remaining[..sp], self.last_pos + sp + 1)
+            } else {
+                (remaining, self.query.len())
+            };
+            self.last_pos = next_pos;
+
+            if part == "|" {
+                return Some(QueryToken::Or);
+            }
+
+            let is_inverse = if let Some(s) = part.strip_prefix('!') {
+                part = s;
+                true
+            } else {
+                false
+            };
+            let token = if let Some(s) = part.strip_prefix('^') {
+                QueryToken::MatchStart(s, is_inverse)
+            } else if let Some(s) = part.strip_suffix('$') {
+                QueryToken::MatchEnd(s, is_inverse)
+            } else if let Some(s) = part.strip_prefix('\'') {
+                QueryToken::MatchFull(s, is_inverse)
+            } else {
+                QueryToken::Match(part, is_inverse)
+            };
+            Some(token)
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
-    use crate::settings::test_local_timeout;
-
-    use super::*;
+    use std::path::MAIN_SEPARATOR_STR;
     use std::time::{Duration, Instant};
 
+    use atuin_common::path::PathBufExt as _;
+    use futures::TryStreamExt;
+    use rstest::{fixture, rstest};
+
+    use super::*;
+    use crate::history::all_user_author_filter;
+    use crate::settings::test_local_timeout;
+
+    fn new_context() -> Context {
+        Context {
+            cmd_origin: CmdOrigin::try_from("test:host").unwrap(),
+            session: "beepboopiamasession".to_string(),
+            cwd: "/home/ellie".to_string(),
+            host_id: "test-host".to_string(),
+            vcs_root: None,
+        }
+    }
+
+    #[fixture]
+    async fn empty_db() -> Sqlite {
+        Sqlite::in_memory(test_local_timeout()).await.unwrap()
+    }
+
+    /// A command is returned only if it has a counting run at or after `since`. It must also have a
+    /// counting run before `before`. A single run between the two bounds counts for both. Runs by
+    /// an agent, runs in another shell, and deleted runs don't count.
+    #[rstest]
+    #[case::same_bound(0, &["before_and_after"])]
+    #[case::since_earlier(30, &["before_and_after", "between"])]
+    #[tokio::test]
+    async fn commands_run_since_and_before_needs_a_counting_run_on_each_side(
+        #[case] since_secs_before: u64,
+        #[case] expected: &[&str],
+        #[future] empty_db: Sqlite,
+    ) {
+        let db = empty_db.await;
+        let start = "2024-01-01T12:00:00Z".parse::<Timestamp>().unwrap();
+        let since = start - Duration::from_secs(since_secs_before);
+        let (before, between, after) =
+            (start - Duration::from_secs(60), start - Duration::from_secs(10), start);
+        for (command, timestamp, author_kind, shell, deleted) in [
+            ("between", between, AuthorKind::User, "zsh", false),
+            ("only_after", after, AuthorKind::User, "zsh", false),
+            ("before_and_after", before, AuthorKind::User, "zsh", false),
+            ("before_and_after", after, AuthorKind::User, "zsh", false),
+            ("only_before", before, AuthorKind::User, "zsh", false),
+            ("agent_before", before, AuthorKind::Agent, "zsh", false),
+            ("agent_before", after, AuthorKind::User, "zsh", false),
+            ("other_shell_before", before, AuthorKind::User, "bash", false),
+            ("other_shell_before", after, AuthorKind::User, "zsh", false),
+            ("deleted_before", before, AuthorKind::User, "zsh", true),
+            ("deleted_before", after, AuthorKind::User, "zsh", false),
+            ("agent_after", after, AuthorKind::Agent, "zsh", false),
+        ] {
+            let mut entry: History = History::import()
+                .timestamp(timestamp)
+                .command(command)
+                .author_kind(Some(author_kind))
+                .shell(shell)
+                .build()
+                .into();
+            if deleted {
+                entry.deleted_at = Some(timestamp);
+            }
+            db.save(&entry).await.unwrap();
+        }
+
+        let shells = OrFilter::from_list(vec!["zsh".to_string()]).unwrap();
+        let mut commands =
+            db.commands_run_since_and_before(since, start, shells.as_slice_filter()).await.unwrap();
+        commands.sort_unstable();
+        assert_eq!(commands, expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn inspector_history_preserves_occurrences_and_scope(#[future] empty_db: Sqlite) {
+        let db = empty_db.await;
+        let mut entries = Vec::new();
+        for (command, session, deleted) in [
+            ("echo 'λ'", "one", false),
+            ("pwd", "one", false),
+            ("echo 'λ'", "two", false),
+            ("echo 'λ'", "one", true),
+            ("echo 'λ' suffix", "two", false),
+            ("imported", "", false),
+            ("another import", "", false),
+        ] {
+            let mut entry: History = History::capture()
+                .timestamp(Timestamp::UNIX_EPOCH)
+                .command(command)
+                .cwd("/tmp")
+                .build()
+                .into();
+            entry.session = session.into();
+            entry.cwd = format!("/tmp/{}", entries.len());
+            if deleted {
+                entry.deleted_at = Some(Timestamp::UNIX_EPOCH);
+            }
+            db.save(&entry).await.unwrap();
+            entries.push(entry);
+        }
+        let runs = db.inspector_runs(&entries[0]).await.unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|entry| entry.command == "echo 'λ'"));
+        assert!(runs.iter().any(|entry| entry.id == entries[2].id));
+        assert!(runs.windows(2).all(|pair| pair[0].id.to_string() < pair[1].id.to_string()));
+        let session = db.inspector_session(&entries[0]).await.unwrap();
+        assert_eq!(session.len(), 2);
+        assert!(session.iter().all(|entry| entry.session == "one"));
+        assert!(session.iter().any(|entry| entry.command == "pwd"));
+        assert_eq!(db.inspector_session(&entries[5]).await.unwrap(), vec![entries[5].clone()]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn inspector_stats_match_live_runs(#[future] empty_db: Sqlite) {
+        let db = empty_db.await;
+        let mut selected = None;
+        for (i, (duration, exit, deleted)) in [
+            (1_000_000_000, 0, false),
+            (3_000_000_000, 1, false),
+            (-1, -1, false),
+            (90_000_000_000, 1, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut entry: History = History::capture()
+                .timestamp(Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(i64::conv(i)))
+                .command("echo stats")
+                .cwd("/tmp")
+                .build()
+                .into();
+            entry.duration = duration;
+            entry.exit = exit;
+            if deleted {
+                entry.deleted_at = Some(Timestamp::UNIX_EPOCH);
+            }
+            db.save(&entry).await.unwrap();
+            if selected.is_none() {
+                selected = Some(entry);
+            }
+        }
+        let stats = db.stats(&selected.unwrap()).await.unwrap();
+        assert_eq!(stats.total, 3);
+        assert_eq!(stats.average_duration, 2_000_000_000);
+        assert_eq!(stats.exits.iter().map(|(_, count)| count).sum::<i64>(), 3);
+        assert_eq!(stats.day_of_week.iter().map(|(_, count)| count).sum::<i64>(), 3);
+        assert_eq!(stats.duration_over_time[0].1, 2_000_000_000);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn inspector_windows_are_bounded(#[future] empty_db: Sqlite) {
+        let db = empty_db.await;
+        let mut entries = Vec::new();
+        for second in 0..250 {
+            let mut entry: History = History::capture()
+                .timestamp(Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(second))
+                .command("ls")
+                .cwd("/tmp")
+                .build()
+                .into();
+            entry.session = "window".into();
+            db.save(&entry).await.unwrap();
+            entries.push(entry);
+        }
+        let middle = db.inspector_runs(&entries[125]).await.unwrap();
+        assert_eq!(middle.len(), 201);
+        assert_eq!(middle[100].id, entries[125].id);
+        assert_eq!(db.inspector_session(&entries[125]).await.unwrap(), middle);
+    }
+
     async fn assert_search_eq(
-        db: &impl Database,
-        mode: SearchMode,
+        db: &Sqlite,
+        mode: DbSearchMode,
         filter_mode: FilterMode,
         query: &str,
         expected: usize,
     ) -> Result<Vec<History>> {
-        let context = Context {
-            hostname: "test:host".to_string(),
-            session: "beepboopiamasession".to_string(),
-            cwd: "/home/ellie".to_string(),
-            host_id: "test-host".to_string(),
-            git_root: None,
-        };
+        let context = new_context();
 
-        let results = db
-            .search(
-                mode,
-                filter_mode,
-                &context,
-                query,
-                OptFilters {
-                    ..Default::default()
-                },
-            )
-            .await?;
+        let results = db.search(mode, filter_mode, &context, query, Default::default()).await?;
 
         assert_eq!(
             results.len(),
@@ -877,22 +1729,29 @@ mod test {
     }
 
     async fn assert_search_commands(
-        db: &impl Database,
-        mode: SearchMode,
+        db: &Sqlite,
+        mode: DbSearchMode,
         filter_mode: FilterMode,
         query: &str,
         expected_commands: Vec<&str>,
     ) {
-        let results = assert_search_eq(db, mode, filter_mode, query, expected_commands.len())
-            .await
-            .unwrap();
+        let results =
+            assert_search_eq(db, mode, filter_mode, query, expected_commands.len()).await.unwrap();
         let commands: Vec<&str> = results.iter().map(|a| a.command.as_str()).collect();
         assert_eq!(commands, expected_commands);
     }
 
-    async fn new_history_item(db: &mut impl Database, cmd: &str) -> Result<()> {
+    async fn new_history_item(db: &Sqlite, cmd: &str) -> Result<()> {
+        new_history_item_at(db, cmd, None).await
+    }
+
+    async fn new_history_item_at(
+        db: &Sqlite,
+        cmd: &str,
+        timestamp: Option<Timestamp>,
+    ) -> Result<()> {
         let mut captured: History = History::capture()
-            .timestamp(OffsetDateTime::now_utc())
+            .timestamp(timestamp.unwrap_or_else(Timestamp::now))
             .command(cmd)
             .cwd("/home/ellie")
             .build()
@@ -901,279 +1760,1389 @@ mod test {
         captured.exit = 0;
         captured.duration = 1;
         captured.session = "beep boop".to_string();
-        captured.hostname = "booop".to_string();
+        #[allow(deprecated)]
+        {
+            captured.cmd_origin = CmdOrigin::parse_lenient("booop");
+        }
 
         db.save(&captured).await
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_prefix() {
-        let mut db = Sqlite::new("sqlite::memory:", test_local_timeout())
-            .await
-            .unwrap();
-        new_history_item(&mut db, "ls /home/ellie").await.unwrap();
+    async fn save_history_item(db: &Sqlite, cmd: &str) -> History {
+        let mut captured: History = History::capture()
+            .timestamp(Timestamp::now())
+            .command(cmd)
+            .cwd("/home/ellie")
+            .build()
+            .into();
 
-        assert_search_eq(&db, SearchMode::Prefix, FilterMode::Global, "ls", 1)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Prefix, FilterMode::Global, "/home", 0)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Prefix, FilterMode::Global, "ls  ", 0)
-            .await
-            .unwrap();
+        captured.exit = 0;
+        captured.duration = 1;
+        captured.session = "beep boop".to_string();
+        #[allow(deprecated)]
+        {
+            captured.cmd_origin = CmdOrigin::parse_lenient("booop");
+        }
+
+        db.save(&captured).await.unwrap();
+        captured
     }
 
+    // `stats --filter-mode` scopes over a period by handing `list` an inclusive
+    // `(from, to)` range. The bounds must be inclusive on both ends so a command
+    // recorded exactly on a period boundary (e.g. at midnight) is still counted.
+    #[rstest]
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_fulltext() {
-        let mut db = Sqlite::new("sqlite::memory:", test_local_timeout())
-            .await
-            .unwrap();
-        new_history_item(&mut db, "ls /home/ellie").await.unwrap();
-
-        assert_search_eq(&db, SearchMode::FullText, FilterMode::Global, "ls", 1)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::FullText, FilterMode::Global, "/home", 1)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::FullText, FilterMode::Global, "ls ho", 1)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::FullText, FilterMode::Global, "hm", 0)
-            .await
-            .unwrap();
-
-        // regex
-        assert_search_eq(&db, SearchMode::FullText, FilterMode::Global, "r/^ls ", 1)
-            .await
-            .unwrap();
-        assert_search_eq(
-            &db,
-            SearchMode::FullText,
-            FilterMode::Global,
-            "r/ls / ie$",
-            1,
-        )
-        .await
-        .unwrap();
-        assert_search_eq(
-            &db,
-            SearchMode::FullText,
-            FilterMode::Global,
-            "r/ls / !ie",
-            0,
-        )
-        .await
-        .unwrap();
-        assert_search_eq(
-            &db,
-            SearchMode::FullText,
-            FilterMode::Global,
-            "meow r/ls/",
-            0,
-        )
-        .await
-        .unwrap();
-        assert_search_eq(&db, SearchMode::FullText, FilterMode::Global, "r//hom/", 1)
-            .await
-            .unwrap();
-        assert_search_eq(
-            &db,
-            SearchMode::FullText,
-            FilterMode::Global,
-            "r//home//",
-            1,
-        )
-        .await
-        .unwrap();
-        assert_search_eq(
-            &db,
-            SearchMode::FullText,
-            FilterMode::Global,
-            "r//home///",
-            0,
-        )
-        .await
-        .unwrap();
-        assert_search_eq(&db, SearchMode::FullText, FilterMode::Global, "/home.*e", 0)
-            .await
-            .unwrap();
-        assert_search_eq(
-            &db,
-            SearchMode::FullText,
-            FilterMode::Global,
-            "r/home.*e",
-            1,
-        )
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_fuzzy() {
-        let mut db = Sqlite::new("sqlite::memory:", test_local_timeout())
-            .await
-            .unwrap();
-        new_history_item(&mut db, "ls /home/ellie").await.unwrap();
-        new_history_item(&mut db, "ls /home/frank").await.unwrap();
-        new_history_item(&mut db, "cd /home/Ellie").await.unwrap();
-        new_history_item(&mut db, "/home/ellie/.bin/rustup")
-            .await
-            .unwrap();
-
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "ls /", 3)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "ls/", 2)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "l/h/", 2)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "/h/e", 3)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "/hmoe/", 0)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "ellie/home", 0)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "lsellie", 1)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, " ", 4)
-            .await
-            .unwrap();
-
-        // single term operators
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "^ls", 2)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "'ls", 2)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "ellie$", 2)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "!^ls", 2)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "!ellie", 1)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "!ellie$", 2)
-            .await
-            .unwrap();
-
-        // multiple terms
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "ls !ellie", 1)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "^ls !e$", 1)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "home !^ls", 2)
-            .await
-            .unwrap();
-        assert_search_eq(
-            &db,
-            SearchMode::Fuzzy,
-            FilterMode::Global,
-            "'frank | 'rustup",
-            2,
-        )
-        .await
-        .unwrap();
-        assert_search_eq(
-            &db,
-            SearchMode::Fuzzy,
-            FilterMode::Global,
-            "'frank | 'rustup 'ls",
-            1,
-        )
-        .await
-        .unwrap();
-
-        // case matching
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "Ellie", 1)
-            .await
-            .unwrap();
-
-        // regex
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "r/^ls ", 2)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "r/[Ee]llie", 3)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "/h/e r/^ls ", 1)
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_reordered_fuzzy() {
-        let mut db = Sqlite::new("sqlite::memory:", test_local_timeout())
-            .await
-            .unwrap();
-        // test ordering of results: we should choose the first, even though it happened longer ago.
-
-        new_history_item(&mut db, "curl").await.unwrap();
-        new_history_item(&mut db, "corburl").await.unwrap();
-
-        // if fuzzy reordering is on, it should come back in a more sensible order
-        assert_search_commands(
-            &db,
-            SearchMode::Fuzzy,
-            FilterMode::Global,
-            "curl",
-            vec!["curl", "corburl"],
-        )
-        .await;
-
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "xxxx", 0)
-            .await
-            .unwrap();
-        assert_search_eq(&db, SearchMode::Fuzzy, FilterMode::Global, "", 2)
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_bench_dupes() {
+    async fn test_list_range_is_inclusive(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
         let context = Context {
-            hostname: "test:host".to_string(),
-            session: "beepboopiamasession".to_string(),
+            #[allow(deprecated)]
+            cmd_origin: CmdOrigin::parse_lenient("booop"),
+            session: "beep boop".to_string(),
             cwd: "/home/ellie".to_string(),
             host_id: "test-host".to_string(),
-            git_root: None,
+            vcs_root: None,
         };
 
-        let mut db = Sqlite::new("sqlite::memory:", test_local_timeout())
+        // One item at a fixed instant, one at `now` (far outside the window below).
+        let at = Timestamp::from_second(1_708_330_400).unwrap();
+        let mut past: History = History::capture()
+            .timestamp(at)
+            .command("ls /home/ellie")
+            .cwd("/home/ellie")
+            .build()
+            .into();
+        past.session = "beep boop".to_string();
+        #[allow(deprecated)]
+        {
+            past.cmd_origin = CmdOrigin::parse_lenient("booop");
+        }
+        db.save(&past).await.unwrap();
+        save_history_item(&db, "ls /home/frank").await;
+
+        // No range -> everything.
+        let all = db.list([], &context, None, false, false, None).await.unwrap();
+        assert_eq!(all.len(), 2);
+
+        // A zero-width window on the item's exact timestamp matches it, because the
+        // bounds are inclusive (`timestamp >= from AND timestamp <= to`).
+        let hits = db.list([], &context, None, false, false, Some((at, at))).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].command, "ls /home/ellie");
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn command_runs_aggregate_live_rows_per_command_by_author(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        let run = |command: &str, timestamp: Timestamp, exit: i64| -> History {
+            let mut history: History =
+                History::capture().timestamp(timestamp).command(command).cwd("/srv").build().into();
+            history.exit = exit;
+            history
+        };
+        let mut deleted = run("svn up", "2019-01-01T00:00:00Z".parse::<Timestamp>().unwrap(), 0);
+        deleted.deleted_at = Some("2019-01-02T00:00:00Z".parse::<Timestamp>().unwrap());
+        let mut by_agent = run("svn up", "2025-01-01T00:00:00Z".parse::<Timestamp>().unwrap(), 0);
+        by_agent.author_kind = Some(AuthorKind::Agent);
+        db.save_bulk([
+            &deleted,
+            &by_agent,
+            &run("svn up", "2020-03-01T00:00:00Z".parse::<Timestamp>().unwrap(), 0),
+            &run("svn up", "2023-06-01T00:00:00Z".parse::<Timestamp>().unwrap(), 1),
+            &run("ls", "2026-10-29T00:00:00Z".parse::<Timestamp>().unwrap(), -1),
+        ])
+        .await
+        .unwrap();
+
+        let mut runs = db.command_runs(all_user_author_filter()).await.unwrap();
+        runs.sort_by(|a, b| a.command.cmp(&b.command));
+
+        assert_eq!(runs, [
+            CommandRuns {
+                command: "ls".to_owned(),
+                runs: 1,
+                failures: 0,
+                first: "2026-10-29T00:00:00Z".parse::<Timestamp>().unwrap(),
+                last: "2026-10-29T00:00:00Z".parse::<Timestamp>().unwrap(),
+                cwd: "/srv".to_owned(),
+            },
+            CommandRuns {
+                command: "svn up".to_owned(),
+                runs: 2,
+                failures: 1,
+                first: "2020-03-01T00:00:00Z".parse::<Timestamp>().unwrap(),
+                last: "2023-06-01T00:00:00Z".parse::<Timestamp>().unwrap(),
+                cwd: "/srv".to_owned(),
+            },
+        ]);
+    }
+
+    /// `delete_rows` removes both live rows and tombstones from older versions. It reports only the
+    /// live rows that it removed, and their commands. It ignores ids that have no row.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_rows_counts_only_live_rows(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        let live = save_history_item(&db, "echo live").await;
+        let mut tombstone = save_history_item(&db, "echo tombstone").await;
+        tombstone.deleted_at = Some(Timestamp::now());
+        db.update(&tombstone).await.unwrap();
+        let missing = HistoryId::new("018f011c-9a0a-7000-8000-0000000000ff".parse().unwrap());
+
+        assert!(db.delete_rows([tombstone.id, missing]).await.unwrap().is_empty());
+        let deleted = db.delete_rows([live.id, missing]).await.unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted.commands(), &HashSet::from(["echo live".to_owned()]));
+        assert!(db.all_paged(10, true).next().await.unwrap().is_none());
+        assert!(db.delete_rows([live.id]).await.unwrap().is_empty(), "already deleted");
+    }
+
+    async fn db_with(commands: &[&str]) -> Sqlite {
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+
+        for command in commands {
+            new_history_item(&db, command).await.unwrap();
+        }
+
+        db
+    }
+
+    #[fixture]
+    async fn exit_db() -> Sqlite {
+        let db = empty_db().await;
+        for exit in [-1, 0, 1, 2, 130] {
+            let mut entry = save_history_item(&db, &format!("cargo exit {exit}")).await;
+            entry.exit = exit;
+            db.update(&entry).await.unwrap();
+        }
+        db
+    }
+
+    #[rstest]
+    #[case::default(&[], &[], false, &[-1, 0, 1, 2, 130])]
+    #[case::single(&[1], &[], false, &[1])]
+    #[case::single_exclusion(&[], &[0], false, &[-1, 1, 2, 130])]
+    #[case::include_union(&[1, 2], &[], false, &[1, 2])]
+    #[case::exclude_multiple(&[], &[0, 130], false, &[-1, 1, 2])]
+    #[case::overlap(&[0, 1, 2], &[0, 2], false, &[1])]
+    #[case::all_excluded(&[1, 2], &[1, 2], false, &[])]
+    #[case::duplicates(&[1, 1, 2], &[2, 2], false, &[1])]
+    #[case::sentinel(&[-1, 0], &[], false, &[-1, 0])]
+    #[case::only_failed(&[-1, 0, 1, 2], &[2], true, &[1])]
+    #[case::unknown(&[999], &[], false, &[])]
+    #[tokio::test]
+    async fn test_search_exit_filters(
+        #[future(awt)] exit_db: Sqlite,
+        #[case] exit: &[i64],
+        #[case] exclude_exit: &[i64],
+        #[case] only_failed: bool,
+        #[case] expected: &[i64],
+        #[values(DbSearchMode::FullText, DbSearchMode::Prefix, DbSearchMode::Fuzzy)]
+        mode: DbSearchMode,
+    ) {
+        let filters = OptFilters {
+            exit,
+            exclude_exit,
+            only_failed,
+            ..Default::default()
+        };
+        let results = exit_db
+            .search(mode, FilterMode::Global, &new_context(), "cargo", filters.clone())
             .await
             .unwrap();
-        for _i in 1..10000 {
-            new_history_item(&mut db, "i am a duplicated command")
+        let mut actual: Vec<_> = results.iter().map(|h| h.exit).collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+
+        let results = exit_db
+            .search(mode, FilterMode::Global, &new_context(), "unmatched", filters.clone())
+            .await
+            .unwrap();
+        assert!(results.is_empty());
+        let results = exit_db
+            .search(mode, FilterMode::Global, &new_context(), "", OptFilters {
+                cwd: Some("/other"),
+                ..filters
+            })
+            .await
+            .unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_search_exit_filters_before_deduplication(
+        #[future(awt)] empty_db: Sqlite,
+        #[values(false, true)] include_duplicates: bool,
+    ) {
+        let mut matching_ids = Vec::new();
+        for (timestamp, exit) in [(1, 1), (2, 2), (3, 0)] {
+            let mut entry = save_history_item(&empty_db, "cargo test").await;
+            entry.timestamp = Timestamp::from_second(timestamp).unwrap();
+            entry.exit = exit;
+            empty_db.update(&entry).await.unwrap();
+            if exit != 0 {
+                matching_ids.push(entry.id);
+            }
+        }
+        matching_ids.reverse();
+        if !include_duplicates {
+            matching_ids.truncate(1);
+        }
+        let results = empty_db
+            .search(DbSearchMode::FullText, FilterMode::Global, &new_context(), "", OptFilters {
+                exit: &[0, 1, 2],
+                exclude_exit: &[0, 130],
+                include_duplicates,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(results.iter().map(|h| h.id).collect::<Vec<_>>(), matching_ids);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_search_exit_filters_deletion_selection(#[future(awt)] exit_db: Sqlite) {
+        let filters = OptFilters {
+            exit: &[0, 1, 2],
+            exclude_exit: &[0, 130],
+            limit: Some(1),
+            ..Default::default()
+        };
+        let mut deleted = Vec::new();
+        for _ in 0..3 {
+            let results = exit_db
+                .search(
+                    DbSearchMode::FullText,
+                    FilterMode::Global,
+                    &new_context(),
+                    "",
+                    filters.clone(),
+                )
                 .await
                 .unwrap();
+            if results.is_empty() {
+                break;
+            }
+            for entry in results {
+                deleted.push(entry.exit);
+                exit_db.delete(entry).await.unwrap();
+            }
+        }
+        deleted.sort_unstable();
+        assert_eq!(deleted, [1, 2]);
+        let remaining = exit_db
+            .search(
+                DbSearchMode::FullText,
+                FilterMode::Global,
+                &new_context(),
+                "",
+                OptFilters::default(),
+            )
+            .await
+            .unwrap();
+        let mut exits: Vec<_> = remaining.iter().map(|h| h.exit).collect();
+        exits.sort_unstable();
+        assert_eq!(exits, [-1, 0, 130]);
+    }
+
+    #[rstest]
+    #[case::window_spans_the_item(Some((-1, 1)), 1, true)]
+    #[case::after_bound_is_exclusive(Some((0, 1)), 0, false)]
+    #[case::before_bound_is_exclusive(Some((-1, 0)), 0, false)]
+    #[case::window_entirely_after_the_item(Some((1, 2)), 0, false)]
+    #[case::window_entirely_before_the_item(Some((-2, -1)), 0, false)]
+    #[case::no_date_filter(None, 2, false)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_before_after(
+        #[case] offsets: Option<(i64, i64)>,
+        #[case] expected: usize,
+        #[case] expect_ellie_match: bool,
+    ) {
+        let t = Timestamp::from_second(1_708_330_400).unwrap();
+
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+        new_history_item_at(&db, "ls /home/ellie", Some(t)).await.unwrap();
+        new_history_item_at(&db, "ls /home/frank", None).await.unwrap();
+
+        let context = new_context();
+
+        let stamp = |seconds: i64| (t + jiff::SignedDuration::from_secs(seconds)).to_string();
+        let (after, before) = match offsets {
+            Some((after, before)) => (Some(stamp(after)), Some(stamp(before))),
+            None => (None, None),
+        };
+
+        let results = db
+            .search(DbSearchMode::FullText, FilterMode::Global, &context, "", OptFilters {
+                after: after.as_deref(),
+                before: before.as_deref(),
+                include_duplicates: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), expected);
+        if expect_ellie_match {
+            assert_eq!(results[0].command, "ls /home/ellie");
+        }
+    }
+    // The item sits at 15:30:05Z. An explicit offset in the filter must win over the configured
+    // one (+01:00 window = 15:00-16:00Z; misapplying -04:00 would give 20:00-21:00Z), and a bare
+    // string must adopt the configured -04:00 (11:00-12:00 -04:00 = 15:00-16:00Z; UTC would miss).
+    #[rstest]
+    #[case::explicit_offset_wins("2026-01-12T16:00:00+01:00", "2026-01-12T17:00:00+01:00")]
+    #[case::bare_string_uses_configured_offset("2026-01-12T11:00:00", "2026-01-12T12:00:00")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_timezone_before_after(#[case] after: &str, #[case] before: &str) {
+        let item_time = "2026-01-12T11:30:05-04:00".parse::<Timestamp>().unwrap();
+
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+        new_history_item_at(&db, "ls /home/ellie", Some(item_time)).await.unwrap();
+
+        let context = new_context();
+
+        let results = db
+            .search(DbSearchMode::FullText, FilterMode::Global, &context, "", OptFilters {
+                after: Some(after),
+                before: Some(before),
+                timezone: "-04:00".parse().unwrap(),
+                include_duplicates: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), 1);
+    }
+
+    #[rstest]
+    #[case::with_duplicates_counts_every_execution(true, 2)]
+    #[case::without_duplicates_collapses_to_newest_row(false, 1)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_include_duplicates(
+        #[case] include_duplicates: bool,
+        #[case] expected: usize,
+    ) {
+        // The same command, run twice.
+        let db = db_with(&["ls", "ls"]).await;
+        let context = new_context();
+
+        let hits = db
+            .search(DbSearchMode::FullText, FilterMode::Global, &context, "", OptFilters {
+                include_duplicates,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(hits.len(), expected);
+    }
+
+    #[rstest]
+    #[case::before("before")]
+    #[case::after("after")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_rejects_unparsable_date_filter(#[case] which: &str) {
+        let db = db_with(&["ls"]).await;
+        let context = new_context();
+
+        let mut filters = OptFilters::default();
+        match which {
+            "before" => filters.before = Some("not a date"),
+            "after" => filters.after = Some("not a date"),
+            _ => unreachable!(),
+        }
+
+        let result =
+            db.search(DbSearchMode::FullText, FilterMode::Global, &context, "", filters).await;
+
+        assert!(result.is_err(), "unparsable `{which}` filter must error");
+    }
+
+    #[rstest]
+    #[case::matches_prefix("ls", 1)]
+    #[case::not_a_prefix("/home", 0)]
+    #[case::trailing_whitespace("ls  ", 0)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_prefix(#[case] query: &str, #[case] expected: usize) {
+        let db = db_with(&["ls /home/ellie"]).await;
+
+        assert_search_eq(&db, DbSearchMode::Prefix, FilterMode::Global, query, expected)
+            .await
+            .unwrap();
+    }
+
+    #[rstest]
+    #[case::matches_command("ls", 1)]
+    #[case::matches_arg("/home", 1)]
+    #[case::matches_multiple_words("ls ho", 1)]
+    #[case::no_match("hm", 0)]
+    // regex
+    #[case::regex_anchored_start("r/^ls ", 1)]
+    #[case::regex_anchored_end("r/ls / ie$", 1)]
+    #[case::regex_negated_no_match("r/ls / !ie", 0)]
+    #[case::regex_mixed_with_plain_term("meow r/ls/", 0)]
+    #[case::regex_single_slash("r//hom/", 1)]
+    #[case::regex_double_slash("r//home//", 1)]
+    #[case::regex_triple_slash("r//home///", 0)]
+    #[case::plain_query_looks_like_regex("/home.*e", 0)]
+    #[case::regex_wildcard("r/home.*e", 1)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_fulltext(#[case] query: &str, #[case] expected: usize) {
+        let db = db_with(&["ls /home/ellie"]).await;
+
+        assert_search_eq(&db, DbSearchMode::FullText, FilterMode::Global, query, expected)
+            .await
+            .unwrap();
+    }
+
+    #[rstest]
+    #[case::term_with_trailing_slash("ls /", 3)]
+    #[case::adjacent_terms_no_space("ls/", 2)]
+    #[case::short_terms("l/h/", 2)]
+    #[case::partial_match("/h/e", 3)]
+    #[case::typo_no_match("/hmoe/", 0)]
+    #[case::wrong_order_no_match("ellie/home", 0)]
+    #[case::concatenated_terms("lsellie", 1)]
+    #[case::bare_space_matches_all(" ", 4)]
+    #[case::starts_with("^ls", 2)]
+    #[case::exact_word("'ls", 2)]
+    #[case::ends_with("ellie$", 2)]
+    #[case::negated_starts_with("!^ls", 2)]
+    #[case::negated_term("!ellie", 1)]
+    #[case::negated_ends_with("!ellie$", 2)]
+    #[case::term_and_negated_term("ls !ellie", 1)]
+    #[case::starts_with_and_negated_ends_with("^ls !e$", 1)]
+    #[case::term_and_negated_starts_with("home !^ls", 2)]
+    #[case::or_exact_terms("'frank | 'rustup", 2)]
+    #[case::or_with_and_term("'frank | 'rustup 'ls", 1)]
+    #[case::case_insensitive_match("Ellie", 1)]
+    #[case::regex_anchored_start("r/^ls ", 2)]
+    #[case::regex_character_class("r/[Ee]llie", 3)]
+    #[case::regex_combined_with_fuzzy_term("/h/e r/^ls ", 1)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_fuzzy(#[case] query: &str, #[case] expected: usize) {
+        let db = db_with(&[
+            "ls /home/ellie",
+            "ls /home/frank",
+            "cd /home/Ellie",
+            "/home/ellie/.bin/rustup",
+        ])
+        .await;
+
+        assert_search_eq(&db, DbSearchMode::Fuzzy, FilterMode::Global, query, expected)
+            .await
+            .unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_reordered_fuzzy(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        // test ordering of results: we should choose the first, even though it happened longer ago.
+
+        new_history_item(&db, "curl").await.unwrap();
+        new_history_item(&db, "corburl").await.unwrap();
+
+        // if fuzzy reordering is on, it should come back in a more sensible order
+        assert_search_commands(&db, DbSearchMode::Fuzzy, FilterMode::Global, "curl", vec![
+            "curl", "corburl",
+        ])
+        .await;
+
+        assert_search_eq(&db, DbSearchMode::Fuzzy, FilterMode::Global, "xxxx", 0).await.unwrap();
+        assert_search_eq(&db, DbSearchMode::Fuzzy, FilterMode::Global, "", 2).await.unwrap();
+    }
+
+    #[rstest]
+    // The three modes the database implements map exactly.
+    #[case::prefix(SearchMode::Prefix, DbSearchMode::Prefix)]
+    #[case::full_text(SearchMode::FullText, DbSearchMode::FullText)]
+    #[case::fuzzy(SearchMode::Fuzzy, DbSearchMode::Fuzzy)]
+    // `DaemonFuzzy` never reaches the database in the interactive path: `engines::engine` routes it
+    // to the daemon index. When it does arrive via `atuin search --search-mode daemon-fuzzy`, the
+    // closest database behaviour is a plain fuzzy query. See issue #3670.
+    #[case::daemon_fuzzy_degrades_to_fuzzy(SearchMode::DaemonFuzzy, DbSearchMode::Fuzzy)]
+    fn closest_db_mode_maps_every_search_mode(
+        #[case] mode: SearchMode,
+        #[case] expected: DbSearchMode,
+    ) {
+        assert_eq!(mode.closest_db_mode(), expected);
+    }
+
+    #[rstest]
+    #[case::prefix(DbSearchMode::Prefix)]
+    #[case::full_text(DbSearchMode::FullText)]
+    #[case::fuzzy(DbSearchMode::Fuzzy)]
+    fn db_search_mode_round_trips_through_search_mode(#[case] mode: DbSearchMode) {
+        assert_eq!(SearchMode::from(mode).closest_db_mode(), mode);
+    }
+
+    /// Issue #3670: `atuin search --search-mode daemon-fuzzy` reached the database as an
+    /// unrecognised mode. It took the fuzzy SQL path but skipped the fuzzy relevance reordering, so
+    /// results came back in raw timestamp order while plain `--search-mode fuzzy` ranked them by
+    /// minimum matching span. `daemon-fuzzy` must behave exactly like `fuzzy` once it reaches the
+    /// database.
+    #[rstest]
+    #[case::daemon_fuzzy(SearchMode::DaemonFuzzy)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_interactive_only_modes_rank_like_fuzzy(#[case] mode: SearchMode) {
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+
+        // "corburl" is strictly newer, so an unranked query would return it first and the assertion
+        // below would fail.
+        let now = Timestamp::now();
+        new_history_item_at(&db, "curl", Some(now - jiff::SignedDuration::from_secs(10)))
+            .await
+            .unwrap();
+        new_history_item_at(&db, "corburl", Some(now)).await.unwrap();
+
+        assert_search_commands(&db, mode.closest_db_mode(), FilterMode::Global, "curl", vec![
+            "curl", "corburl",
+        ])
+        .await;
+    }
+
+    // Reproduces the trailing-space ranking bug (atuinsh/atuin#3603): "screen" ranked the results
+    // containing `screen` first, but "screen " prioritized an unrelated `ls` command.
+    #[rstest]
+    #[case::no_trailing_space("screen")]
+    #[case::trailing_space("screen ")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_fuzzy_trailing_space(#[case] query: &str) {
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+
+        let now = Timestamp::now();
+        let irssi = "screen irssi";
+        let ls_l = "ls -l secrets/rendered";
+        let ls_ld = "ls -ld secrets/rendered";
+        let screen_r = "screen -r";
+
+        new_history_item_at(&db, irssi, Some(now - jiff::SignedDuration::from_hours(24 * 5)))
+            .await
+            .unwrap();
+        new_history_item_at(&db, ls_l, Some(now - jiff::SignedDuration::from_hours(24 * 4)))
+            .await
+            .unwrap();
+        new_history_item_at(
+            &db,
+            ls_ld,
+            Some(
+                now - jiff::SignedDuration::from_hours(24 * 4) + jiff::SignedDuration::from_secs(1),
+            ),
+        )
+        .await
+        .unwrap();
+        new_history_item_at(&db, screen_r, Some(now - jiff::SignedDuration::from_hours(1)))
+            .await
+            .unwrap();
+
+        let results =
+            assert_search_eq(&db, DbSearchMode::Fuzzy, FilterMode::Global, query, 4).await.unwrap();
+        assert_eq!(
+            results[0].command,
+            screen_r,
+            "\"{query}\" should rank the screen command first, got: {:?}",
+            results.iter().map(|h| &h.command).collect::<Vec<_>>()
+        );
+    }
+
+    // Make sure fuzzy search prioritizes results that contain the query as a contiguous substring,
+    // but ignoring query operators, inverse terms, and whitespace. Each test case has a "close"
+    // result that should rank higher by fuzzy score but is less recent, and a "far" result that is
+    // more recent.
+    #[rstest]
+    #[case::plain_single_term("screen", "screen", "search green")]
+    #[case::plain_two_terms("foo bar", "foo bar", "foo qux bar")]
+    #[case::trailing_space("screen ", "screen", "search green")]
+    #[case::extra_middle_space("foo   bar", "foo bar", "foo qux bar")]
+    #[case::end_anchor("foo screen$", "foo screen", "foo x screen")]
+    #[case::negated_term("foo screen !zzz", "foo screen", "foo x screen")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_fuzzy_prioritizes_contiguous_match(
+        #[case] query: &str,
+        #[case] close: &str,
+        #[case] far: &str,
+    ) {
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+
+        let now = Timestamp::now();
+        new_history_item_at(&db, close, Some(now - jiff::SignedDuration::from_hours(24 * 5)))
+            .await
+            .unwrap();
+        new_history_item_at(&db, far, Some(now - jiff::SignedDuration::from_hours(1)))
+            .await
+            .unwrap();
+
+        assert_search_commands(&db, DbSearchMode::Fuzzy, FilterMode::Global, query, vec![
+            close, far,
+        ])
+        .await;
+    }
+
+    // SQL operators are stripped when performing fuzzy reordering, but this must not affect the
+    // initial SQL matching.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_fuzzy_operator() {
+        let db = db_with(&["use screen", "screenshot tool"]).await;
+
+        assert_search_commands(&db, DbSearchMode::Fuzzy, FilterMode::Global, "screen$", vec![
+            "use screen",
+        ])
+        .await;
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_paged_basic(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        // Add 5 history items
+        for i in 0..5 {
+            new_history_item(&db, &format!("command{i}")).await.unwrap();
+        }
+
+        // Create a paged iterator with page_size of 2
+        let mut paged = db.all_paged(2, false);
+
+        // First page should have 2 items
+        let page1 = paged.next().await.unwrap();
+        assert!(page1.is_some());
+        assert_eq!(page1.unwrap().len(), 2);
+
+        // Second page should have 2 items
+        let page2 = paged.next().await.unwrap();
+        assert!(page2.is_some());
+        assert_eq!(page2.unwrap().len(), 2);
+
+        // Third page should have 1 item
+        let page3 = paged.next().await.unwrap();
+        assert!(page3.is_some());
+        assert_eq!(page3.unwrap().len(), 1);
+
+        // Fourth page should be None (exhausted)
+        let page4 = paged.next().await.unwrap();
+        assert!(page4.is_none());
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_paged_empty(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        // Create a paged iterator on empty database
+        let mut paged = db.all_paged(10, false);
+
+        // Should return None immediately
+        let page = paged.next().await.unwrap();
+        assert!(page.is_none());
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_history_of_command(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        for cmd in ["cargo build", "cargo test", "cargo build", "cargo build"] {
+            new_history_item(&db, cmd).await.unwrap();
+        }
+
+        let runs: Vec<_> = db.history_of_command("cargo build").try_collect().await.unwrap();
+        assert_eq!(runs.len(), 3);
+        assert!(runs.iter().all(|h| h.command == "cargo build"));
+
+        let prefix: Vec<_> = db.history_of_command("cargo").try_collect().await.unwrap();
+        assert!(prefix.is_empty(), "exact match only");
+
+        // Tombstones that older versions wrote aren't runs.
+        let mut legacy = runs[0].clone();
+        legacy.deleted_at = Some(Timestamp::now());
+        db.update(&legacy).await.unwrap();
+        let runs: Vec<_> = db.history_of_command("cargo build").try_collect().await.unwrap();
+        assert_eq!(runs.len(), 2);
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_paged_include_deleted(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        // Add items
+        new_history_item(&db, "keep1").await.unwrap();
+        new_history_item(&db, "keep2").await.unwrap();
+        new_history_item(&db, "delete_me").await.unwrap();
+
+        // Delete one item
+        let all = db
+            .list(
+                [],
+                &Context {
+                    #[allow(deprecated)]
+                    cmd_origin: CmdOrigin::parse_lenient(""),
+                    session: "".to_string(),
+                    cwd: "".to_string(),
+                    host_id: "".to_string(),
+                    vcs_root: None,
+                },
+                None,
+                false,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let to_delete = all.iter().find(|h| h.command == "delete_me").unwrap().clone();
+        db.delete(to_delete).await.unwrap();
+
+        // Deletes remove the row outright, so both views should get 2
+        let mut paged = db.all_paged(10, false);
+        let page = paged.next().await.unwrap().unwrap();
+        assert_eq!(page.len(), 2);
+
+        let mut paged_deleted = db.all_paged(10, true);
+        let page_deleted = paged_deleted.next().await.unwrap().unwrap();
+        assert_eq!(page_deleted.len(), 2);
+
+        // Tombstones written by older versions are still filtered by include_deleted
+        let mut legacy = all.iter().find(|h| h.command == "keep1").unwrap().clone();
+        legacy.deleted_at = Some(Timestamp::now());
+        db.update(&legacy).await.unwrap();
+
+        let mut paged = db.all_paged(10, false);
+        let page = paged.next().await.unwrap().unwrap();
+        assert_eq!(page.len(), 1);
+
+        let mut paged_deleted = db.all_paged(10, true);
+        let page_deleted = paged_deleted.next().await.unwrap().unwrap();
+        assert_eq!(page_deleted.len(), 2);
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_bench_dupes(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        let context = new_context();
+
+        for _i in 1..10000 {
+            new_history_item(&db, "i am a duplicated command").await.unwrap();
         }
         let start = Instant::now();
         let _results = db
-            .search(
-                SearchMode::Fuzzy,
-                FilterMode::Global,
-                &context,
-                "",
-                OptFilters {
-                    ..Default::default()
-                },
-            )
+            .search(DbSearchMode::Fuzzy, FilterMode::Global, &context, "", Default::default())
             .await
             .unwrap();
         let duration = start.elapsed();
 
         assert!(duration < Duration::from_secs(15));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[rstest]
+    #[case::all([], 7)]
+    #[case::bash(["bash"], 1)]
+    #[case::bash_unknown(["bash", ""], 5)]
+    #[case::bash_zsh(["bash", "zsh"], 3)]
+    #[case::unknown([""], 4)]
+    #[case::fish(["fish"], 0)]
+    #[case::fish_unknown(["fish", ""], 4)]
+    async fn test_search_shells<const N: usize>(
+        #[case] shells: [&str; N],
+        #[case] expected_count: usize,
+    ) {
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+
+        for (command, shell) in [
+            ("echo unknown1", None),
+            ("echo zsh1", Some("zsh")),
+            ("echo unknown2", None),
+            ("echo bash", Some("bash")),
+            ("echo unknown3", None),
+            ("echo unknown4", None),
+            ("echo zsh2", Some("zsh")),
+        ] {
+            let history = History::capture()
+                .timestamp(Timestamp::now())
+                .command(command)
+                .cwd("/tmp")
+                .shell_opt(shell.map(str::to_owned))
+                .build()
+                .into();
+            db.save(&history).await.unwrap();
+        }
+
+        let context = Context {
+            #[allow(deprecated)]
+            cmd_origin: CmdOrigin::parse_lenient("hostname"),
+            session: "session".into(),
+            cwd: "/tmp".into(),
+            host_id: "host".into(),
+            vcs_root: None,
+        };
+
+        let shells = OrFilter::from_list(shells.map(str::to_owned).to_vec()).unwrap_or_default();
+        let filters = OptFilters {
+            shells: shells.as_slice_filter(),
+            ..Default::default()
+        };
+
+        let results = db
+            .search(DbSearchMode::FullText, FilterMode::Global, &context, "echo", filters)
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), expected_count, "{results:?}");
+    }
+
+    #[cfg(windows)]
+    const DRIVE: &str = "C:";
+    #[cfg(not(windows))]
+    const DRIVE: &str = "";
+
+    /// An absolute path, matching the `cwd` as recorded by the shell hooks.
+    fn abs(parts: &[&str]) -> String {
+        let mut out = String::from(DRIVE);
+
+        for part in parts {
+            out.push(MAIN_SEPARATOR);
+            out.push_str(part);
+        }
+
+        out
+    }
+
+    #[rstest]
+    #[case::nothing_to_escape("/src/atuin", "/src/atuin")]
+    #[case::underscore("/src/my_project", r"/src/my\_project")]
+    #[case::percent("/src/100%", r"/src/100\%")]
+    #[case::the_escape_character_itself(r"C:\src", r"C:\\src")]
+    #[case::all_three(r"a\b_c%d", r"a\\b\_c\%d")]
+    fn workspace_filter_escapes_every_metacharacter(#[case] input: &str, #[case] expected: &str) {
+        let (_, [_, prefix]) = workspace_sql_filter(input);
+        let separator = if cfg!(windows) {
+            r"\\"
+        } else {
+            "/"
+        };
+        assert_eq!(prefix, format!("{expected}{separator}%"));
+    }
+
+    /// Filesystem roots must retain their separator in the exact match.
+    #[rstest]
+    #[case::separator(MAIN_SEPARATOR_STR.to_owned())]
+    #[case::absolute(abs(&[""]))]
+    #[tokio::test]
+    async fn workspace_filter_keeps_a_filesystem_root(#[case] root: String) {
+        let db = Sqlite::new("sqlite::memory:", test_local_timeout()).await.unwrap();
+        let (filter, [exact, prefix]) = workspace_sql_filter(&root);
+        let sql = format!("SELECT {filter} FROM (SELECT ?3 AS cwd)");
+        let found: bool = db::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(exact)
+            .bind(prefix)
+            .bind(&root)
+            .fetch_one(db.sqlite.pool())
+            .await
+            .unwrap();
+        assert!(found, "root: {root:?}");
+    }
+
+    /// A name prefix or an unescaped `LIKE` wildcard can leak a sibling into the filter.
+    #[rstest]
+    #[case::name_prefix(&["src", "atuin"], &["src", "atuin-server"])]
+    #[case::underscore_wildcard(&["src", "my_project"], &["src", "myXproject", "sub"])]
+    #[case::percent_wildcard(&["src", "100%"], &["src", "100pct", "sub"])]
+    #[case::apostrophe(&["src", "O'Brien"], &["src", "OBrien"])]
+    #[case::star_token(&["src", "\t*\t"], &["src", "outside"])]
+    #[case::alter_token(&["src", " ALTER "], &["src", "outside"])]
+    #[case::predicate_injection(&["src", "x') OR 1=1 --"], &["src", "outside"])]
+    #[case::statement_injection(&["src", "x'); DROP TABLE history; --"], &["src", "outside"])]
+    #[case::backslash(&["src", r"back\slash%_"], &["src", "backslashXY"])]
+    #[case::unicode(&["src", "café 日本語"], &["src", "cafe\u{301} 日本語"])]
+    #[case::whitespace(&["src", "line\n tab\t trailing "], &["src", "line tab trailing"])]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workspace_filter_excludes_sibling_directories(
+        #[case] root_parts: &[&str],
+        #[case] sibling_parts: &[&str],
+        #[values(false, true)] has_vcs_root: bool,
+        #[values(false, true)] include_duplicates: bool,
+    ) {
+        let db = Sqlite::new("sqlite::memory:", test_local_timeout()).await.unwrap();
+
+        let root = abs(root_parts);
+        let nested = format!("{root}{MAIN_SEPARATOR}crates");
+        let sibling = abs(sibling_parts);
+
+        for cwd in [&root, &nested, &sibling] {
+            let history: History = History::import()
+                .timestamp(Timestamp::now())
+                .command(format!("echo {cwd}"))
+                .cwd(cwd)
+                .cmd_origin(CmdOrigin::try_from("mac:ellie".to_owned()).unwrap())
+                .build()
+                .into();
+            db.save(&history).await.unwrap();
+        }
+
+        let context = Context {
+            cmd_origin: CmdOrigin::try_from("mac:ellie".to_owned()).unwrap(),
+            session: "session".to_string(),
+            cwd: root.clone(),
+            host_id: "test-host".to_string(),
+            vcs_root: has_vcs_root.then(|| PathBuf::from(&root)),
+        };
+
+        let sorted_cwds = |found: Vec<History>| {
+            let mut cwds: Vec<String> = found.into_iter().map(|h| h.cwd).collect();
+            cwds.sort();
+            cwds
+        };
+
+        let expected = [root.clone(), nested.clone()];
+
+        let searched = db
+            .search(DbSearchMode::FullText, FilterMode::Workspace, &context, "echo", OptFilters {
+                include_duplicates,
+                ..OptFilters::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(sorted_cwds(searched), expected);
+
+        let listed =
+            db.list([FilterMode::Workspace; 2], &context, None, false, false, None).await.unwrap();
+        assert_eq!(sorted_cwds(listed), expected);
+
+        let all = db.list([FilterMode::Global], &context, None, false, false, None).await.unwrap();
+        let mut original = vec![root, nested, sibling];
+        original.sort();
+        assert_eq!(sorted_cwds(all), original);
+    }
+
+    #[rstest]
+    fn workspace_filter_treats_generated_paths_as_data() {
+        use proptest::prelude::*;
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let db = runtime.block_on(Sqlite::new("sqlite::memory:", test_local_timeout())).unwrap();
+        let component = prop::collection::vec(
+            any::<char>().prop_filter("exclude NUL and separators", |c| {
+                *c != '\0' && *c != '/' && *c != '\\'
+            }),
+            1..40,
+        );
+
+        proptest!(|(chars in component)| {
+            let name: String = chars.into_iter().collect();
+            let root = abs(&["src", &name]);
+            let (filter, [exact, prefix]) = workspace_sql_filter(&root);
+            let sql = format!("SELECT {filter} FROM (SELECT ?3 AS cwd)");
+            for (cwd, expected) in [
+                (root.clone(), true),
+                (format!("{root}{MAIN_SEPARATOR}child"), true),
+                (format!("{root}-sibling{MAIN_SEPARATOR}child"), false),
+                (abs(&["outside"]), false),
+            ] {
+                let found: bool = runtime.block_on(
+                    db::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+                        .bind(&exact)
+                        .bind(&prefix)
+                        .bind(&cwd)
+                        .fetch_one(db.sqlite.pool()),
+                ).unwrap();
+                prop_assert_eq!(found, expected, "root: {:?}, cwd: {:?}", root, cwd);
+            }
+        });
+    }
+
+    /// A secondary jj workspace searches its own tree, so the main workspace's commands stay
+    /// out. A git worktree still shares the main repo's scope, see
+    /// `atuin_common::utils::in_vcs_repo`.
+    #[cfg(not(windows))]
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workspace_filter_uses_the_active_jj_workspace(#[values(false, true)] colocated: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        std::fs::create_dir_all(main.join(".jj").joined("repo")).unwrap();
+
+        let workspace = tmp.path().join("workspace");
+        let workspace_cwd = workspace.join("src");
+        std::fs::create_dir_all(&workspace_cwd).unwrap();
+        std::fs::create_dir_all(workspace.join(".jj")).unwrap();
+        std::fs::write(workspace.join(".jj").joined("repo"), "../../main/.jj/repo").unwrap();
+        if colocated {
+            let git_dir = main.join(".git").joined("worktrees").joined("workspace");
+            std::fs::create_dir_all(&git_dir).unwrap();
+            std::fs::write(workspace.join(".git"), format!("gitdir: {}", git_dir.display()))
+                .unwrap();
+        }
+
+        let main_cwd = main.join("src");
+        std::fs::create_dir_all(&main_cwd).unwrap();
+
+        let db = Sqlite::new("sqlite::memory:", test_local_timeout()).await.unwrap();
+        let history = |cwd: &Path| -> History {
+            History::import()
+                .timestamp(Timestamp::now())
+                .command(format!("echo {}", cwd.display()))
+                .cwd(cwd.to_string_lossy().into_owned())
+                .cmd_origin(CmdOrigin::try_from("mac:ellie".to_owned()).unwrap())
+                .build()
+                .into()
+        };
+        let workspace_history = history(&workspace_cwd);
+        db.save(&workspace_history).await.unwrap();
+        db.save(&history(&main_cwd)).await.unwrap();
+
+        let context = Context::from_history(&workspace_history);
+        assert_eq!(context.vcs_root, Some(workspace));
+
+        let found =
+            db.list([FilterMode::Workspace], &context, None, false, false, None).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].cwd, workspace_cwd.to_string_lossy().into_owned());
+
+        let found = db
+            .search(
+                DbSearchMode::FullText,
+                FilterMode::Workspace,
+                &context,
+                "echo",
+                OptFilters::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].cwd, workspace_cwd.to_string_lossy().into_owned());
+    }
+
+    /// An author_kind value this version doesn't recognise (written by a newer one) must fall
+    /// through to the name heuristic in SQL, exactly like [`AuthorKind::from_repr`] returning `None`
+    /// does in [`History::is_agent`] — otherwise the two classifiers disagree on the same row.
+    #[tokio::test(flavor = "multi_thread")]
+    #[rstest]
+    async fn author_filter_treats_an_unknown_kind_as_unstated() {
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+
+        let history: History = History::import()
+            .timestamp(Timestamp::now())
+            .command("echo hello")
+            .cwd("/tmp")
+            .cmd_origin(CmdOrigin::try_from("mac:ellie".to_owned()).unwrap())
+            .author("claude-code")
+            .build()
+            .into();
+        db.save(&history).await.unwrap();
+
+        // A kind from the future: one past the largest value any AuthorKind variant maps to, so
+        // it stays unknown even if more variants are added.
+        let unknown = AuthorKind::VARIANTS.iter().map(|kind| kind.as_u8()).max().unwrap() + 1;
+        db::query("update history set author_kind = ?1")
+            .bind(i64::from(unknown))
+            .execute(db.sqlite.pool())
+            .await
+            .unwrap();
+
+        let context = Context {
+            cmd_origin: CmdOrigin::try_from("mac:ellie".to_owned()).unwrap(),
+            session: "session".into(),
+            cwd: "/tmp".into(),
+            host_id: "host".into(),
+            vcs_root: None,
+        };
+
+        for (pattern, expected) in [(AuthorPattern::AllAgent, 1), (AuthorPattern::AllUser, 0)] {
+            let authors = OrFilter::from_list(vec![pattern]).unwrap();
+            let filters = OptFilters {
+                authors: authors.as_slice_filter(),
+                ..Default::default()
+            };
+            let results = db
+                .search(DbSearchMode::FullText, FilterMode::Global, &context, "echo", filters)
+                .await
+                .unwrap();
+            assert_eq!(results.len(), expected, "{authors:?}");
+        }
+    }
+
+    /// A legacy row whose colonless hostname IS a known agent name (e.g. a machine hostnamed
+    /// `pi`, imported before hostnames were `host:user`): the author defaulted to the whole
+    /// hostname, so it tells us nothing — human on both the SQL and [`History::is_agent`] sides.
+    #[tokio::test(flavor = "multi_thread")]
+    #[rstest]
+    async fn author_filter_treats_a_colonless_agent_hostname_as_human() {
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+
+        let history: History = History::import()
+            .timestamp(Timestamp::now())
+            .command("echo hello")
+            .cwd("/tmp")
+            .author("pi")
+            .build()
+            .into();
+        db.save(&history).await.unwrap();
+        // `CmdOrigin` cannot represent a colonless hostname (parse_lenient rewrites it), so plant
+        // the legacy shape directly.
+        db::query("update history set hostname = 'pi'").execute(db.sqlite.pool()).await.unwrap();
+
+        let loaded = db.load(history.id).await.unwrap().unwrap();
+        assert!(!loaded.is_agent());
+
+        let context = Context {
+            cmd_origin: CmdOrigin::try_from("pi:unknown-user".to_owned()).unwrap(),
+            session: "session".into(),
+            cwd: "/tmp".into(),
+            host_id: "host".into(),
+            vcs_root: None,
+        };
+        for (pattern, expected) in [(AuthorPattern::AllUser, 1), (AuthorPattern::AllAgent, 0)] {
+            let authors = OrFilter::from_list(vec![pattern]).unwrap();
+            let filters = OptFilters {
+                authors: authors.as_slice_filter(),
+                ..Default::default()
+            };
+            let results = db
+                .search(DbSearchMode::FullText, FilterMode::Global, &context, "echo", filters)
+                .await
+                .unwrap();
+            assert_eq!(results.len(), expected, "{authors:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[rstest]
+    async fn author_filter_treats_a_placeholder_user_agent_hostname_as_human() {
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+
+        let history: History = History::import()
+            .timestamp(Timestamp::now())
+            .command("echo hello")
+            .cwd("/tmp")
+            .cmd_origin(CmdOrigin::try_from("pi:unknown-user".to_owned()).unwrap())
+            .author("pi")
+            .build()
+            .into();
+        db.save(&history).await.unwrap();
+
+        let loaded = db.load(history.id).await.unwrap().unwrap();
+        assert!(!loaded.is_agent());
+
+        let context = Context {
+            cmd_origin: CmdOrigin::try_from("pi:unknown-user".to_owned()).unwrap(),
+            session: "session".into(),
+            cwd: "/tmp".into(),
+            host_id: "host".into(),
+            vcs_root: None,
+        };
+        for (pattern, expected) in [(AuthorPattern::AllUser, 1), (AuthorPattern::AllAgent, 0)] {
+            let authors = OrFilter::from_list(vec![pattern]).unwrap();
+            let filters = OptFilters {
+                authors: authors.as_slice_filter(),
+                ..Default::default()
+            };
+            let results = db
+                .search(DbSearchMode::FullText, FilterMode::Global, &context, "echo", filters)
+                .await
+                .unwrap();
+            assert_eq!(results.len(), expected, "{authors:?}");
+        }
+    }
+
+    /// A user called `pi` shares a name with the `pi` agent, so on their machine the author name
+    /// alone cannot say who ran a command: only an entry that states its kind is an agent's.
+    #[tokio::test(flavor = "multi_thread")]
+    #[rstest]
+    #[case::all_user(["$all-user"], &["echo pi-human"])]
+    #[case::all_agent(["$all-agent"], &["echo pi-agent", "echo claude"])]
+    #[case::by_name(["pi"], &["echo pi-agent", "echo pi-human"])]
+    async fn test_search_authors_when_the_user_is_named_after_an_agent<const N: usize>(
+        #[case] authors: [&str; N],
+        #[case] expected: &[&str],
+    ) {
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+
+        for (command, author, author_kind) in [
+            ("echo pi-agent", "pi", Some(AuthorKind::Agent)),
+            ("echo pi-human", "pi", None),
+            ("echo claude", "claude-code", None),
+        ] {
+            let history = History::import()
+                .timestamp(Timestamp::now())
+                .command(command)
+                .cwd("/tmp")
+                .cmd_origin(CmdOrigin::try_from("raspberry:pi".to_owned()).unwrap())
+                .author(author)
+                .author_kind(author_kind)
+                .build()
+                .into();
+            db.save(&history).await.unwrap();
+        }
+
+        let context = Context {
+            cmd_origin: CmdOrigin::try_from("raspberry:pi".to_owned()).unwrap(),
+            session: "session".into(),
+            cwd: "/tmp".into(),
+            host_id: "host".into(),
+            vcs_root: None,
+        };
+
+        let authors =
+            OrFilter::from_list(authors.map(AuthorPattern::from).to_vec()).unwrap_or_default();
+        let filters = OptFilters {
+            authors: authors.as_slice_filter(),
+            ..Default::default()
+        };
+
+        let results = db
+            .search(DbSearchMode::FullText, FilterMode::Global, &context, "echo", filters)
+            .await
+            .unwrap();
+
+        let mut commands: Vec<&str> = results.iter().map(|h| h.command.as_str()).collect();
+        commands.sort_unstable();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(commands, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[rstest]
+    #[case::all([], 4)]
+    #[case::all_user(["$all-user"], 2)]
+    #[case::all_agent(["$all-agent"], 2)]
+    #[case::claude_code(["claude-code"], 1)]
+    #[case::claude_code_or_codex(["claude-code", "codex"], 2)]
+    #[case::unknown_author(["nobody"], 0)]
+    async fn test_search_authors<const N: usize>(
+        #[case] authors: [&str; N],
+        #[case] expected_count: usize,
+    ) {
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+
+        for (command, author) in [
+            ("echo alice1", "alice"),
+            ("echo claude1", "claude-code"),
+            ("echo codex1", "codex"),
+            ("echo bob1", "bob"),
+        ] {
+            let history = History::capture()
+                .timestamp(Timestamp::now())
+                .command(command)
+                .cwd("/tmp")
+                .author(author)
+                .build()
+                .into();
+            db.save(&history).await.unwrap();
+        }
+
+        let context = Context {
+            #[allow(deprecated)]
+            cmd_origin: CmdOrigin::parse_lenient("hostname"),
+            session: "session".into(),
+            cwd: "/tmp".into(),
+            host_id: "host".into(),
+            vcs_root: None,
+        };
+
+        let authors =
+            OrFilter::from_list(authors.map(AuthorPattern::from).to_vec()).unwrap_or_default();
+        let filters = OptFilters {
+            authors: authors.as_slice_filter(),
+            ..Default::default()
+        };
+
+        let results = db
+            .search(DbSearchMode::FullText, FilterMode::Global, &context, "echo", filters)
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), expected_count, "{results:?}");
+    }
+
+    #[rstest]
+    fn missing_migration_becomes_incompatible_version_guidance() {
+        use std::error::Error;
+
+        let original = sqlx::migrate::MigrateError::VersionMissing(20_260_224_000_100);
+        let raw = original.to_string();
+        let error = DbSetupError::from(original);
+
+        assert!(matches!(error, DbSetupError::IncompatibleVersion { .. }));
+        // Users get recovery guidance, not sqlx's terse "migration not found",
+        assert!(error.to_string().contains("multiple versions of Atuin"));
+        // while the original error stays reachable as the source.
+        assert_eq!(error.source().unwrap().to_string(), raw);
+    }
+
+    #[rstest]
+    fn other_migration_errors_pass_through_unchanged() {
+        let original = sqlx::migrate::MigrateError::VersionMismatch(123);
+        let raw = original.to_string();
+        let error = DbSetupError::from(original);
+
+        assert!(matches!(error, DbSetupError::Migrate(_)));
+        assert_eq!(error.to_string(), raw);
+    }
+
+    /// History on storage that refuses writes, as a read-only filesystem does, opens and lists.
+    /// Only a write fails. Regression for #2999.
+    #[cfg(unix)]
+    #[rstest]
+    #[tokio::test]
+    async fn history_on_read_only_storage_opens_for_reading() {
+        const SQLITE_READONLY: u32 = 8;
+
+        let dir = tempfile::tempdir().unwrap();
+        let written = dir.path().join("written.db");
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let path = data.join("history.db");
+
+        let writer = Sqlite::new(&written, test_local_timeout()).await.unwrap();
+        new_history_item(&writer, "ls").await.unwrap();
+        // A clean shutdown leaves the main file alone, with no WAL beside it to read through.
+        db::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(writer.sqlite.pool()).await.unwrap();
+        std::fs::copy(&written, &path).unwrap();
+
+        let Some(_locked) = atuin_common::test_utils::ReadOnlyTree::lock(&data) else {
+            return;
+        };
+
+        let db = Sqlite::new(&path, test_local_timeout()).await.unwrap();
+        let listed =
+            db.list([FilterMode::Global], &new_context(), None, false, false, None).await.unwrap();
+        assert_eq!(listed.iter().map(|h| h.command.as_str()).collect::<Vec<_>>(), ["ls"]);
+
+        let err = new_history_item(&db, "pwd").await.expect_err("read-only history took a write");
+        let code = err.as_database_error().and_then(|e| e.code()).expect("a database error");
+        assert_eq!(code.parse::<u32>().unwrap() & 0xff, SQLITE_READONLY, "{err}");
     }
 }

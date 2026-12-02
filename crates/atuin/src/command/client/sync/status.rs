@@ -1,48 +1,61 @@
-use std::path::PathBuf;
+use std::sync::Arc;
 
-use crate::{SHA, VERSION};
-use atuin_client::{api_client, database::Database, settings::Settings};
+use atuin_client::api_client;
+use atuin_client::settings::Settings;
+use atuin_common::time::DurationExt;
 use colored::Colorize;
 use eyre::{Result, bail};
 
-pub async fn run(settings: &Settings, db: &impl Database) -> Result<()> {
-    let session_path = settings.session_path.as_str();
+use crate::i18n::fl;
+use crate::{SHA, VERSION};
 
-    if !PathBuf::from(session_path).exists() {
-        bail!("You are not logged in to a sync server - cannot show sync status");
+pub async fn run(settings: &Arc<Settings>) -> Result<()> {
+    if !settings.logged_in().await? {
+        bail!(fl!("sync-status-not-logged-in"));
     }
 
+    let caps = api_client::caps_client(settings)?;
     let client = api_client::Client::new(
-        &settings.sync_address,
-        settings.session_token()?.as_str(),
+        settings.sync_address.clone(),
+        &settings.sync_auth_token().await?,
         settings.network_connect_timeout,
         settings.network_timeout,
+        &settings.extra_headers,
+        caps,
     )?;
 
-    let status = client.status().await?;
-    let last_sync = Settings::last_sync()?;
+    let me = client.me().await?;
+    let last_sync = settings.last_sync().await?;
 
-    println!("Atuin v{VERSION} - Build rev {SHA}\n");
+    println!("{}\n", fl!("sync-status-version", version = VERSION, sha = SHA));
 
-    println!("{}", "[Local]".green());
-
-    if settings.auto_sync {
-        println!("Sync frequency: {}", settings.sync_frequency);
-        println!("Last sync: {}", last_sync.to_offset(settings.timezone.0));
-    }
-
-    if !settings.sync.records {
-        let local_count = db.history_count(false).await?;
-        let deleted_count = db.history_count(true).await? - local_count;
-
-        println!("History count: {local_count}");
-        println!("Deleted history count: {deleted_count}\n");
-    }
+    println!("{}", fl!("sync-status-local").green());
+    println!("{}", fl!("sync-status-mode", mode = settings.sync.mode.as_str()));
 
     if settings.auto_sync {
-        println!("{}", "[Remote]".green());
-        println!("Address: {}", settings.sync_address);
-        println!("Username: {}", status.username);
+        println!(
+            "{}",
+            fl!(
+                "sync-status-frequency",
+                frequency = settings.sync_frequency.display().largest_unit().to_string()
+            )
+        );
+        println!(
+            "{}",
+            fl!(
+                "sync-status-last-sync",
+                time = last_sync
+                    .to_zoned_datetime(settings.timezone.time_zone())
+                    .strftime("%Y-%m-%d %H:%M:%S%.f %:z")
+                    .to_string()
+            )
+        );
+    }
+
+    if settings.auto_sync {
+        println!("{}", fl!("sync-status-remote").green());
+        println!("{}", fl!("sync-status-address", address = settings.sync_address.to_string()));
+        println!("{}", fl!("sync-status-username", username = me.username));
     }
 
     Ok(())

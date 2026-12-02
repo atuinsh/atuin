@@ -1,65 +1,86 @@
-use atuin_dotfiles::store::{AliasStore, var::VarStore};
-use eyre::Result;
+use atuin_client::settings::Tmux;
 
-pub fn init_static(disable_up_arrow: bool, disable_ctrl_r: bool) {
-    let base = include_str!("../../../shell/atuin.fish");
+use super::StaticInitOptions;
 
-    println!("{base}");
-
-    // In fish 4.0 and above the option bind -k doesn't exist anymore.
-    // We keep it for compatibility with fish 3.x
-    if std::env::var("ATUIN_NOBIND").is_err() {
-        const BIND_CTRL_R: &str = r"bind \cr _atuin_search";
-        const BIND_CTRL_R_INS: &str = r"bind -M insert \cr _atuin_search";
-        const BIND_UP_ARROW_INS: &str = r"bind -M insert -k up _atuin_bind_up
-bind -M insert \eOA _atuin_bind_up
-bind -M insert \e\[A _atuin_bind_up";
-
-        let bind_up_arrow = match std::env::var("FISH_VERSION") {
-            Ok(ref version) if version.starts_with("4.") => r"bind up _atuin_bind_up",
-            Ok(_) => r"bind -k up _atuin_bind_up",
-
-            // do nothing - we can't panic or error as this could be in use in
-            // non-fish pipelines
-            _ => "",
-        }
-        .to_string();
-
-        if !disable_ctrl_r {
-            println!("{BIND_CTRL_R}");
-        }
-        if !disable_up_arrow {
-            println!(
-                r"{bind_up_arrow}
-bind \eOA _atuin_bind_up
-bind \e\[A _atuin_bind_up"
-            );
-        }
-
-        println!("if bind -M insert > /dev/null 2>&1");
-        if !disable_ctrl_r {
-            println!("{BIND_CTRL_R_INS}");
-        }
-        if !disable_up_arrow {
-            println!("{BIND_UP_ARROW_INS}");
-        }
-        println!("end");
+fn print_tmux_config(tmux: &Tmux) {
+    if tmux.enabled {
+        println!("set -gx ATUIN_TMUX_POPUP_WIDTH '{}'", tmux.width);
+        println!("set -gx ATUIN_TMUX_POPUP_HEIGHT '{}'", tmux.height);
+    } else {
+        println!("set -gx ATUIN_TMUX_POPUP false");
     }
 }
 
-pub async fn init(
-    aliases: AliasStore,
-    vars: VarStore,
-    disable_up_arrow: bool,
-    disable_ctrl_r: bool,
-) -> Result<()> {
-    init_static(disable_up_arrow, disable_ctrl_r);
+fn print_bindings(
+    indent: &str,
+    options: &StaticInitOptions<'_>,
+    bind_ctrl_r: &str,
+    bind_up_arrow: &str,
+    bind_ctrl_r_ins: &str,
+    bind_up_arrow_ins: &str,
+) {
+    if options.enable_ctrl_r {
+        println!("{indent}{bind_ctrl_r}");
+        println!("{indent}{bind_ctrl_r_ins}");
+    }
+    if options.enable_up_arrow {
+        println!("{indent}{bind_up_arrow}");
+        println!("{indent}{bind_up_arrow_ins}");
+    }
+}
 
-    let aliases = atuin_dotfiles::shell::fish::alias_config(&aliases).await;
-    let vars = atuin_dotfiles::shell::fish::var_config(&vars).await;
+/// ctrl-t opens `atuin threads resume`, in the default and insert modes.
+fn print_ai_resume_bindings(indent: &str, options: &StaticInitOptions<'_>, key: &str) {
+    if cfg!(feature = "ai") && options.enable_ai_resume {
+        println!("{indent}bind {key} _atuin_ai_resume");
+        println!("{indent}bind -M insert {key} _atuin_ai_resume");
+    }
+}
 
-    println!("{aliases}");
-    println!("{vars}");
+pub fn init_static(options: &StaticInitOptions<'_>) {
+    let indent = " ".repeat(4);
 
-    Ok(())
+    print_tmux_config(options.tmux);
+    println!("{}", crate::shell::FISH);
+
+    if atuin_common::env::var("ATUIN_NOBIND").is_err() {
+        println!("if string match -q '4.*' $version");
+
+        // In fish 4.0 and above the option bind -k doesn't exist anymore,
+        // instead we can use key names and modifiers directly.
+        print_bindings(
+            &indent,
+            options,
+            "bind ctrl-r _atuin_search",
+            "bind up _atuin_bind_up",
+            "bind -M insert ctrl-r _atuin_search",
+            "bind -M insert up _atuin_bind_up",
+        );
+        print_ai_resume_bindings(&indent, options, "ctrl-t");
+
+        println!("else");
+
+        // We keep these for compatibility with fish 3.x
+        print_bindings(
+            &indent,
+            options,
+            r"bind \cr _atuin_search",
+            &[
+                r"bind -k up _atuin_bind_up",
+                r"bind \eOA _atuin_bind_up",
+                r"bind \e\[A _atuin_bind_up",
+            ]
+            .join("; "),
+            r"bind -M insert \cr _atuin_search",
+            &[
+                r"bind -M insert -k up _atuin_bind_up",
+                r"bind -M insert \eOA _atuin_bind_up",
+                r"bind -M insert \e\[A _atuin_bind_up",
+            ]
+            .join("; "),
+        );
+        print_ai_resume_bindings(&indent, options, r"\ct");
+
+        println!("end");
+    }
 }
