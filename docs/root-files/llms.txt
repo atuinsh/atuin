@@ -1,0 +1,14 @@
+# Atuin Docs
+
+> Atuin records your shell history and your AI coding agent sessions (Atuin Threads) into local SQLite databases. Search them from the terminal or over MCP, resume agent sessions on another machine or in another agent, and sync everything end-to-end encrypted.
+
+These docs are versioned. The current release lives under /latest/.
+
+- [llms.txt for the current release](https://docs.atuin.sh/latest/llms.txt): Index of every page, with descriptions.
+- [llms-full.txt for the current release](https://docs.atuin.sh/latest/llms-full.txt): Every page in one file.
+
+## AI agents
+
+- [Atuin Threads](https://docs.atuin.sh/latest/ai/threads/index.md): Search and resume the AI coding-agent sessions Atuin captures (Claude Code, Codex, opencode and more).
+- [MCP server](https://docs.atuin.sh/latest/ai/mcp/index.md): Let agents search your threads, shell history and command output.
+- [Agent hooks](https://docs.atuin.sh/latest/guide/agent-hooks/index.md): Record the shell commands coding agents run, tagged by author.

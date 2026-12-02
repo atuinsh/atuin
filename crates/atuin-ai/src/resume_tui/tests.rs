@@ -31,6 +31,7 @@ async fn loaded(settings: &Settings, query: &str, tab: usize) -> State {
     let resumer = FakeResumer::default();
     let mut state = State::new(settings, fake::context(), "");
     state.now = Box::new(fake::now);
+    state.copy_to_clipboard = |_| Ok(());
     state.input = Cursor::from(query.to_owned());
     state.input.end();
     while let Some((generation, filter)) = state.next_search() {
@@ -1354,6 +1355,8 @@ async fn the_chooser_opens_when_there_is_a_choice() {
     let outcome = accept(&mut state, Pending::Copy, resumer.as_ref(), &requests, true);
     assert_eq!(outcome, None);
     assert!(state.chooser.is_none());
+    let (status, _) = state.status.as_ref().expect("says that it copied");
+    assert!(status.starts_with("copied: "), "{status}");
 
     let mut state = loaded(&s, "theme preview", 0).await;
     let outcome = accept(&mut state, Pending::Resume, resumer.as_ref(), &requests, false);

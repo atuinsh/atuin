@@ -263,6 +263,15 @@ enter_accept = true
 ## fixed: use max_preview_height as fixed height.
 # strategy = "auto"
 
+[sync]
+## How this machine syncs encrypted records with the sync server.
+## possible values: full, upload, download, off
+## full: upload this machine's records and download records from other machines
+## upload: upload this machine's records without downloading records from other machines
+## download: download records from other machines without uploading this machine's records
+## off: do not sync encrypted records
+# mode = "full"
+
 [daemon]
 ## Enables using the daemon to sync.
 # enabled = false

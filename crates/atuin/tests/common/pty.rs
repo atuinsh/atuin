@@ -12,9 +12,30 @@ use crate::common::{FreshEnv, TIMEOUT, wait_until};
 use crate::shell::PROMPT;
 
 struct PtyState {
-    parser: vt100::Parser,
+    parser: vt100::Parser<Osc52>,
     pending: Vec<u8>,
     closed: bool,
+}
+
+/// The text that programs in the PTY last asked the terminal to copy with OSC 52, in base64.
+#[derive(Default)]
+struct Osc52 {
+    copied: Option<Vec<u8>>,
+}
+
+impl vt100::Callbacks for Osc52 {
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        self.copied = Some(data.to_vec());
+    }
+}
+
+fn parser(rows: u16, cols: u16) -> vt100::Parser<Osc52> {
+    vt100::Parser::new_with_callbacks(
+        NonZeroU16::new(rows).unwrap(),
+        NonZeroU16::new(cols).unwrap(),
+        0,
+        Osc52::default(),
+    )
 }
 
 /// A PTY shell with a rendered screen and replies to terminal queries.
@@ -104,11 +125,7 @@ impl PtyShell {
             Arc::new(Mutex::new(pair.master.take_writer().expect("failed to take pty writer")));
         let state = Arc::new((
             Mutex::new(PtyState {
-                parser: vt100::Parser::new(
-                    NonZeroU16::new(rows).unwrap(),
-                    NonZeroU16::new(cols).unwrap(),
-                    0,
-                ),
+                parser: parser(rows, cols),
                 pending: Vec::new(),
                 closed: false,
             }),
@@ -261,6 +278,26 @@ impl PtyShell {
         self.wait_for_screen(&format!("{needle:?} on screen"), |s| s.contains(needle))
     }
 
+    /// Wait until a program in the PTY asks the terminal to copy text with OSC 52, and return the
+    /// text.
+    #[allow(dead_code, reason = "not every test binary copies")]
+    pub fn wait_for_osc52_copy(&self) -> String {
+        use base64::Engine as _;
+
+        self.wait_for_terminal("an OSC 52 copy", |state| state.parser.callbacks().copied.is_some());
+        let state = self.state.0.lock();
+        let copied = state.parser.callbacks().copied.as_deref().unwrap();
+        let text = base64::engine::general_purpose::STANDARD.decode(copied).unwrap();
+        drop(state);
+        String::from_utf8(text).unwrap()
+    }
+
+    /// Wait until the program in the PTY exits.
+    #[allow(dead_code, reason = "not every test binary waits for its program to exit")]
+    pub fn wait_for_exit(&mut self) {
+        wait_until("the program in the PTY to exit", || self.child.try_wait().unwrap().is_some());
+    }
+
     /// Match a whole trimmed line to distinguish output from echoed input.
     pub fn wait_for_line(&self, line: &str) -> String {
         self.wait_for_screen(&format!("line {line:?} on screen"), |s| {
@@ -279,7 +316,7 @@ impl Drop for PtyShell {
 #[rstest::rstest]
 fn cursor_reports_follow_output_order(#[values(0, 1, 5, 7, 9, 12, 16)] split: usize) {
     let mut state = PtyState {
-        parser: vt100::Parser::new(NonZeroU16::new(24).unwrap(), NonZeroU16::new(80).unwrap(), 0),
+        parser: parser(24, 80),
         pending: Vec::new(),
         closed: false,
     };

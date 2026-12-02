@@ -15,7 +15,7 @@ off, and `atuin setup --only --no-threads` turns it off again.
 
 With `enabled = true` under `[threads]`, the Atuin daemon records the
 sessions of your AI coding agents (Claude Code, Codex, Copilot, Grok Build,
-Hermes Agent, Kiro, Mistral Vibe, opencode, Pi and Amp) as threads into the encrypted record
+Hermes Agent, Kiro, Mistral Vibe, opencode, Pi, Amp and Antigravity) as threads into the encrypted record
 store, and syncs them like your history.
 `atuin threads` lists, shows, searches and follows them.
 
@@ -158,6 +158,32 @@ session or switch its branch, so it forks instead.
 
 Vibe has no hooks that record the commands it runs, but its threads are
 captured all the same.
+
+### Antigravity
+
+Atuin reads the conversations of Antigravity's CLI, `agy`, from
+`~/.gemini/antigravity-cli`: each one's transcript in
+`brain/<id>/.system_generated/logs/`, and its title, directory and the
+conversation that started it (for a subagent) from agy's
+`conversation_summaries.db`. A `/fork` is a child of the conversation it was
+forked from, and a turn `/rewind` dropped stays in the thread as a branch the
+conversation left. The Antigravity editor and desktop app aren't read.
+
+`atuin resume` reopens a conversation with `agy --conversation <id>`, from the
+directory it worked in. Atuin writes a conversation into agy's own store
+(`conversations/<id>.db`) to restore one recorded on another machine, fork
+one, or continue another agent's session in agy, with the other agent's shell,
+read, write and edit calls as agy's `run_command`, `read_file`, `write_file`
+and `edit_file`. agy keeps a conversation as one line of steps, so what Atuin
+writes is the branch agy resumes: a turn undone with `/rewind` stays out of it.
+Beside it, `brain/<id>/atuin.json` holds the messages Atuin wrote, which agy
+doesn't put in its own transcript. agy takes no messages added to a
+conversation it has, so Atuin never catches up or switches an agy copy: a copy
+behind, or gone another way, forks.
+
+agy's store isn't documented, and Atuin writes it as agy 1.5 does. If a later
+agy can't open a conversation Atuin wrote, `agy --conversation` starts a new
+one instead, and the thread is still in Atuin.
 
 ## What's captured
 
@@ -389,7 +415,7 @@ back.
   original is left as it is. The fork is linked to it the way the agent links
   its own forks (Claude Code's `forkedFrom`, Codex's `forked_from_id`, Grok
   Build's `parent_session_id`, Hermes Agent's `_branched_from`, Kiro's
-  `parentSessionId`, Pi's `parentSession`;
+  `parentSessionId`, Pi's `parentSession`, Antigravity's parent reference;
   Copilot's start event gets a note it keeps; opencode gets a line it keeps
   from the model), so it's
   grouped under the original, with an Atuin id of its own. It keeps the
@@ -455,14 +481,15 @@ synced messages:
   reverted, so its history spans several files, or that Codex wrote in its
   older format; a Pi session file
   Pi hasn't opened since version 2 of its format; and opencode sessions, which
-  live in a database. Hermes Agent sessions are neither caught up nor switched,
-  since Hermes takes only new sessions from Atuin: a copy behind, or gone
-  another way, forks.
+  live in a database. Hermes Agent and Antigravity sessions are neither caught
+  up nor switched, since they take only new sessions from Atuin: a copy behind,
+  or gone another way, forks.
 
 Atuin never merges branches, and never writes to a session its agent has open.
 Claude Code, Copilot, and Codex where it keeps session locks, say which session
 they have open. Kiro says while a turn runs (its header's status), and so
-does Hermes Agent (a turn's lease in its database). Grok Build,
+does Hermes Agent (a turn's lease in its database). Antigravity holds a lock on
+`presence/<id>.lock` while a conversation is open. Grok Build,
 opencode, Pi, Kiro between turns and other Codex installs don't, so Atuin treats a
 session as possibly open, and doesn't catch it up, while one of that agent's
 processes works in the session's directory or below it: the directory this
@@ -548,7 +575,8 @@ mouse = true
 
 To resume an agent's sessions with a command of your own in place of the
 built-in one, give a template per agent under `[threads.resume]` (`claude`,
-`codex`, `copilot`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp` or `amp`). It runs after `cd -- <cwd> &&`, with these
+`codex`, `copilot`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp`, `amp` or
+`antigravity`). It runs after `cd -- <cwd> &&`, with these
 substituted:
 
 - `{id}`: the agent's own id for the session;

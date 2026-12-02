@@ -2,6 +2,7 @@
 //! each other.
 
 use atuin_client::meta::SyncChoice;
+use atuin_client::settings::SyncMode;
 use clap::{Arg, ArgAction, ArgMatches, Command, FromArgMatches};
 
 use super::super::init::Shell;
@@ -43,6 +44,7 @@ pub(super) struct Plan {
     pub(super) mcp: Mcp,
     pub(super) daemon: Daemon,
     pub(super) sync: Sync,
+    pub(super) sync_mode: SyncModeChoice,
     pub(super) atuin_hub: AtuinHub,
     pub(super) upload_threads: UploadThreads,
     pub(super) backfill: Backfill,
@@ -94,8 +96,8 @@ toggles! {
     }
     // Hidden until uploading to Atuin Hub ships. 18.24.8 shipped it as `--teams`.
     AtuinHub("hub", "Sync"; hidden = true; alias = "teams") {
-        on: "Turn on Atuin Hub",
-        off: "Turn off Atuin Hub",
+        on: "Turn on Atuin Hub, and install Atuin's plugin in your agents",
+        off: "Turn off Atuin Hub, and take Atuin's plugin out of your agents",
     }
     /// Atuin Hub uploading what this machine has already, as well as what Atuin records
     /// from now on.
@@ -128,6 +130,39 @@ impl Flag for Sync {
             Self::Server(address) => format!("--sync {address}"),
             Self::Off(_) => "--sync off".to_owned(),
         }
+    }
+}
+
+/// How this machine syncs encrypted records, as set with `--sync-mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SyncModeChoice(pub(super) SyncMode);
+
+fn parse_sync_mode(value: &str) -> Result<SyncMode, String> {
+    SyncMode::EACH
+        .into_iter()
+        .find(|mode| mode.as_str() == value)
+        .ok_or_else(|| "expected full, upload, download or off".to_owned())
+}
+
+impl Flag for SyncModeChoice {
+    fn args(cmd: Command) -> Command {
+        cmd.arg(
+            Arg::new("sync-mode")
+                .long("sync-mode")
+                .value_name("full|upload|download|off")
+                .value_parser(parse_sync_mode)
+                .overrides_with("sync-mode")
+                .help("How to sync encrypted records: `full`, `upload`, `download`, or `off`")
+                .help_heading("Sync"),
+        )
+    }
+
+    fn from_args(matches: &ArgMatches) -> Option<Self> {
+        matches.get_one::<SyncMode>("sync-mode").copied().map(Self)
+    }
+
+    fn flag(&self) -> String {
+        format!("--sync-mode {}", self.0.as_str())
     }
 }
 
@@ -285,6 +320,7 @@ impl Form for Plan {
         visit.field(&mut self.mcp);
         visit.field(&mut self.daemon);
         visit.field(&mut self.sync);
+        visit.field(&mut self.sync_mode);
         visit.field(&mut self.atuin_hub);
         visit.field(&mut self.upload_threads);
         visit.field(&mut self.backfill);
@@ -468,6 +504,12 @@ impl Choice<Plan> for Sync {
     }
 }
 
+impl Choice<Plan> for SyncModeChoice {
+    fn asked(plan: &Plan) -> Result<(), &'static str> {
+        Sync::asked(plan)
+    }
+}
+
 /// Atuin Hub uploads as the account sync signs in to, from the daemon.
 impl Choice<Plan> for AtuinHub {
     fn asked(plan: &Plan) -> Result<(), &'static str> {
@@ -544,6 +586,7 @@ impl Plan {
             mcp: Mcp(!found.mcp_agents().is_empty()),
             daemon: Daemon(found.daemon),
             sync: found.syncing().unwrap_or_default(),
+            sync_mode: SyncModeChoice(found.sync_mode),
             atuin_hub: AtuinHub(found.hub),
             upload_threads: UploadThreads(found.upload_threads),
             backfill: Backfill::default(),

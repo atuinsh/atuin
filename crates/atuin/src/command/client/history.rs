@@ -495,7 +495,9 @@ async fn handle_end(
             let (_, downloaded) = session.keyed(&history_store.encryption_key).sync().await?;
             settings.save_sync_time().await?;
 
-            crate::sync::build(settings, &store, db, Some(&downloaded)).await?;
+            if !downloaded.is_empty() || settings.sync.mode.downloads() {
+                crate::sync::build(settings, &store, db, Some(&downloaded)).await?;
+            }
         }
         #[cfg(not(feature = "sync"))]
         debug!("not compiled with sync support");

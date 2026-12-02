@@ -3,7 +3,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use atuin_client::database::Sqlite;
-use atuin_client::settings::{DbLocation, Settings};
+use atuin_client::settings::{DbLocation, Settings, SyncMode};
 use atuin_common::path::{AbsPathBuf, PathExt};
 use atuin_common::shell::{Shell, shell_name};
 use atuin_common::string::NonEmptyOrExt as _;
@@ -246,6 +246,7 @@ impl SystemInfo {
 struct SyncInfo {
     pub auth_state: String,
     pub auto_sync: bool,
+    pub mode: SyncMode,
 
     pub last_sync: String,
 }
@@ -283,6 +284,7 @@ impl SyncInfo {
         Self {
             auth_state,
             auto_sync: settings.auto_sync,
+            mode: settings.sync.mode,
             last_sync: settings
                 .last_sync()
                 .await

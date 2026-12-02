@@ -9,7 +9,7 @@ use std::time::Duration;
 use atuin_client::database::{DeletedLiveRows, Sqlite};
 use atuin_client::history::store::{BuildChunk, HistoryStore};
 use atuin_client::record::sync::{ClientSource, SyncError as ClientSyncError, SyncSession};
-use atuin_client::settings::Settings;
+use atuin_client::settings::{Settings, SyncMode};
 use atuin_common::futures::Backoff;
 use atuin_domain::record::RecordId;
 use futures::StreamExt;
@@ -80,8 +80,10 @@ impl From<SyncTickError> for ControlFlow<()> {
     /// to sync right now, so stop retrying and resume the normal cadence.
     fn from(err: SyncTickError) -> Self {
         match err {
+            SyncTickError::Sync(ClientSyncError::Disabled)
+            | SyncTickError::LoginCheck(_)
+            | SyncTickError::NotLoggedIn => Self::Break(()),
             SyncTickError::Sync(_) => Self::Continue(()),
-            SyncTickError::LoginCheck(_) | SyncTickError::NotLoggedIn => Self::Break(()),
         }
     }
 }
@@ -130,7 +132,7 @@ impl Worker {
             };
             let interval = interval.get();
 
-            if settings.auto_sync {
+            if periodic_sync_enabled(&settings) {
                 let backoff = Backoff::Exponential {
                     initial: interval,
                     max: MAX_BACKOFF,
@@ -140,14 +142,15 @@ impl Worker {
                 // it succeeds. Crucially there is no episode timeout: the old `retry(.., timeout)`
                 // both abandoned a still-failing sync (resetting the ramp) and could cancel a tick
                 // mid-build -- the two regressions this refactor introduced.
-                backoff.retry_forever(|| self.sync_tick(&settings)).await;
+                backoff.retry_forever(|| self.sync_tick()).await;
             } else {
-                tracing::debug!("auto_sync disabled, skipping periodic sync tick");
+                tracing::debug!("periodic sync disabled, skipping periodic sync tick");
             }
 
+            let settings = self.handle.settings().await.clone();
             let wait = match settings.logged_in().await {
                 Ok(false) => SIGNED_OUT_POLL,
-                _ => interval,
+                _ => settings.daemon.sync_frequency.map_or(DISABLED_SYNC_POLL, |f| f.get()),
             };
             tokio::select! {
                 () = time::sleep(wait) => {}
@@ -156,9 +159,18 @@ impl Worker {
         }
     }
 
-    /// Run one [`Self::sync_once`], log any failure, and translate it into a retry decision.
-    async fn sync_tick(&self, settings: &Arc<Settings>) -> ControlFlow<()> {
-        match self.sync_once(settings).await {
+    /// Run one [`Self::sync_once`] with the latest settings, log any failure, and translate it
+    /// into a retry decision.
+    ///
+    /// Re-reading settings before each attempt ensures that switching `sync.mode`, turning
+    /// `auto_sync` off, or disabling periodic sync takes effect between retries.
+    async fn sync_tick(&self) -> ControlFlow<()> {
+        let settings = self.handle.settings().await.clone();
+        if !periodic_sync_enabled(&settings) {
+            tracing::debug!("periodic sync disabled, stopping sync retries");
+            return ControlFlow::Break(());
+        }
+        match self.sync_once(&settings).await {
             Ok(()) => ControlFlow::Break(()),
             Err(err) => {
                 err.log();
@@ -241,6 +253,13 @@ impl Worker {
     }
 }
 
+/// Whether periodic encrypted-record sync is allowed to run under `settings`.
+fn periodic_sync_enabled(settings: &Settings) -> bool {
+    settings.auto_sync
+        && settings.sync.mode != SyncMode::Off
+        && settings.daemon.sync_frequency.is_some()
+}
+
 /// Build the downloaded records `ids` into `db`, and add the new rows to `index`.
 ///
 /// Each chunk of created entries is registered with the search index before it's saved. The
@@ -292,18 +311,21 @@ async fn build_downloaded_records(
 
 #[cfg(test)]
 mod tests {
+    use std::ops::ControlFlow;
     use std::time::Duration;
 
     use atuin_client::database::Sqlite;
     use atuin_client::history::History;
     use atuin_client::history::store::HistoryStore;
     use atuin_client::record::sqlite_store::SqliteStore;
+    use atuin_client::record::sync::SyncError as ClientSyncError;
+    use atuin_client::settings::{Settings, SyncMode};
     use atuin_common::encryption::paseto_v4::Key;
     use atuin_domain::record::HostId;
     use jiff::Timestamp;
     use rstest::{fixture, rstest};
 
-    use super::build_downloaded_records;
+    use super::{SyncTickError, build_downloaded_records, periodic_sync_enabled};
     use crate::search::{SearchIndex, SearchIndexSettings, SharedSearchIndex};
 
     /// An empty history db.
@@ -396,5 +418,28 @@ mod tests {
             deleted.commands(),
             &std::collections::HashSet::from(["echo doomed".to_owned()])
         );
+    }
+
+    #[rstest]
+    #[case::full_enabled(true, SyncMode::Full, true)]
+    #[case::upload_enabled(true, SyncMode::Upload, true)]
+    #[case::download_enabled(true, SyncMode::Download, true)]
+    #[case::off_disables(true, SyncMode::Off, false)]
+    #[case::auto_sync_false_disables(false, SyncMode::Full, false)]
+    fn periodic_sync_enabled_respects_auto_sync_and_mode(
+        #[case] auto_sync: bool,
+        #[case] mode: SyncMode,
+        #[case] expected: bool,
+    ) {
+        let mut settings = Settings::utc();
+        settings.auto_sync = auto_sync;
+        settings.sync.mode = mode;
+        assert_eq!(periodic_sync_enabled(&settings), expected);
+    }
+
+    #[rstest]
+    fn disabled_sync_error_stops_retries() {
+        let flow: ControlFlow<()> = SyncTickError::Sync(ClientSyncError::Disabled).into();
+        assert_eq!(flow, ControlFlow::Break(()));
     }
 }

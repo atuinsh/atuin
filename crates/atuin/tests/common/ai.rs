@@ -112,7 +112,10 @@ pub struct Machine {
 
 /// Cargo's scratch directory for integration tests, made if it isn't there: a test archive run in
 /// a fresh checkout has none.
-fn target_tmp() -> &'static Path {
+///
+/// Executables can run from this directory. The system temp directory can be mounted `noexec`. For
+/// example, CI's `/dev/shm` is mounted `noexec`.
+pub fn target_tmp() -> &'static Path {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
     std::fs::create_dir_all(dir).unwrap();
     dir

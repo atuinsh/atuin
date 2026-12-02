@@ -17,6 +17,10 @@ use url::Url;
 use crate::pb;
 use crate::pb::hub_service_client::HubServiceClient;
 
+mod threads;
+
+pub use threads::{ShareLink, ThreadLookup};
+
 #[derive(Debug, Error)]
 pub enum ConnectError {
     #[error("the Atuin Hub endpoint {address} is not a valid URI")]
@@ -53,6 +57,15 @@ pub enum HubCallError {
     OctavoOff(#[source] Status),
     #[error("the hub refused the call")]
     Hub(#[source] Status),
+    #[error("the hub's answer has no {0}")]
+    Incomplete(&'static str),
+    #[error("the hub refused the label name {0:?}")]
+    InvalidLabel(String, #[source] Status),
+    #[error("a thread takes up to {max} labels, and this would give it {count}")]
+    TooManyLabels {
+        count: usize,
+        max: usize,
+    },
 }
 
 impl From<Status> for HubCallError {
@@ -76,6 +89,7 @@ impl HubCallError {
     #[must_use]
     pub fn is_permanent(&self) -> bool {
         match self {
+            Self::Incomplete(_) | Self::InvalidLabel(..) | Self::TooManyLabels { .. } => true,
             Self::Hub(status) => status.code() == Code::InvalidArgument,
             Self::NotLoggedIn
             | Self::UnknownUser

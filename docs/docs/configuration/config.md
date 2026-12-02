@@ -1054,6 +1054,26 @@ the terminal height, or an absolute number of rows.
 height = "60%"
 ```
 
+## Sync
+
+### `mode`
+
+Default: `"full"`
+
+How this machine syncs encrypted records with the sync server.
+
+- `"full"`: upload this machine's records and download records from other machines.
+- `"upload"`: upload this machine's records without downloading records from other machines.
+- `"download"`: download records from other machines without uploading this machine's records.
+- `"off"`: disable encrypted record sync.
+
+`atuin store pull` and `atuin store push` still transfer records regardless of this setting.
+
+```toml
+[sync]
+mode = "full"
+```
+
 ## Daemon
 
 ### enabled

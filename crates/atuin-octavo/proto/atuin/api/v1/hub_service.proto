@@ -418,6 +418,8 @@ message TallyThreadActivityResponse {
   repeated ThreadActivityGroup models = 11;
   // The ten tools called most over the counted days, ties broken by name.
   repeated ThreadActivityTool tools = 12;
+  // Each counted time bucket, oldest first, when the request counts by hours rather than days.
+  repeated ThreadActivityBucket buckets = 13;
 }
 
 // What some of a user's threads did over some time. A line copied from another thread, as a fork
@@ -462,6 +464,13 @@ message ThreadActivityCounts {
 message ThreadActivityDay {
   // The day in the request's time zone, as `YYYY-MM-DD`.
   string date = 1;
+  ThreadActivityCounts counts = 2;
+}
+
+// One time bucket of agent activity, used when counting by hours rather than calendar days.
+message ThreadActivityBucket {
+  // When the bucket starts.
+  google.protobuf.Timestamp start = 1;
   ThreadActivityCounts counts = 2;
 }
 
@@ -915,16 +924,19 @@ message OrgThread {
 }
 
 message TallyOrgActivityRequest {
+  option (buf.validate.message).cel = {
+    id: "tally_org_activity_request.days_or_hours"
+    message: "sets days (1 to 90) or hours (1 to 24), not both"
+    expression: "(this.days >= 1u && this.hours == 0u) || (this.hours >= 1u && this.days == 0u)"
+  };
+
   // The organization's slug, matched without regard to case.
   string org_slug = 1 [(buf.validate.field).string = {
     min_len: 1
     not_contains: "\x00"
   }];
-  // How many days to count, ending with today.
-  uint32 days = 2 [(buf.validate.field).uint32 = {
-    gte: 1
-    lte: 90
-  }];
+  // How many days to count, ending with today. Leave unset when `hours` is set.
+  uint32 days = 2 [(buf.validate.field).uint32.lte = 90];
   // The IANA time zone whose calendar days the counts fall into, such as `Europe/Berlin`. Today is
   // the day it is there now.
   string time_zone = 3 [(buf.validate.field).string = {
@@ -932,6 +944,8 @@ message TallyOrgActivityRequest {
     max_bytes: 64
     not_contains: "\x00"
   }];
+  // How many hours to count, ending now. Leave unset when `days` is set; at most 24.
+  uint32 hours = 4 [(buf.validate.field).uint32.lte = 24];
 }
 
 message TallyOrgActivityResponse {
@@ -940,20 +954,24 @@ message TallyOrgActivityResponse {
   TallyThreadActivityResponse activity = 1;
   // How many members had a message on each of `activity.days`, in the same order.
   repeated uint32 daily_active_members = 2;
-  // How many members had a message over the counted days.
+  // How many members had a message over the counted period.
   uint32 active_members = 3;
   // Every member of the organization, most messages first, ties broken by username.
   repeated OrgMemberActivity members = 4;
+  // How many members had a message in each of `activity.buckets`, in the same order.
+  repeated uint32 bucket_active_members = 5;
 }
 
-// One member's activity over the counted days.
+// One member's activity over the counted period.
 message OrgMemberActivity {
   string username = 1;
-  // The counted days together.
+  // The counted period together.
   ThreadActivityCounts counts = 2;
   // Their messages on each of `TallyOrgActivityResponse.activity.days`, in the same order.
   repeated uint64 daily_messages = 3;
   // When the newest message of their shared threads was written, on any day; unset when they have
   // none.
   google.protobuf.Timestamp last_active_at = 4;
+  // Their messages in each of `TallyOrgActivityResponse.activity.buckets`, in the same order.
+  repeated uint64 bucket_messages = 5;
 }

@@ -175,7 +175,7 @@ async fn drive(
 
     #[cfg(feature = "octavo")]
     if let Some(super::Hub::On { backfill }) = plan.hub() {
-        let on = super::turn_on_hub(store, backfill, plan.upload_threads.0, &tx);
+        let on = super::turn_on_hub(store, &plan, found, Scope::All, backfill, &tx);
         match drawn(terminal, &mut running, &mut updates, &mut tick, on).await? {
             Some(Some(upload)) => {
                 watch(terminal, &mut running, &mut updates, &mut tick, &upload).await?;
@@ -2105,6 +2105,7 @@ mod tests {
             signed_in: false,
             sync_choice: atuin_client::meta::SyncChoice::Enabled,
             server: None,
+            sync_mode: atuin_client::settings::SyncMode::Full,
             upload_threads: ThreadUploads::All,
             connections: Vec::new(),
             hub: false,
@@ -2229,6 +2230,7 @@ mod tests {
             } else {
                 Sync::Off(OffBecause::Chosen)
             },
+            sync_mode: super::super::plan::SyncModeChoice(atuin_client::settings::SyncMode::Full),
             atuin_hub: AtuinHub(false),
             upload_threads: UploadThreads(ThreadUploads::All),
             backfill: Backfill(false),

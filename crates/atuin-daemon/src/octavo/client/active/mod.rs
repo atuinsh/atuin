@@ -1,28 +1,42 @@
 mod auto_share;
 mod engine;
 mod gate;
+mod new_threads;
 mod starts;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use atuin_client::ai_session::{AiSessionDatabase, AiSessionStore, HarnessSession, Message};
 use atuin_client::settings::Settings;
 use atuin_common::dirs;
 use atuin_domain::record::RecordId;
-use atuin_octavo::hub::{ConnectError, HubCallError, HubClient, HubLogin, HubSession, UserId};
+use atuin_octavo::hub::{
+    ConnectError, HubCallError, HubClient, HubLogin, HubSession, ThreadLookup, UserId,
+};
+use atuin_octavo::pb;
 use atuin_octavo::queue::{QueueError, UploadQueue};
 use atuin_octavo::shares::Configs;
 use auto_share::AutoSharer;
 use engine::{UploadEngine, UploadRetryLater, Uploaded};
 use gate::{Cleared, CloseHalt, Closes, Rows};
+use new_threads::{NewThread, NewThreads};
 use starts::Starts;
 use thiserror::Error;
 use tokio::sync::Notify;
+use url::Url;
 
 use super::OctavoClient;
 use crate::daemon::DaemonHandle;
-use crate::octavo::ThreadUpload;
+use crate::octavo::{
+    QueuedShares, ThreadActionError, ThreadShares, ThreadSharesError, ThreadUpload, threads_on,
+};
+
+/// How long a question about a thread the daemon hasn't heard of waits for an agent to announce
+/// its start. The agent runs atuin's `SessionStart` hook beside the chip's first status read, so the
+/// hook, which lands in well under its 2s limit, may come second.
+const ANNOUNCED_WITHIN: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Error)]
 pub enum OpenActiveOctavoClientError {
@@ -36,6 +50,7 @@ pub enum OpenActiveOctavoClientError {
 pub struct ActiveOctavoClient {
     uploader: Arc<DirectUploader>,
     auto_sharer: AutoSharer,
+    new_threads: NewThreads,
     _engine: UploadEngine,
 }
 
@@ -72,8 +87,29 @@ impl ActiveOctavoClient {
         Ok(Self {
             auto_sharer: AutoSharer::spawn(Arc::clone(&uploader)),
             uploader,
+            new_threads: NewThreads::default(),
             _engine: engine,
         })
+    }
+}
+
+impl ActiveOctavoClient {
+    /// `session`'s shares while the user's own config turns uploading off, under the login that
+    /// queued them. Without one they can't be read, and logging out closes nothing, so the thread
+    /// may still be shared: `LoggedOut`, not none.
+    async fn turned_off_shares(
+        &self,
+        session: HarnessSession,
+    ) -> Result<ThreadShares, ThreadSharesError> {
+        let settings = self.uploader.handle.settings().await.clone();
+        let Some(hub) = self.uploader.session(&settings).await else {
+            return Ok(ThreadShares::LoggedOut);
+        };
+        let Some(thread) = pb::HarnessSession::of_thread(session) else {
+            return Ok(ThreadShares::TurnedOff(QueuedShares::default()));
+        };
+        let queued = self.uploader.queue.thread(hub.user_id(), &thread);
+        Ok(ThreadShares::TurnedOff(QueuedShares::read(&queued).await?))
     }
 }
 
@@ -119,6 +155,119 @@ impl OctavoClient for ActiveOctavoClient {
     fn consider_sharing(&self, user: UserId, session: HarnessSession, sidecar: &AiSessionDatabase) {
         self.auto_sharer.consider(user, session, sidecar);
     }
+
+    async fn thread_shares(
+        &self,
+        session: HarnessSession,
+    ) -> Result<ThreadShares, ThreadSharesError> {
+        let hub = match self.uploader.uploading().await {
+            Uploading::Off => return self.turned_off_shares(session).await,
+            Uploading::LoggedOut => return Ok(ThreadShares::LoggedOut),
+            Uploading::As { hub, .. } => hub,
+        };
+        // Octavo stores no thread of a harness or session id it refuses, so none of it is shared.
+        let Some(thread) = pb::HarnessSession::of_thread(session) else {
+            return Ok(ThreadShares::On(QueuedShares::default()));
+        };
+        let queued = self.uploader.queue.thread(hub.user_id(), &thread);
+        Ok(ThreadShares::On(QueuedShares::read(&queued).await?))
+    }
+
+    async fn make_private(
+        &self,
+        session: HarnessSession,
+    ) -> Result<ThreadShares, ThreadSharesError> {
+        let hub = match self.uploader.uploading().await {
+            // Closes and revocations wait while uploading is off, so nothing changes.
+            Uploading::Off => return Ok(ThreadShares::TurnedOff(QueuedShares::default())),
+            Uploading::LoggedOut => return Ok(ThreadShares::LoggedOut),
+            Uploading::As { hub, .. } => hub,
+        };
+        // The host that captured a thread queues its shares, so this queue has none to close.
+        if self.uploader.starts.captured_elsewhere(&session).await {
+            return Err(ThreadSharesError::CapturedElsewhere);
+        }
+        let thread =
+            pb::HarnessSession::of_thread(session).ok_or(ThreadSharesError::NotShareable)?;
+        let queued = self.uploader.queue.thread(hub.user_id(), &thread);
+        queued.make_private().await?;
+        self.uploader.wake.notify_one();
+        Ok(ThreadShares::On(QueuedShares::read(&queued).await?))
+    }
+
+    async fn share_link(&self, session: HarnessSession) -> Result<Url, ThreadActionError> {
+        // The host that captured a thread holds its private mark, so this one can't tell whether
+        // the user unshared it.
+        if self.uploader.starts.captured_elsewhere(&session).await {
+            return Err(ThreadActionError::CapturedElsewhere);
+        }
+        let OnOctavo {
+            settings,
+            login,
+            thread,
+            names,
+        } = self.uploader.on_octavo(session).await?;
+        let queued = self.uploader.queue.thread(login.user_id(), &names);
+        if queued.sharing().await?.is_private {
+            return Err(ThreadActionError::Private);
+        }
+        let id = thread.id.ok_or(HubCallError::Incomplete("thread id"))?;
+        let link = login.thread_link(&id).await?;
+        // An unshare may have come in, and its revocation gone, while the hub was asked: the link
+        // is then one nothing would delete. Queued again, the revocation deletes it. An unshare
+        // that comes in after this read revokes the link itself. Only a daemon that dies between
+        // the hub's answer and this write leaves a private thread its link.
+        if queued.sharing().await?.is_private {
+            queued.make_private().await?;
+            self.uploader.wake.notify_one();
+            return Err(ThreadActionError::Private);
+        }
+        Ok(link.url(&settings.hub_endpoint())?)
+    }
+
+    async fn add_labels(
+        &self,
+        session: HarnessSession,
+        names: &[String],
+    ) -> Result<Vec<String>, ThreadActionError> {
+        let OnOctavo { login, thread, .. } = self.uploader.on_octavo(session).await?;
+        Ok(login.add_labels(&thread, names).await?)
+    }
+
+    fn thread_started(&self, session: HarnessSession, dir: PathBuf) {
+        self.new_threads.add(NewThread { session, dir });
+    }
+
+    async fn new_thread_shares(&self, id: &str) -> Option<ThreadShares> {
+        let thread = self.new_threads.wait_for(id, ANNOUNCED_WITHIN).await?;
+        Some(match self.uploader.uploading().await {
+            // A thread that hasn't started never went up, so nothing of it is on Atuin Hub.
+            Uploading::Off => ThreadShares::TurnedOff(QueuedShares::default()),
+            Uploading::LoggedOut => ThreadShares::LoggedOut,
+            Uploading::As { .. } => {
+                ThreadShares::On(thread.shares(self.uploader.starts.configs()).await)
+            }
+        })
+    }
+}
+
+/// Current Octavo upload state and active hub session.
+enum Uploading {
+    Off,
+    LoggedOut,
+    As {
+        settings: Arc<Settings>,
+        hub: HubSession,
+    },
+}
+
+/// A thread stored on Octavo and a login as its owner.
+struct OnOctavo {
+    settings: Arc<Settings>,
+    login: HubLogin,
+    thread: pb::Thread,
+    /// The thread by its harness's names, as the upload queue knows it.
+    names: pb::HarnessSession,
 }
 
 /// Queues thread messages for the engine, and uploads those that skip the queue.
@@ -184,6 +333,40 @@ impl DirectUploader {
             );
         }
         Ok(ready)
+    }
+
+    async fn uploading(&self) -> Uploading {
+        if !threads_on(self.starts.configs()).await {
+            return Uploading::Off;
+        }
+        let settings = self.handle.settings().await.clone();
+        match self.session(&settings).await {
+            Some(hub) => Uploading::As { settings, hub },
+            None => Uploading::LoggedOut,
+        }
+    }
+
+    /// Find `session`'s thread on Octavo and log in as the active user.
+    async fn on_octavo(&self, session: HarnessSession) -> Result<OnOctavo, ThreadActionError> {
+        let (settings, hub) = match self.uploading().await {
+            Uploading::Off => return Err(ThreadActionError::Off),
+            Uploading::LoggedOut => return Err(ThreadActionError::LoggedOut),
+            Uploading::As { settings, hub } => (settings, hub),
+        };
+        let names =
+            pb::HarnessSession::of_thread(session).ok_or(ThreadActionError::NotShareable)?;
+        let login = self.hub.login_as(hub, &settings).map_err(ThreadActionError::Login)?;
+        let thread = match login.find_thread(&names).await? {
+            ThreadLookup::Found(thread) => *thread,
+            ThreadLookup::NotStored => return Err(ThreadActionError::NotStored),
+            ThreadLookup::NotFoundYet(_) => return Err(ThreadActionError::NotAmongRecent),
+        };
+        Ok(OnOctavo {
+            settings,
+            login,
+            thread,
+            names,
+        })
     }
 
     /// The hub session logged in now, or `None` with Octavo left alone when there's none to use.
@@ -254,7 +437,7 @@ impl DirectThreadUpload {
         let ids: Vec<_> = ready.iter().map(|message| message.id).collect();
         let messages = engine::converted(ready).await;
 
-        match engine::upload_thread_messages(&login, messages).await {
+        match engine::upload_thread_messages(&uploader.queue, &login, messages).await {
             Ok(Uploaded::Stored) => {
                 uploader.resume(user).await;
             }
