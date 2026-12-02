@@ -84,6 +84,7 @@ impl HubLogin {
             page_size: PAGE_SIZE,
             page_token,
             share: None,
+            org_slug: None,
         });
         let page = self
             .caller
@@ -118,7 +119,7 @@ impl HubLogin {
             target: Some(pb::ShareTarget::of_thread(thread)),
             audience: Some(pb::ShareAudience {
                 link: true,
-                org_slugs: Vec::new(),
+                ..Default::default()
             }),
         });
         let created = self

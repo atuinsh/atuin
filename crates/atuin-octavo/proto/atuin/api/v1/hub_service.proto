@@ -117,13 +117,30 @@ service HubService {
   // `FAILED_PRECONDITION` (`OCTAVO_NOT_ENABLED`) within a heartbeat of the user losing Octavo.
   rpc WatchThreads(WatchThreadsRequest) returns (stream WatchThreadsResponse);
 
-  // Delete the calling user's thread with this handle and every thread descended from it, with
-  // their messages, and keep them from being stored again, along with any thread later naming one
-  // of them as its parent.
+  // Delete the calling user's personal thread with this handle and every thread descended from it,
+  // with their messages, and keep them from being stored again, along with any thread later naming
+  // one of them as its parent.
   //
   // A handle that names no stored thread is still remembered as deleted, so a client can repeat a
   // deletion, or send it before the upload it races.
   rpc DeleteThread(DeleteThreadRequest) returns (DeleteThreadResponse);
+
+  // Move one of the calling user's personal threads (and its recursive subagents) into an
+  // organization they belong to. From then on the organization owns the thread and its subagents.
+  //
+  // Fails with `NOT_FOUND` (`THREAD_NOT_FOUND`) when the user owns no such personal thread,
+  // `NOT_FOUND` (`ORG_NOT_FOUND`) unless the user belongs to the organization, and
+  // `FAILED_PRECONDITION` (`ORG_OCTAVO_NOT_ENABLED`) while Octavo is off for the organization.
+  rpc MoveThreadToOrg(MoveThreadToOrgRequest) returns (MoveThreadToOrgResponse);
+
+  // Delete a thread owned by the organization (and its recursive subagents). Permitted for the
+  // thread's author while still a member of the organization, or an organization owner/admin.
+  //
+  // Fails with `NOT_FOUND` (`ORG_NOT_FOUND`) unless the caller belongs to the organization,
+  // `NOT_FOUND` (`THREAD_NOT_FOUND`) when the organization has no such thread, and
+  // `PERMISSION_DENIED` (`THREAD_DELETE_FORBIDDEN`) when the caller is neither the author nor an
+  // organization admin.
+  rpc DeleteOrgThread(DeleteOrgThreadRequest) returns (DeleteOrgThreadResponse);
 
   // Give the calling user's thread with this id exactly the labels of theirs among these. An id of
   // no label of theirs, such as one deleted since the client read it, is left out.
@@ -186,27 +203,22 @@ service HubService {
   // `NOT_FOUND` (`SHARE_LINK_NOT_FOUND`) when it has no link.
   rpc RotateShareLink(RotateShareLinkRequest) returns (RotateShareLinkResponse);
 
-  // Change who one of the calling user's shares opens to. A link it keeps keeps its token, and a
-  // link it gains gets a new one.
-  //
-  // Fails with `NOT_FOUND` (`SHARE_NOT_FOUND`) when the user has no share with this id, and with
-  // `NOT_FOUND` (`SHARE_ORG_NOT_FOUND`) when the user belongs to no organization with one of the
-  // audience's slugs.
-  rpc SetShareAudience(SetShareAudienceRequest) returns (SetShareAudienceResponse);
+  // Deprecated: shares are now link-only; org threads are owned by the organization.
+  rpc SetShareAudience(SetShareAudienceRequest) returns (SetShareAudienceResponse) {
+    option deprecated = true;
+  }
 
-  // Open the calling user's thread with this harness session to each of the request's organizations
-  // they belong to, beside whoever its newest share opens to. A thread without a share gets one,
-  // without a link. It opens a thread to an organization once, so a repeat of a request changes
-  // nothing, even once the user has closed the thread to one: a retry can't undo that.
+  // Transfer ownership of the calling user's personal thread (and its recursive subagents) to the
+  // first valid organization in `org_slugs` that they belong to with Octavo enabled. All other
+  // slugs (and any invalid slugs) are returned in `skipped_org_slugs`.
   //
-  // Answers with the slugs it left out. Fails with `NOT_FOUND` (`THREAD_NOT_FOUND`) when the user
-  // has no such thread, as until the thread's first message is stored.
+  // Fails with `NOT_FOUND` (`THREAD_NOT_FOUND`) when the user has no such thread.
   rpc ShareThreadWithOrgs(ShareThreadWithOrgsRequest) returns (ShareThreadWithOrgsResponse);
 
-  // Close the calling user's thread with this harness session, in each of its shares, to the
-  // request's organizations `ShareThreadWithOrgs` opened it to, as the thread went where their
-  // members mustn't follow. It closes a thread to an organization once, and `ShareThreadWithOrgs`
-  // never opens it to one after, so neither a repeat nor a late request to open it changes it.
+  // Move an organization-owned thread authored by the calling user (and its recursive subagents)
+  // back to their personal space, if they are still a member of the organization named in
+  // `org_slugs`. If the user has left the organization, returns OK without moving the thread so
+  // the CLI can proceed.
   //
   // Fails with `NOT_FOUND` (`THREAD_NOT_FOUND`) when the user has no such thread.
   rpc CloseThreadToOrgs(CloseThreadToOrgsRequest) returns (CloseThreadToOrgsResponse);
@@ -228,9 +240,8 @@ service HubService {
   // `DEADLINE_EXCEEDED` (`ORG_ACTIVITY_TIMEOUT`) when counting runs past its bound.
   rpc TallyOrgActivity(TallyOrgActivityRequest) returns (TallyOrgActivityResponse);
 
-  // Return one page of the threads that members have shared with the organization with this slug.
-  // The most recently active threads come first. Each thread appears once, under its latest share.
-  // That share opens the thread to the caller.
+  // Return one page of the threads owned by the organization with this slug.
+  // The most recently active threads come first.
   //
   // Pass `next_page_token` back as `page_token`, with the same request and within a day, for the
   // next page; any other token fails with `INVALID_ARGUMENT` (`INVALID_PAGE_TOKEN`). An empty
@@ -241,33 +252,20 @@ service HubService {
   // `INVALID_ORG_THREADS_REQUEST` for its slug, `INVALID_PAGE_SIZE` for its page size.
   rpc ListOrgThreads(ListOrgThreadsRequest) returns (ListOrgThreadsResponse);
 
-  // Return the latest share that opens the thread with this id to the members of the organization
-  // with this slug, for a caller who belongs to it. Its owner belongs to the organization too, and
-  // has Octavo. Like `GetShare`, it needs Octavo on neither the caller nor the organization.
-  //
-  // Fails with `NOT_FOUND` (`THREAD_NOT_FOUND`) when the caller belongs to no organization with this
-  // slug, or no share opens such a thread to it, and with `INVALID_ARGUMENT` for a request out of
-  // the bounds below: `INVALID_ORG_THREADS_REQUEST` for its slug, `INVALID_THREAD_ID` for its id.
-  rpc GetOrgThreadShare(GetOrgThreadShareRequest) returns (GetOrgThreadShareResponse);
+  // Deprecated: org threads are now owned by the organization rather than opened via shares.
+  rpc GetOrgThreadShare(GetOrgThreadShareRequest) returns (GetOrgThreadShareResponse) {
+    option deprecated = true;
+  }
 
-  // Stream the threads that members have shared with the organization with this slug. The stream
-  // sends the most recently active threads first, and then each change.
+  // Stream the threads owned by the organization with this slug. The stream sends the most recently
+  // active threads first, and then each change.
   //
   // The stream starts with the first page that `ListOrgThreads` would return. It sends one `thread`
   // for each row, and then `caught_up`.
   //
-  // After `caught_up`, the stream sends a thread's `OrgThread` when the thread is first shared with
-  // the organization. It also sends one after a store changes the thread. It also sends one after a
-  // thread that names this thread as its parent is first stored or deleted. These updates cover
-  // threads past the first page. Each thread gets at most one update a second.
-  //
-  // The stream sends a `removed` for each shared thread that is deleted or is no longer open to the
-  // organization. The timing depends on the cause. A deleted thread is removed at once. A thread
-  // whose share is deleted or stops opening to the organization is removed within a second. A thread
-  // whose owner leaves the organization or loses Octavo is removed within a heartbeat.
-  //
-  // A thread can be shared again after a `removed`. A thread that changes while the page is read can
-  // come again after `caught_up`. Keep the newest `OrgThread` of each thread, by id.
+  // After `caught_up`, the stream sends a thread's `OrgThread` when a thread is stored or moved
+  // into the organization, or when a thread naming it as its parent is first stored or deleted.
+  // Sends a `removed` for each thread deleted or moved out of the organization.
   //
   // Sends a heartbeat after every 25 seconds without a message.
   //
@@ -280,12 +278,8 @@ service HubService {
   // starting.
   rpc WatchOrgThreads(WatchOrgThreadsRequest) returns (stream WatchOrgThreadsResponse);
 
-  // Return one page of search results from the threads shared with the organization with this slug.
-  // The results include the subagents that those threads spawned. The query works as it does in
-  // `SearchThreads`. Each hit's `share` is the share that opens the hit.
-  //
-  // A subagent's match is credited no further up than the shared thread that it was spawned from. A
-  // query that names a label matches nothing, because a share shows no labels.
+  // Return one page of search results from the threads owned by the organization with this slug.
+  // The query works as it does in `SearchThreads`.
   //
   // Fails as `SearchThreads` does. Also fails with `INVALID_ARGUMENT`
   // (`INVALID_ORG_THREADS_REQUEST`) for a slug that is out of the bounds below. Also fails with
@@ -316,6 +310,11 @@ message ListThreadsRequest {
   // A share to list the threads of, as `GetThreadRequest.share`. `filter` then narrows what the
   // share holds.
   ShareRef share = 4;
+  // An organization slug to list threads of (e.g. children/subagents of an org thread).
+  optional string org_slug = 5 [(buf.validate.field).string = {
+    min_len: 1
+    not_contains: "\x00"
+  }];
 }
 
 message ListThreadsResponse {
@@ -515,6 +514,12 @@ message GetThreadRequest {
   // thread's parent is unset unless the share holds it, and `child_count` counts only the threads
   // it holds.
   ShareRef share = 2;
+  // Require the thread to be owned by this organization. Fails with `NOT_FOUND` when the thread is
+  // not owned by it or the caller does not belong to it.
+  optional string org_slug = 3 [(buf.validate.field).string = {
+    min_len: 1
+    not_contains: "\x00"
+  }];
 }
 
 message GetThreadResponse {
@@ -539,6 +544,11 @@ message ListThreadMessagesRequest {
   string page_token = 3;
   // A share to read the thread through, as `GetThreadRequest.share`.
   ShareRef share = 5;
+  // Require the thread to be owned by this organization, as `GetThreadRequest.org_slug`.
+  optional string org_slug = 6 [(buf.validate.field).string = {
+    min_len: 1
+    not_contains: "\x00"
+  }];
 }
 
 message ListThreadMessagesResponse {
@@ -565,6 +575,11 @@ message WatchThreadRequest {
   // Opaque. A `ListThreadMessagesResponse.next_page_token` of this thread: the catch-up starts after
   // that page. Empty catches up from the first message.
   string page_token = 4;
+  // Require the thread to be owned by this organization, as `GetThreadRequest.org_slug`.
+  optional string org_slug = 5 [(buf.validate.field).string = {
+    min_len: 1
+    not_contains: "\x00"
+  }];
 }
 
 // One message on a `WatchThread` stream.
@@ -651,6 +666,30 @@ message DeleteThreadRequest {
 }
 
 message DeleteThreadResponse {}
+
+message MoveThreadToOrgRequest {
+  // The thread's `Thread.id`. Logically required.
+  UuidV7 thread_id = 1 [(buf.validate.field).required = true];
+  // The target organization's slug, matched without regard to case.
+  string org_slug = 2 [(buf.validate.field).string = {
+    min_len: 1
+    not_contains: "\x00"
+  }];
+}
+
+message MoveThreadToOrgResponse {}
+
+message DeleteOrgThreadRequest {
+  // The organization's slug, matched without regard to case.
+  string org_slug = 1 [(buf.validate.field).string = {
+    min_len: 1
+    not_contains: "\x00"
+  }];
+  // The thread's `Thread.id`. Logically required.
+  UuidV7 thread_id = 2 [(buf.validate.field).required = true];
+}
+
+message DeleteOrgThreadResponse {}
 
 message SetThreadLabelsRequest {
   // The thread's `Thread.id`. Logically required.
@@ -753,6 +792,8 @@ message RotateShareLinkResponse {
 }
 
 message SetShareAudienceRequest {
+  option deprecated = true;
+
   // The share, as `Share.id` gives it.
   UuidV7 id = 1 [(buf.validate.field).required = true];
   // Logically required.
@@ -760,6 +801,8 @@ message SetShareAudienceRequest {
 }
 
 message SetShareAudienceResponse {
+  option deprecated = true;
+
   // The share, with its new audience. Logically required.
   Share share = 1 [(buf.validate.field).required = true];
 }
@@ -830,6 +873,8 @@ message ListOrgThreadsResponse {
 }
 
 message GetOrgThreadShareRequest {
+  option deprecated = true;
+
   // The organization's slug, matched without regard to case.
   string org_slug = 1 [(buf.validate.field).string = {
     min_len: 1
@@ -840,6 +885,8 @@ message GetOrgThreadShareRequest {
 }
 
 message GetOrgThreadShareResponse {
+  option deprecated = true;
+
   // Logically required.
   Share share = 1 [(buf.validate.field).required = true];
 }
@@ -915,11 +962,11 @@ message TallyOrgThreadsResponse {
   TallyThreadsResponse tally = 1;
 }
 
-// A thread a member has shared with an organization.
+// A thread owned by an organization.
 message OrgThread {
-  // What opens it to the organization's members. Logically required.
-  Share share = 1 [(buf.validate.field).required = true];
-  // The shared thread itself, as its share reads it. Logically required.
+  // Deprecated: org threads are now owned by the organization rather than shared; always unset.
+  Share share = 1 [deprecated = true];
+  // The organization-owned thread itself. Logically required.
   Thread thread = 2 [(buf.validate.field).required = true];
 }
 
