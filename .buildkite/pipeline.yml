@@ -232,14 +232,7 @@ steps:
       - 'section ":package: cargo fetch" cargo fetch --locked'
       # Registry contents are the same for every step; this one saves them.
       - .buildkite/scripts/cache-save.sh --name cargo_registry
-      - 'section ":mag: check (no features)" cargo check --no-default-features --workspace'
-      - 'section ":mag: check (sync)" cargo check --no-default-features --features sync --workspace'
-      - 'section ":mag: check (server)" cargo check -p atuin-server'
-      - 'section ":mag: check (client only)" cargo check --no-default-features --features client --workspace'
-      # The README's `cargo install` for a binary without the AI features, so
-      # keep the two feature lists in sync.
-      - 'section ":mag: check (without ai)" cargo check -p atuin --locked --no-default-features --features client,sync,check-update,daemon,pty-proxy'
-      - 'section ":mag: check (release profile)" cargo check --workspace --locked --release'
+      - .buildkite/scripts/check-variants.sh
       - *prune
       - *save-target
 
@@ -259,14 +252,9 @@ steps:
       # No system libssl on macOS: --all-features builds vendored OpenSSL,
       # as the old GitHub Actions job did.
       - 'section ":mag: check (all features)" cargo check --all-features --workspace'
-      - 'section ":mag: check (no features)" cargo check --no-default-features --workspace'
-      - 'section ":mag: check (sync)" cargo check --no-default-features --features sync --workspace'
-      - 'section ":mag: check (server)" cargo check -p atuin-server'
-      - 'section ":mag: check (client only)" cargo check --no-default-features --features client --workspace'
-      # The README's `cargo install` for a binary without the AI features, so
-      # keep the two feature lists in sync.
-      - 'section ":mag: check (without ai)" cargo check -p atuin --locked --no-default-features --features client,sync,check-update,daemon,pty-proxy'
-      - 'section ":mag: check (release profile)" cargo check --workspace --locked --release'
+      # PR builds check the other feature sets on Linux only. Land, main and
+      # nightly builds check them here too.
+      - 'if [ "$$BUILDKITE_PULL_REQUEST" = false ]; then .buildkite/scripts/check-variants.sh; fi'
       - *prune
       - *save-target
 
