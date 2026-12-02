@@ -5,15 +5,34 @@ use std::time::SystemTime;
 use atuin_desktop_capture::Record;
 use tracing::{debug, warn};
 
-use super::opened::Opened;
 use crate::desktop_capture::stop_file::Requested;
+use crate::desktop_capture::storage::Opened;
 use crate::desktop_capture::store::{RunState, Written};
+
+/// Which records a helper run writes to the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WritePolicy {
+    /// Store every record.
+    All,
+    /// Store only snapshots and ends that continue segments already open in this run, dropping
+    /// new segment starts, dialogs, notifications, and background reads.
+    CloseOnly,
+}
+
+impl From<Requested> for WritePolicy {
+    fn from(requested: Requested) -> Self {
+        match requested {
+            Requested::Running => Self::All,
+            Requested::Stopped => Self::CloseOnly,
+        }
+    }
+}
 
 /// The records of one helper run on their way to the store.
 #[derive(Debug, Default)]
 pub struct RunWriter {
     records: RunState,
-    /// The records that a stop kept out of the store.
+    /// The records that a stop or disable kept out of the store.
     dropped: u64,
 }
 
@@ -28,10 +47,10 @@ impl Drop for RunWriter {
 impl RunWriter {
     /// Writes `record` to the store, and its new content to the index.
     ///
-    /// While capture is stopped, only the rest of a segment that was open before the stop is
-    /// written: the snapshots and the end that the helper sends as it pauses.
-    pub async fn write(&mut self, opened: &Opened, requested: Requested, record: Record) {
-        if requested == Requested::Stopped && !self.continues_open_segment(&record) {
+    /// Under [`WritePolicy::CloseOnly`], only the rest of a segment that was already open in this
+    /// run is written: snapshots and ends that the helper sends as it pauses or stops.
+    pub async fn write(&mut self, opened: &Opened, policy: WritePolicy, record: Record) {
+        if policy == WritePolicy::CloseOnly && !self.continues_open_segment(&record) {
             self.dropped += 1;
             return;
         }
@@ -89,7 +108,7 @@ impl RunWriter {
         }
     }
 
-    /// Whether `record` continues a segment that the run started before the stop.
+    /// Whether `record` continues a segment that the run started before stopping.
     ///
     /// A snapshot continues a segment whose start this run stored. An end also continues a
     /// segment whose start the store could not write, so that the run forgets the segment's
@@ -114,7 +133,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::desktop_capture::supervisor::opened::Storage;
+    use crate::desktop_capture::storage::Storage;
     use crate::desktop_capture::testing::records::{
         dialog, ended, everything, lines, snapshot, window,
     };
@@ -132,7 +151,7 @@ mod tests {
         let following = index.follow_store().await;
 
         let record = dialog("gedit", "Save", SystemTime::now(), window("zebra"));
-        let mut write = std::pin::pin!(writer.write(opened, Requested::Running, record));
+        let mut write = std::pin::pin!(writer.write(opened, WritePolicy::All, record));
         let timeout = std::time::Duration::from_millis(200);
         let waited = tokio::time::timeout(timeout, write.as_mut()).await;
         assert!(waited.is_err(), "the dialog was written while the index was following");
@@ -154,9 +173,9 @@ mod tests {
         let mut writer = RunWriter::default();
         writer.records.add_unstarted(SegmentId(1), SystemTime::now());
 
-        let stopped = Requested::Stopped;
-        writer.write(opened, stopped, snapshot(1, SystemTime::now(), lines(1))).await;
-        writer.write(opened, stopped, ended(1, SystemTime::now())).await;
+        let policy = WritePolicy::CloseOnly;
+        writer.write(opened, policy, snapshot(1, SystemTime::now(), lines(1))).await;
+        writer.write(opened, policy, ended(1, SystemTime::now())).await;
 
         assert!(!writer.records.has_segment(SegmentId(1)));
         assert!(opened.store().segments(everything()).await.expect("segments").is_empty());

@@ -262,6 +262,129 @@ async fn a_read_of_several_snapshots_keeps_within_its_total(
     assert_eq!(read.left_out, 3 - returned);
 }
 
+/// `read_snapshots` logs and skips damaged record IDs, returning the intact snapshots.
+#[rstest]
+#[tokio::test]
+async fn read_snapshots_skips_damaged_records_in_request(#[future(awt)] opened_store: OpenedStore) {
+    let store = &opened_store.store;
+    let _ = written(store, [
+        started(1, "firefox", "Log", at(0)),
+        snapshot(1, at(1), lines(1)),
+        snapshot(1, at(2), lines(2)),
+        snapshot(1, at(3), lines(3)),
+    ])
+    .await;
+    let segment = only_segment(store).await;
+    let listed = store.snapshots(segment.key.0).await.expect("snapshots").expect("a segment");
+    let records: Vec<_> = listed.snapshots.iter().map(|snapshot| snapshot.record).collect();
+    let expected_first =
+        store.read_text(records[0], None, usize::MAX).await.expect("read").expect("first").text;
+    let expected_third =
+        store.read_text(records[2], None, usize::MAX).await.expect("read").expect("third").text;
+
+    store.put_raw_record(records[1], b"corrupt snapshot");
+    let orphan = Uuid::now_v7();
+    store.put_raw_record(orphan, b"corrupt orphan");
+
+    let read = store
+        .read_snapshots(
+            segment.key.0,
+            HashSet::from([records[0], records[1], records[2], orphan]),
+            budget(usize::MAX),
+        )
+        .await
+        .expect("read succeeds past damaged records")
+        .expect("a segment");
+
+    assert_eq!(read.left_out, 0);
+    assert_eq!(read.texts, [
+        RecordText {
+            record: records[0],
+            text: expected_first,
+            truncated: false,
+        },
+        RecordText {
+            record: records[2],
+            text: expected_third,
+            truncated: false,
+        },
+    ]);
+}
+
+/// `read_snapshots` returns `None` when the segment's start record is missing, matching
+/// `snapshots` and `read_text`.
+#[rstest]
+#[tokio::test]
+async fn read_snapshots_returns_none_when_segment_start_is_missing(
+    #[future(awt)] opened_store: OpenedStore,
+) {
+    let store = &opened_store.store;
+    let _ = written(store, [
+        started(1, "firefox", "Log", at(0)),
+        snapshot(1, at(1), lines(1)),
+        snapshot(1, at(2), lines(2)),
+    ])
+    .await;
+    let segment = only_segment(store).await;
+    let snap = store.snapshots(segment.key.0).await.unwrap().unwrap().snapshots[0].record;
+    store.remove_raw_record(segment.key.0);
+
+    for id in [segment.key.0, snap] {
+        assert_eq!(
+            store
+                .read_snapshots(id, HashSet::from([snap]), budget(usize::MAX))
+                .await
+                .expect("read"),
+            None
+        );
+        assert_eq!(store.snapshots(id).await.expect("snapshots"), None);
+        assert_eq!(store.read_text(id, None, usize::MAX).await.expect("read_text"), None);
+    }
+}
+
+/// A consecutive identical-hash repeat stops at `budget.total` and counts every remaining
+/// snapshot in `left_out`.
+#[rstest]
+#[case::first_repeat_exceeds(1, 1)]
+#[case::second_repeat_exceeds(2, 2)]
+#[tokio::test]
+async fn read_snapshots_stops_at_total_budget_on_identical_hash_repeat(
+    #[future(awt)] opened_store: OpenedStore,
+    #[case] fitting: usize,
+    #[case] returned: usize,
+) {
+    let store = &opened_store.store;
+    let _ = written(store, [
+        started(1, "firefox", "Log", at(0)),
+        snapshot(1, at(1), lines(4)),
+        snapshot(1, at(2), lines(4)),
+        snapshot(1, at(3), lines(4)),
+    ])
+    .await;
+    let segment = only_segment(store).await;
+    let listed = store.snapshots(segment.key.0).await.expect("snapshots").expect("a segment");
+    let records: Vec<_> = listed.snapshots.iter().map(|snapshot| snapshot.record).collect();
+    let expected_text =
+        store.read_text(records[0], None, usize::MAX).await.expect("read").expect("snapshot").text;
+    let budget = TextBudget {
+        per_text: usize::MAX,
+        total: expected_text.len() * fitting,
+    };
+    let before = store.expansions();
+
+    let read = store
+        .read_snapshots(segment.key.0, records.iter().copied().collect(), budget)
+        .await
+        .expect("read")
+        .expect("a segment");
+
+    let read_records: Vec<_> = read.texts.iter().map(|text| text.record).collect();
+    assert_eq!(read_records, records[..returned]);
+    assert!(read.texts.iter().all(|text| text.text == expected_text));
+    assert_eq!(read.left_out, 3 - returned);
+    assert_eq!(store.expansions() - before, 1);
+}
+
 #[rstest]
 #[tokio::test]
 async fn deltas_never_cross_segments(#[future(awt)] opened_store: OpenedStore) {
@@ -706,18 +829,18 @@ async fn ids_follow_the_stored_ones_when_the_clock_runs_back(
 }
 
 #[rstest]
-#[case::everything(0, 1_000, None, Kinds::All, &["A", "dialog", "bg", "B"])]
-#[case::before_the_dialog(0, 120, None, Kinds::All, &["A"])]
-#[case::after_the_dialog(160, 260, None, Kinds::All, &["A", "bg"])]
-#[case::open_segments_reach_past_their_last_record(400, 500, None, Kinds::All, &["bg", "B"])]
-#[case::one_app(0, 1_000, Some("firefox"), Kinds::All, &["A", "dialog"])]
-#[case::one_app_in_any_case(0, 1_000, Some("FireFox"), Kinds::All, &["A", "dialog"])]
-#[case::dialogs(0, 1_000, None, Kinds::Only(vec![SegmentKind::Dialog]), &["dialog"])]
+#[case::everything(0, 1_000, None, Kinds::ALL, &["A", "dialog", "bg", "B"])]
+#[case::before_the_dialog(0, 120, None, Kinds::ALL, &["A"])]
+#[case::after_the_dialog(160, 260, None, Kinds::ALL, &["A", "bg"])]
+#[case::open_segments_reach_past_their_last_record(400, 500, None, Kinds::ALL, &["bg", "B"])]
+#[case::one_app(0, 1_000, Some("firefox"), Kinds::ALL, &["A", "dialog"])]
+#[case::one_app_in_any_case(0, 1_000, Some("FireFox"), Kinds::ALL, &["A", "dialog"])]
+#[case::dialogs(0, 1_000, None, Kinds::only(SegmentKind::Dialog), &["dialog"])]
 #[case::windows(
     0,
     1_000,
     None,
-    Kinds::Only(vec![SegmentKind::Active, SegmentKind::Background]),
+    Kinds::from_slice(&[SegmentKind::Active, SegmentKind::Background]),
     &["A", "bg", "B"],
 )]
 #[tokio::test]
@@ -969,6 +1092,9 @@ async fn maintenance_carries_on_past_a_damaged_record(#[future(awt)] opened_stor
 
     let store = store_in(&dir).await;
     assert_eq!(store.evict(u64::MAX).await.expect("evict").segments, [segment]);
+    let orphan = store.evict(u64::MAX).await.expect("evict damaged records");
+    assert!(orphan.segments.is_empty());
+    assert!(orphan.freed > 0);
     assert!(store.keyspaces().is_empty());
 }
 
@@ -1187,7 +1313,7 @@ async fn delete_selects_by_app_and_range(
         from: at(from),
         to: at(to),
         app: app.map(str::to_owned),
-        kinds: Kinds::All,
+        kinds: Kinds::ALL,
     };
     store.delete(filter).await.expect("delete");
 
@@ -1604,6 +1730,9 @@ async fn only_the_user_can_open_the_store_directory(dir: TempDir, #[case] existi
 mod generations {
     use std::path::{Path, PathBuf};
 
+    use atuin_common::path::PathBufExt as _;
+
+    use super::slot::{REOPEN_DELAYS, REOPEN_INTERVAL};
     use super::*;
     use crate::desktop_capture::testing::records::window;
     use crate::desktop_capture::testing::{HOST, files_holding};
@@ -1614,7 +1743,7 @@ mod generations {
         dir.path().join("store")
     }
 
-    /// The names in the store directory, apart from the lock of this build.
+    /// The names in the store directory.
     fn names(root: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(root)
             .expect("read the store directory")
@@ -1666,7 +1795,7 @@ mod generations {
             // A crash between the copy and the rename leaves the copy behind.
             let partial = root.join(format!("db-{}.partial", 4 + 2 * round));
             std::fs::create_dir(&partial).expect("create the partial generation");
-            std::fs::write(partial.join("0.jnl"), b"a partial journal").expect("write");
+            std::fs::write(partial.joined("0.jnl"), b"a partial journal").expect("write");
 
             let store = store_in(&dir).await;
             assert_eq!(names(&root), [generation.as_str(), "store.lock"]);
@@ -1744,28 +1873,48 @@ mod generations {
     }
 
     /// A rewritten store that keeps failing to open keeps its directory locked and reports its
-    /// failure. A later operation opens the store once an attempt is due.
+    /// failure. A later operation opens the store once an attempt is due, across multiple rounds.
     #[rstest]
     #[tokio::test(start_paused = true)]
     async fn a_rewritten_store_that_fails_to_open_reports_the_failure(dir: TempDir) {
         let store = store_in(&dir).await;
         let _ = written(&store, [dialog("gedit", "kept", at(1), window("kept"))]).await;
+        let attempts = 1 + u32::try_from(REOPEN_DELAYS.len()).expect("few delays");
+
+        for _round in 0..2 {
+            store.fail_reopens(attempts);
+
+            let rewritten = store.rewrite().await;
+
+            assert!(matches!(rewritten, Err(StoreError::Reopen(_))), "{rewritten:?}");
+            assert!(store.failure().is_some());
+            let segments = store.segments(everything()).await;
+            assert!(matches!(segments, Err(StoreError::Reopen(_))), "{segments:?}");
+            let second = DesktopStore::open(root(&dir), HOST).await;
+            assert!(matches!(second, Err(StoreError::Locked)), "{second:?}");
+
+            tokio::time::advance(REOPEN_INTERVAL).await;
+
+            assert_eq!(titles(&all_segments(&store).await), ["kept"]);
+            assert!(store.failure().is_none());
+        }
+        store.close().await.expect("close");
+    }
+
+    /// Closing a store that failed to reopen clears its reported failure.
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn closing_an_unopened_store_clears_its_failure(dir: TempDir) {
+        let store = store_in(&dir).await;
+        let _ = written(&store, [dialog("gedit", "kept", at(1), window("kept"))]).await;
         store.fail_reopens(1 + u32::try_from(REOPEN_DELAYS.len()).expect("few delays"));
 
         let rewritten = store.rewrite().await;
-
         assert!(matches!(rewritten, Err(StoreError::Reopen(_))), "{rewritten:?}");
         assert!(store.failure().is_some());
-        let segments = store.segments(everything()).await;
-        assert!(matches!(segments, Err(StoreError::Reopen(_))), "{segments:?}");
-        let second = DesktopStore::open(root(&dir), HOST).await;
-        assert!(matches!(second, Err(StoreError::Locked)), "{second:?}");
 
-        tokio::time::advance(REOPEN_INTERVAL).await;
-
-        assert_eq!(titles(&all_segments(&store).await), ["kept"]);
-        assert!(store.failure().is_none());
         store.close().await.expect("close");
+        assert!(store.failure().is_none());
     }
 
     /// A rewrite that can't remove the generation that it replaced reports the failure, and
@@ -1825,27 +1974,352 @@ mod generations {
         store.close().await.expect("close");
     }
 
-    /// Evictions count the bytes that they free across restarts, until a rewrite.
+    /// Evictions count the bytes that they free across restarts, until a rewrite, over multiple
+    /// rounds.
     #[rstest]
     #[tokio::test]
     async fn evicted_bytes_count_until_a_rewrite(dir: TempDir) {
-        let store = store_in(&dir).await;
-        let _ = written(&store, [
-            dialog("kate", "first", at(1), window("first")),
-            dialog("kate", "second", at(2), window("second")),
-        ])
-        .await;
-        let freed = store.evict(1).await.expect("evict").freed;
-        assert!(freed > 0);
-        assert_eq!(store.evicted_since_rewrite().await.expect("read"), freed);
-        store.close().await.expect("close");
+        for round in 0_u64..2 {
+            let store = store_in(&dir).await;
+            let _ = written(&store, [
+                dialog("kate", &format!("first-{round}"), at(round * 10 + 1), window("first")),
+                dialog("kate", &format!("second-{round}"), at(round * 10 + 2), window("second")),
+            ])
+            .await;
+            let freed = store.evict(1).await.expect("evict").freed;
+            assert!(freed > 0);
+            assert_eq!(store.evicted_since_rewrite().await.expect("read"), freed);
+            store.close().await.expect("close");
 
+            let store = store_in(&dir).await;
+            let more = store.evict(1).await.expect("evict").freed;
+            assert_eq!(store.evicted_since_rewrite().await.expect("read"), freed + more);
+            assert!(
+                !store.keyspaces().read().owes_rewrite().expect("read"),
+                "evictions owe nothing"
+            );
+            store.rewrite().await.expect("rewrite");
+            assert_eq!(store.evicted_since_rewrite().await.expect("read"), 0);
+            store.close().await.expect("close");
+        }
+    }
+
+    /// A `DesktopStore::start` that fails because the rewritten store is temporarily unopened
+    /// keeps the segment as unstarted, so the next snapshot retries and opens the segment once
+    /// the store reopens.
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn start_keeps_unstarted_segment_across_reopen_failure(dir: TempDir) {
         let store = store_in(&dir).await;
-        let more = store.evict(1).await.expect("evict").freed;
-        assert_eq!(store.evicted_since_rewrite().await.expect("read"), freed + more);
-        assert!(!store.keyspaces().read().owes_rewrite().expect("read"), "evictions owe nothing");
-        store.rewrite().await.expect("rewrite");
-        assert_eq!(store.evicted_since_rewrite().await.expect("read"), 0);
+        let attempts = 1 + u32::try_from(REOPEN_DELAYS.len()).expect("few delays");
+        store.fail_reopens(attempts);
+        assert!(matches!(store.rewrite().await, Err(StoreError::Reopen(_))));
+
+        let mut run = RunState::default();
+        let start_err = store
+            .write(&mut run, started(1, "gedit", "recovered", at(1)))
+            .await
+            .expect_err("unopened store rejects start");
+        assert!(matches!(start_err, StoreError::Reopen(_)), "{start_err:?}");
+        assert!(run.is_unstarted(atuin_desktop_capture::SegmentId(1)));
+
+        let snap_err =
+            store.write(&mut run, snapshot(1, at(2), lines(1))).await.expect_err("still unopened");
+        assert!(matches!(snap_err, StoreError::Reopen(_)), "{snap_err:?}");
+        assert!(run.is_unstarted(atuin_desktop_capture::SegmentId(1)));
+
+        tokio::time::advance(REOPEN_INTERVAL).await;
+
+        let _ = store.write(&mut run, snapshot(1, at(3), lines(2))).await.expect("retry succeeds");
+        let _ = store.write(&mut run, ended(1, at(4))).await.expect("end");
+        let segment = only_segment(&store).await;
+        assert_eq!((segment.title.as_str(), segment.snapshots), ("recovered", 1));
+        assert_eq!((segment.started, segment.ended), (at(1), Some(at(4))));
         store.close().await.expect("close");
     }
+
+    /// `write_after` updates the carried watermark even while the rewritten store is temporarily
+    /// unopened, so records written after reopening still follow the watermark.
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn write_after_preserves_watermark_when_unopened(dir: TempDir) {
+        let store = store_in(&dir).await;
+        let attempts = 1 + u32::try_from(REOPEN_DELAYS.len()).expect("few delays");
+        store.fail_reopens(attempts);
+        assert!(matches!(store.rewrite().await, Err(StoreError::Reopen(_))));
+
+        let watermark = a_day_ahead(7);
+        store.write_after(watermark).await.expect("follow watermark on unopened slot");
+
+        tokio::time::advance(REOPEN_INTERVAL).await;
+        let items = written(&store, [dialog("gedit", "after", at(1), window("after"))]).await;
+        assert!(items[0].key.segment.0 > watermark, "new record follows carried watermark");
+        store.close().await.expect("close");
+    }
+
+    #[derive(Clone, Copy)]
+    enum BackgroundEndKind {
+        Idle,
+        All,
+    }
+
+    /// `end_idle_background` and `end_background` retain segments in `RunState` when committing
+    /// fails, so a later retry ends them and clears `OpenSegments`.
+    #[rstest]
+    #[case::idle(BackgroundEndKind::Idle)]
+    #[case::all(BackgroundEndKind::All)]
+    #[tokio::test(start_paused = true)]
+    async fn end_background_retains_segments_when_commit_fails(
+        dir: TempDir,
+        #[case] kind: BackgroundEndKind,
+    ) {
+        let store = store_in(&dir).await;
+        let mut run = RunState::default();
+        write_all(&store, &mut run, [background(7, "kate", "bg", at(0), lines(1))]).await;
+
+        let attempts = 1 + u32::try_from(REOPEN_DELAYS.len()).expect("few delays");
+        store.fail_reopens(attempts);
+        assert!(matches!(store.rewrite().await, Err(StoreError::Reopen(_))));
+
+        let failed = match kind {
+            BackgroundEndKind::Idle => store.end_idle_background(&mut run, at(3600)).await,
+            BackgroundEndKind::All => store.end_background(&mut run, at(10)).await,
+        };
+        assert!(matches!(failed, Err(StoreError::Reopen(_))), "{failed:?}");
+
+        tokio::time::advance(REOPEN_INTERVAL).await;
+        match kind {
+            BackgroundEndKind::Idle => {
+                store.end_idle_background(&mut run, at(3600)).await.expect("retry succeeds");
+            }
+            BackgroundEndKind::All => {
+                store.end_background(&mut run, at(10)).await.expect("retry succeeds");
+            }
+        }
+
+        let segment = only_segment(&store).await;
+        assert!(segment.ended.is_some(), "retried end must commit");
+        let evicted = store.evict(u64::MAX).await.expect("evict");
+        assert_eq!(evicted.segments, [segment.key]);
+        store.close().await.expect("close");
+    }
+}
+
+/// Multi-batch eviction removes more than `REMOVALS_PER_COMMIT` segments in a single call,
+/// across multiple rounds without self-conflicting.
+#[rstest]
+#[tokio::test]
+async fn multi_batch_eviction_removes_150_segments_in_one_call(
+    #[future(awt)] opened_store: OpenedStore,
+) {
+    let store = &opened_store.store;
+    for round in 0_u64..2 {
+        let records = (0_u64..150)
+            .map(|n| dialog("gedit", &format!("d-{round}-{n}"), at(round * 200 + n), lines(1)));
+        let _ = written(store, records).await;
+
+        let evicted = store.evict(u64::MAX).await.expect("evict");
+
+        assert_eq!(evicted.segments.len(), 150, "round {round}");
+        assert!(store.keyspaces().is_empty(), "round {round}");
+        assert_eq!(store.counts().await.expect("counts").segments, 0);
+    }
+}
+
+/// Bulk filter deletion batches segments across multiple transactions and removes all 150.
+#[rstest]
+#[tokio::test]
+async fn bulk_delete_removes_150_segments_across_batches(#[future(awt)] opened_store: OpenedStore) {
+    let store = &opened_store.store;
+    let records = (0_u64..150).map(|n| dialog("gedit", &format!("d-{n}"), at(n), lines(1)));
+    let _ = written(store, records).await;
+
+    let deleted = store.delete(everything()).await.expect("delete");
+
+    assert_eq!(deleted.segments.len(), 150);
+    assert!(store.keyspaces().is_empty());
+    assert_eq!(store.counts().await.expect("counts").segments, 0);
+}
+
+#[derive(Clone, Copy)]
+enum RemovalPath {
+    Evict,
+    Delete,
+}
+
+/// A segment whose `(segment, segment.0)` index entry is missing is still detected by
+/// `has_segment`, deleted by `delete`, and evicted by `evict`.
+#[rstest]
+#[case::evict(RemovalPath::Evict)]
+#[case::delete(RemovalPath::Delete)]
+#[tokio::test]
+async fn segment_without_start_index_entry_is_still_evictable_and_deletable(
+    #[future(awt)] opened_store: OpenedStore,
+    #[case] path: RemovalPath,
+) {
+    let store = &opened_store.store;
+    let _ = written(store, [
+        started(1, "gedit", "missing-start-idx", at(0)),
+        snapshot(1, at(1), lines(1)),
+        ended(1, at(2)),
+    ])
+    .await;
+    let segment = only_segment(store).await.key;
+    store.remove_segment_record_key(segment, segment.0);
+
+    match path {
+        RemovalPath::Evict => {
+            let evicted = store.evict(u64::MAX).await.expect("evict");
+            assert_eq!(evicted.segments, [segment]);
+        }
+        RemovalPath::Delete => {
+            let deleted = store.delete(segment).await.expect("delete");
+            assert_eq!(deleted.segments, [segment]);
+        }
+    }
+    assert!(store.keyspaces().is_empty());
+}
+
+/// A record whose timestamp lies ahead of the wall clock gets a key at or after `first_key_at`,
+/// so time-range queries starting before its timestamp find it.
+#[rstest]
+#[tokio::test]
+async fn record_with_future_timestamp_is_found_by_time_range(
+    #[future(awt)] opened_store: OpenedStore,
+) {
+    let store = &opened_store.store;
+    let future = SystemTime::now() + Duration::from_secs(600);
+    let _ = written(store, [dialog("gedit", "ahead", future, lines(1))]).await;
+
+    let filter = SegmentFilter {
+        from: future - Duration::from_secs(60),
+        to: future + Duration::from_secs(60),
+        app: None,
+        kinds: Kinds::ALL,
+    };
+    let segments = store.segments(filter).await.expect("segments");
+    assert_eq!(titles(&segments), ["ahead"]);
+}
+
+/// Malformed keys in `segment_records` and `records` do not truncate `newest_segments`,
+/// reopen segment counts, `close_open_segments`, or record-id recovery.
+#[rstest]
+#[tokio::test]
+async fn malformed_keys_do_not_stall_reopen_sweep_or_newest_segments(dir: TempDir) {
+    let store = store_in(&dir).await;
+    let _ = written(&store, [
+        started(1, "gedit", "first", at(1)),
+        snapshot(1, at(2), lines(1)),
+        dialog("gedit", "second", at(3), lines(1)),
+    ])
+    .await;
+    store.put_raw_segment_record_key(&[0x00; 4]);
+    store.put_raw_segment_record_key(&[0xff; 4]);
+    store.put_raw_record_key(&[0x00; 4], b"bad");
+    store.put_raw_record_key(&[0xff; 4], b"bad");
+    store.close().await.expect("close");
+
+    let store = store_in(&dir).await;
+    assert_eq!(store.counts().await.expect("counts").segments, 2);
+    store.close_open_segments().await.expect("sweep skips malformed segment keys");
+    let newest = store.newest_segments(everything(), 5).await.expect("newest_segments");
+    assert_eq!(titles(&newest), ["first", "second"]);
+
+    // Evicting removes segments and malformed segment keys, then a second eviction removes the
+    // malformed record keys directly.
+    let evicted = store.evict(u64::MAX).await.expect("evict segments");
+    assert_eq!(evicted.segments.len(), 2);
+    let damaged = store.evict(u64::MAX).await.expect("evict malformed record keys");
+    assert!(damaged.freed > 0);
+    assert!(store.keyspaces().is_empty());
+    store.close().await.expect("close");
+}
+
+/// Time ranges where `from > to` return empty results across every range query and don't delete
+/// any segments, even when open or spanning segments exist.
+#[rstest]
+#[tokio::test]
+async fn inverted_time_ranges_match_and_delete_nothing(#[future(awt)] opened_store: OpenedStore) {
+    let store = &opened_store.store;
+    let _ = written(store, [
+        started(1, "gedit", "open", at(10)),
+        snapshot(1, at(20), lines(1)),
+        started(2, "gedit", "spanning", at(10)),
+        snapshot(2, at(50), lines(2)),
+        ended(2, at(100)),
+    ])
+    .await;
+    let inverted = SegmentFilter {
+        from: at(80),
+        to: at(40),
+        app: None,
+        kinds: Kinds::ALL,
+    };
+
+    assert!(store.segments(inverted.clone()).await.expect("segments").is_empty());
+    assert!(store.newest_segments(inverted.clone(), 10).await.expect("newest").is_empty());
+    assert_eq!(store.tally(inverted.clone()).await.expect("tally"), Tally::default());
+    assert_eq!(
+        store.recent_activity(at(80), at(40), 1024).await.expect("recent_activity"),
+        RecentActivity::default()
+    );
+    assert_eq!(store.delete(inverted).await.expect("delete"), Deleted::default());
+    assert_eq!(all_segments(store).await.len(), 2);
+}
+
+/// `tally` and `delete` agree on segments whose trailing record is damaged, both for all-app and
+/// single-app filters.
+#[rstest]
+#[case::every_app(None)]
+#[case::single_app(Some("gedit"))]
+#[tokio::test]
+async fn tally_agrees_with_delete_on_damaged_trailing_records(
+    #[future(awt)] opened_store: OpenedStore,
+    #[case] app: Option<&str>,
+) {
+    let store = &opened_store.store;
+    let _ = written(store, [
+        started(1, "gedit", "damaged-tail", at(10)),
+        snapshot(1, at(20), lines(1)),
+        ended(1, at(100)),
+    ])
+    .await;
+    let seg = only_segment(store).await.key;
+    let end_id = *store.keyspaces().record_ids(seg).last().expect("end record");
+    store.put_raw_record(end_id, b"corrupt end record");
+
+    let filter = SegmentFilter {
+        from: at(50),
+        to: at(150),
+        app: app.map(str::to_owned),
+        kinds: Kinds::ALL,
+    };
+    let tally = store.tally(filter.clone()).await.expect("tally");
+    let deleted = store.delete(filter).await.expect("delete");
+
+    assert_eq!(deleted.segments, [seg]);
+    assert_eq!(tally.apps.len(), 1, "tally must include the segment that delete removes");
+    assert_eq!(tally.apps[0].app, "gedit");
+    assert_eq!(tally.apps[0].totals.windows, 1);
+}
+
+/// `recent_activity` renders dialog trees without Markdown markers such as heading `# `.
+#[rstest]
+#[tokio::test]
+async fn recent_activity_renders_dialogs_as_plain_text(#[future(awt)] opened_store: OpenedStore) {
+    use atuin_desktop_capture::{Node, Role};
+
+    let store = &opened_store.store;
+    let mut heading = Node::default();
+    heading.role = Role::Heading;
+    heading.name = "Alert Title".to_owned();
+    let mut root = Node::default();
+    root.role = Role::Window;
+    root.children = vec![heading];
+
+    let _ = written(store, [dialog("chrome", "Alert", at(10), root)]).await;
+
+    let activity = store.recent_activity(at(0), at(20), 256).await.expect("recent_activity");
+    assert_eq!(activity.dialogs.len(), 1);
+    assert_eq!(activity.dialogs[0].text, "Alert Title");
 }

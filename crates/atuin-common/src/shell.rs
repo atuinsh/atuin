@@ -99,24 +99,11 @@ impl Shell {
         }
 
         #[cfg(unix)]
-        if cfg!(target_os = "macos") {
-            let user = crate::env::var_os("USER").ok_or(ShellLookupError::MissingEnv("USER"))?;
-            let path = PathBuf::from("/Local/Default/Users").joined(user);
-            return shell_from_command(
-                "dscl".as_ref(),
-                &["localhost".as_ref(), "-read".as_ref(), path.as_ref(), "shell".as_ref()],
-                parse_dscl,
-            );
-        } else {
-            let uid = crate::os::unix::uid().to_string();
-            return shell_from_command(
-                "getent".as_ref(),
-                &["passwd".as_ref(), uid.as_ref()],
-                parse_getent,
-            );
+        {
+            Self::login_shell_name().map(|name| Self::from_string(&name))
         }
 
-        #[allow(unreachable_code, reason = "unused only on unix")]
+        #[cfg(not(unix))]
         Ok(Self::Unknown)
     }
 
@@ -124,10 +111,24 @@ impl Shell {
     ///
     /// The name can belong to a shell that Atuin does not know. [`Self::default_shell`] reports
     /// such a shell as [`Shell::Unknown`].
-    #[cfg(all(feature = "os", unix, not(target_os = "macos")))]
+    #[cfg(all(feature = "os", unix))]
     pub fn login_shell_name() -> Result<String, ShellLookupError> {
-        let uid = crate::os::unix::uid().to_string();
-        shell_name_from_command("getent".as_ref(), &["passwd".as_ref(), uid.as_ref()], parse_getent)
+        if cfg!(target_os = "macos") {
+            let user = crate::env::var_os("USER").ok_or(ShellLookupError::MissingEnv("USER"))?;
+            let path = PathBuf::from("/Local/Default/Users").joined(user);
+            shell_name_from_command(
+                "dscl".as_ref(),
+                &["localhost".as_ref(), "-read".as_ref(), path.as_ref(), "shell".as_ref()],
+                parse_dscl,
+            )
+        } else {
+            let uid = crate::os::unix::uid().to_string();
+            shell_name_from_command(
+                "getent".as_ref(),
+                &["passwd".as_ref(), uid.as_ref()],
+                parse_getent,
+            )
+        }
     }
 
     #[must_use]
@@ -189,23 +190,11 @@ pub fn shell_name(parent: Option<&Process>) -> String {
     shell.to_string()
 }
 
-/// Get the default shell by running a command.
+/// Runs `command` with `args` and returns the file name of the shell at the path that `parse`
+/// extracts from the command's output.
 ///
 /// `parse` is fed the full output of the command and should return just the portion that
 /// represents the path to the shell.
-#[cfg(all(unix, any(feature = "os", test)))]
-fn shell_from_command<F>(
-    command: &OsStr,
-    args: &[&OsStr],
-    parse: F,
-) -> Result<Shell, ShellLookupError>
-where
-    F: FnOnce(&[u8]) -> Option<&[u8]>,
-{
-    shell_name_from_command(command, args, parse).map(|name| Shell::from_string(&name))
-}
-
-/// Like [`shell_from_command`], but returns the file name of the shell.
 #[cfg(all(unix, any(feature = "os", test)))]
 fn shell_name_from_command<F>(
     command: &OsStr,
@@ -282,7 +271,7 @@ mod tests {
     use proptest::prelude::*;
     use rstest::rstest;
 
-    use super::{Shell, ShellLookupError, parse_dscl, parse_getent, shell_from_command};
+    use super::{Shell, ShellLookupError, parse_dscl, parse_getent, shell_name_from_command};
 
     #[rstest]
     #[case::simple(b"you:x:1000:1000:You Nix:/home/you:/bin/zsh\n", Some(&b"/bin/zsh"[..]))]
@@ -310,7 +299,7 @@ mod tests {
     }
 
     proptest! {
-        #[test]
+        #[rstest]
         fn getent_passwd_returns_seventh_field(
             fields in proptest::array::uniform6("[^:\n]*"),
             shell in "/[^:\n\\s]+",
@@ -321,10 +310,11 @@ mod tests {
         }
     }
 
-    /// Run `printf '%s' <output>` through [`shell_from_command`] with the getent parser.
+    /// Run `printf '%s' <output>` through [`shell_name_from_command`] with the getent parser.
     fn from_printf(output: &[u8]) -> Result<Shell, ShellLookupError> {
         let output = OsStr::from_bytes(output);
-        shell_from_command("printf".as_ref(), &["%s".as_ref(), output], parse_getent)
+        shell_name_from_command("printf".as_ref(), &["%s".as_ref(), output], parse_getent)
+            .map(|name| Shell::from_string(&name))
     }
 
     #[rstest]
@@ -350,13 +340,13 @@ mod tests {
 
     #[rstest]
     fn command_failed() {
-        let err = shell_from_command("false".as_ref(), &[], parse_getent).unwrap_err();
+        let err = shell_name_from_command("false".as_ref(), &[], parse_getent).unwrap_err();
         assert!(matches!(err, ShellLookupError::CommandFailed { .. }), "{err:?}");
     }
 
     #[rstest]
     fn command_missing() {
-        let err = shell_from_command(
+        let err = shell_name_from_command(
             "atuin-definitely-not-a-real-command".as_ref(),
             &["arg".as_ref()],
             parse_getent,

@@ -47,8 +47,8 @@ use crate::tools::session::list::AtuinThreadsListToolCall;
 use crate::tools::session::read::AtuinThreadsReadToolCall;
 use crate::tools::session::search::AtuinThreadsSearchToolCall;
 use crate::tools::{
-    AtuinHistoryToolCall, AtuinOutputToolCall, DEFAULT_HISTORY_RESULTS, HistorySearchFilterMode,
-    MAX_HISTORY_RESULTS,
+    self, AtuinHistoryToolCall, AtuinOutputToolCall, DEFAULT_HISTORY_RESULTS,
+    HistorySearchFilterMode, MAX_HISTORY_RESULTS,
 };
 
 struct AtuinMcp {
@@ -90,15 +90,22 @@ fn listed_tools(
 ) -> Vec<Tool> {
     let local = TOOLS.iter();
     #[cfg(feature = "desktop-capture")]
-    let local = {
-        let desktop = desktop::is_listed(settings);
-        local.filter(move |t| desktop || !desktop::is_desktop_tool(&t.name))
-    };
+    let desktop = desktop::is_listed(settings)
+        .then(|| DesktopTools::definitions().iter())
+        .into_iter()
+        .flatten();
     match octavo {
         Some(octavo) => {
-            local.filter(|t| !t.name.starts_with("atuin_threads_")).chain(octavo).cloned().collect()
+            let local = local.filter(|t| !t.name.starts_with("atuin_threads_"));
+            #[cfg(feature = "desktop-capture")]
+            let local = local.chain(desktop);
+            local.chain(octavo).cloned().collect()
         }
-        None => local.cloned().collect(),
+        None => {
+            #[cfg(feature = "desktop-capture")]
+            let local = local.chain(desktop);
+            local.cloned().collect()
+        }
     }
 }
 
@@ -342,12 +349,11 @@ impl ServerHandler for AtuinMcp {
             }
             "atuin_submit_feedback" => self.submit_feedback(arguments, &caller).await,
             #[cfg(feature = "desktop-capture")]
-            name if desktop::is_desktop_tool(name) => {
-                match self.desktop.call(name, arguments, &self.settings).await {
-                    Some(outcome) => outcome,
-                    None => return Err(unknown_tool(name)),
-                }
-            }
+            name => match self.desktop.call(name, arguments, &self.settings).await {
+                Some(outcome) => outcome,
+                None => return Err(unknown_tool(name)),
+            },
+            #[cfg(not(feature = "desktop-capture"))]
             name => return Err(unknown_tool(name)),
         };
 
@@ -419,22 +425,12 @@ fn unknown_tool(name: &str) -> ErrorData {
     ErrorData::invalid_params(format!("unknown tool: {name}"), None)
 }
 
-pub(crate) fn parse<T: serde::de::DeserializeOwned>(
-    tool: &str,
-    arguments: JsonObject,
-) -> Result<T, String> {
-    serde_json::from_value(Value::Object(arguments)).map_err(|e| invalid_arguments(tool, e))
+fn parse<T: serde::de::DeserializeOwned>(tool: &str, arguments: JsonObject) -> Result<T, String> {
+    tools::parse_arguments(&TOOLS, tool, arguments)
 }
 
-/// Carries the tool's input schema, because a model that guessed the arguments often never saw
-/// it: clients like Claude Code defer MCP schemas until the model asks for them.
 fn invalid_arguments(tool: &str, err: impl std::fmt::Display) -> String {
-    let schema =
-        TOOLS.iter().find(|t| t.name == tool).map(|t| Value::Object((*t.input_schema).clone()));
-    format!(
-        "Invalid arguments: {err}. Retry with arguments matching this input schema: {}",
-        schema.unwrap_or_default()
-    )
+    tools::invalid_arguments(&TOOLS, tool, err)
 }
 
 /// Lists Octavo's tools into the cache that [`run`] starts from. The daemon calls this to keep the
@@ -592,11 +588,7 @@ fn tool_definitions() -> Vec<Tool> {
         unreachable!()
     };
 
-    #[cfg_attr(
-        not(feature = "desktop-capture"),
-        expect(unused_mut, reason = "only the desktop capture tools are added later")
-    )]
-    let mut tools = vec![
+    vec![
         Tool::new(
             "atuin_history",
             format!(
@@ -691,10 +683,7 @@ fn tool_definitions() -> Vec<Tool> {
                 .open_world(true),
         )
         .with_meta(always_load()),
-    ];
-    #[cfg(feature = "desktop-capture")]
-    tools.extend(DesktopTools::definitions());
-    tools
+    ]
 }
 
 #[cfg(test)]
@@ -712,7 +701,13 @@ mod tests {
 
     #[rstest]
     fn tool_definitions_list_all_tools_but_feedback_as_read_only() {
-        let tools = tool_definitions();
+        #[cfg_attr(
+            not(feature = "desktop-capture"),
+            expect(unused_mut, reason = "only the desktop capture tools are added later")
+        )]
+        let mut tools = tool_definitions();
+        #[cfg(feature = "desktop-capture")]
+        tools.extend(DesktopTools::definitions().iter().cloned());
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         let mut expected = vec![
             "atuin_history",
@@ -787,6 +782,10 @@ mod tests {
             .is_ok()
         );
         for tool in &tool_definitions()[2..] {
+            assert_eq!(tool.input_schema["additionalProperties"], false, "{}", tool.name);
+        }
+        #[cfg(feature = "desktop-capture")]
+        for tool in DesktopTools::definitions() {
             assert_eq!(tool.input_schema["additionalProperties"], false, "{}", tool.name);
         }
     }
@@ -896,7 +895,13 @@ mod tests {
         }
         expected.extend(["search_threads", "get_thread"]);
         assert_eq!(names, expected);
-        assert_eq!(listed_tools(&settings, None).len(), TOOLS.len());
+        let expected_local = TOOLS.len()
+            + if cfg!(feature = "desktop-capture") {
+                DESKTOP_TOOLS.len()
+            } else {
+                0
+            };
+        assert_eq!(listed_tools(&settings, None).len(), expected_local);
     }
 
     #[cfg(feature = "desktop-capture")]

@@ -13,7 +13,7 @@ pub enum WatchError {
     #[error("the process exited before the watch began")]
     AlreadyExited,
     #[error("can't watch the process: {0}")]
-    Unwatchable(std::io::Error),
+    Unwatchable(#[source] std::io::Error),
 }
 
 /// Runs `action` on a new thread once the process `pid` exits.
@@ -23,7 +23,7 @@ pub enum WatchError {
 /// Fails when the process exited before the watch began, or when the system can't watch the
 /// process. `action` never runs after a failure.
 pub fn on_exit(pid: Pid, action: impl FnOnce() + Send + 'static) -> Result<(), WatchError> {
-    // SAFETY: the function has no preconditions.
+    // SAFETY: `kqueue` doesn't require any preconditions.
     let queue = unsafe { libc::kqueue() };
     if queue < 0 {
         return Err(WatchError::Unwatchable(std::io::Error::last_os_error()));
@@ -38,7 +38,7 @@ pub fn on_exit(pid: Pid, action: impl FnOnce() + Send + 'static) -> Result<(), W
         data: 0,
         udata: ptr::null_mut(),
     };
-    // SAFETY: `watch` outlives the call, and the call writes no events.
+    // SAFETY: `watch` outlives the call, and `nevents` is 0 so the call doesn't write events.
     let added = unsafe {
         libc::kevent(queue.as_raw_fd(), &raw const watch, 1, ptr::null_mut(), 0, ptr::null())
     };

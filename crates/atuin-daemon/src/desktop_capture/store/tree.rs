@@ -2,7 +2,7 @@
 
 use atuin_desktop_capture::ContentHash;
 
-use super::delta;
+use super::delta::{self, Compressed};
 use super::keyspaces::{ContentValue, Reader};
 use super::model::{ContentKey, StoreError};
 
@@ -19,19 +19,29 @@ pub struct Expanded {
 
 /// The encoded tree of a content, expanded from the nearest whole tree before it.
 pub fn tree(reader: &Reader<'_>, key: ContentKey) -> Result<Vec<u8>, StoreError> {
-    tree_from(reader, key, None)
+    let mut last = None;
+    let mut spare = Vec::new();
+    let _ = expand_into(reader, key, &mut last, &mut spare)?;
+    Ok(last.expect("expand_into populates last on success").tree)
 }
 
-/// The encoded tree of a content, expanded from `known` when `known` is an earlier content on
-/// the content's chain, and otherwise from the nearest whole tree before the content.
-pub fn tree_from(
+/// Expands `key` into `last`, using `last` as the delta base when it lies on `key`'s chain, and
+/// reusing `spare` as a ping-pong buffer across delta steps.
+///
+/// When `last` already holds `key.hash`, returns the cached bytes without reading or decompressing
+/// again.
+pub fn expand_into<'a>(
     reader: &Reader<'_>,
     key: ContentKey,
-    known: Option<&Expanded>,
-) -> Result<Vec<u8>, StoreError> {
+    last: &'a mut Option<Expanded>,
+    spare: &mut Vec<u8>,
+) -> Result<&'a [u8], StoreError> {
+    if last.as_ref().is_some_and(|known| known.hash == key.hash) {
+        return Ok(&last.as_ref().expect("checked above").tree);
+    }
     let mut chain: Vec<ContentValue> = Vec::new();
     let mut hash = key.hash;
-    let mut base = None;
+    let mut matched_last = false;
     loop {
         let value = reader.content(ContentKey {
             segment: key.segment,
@@ -41,8 +51,8 @@ pub fn tree_from(
         chain.push(value);
         match next {
             None => break,
-            Some(next) if known.is_some_and(|known| known.hash == next) => {
-                base = known.map(|known| known.tree.as_slice());
+            Some(next) if last.as_ref().is_some_and(|known| known.hash == next) => {
+                matched_last = true;
                 break;
             }
             Some(_) if chain.len() >= WHOLE_EVERY as usize => {
@@ -53,16 +63,25 @@ pub fn tree_from(
     }
     let mut values = chain.iter().rev();
     let first = values.next().ok_or(StoreError::Corrupt("a content is missing"))?;
-    let mut tree = Vec::new();
-    expand(reader, first, base, &mut tree)?;
-    // Each step expands into the buffer that the step before last used, so that the chain
-    // takes two buffers.
-    let mut spare = Vec::new();
+    let base = matched_last.then(|| last.as_ref().expect("matched above").tree.as_slice());
+    expand(reader, first, base, spare)?;
+    // Once the first step succeeds, the previous `last` buffer is free to serve as the ping-pong
+    // buffer for the remaining chain steps.
+    let mut current = std::mem::take(spare);
+    let mut other = last.take().map_or_else(Vec::new, |old| old.tree);
     for value in values {
-        expand(reader, value, Some(&tree), &mut spare)?;
-        std::mem::swap(&mut tree, &mut spare);
+        if let Err(err) = expand(reader, value, Some(&current), &mut other) {
+            *spare = current;
+            return Err(err);
+        }
+        std::mem::swap(&mut current, &mut other);
     }
-    Ok(tree)
+    *spare = other;
+    *last = Some(Expanded {
+        hash: key.hash,
+        tree: current,
+    });
+    Ok(&last.as_ref().expect("populated above").tree)
 }
 
 fn expand(
@@ -72,5 +91,15 @@ fn expand(
     out: &mut Vec<u8>,
 ) -> Result<(), StoreError> {
     reader.count_expansion();
-    delta::expand(&value.view()?, base, out)
+    let stored = value.view()?;
+    let compressed = match (stored.base, base) {
+        (Some(_), Some(base)) => Compressed::Delta {
+            bytes: stored.bytes,
+            base,
+        },
+        (None, None) => Compressed::Whole(stored.bytes),
+        (Some(_), None) => return Err(StoreError::Corrupt("a delta is missing its base")),
+        (None, Some(_)) => return Err(StoreError::Corrupt("a whole tree was given a base")),
+    };
+    delta::expand(compressed, out)
 }

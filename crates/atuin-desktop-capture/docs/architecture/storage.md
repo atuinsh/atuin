@@ -125,15 +125,17 @@ The store keeps itself in order this way:
   daemon tries the removal again every 15 minutes until it succeeds. An open
   uses the newest `db-<n>` and removes the other generations and every partial
   one, so a crash at any step leaves one complete store. A new store starts in
-  `db-1`. The store holds a lock on `store.lock` while it is open, so that a
-  second process can't remove a generation that the first one uses. Reads and
-  writes wait when a rewrite is running. A rewrite fails before it copies
-  anything when the disk has less space free than the store takes.
+  `db-1`. The store holds a lock on `store.lock` while the store is open, so
+  that a second process can't remove a generation that the first one uses.
+  Reads and writes wait when a rewrite is running. A rewrite fails before it
+  copies anything when the disk has less space free than the store takes.
 - **A rewritten database that fails to open keeps the store locked.** The store
   keeps `store.lock` and tries to open the new database twice more, within
   about a second. When the database still fails to open, every operation of the
   store fails with that error, and the daemon's status shows capture as failed.
-  The operations try to open the database again at most once a minute.
+  The operations try to open the database again at most once a minute. The
+  lifecycle of the open database, including locking, reopening after rewrites,
+  flushing, and closing, lives in `store/slot.rs`.
 - **A deletion rewrites the store before it answers.** The deletion runs
   between two runs of the helper, so the helper starts again only after the
   rewrite. Each transaction of a deletion also notes in `meta` that the store
@@ -141,17 +143,22 @@ The store keeps itself in order this way:
   stops before the rewrite, or when the rewrite fails, the store still owes the
   rewrite. The next open carries the rewrite out, and the daemon tries it again
   every 15 minutes.
-- **The index follows each removal, even after a crash.** Each transaction that
-  removes a segment from the store also notes in `meta` that the index owes the
-  segment's removal, and the rewrite's copy keeps that note. A removal from the
-  index after a deletion notes in the index's `scrub_owed` table that the index
-  owes a scrub, and a scrub that succeeds clears that note. When the store's
-  note is set, each open and the daemon's retry every 15 minutes remove from
-  the index every segment that the store doesn't hold, and then clear the note.
-  When the index's note is set, they scrub the index. Deletions and evictions
-  hold the index's `follow_store` guard from the store's removal to the
-  index's, so that one of them doesn't clear a note that the other one still
-  needs.
+- **The index follows each removal, even after a crash.** The coordination of
+  the store, the index, the reconciler, and owed upkeep lives in
+  `desktop_capture/storage.rs`. Each transaction that removes a segment from
+  the store also notes in `meta` that the index owes a removal, and the
+  rewrite's copy keeps that note. In the index, which uses schema version 2 in
+  SQLite's `user_version`, a permanent `scrub_owed` row tracks monotonic
+  `removals` and `scrubbed` counters. A removal after a deletion increments
+  `removals` in the same transaction. A scrub reads `removals` before running
+  FTS5 `optimize` and emptying the journal, then advances `scrubbed` to that
+  count, so a removal that arrives during a scrub stays owed. When the store's
+  note is set, each open and the daemon's 15-minute upkeep pass remove from the
+  index every segment that the store doesn't hold, and then clear the note.
+  When `removals > scrubbed`, each open and the upkeep pass scrub the index.
+  Deletions and evictions use `RemovalFollow` to hold the index's
+  `follow_store` guard from the store's removal to the index's removal, and
+  settle the store's note only when no earlier removal was already owed.
 - **Evictions rewrite the store now and then.** The store's estimate of its
   size starts at its size on disk when it opens, and fjall keeps the space of a
   removal on disk until a rewrite. Evictions therefore rewrite the store once
@@ -181,10 +188,10 @@ A deletion pauses capture. The supervisor ends the helper's run, which closes
 the open segments as the end of every run does, carries out the deletion, and
 starts a new run. The usual case is a secret in the window that the user looks
 at, and that window's segment is still open. Deleting an open segment while the
-run goes on would need the store and the run to agree on the tree that the run
-keeps as the base of the next delta. The supervisor also stops the reconciler
-during the deletion, so that a pass that started before the deletion can't
-index the deleted segments again.
+run is in progress would need the store and the run to agree on the tree that
+the run keeps as the base of the next delta. The supervisor also stops the
+reconciler during the deletion, so that a pass that started before the deletion
+can't index the deleted segments again.
 
 The MCP tools only read, so agents can't delete. A deletion acts on the user's
 data, and it stays a command that the user runs.

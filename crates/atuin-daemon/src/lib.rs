@@ -55,7 +55,8 @@ pub use client::{AiClient, ThreadsClient};
 pub use client::{DaemonStatusError, HistoryClient};
 #[cfg(feature = "desktop-capture")]
 pub use client::{
-    DesktopCaptureClient, MAX_SNIPPET_CHARS, SnapshotChoice, SnapshotsBudget, Tallied,
+    DeleteFilter, DesktopCaptureClient, RecentActivityQuery, SearchQuery, SegmentsFilter,
+    SnapshotChoice, SnapshotsBudget, TallyFilter,
 };
 // Re-export components
 pub use components::SearchComponent;
@@ -108,8 +109,6 @@ pub async fn boot(
         }
         None => OutputCaptureEngine::nop(),
     };
-    #[cfg(feature = "desktop-capture")]
-    let desktop_capture = Arc::new(DesktopCapture::open(&settings).await);
 
     // Get the gRPC services before moving components into the daemon
     // (The services share state with the components via Arc)
@@ -224,6 +223,11 @@ pub async fn boot(
     // Start all components first (so gRPC services can work)
     daemon.start_components().await?;
 
+    // Open desktop capture only after every fallible boot step has succeeded so the supervisor
+    // is never leaked by an early boot failure.
+    #[cfg(feature = "desktop-capture")]
+    let desktop_capture = Arc::new(DesktopCapture::open(&settings).await);
+
     // Spawn config file watcher to reload settings on changes
     if let Ok(watcher) = global_settings_watcher() {
         let mut settings_rx = watcher.subscribe();
@@ -276,16 +280,17 @@ pub async fn boot(
             octavo,
         )),
     };
-    server::run_grpc_server(listener, services, handle)?;
+    let run_result = match server::run_grpc_server(listener, services, handle) {
+        Ok(()) => daemon.run_event_loop().await,
+        Err(err) => Err(err),
+    };
 
-    // Run the daemon event loop
-    daemon.run_event_loop().await?;
-
-    // Stop all components on shutdown
+    // Stop all components on shutdown, even when starting the server or running the loop failed.
     daemon.stop_components().await;
     #[cfg(feature = "desktop-capture")]
     desktop_capture.shutdown().await;
 
+    run_result?;
     tracing::info!("daemon shut down complete");
     Ok(())
 }

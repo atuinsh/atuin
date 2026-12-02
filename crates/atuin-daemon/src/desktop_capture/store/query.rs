@@ -3,21 +3,26 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::SystemTime;
 
+use atuin_common::string::excerpt_around;
 use atuin_desktop_capture::encoding::decode;
-use atuin_desktop_capture::{Completeness, ContentHash, Node, Trigger, render};
+use atuin_desktop_capture::{Completeness, ContentHash, Node, Trigger, render, render_plain};
 use tracing::warn;
 use uuid::Uuid;
 
 use super::keyspaces::{Headed, Keyspaces, Reader, Started};
 use super::model::{
     AppTally, AppTotals, ContentKey, DialogText, IndexItem, Kinds, Matched, MatchedContent,
-    RecentActivity, RecordText, RecordTexts, SegmentFilter, SegmentInfo, SegmentKey, SegmentKind,
+    MatchedRecord, RecentActivity, RecordText, RecordTexts, SegmentFilter, SegmentKey, SegmentKind,
     SegmentSnapshots, SegmentSummary, SnapshotSummary, SnapshotText, Span, StoreError, Tally,
     TextBudget, Which,
 };
 use super::open::{OpenSegments, OpenSnapshot};
-use super::schema::{self, BodyKind, SegmentStart};
+use super::schema::{self, BodyKind, SegmentStart, StoredBody, Timestamp};
 use super::tree::{self, Expanded};
+
+/// The segment kinds returned by [`View::recent_activity`].
+const RECENT_ACTIVITY_KINDS: Kinds =
+    Kinds::from_slice(&[SegmentKind::Active, SegmentKind::Dialog, SegmentKind::Notification]);
 
 /// A snapshot of the keyspaces together with the segments that were open when the snapshot was
 /// taken.
@@ -41,17 +46,6 @@ fn skip_damage<T>(
         }
         result => result,
     }
-}
-
-/// The last record that observed a search hit's content, in a segment that the search admits.
-///
-/// [`View::matched_content`] reads the content of the hit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MatchedRecord {
-    segment: SegmentInfo,
-    /// The last `Observed` record of the content.
-    record: Uuid,
-    at: SystemTime,
 }
 
 /// An `Observed` record of a segment.
@@ -79,24 +73,88 @@ impl Seen {
     }
 }
 
+/// A snapshot targeted by [`read_snapshots`].
+struct SnapshotTarget {
+    id: Uuid,
+    hash: ContentHash,
+}
+
 /// A snapshot that a read chose, with its segment.
 struct Chosen {
     segment: SegmentSummary,
     seen: Seen,
 }
 
-/// A segment that a filter admits and that overlaps the filter's time range.
-struct Overlapping {
-    key: SegmentKey,
+/// Per-segment state accumulated directly during a single linear pass over `records`.
+struct SegmentAccum {
     started: Started,
+    ended: Option<SystemTime>,
+    last_at: Timestamp,
+    snapshots: u32,
+    latest_seen: Option<Seen>,
 }
 
-/// The segments that can overlap a time range, and the damaged records from the range's start
-/// on.
+/// A summarized segment together with its latest observation, produced from [`SegmentAccum`].
+struct Summarized {
+    summary: SegmentSummary,
+    latest_seen: Option<Seen>,
+}
+
+impl SegmentAccum {
+    const fn new(started: Started) -> Self {
+        let last_at = started.at;
+        Self {
+            started,
+            ended: None,
+            last_at,
+            snapshots: 0,
+            latest_seen: None,
+        }
+    }
+
+    /// Converts this accumulated segment into its summary, ending non-open segments without an
+    /// explicit end record at their last intact record.
+    fn finish(self, key: SegmentKey, open: &BTreeSet<SegmentKey>) -> Summarized {
+        let ended = self.ended.or_else(|| (!open.contains(&key)).then(|| self.last_at.into()));
+        let SegmentStart {
+            kind,
+            app,
+            title,
+            url,
+        } = self.started.start;
+        Summarized {
+            summary: SegmentSummary {
+                key,
+                kind,
+                app,
+                title,
+                url,
+                started: self.started.at.into(),
+                ended,
+                snapshots: self.snapshots,
+            },
+            latest_seen: self.latest_seen,
+        }
+    }
+}
+
+/// What a single-pass range scan knows about a candidate segment.
+enum ScannedSegment {
+    /// The segment's start record appeared in the scan and passed the filter, so every intact
+    /// record of the segment was accumulated in the same pass.
+    Complete(SegmentAccum),
+    /// The segment's start record appeared in the scan and failed the filter.
+    Rejected,
+    /// The segment started before the scan boundary, is open without a record in the scan, or had
+    /// a missing/damaged start record, so it needs a lookup.
+    NeedsLookup,
+}
+
+/// The output of a single linear pass over `records` starting at `filter.from`.
 #[derive(Default)]
-struct Candidates {
-    segments: BTreeSet<SegmentKey>,
-    /// The records whose heads don't decode.
+struct RangeScan {
+    segments: BTreeMap<SegmentKey, ScannedSegment>,
+    /// Records whose bodies failed to decode during the scan.
     damaged: BTreeSet<Uuid>,
 }
 
@@ -110,8 +168,38 @@ pub struct Selected {
     /// The damaged segments and records that the filter can select, but whose damage hides
     /// whether the filter selects them. A segment appears as its key.
     pub undecided: Vec<Uuid>,
-    /// How many of `segments` have a damaged or missing start.
-    pub damaged_starts: usize,
+}
+
+/// One segment chosen by the shared selection pass used by [`View::tally`] and
+/// [`View::selected_by`].
+enum SelectedSegment {
+    Complete {
+        key: SegmentKey,
+        acc: SegmentAccum,
+    },
+    NeedsSummary {
+        key: SegmentKey,
+        started: Started,
+    },
+    DamagedStart(SegmentKey),
+}
+
+impl SelectedSegment {
+    const fn key(&self) -> SegmentKey {
+        match *self {
+            Self::Complete { key, .. }
+            | Self::NeedsSummary { key, .. }
+            | Self::DamagedStart(key) => key,
+        }
+    }
+}
+
+/// Shared selection result powering both [`View::tally`] and [`View::selected_by`].
+#[derive(Default)]
+struct FilterSelection {
+    segments: Vec<SelectedSegment>,
+    orphans: Vec<Uuid>,
+    undecided: Vec<Uuid>,
 }
 
 /// What the start of a segment is, from [`View::start_of`].
@@ -164,14 +252,143 @@ impl Totals {
     }
 }
 
-/// What a deletion by a filter does with one segment.
-enum Verdict {
-    Remove,
-    /// The segment's start is damaged or missing, and the filter selects the segment anyway.
-    RemoveDamaged,
-    Keep,
-    /// The segment's damage hides whether the filter selects the segment.
-    Undecided,
+/// The key of the segment that the record `id` belongs to. `None` when the store doesn't hold
+/// the record or its segment.
+pub fn segment_of(reader: &Reader<'_>, id: Uuid) -> Result<Option<SegmentKey>, StoreError> {
+    let Some(raw) = reader.raw_record(id)? else {
+        return Ok(None);
+    };
+    let segment = raw.head()?.segment;
+    Ok(reader.has_segment(segment)?.then_some(segment))
+}
+
+/// The segment of the snapshot `record`. `None` when `record` isn't a snapshot.
+fn snapshot_segment(reader: &Reader<'_>, record: Uuid) -> Result<Option<SegmentKey>, StoreError> {
+    let Some(raw) = reader.raw_record(record)? else {
+        return Ok(None);
+    };
+    let head = raw.head()?;
+    Ok(matches!(head.body, BodyKind::Observed(_)).then_some(head.segment))
+}
+
+/// The segment that `id` names: the segment of the snapshot `id`, or else the segment whose key
+/// is `id`, which may not exist.
+fn named_segment(reader: &Reader<'_>, id: Uuid) -> Result<SegmentKey, StoreError> {
+    Ok(snapshot_segment(reader, id)?.unwrap_or(SegmentKey(id)))
+}
+
+/// Reads the snapshots `records` of the segment that `id` names, as texts within `budget`, in the
+/// order of the segment's snapshots.
+///
+/// `id` names the segment or one of its snapshots. Damaged records and records other than
+/// snapshots of the segment are left out. Returns `None` when the segment is unknown.
+pub fn read_snapshots(
+    reader: &Reader<'_>,
+    id: Uuid,
+    records: &HashSet<Uuid>,
+    budget: TextBudget,
+) -> Result<Option<RecordTexts>, StoreError> {
+    let segment = named_segment(reader, id)?;
+    if reader.started(segment)?.is_none() {
+        return Ok(None);
+    }
+    let mut chosen = Vec::with_capacity(records.len());
+    for &record_id in records {
+        let Some(raw) = reader.raw_record(record_id)? else {
+            continue;
+        };
+        let head = match raw.head() {
+            Ok(head) => head,
+            Err(err) if err.is_damage() => {
+                warn!(
+                    %err,
+                    %segment,
+                    record = %record_id,
+                    "skipped a damaged desktop capture record"
+                );
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if head.segment != segment {
+            continue;
+        }
+        if let BodyKind::Observed(observed) = head.body {
+            chosen.push(SnapshotTarget {
+                id: record_id,
+                hash: observed.hash,
+            });
+        }
+    }
+    // Record IDs are strictly monotonic in write order, so sorting by ID preserves snapshot order.
+    chosen.sort_unstable_by_key(|target| target.id);
+    let found = chosen.len();
+    // A content is usually a delta of the content before it, so each expansion reuses the last
+    // expanded tree and a shared scratch buffer. Consecutive snapshots with identical hashes also
+    // reuse the last rendered text without decoding or rendering again.
+    let mut last_expanded: Option<Expanded> = None;
+    let mut spare = Vec::new();
+    let mut texts: Vec<RecordText> = Vec::with_capacity(found);
+    let mut total = 0_usize;
+    for target in chosen {
+        if last_expanded.as_ref().is_some_and(|known| known.hash == target.hash)
+            && let Some(prev) = texts.last()
+        {
+            total = total.saturating_add(prev.text.len());
+            if total > budget.total {
+                break;
+            }
+            let record = RecordText {
+                record: target.id,
+                text: prev.text.clone(),
+                truncated: prev.truncated,
+            };
+            texts.push(record);
+            continue;
+        }
+        let key = ContentKey {
+            segment,
+            hash: target.hash,
+        };
+        let tree_bytes = tree::expand_into(reader, key, &mut last_expanded, &mut spare)?;
+        let rendered = render(&decode(tree_bytes)?, budget.per_text);
+        total = total.saturating_add(rendered.text.len());
+        if total > budget.total && !texts.is_empty() {
+            break;
+        }
+        texts.push(RecordText {
+            record: target.id,
+            text: rendered.text,
+            truncated: rendered.completeness == Completeness::Truncated,
+        });
+    }
+    Ok(Some(RecordTexts {
+        left_out: found - texts.len(),
+        texts,
+    }))
+}
+
+/// The content of a search hit that [`View::admit`] found, with its snippet extracted on the
+/// blocking pool so the full snapshot text drops immediately.
+pub fn matched_content(
+    reader: &Reader<'_>,
+    key: ContentKey,
+    found: MatchedRecord,
+    query: &str,
+    snippet_chars: usize,
+) -> Result<MatchedContent, StoreError> {
+    let root = decode(&tree::tree(reader, key)?)?;
+    let text = IndexItem::text_of(&root);
+    let snippet = excerpt_around(&text, query.split_whitespace(), snippet_chars).to_owned();
+    Ok(MatchedContent {
+        key,
+        kind: found.segment.kind,
+        app: found.segment.app,
+        title: found.segment.title,
+        snippet,
+        record: found.record,
+        at: found.at,
+    })
 }
 
 impl<'a> View<'a> {
@@ -182,85 +399,127 @@ impl<'a> View<'a> {
 
     /// The segment that the record `id` belongs to.
     pub fn lookup(&self, id: Uuid) -> Result<Option<SegmentSummary>, StoreError> {
-        let Some(key) = self.segment_of(id)? else {
+        let Some(key) = segment_of(&self.reader, id)? else {
             return Ok(None);
         };
         let Some(started) = self.reader.started(key)? else {
             return Ok(None);
         };
-        Ok(Some(self.summarize(key, started, |_| {})?))
-    }
-
-    /// The key of the segment that the record `id` belongs to. `None` when the store doesn't
-    /// hold the record or its segment.
-    pub fn segment_of(&self, id: Uuid) -> Result<Option<SegmentKey>, StoreError> {
-        let Some(raw) = self.reader.raw_record(id)? else {
-            return Ok(None);
-        };
-        let segment = raw.head()?.segment;
-        Ok(self.reader.has_segment(segment)?.then_some(segment))
+        Ok(Some(self.summarize(key, started)?))
     }
 
     /// The segments that overlap the filter's time range, oldest first.
     ///
     /// A damaged segment is logged and left out.
     pub fn segments(&self, filter: &SegmentFilter) -> Result<Vec<SegmentSummary>, StoreError> {
-        self.overlapping(filter)?
-            .map(|segment| {
-                let Overlapping { key, started } = segment?;
-                self.summarize(key, started, |_| {})
-            })
-            .collect()
+        if filter.matches_nothing() {
+            return Ok(Vec::new());
+        }
+        let scan = self.scan_range(filter)?;
+        let mut results = Vec::new();
+        for (key, state) in scan.segments {
+            match state {
+                ScannedSegment::Rejected => {}
+                ScannedSegment::Complete(acc) => {
+                    if self.open.contains(&key)
+                        || SystemTime::from(acc.started.at) >= filter.from
+                        || SystemTime::from(acc.last_at) >= filter.from
+                    {
+                        results.push(acc.finish(key, &self.open).summary);
+                    }
+                }
+                ScannedSegment::NeedsLookup => {
+                    if let Some(started) = skip_damage(self.admitted(key, filter), key)? {
+                        results.push(self.summarize(key, started)?);
+                    }
+                }
+            }
+        }
+        Ok(results)
     }
 
     /// What a deletion by `filter` removes: every segment that [`Self::segments`] lists for
     /// `filter`, and the damaged segments and records that `filter` can select.
     pub fn selected_by(&self, filter: &SegmentFilter) -> Result<Selected, StoreError> {
-        let Candidates {
-            mut segments,
-            damaged,
-        } = self.segment_keys_from(filter.from)?;
-        let mut selected = Selected::default();
-        for id in self.unlisted(damaged, &mut segments)? {
-            if filter.selects_every_app_and_kind() {
-                selected.orphans.push(id);
-            } else {
-                selected.undecided.push(id);
-            }
-        }
-        for key in segments {
-            match self.verdict(key, filter)? {
-                Verdict::Remove => selected.segments.push(key),
-                Verdict::RemoveDamaged => {
-                    selected.segments.push(key);
-                    selected.damaged_starts += 1;
-                }
-                Verdict::Keep => {}
-                Verdict::Undecided => selected.undecided.push(key.0),
-            }
-        }
-        Ok(selected)
+        let selection = self.select_for_filter(filter)?;
+        Ok(Selected {
+            segments: selection.segments.into_iter().map(|seg| seg.key()).collect(),
+            orphans: selection.orphans,
+            undecided: selection.undecided,
+        })
     }
 
-    /// Whether a deletion by `filter` removes the segment `key`.
-    fn verdict(&self, key: SegmentKey, filter: &SegmentFilter) -> Result<Verdict, StoreError> {
-        let started = match self.start_of(key)? {
-            Start::Intact(started) => started,
-            Start::Later => return Ok(Verdict::Keep),
-            Start::Damaged => return Ok(Self::damaged_start_verdict(filter)),
-        };
-        if filter.admits(&started) && self.may_last_until(key, filter.from)? {
-            Ok(Verdict::Remove)
-        } else {
-            Ok(Verdict::Keep)
+    /// The shared selection pass used by both [`Self::tally`] and [`Self::selected_by`].
+    fn select_for_filter(&self, filter: &SegmentFilter) -> Result<FilterSelection, StoreError> {
+        if filter.matches_nothing() {
+            return Ok(FilterSelection::default());
         }
+        let RangeScan {
+            mut segments,
+            damaged,
+        } = self.scan_range(filter)?;
+        let mut selection = FilterSelection::default();
+        let mut segments_with_damage = BTreeSet::new();
+        if !damaged.is_empty() {
+            let listing = self.reader.segments_listing(&damaged)?;
+            for &seg in listing.values() {
+                segments_with_damage.insert(seg);
+                segments.entry(seg).or_insert(ScannedSegment::NeedsLookup);
+            }
+            for id in damaged {
+                if !listing.contains_key(&id) {
+                    if filter.selects_every_app_and_kind() {
+                        selection.orphans.push(id);
+                    } else {
+                        selection.undecided.push(id);
+                    }
+                }
+            }
+        }
+        for (key, state) in segments {
+            match state {
+                ScannedSegment::Rejected => {}
+                ScannedSegment::Complete(acc) => {
+                    let overlaps = self.open.contains(&key)
+                        || SystemTime::from(acc.started.at) >= filter.from
+                        || SystemTime::from(acc.last_at) >= filter.from
+                        || (segments_with_damage.contains(&key)
+                            && self.may_last_until(key, filter.from)?);
+                    if overlaps {
+                        selection.segments.push(SelectedSegment::Complete { key, acc });
+                    }
+                }
+                ScannedSegment::NeedsLookup => match self.start_of(key)? {
+                    Start::Later => {}
+                    Start::Damaged => {
+                        if filter.selects_every_app_and_kind() {
+                            selection.segments.push(SelectedSegment::DamagedStart(key));
+                        } else {
+                            selection.undecided.push(key.0);
+                        }
+                    }
+                    Start::Intact(started) => {
+                        if filter.admits_start(
+                            started.start.kind,
+                            &started.start.app,
+                            started.at.into(),
+                        ) && (SystemTime::from(started.at) >= filter.from
+                            || self.may_last_until(key, filter.from)?)
+                        {
+                            selection.segments.push(SelectedSegment::NeedsSummary { key, started });
+                        }
+                    }
+                },
+            }
+        }
+        Ok(selection)
     }
 
     /// The start of the segment `key`. A damaged start is logged.
     fn start_of(&self, key: SegmentKey) -> Result<Start, StoreError> {
         match self.reader.started(key) {
             Ok(Some(started)) => Ok(Start::Intact(started)),
-            Ok(None) if self.reader.segment_record_ids(key).next().is_none() => Ok(Start::Later),
+            Ok(None) if !self.reader.has_segment(key)? => Ok(Start::Later),
             Ok(None) => {
                 warn!(segment = %key, "a desktop capture segment doesn't have a start");
                 Ok(Start::Damaged)
@@ -273,79 +532,85 @@ impl<'a> View<'a> {
         }
     }
 
-    /// Adds to `segments` each segment that lists a record of `damaged`, and returns the records
-    /// of `damaged` that no segment lists.
-    ///
-    /// The time of a damaged record is unknown, so every damaged record from a range's start on
-    /// can be in the range.
-    fn unlisted(
-        &self,
-        damaged: BTreeSet<Uuid>,
-        segments: &mut BTreeSet<SegmentKey>,
-    ) -> Result<impl Iterator<Item = Uuid>, StoreError> {
-        let listing = if damaged.is_empty() {
-            BTreeMap::new()
-        } else {
-            self.reader.segments_listing(&damaged)?
-        };
-        segments.extend(listing.values().copied());
-        Ok(damaged.into_iter().filter(move |id| !listing.contains_key(id)))
-    }
-
-    /// Whether a deletion by `filter` removes a segment whose start is missing or damaged.
-    ///
-    /// Only the start names the segment's application, kind, and start time. The segment can
-    /// overlap the filter's time range, because the segment is open or has a record in the range
-    /// or after it.
-    fn damaged_start_verdict(filter: &SegmentFilter) -> Verdict {
-        if filter.selects_every_app_and_kind() {
-            Verdict::RemoveDamaged
-        } else {
-            Verdict::Undecided
-        }
-    }
-
-    /// The segments that the filter admits and that overlap the filter's time range, oldest
-    /// first. A damaged segment is logged and left out.
-    fn overlapping<'s>(
-        &'s self,
-        filter: &'s SegmentFilter,
-    ) -> Result<impl Iterator<Item = Result<Overlapping, StoreError>> + 's, StoreError> {
-        let keys = self.segment_keys_from(filter.from)?.segments;
-        Ok(keys.into_iter().filter_map(move |key| {
-            let started = skip_damage(self.admitted(key, filter), key);
-            started.map(|started| started.map(|started| Overlapping { key, started })).transpose()
-        }))
-    }
-
-    /// Every segment that can overlap a time range that starts at `from`, and the damaged
-    /// records from `from` on, which the scan logs.
-    fn segment_keys_from(&self, from: SystemTime) -> Result<Candidates, StoreError> {
+    /// Scans `records` once from `filter.from` on, accumulating full segment summaries for
+    /// segments whose start appears in the scan and collecting damaged record IDs.
+    fn scan_range(&self, filter: &SegmentFilter) -> Result<RangeScan, StoreError> {
         // Every segment that overlaps the range is open, or has a record in the range or after
         // it: its start, a snapshot, or its end.
-        let mut candidates = Candidates::default();
-        for raw in self.reader.records_from(schema::first_key_at(from)) {
-            let raw = match raw {
-                Ok(raw) => raw,
+        let mut scan = RangeScan::default();
+        for raw in self.reader.intact_key_records_from(Some(schema::first_key_at(filter.from))) {
+            let raw = raw?;
+            let head = match raw.head() {
+                Ok(head) => head,
                 Err(err) if err.is_damage() => {
-                    warn!(%err, "skipped a desktop capture record with a damaged key");
+                    warn!(%err, record = %raw.id, "skipped a damaged desktop capture record");
+                    scan.damaged.insert(raw.id);
                     continue;
                 }
                 Err(err) => return Err(err),
             };
-            match raw.head() {
-                Ok(head) => {
-                    candidates.segments.insert(head.segment);
+            let seg = head.segment;
+            match head.body {
+                BodyKind::SegmentStarted(_) if raw.id == seg.0 => match raw.record() {
+                    Ok(record) => {
+                        let StoredBody::SegmentStarted(start) = record.body else {
+                            scan.segments.entry(seg).or_insert(ScannedSegment::NeedsLookup);
+                            continue;
+                        };
+                        let state = if filter.admits_start(start.kind, &start.app, record.at.into())
+                        {
+                            ScannedSegment::Complete(SegmentAccum::new(Started {
+                                at: record.at,
+                                start,
+                            }))
+                        } else {
+                            ScannedSegment::Rejected
+                        };
+                        scan.segments.insert(seg, state);
+                    }
+                    Err(err) if err.is_damage() => {
+                        warn!(%err, record = %raw.id, "skipped a damaged desktop capture record");
+                        scan.damaged.insert(raw.id);
+                        scan.segments.entry(seg).or_insert(ScannedSegment::NeedsLookup);
+                    }
+                    Err(err) => return Err(err),
+                },
+                BodyKind::Observed(observed) => match scan.segments.get_mut(&seg) {
+                    Some(ScannedSegment::Complete(acc)) => {
+                        acc.last_at = head.at;
+                        acc.snapshots = acc.snapshots.saturating_add(1);
+                        acc.latest_seen = Some(Seen {
+                            id: raw.id,
+                            at: head.at.into(),
+                            hash: observed.hash,
+                            trigger: observed.trigger,
+                            nodes: observed.nodes,
+                        });
+                    }
+                    Some(ScannedSegment::Rejected | ScannedSegment::NeedsLookup) => {}
+                    None => {
+                        scan.segments.insert(seg, ScannedSegment::NeedsLookup);
+                    }
+                },
+                BodyKind::SegmentEnded => match scan.segments.get_mut(&seg) {
+                    Some(ScannedSegment::Complete(acc)) => {
+                        acc.last_at = head.at;
+                        acc.ended = Some(head.at.into());
+                    }
+                    Some(ScannedSegment::Rejected | ScannedSegment::NeedsLookup) => {}
+                    None => {
+                        scan.segments.insert(seg, ScannedSegment::NeedsLookup);
+                    }
+                },
+                BodyKind::SegmentStarted(_) => {
+                    scan.segments.entry(seg).or_insert(ScannedSegment::NeedsLookup);
                 }
-                Err(err) if err.is_damage() => {
-                    warn!(%err, record = %raw.id, "skipped a damaged desktop capture record");
-                    candidates.damaged.insert(raw.id);
-                }
-                Err(err) => return Err(err),
             }
         }
-        candidates.segments.extend(&self.open);
-        Ok(candidates)
+        for &open_key in &self.open {
+            scan.segments.entry(open_key).or_insert(ScannedSegment::NeedsLookup);
+        }
+        Ok(scan)
     }
 
     /// The newest `limit` segments, by their start, that overlap the filter's time range,
@@ -355,18 +620,21 @@ impl<'a> View<'a> {
         filter: &SegmentFilter,
         limit: usize,
     ) -> Result<Vec<SegmentSummary>, StoreError> {
+        if limit == 0 || filter.matches_nothing() {
+            return Ok(Vec::new());
+        }
         let mut segments = Vec::new();
         // A segment whose key is at `filter.from` or later started in the range or after it.
         // The older segments that overlap the range are open or have a record in the range,
-        // and the store finds them as `segments` does.
-        let boundary = SegmentKey(Uuid::from_bytes(schema::first_key_at(filter.from)));
+        // and the store finds them by scanning `records` from `filter.from` on.
+        let boundary = SegmentKey(schema::first_key_at(filter.from));
         let mut newest = self.reader.segments_newest_first();
         for key in newest.by_ref() {
             let key = match key {
                 Ok(key) => key,
                 Err(err) if err.is_damage() => {
-                    warn!(%err, "stopped listing desktop capture segments at a damaged key");
-                    break;
+                    warn!(%err, "skipped a malformed desktop capture segment key");
+                    continue;
                 }
                 Err(err) => return Err(err),
             };
@@ -374,23 +642,44 @@ impl<'a> View<'a> {
                 break;
             }
             if let Some(started) = skip_damage(self.admitted(key, filter), key)? {
-                segments.push(self.summarize(key, started, |_| {})?);
+                segments.push(self.summarize(key, started)?);
             }
         }
         drop(newest);
         if segments.len() < limit {
-            let older = self.segment_keys_from(filter.from)?.segments;
-            for key in older.into_iter().rev().filter(|&key| key < boundary) {
+            let older = self.older_segment_keys(boundary)?;
+            for key in older.into_iter().rev() {
                 if segments.len() >= limit {
                     break;
                 }
                 if let Some(started) = skip_damage(self.admitted(key, filter), key)? {
-                    segments.push(self.summarize(key, started, |_| {})?);
+                    segments.push(self.summarize(key, started)?);
                 }
             }
         }
         segments.reverse();
         Ok(segments)
+    }
+
+    /// Segment keys strictly before `boundary` that are open or have an intact record at or after
+    /// `boundary`.
+    fn older_segment_keys(&self, boundary: SegmentKey) -> Result<BTreeSet<SegmentKey>, StoreError> {
+        let mut keys = BTreeSet::new();
+        for raw in self.reader.intact_key_records_from(Some(boundary.0)) {
+            let raw = raw?;
+            match raw.head() {
+                Ok(head) if head.segment < boundary => {
+                    keys.insert(head.segment);
+                }
+                Ok(_) => {}
+                Err(err) if err.is_damage() => {
+                    warn!(%err, record = %raw.id, "skipped a damaged desktop capture record");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        keys.extend(self.open.iter().copied().filter(|&key| key < boundary));
+        Ok(keys)
     }
 
     /// The active segments, dialogs, and notifications between `since` and `now`, with the text
@@ -401,39 +690,65 @@ impl<'a> View<'a> {
         now: SystemTime,
         dialog_text_bytes: usize,
     ) -> Result<RecentActivity, StoreError> {
+        if since > now {
+            return Ok(RecentActivity::default());
+        }
         let filter = SegmentFilter {
             from: since,
             to: now,
             app: None,
-            kinds: Kinds::Only(vec![
-                SegmentKind::Active,
-                SegmentKind::Dialog,
-                SegmentKind::Notification,
-            ]),
+            kinds: RECENT_ACTIVITY_KINDS,
         };
+        let scan = self.scan_range(&filter)?;
         let mut activity = RecentActivity::default();
-        for segment in self.overlapping(&filter)? {
-            let Overlapping { key, started } = segment?;
-            if started.start.kind == SegmentKind::Dialog {
-                let mut latest = None;
-                let segment = self.summarize(key, started, |seen| latest = Some(seen))?;
-                let text = self.dialog_text(key, latest, dialog_text_bytes);
-                activity.dialogs.push(DialogText { segment, text });
-            } else {
-                activity.segments.push(self.summarize(key, started, |_| {})?);
+        for (key, state) in scan.segments {
+            match state {
+                ScannedSegment::Rejected => {}
+                ScannedSegment::Complete(acc) => {
+                    if !(self.open.contains(&key)
+                        || SystemTime::from(acc.started.at) >= filter.from
+                        || SystemTime::from(acc.last_at) >= filter.from)
+                    {
+                        continue;
+                    }
+                    let Summarized {
+                        summary: segment,
+                        latest_seen: latest,
+                    } = acc.finish(key, &self.open);
+                    if segment.kind == SegmentKind::Dialog {
+                        let text = self.dialog_text(key, latest, dialog_text_bytes);
+                        activity.dialogs.push(DialogText { segment, text });
+                    } else {
+                        activity.segments.push(segment);
+                    }
+                }
+                ScannedSegment::NeedsLookup => {
+                    let Some(started) = skip_damage(self.admitted(key, &filter), key)? else {
+                        continue;
+                    };
+                    if started.start.kind == SegmentKind::Dialog {
+                        let mut latest = None;
+                        let segment =
+                            self.summarize_with(key, started, |seen| latest = Some(seen))?;
+                        let text = self.dialog_text(key, latest, dialog_text_bytes);
+                        activity.dialogs.push(DialogText { segment, text });
+                    } else {
+                        activity.segments.push(self.summarize(key, started)?);
+                    }
+                }
             }
         }
         Ok(activity)
     }
 
-    /// The text of a dialog's latest snapshot, cut to `bytes`. Empty when the dialog doesn't
-    /// have a snapshot, or when the store can't read the dialog's tree.
+    /// The plain text of a dialog's latest snapshot, cut to `bytes`. Empty when the dialog
+    /// doesn't have a snapshot, or when the store can't read the dialog's tree.
     fn dialog_text(&self, dialog: SegmentKey, latest: Option<Seen>, bytes: usize) -> String {
         let Some(latest) = latest else {
             return String::new();
         };
         match self.root(dialog, &latest) {
-            Ok(root) => render(&root, bytes).text,
+            Ok(root) => render_plain(&root, bytes).text,
             Err(err) => {
                 warn!(?err, segment = %dialog, "could not read a dialog's text");
                 String::new()
@@ -472,7 +787,7 @@ impl<'a> View<'a> {
         which: Option<Which>,
         max_bytes: usize,
     ) -> Result<Option<SnapshotText>, StoreError> {
-        let (segment, which) = match self.snapshot_segment(id)? {
+        let (segment, which) = match snapshot_segment(&self.reader, id)? {
             Some(segment) => (segment, which.unwrap_or(Which::Record(id))),
             None => (SegmentKey(id), which.unwrap_or(Which::Latest)),
         };
@@ -481,7 +796,7 @@ impl<'a> View<'a> {
 
     /// Reads one snapshot of a segment as text of at most `max_bytes`. `None` when the segment
     /// or the snapshot is unknown.
-    pub fn read_text(
+    fn read_text(
         &self,
         segment: SegmentKey,
         which: Which,
@@ -510,7 +825,7 @@ impl<'a> View<'a> {
             return Ok(None);
         };
         let mut chosen = None;
-        let summary = self.summarize(segment, started, |seen| match which {
+        let summary = self.summarize_with(segment, started, |seen| match which {
             Which::First => {
                 chosen.get_or_insert(seen);
             }
@@ -536,31 +851,16 @@ impl<'a> View<'a> {
         Ok(decode(&tree::tree(&self.reader, key)?)?)
     }
 
-    /// The segment of the snapshot `record`. `None` when `record` isn't a snapshot.
-    pub fn snapshot_segment(&self, record: Uuid) -> Result<Option<SegmentKey>, StoreError> {
-        let Some(raw) = self.reader.raw_record(record)? else {
-            return Ok(None);
-        };
-        let head = raw.head()?;
-        Ok(matches!(head.body, BodyKind::Observed(_)).then_some(head.segment))
-    }
-
-    /// The segment that `id` names: the segment of the snapshot `id`, or else the segment whose
-    /// key is `id`, which may not exist.
-    fn named_segment(&self, id: Uuid) -> Result<SegmentKey, StoreError> {
-        Ok(self.snapshot_segment(id)?.unwrap_or(SegmentKey(id)))
-    }
-
     /// Lists the snapshots of the segment that `id` names: the segment, or one of its snapshots.
     /// `None` when the segment is unknown.
     pub fn snapshots(&self, id: Uuid) -> Result<Option<SegmentSnapshots>, StoreError> {
-        let segment = self.named_segment(id)?;
+        let segment = named_segment(&self.reader, id)?;
         let Some(started) = self.reader.started(segment)? else {
             return Ok(None);
         };
         let mut snapshots = Vec::new();
         let mut previous = None;
-        let summary = self.summarize(segment, started, |seen| {
+        let summary = self.summarize_with(segment, started, |seen| {
             snapshots.push(SnapshotSummary {
                 record: seen.id,
                 at: seen.at,
@@ -576,128 +876,70 @@ impl<'a> View<'a> {
         }))
     }
 
-    /// Reads the snapshots `records` of the segment that `id` names, as texts within `budget`,
-    /// in the order of the segment's snapshots. `id` names the segment or one of its snapshots.
-    /// A record that isn't a snapshot of the segment is left out. `None` when the segment is
-    /// unknown.
-    pub fn read_snapshots(
-        &self,
-        id: Uuid,
-        records: &HashSet<Uuid>,
-        budget: TextBudget,
-    ) -> Result<Option<RecordTexts>, StoreError> {
-        let segment = self.named_segment(id)?;
-        let Some(started) = self.reader.started(segment)? else {
-            return Ok(None);
-        };
-        let mut chosen = Vec::new();
-        self.summarize(segment, started, |seen| {
-            if records.contains(&seen.id) {
-                chosen.push(seen);
-            }
-        })?;
-        let found = chosen.len();
-        // A content is usually a delta of the content before it, so each expansion starts from
-        // the tree that the read expanded last.
-        let mut previous: Option<Expanded> = None;
-        let mut texts = Vec::with_capacity(found);
-        let mut total = 0_usize;
-        for seen in chosen {
-            let tree = match previous.take() {
-                Some(known) if known.hash == seen.hash => known.tree,
-                known => {
-                    let key = ContentKey {
-                        segment,
-                        hash: seen.hash,
-                    };
-                    tree::tree_from(&self.reader, key, known.as_ref())?
-                }
-            };
-            let rendered = render(&decode(&tree)?, budget.per_text);
-            total = total.saturating_add(rendered.text.len());
-            if total > budget.total && !texts.is_empty() {
-                break;
-            }
-            texts.push(RecordText {
-                record: seen.id,
-                text: rendered.text,
-                truncated: rendered.completeness == Completeness::Truncated,
-            });
-            previous = Some(Expanded {
-                hash: seen.hash,
-                tree,
-            });
-        }
-        Ok(Some(RecordTexts {
-            left_out: found - texts.len(),
-            texts,
-        }))
-    }
-
     /// The totals of the segments that the filter admits and that overlap the filter's time
     /// range, per application. A segment that is still open lasts until the end of the range.
     ///
     /// A damaged segment is logged and left out of the totals. [`Tally::damaged`] counts the
     /// damaged segments and records that a deletion by the filter removes.
     pub fn tally(&self, filter: &SegmentFilter) -> Result<Tally, StoreError> {
-        // Only a filter that selects every application and kind removes damaged segments and
-        // records, as `selected_by` decides.
-        let counts_damage = filter.selects_every_app_and_kind();
-        let Candidates {
-            mut segments,
-            damaged,
-        } = self.segment_keys_from(filter.from)?;
-        let mut damage = if counts_damage {
-            self.unlisted(damaged, &mut segments)?.count()
-        } else {
-            0
-        };
+        let selection = self.select_for_filter(filter)?;
         let mut totals = Totals::default();
-        for key in segments {
-            match self.start_of(key)? {
-                Start::Intact(started) => {
-                    if filter.admits(&started) && self.lasts_until(key, filter.from)? {
-                        totals.add(self.summarize(key, started, |_| {})?, filter.to);
-                    }
+        let mut damaged = selection.orphans.len();
+        for segment in selection.segments {
+            match segment {
+                SelectedSegment::Complete { key, acc } => {
+                    totals.add(acc.finish(key, &self.open).summary, filter.to);
                 }
-                Start::Damaged => damage += usize::from(counts_damage),
-                Start::Later => {}
+                SelectedSegment::NeedsSummary { key, started } => {
+                    totals.add(self.summarize(key, started)?, filter.to);
+                }
+                SelectedSegment::DamagedStart(_) => {
+                    damaged += 1;
+                }
             }
         }
-        Ok(totals.into_tally(damage))
+        Ok(totals.into_tally(damaged))
     }
 
     /// The last record that observed a search hit's content, when the hit's segment passes
     /// `filter` and overlaps the filter's time range.
     pub fn admit(&self, key: ContentKey, filter: &SegmentFilter) -> Result<Matched, StoreError> {
+        if filter.matches_nothing() {
+            return Ok(Matched::Excluded);
+        }
         let Some(started) = self.reader.started(key.segment)? else {
             return Ok(Matched::NoSegment);
         };
-        if !filter.admits(&started) || !self.lasts_until(key.segment, filter.from)? {
+        if !filter.admits_start(started.start.kind, &started.start.app, started.at.into()) {
             return Ok(Matched::Excluded);
         }
-        let Some(seen) = self.last_observation(key)? else {
-            return Ok(Matched::NoObservation);
-        };
-        Ok(Matched::Found(MatchedRecord {
-            segment: started.into(),
-            record: seen.id,
-            at: seen.at,
-        }))
-    }
-
-    /// The content of a search hit that [`Self::admit`] found.
-    pub fn matched_content(
-        &self,
-        key: ContentKey,
-        found: MatchedRecord,
-    ) -> Result<MatchedContent, StoreError> {
-        let root = decode(&tree::tree(&self.reader, key)?)?;
-        Ok(MatchedContent {
-            item: found.segment.into_item(key, IndexItem::text_of(&root)),
-            record: found.record,
-            at: found.at,
-        })
+        let is_open = self.open.contains(&key.segment);
+        let starts_in_range = SystemTime::from(started.at) >= filter.from;
+        let mut checked_overlap = is_open || starts_in_range;
+        // One reverse scan checks the segment's newest intact record to see whether the segment
+        // lasted until `filter.from`, and finds the newest intact observation of `key.hash`.
+        for headed in self.reader.intact_heads_after_start(key.segment).rev() {
+            let headed = headed?;
+            if !checked_overlap {
+                if SystemTime::from(headed.head.at) < filter.from {
+                    return Ok(Matched::Excluded);
+                }
+                checked_overlap = true;
+            }
+            if let Some(seen) = Seen::of(&headed)
+                && seen.hash == key.hash
+            {
+                return Ok(Matched::Found(MatchedRecord {
+                    segment: started.into_info(),
+                    record: seen.id,
+                    at: seen.at,
+                }));
+            }
+        }
+        if !checked_overlap {
+            return Ok(Matched::Excluded);
+        }
+        Ok(Matched::NoObservation)
     }
 
     /// The start of a segment, when the filter admits the segment and the segment overlaps the
@@ -711,48 +953,77 @@ impl<'a> View<'a> {
             // The snapshot doesn't hold the segment's start. When the snapshot doesn't hold any
             // other record of the segment either, the segment started after the snapshot was
             // taken.
-            if self.reader.segment_record_ids(key).next().is_none() {
+            if !self.reader.has_segment(key)? {
                 return Ok(None);
             }
             return Err(StoreError::Corrupt("a segment doesn't have a start"));
         };
-        // The segment's last record alone shows whether the segment ended before the range, so
-        // the check doesn't read the segment's other records.
-        if !filter.admits(&started) || !self.lasts_until(key, filter.from)? {
+        if !filter.admits_start(started.start.kind, &started.start.app, started.at.into()) {
+            return Ok(None);
+        }
+        if SystemTime::from(started.at) < filter.from && !self.lasts_until(key, filter.from)? {
             return Ok(None);
         }
         Ok(Some(started))
     }
 
-    /// Summarizes a segment, and hands each of its snapshots to `seen` in order.
+    /// Summarizes a segment without constructing [`Seen`] observations.
+    fn summarize(&self, key: SegmentKey, started: Started) -> Result<SegmentSummary, StoreError> {
+        let mut ended = None;
+        let mut last = started.at;
+        let mut snapshots: u32 = 0;
+        for headed in self.reader.intact_heads_after_start(key) {
+            let headed = headed?;
+            last = headed.head.at;
+            match headed.head.body {
+                BodyKind::SegmentEnded => ended = Some(headed.head.at.into()),
+                BodyKind::Observed(_) => snapshots = snapshots.saturating_add(1),
+                BodyKind::SegmentStarted(_) => {}
+            }
+        }
+        if ended.is_none() && !self.open.contains(&key) {
+            ended = Some(last.into());
+        }
+        let SegmentStart {
+            kind,
+            app,
+            title,
+            url,
+        } = started.start;
+        Ok(SegmentSummary {
+            key,
+            kind,
+            app,
+            title,
+            url,
+            started: started.at.into(),
+            ended,
+            snapshots,
+        })
+    }
+
+    /// Summarizes a segment, and hands each of its snapshots to `on_seen` in order.
     ///
     /// A segment that is not open and doesn't have an end record belongs to a helper run that is
-    /// over, so the summary ends the segment at its last record. A damaged record is logged and
-    /// left out.
-    fn summarize(
+    /// over, so the summary ends the segment at its last intact record. A damaged record is
+    /// logged and left out.
+    fn summarize_with(
         &self,
         key: SegmentKey,
         started: Started,
-        mut seen: impl FnMut(Seen),
+        mut on_seen: impl FnMut(Seen),
     ) -> Result<SegmentSummary, StoreError> {
         let mut ended = None;
         let mut last = started.at;
         let mut snapshots: u32 = 0;
-        for headed in self.reader.heads_after_start(key) {
-            let headed = match headed {
-                Ok(headed) => headed,
-                Err(err) if err.is_damage() => {
-                    warn!(%err, segment = %key, "skipped a damaged desktop capture record");
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
+        for headed in self.reader.intact_heads_after_start(key) {
+            let headed = headed?;
             last = headed.head.at;
             if headed.head.body == BodyKind::SegmentEnded {
                 ended = Some(headed.head.at.into());
             } else if let Some(observation) = Seen::of(&headed) {
                 snapshots = snapshots.saturating_add(1);
-                seen(observation);
+                on_seen(observation);
             }
         }
         if ended.is_none() && !self.open.contains(&key) {
@@ -803,18 +1074,6 @@ impl<'a> View<'a> {
             }
             Err(err) => Err(err),
         }
-    }
-
-    /// The last `Observed` record of a content.
-    fn last_observation(&self, key: ContentKey) -> Result<Option<Seen>, StoreError> {
-        for headed in self.reader.heads_after_start(key.segment).rev() {
-            if let Some(seen) = Seen::of(&headed?)
-                && seen.hash == key.hash
-            {
-                return Ok(Some(seen));
-            }
-        }
-        Ok(None)
     }
 }
 
@@ -950,5 +1209,146 @@ mod tests {
         let admitted = view.admitted(segment.key, &everything()).expect("admitted");
         drop(view);
         assert!(admitted.is_none());
+    }
+
+    fn named_start(app: &str, title: &str) -> SegmentStart {
+        SegmentStart {
+            kind: SegmentKind::Active,
+            app: app.to_owned(),
+            title: title.to_owned(),
+            url: None,
+        }
+    }
+
+    fn append_observation(keyspaces: &Keyspaces, segment: SegmentKey, at: SystemTime, tag: u8) {
+        let body = StoredBody::Observed {
+            hash: ContentHash([tag; 32]),
+            trigger: Some(Trigger::Polled),
+            read_us: 1,
+            nodes: 1,
+        };
+        keyspaces.append(segment, at.into(), body).expect("observe");
+    }
+
+    /// Pre-boundary spanning and open segments have keys strictly below `first_key_at(filter.from)`,
+    /// so `scan_range` classifies them as `NeedsLookup` and every range query resolves them.
+    #[rstest]
+    fn scan_range_needs_lookup_resolves_pre_boundary_spanning_and_open_segments(store: Store) {
+        let Store {
+            keyspaces, open, ..
+        } = &store;
+        let t0 = SystemTime::now();
+        let from = t0 + Duration::from_secs(10);
+        let t1 = t0 + Duration::from_secs(20);
+        let t2 = t0 + Duration::from_secs(30);
+        let to = t0 + Duration::from_secs(40);
+        let boundary = schema::first_key_at(from);
+
+        let ended_before = write::start(keyspaces, open, t0, &named_start("gedit", "ended-before"))
+            .expect("start")
+            .key;
+        append_observation(keyspaces, ended_before, t0, 1);
+        write::end(keyspaces, open, ended_before, t0).expect("end");
+
+        let spanning_snap =
+            write::start(keyspaces, open, t0, &named_start("gedit", "spanning-snap"))
+                .expect("start")
+                .key;
+        append_observation(keyspaces, spanning_snap, t0, 2);
+
+        let spanning_end = write::start(keyspaces, open, t0, &named_start("gedit", "spanning-end"))
+            .expect("start")
+            .key;
+        append_observation(keyspaces, spanning_end, t0, 3);
+
+        let open_before = write::start(keyspaces, open, t0, &named_start("gedit", "open-before"))
+            .expect("start")
+            .key;
+        append_observation(keyspaces, open_before, t0, 4);
+
+        let spanning_other_app =
+            write::start(keyspaces, open, t0, &named_start("kate", "spanning-other-app"))
+                .expect("start")
+                .key;
+
+        // Every pre-boundary segment starts before `first_key_at(from)`.
+        for key in [ended_before, spanning_snap, spanning_end, open_before, spanning_other_app] {
+            assert!(key.0 < boundary, "{key} must precede boundary {boundary}");
+        }
+
+        // Write post-boundary records for the spanning segments and one in-range segment.
+        append_observation(keyspaces, spanning_snap, t1, 5);
+        write::end(keyspaces, open, spanning_snap, t2).expect("end");
+        write::end(keyspaces, open, spanning_end, t2).expect("end");
+        append_observation(keyspaces, spanning_other_app, t1, 6);
+        write::end(keyspaces, open, spanning_other_app, t2).expect("end");
+
+        let in_range = write::start(keyspaces, open, t1, &named_start("gedit", "in-range"))
+            .expect("start")
+            .key;
+        append_observation(keyspaces, in_range, t1, 7);
+        write::end(keyspaces, open, in_range, t2).expect("end");
+        assert!(in_range.0 >= boundary, "{in_range} must start at or after boundary {boundary}");
+
+        let all_apps = SegmentFilter {
+            from,
+            to,
+            app: None,
+            kinds: Kinds::ALL,
+        };
+        let gedit_only = SegmentFilter {
+            app: Some("gedit".to_owned()),
+            ..all_apps
+        };
+
+        let view = View::new(keyspaces, open);
+        let scan = view.scan_range(&all_apps).expect("scan_range");
+        assert!(!scan.segments.contains_key(&ended_before));
+        for key in [spanning_snap, spanning_end, open_before, spanning_other_app] {
+            assert!(
+                matches!(scan.segments.get(&key), Some(ScannedSegment::NeedsLookup)),
+                "expected NeedsLookup for {key}",
+            );
+        }
+        assert!(matches!(scan.segments.get(&in_range), Some(ScannedSegment::Complete(_))));
+
+        let listed = view.segments(&all_apps).expect("segments");
+        let listed_info: Vec<_> =
+            listed.iter().map(|s| (s.title.as_str(), s.snapshots, s.ended)).collect();
+        assert_eq!(listed_info, [
+            ("spanning-snap", 2, Some(t2)),
+            ("spanning-end", 1, Some(t2)),
+            ("open-before", 1, None),
+            ("spanning-other-app", 1, Some(t2)),
+            ("in-range", 1, Some(t2)),
+        ]);
+
+        let gedit_listed = view.segments(&gedit_only).expect("gedit segments");
+        let gedit_titles: Vec<_> = gedit_listed.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(gedit_titles, ["spanning-snap", "spanning-end", "open-before", "in-range"]);
+
+        let tally = view.tally(&all_apps).expect("tally");
+        let by_app: Vec<_> = tally
+            .apps
+            .iter()
+            .map(|a| (a.app.as_str(), a.totals.windows, a.totals.snapshots))
+            .collect();
+        assert_eq!(by_app, [("gedit", 4, 5), ("kate", 1, 1)]);
+
+        let activity = view.recent_activity(from, to, 128).expect("recent_activity");
+        let activity_titles: Vec<_> = activity.segments.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(activity_titles, [
+            "spanning-snap",
+            "spanning-end",
+            "open-before",
+            "spanning-other-app",
+            "in-range",
+        ]);
+
+        let selected = view.selected_by(&gedit_only).expect("selected_by");
+        drop(view);
+        assert_eq!(selected.segments, [spanning_snap, spanning_end, open_before, in_range]);
+        assert!(selected.orphans.is_empty());
+        assert!(selected.undecided.is_empty());
     }
 }

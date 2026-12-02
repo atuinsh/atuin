@@ -33,7 +33,7 @@ mod tests;
 
 use std::time::Duration;
 
-use active::{Active, Followed};
+use active::{Active, Decline, Followed};
 use background::{BackgroundWindows, Left};
 pub use config::{AppFilter, BackgroundReads, Config, Scope, Timing};
 use context::Context;
@@ -42,11 +42,11 @@ pub use record::{
     Background, Change, Content, ContentHash, Dialog, EncodedTree, HashMismatch, Notification,
     Record, Segment, SegmentId, Snapshot, SnapshotContent, Trigger, WindowId,
 };
-pub use scrubber::Redact;
+pub use scrubber::{REDACTION_BUDGET, Redact, Redacted};
 use tokio::time::Instant;
 use tracing::debug;
 
-use crate::backend::{Backend, Event, EventCount, Limits, Screen, WindowClass};
+use crate::backend::{Backend, Event, Limits, Screen, WindowClass};
 
 /// What [`Capture::stop`] does with an edit in the followed window that waits to be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +93,8 @@ pub struct Parts<B> {
     pub backend: B,
     /// The ids that the next capture over `backend` starts from.
     pub ids: NextIds,
+    /// The state of the screen as last reported by `backend`.
+    pub screen: Screen,
 }
 
 /// What [`Capture::into_stopped`] gives back: the parts for a new capture, and the
@@ -158,26 +160,32 @@ pub struct Capture<B: Backend> {
 impl<B: Backend> Capture<B> {
     /// Starts a capture whose ids start over.
     pub fn new(backend: B, config: Config) -> Self {
+        let screen = backend.screen();
         Self::resume(
             Parts {
                 backend,
                 ids: NextIds::default(),
+                screen,
             },
             config,
         )
     }
 
     /// Starts a capture over the backend of a stopped capture, which continues the stopped
-    /// capture's ids.
+    /// capture's ids and last known screen state.
     pub fn resume(parts: Parts<B>, config: Config) -> Self {
-        let Parts { backend, ids } = parts;
+        let Parts {
+            backend,
+            ids,
+            screen,
+        } = parts;
         Self {
             active: Active::new(config.timing, ids.segment),
             dialogs: Dialogs::new(),
             background: BackgroundWindows::new(config.background),
             ctx: Context::new(backend, config, ids.window),
             phase: Phase::Idle,
-            screen: Screen::Unlocked,
+            screen,
             announced: None,
         }
     }
@@ -213,6 +221,8 @@ impl<B: Backend> Capture<B> {
     /// Dropping the returned future can lose the window event that capture was handling, as
     /// with [`next`](Self::next).
     pub async fn next_output(&mut self) -> Option<Output> {
+        let mut sleep = std::pin::pin!(tokio::time::sleep_until(Instant::now()));
+        let mut armed: Option<Instant> = None;
         loop {
             if let Some(record) = self.ctx.records.pop_front() {
                 return Some(Output::Record(record));
@@ -224,17 +234,26 @@ impl<B: Backend> Capture<B> {
                 Phase::Stopped => return None,
                 Phase::Idle => {
                     self.phase = Phase::Running;
-                    self.follow_desktop().await;
+                    if self.screen == Screen::Unlocked {
+                        self.follow_desktop().await;
+                    }
                 }
                 Phase::Running => {
                     let schedule = self.schedule();
                     let wake = schedule.iter().flatten().map(|due| due.at).min();
+                    if wake != armed {
+                        if let Some(at) = wake {
+                            sleep.as_mut().reset(at);
+                        }
+                        armed = wake;
+                    }
                     tokio::select! {
                         event = self.ctx.backend.next() => match event {
                             Some(event) => self.handle(event).await,
                             None => self.stop(WaitingEdit::Read).await,
                         },
-                        () = sleep_until(wake) => {
+                        () = &mut sleep, if armed.is_some() => {
+                            armed = None;
                             if let Some(work) = first_due(schedule, Instant::now()) {
                                 self.perform(work).await;
                             }
@@ -264,7 +283,7 @@ impl<B: Backend> Capture<B> {
             due(self.active.missed_activation_due(), Work::MissedActivation),
             due(self.active.unclassified_due(), Work::Unclassified),
             due(self.active.snapshot_due(), Work::Snapshot),
-            due(self.background.next_due(&self.ctx.config.timing), Work::Background),
+            due(self.background.next_due(), Work::Background),
             due(self.background.sweep_due(), Work::Sweep),
         ]
     }
@@ -318,8 +337,8 @@ impl<B: Backend> Capture<B> {
         self.phase = Phase::Stopped;
     }
 
-    /// Gives the backend back with the next ids and the configuration, so that a new capture
-    /// can follow the backend with [`resume`](Self::resume).
+    /// Gives the backend back with the next ids, the screen state, and the configuration, so
+    /// that a new capture can follow the backend with [`resume`](Self::resume).
     pub fn into_stopped(self) -> Stopped<B> {
         Stopped {
             parts: Parts {
@@ -327,28 +346,11 @@ impl<B: Backend> Capture<B> {
                     window: self.ctx.windows.next(),
                     segment: self.active.next_segment(),
                 },
+                screen: self.screen,
                 backend: self.ctx.backend,
             },
             config: self.ctx.config,
         }
-    }
-
-    /// Takes the counts of the platform events received so far, by application name.
-    pub async fn take_event_counts(&mut self) -> Vec<EventCount<String>> {
-        let mut counts = Vec::new();
-        for count in self.ctx.backend.take_event_counts() {
-            let app = match self.ctx.app_name(&count.app).await {
-                Ok(name) => name.to_owned(),
-                Err(_) => format!("{:?}", count.app),
-            };
-            counts.push(EventCount {
-                app,
-                event: count.event,
-                detail: count.detail,
-                count: count.count,
-            });
-        }
-        counts
     }
 
     async fn handle(&mut self, event: Event<B>) {
@@ -370,16 +372,24 @@ impl<B: Backend> Capture<B> {
                 }
             }
             Event::FocusMoved { app } => {
-                if !self.active.follows_app(&app)
-                    && let Some(window) = self.ctx.backend.active_window_of(&app).await
-                {
+                if self.active.follows_app(&app) {
+                    return;
+                }
+                if !self.ctx.allows_app(&app).await {
+                    self.active.cancel_pending_activations();
+                    self.leave_for_unread_app().await;
+                    return;
+                }
+                if let Some(window) = self.ctx.backend.active_window_of(&app).await {
                     self.activate(window).await;
                 }
             }
             Event::ContentChanged { app, window, cause } => {
                 if self.active.concerns(&app, window.as_ref()) {
                     self.active.poke(cause.into());
-                } else if let Some(window) = window {
+                } else if let Some(window) = window
+                    && !self.active.is_pending_or_declined(&window)
+                {
                     self.background.note_change(&mut self.ctx, window, cause.into()).await;
                 }
             }
@@ -410,7 +420,9 @@ impl<B: Backend> Capture<B> {
         match screen {
             Screen::Locked => {
                 debug!("the screen locked, so capture pauses");
-                self.background.stop_sweep();
+                self.background.clear_pending();
+                self.dialogs.clear_pending();
+                self.active.clear_pending();
                 self.end_segment();
             }
             Screen::Unlocked => {
@@ -423,17 +435,19 @@ impl<B: Backend> Capture<B> {
     async fn activate(&mut self, window: B::Window) {
         let window = self.ctx.backend.top_level(window).await;
         if self.active.window() == Some(&window) {
+            self.active.clear_handover();
             return;
         }
-        if self.active.declines(&window) {
+        if self.active.check_declined(&window) == Decline::Rest {
             debug!("the window was not captured a moment ago");
             return;
         }
         let app = self.ctx.backend.app_of(&window);
+        let app_name = self.ctx.allowed_app_name(&app).await.map(str::to_owned);
         let settle = self.ctx.config.timing.dialog_settle;
         // Capture classifies only the windows that it may read, because a classification asks
         // the application, which may hang. `None` stands for a class that is unknown.
-        let class = if self.ctx.allows_app(&app).await {
+        let class = if app_name.is_some() {
             let class = match self.ctx.backend.window_class(&window).await {
                 Ok(class) => Some(class),
                 Err(error) => {
@@ -441,7 +455,9 @@ impl<B: Backend> Capture<B> {
                     None
                 }
             };
-            self.dialogs.expect_window(window.clone(), Announcement::Activated(class), settle);
+            if self.dialogs.expects_activated(&self.ctx.windows, &window, class) {
+                self.dialogs.expect_window(window.clone(), Announcement::Activated(class), settle);
+            }
             class
         } else {
             Some(WindowClass::Regular)
@@ -450,22 +466,26 @@ impl<B: Backend> Capture<B> {
             debug!("staying with the window that opened a popup");
             return;
         }
-        // Read an edit that waits before the segment ends, because the window may close and
-        // take the typed text with it.
-        if self.active.has_pending_edit() {
-            self.snapshot().await;
-        }
-        self.end_segment();
-        let Some(app_name) = self.ctx.allowed_app_name(&app).await.map(str::to_owned) else {
+        let Some(app_name) = app_name else {
+            self.leave_for_unread_app().await;
             return;
         };
+        self.read_pending_edit().await;
         // `Dialogs` hands out a notification window through the `expect_window` call above, so
         // capture doesn't follow the window. A window whose class is unknown may be a
         // notification window too.
         match class {
-            Some(WindowClass::Notification | WindowClass::NoticeWindow) => return,
-            Some(WindowClass::Regular | WindowClass::Popup | WindowClass::Dialog) => {}
+            Some(WindowClass::Notification | WindowClass::NoticeWindow) => {
+                self.end_segment();
+                return;
+            }
+            Some(WindowClass::Regular | WindowClass::Popup | WindowClass::Dialog) => {
+                self.end_segment();
+            }
             None => {
+                if self.active.window().is_some() {
+                    self.end_segment();
+                }
                 self.active.await_class(window, settle);
                 return;
             }
@@ -504,8 +524,7 @@ impl<B: Backend> Capture<B> {
         }
         // A popup of the current window takes the active state while it is open, and the
         // segment goes on.
-        let app = app.clone();
-        match self.ctx.backend.active_window_of(&app).await {
+        match self.ctx.backend.active_window_of(app).await {
             // A popup that opens or closes leaves the application without an active window for
             // a moment, so the application is asked again later. Waiting here would hold up
             // every other event, such as a dialog that appears.
@@ -517,10 +536,10 @@ impl<B: Backend> Capture<B> {
     /// Asks the application that lost its active window a moment ago for its active window again.
     async fn hand_over(&mut self) {
         self.active.clear_handover();
-        let Some(app) = self.active.app().cloned() else {
+        let Some(app) = self.active.app() else {
             return;
         };
-        let active = self.ctx.backend.active_window_of(&app).await;
+        let active = self.ctx.backend.active_window_of(app).await;
         self.conclude_deactivation(active).await;
     }
 
@@ -528,14 +547,21 @@ impl<B: Backend> Capture<B> {
     /// window left, or when the application's active window is another window that isn't a popup
     /// of the current window.
     async fn conclude_deactivation(&mut self, active: Option<B::Window>) {
-        let ended = match (active, self.active.window()) {
-            (Some(active), Some(current)) if active != *current => {
-                !matches!(self.ctx.backend.window_class(&active).await, Ok(WindowClass::Popup))
+        let active = match active {
+            Some(window) => Some(self.ctx.backend.top_level(window).await),
+            None => None,
+        };
+        let ended = match (active.as_ref(), self.active.window()) {
+            (Some(active), Some(current)) if active != current => {
+                !matches!(self.ctx.backend.window_class(active).await, Ok(WindowClass::Popup))
             }
             (Some(_), _) => false,
             (None, _) => true,
         };
         if ended {
+            if active.is_some() && self.active.has_pending_edit() {
+                self.snapshot().await;
+            }
             self.end_segment();
         }
     }
@@ -544,6 +570,20 @@ impl<B: Backend> Capture<B> {
         let limits = self.ctx.config.limits;
         let left = self.active.snapshot(&mut self.ctx, limits).await;
         self.keep_reading(left);
+    }
+
+    /// Ends the segment because focus moved to an application that capture doesn't read.
+    async fn leave_for_unread_app(&mut self) {
+        self.read_pending_edit().await;
+        self.end_segment();
+    }
+
+    /// Reads an edit that waits before the segment ends, because the window may close and take
+    /// the typed text with it.
+    async fn read_pending_edit(&mut self) {
+        if self.active.has_pending_edit() {
+            self.snapshot().await;
+        }
     }
 
     fn end_segment(&mut self) {
@@ -562,11 +602,4 @@ impl<B: Backend> Capture<B> {
 /// The first work of `schedule` that is due at `now`.
 fn first_due<const N: usize>(schedule: [Option<Due>; N], now: Instant) -> Option<Work> {
     schedule.into_iter().flatten().find(|due| due.at <= now).map(|due| due.work)
-}
-
-async fn sleep_until(due: Option<Instant>) {
-    match due {
-        Some(due) => tokio::time::sleep_until(due).await,
-        None => std::future::pending().await,
-    }
 }

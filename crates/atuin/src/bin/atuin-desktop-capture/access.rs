@@ -105,6 +105,7 @@ async fn wait_for_access() {
 pub enum Presence {
     Present(Desktop),
     Absent(NoDesktop),
+    Denied,
 }
 
 /// The reason that no desktop session could be reached.
@@ -118,7 +119,8 @@ impl fmt::Display for NoDesktop {
     }
 }
 
-/// Connects to the accessibility API for `purpose`, or reports that no desktop session is running.
+/// Connects to the accessibility API for `purpose`, or reports that no desktop session is running
+/// or that permission was denied.
 ///
 /// # Errors
 ///
@@ -127,6 +129,7 @@ pub async fn connect_if_present(purpose: Purpose) -> eyre::Result<Presence> {
     match Desktop::connect(purpose).await {
         Ok(backend) => Ok(Presence::Present(backend)),
         Err(error @ Error::Unavailable(_)) => Ok(Presence::Absent(NoDesktop(error))),
+        Err(Error::AccessDenied) => Ok(Presence::Denied),
         Err(error) => Err(error).wrap_err(CONNECTING),
     }
 }

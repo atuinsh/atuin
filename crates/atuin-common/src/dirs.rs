@@ -364,6 +364,17 @@ pub fn logs_dir() -> PathBuf {
     PathBuf::from(atuin_home()).joined("logs")
 }
 
+/// Get the desktop capture directory.
+///
+/// This is `$ATUIN_HOME/desktop-capture`.
+///
+/// # Errors
+///
+/// Fails when `ATUIN_HOME` is unset or invalid and the user's home directory cannot be determined.
+pub fn try_desktop_capture_dir() -> Result<PathBuf, HomeError> {
+    Ok(PathBuf::from(try_atuin_home()?).joined("desktop-capture"))
+}
+
 #[must_use]
 pub fn dotfiles_cache_dir() -> PathBuf {
     // atuin-dotfiles was removed before the switch to `atuin_home`. It always stored the dotfiles
@@ -464,6 +475,26 @@ mod tests {
         env.set("HOME", "/home/user");
         env.set("ATUIN_HOME", "profile");
         assert_eq!(atuin_home(), AtuinHome::Default("/home/user/.atuin".into()));
+    }
+
+    #[cfg(not(windows))]
+    #[rstest]
+    #[case::default_home(None, Some("/home/user"), Ok("/home/user/.atuin/desktop-capture"))]
+    #[case::atuin_home_set(Some("/profiles/work"), None, Ok("/profiles/work/desktop-capture"))]
+    #[case::missing_home(None, None, Err(HomeError))]
+    fn test_try_desktop_capture_dir(
+        env: MockEnv,
+        #[case] atuin_home_var: Option<&str>,
+        #[case] home_var: Option<&str>,
+        #[case] expected: Result<&str, HomeError>,
+    ) {
+        if let Some(val) = atuin_home_var {
+            env.set("ATUIN_HOME", val);
+        }
+        if let Some(val) = home_var {
+            env.set("HOME", val);
+        }
+        assert_eq!(try_desktop_capture_dir(), expected.map(PathBuf::from));
     }
 
     #[rstest]
@@ -767,8 +798,9 @@ mod tests {
         assert_eq!(homes.config_path(child, config_dir), base.joined(child));
     }
 
-    /// `ATUIN_THEME_DIR` is only a fallback for the default `~/.atuin`, when it has no themes; a
-    /// set `ATUIN_HOME` is used for themes whether or not it has any.
+    /// `ATUIN_THEME_DIR` is only a fallback for the default `~/.atuin`, when `~/.atuin` doesn't
+    /// contain any themes; a set `ATUIN_HOME` is used for themes regardless of whether it contains
+    /// any.
     #[rstest]
     fn atuin_theme_dir_is_used_only_without_atuin_home_or_its_themes(
         homes: Homes,

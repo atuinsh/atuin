@@ -67,7 +67,7 @@ follow the rules of [Reading strategy](reading.md#reading-strategy).
   - Qt doesn't return anything, and Firefox returns two entries.
   - Chromium lists what existed when the first client registered for events,
     plus what the page added through scripts afterwards. A page that loads
-    while a client is registered is missing: after a navigation, the cache held
+    when a client is registered is missing: after a navigation, the cache held
     239 of 12,244 elements.
   - An application without a registered client doesn't have a cache interface
     at all.
@@ -93,7 +93,7 @@ problems, and capture follows it in these ways:
   whichever document had the focus last, which can be a side panel. The Linux
   backend therefore reports the first URL that a person can visit, and asks the
   embedded document before the others.
-- **It waits while a document is busy.** A loading document carries the `BUSY`
+- **It waits when a document is busy.** A loading document carries the `BUSY`
   state, and Orca ignores its events until `object:state-changed:busy` clears.
   On Linux, a read reports a showing document that is still loading, and the
   snapshot waits, for 5 seconds at most. Firefox and Chromium both set the
@@ -106,10 +106,11 @@ problems, and capture follows it in these ways:
   element of a read, within the read's budget. To attribute events, the Linux
   backend pauses an application for 5 seconds after it fails to answer, and for
   a second after it takes more than 50 ms to place one element. A second slow
-  placement right after a pause counts as no answer. The application's events
-  don't carry a window when the application is paused. Finding out what kind of
-  application sent an event may take 250 ms, and an application that takes
-  longer counts as an ordinary one, without calls, for 2 seconds.
+  placement right after a pause counts as a failure to answer. The
+  application's events don't carry a window when the application is paused.
+  Finding out what kind of application sent an event may take 250 ms, and an
+  application that takes longer counts as an ordinary one, without calls, for 2
+  seconds.
 - **It distrusts cached state.** Orca clears the client-side cache in about
   thirty places before it relies on a state. That matches the `Cache.GetItems`
   findings above.
@@ -194,7 +195,7 @@ node limit, when it nests deeper than the depth limit, when the child counts
 and the listing disagree, when the read runs out of its time budget, or when
 only the visible part is wanted. The listings of one level of the walk run at
 once, so each one reserves its elements from what is left of the node limit,
-and the query asks for no more elements than that.
+and the query asks for at most that many elements.
 
 A read stops at half of the depth that the snapshot decoder accepts, because
 normalizing a table adds a level. An element whose role does not arrive is read
@@ -321,5 +322,5 @@ that knowledge. Each platform's `quirks` gives the formats of the titles that
 differ between the platforms. `src/platform/linux/quirks.rs` and
 `src/platform/macos/quirks.rs` list every adjustment. Some adjustments that one
 toolkit made necessary are safe for every application, and the backend applies
-them to every application. On Linux, such an adjustment has a **Scope** line
-that tells which applications it reaches, and why that is safe.
+them to every application. Both `quirks.rs` files use `**Scope:**` lines to
+state which applications an adjustment reaches and why that scope is safe.

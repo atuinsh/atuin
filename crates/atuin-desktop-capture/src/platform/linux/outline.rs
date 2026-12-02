@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use futures::future;
 
-use super::bus::{Bus, Object, STATE_SHOWING, has_state};
+use super::bus::{Bus, Object};
 use super::roles::Within;
 use crate::backend::{Completeness, Error, Role};
 use crate::layout::Frame;
@@ -92,7 +92,7 @@ async fn outline_element(
     let atspi = role.ok();
     let role = atspi.map_or(Role::Container, |role| within.role(role));
     let children = children.unwrap_or_default();
-    let showing = state.as_ref().is_ok_and(|state| has_state(state, STATE_SHOWING));
+    let showing = state.as_ref().is_ok_and(|state| state.is_showing());
     OutlinedElement {
         entry: OutlineEntry {
             depth,

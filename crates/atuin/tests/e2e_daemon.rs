@@ -201,9 +201,8 @@ async fn login_reports_the_session_to_a_running_daemon(
     ));
     daemon.start_foreground().await;
     wait_until("the first helper", || starts.exists());
-    let heard = || {
-        daemon.foreground.as_ref().unwrap().logs().contains("a desktop session may have started")
-    };
+    let heard =
+        || daemon.foreground.as_ref().unwrap().logs().contains("a desktop session was reported");
     assert!(!heard());
 
     output(daemon.env.atuin(login));
@@ -222,7 +221,7 @@ async fn login_reports_the_session_to_a_running_daemon(
 #[cfg(feature = "desktop-capture")]
 #[rstest]
 #[case::no_desktop("\"all\"", "Desktop capture: waiting for a desktop session to start")]
-#[case::no_apps("[]", "Desktop capture can't start: the `apps` setting")]
+#[case::no_apps("[]", "Desktop capture can't start because the `apps` setting")]
 #[tokio::test]
 async fn start_prints_its_outcome(mut daemon: Daemon, #[case] apps: &str, #[case] printed: &str) {
     use std::os::unix::fs::PermissionsExt as _;

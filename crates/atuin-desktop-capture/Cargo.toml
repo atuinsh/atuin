@@ -21,7 +21,6 @@ platform = [
     "dep:dispatch2",
     "dep:futures",
     "dep:libc",
-    "dep:memchr",
     "dep:objc2",
     "dep:objc2-app-kit",
     "dep:objc2-foundation",
@@ -55,7 +54,6 @@ tokio = { workspace = true, features = ["rt", "test-util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 futures = { workspace = true, optional = true }
-memchr = { workspace = true, optional = true }
 zbus = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

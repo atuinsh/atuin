@@ -108,7 +108,7 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
         return Ok(());
     }
 
-    match HookEvent::from_json_str(&input, harness.name())? {
+    match HookEvent::from_json_str(&input, harness)? {
         Some(HookEvent::Start {
             command,
             intent,
@@ -138,7 +138,8 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
         }) => {
             let exit = exit
                 .or_else(|| {
-                    let transcript = transcript.filter(|_| harness.name() == "codex")?;
+                    let transcript =
+                        transcript.filter(|_| matches!(harness, AnyHarness::Codex(_)))?;
                     codex::session::command_exit_code(&transcript, &tool_use_id)
                 })
                 .unwrap_or(0);
@@ -155,7 +156,7 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
             session_started(settings, author, session_id, &cwd).await;
         }
         // Grok Build runs Claude Code's hooks too, and Grok Build's handling of prompt output is
-        // undocumented, so only Claude Code itself gets the context.
+        // undocumented, so only the invoked harness itself receives prompt context.
         Some(HookEvent::PromptSubmitted { session_id }) if author == harness.name() => {
             add_prompt_context(harness, settings, &session_id).await;
         }
@@ -168,7 +169,10 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
 /// Writes recent desktop activity to stdout, for `harness` to add to the prompt. A hook that
 /// fails shows the user an error, so a failed write adds nothing, quietly.
 #[cfg(feature = "desktop-capture")]
-async fn add_prompt_context(harness: AnyHarness, settings: &Settings, session_id: &str) {
+async fn add_prompt_context(harness: AnyHarness, settings: &Arc<Settings>, session_id: &str) {
+    if !prompt_context::supports(harness) {
+        return;
+    }
     if let Some(summary) = prompt_context::recent_activity(settings, session_id).await
         && let Err(err) =
             prompt_context::write_context(harness, &summary, &mut std::io::stdout().lock())
@@ -180,7 +184,7 @@ async fn add_prompt_context(harness: AnyHarness, settings: &Settings, session_id
 /// Leaves the prompt as it is, because this build doesn't include desktop capture.
 #[cfg(not(feature = "desktop-capture"))]
 #[expect(clippy::unused_async, reason = "matches the desktop capture build")]
-async fn add_prompt_context(_harness: AnyHarness, _settings: &Settings, _session_id: &str) {}
+async fn add_prompt_context(_harness: AnyHarness, _settings: &Arc<Settings>, _session_id: &str) {}
 
 /// Tell the daemon that `author`'s session `id` started in `dir`. A daemon that doesn't hear of it
 /// only learns of the session at its first message, so this never fails the agent's start.
@@ -271,8 +275,9 @@ mod tests {
 
     #[rstest]
     fn prompt_submit_parses() {
+        let claude = AnyHarness::ClaudeCode(atuin_common::harnesstools::ccode::Ccode);
         assert_eq!(
-            HookEvent::from_json_str(PROMPT_SUBMIT, "claude-code").unwrap(),
+            HookEvent::from_json_str(PROMPT_SUBMIT, claude).unwrap(),
             Some(HookEvent::PromptSubmitted {
                 session_id: "4b3c9f6e-2a1d-4e8b-9c7f-0d5e6a7b8c9d".into()
             })

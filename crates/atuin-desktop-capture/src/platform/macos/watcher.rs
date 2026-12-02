@@ -1,24 +1,25 @@
 //! Watches the desktop from the main thread: the frontmost application, the applications that
 //! own windows, and the notification banners.
 
+use std::cell::{BorrowMutError, RefCell, RefMut};
 use std::ffi::c_void;
-use std::ptr::{self, NonNull};
-use std::sync::Arc;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
 use atuin_common::collections::ForgetfulMap;
 use atuin_common::os::macos::console::is_at_screen;
-use block2::RcBlock;
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::runloop::CFRunLoopTimerRef;
 use core_foundation::string::{CFString, CFStringRef};
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{
     NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey,
     NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
-    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceSessionDidBecomeActiveNotification,
-    NSWorkspaceSessionDidResignActiveNotification,
+    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidWakeNotification,
+    NSWorkspaceSessionDidBecomeActiveNotification, NSWorkspaceSessionDidResignActiveNotification,
+    NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSString,
@@ -26,16 +27,19 @@ use objc2_foundation::{
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
-use super::desktop::{BundleId, BundleIds, focused_window, screen_now};
+use super::banners::{BannerEvent, BannerWatcher};
+use super::desktop::{
+    BundleId, BundleIds, focused_window, frontmost_pid, is_window_element, screen_now,
+};
 use super::dialogs::DialogProbe;
-use super::element::{Element, Pid, str_of};
+use super::element::{AttributeNames, Element, Pid, str_of};
 use super::observer::{
     AxNotification, AxObserver, Delivery, ObserveRetry, ScanTimer, Subscription, observe,
 };
-use super::owners::{Fronts, Observing, Owners};
+use super::owners::{Fronts, Owners};
 use super::permission::{Prompt, is_trusted};
-use super::wakes::WakeLog;
-use super::{MacAx, Window, banners, ffi, main_thread, quirks};
+use super::wakes::{SecondWake, WakeLog};
+use super::{MacAx, Window, ffi, main_thread, quirks};
 use crate::backend::{Cause, Event, Screen};
 
 /// How often the watcher looks for applications that came to own a window. No notification
@@ -45,8 +49,8 @@ const OWNER_SCAN: Duration = Duration::from_secs(1);
 const EARLY_SCAN: Duration = Duration::from_millis(100);
 /// How many early scans follow one another at most, before the scans keep [`OWNER_SCAN`].
 const MAX_EARLY_SCANS: u32 = 10;
-/// How many elements that announced a change of content the watcher remembers the windows of.
-const REMEMBERED_WINDOWS: usize = 1_000;
+/// How many elements the watcher remembers windows or enclosing dialogs for between looks.
+const REMEMBERED_ELEMENTS: NonZeroUsize = NonZeroUsize::new(1_000).unwrap();
 
 /// The notifications that capture needs from the frontmost application.
 const NOTIFICATIONS: [AxNotification; 3] = [
@@ -55,14 +59,26 @@ const NOTIFICATIONS: [AxNotification; 3] = [
     AxNotification::TitleChanged,
 ];
 
+static WINDOW_OF_ATTRIBUTES: LazyLock<AttributeNames> =
+    LazyLock::new(|| AttributeNames::new(["AXWindow", "AXRole"]));
+
+/// The frontmost application and its focused window, published atomically by the watcher.
+#[derive(Default)]
+struct ActiveState {
+    front: Option<Pid>,
+    window: Option<Window>,
+}
+
 /// State that the watcher on the main thread shares with the backend.
 #[derive(Default)]
 pub struct Shared {
     /// Whether capture is running. The watcher reads the desktop only when capture is running.
     running: AtomicBool,
+    /// Whether the Mac is currently sleeping, between `WillSleep` and `DidWake`.
+    asleep: AtomicBool,
     wakes: WakeLog,
-    /// The focused window of the frontmost application, as of the watcher's last look.
-    active: Mutex<Option<Window>>,
+    /// The frontmost application and its focused window, as of the watcher's last look.
+    active: Mutex<ActiveState>,
     bundles: BundleIds,
 }
 
@@ -73,6 +89,23 @@ impl Shared {
 
     fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
+    }
+
+    /// Returns whether the screen is locked or the Mac is asleep.
+    pub fn screen_now(&self) -> Screen {
+        if self.asleep.load(Ordering::Acquire) {
+            Screen::Locked
+        } else {
+            screen_now()
+        }
+    }
+
+    fn enter_sleep(&self) {
+        self.asleep.store(true, Ordering::Release);
+    }
+
+    fn wake_from_sleep(&self) {
+        self.asleep.store(false, Ordering::Release);
     }
 
     /// Tells the watcher to stop reading the desktop, from its next callback on.
@@ -86,7 +119,12 @@ impl Shared {
     }
 
     /// Asks `app` to build its tree, and notes the first time that it was asked.
+    ///
+    /// Skips the AX requests once `app` has already completed both wakes.
     pub fn wake(&self, app: Pid) {
+        if self.wakes.both_wakes_done(app) {
+            return;
+        }
         self.ask(app);
         self.wakes.note_first(app);
     }
@@ -99,7 +137,7 @@ impl Shared {
     /// Asks `app` once more to build its tree, when [`quirks::WAKE_AGAIN`] has passed since
     /// the first request.
     pub fn wake_again_if_due(&self, app: Pid) {
-        if self.wakes.again_is_due(app) {
+        if self.wakes.take_second_wake(app) == SecondWake::Due {
             self.ask(app);
         }
     }
@@ -115,10 +153,19 @@ impl Shared {
         self.wakes.may_be_building(app)
     }
 
-    /// Returns the focused window of the frontmost application. Nothing is frontmost while the
-    /// screen is locked.
+    /// Returns the focused window of the frontmost application. Nothing is frontmost when the
+    /// screen is locked or asleep.
     pub fn active_window(&self) -> Option<Window> {
-        self.active.lock().clone()
+        self.active.lock().window.clone()
+    }
+
+    /// Returns the currently frontmost application as of the watcher's last look.
+    pub fn front_pid(&self) -> Option<Pid> {
+        self.active.lock().front
+    }
+
+    fn set_active(&self, front: Option<Pid>, window: Option<Window>) {
+        *self.active.lock() = ActiveState { front, window };
     }
 
     /// Forgets what is known about `app`, whose process exited. A new process can reuse its id.
@@ -128,7 +175,7 @@ impl Shared {
     }
 }
 
-/// The application that the watcher currently observes.
+/// The application that the watcher currently observes as frontmost.
 struct Front {
     pid: Pid,
     _observer: AxObserver,
@@ -137,8 +184,15 @@ struct Front {
 
 impl Front {
     /// Follows the focused window of the application, and returns the event when it changed.
+    ///
+    /// Compares the raw `AXFocusedWindow` element against `self.window` before querying `AXRole`
+    /// so steady-state scans avoid an extra AX call when focus has not moved.
     fn window_changed(&mut self) -> Option<Event<MacAx>> {
-        let window = focused_window(self.pid);
+        let raw = Element::application(self.pid).element("AXFocusedWindow");
+        if raw == self.window {
+            return None;
+        }
+        let window = raw.filter(is_window_element);
         if window == self.window {
             return None;
         }
@@ -191,7 +245,7 @@ impl Events {
 /// Paces the watcher's scans: once every [`OWNER_SCAN`], and sooner when the frontmost
 /// application isn't showing a window yet.
 struct ScanPacer {
-    timer: Option<ScanTimer>,
+    timer: ScanTimer,
     /// How many scans in a row came early.
     early_scans: u32,
 }
@@ -208,9 +262,7 @@ impl ScanPacer {
             return;
         }
         self.early_scans += 1;
-        if let Some(timer) = &self.timer {
-            timer.fire_in(EARLY_SCAN);
-        }
+        self.timer.fire_in(EARLY_SCAN);
     }
 
     const fn reset(&mut self) {
@@ -218,44 +270,78 @@ impl ScanPacer {
     }
 }
 
+/// Holds an optional main-thread-only value so `Arc<MainThreadCell<T>>` and
+/// `Weak<MainThreadCell<T>>` can cross threads safely.
+///
+/// Borrowing or dropping a populated value panics when called off the main thread. Dropping an
+/// empty cell is safe from any thread.
+struct MainThreadCell<T>(RefCell<Option<T>>);
+
+// SAFETY: `MainThreadCell` allows borrowing or dropping a populated `T` only on the main thread,
+// so a `T` never moves to or is accessed from another thread.
+unsafe impl<T> Send for MainThreadCell<T> {}
+// SAFETY: `MainThreadCell` allows borrowing the inner `RefCell` only on the main thread, so
+// concurrent access from multiple threads cannot happen.
+unsafe impl<T> Sync for MainThreadCell<T> {}
+
+impl<T> MainThreadCell<T> {
+    const fn new() -> Self {
+        Self(RefCell::new(None))
+    }
+
+    /// Attempts to mutably borrow the stored value on the main thread.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called off the main thread.
+    fn try_borrow_mut(&self) -> Result<RefMut<'_, Option<T>>, BorrowMutError> {
+        assert!(
+            main_thread::is_main_thread(),
+            "MainThreadCell must be accessed on the main thread"
+        );
+        self.0.try_borrow_mut()
+    }
+}
+
+impl<T> Drop for MainThreadCell<T> {
+    fn drop(&mut self) {
+        if self.0.get_mut().is_some() && !main_thread::is_main_thread() {
+            // Keep a main-thread-only value from running `Drop` on the wrong thread.
+            let _ = std::mem::ManuallyDrop::new(self.0.get_mut().take());
+            panic!("MainThreadCell holding a value must be dropped on the main thread");
+        }
+    }
+}
+
 pub struct Watcher {
     shared: Arc<Shared>,
     /// The watcher ends the events once this process loses the permission to use the AX API.
     events: Events,
-    /// Where the observers of the watcher deliver their notifications. `start` points the
-    /// context at this watcher.
+    /// Where the observers of the watcher deliver their notifications.
     delivery: Delivery,
     front: Option<Front>,
+    /// Backoff state for the frontmost-application observer, kept separate from [`Owners`].
+    front_retry: ObserveRetry,
     /// The state of the screen that the watcher last reported. `None` until the first look
-    /// after a start or a pause.
+    /// after a start, pause, or resume.
     screen: Option<Screen>,
     owners: Owners,
-    /// The applications that refused an observer, which the watcher backs off from.
-    retry: ObserveRetry,
-    subscriptions: Vec<Subscription>,
+    _subscriptions: Vec<Subscription>,
     scans: ScanPacer,
-    banners: Option<Banners>,
-    dialogs: DialogProbe,
-    /// The window of each element that announced a change of content. An element announces
-    /// many changes, and each lookup is an AX call on the main thread.
+    banners: BannerWatcher,
+    /// The window of each element that announced a change of content. Caching `Option<Element>`
+    /// avoids repeated AX lookups on elements that do not belong to a window.
     ///
-    /// An element can move into another window without a new window, such as a tab that the
-    /// user drags into an existing window. The map is emptied on each look, which runs at
-    /// least once every [`OWNER_SCAN`], and whenever an application's focused or main window
-    /// changes, as it does when a tab is dropped into a window.
-    windows_of: ForgetfulMap<Element, Element>,
-}
-
-/// The observer of Notification Center, which draws the notification banners.
-struct Banners {
-    app: Retained<NSRunningApplication>,
-    pid: Pid,
-    _observer: AxObserver,
-    seen: banners::Seen,
+    /// Emptied on every look and whenever windows are created or focus changes.
+    windows_of: ForgetfulMap<Element, Option<Element>>,
+    /// Memoized enclosing-dialog walks for `AXFocusedUIElementChanged`.
+    ///
+    /// Emptied on every look and whenever windows are created or focus changes.
+    enclosing_dialogs: ForgetfulMap<Element, Option<Element>>,
 }
 
 /// A watcher on the main thread, which stops when the handle is dropped.
-pub struct WatcherHandle(WatcherPtr);
+pub struct WatcherHandle(Arc<MainThreadCell<Watcher>>);
 
 impl WatcherHandle {
     /// Stops reading the desktop, and forgets what the watcher followed.
@@ -263,51 +349,53 @@ impl WatcherHandle {
     /// `shared` must already tell that capture is paused, so that the watcher doesn't read
     /// anything before the pause reaches the main thread.
     pub fn pause(&self) {
-        self.on_main_thread(Watcher::pause);
+        run_command(Arc::downgrade(&self.0), WatcherCommand::Pause);
     }
 
-    /// Looks at the desktop again. `shared` must already tell that capture is running.
+    /// Resets cached screen state and looks at the desktop again. `shared` must already tell
+    /// that capture is running.
     pub fn resume(&self) {
-        self.on_main_thread(|watcher| watcher.look(None));
-    }
-
-    /// Runs `work` with the watcher on the main thread.
-    fn on_main_thread(&self, work: impl FnOnce(&mut Watcher) + Send + 'static) {
-        let watcher = self.0;
-        main_thread::run(move || {
-            // SAFETY: the pointer came from `Watcher::spawn`, and the main queue runs this after
-            // `start`. The handle is live now, and dropping it queues `stop` after this.
-            work(unsafe { &mut *watcher.get() });
-        });
+        run_command(Arc::downgrade(&self.0), WatcherCommand::Resume);
     }
 }
 
 impl Drop for WatcherHandle {
     fn drop(&mut self) {
-        let watcher = self.0;
-        main_thread::run(move || {
-            // SAFETY: the pointer came from `Watcher::spawn`, the main queue runs this after
-            // `start`, and nothing uses the pointer after the handle is dropped.
-            unsafe { Watcher::stop(watcher.get()) };
-        });
+        let cell = Arc::clone(&self.0);
+        main_thread::run(move || Watcher::stop(cell));
     }
 }
 
-/// The pointer to a watcher, which only the main thread dereferences.
-#[derive(Clone, Copy)]
-struct WatcherPtr(*mut Watcher);
+/// A state-bearing command sent from [`WatcherHandle`] to the main thread.
+#[derive(Debug, Clone, Copy)]
+enum WatcherCommand {
+    Pause,
+    Resume,
+}
 
-// SAFETY: the pointer only travels to the main thread, where the watcher is used.
-unsafe impl Send for WatcherPtr {}
-// SAFETY: a shared pointer gives no access to the watcher.
-unsafe impl Sync for WatcherPtr {}
-
-impl WatcherPtr {
-    /// Returns the pointer. Closures that call this capture the whole `WatcherPtr`, which is
-    /// `Send`.
-    const fn get(self) -> *mut Watcher {
-        self.0
-    }
+/// Runs `command` with the live watcher on the main thread, re-enqueueing when the watcher is
+/// already mutably borrowed on the stack.
+fn run_command(weak: Weak<MainThreadCell<Watcher>>, command: WatcherCommand) {
+    main_thread::run(move || {
+        let Some(cell) = weak.upgrade() else {
+            return;
+        };
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            tracing::debug!(?command, "deferring watcher command while watcher is borrowed");
+            run_command(weak, command);
+            return;
+        };
+        let Some(watcher) = slot.as_mut() else {
+            return;
+        };
+        match command {
+            WatcherCommand::Pause => watcher.pause(),
+            WatcherCommand::Resume => {
+                watcher.screen = None;
+                watcher.look(None);
+            }
+        }
+    });
 }
 
 /// What made the watcher look at the desktop again.
@@ -317,120 +405,132 @@ enum LookCause {
     Activated,
     /// An application quit.
     Terminated,
+    /// The Mac is going to sleep.
+    WillSleep,
+    /// The Mac woke from sleep.
+    DidWake,
     /// An application launched, the screen locked or unlocked, or the session changed.
     Changed,
 }
 
+impl LookCause {
+    /// Whether this cause carries state changes that must be re-enqueued if the watcher is
+    /// already borrowed on the stack.
+    const fn defers_on_reentry(self) -> bool {
+        matches!(self, Self::Terminated | Self::WillSleep | Self::DidWake)
+    }
+}
+
 impl Watcher {
-    /// Creates the watcher of a connection and starts it on the main thread.
+    /// Creates the watcher slot and starts the watcher on the main thread.
     pub fn spawn(
         shared: Arc<Shared>,
         events: mpsc::UnboundedSender<Event<MacAx>>,
     ) -> WatcherHandle {
-        let watcher = Box::new(Self {
-            shared,
-            events: Events(Some(events)),
-            // SAFETY: no observer receives this delivery, because `start` replaces it before
-            // the first call to `observe`.
-            delivery: unsafe { Delivery::new(on_notification, ptr::null_mut()) },
-            front: None,
-            screen: None,
-            owners: Owners::default(),
-            retry: ObserveRetry::default(),
-            subscriptions: Vec::new(),
-            scans: ScanPacer {
-                timer: None,
-                early_scans: 0,
-            },
-            banners: None,
-            dialogs: DialogProbe::default(),
-            windows_of: ForgetfulMap::new(REMEMBERED_WINDOWS),
-        });
-        let watcher = WatcherPtr(Box::into_raw(watcher));
-        main_thread::run(move || {
-            // SAFETY: the pointer came from `Box::into_raw`, and only the main thread uses it
-            // until `stop` frees it, which the main queue runs after this.
-            unsafe { Self::start(watcher.get()) };
-        });
-        WatcherHandle(watcher)
+        let cell = Arc::new(MainThreadCell::new());
+        let start_cell = Arc::clone(&cell);
+        main_thread::run(move || Self::start(&start_cell, shared, events));
+        WatcherHandle(cell)
     }
 
-    /// Registers the observers of the watcher, and looks at the desktop for the first time.
-    ///
-    /// # Safety
-    ///
-    /// `raw` came from `Box::into_raw`, and this runs on the main thread.
-    unsafe fn start(raw: *mut Self) {
-        // SAFETY: as the caller guarantees.
-        let watcher = unsafe { &mut *raw };
-        // SAFETY: the main thread runs `on_notification`, and `stop` drops every observer, which
-        // the watcher owns, before it frees the watcher.
-        watcher.delivery = unsafe { Delivery::new(on_notification, raw.cast()) };
+    /// Constructs the watcher on the main thread, registers its observers, and performs the
+    /// initial desktop look.
+    fn start(
+        cell: &Arc<MainThreadCell<Self>>,
+        shared: Arc<Shared>,
+        events: mpsc::UnboundedSender<Event<MacAx>>,
+    ) {
+        let weak = Arc::downgrade(cell);
+        let raw = Arc::as_ptr(cell);
+
+        // SAFETY: the main thread runs `on_notification`, and `stop` drops every observer
+        // owned by the watcher before releasing `cell`.
+        let delivery = unsafe { Delivery::new(on_notification, raw.cast_mut().cast()) };
+
         let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
-        // SAFETY: the statics are valid constant strings for the lifetime of the process.
-        let workspace_names = unsafe {
-            [
-                (NSWorkspaceDidActivateApplicationNotification, LookCause::Activated),
-                (NSWorkspaceDidLaunchApplicationNotification, LookCause::Changed),
-                (NSWorkspaceDidTerminateApplicationNotification, LookCause::Terminated),
-                (NSWorkspaceSessionDidBecomeActiveNotification, LookCause::Changed),
-                (NSWorkspaceSessionDidResignActiveNotification, LookCause::Changed),
-            ]
-        };
+        let workspace_names = [
+            // SAFETY: each `NSWorkspace*Notification` static is valid for the life of the process.
+            (unsafe { NSWorkspaceDidActivateApplicationNotification }, LookCause::Activated),
+            // SAFETY: valid constant notification name static.
+            (unsafe { NSWorkspaceDidLaunchApplicationNotification }, LookCause::Changed),
+            // SAFETY: valid constant notification name static.
+            (unsafe { NSWorkspaceDidTerminateApplicationNotification }, LookCause::Terminated),
+            // SAFETY: valid constant notification name static.
+            (unsafe { NSWorkspaceSessionDidBecomeActiveNotification }, LookCause::Changed),
+            // SAFETY: valid constant notification name static.
+            (unsafe { NSWorkspaceSessionDidResignActiveNotification }, LookCause::Changed),
+            // SAFETY: valid constant notification name static.
+            (unsafe { NSWorkspaceWillSleepNotification }, LookCause::WillSleep),
+            // SAFETY: valid constant notification name static.
+            (unsafe { NSWorkspaceDidWakeNotification }, LookCause::DidWake),
+        ];
+        let mut subscriptions = Vec::with_capacity(workspace_names.len() + 2);
         for (name, cause) in workspace_names {
-            watcher.subscribe(&workspace, name, cause);
+            subscriptions.push(subscribe(
+                &workspace,
+                name,
+                cause,
+                Arc::clone(&shared),
+                Weak::clone(&weak),
+            ));
         }
         let distributed = Retained::into_super(NSDistributedNotificationCenter::defaultCenter());
         for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
-            watcher.subscribe(&distributed, &NSString::from_str(name), LookCause::Changed);
+            subscriptions.push(subscribe(
+                &distributed,
+                &NSString::from_str(name),
+                LookCause::Changed,
+                Arc::clone(&shared),
+                Weak::clone(&weak),
+            ));
         }
+
         // SAFETY: the timer runs on the main thread, and the watcher owns the timer, which
-        // `stop` invalidates before it frees the watcher.
-        let timer = unsafe { ScanTimer::start(OWNER_SCAN, on_scan_timer, raw.cast()) };
-        watcher.scans.timer = Some(timer);
-        watcher.look(None);
+        // `stop` invalidates before releasing `cell`.
+        let timer = unsafe { ScanTimer::start(OWNER_SCAN, on_scan_timer, raw.cast_mut().cast()) };
+
+        let watcher = Self {
+            shared,
+            events: Events(Some(events)),
+            delivery,
+            front: None,
+            front_retry: ObserveRetry::default(),
+            screen: None,
+            owners: Owners::default(),
+            _subscriptions: subscriptions,
+            scans: ScanPacer {
+                timer,
+                early_scans: 0,
+            },
+            banners: BannerWatcher::default(),
+            windows_of: ForgetfulMap::new(REMEMBERED_ELEMENTS),
+            enclosing_dialogs: ForgetfulMap::new(REMEMBERED_ELEMENTS),
+        };
+
+        let mut slot = cell.try_borrow_mut().expect("watcher cell is unborrowed during start");
+        slot.insert(watcher).look(None);
     }
 
-    /// Removes every observer of the watcher and frees it.
-    ///
-    /// # Safety
-    ///
-    /// `raw` came from [`spawn`](Self::spawn), and this runs on the main thread.
-    unsafe fn stop(raw: *mut Self) {
-        // SAFETY: as the caller guarantees. Dropping the watcher removes its observers, its
-        // subscriptions, and its timer, and nothing else uses it.
-        drop(unsafe { Box::from_raw(raw) });
+    /// Removes every observer of the watcher on the main thread, re-enqueueing when the watcher
+    /// is currently borrowed on the stack.
+    fn stop(cell: Arc<MainThreadCell<Self>>) {
+        let taken = cell.try_borrow_mut().map(|mut slot| slot.take());
+        let Ok(watcher) = taken else {
+            tracing::debug!("deferring watcher stop while watcher is borrowed");
+            main_thread::run(move || Self::stop(cell));
+            return;
+        };
+        // Drop the watcher before `cell` so every run-loop source and timer is invalidated while
+        // the cell address passed to C callbacks remains valid.
+        drop(watcher);
+        drop(cell);
     }
 
-    /// Calls [`look`](Self::look) whenever `center` posts `name`.
-    fn subscribe(
-        &mut self,
-        center: &Retained<NSNotificationCenter>,
-        name: &NSString,
-        cause: LookCause,
-    ) {
-        let raw = self.delivery.context().cast::<Self>();
-        let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
-            // SAFETY: both centers post on the main thread, where nothing else borrows the
-            // watcher, and `stop` removes the subscription before it frees the watcher.
-            let watcher = unsafe { &mut *raw };
-            // SAFETY: the notification is live for the duration of the call.
-            let app = || notified_app(unsafe { notification.as_ref() });
-            let activated = match cause {
-                LookCause::Activated => app(),
-                LookCause::Terminated => {
-                    if let Some(app) = app() {
-                        watcher.shared.forget(app);
-                    }
-                    None
-                }
-                LookCause::Changed => None,
-            };
-            watcher.look(activated);
-        });
-        // SAFETY: both centers post on the main thread, and the watcher owns the subscription.
-        let subscription = unsafe { Subscription::new(center, name, &block) };
-        self.subscriptions.push(subscription);
+    /// Forgets cached state for an application whose process terminated.
+    fn forget_terminated(&mut self, app: Pid) {
+        self.shared.forget(app);
+        self.front_retry.forget(app);
+        self.owners.forget(app);
     }
 
     /// Follows the applications that own windows, and starts observing the frontmost
@@ -455,34 +555,29 @@ impl Watcher {
             self.end();
             return;
         }
-        self.windows_of.clear();
-        // Nobody works in a locked session, so capture stays idle. The windows of a session
-        // remain readable while the session is off the console, and windows in every session
-        // read as empty while the session on the console is locked.
-        let screen = screen_now();
+        self.clear_element_caches();
+        // Nobody works in a locked or sleeping session, so capture stays idle.
+        let screen = self.shared.screen_now();
         self.report_screen(screen);
-        self.owners.scan(screen, &self.shared.bundles);
-        // Nothing is frontmost while the screen is locked.
+        // Nothing is frontmost when the screen is locked or asleep.
         let pid = match screen {
             Screen::Locked => None,
-            Screen::Unlocked => activated.or_else(|| {
-                let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
-                Some(Pid::new(app.processIdentifier()))
-            }),
+            Screen::Unlocked => activated.or_else(frontmost_pid),
         };
         let fronts = Fronts {
             now: pid,
             before: self.front.as_ref().map(|front| front.pid),
         };
-        let observing = Observing {
-            delivery: self.delivery,
-            retry: &mut self.retry,
-            bundles: &self.shared.bundles,
-        };
-        for &app in self.owners.follow(screen, fronts, observing) {
+        for &app in self.owners.follow(screen, fronts, self.delivery, &self.shared.bundles) {
+            self.front_retry.forget(app);
             self.events.send(Event::Joined { app });
         }
-        self.follow_banners();
+        self.front_retry
+            .retain(|&candidate| Some(candidate) == pid || self.owners.is_followed(candidate));
+        match screen {
+            Screen::Locked => self.banners.stop(),
+            Screen::Unlocked => self.banners.follow(self.delivery),
+        }
         self.follow_front(pid);
         self.publish_active();
         if self.front.as_ref().is_some_and(|front| front.window.is_none()) {
@@ -516,6 +611,9 @@ impl Watcher {
     /// Stops observing the applications, and forgets what the watcher followed. The next look
     /// starts over, as the first one does.
     fn pause(&mut self) {
+        if self.shared.is_running() {
+            return;
+        }
         self.screen = None;
         self.forget_followed();
         self.owners.start_over();
@@ -526,126 +624,108 @@ impl Watcher {
     /// no window is active.
     fn forget_followed(&mut self) {
         self.front = None;
-        self.banners = None;
-        self.windows_of.clear();
+        self.banners.stop();
+        self.clear_element_caches();
         self.publish_active();
     }
 
-    /// Stores the focused window of the frontmost application for
-    /// [`Shared::active_window`].
+    fn clear_element_caches(&mut self) {
+        self.windows_of.clear();
+        self.enclosing_dialogs.clear();
+    }
+
+    /// Stores the frontmost application and its focused window for [`Shared`].
     fn publish_active(&self) {
-        let active = self.front.as_ref().and_then(|front| {
-            let element = front.window.clone()?;
-            Some(Window::new(element, front.pid))
-        });
-        *self.shared.active.lock() = active;
+        let (front, window) = match &self.front {
+            Some(front) => (
+                Some(front.pid),
+                front.window.clone().map(|element| Window::new(element, front.pid)),
+            ),
+            None => (None, None),
+        };
+        self.shared.set_active(front, window);
     }
 
     fn follow_front(&mut self, pid: Option<Pid>) {
-        let now = Instant::now();
         if let Some(front) = &mut self.front
             && Some(front.pid) == pid
         {
-            // An application that refused an observer can hang, and each AX call then blocks
-            // for its timeout.
-            if self.retry.refused(front.pid) {
-                return;
-            }
             self.shared.wake_again_if_due(front.pid);
             // An application that activates while it launches doesn't have a window yet, and
             // may not announce the window when it comes. An application whose last window
             // closes may not announce that either.
-            if let Some(event) = front.window_changed() {
+            let event = front.window_changed();
+            if let Some(event) = event {
+                self.publish_active();
                 self.events.send(event);
             }
             return;
         }
         // Taking the old front drops its observer.
-        if let Some(old) = self.front.take()
-            && let Some(window) = old.window
-        {
-            self.events.send(Event::Deactivated {
-                window: Window::new(window, old.pid),
-            });
+        if let Some(old) = self.front.take() {
+            self.publish_active();
+            if let Some(window) = old.window {
+                self.events.send(Event::Deactivated {
+                    window: Window::new(window, old.pid),
+                });
+            }
         }
         let Some(pid) = pid else {
             return;
         };
-        if self.retry.backs_off(pid, now) {
+        if self.front_retry.backs_off(pid, Instant::now()) {
             return;
         }
         self.shared.forget_exited();
-        self.shared.wake(pid);
         let delivery = self.delivery;
         let Some(observer) =
-            self.retry.attempt(pid, now, || observe(pid, &NOTIFICATIONS, delivery))
+            self.front_retry.attempt(pid, || observe(pid, &NOTIFICATIONS, delivery))
         else {
             return;
         };
-        let observing = Observing {
-            delivery,
-            retry: &mut self.retry,
-            bundles: &self.shared.bundles,
-        };
-        self.owners.observe_front(pid, observing, now);
+        self.shared.wake(pid);
+        self.owners.observe_front(pid, delivery, &self.shared.bundles);
         let window = focused_window(pid);
-        if let Some(window) = &window {
-            self.events.send(Event::Activated {
-                window: Window::new(window.clone(), pid),
-            });
-        }
         self.front = Some(Front {
             pid,
             _observer: observer,
-            window,
+            window: window.clone(),
         });
+        self.publish_active();
+        if let Some(window) = window {
+            self.events.send(Event::Activated {
+                window: Window::new(window, pid),
+            });
+        }
         self.scans.reset();
     }
 
-    /// Observes Notification Center, and follows it when it restarts.
-    fn follow_banners(&mut self) {
-        if self.banners.as_ref().is_some_and(|banners| !banners.app.isTerminated()) {
-            return;
-        }
-        self.banners = None;
-        let id = NSString::from_str(banners::BUNDLE_ID);
-        let Some(app) =
-            NSRunningApplication::runningApplicationsWithBundleIdentifier(&id).firstObject()
-        else {
-            return;
-        };
-        let pid = Pid::new(app.processIdentifier());
-        if let Some(observer) = observe(pid, &banners::NOTIFICATIONS, self.delivery) {
-            self.banners = Some(Banners {
-                app,
-                pid,
-                _observer: observer,
-                seen: banners::Seen::default(),
-            });
-        }
-    }
-
     fn notified(&mut self, element: Element, notification: &str) {
-        // A notification that was queued before a pause can arrive after it.
-        if !self.shared.is_running() {
+        // A notification queued before a pause or screen lock can arrive afterward.
+        if !self.shared.is_running() || self.screen == Some(Screen::Locked) {
             return;
         }
-        if self.banners.as_ref().is_some_and(|banners| element.pid() == Some(banners.pid)) {
-            self.on_banner(&element);
-            return;
+        let pid = element.pid();
+        match self.banners.handle(&element, pid, &self.shared.bundles) {
+            BannerEvent::Notified(notice) => {
+                self.events.send(Event::Notified { notice });
+                return;
+            }
+            BannerEvent::Ignored => return,
+            BannerEvent::NotBanner => {}
         }
         let Some(notification) = AxNotification::parse(notification) else {
             return;
         };
         match notification {
-            AxNotification::FocusedUiElementChanged => self.on_focus_moved(element),
+            AxNotification::FocusedUiElementChanged => self.on_focus_moved(element, pid),
             AxNotification::WindowCreated | AxNotification::SheetCreated => {
-                let Some(pid) = element.pid() else {
+                let Some(pid) = pid else {
                     return;
                 };
                 // A new window can take elements from another one. For example, a tab that the
                 // user drags out of its window moves into a new window.
-                self.windows_of.clear();
+                self.clear_element_caches();
                 self.events.send(Event::Opened {
                     window: Window::new(element, pid),
                 });
@@ -653,7 +733,7 @@ impl Watcher {
             AxNotification::ValueChanged
             | AxNotification::LoadComplete
             | AxNotification::LayoutChanged => {
-                let Some(pid) = element.pid() else {
+                let Some(pid) = pid else {
                     return;
                 };
                 let cause = match notification {
@@ -661,7 +741,7 @@ impl Watcher {
                     AxNotification::LoadComplete => Cause::Loaded,
                     _ => Cause::Restructured,
                 };
-                let window = self.window_of(&element);
+                let window = self.window_of(element);
                 self.events.send(Event::ContentChanged {
                     app: pid,
                     window: window.map(|element| Window::new(element, pid)),
@@ -669,7 +749,7 @@ impl Watcher {
                 });
             }
             AxNotification::FocusedWindowChanged | AxNotification::MainWindowChanged => {
-                self.windows_of.clear();
+                self.clear_element_caches();
                 self.on_front(element, notification);
             }
             AxNotification::TitleChanged => self.on_front(element, notification),
@@ -677,37 +757,30 @@ impl Watcher {
     }
 
     /// Returns the window that holds `element`, or `element` itself when it is a window.
-    fn window_of(&mut self, element: &Element) -> Option<Element> {
-        if let Some(window) = self.windows_of.get(element) {
-            return Some(window.clone());
+    fn window_of(&mut self, element: Element) -> Option<Element> {
+        if let Some(window) = self.windows_of.get(&element) {
+            return window.clone();
         }
         // A window doesn't report an `AXWindow` of its own.
-        let window = element
-            .element("AXWindow")
-            .or_else(|| element.has("AXRole", "AXWindow").then(|| element.clone()))?;
-        self.windows_of.insert(element.clone(), window.clone());
-        Some(window)
-    }
-
-    /// Reads a banner that Notification Center changed.
-    fn on_banner(&mut self, element: &Element) {
-        let Some(banners) = &mut self.banners else {
-            return;
-        };
-        if let Some(notice) = banners.seen.read(element) {
-            self.events.send(Event::Notified { notice });
-        }
+        let values = element.attributes(&WINDOW_OF_ATTRIBUTES)?;
+        let window =
+            values.element(0).or_else(|| values.is(1, "AXWindow").then(|| element.clone()));
+        self.windows_of.insert(element, window.clone());
+        window
     }
 
     /// Announces the dialog group inside a window that took the focus.
     ///
     /// Safari and Firefox show a page's alert as a dialog group inside the window, and announce
     /// it only by moving the focus into it.
-    fn on_focus_moved(&self, element: Element) {
-        let Some(pid) = element.pid() else {
+    fn on_focus_moved(&mut self, element: Element, pid: Option<Pid>) {
+        let Some(pid) = pid else {
             return;
         };
-        if let Some(dialog) = self.dialogs.enclosing_dialog(element) {
+        if self.owners.refused(pid) {
+            return;
+        }
+        if let Some(dialog) = DialogProbe::enclosing_dialog(element, &mut self.enclosing_dialogs) {
             self.events.send(Event::Opened {
                 window: Window::new(dialog, pid),
             });
@@ -731,12 +804,95 @@ impl Watcher {
     }
 }
 
+/// Subscribes to `name` on `center`, invoking `Watcher::look` on the main operation queue.
+fn subscribe(
+    center: &Retained<NSNotificationCenter>,
+    name: &NSString,
+    cause: LookCause,
+    shared: Arc<Shared>,
+    weak: Weak<MainThreadCell<Watcher>>,
+) -> Subscription {
+    Subscription::new(center, name, move |notification: &NSNotification| {
+        let Some(cell) = weak.upgrade() else {
+            return;
+        };
+        // Update sleep state immediately without borrowing the watcher so `Shared::screen_now`
+        // reflects sleep and wake transitions even during a re-entrant callback.
+        match cause {
+            LookCause::WillSleep => shared.enter_sleep(),
+            LookCause::DidWake => shared.wake_from_sleep(),
+            LookCause::Activated | LookCause::Terminated | LookCause::Changed => {}
+        }
+        let app = match cause {
+            LookCause::Activated | LookCause::Terminated => notified_app(notification),
+            LookCause::WillSleep | LookCause::DidWake | LookCause::Changed => None,
+        };
+        apply_notification(&cell, cause, app);
+    })
+}
+
+/// Applies a workspace notification to the watcher, deferring state-bearing causes if the watcher
+/// is already mutably borrowed on the stack.
+fn apply_notification(cell: &Arc<MainThreadCell<Watcher>>, cause: LookCause, app: Option<Pid>) {
+    let Ok(mut slot) = cell.try_borrow_mut() else {
+        if cause.defers_on_reentry() {
+            tracing::debug!(?cause, "deferring workspace notification while watcher is borrowed");
+            let weak = Arc::downgrade(cell);
+            main_thread::run(move || {
+                if let Some(cell) = weak.upgrade() {
+                    apply_notification(&cell, cause, app);
+                }
+            });
+        } else {
+            tracing::debug!(?cause, "skipping re-entrant notification-center callback");
+        }
+        return;
+    };
+    let Some(watcher) = slot.as_mut() else {
+        return;
+    };
+    let activated = match cause {
+        LookCause::Activated => app,
+        LookCause::Terminated => {
+            if let Some(app) = app {
+                watcher.forget_terminated(app);
+            }
+            None
+        }
+        LookCause::WillSleep | LookCause::DidWake | LookCause::Changed => None,
+    };
+    watcher.look(activated);
+}
+
+/// Borrows the watcher from `raw` when it is live and not already mutably borrowed on the stack.
+///
+/// # Safety
+///
+/// `raw` must point to a live [`MainThreadCell`] on the main thread.
+unsafe fn with_watcher(raw: *const MainThreadCell<Watcher>, work: impl FnOnce(&mut Watcher)) {
+    // SAFETY: guaranteed by the caller; `try_borrow_mut` verifies main-thread execution.
+    let cell = unsafe { &*raw };
+    let Ok(mut slot) = cell.try_borrow_mut() else {
+        tracing::debug!("skipping re-entrant watcher callback");
+        return;
+    };
+    if let Some(watcher) = slot.as_mut() {
+        work(watcher);
+    }
+}
+
 extern "C" fn on_scan_timer(_timer: CFRunLoopTimerRef, info: *mut c_void) {
-    // SAFETY: `info` is the watcher pointer that `start` registered. The run loop calls this
-    // function on the main thread, where nothing else borrows the watcher, and the watcher
-    // invalidates the timer before it is freed.
-    let watcher = unsafe { &mut *info.cast::<Watcher>() };
-    watcher.look(None);
+    if info.is_null() {
+        return;
+    }
+    autoreleasepool(|_| {
+        // SAFETY: `info` is the `MainThreadCell<Watcher>` pointer that `start` registered. The run
+        // loop calls this on the main thread, and `stop` invalidates the timer before releasing
+        // the cell.
+        unsafe {
+            with_watcher(info.cast::<MainThreadCell<Watcher>>(), |watcher| watcher.look(None));
+        }
+    });
 }
 
 /// Returns the application that a workspace notification names, such as the application that
@@ -755,16 +911,90 @@ extern "C" fn on_notification(
     notification: CFStringRef,
     context: *mut c_void,
 ) {
-    // SAFETY: `context` is the watcher pointer of the watcher's delivery. The run loop calls
-    // this function on the main thread, where nothing else borrows the watcher, and the watcher
-    // removes its observers before it is freed.
-    let watcher = unsafe { &mut *context.cast::<Watcher>() };
-    // SAFETY: the element is live for the duration of the callback, and wrapping retains it.
-    let Some(element) = Element::from_value(unsafe { CFType::wrap_under_get_rule(element) }) else {
+    if element.is_null() || notification.is_null() || context.is_null() {
         return;
-    };
-    // SAFETY: the notification name is live for the duration of the callback, and wrapping
-    // retains it.
-    let notification = unsafe { CFString::wrap_under_get_rule(notification) };
-    watcher.notified(element, &str_of(&notification));
+    }
+    autoreleasepool(|_| {
+        // SAFETY: `element` is non-null and live for the duration of the callback, and wrapping
+        // retains it.
+        let Some(element) = Element::from_value(unsafe { CFType::wrap_under_get_rule(element) })
+        else {
+            return;
+        };
+        // SAFETY: `notification` is non-null and live for the duration of the callback, and
+        // wrapping retains it.
+        let notification = unsafe { CFString::wrap_under_get_rule(notification) };
+        let name = str_of(&notification);
+        // SAFETY: `context` is the `MainThreadCell<Watcher>` pointer of the watcher's delivery.
+        // The run loop calls this on the main thread, and `stop` drops every observer before
+        // releasing the cell.
+        unsafe {
+            with_watcher(context.cast::<MainThreadCell<Watcher>>(), |watcher| {
+                watcher.notified(element, &name);
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use rstest::rstest;
+
+    use super::*;
+
+    /// `Shared` publishes frontmost pid and active window together and treats sleep as locked.
+    #[rstest]
+    fn shared_tracks_active_front_and_sleep_state() {
+        let shared = Shared::default();
+        assert_eq!(shared.front_pid(), None);
+        assert_eq!(shared.active_window(), None);
+
+        let pid = Pid::new(42);
+        let window = Window::new(Element::application(pid), pid);
+        shared.set_active(Some(pid), Some(window.clone()));
+        assert_eq!(shared.front_pid(), Some(pid));
+        assert_eq!(shared.active_window(), Some(window));
+
+        shared.set_active(None, None);
+        assert_eq!(shared.front_pid(), None);
+        assert_eq!(shared.active_window(), None);
+
+        shared.enter_sleep();
+        assert_eq!(shared.screen_now(), Screen::Locked);
+        shared.wake_from_sleep();
+    }
+
+    /// `MainThreadCell` is `Send + Sync` even for `!Send` inner values, drops safely when empty on
+    /// another thread, and rejects off-main borrows.
+    #[rstest]
+    fn main_thread_cell_enforces_main_thread_access_and_empty_drop() {
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send_sync::<MainThreadCell<Rc<()>>>();
+        assert_send_sync::<Weak<MainThreadCell<Watcher>>>();
+
+        let cell = Arc::new(MainThreadCell::<Rc<()>>::new());
+        let borrow_cell = Arc::clone(&cell);
+        let borrowed = std::thread::spawn(move || {
+            let _ = borrow_cell.try_borrow_mut();
+        })
+        .join();
+        assert!(borrowed.is_err(), "borrowing off the main thread must panic");
+
+        std::thread::spawn(move || drop(cell))
+            .join()
+            .expect("dropping an empty MainThreadCell off the main thread must succeed");
+    }
+
+    #[rstest]
+    #[case::terminated(LookCause::Terminated, true)]
+    #[case::will_sleep(LookCause::WillSleep, true)]
+    #[case::did_wake(LookCause::DidWake, true)]
+    #[case::activated(LookCause::Activated, false)]
+    #[case::changed(LookCause::Changed, false)]
+    fn state_bearing_causes_defer_on_reentry(#[case] cause: LookCause, #[case] expected: bool) {
+        assert_eq!(cause.defers_on_reentry(), expected);
+    }
 }

@@ -106,6 +106,7 @@ pub fn push_desktop_string(out: &mut String, value: &str) {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use rstest::rstest;
 
     use super::*;
@@ -160,5 +161,111 @@ mod tests {
         let mut out = String::new();
         push_desktop_string(&mut out, "a\\b\nc");
         assert_eq!(out, "a\\\\b\\nc");
+    }
+
+    /// Unescapes a single desktop entry `Exec` argument encoded by [`push_desktop_exec_arg`].
+    fn unescape_desktop_exec_arg(encoded: &str) -> String {
+        let quoted = encoded.starts_with('"') && encoded.ends_with('"') && encoded.len() >= 2;
+        let inner = if quoted {
+            &encoded[1..encoded.len() - 1]
+        } else {
+            encoded
+        };
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if quoted && c == '\\' {
+                out.push(chars.next().expect("dangling escape"));
+            } else if c == '%' {
+                assert_eq!(chars.next(), Some('%'), "unescaped `%` in {encoded:?}");
+                out.push('%');
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Unescapes a desktop entry string encoded by [`push_desktop_string`].
+    fn unescape_desktop_string(encoded: &str) -> String {
+        let mut out = String::with_capacity(encoded.len());
+        let mut chars = encoded.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next().expect("dangling escape") {
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    other => panic!("unexpected escape \\{other}"),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    proptest! {
+        #[rstest]
+        fn sh_round_trips_through_posix_splitting_and_escapes_fish_specials(
+            word in "[a-zA-Z0-9 _\\-./:@,+=\\\\'\"$*?~!\n\té日]{0,40}",
+        ) {
+            let quoted = sh(&word);
+            prop_assert_eq!(shlex::split(&quoted), Some(vec![word.clone()]));
+
+            // Inside single quotes, neither `'` nor `\` may appear because fish treats both as
+            // special inside single quotes.
+            let mut in_single = false;
+            let mut chars = quoted.chars();
+            while let Some(c) = chars.next() {
+                if in_single {
+                    prop_assert_ne!(c, '\\');
+                    if c == '\'' {
+                        in_single = false;
+                    }
+                } else if c == '\'' {
+                    in_single = true;
+                } else if c == '\\' {
+                    prop_assert!(matches!(chars.next(), Some('\'' | '\\')));
+                }
+            }
+            prop_assert!(!in_single);
+        }
+
+        #[rstest]
+        fn nu_raw_string_never_closes_early(value in "[a-z#' \n\té]{0,40}") {
+            let mut out = String::new();
+            push_nu_raw(&mut out, &value);
+            let after_r = out.strip_prefix('r').expect("starts with r");
+            let hashes = after_r.len() - after_r.trim_start_matches('#').len();
+            prop_assert!(hashes >= 1);
+            let close = format!("'{}", "#".repeat(hashes));
+            let open = format!("r{}'", "#".repeat(hashes));
+            let inner = out
+                .strip_prefix(&open)
+                .and_then(|rest| rest.strip_suffix(&close))
+                .expect("wrapped in matching raw-string delimiters");
+            prop_assert_eq!(inner, value.as_str());
+            prop_assert!(!value.contains(&close));
+        }
+
+        #[rstest]
+        fn desktop_exec_arg_round_trips(
+            parts in prop::collection::vec("[a-zA-Z0-9 %\"`$\\\\ \t\n'=&;()]{0,12}", 1..4),
+        ) {
+            let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+            let mut out = String::new();
+            push_desktop_exec_arg(&mut out, &refs);
+            prop_assert_eq!(unescape_desktop_exec_arg(&out), parts.concat());
+        }
+
+        #[rstest]
+        fn desktop_string_round_trips(value in "[a-zA-Z0-9 \\\\\n\t\ré]{0,40}") {
+            let mut out = String::new();
+            push_desktop_string(&mut out, &value);
+            prop_assert!(!out.contains(['\n', '\t', '\r']));
+            prop_assert_eq!(unescape_desktop_string(&out), value);
+        }
     }
 }

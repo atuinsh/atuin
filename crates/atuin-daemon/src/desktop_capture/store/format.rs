@@ -3,23 +3,24 @@
 //! A daemon reads only the format that it writes, because it can't know what the records of a
 //! different format mean.
 
-use super::keyspaces::Keyspaces;
 use super::model::StoreError;
 
 /// The format that this daemon reads and writes.
 pub const FORMAT: u32 = 1;
 
-/// Notes [`FORMAT`] in a new database, and fails on a database of a different format.
-pub fn check(keyspaces: &Keyspaces) -> Result<(), StoreError> {
-    let format = keyspaces.read().format()?;
-    match format {
-        Some(FORMAT) => Ok(()),
+/// Whether a database already notes [`FORMAT`] or needs it written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatStatus {
+    Current,
+    Unmarked,
+}
+
+/// Validates the format read from a database's `meta` keyspace.
+pub const fn validate(found: Option<u32>) -> Result<FormatStatus, StoreError> {
+    match found {
+        Some(FORMAT) => Ok(FormatStatus::Current),
         Some(found) => Err(StoreError::UnknownFormat { found }),
-        None => {
-            let mut writer = keyspaces.write()?;
-            writer.set_format(FORMAT);
-            writer.commit()
-        }
+        None => Ok(FormatStatus::Unmarked),
     }
 }
 

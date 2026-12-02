@@ -18,10 +18,10 @@ use tokio::io::{AsyncWriteExt as _, DuplexStream};
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::records::{background, ended, notification, snapshot, started, window};
+use super::records::{background, dialog, ended, notification, snapshot, started, window};
 use crate::desktop_capture::Spawn;
 use crate::desktop_capture::signing::SigningError;
-use crate::desktop_capture::supervisor::HelperProcess;
+use crate::desktop_capture::supervisor::{HelperProcess, PrepareError};
 use crate::grpc::versioning::BUILD_STR;
 
 /// How a fake helper behaves.
@@ -76,6 +76,18 @@ pub enum Script {
     /// Serves, and reads one window in the background after the first `Configure`. It reports
     /// a locked screen 5 s later, and an unlocked screen 5 s after that.
     LocksScreen,
+    /// Connects and immediately reports `ScreenLocked`, staying locked when paused and resumed.
+    /// On `Resume`, waits briefly and sends `ScreenLocked` before `Resumed`.
+    StaysScreenLocked,
+    /// Connects and immediately reports `ScreenLocked`, then unlocks while paused.
+    /// On `Resume`, waits briefly and sends `ScreenUnlocked` before `Resumed`.
+    UnlocksWhilePaused,
+    /// Connects while unlocked, then locks while paused.
+    /// On `Resume`, sends `ScreenLocked` before `Resumed`.
+    LocksWhilePaused,
+    /// Starts an open segment on configure, and on `Shutdown` closes that segment while also
+    /// sending a new segment start, a dialog, and a notification before exiting.
+    BurstOnShutdown,
 }
 
 /// Hands out fake helpers that speak the protocol over in-memory pipes.
@@ -141,7 +153,7 @@ impl FakeSpawner {
 
 impl Spawn for FakeSpawner {
     /// Fails for [`Script::SigningFails`], which then gives way to the next script.
-    fn prepare(&self, program: PathBuf) -> BoxFuture<'_, Result<PathBuf, SigningError>> {
+    fn prepare(&self, program: PathBuf) -> BoxFuture<'_, Result<PathBuf, PrepareError>> {
         let mut scripts = self.scripts.lock();
         let fails = matches!(scripts.front(), Some(Script::SigningFails));
         if fails && scripts.len() > 1 {
@@ -149,7 +161,7 @@ impl Spawn for FakeSpawner {
         }
         drop(scripts);
         let prepared = if fails {
-            Err(SigningError::NoFingerprint)
+            Err(PrepareError::Signing(SigningError::NoFingerprint))
         } else {
             Ok(program)
         };
@@ -263,6 +275,10 @@ impl Script {
                 vec![background(1, "kate", "stale", at, window("stale"))]
             }
             Self::Hung => vec![started(1, "gedit", "notes", SystemTime::now())],
+            Self::BurstOnShutdown => vec![
+                started(1, "gedit", "open", SystemTime::now()),
+                snapshot(1, SystemTime::now(), window("before disable")),
+            ],
             _ => Vec::new(),
         }
     }
@@ -381,6 +397,9 @@ async fn fake_helper(script: Script, mut pipes: Pipes) -> ExitStatus {
                         pipes.send_status(status).await;
                     }
                 }
+                if matches!(script, Script::StaysScreenLocked | Script::UnlocksWhilePaused) {
+                    pipes.send_status(HelperStatus::ScreenLocked).await;
+                }
             }
             DaemonFrame::Configure { .. } => {}
             DaemonFrame::Pause => {
@@ -388,10 +407,37 @@ async fn fake_helper(script: Script, mut pipes: Pipes) -> ExitStatus {
                 pipes.send_status(HelperStatus::Paused).await;
             }
             DaemonFrame::Resume => {
+                match script {
+                    Script::StaysScreenLocked => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        pipes.send_status(HelperStatus::ScreenLocked).await;
+                    }
+                    Script::UnlocksWhilePaused => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        pipes.send_status(HelperStatus::ScreenUnlocked).await;
+                    }
+                    Script::LocksWhilePaused => {
+                        pipes.send_status(HelperStatus::ScreenLocked).await;
+                    }
+                    _ => {}
+                }
                 pipes.send_records(script.on_resume(&mut reads)).await;
                 pipes.send_status(HelperStatus::Resumed).await;
             }
-            DaemonFrame::Shutdown if script.obeys_shutdown() => return exit_status(0),
+            DaemonFrame::Shutdown if script.obeys_shutdown() => {
+                if matches!(script, Script::BurstOnShutdown) {
+                    let now = SystemTime::now();
+                    pipes
+                        .send_records([
+                            ended(1, now),
+                            started(2, "kate", "new-after-disable", now),
+                            dialog("kate", "dialog-after-disable", now, window("secret")),
+                            notification("notif-after-disable", now),
+                        ])
+                        .await;
+                }
+                return exit_status(0);
+            }
             DaemonFrame::Shutdown => continue,
             DaemonFrame::Ping => unreachable!("pings are answered above"),
         }

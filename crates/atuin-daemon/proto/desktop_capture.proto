@@ -45,7 +45,7 @@ message Segment {
   string title = 4;
   optional string url = 5;
   int64 started_ms = 6;
-  // Absent while the segment is open.
+  // Absent when the segment is open.
   optional int64 ended_ms = 7;
   // How many snapshots of the window the segment holds.
   uint32 snapshots = 8;
@@ -54,8 +54,8 @@ message Segment {
 // A dialog with its message.
 message Dialog {
   Segment segment = 1;
-  // The text of the dialog's latest snapshot, cut short when it is long. Empty when the daemon
-  // could not read the snapshot.
+  // The text of the dialog's latest snapshot, cut short when the text is long. Empty when the
+  // daemon could not read the snapshot.
   string text = 2;
 }
 
@@ -79,9 +79,9 @@ message StopRequest {}
 message StopReply {}
 
 message StartRequest {
-  // How long the reply waits for the outcome of the helper that the start runs, in milliseconds:
-  // until the helper starts capturing, or until the helper ends, as when it finds no desktop
-  // session. The daemon waits at most 30 s. 0 replies at once.
+  // How long the reply waits for the started helper's outcome, in milliseconds. The reply waits
+  // until the helper starts capturing or ends, such as when the helper doesn't find a desktop
+  // session. The daemon waits at most 30 s, and 0 replies at once.
   uint32 outcome_wait_ms = 1;
 }
 
@@ -105,11 +105,11 @@ message RecentActivityReply {
 }
 
 message ListSegmentsRequest {
+  // Only the segments that overlap the range from `from_ms` to `to_ms`.
   int64 from_ms = 1;
-  // 0 means now.
-  int64 to_ms = 2;
-  // Only the segments of this application, compared without regard to case, as
-  // `str::to_lowercase` folds it.
+  // Absent means now.
+  optional int64 to_ms = 2;
+  // Only the segments of this application, compared case-insensitively with `str::to_lowercase`.
   optional string app = 3;
   // Only the segments of these kinds. Empty means every kind.
   repeated SegmentKind kinds = 4;
@@ -159,7 +159,8 @@ message ReadSegmentReply {
 }
 
 message ListSnapshotsRequest {
-  // The id of a segment, or of one of its snapshots, which lists the snapshots of its segment.
+  // The id of a segment or of one of its snapshots. A snapshot's id lists the snapshots of that
+  // snapshot's segment.
   string id = 1;
 }
 
@@ -169,8 +170,8 @@ message Snapshot {
   string record_id = 1;
   // When capture took the snapshot.
   int64 at_ms = 2;
-  // What led capture to read the window, such as `activated` or `edited`. Empty for a dialog or
-  // a notification, which capture reads as it appears.
+  // What led capture to read the window. For example, `activated` or `edited`. Empty for a dialog
+  // or a notification, which capture reads when the dialog or notification appears.
   string trigger = 3;
   // How many elements the read stored.
   uint64 nodes = 4;
@@ -185,7 +186,8 @@ message ListSnapshotsReply {
 }
 
 message ReadSnapshotsRequest {
-  // The id of a segment, or of one of its snapshots, which reads from its segment.
+  // The id of a segment or of one of its snapshots. A snapshot's id reads from that snapshot's
+  // segment.
   string id = 1;
   // The records of the snapshots to read, as a listing of the segment's snapshots names them.
   // A request that names more than 256 records is refused.
@@ -221,15 +223,14 @@ message SearchRequest {
   string query = 1;
   // The most hits to return. 0 means 20, and more than 100 means 100.
   uint32 limit = 2;
-  // Only the segments of this application, compared without regard to case, as
-  // `str::to_lowercase` folds it.
+  // Only the segments of this application, compared case-insensitively with `str::to_lowercase`.
   optional string app = 3;
   // Only the segments of these kinds. Empty means every kind.
   repeated SegmentKind kinds = 4;
   // Only the segments that overlap the range from `from_ms` to `to_ms`.
   int64 from_ms = 5;
-  // 0 means now.
-  int64 to_ms = 6;
+  // Absent means now.
+  optional int64 to_ms = 6;
 }
 
 // The best matching snapshot of one segment.
@@ -238,9 +239,9 @@ message SearchHit {
   string segment = 1;
   string app = 2;
   string title = 3;
-  // About 200 characters of the snapshot's text, around the earliest word of the query that the
-  // text holds, ignoring case. When the text holds none of the query's words, the snippet is the
-  // start of the text.
+  // About 200 characters of the snapshot's text, around the earliest query word that appears in
+  // the text, ignoring case. When the text doesn't hold any query word, the snippet is the start
+  // of the text.
   string snippet = 4;
   // The record of the snapshot, for a read with `which` RECORD. When several snapshots of the
   // segment held the same text, the record is the latest of them.
@@ -258,11 +259,10 @@ message SearchReply {
 // The segments that a deletion selects by application and time. A filter sets at least one of
 // its fields, and a deletion of everything uses `DeleteEverything`.
 message DeleteFilter {
-  // Only the segments of this application, compared without regard to case, as
-  // `str::to_lowercase` folds it.
+  // Only the segments of this application, compared case-insensitively with `str::to_lowercase`.
   optional string app = 1;
-  // The segments that overlap the range from `from_ms` to `to_ms`. 0 means the start of time.
-  int64 from_ms = 2;
+  // The segments that overlap the range from `from_ms` to `to_ms`. Absent means the start of time.
+  optional int64 from_ms = 2;
   // Absent selects everything up to the moment of the deletion.
   optional int64 to_ms = 3;
 }
@@ -274,7 +274,8 @@ message DeleteRequest {
   // A request without a selection is refused.
   oneof selection {
     DeleteFilter filter = 1;
-    // The id of a segment or of one of its records, which deletes that segment.
+    // The id of a segment or of one of its records. A record's id deletes the segment that holds
+    // the record.
     string id = 2;
     DeleteEverything everything = 3;
   }
@@ -300,24 +301,24 @@ message DeleteReply {
 }
 
 message TallySegmentsRequest {
+  // Only the segments that overlap the range from `from_ms` to `to_ms`.
   int64 from_ms = 1;
-  // 0 means now.
-  int64 to_ms = 2;
-  // Only the segments of this application, compared without regard to case, as
-  // `str::to_lowercase` folds it.
+  // Absent means now.
+  optional int64 to_ms = 2;
+  // Only the segments of this application, compared case-insensitively with `str::to_lowercase`.
   optional string app = 3;
 }
 
 // The totals of one application's segments in a tally.
 message AppTally {
   string app = 1;
-  // The segments other than notifications.
+  // The active, dialog, and background segments.
   uint64 windows = 2;
   uint64 notifications = 3;
-  // The snapshots of the segments other than notifications.
+  // The snapshots of active, dialog, and background segments.
   uint64 snapshots = 4;
-  // How long the segments other than notifications lasted, together. A segment that is still
-  // open lasts until the end of the range.
+  // Combined duration of active, dialog, and background segments. An open segment lasts until
+  // the end of the range.
   int64 duration_ms = 5;
 }
 
@@ -358,6 +359,6 @@ service DesktopCapture {
   rpc Delete(DeleteRequest) returns (DeleteReply);
   // Answers which segment an id names: the id of the segment or of one of its records.
   rpc Lookup(LookupRequest) returns (LookupReply);
-  // Counts the segments that overlap a range, per application, without sending the segments.
+  // Counts the segments that overlap a range, grouped by application.
   rpc TallySegments(TallySegmentsRequest) returns (TallySegmentsReply);
 }

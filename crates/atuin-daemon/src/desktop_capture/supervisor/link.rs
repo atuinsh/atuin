@@ -20,7 +20,6 @@ pub struct LinkState {
     progress: Progress,
     /// `None` until the helper is sent `Configure`.
     configured: Option<Told>,
-    connected_at: Option<Instant>,
 }
 
 /// How far the helper has come in the link.
@@ -29,7 +28,10 @@ enum Progress {
     AwaitingHello,
     /// The helper said hello, and has not reported a status yet.
     AwaitingStatus,
-    Connected,
+    /// The helper connected at `since`.
+    Connected {
+        since: Instant,
+    },
     NeedsPermission,
 }
 
@@ -68,7 +70,6 @@ impl LinkState {
         Self {
             progress: Progress::AwaitingHello,
             configured: None,
-            connected_at: None,
         }
     }
 
@@ -78,8 +79,8 @@ impl LinkState {
 
     /// Whether the helper reported how its start went: it connected, or it lacks the
     /// permission.
-    pub fn has_outcome(&self) -> bool {
-        matches!(self.progress, Progress::Connected | Progress::NeedsPermission)
+    pub const fn has_outcome(&self) -> bool {
+        matches!(self.progress, Progress::Connected { .. } | Progress::NeedsPermission)
     }
 
     pub fn needs_permission(&self) -> bool {
@@ -88,7 +89,10 @@ impl LinkState {
 
     /// When the helper connected. `None` until it does.
     pub const fn connected_at(&self) -> Option<Instant> {
-        self.connected_at
+        match self.progress {
+            Progress::Connected { since } => Some(since),
+            Progress::AwaitingHello | Progress::AwaitingStatus | Progress::NeedsPermission => None,
+        }
     }
 
     /// Notes that the helper said hello and was sent `Configure` in the mode of `requested`.
@@ -102,9 +106,14 @@ impl LinkState {
         });
     }
 
+    /// Records that the helper connected, preserving the initial connection time on duplicate
+    /// `Connected` notifications.
     pub fn connected(&mut self) {
-        self.progress = Progress::Connected;
-        self.connected_at = Some(Instant::now());
+        if !matches!(self.progress, Progress::Connected { .. }) {
+            self.progress = Progress::Connected {
+                since: Instant::now(),
+            };
+        }
     }
 
     pub fn lacks_permission(&mut self) {
@@ -140,21 +149,17 @@ impl LinkState {
         })
     }
 
-    /// Acts on the time in [`Self::liveness_due`]. After [`LivenessCheck::Ping`], the state
-    /// awaits the answer.
-    pub fn check_liveness(&mut self) -> LivenessCheck {
-        let Some(configured) = &mut self.configured else {
-            // `liveness_due` returns `None` for an unconfigured helper, so the supervisor doesn't
-            // call this method for that helper. A ping is still harmless.
-            return LivenessCheck::Ping;
-        };
+    /// Acts on the time in [`Self::liveness_due`]. Returns `None` before the helper is
+    /// configured. After [`LivenessCheck::Ping`], the state awaits the answer.
+    pub fn check_liveness(&mut self) -> Option<LivenessCheck> {
+        let configured = self.configured.as_mut()?;
         if let Liveness::Awaiting { .. } = configured.liveness {
-            return LivenessCheck::Unanswered;
+            return Some(LivenessCheck::Unanswered);
         }
         configured.liveness = Liveness::Awaiting {
             sent: Instant::now(),
         };
-        LivenessCheck::Ping
+        Some(LivenessCheck::Ping)
     }
 
     /// Takes the helper's answer to a ping. Returns `Err` when no ping awaits an answer.
@@ -238,6 +243,20 @@ mod tests {
     }
 
     #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn duplicate_connected_preserves_initial_timestamp() {
+        let mut link = LinkState::new();
+        link.configured(Requested::Running);
+        link.connected();
+        let first = link.connected_at().expect("connected");
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        link.connected();
+
+        assert_eq!(link.connected_at(), Some(first));
+    }
+
+    #[rstest]
     #[case::unconfigured(None, &[Requested::Stopped, Requested::Running], &[None, None])]
     #[case::already_running(Some(Requested::Running), &[Requested::Running], &[None])]
     #[case::configured_stopped(Some(Requested::Stopped), &[Requested::Stopped], &[None])]
@@ -288,6 +307,7 @@ mod tests {
     async fn liveness_pings_and_gives_up(#[case] steps: &[Step]) {
         let mut link = LinkState::new();
         assert_eq!(link.liveness_due(), None);
+        assert_eq!(link.check_liveness(), None);
         link.configured(Requested::Running);
         assert_eq!(link.liveness_due(), Some(Instant::now() + PING_INTERVAL));
 
@@ -295,7 +315,7 @@ mod tests {
             match step {
                 Step::Check(expected) => {
                     tokio::time::advance(PING_INTERVAL).await;
-                    assert_eq!(link.check_liveness(), expected, "{step:?}");
+                    assert_eq!(link.check_liveness(), Some(expected), "{step:?}");
                 }
                 Step::Pong(expected) => assert_eq!(link.pong(), expected, "{step:?}"),
             }
@@ -309,7 +329,7 @@ mod tests {
         let mut link = LinkState::new();
         link.configured(Requested::Running);
         let sent = Instant::now();
-        assert_eq!(link.check_liveness(), LivenessCheck::Ping);
+        assert_eq!(link.check_liveness(), Some(LivenessCheck::Ping));
         assert_eq!(link.liveness_due(), Some(sent + PONG_TIMEOUT));
 
         tokio::time::advance(Duration::from_secs(5)).await;

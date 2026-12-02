@@ -84,17 +84,19 @@ impl ExternalManager {
     }
 
     /// The refusal for the launchd job `label`, with the command that restarts it.
-    fn launchd_job_refusal(label: &str) -> String {
-        match atuin_common::homebrew::service_formula(label) {
-            Some(formula) => format!(
+    fn launchd_job_refusal(label: &str) -> impl std::fmt::Display + '_ {
+        std::fmt::from_fn(move |f| match atuin_common::homebrew::service_formula(label) {
+            Some(formula) => write!(
+                f,
                 "the daemon is managed by `brew services`; use `brew services restart {formula}` \
                  to restart it, or `brew services stop {formula}` to let Atuin manage it"
             ),
-            None => format!(
+            None => write!(
+                f,
                 "the daemon is run by the launchd job `{label}`; use `launchctl kickstart -k \
                  gui/$(id -u)/{label}` to restart it"
             ),
-        }
+        })
     }
 }
 

@@ -6,7 +6,7 @@ use tracing::debug;
 
 use super::context::Context;
 use super::record::{Content, EncodedTree, Notification, Record};
-use super::scrubber::Found;
+use super::scrubber::{CleanedNotification, Found};
 use crate::backend::{
     AppIdentity, Backend, Completeness, Node, Notice, ProcessApp, ReadStats, Role,
 };
@@ -58,8 +58,8 @@ impl Content {
 /// Hands out `notice`, unless its application is filtered.
 ///
 /// A notice that doesn't name its application takes the name of the application that runs
-/// as its process. A notice whose application stays unknown is handed out only when the
-/// filter allows every application.
+/// as its process, or else its app id. A notice whose application stays unknown is handed out
+/// only when the filter allows every application.
 pub async fn notify<B: Backend>(ctx: &mut Context<B>, notice: Notice) {
     let Notice {
         app,
@@ -71,10 +71,11 @@ pub async fn notify<B: Backend>(ctx: &mut Context<B>, notice: Notice) {
     let Some(app) = kept_name(ctx, Declared { app, app_id }, pid).await else {
         return;
     };
-    let content = ctx.scrubber.clean(Found::of_notice(body)).into_content();
+    let CleanedNotification { title, content } =
+        ctx.scrubber.clean_notification(title, Found::of_notice(body));
     ctx.records.push_back(Record::Notification(Notification {
         app,
-        title: ctx.scrubber.title(title),
+        title,
         at: SystemTime::now(),
         content,
     }));
@@ -84,9 +85,8 @@ pub async fn notify<B: Backend>(ctx: &mut Context<B>, notice: Notice) {
 struct Declared {
     /// The name of the application, which is empty when the notice doesn't name one.
     app: String,
-    /// The app id that the notice names besides `app`, which is empty when the notice doesn't
-    /// name one.
-    app_id: String,
+    /// The platform app id that the notice names besides `app`, if any.
+    app_id: Option<String>,
 }
 
 /// The name of the application under which capture keeps a notice, or `None` when the filter
@@ -100,12 +100,13 @@ async fn kept_name<B: Backend>(
     pid: Option<u32>,
 ) -> Option<String> {
     let Declared { app, app_id } = declared;
-    if !app.is_empty() {
-        if !allows_declared(ctx, &app, &app_id).await {
-            debug!(app, app_id, "ignoring a notification of a filtered application");
+    let app_id = app_id.filter(|id| !id.is_empty());
+    if !app.is_empty() || app_id.is_some() {
+        if !allows_declared(ctx, &app, app_id.as_deref()).await {
+            debug!(app, ?app_id, "ignoring a notification of a filtered application");
             return None;
         }
-        // The sender chooses the name that a notification declares, so the process behind the
+        // The sender chooses what a notification declares, so the process behind the
         // notification is checked too.
         if let Some(pid) = pid
             && !ctx.allows_sender(pid).await
@@ -113,7 +114,9 @@ async fn kept_name<B: Backend>(
             debug!(app, pid, "ignoring a notification from a filtered application");
             return None;
         }
-        return Some(ctx.scrubber.app_name(app));
+        if !app.is_empty() {
+            return Some(ctx.scrubber.app_name(app));
+        }
     }
     if let Some(pid) = pid
         && let ProcessApp::App(sender) = ctx.app_of_sender(pid).await
@@ -124,6 +127,9 @@ async fn kept_name<B: Backend>(
         }
         return name;
     }
+    if let Some(app_id) = app_id {
+        return Some(ctx.scrubber.app_name(app_id));
+    }
     if !ctx.config.filter.allows_every_app() {
         debug!("ignoring a notification of an unknown application");
         return None;
@@ -131,20 +137,27 @@ async fn kept_name<B: Backend>(
     Some(app)
 }
 
-/// Whether capture may keep a notice that declares the application name `app` and the app id
-/// `app_id`.
+/// Whether capture may keep a notice that declares the application name `app` and the optional
+/// platform identifier `app_id`.
 ///
-/// The app id, and a name that reads as an app id, stand for the names in the application's
-/// desktop entry and for the running applications of the id. For example, a Flatpak
-/// application's notifications reach GNOME Shell under the application's id, such as
+/// `app_id`, and an `app` that looks like a reverse-DNS application id, stand for the names that
+/// [`Backend::identify_app_id`] finds and for the running applications of the id. For example, a
+/// Flatpak application's notifications reach GNOME Shell under the application's id, such as
 /// `org.gnome.Fractal`, and users exclude the application by its name. The notice passes only
 /// when capture may read an application that goes by every one of these names.
-async fn allows_declared<B: Backend>(ctx: &mut Context<B>, app: &str, app_id: &str) -> bool {
+async fn allows_declared<B: Backend>(
+    ctx: &mut Context<B>,
+    app: &str,
+    app_id: Option<&str>,
+) -> bool {
     let mut names = Vec::new();
-    let other_id = (app != app_id).then_some(app);
-    for id in std::iter::once(app_id).chain(other_id).filter(|id| reads_as_app_id(id)) {
-        let AppIdentity { entry_names, apps } = ctx.backend.identify_app_id(id).await;
-        names.extend(entry_names);
+    let app_as_id = (looks_like_app_id(app) && app_id != Some(app)).then_some(app);
+    for id in app_id.into_iter().chain(app_as_id) {
+        let AppIdentity {
+            names: id_names,
+            apps,
+        } = ctx.backend.identify_app_id(id).await;
+        names.extend(id_names);
         for running in apps {
             if ctx.backend.is_left_out(&running) {
                 return false;
@@ -158,17 +171,17 @@ async fn allows_declared<B: Backend>(ctx: &mut Context<B>, app: &str, app_id: &s
             names.push(name);
         }
     }
-    ctx.allows_app_named(std::iter::once(app).chain(names.iter().map(String::as_str)))
+    let declared = (!app.is_empty()).then_some(app).into_iter().chain(app_id);
+    ctx.allows_app_named(declared.chain(names.iter().map(String::as_str)))
 }
 
-/// Whether `name` reads as an app id: names joined by dots in reverse-DNS order, such as
-/// `org.gnome.Fractal`.
-fn reads_as_app_id(name: &str) -> bool {
-    let valid = |part: &str| {
+/// Whether `name` looks like a reverse-DNS application identifier such as `org.gnome.Fractal`.
+fn looks_like_app_id(name: &str) -> bool {
+    let valid_part = |part: &str| {
         !part.is_empty()
             && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     };
-    name.contains('.') && name.split('.').all(valid)
+    name.contains('.') && name.split('.').all(valid_part)
 }
 
 #[cfg(test)]
@@ -187,7 +200,7 @@ mod tests {
     #[case::trailing_dot("Fractal.", false)]
     #[case::path("../org.gnome.Fractal", false)]
     #[case::empty("", false)]
-    fn names_that_read_as_app_ids(#[case] name: &str, #[case] expected: bool) {
-        assert_eq!(reads_as_app_id(name), expected);
+    fn names_that_look_like_app_ids(#[case] name: &str, #[case] expected: bool) {
+        assert_eq!(looks_like_app_id(name), expected);
     }
 }

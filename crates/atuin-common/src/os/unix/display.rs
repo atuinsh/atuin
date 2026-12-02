@@ -55,12 +55,16 @@ impl DisplayDirs {
     /// manager or `Xorg.wrap` runs the X server of a user's session as root. Only root can
     /// create a socket that root owns, so other users can't fake one. Every user can write to
     /// that directory and could link to a socket of `uid`, so the links there don't count. A
-    /// directory that can't be read has no sockets.
+    /// directory that can't be read yields nothing.
+    ///
+    /// The X11 directory is read only when iteration reaches it.
     pub fn sockets_for(&self, uid: u32) -> impl Iterator<Item = Metadata> {
         let compositors = sockets_in(&self.runtime, &COMPOSITOR_PREFIXES, Links::Follow)
             .filter(move |socket| socket.uid() == uid);
-        let x11 = sockets_in(&self.x11, &X11_PREFIXES, Links::Skip)
-            .filter(move |socket| x11_owner_counts(socket.uid(), uid));
+        let x11 = std::iter::once(&self.x11).flat_map(move |dir| {
+            sockets_in(dir, &X11_PREFIXES, Links::Skip)
+                .filter(move |socket| x11_owner_counts(socket.uid(), uid))
+        });
         compositors.chain(x11)
     }
 }
@@ -73,8 +77,8 @@ const fn x11_owner_counts(owner: u32, uid: u32) -> bool {
 /// The entries of `dir` whose names start with one of `prefixes` and that are sockets, or links
 /// to sockets when `links` says to follow them.
 ///
-/// The type of an entry comes from the directory listing on most file systems, so the entries
-/// of other types cost no further system call.
+/// The type of an entry comes from the directory listing on most file systems, so entries of
+/// other types don't require an additional system call.
 fn sockets_in(
     dir: &Path,
     prefixes: &'static [&'static [u8]],
@@ -119,6 +123,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::path::PathBufExt as _;
 
     /// A runtime directory and an X11 directory, each empty, until they drop.
     struct Dirs {
@@ -247,5 +252,28 @@ mod tests {
         };
 
         assert_eq!(dirs.sockets_for(uid()).count(), 0);
+    }
+
+    #[rstest]
+    fn x11_directory_is_opened_lazily_after_runtime_directory() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let runtime = root.path().join("runtime");
+        let x11 = root.path().join("x11");
+        std::fs::create_dir(&runtime).expect("create runtime");
+        socket(&runtime.join("wayland-0"));
+
+        let display_dirs = DisplayDirs {
+            runtime,
+            x11: x11.clone(),
+        };
+        let mut sockets = display_dirs.sockets_for(uid());
+        // Pull the runtime socket while `x11` does not exist yet.
+        assert!(sockets.next().is_some());
+
+        // Creating `x11` afterwards proves `sockets_for` had not opened it eagerly.
+        std::fs::create_dir(&x11).expect("create x11");
+        socket(&x11.joined("X0"));
+        assert!(sockets.next().is_some());
+        assert!(sockets.next().is_none());
     }
 }

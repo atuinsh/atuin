@@ -2,6 +2,7 @@
 
 use std::fmt::{self, Write as _};
 use std::io::{self, BufWriter, IsTerminal as _, Write as _};
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -11,8 +12,9 @@ use atuin_common::env;
 use atuin_common::json::framed::{Framing, write_framed};
 use atuin_common::string::{OneLine, StrExt as _};
 use atuin_common::time::{DurationExt as _, UnixMillisDisplay};
-use atuin_daemon::MAX_SNIPPET_CHARS;
-use atuin_daemon::grpc::desktop_capture::pb::{SearchHit, SearchRequest, SegmentKind};
+use atuin_daemon::SearchQuery;
+use atuin_daemon::grpc::desktop_capture::SNIPPET_CHARS;
+use atuin_daemon::grpc::desktop_capture::pb::{SearchHit, SegmentKind};
 use clap::{Args, ValueEnum};
 use eyre::Result;
 use jiff::Timestamp;
@@ -78,20 +80,25 @@ impl Search {
         let tz = settings.timezone.time_zone();
         let now = Timestamp::now().to_zoned_datetime(tz.clone());
         let range = flag_range(self.after.as_deref(), self.before.as_deref(), &now, settings)?;
-        let request = SearchRequest {
-            query: self.query.join(" "),
-            limit: self.limit,
-            app: self.app,
-            kinds: self.kind.into_iter().map(|kind| SegmentKind::from(kind).into()).collect(),
-            from_ms: range.start_ms(),
-            to_ms: range.wire_to_ms(),
+        let hits = match NonZeroU32::new(self.limit) {
+            Some(limit) => {
+                let query = SearchQuery {
+                    query: self.query.join(" "),
+                    limit: Some(limit),
+                    app: self.app,
+                    kinds: self.kind.into_iter().map(SegmentKind::from).collect(),
+                    from_ms: range.start_ms(),
+                    to_ms: range.to_ms(),
+                };
+                with_daemon(settings, async |client| client.search(query).await).await?.hits
+            }
+            None => Vec::new(),
         };
-        let reply = with_daemon(settings, async |client| client.search(request).await).await?;
 
         let mut out = BufWriter::new(io::stdout().lock());
         let words = Words(&self.query);
         match self.style.resolve() {
-            Resolved::Plain => write_plain(&mut out, &reply.hits, &tz)?,
+            Resolved::Plain => write_plain(&mut out, &hits, &tz)?,
             Resolved::Pretty => {
                 let mut themes = ThemeManager::default();
                 let theme = themes.load_theme(&settings.theme.name);
@@ -101,9 +108,9 @@ impl Search {
                     now_ms: now.timestamp().as_millisecond(),
                     width: crossterm::terminal::size().map_or(80, |(cols, _)| cols.into()),
                 };
-                pretty.write(&mut out, &reply.hits)?;
+                pretty.write(&mut out, &hits)?;
             }
-            Resolved::Json(framing) => write_json(&mut out, &reply.hits, framing)?,
+            Resolved::Json(framing) => write_json(&mut out, &hits, framing)?,
         }
         out.flush()?;
         Ok(())
@@ -135,6 +142,9 @@ impl Style {
 /// Writes each hit as a line with its snapshot's id, time, kind, application, and title, and
 /// then an indented line with its snippet.
 fn write_plain(out: &mut impl io::Write, hits: &[SearchHit], tz: &TimeZone) -> io::Result<()> {
+    if hits.is_empty() {
+        return Ok(());
+    }
     let kinds = KindNames::look_up();
     for (n, hit) in hits.iter().enumerate() {
         if n > 0 {
@@ -157,7 +167,7 @@ fn write_plain(out: &mut impl io::Write, hits: &[SearchHit], tz: &TimeZone) -> i
 fn snippet(hit: &SearchHit) -> OneLine<'_> {
     OneLine {
         text: &hit.snippet,
-        max_chars: MAX_SNIPPET_CHARS,
+        max_chars: SNIPPET_CHARS,
     }
 }
 
@@ -172,14 +182,9 @@ impl Words<'_> {
         ranges.clear();
         for word in self.0.iter().flat_map(|term| term.split_whitespace()) {
             let mut from = 0;
-            while let Some(found) = line[from..].find_ignoring_case(word) {
-                let start = from + found;
-                let end = start + word.len();
-                // Lowercasing can change a character's length, so the match may not end at the
-                // length of the word. Such a match stays unmarked.
-                if end > line.len() || !line.is_char_boundary(end) {
-                    break;
-                }
+            while let Some(found) = line[from..].find_range_ignoring_case(word) {
+                let start = from + found.start;
+                let end = from + found.end;
                 ranges.push(start..end);
                 from = end;
             }
@@ -310,6 +315,7 @@ fn write_json(out: &mut impl io::Write, hits: &[SearchHit], framing: Framing) ->
 #[cfg(test)]
 mod tests {
     use atuin_common::test_utils::ansi::strip_sgr;
+    use proptest::prelude::*;
     use rstest::{fixture, rstest};
 
     use super::*;
@@ -391,8 +397,41 @@ mod tests {
     #[case::every_occurrence(&["a"], "a b a", "[a] b [a]")]
     #[case::overlaps_keep_the_first(&["abc", "bcd"], "abcd", "[abc]d")]
     #[case::none(&["zebra"], "the forecast", "the forecast")]
+    #[case::unicode_expanding_needle(&["i\u{307}stanbul"], "İSTANBUL and İSTANBUL", "[İSTANBUL] and [İSTANBUL]")]
+    #[case::unicode_shrinking_needle(&["İ"], "i\u{307} and i\u{307}", "[i\u{307}] and [i\u{307}]")]
     fn words_mark_their_ranges(#[case] query: &[&str], #[case] line: &str, #[case] expected: &str) {
         assert_eq!(marked(query, line), expected);
+    }
+
+    proptest! {
+        #[rstest]
+        fn words_ranges_stay_in_bounds_and_non_overlapping(
+            query in prop::collection::vec(".{0,16}", 0..4),
+            line in ".{0,64}",
+        ) {
+            let mut ranges = Vec::new();
+            Words(&query).ranges(&line, &mut ranges);
+            for range in &ranges {
+                prop_assert!(range.start < range.end);
+                prop_assert!(range.end <= line.len());
+                prop_assert!(line.is_char_boundary(range.start));
+                prop_assert!(line.is_char_boundary(range.end));
+            }
+            for pair in ranges.windows(2) {
+                prop_assert!(pair[0].end <= pair[1].start);
+            }
+            let mut themes = ThemeManager::builtin_only();
+            let theme = themes.load_theme("default");
+            let rendered = Marked {
+                line: &line,
+                ranges: &ranges,
+                theme,
+            }
+            .to_string();
+            if !line.contains('\x1b') {
+                prop_assert_eq!(strip_sgr(&rendered), line);
+            }
+        }
     }
 
     #[rstest]

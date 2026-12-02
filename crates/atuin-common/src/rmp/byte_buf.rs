@@ -60,6 +60,7 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use rstest::rstest;
     use serde::{Deserialize, Serialize};
 
@@ -119,5 +120,20 @@ mod tests {
         // A `bin 8` marker and a length byte come before the bytes.
         assert_eq!(encoded.len(), bytes.len() + 2);
         assert_eq!(rmp_serde::from_slice::<Holder>(&encoded).unwrap(), holder);
+    }
+
+    proptest! {
+        #[rstest]
+        fn byte_buf_round_trips_across_bin8_and_bin16(
+            bytes in prop::collection::vec(any::<u8>(), 0..1024),
+        ) {
+            let holder = Holder(bytes.clone());
+            let encoded = rmp_serde::to_vec(&holder).unwrap();
+            // `bin 8` encodes up to 255 bytes with a 2-byte header; `bin 16` uses a 3-byte header.
+            let header_len = if bytes.len() <= usize::from(u8::MAX) { 2 } else { 3 };
+            prop_assert_eq!(encoded.len(), bytes.len() + header_len);
+            prop_assert_eq!(rmp_serde::from_slice::<Holder>(&encoded).unwrap(), holder);
+            prop_assert_eq!(super::deserialize(LyingSeq(bytes.clone().into_iter())), Ok(bytes));
+        }
     }
 }

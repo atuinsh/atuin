@@ -6,11 +6,12 @@ use atuin_desktop_capture::Record;
 use rstest::{fixture, rstest};
 use tonic::{Code, Request, Response};
 
+use super::convert::{MAX_SNAPSHOT_RECORDS, StateReply, search_limit};
 use super::pb::{
     DeleteEverything, DeleteFilter, DeleteRequest, ListSegmentsRequest, ListSnapshotsRequest,
     LookupRequest, ReadSegmentRequest, ReadSnapshotsRequest, RecentActivityRequest, SearchRequest,
     Segment, SegmentKind as WireKind, State, StatusRequest, TallySegmentsRequest, Which,
-    delete_request, search_limit,
+    delete_request,
 };
 use super::*;
 use crate::desktop_capture::store::{RunState, SegmentFilter, SegmentKind as StoredKind};
@@ -20,6 +21,7 @@ use crate::desktop_capture::testing::records::{
 };
 use crate::desktop_capture::testing::{
     FakeSpawner, HOST, HeldOpen, Home, Script, eventually, home, paused_home, state_becomes,
+    unwatched,
 };
 use crate::desktop_capture::{
     CaptureState, DeleteError, DesktopCapture, RequestError, StopFileError, StoreNotOpen,
@@ -347,7 +349,8 @@ async fn delete_without_an_upper_end_removes_what_starts_after_the_request(
     home: Home,
     #[values(
         delete_everything(),
-        delete_matching(DeleteFilter { from_ms: 1, ..Default::default() })
+        delete_matching(DeleteFilter { from_ms: Some(0), to_ms: None, app: None }),
+        delete_matching(DeleteFilter { from_ms: Some(1), ..Default::default() })
     )]
     request: DeleteRequest,
 ) {
@@ -741,7 +744,7 @@ async fn read_snapshots_refuses(home: Home, #[case] refused: Refused, #[case] co
         Refused::UnknownRecord => (segment, vec![UNKNOWN]),
         Refused::MalformedRecord => (segment, vec!["record"]),
         Refused::MalformedId => ("segment".to_owned(), vec![]),
-        Refused::TooManyRecords => (segment, vec![known; pb::MAX_SNAPSHOT_RECORDS + 1]),
+        Refused::TooManyRecords => (segment, vec![known; MAX_SNAPSHOT_RECORDS + 1]),
     };
     let request = ReadSnapshotsRequest {
         id,
@@ -777,7 +780,7 @@ async fn tally_counts_per_application(home: Home) {
     .await;
     let request = TallySegmentsRequest {
         from_ms: ago(100).saturating_unix_millis(),
-        to_ms: to.saturating_unix_millis(),
+        to_ms: Some(to.saturating_unix_millis()),
         app: None,
     };
 
@@ -818,19 +821,19 @@ async fn an_empty_tally_has_no_span(home: Home) {
 ///
 /// Runs in real time, because the index's pool times out while the clock is paused.
 #[rstest]
-#[case::everything(None, vec![], 0, 0, &["early", "late", "Save?"])]
-#[case::overlapping_from(None, vec![], 40, 0, &["late", "Save?"])]
-#[case::overlapping_to(None, vec![], 0, 40, &["early"])]
-#[case::app(Some("kate"), vec![], 0, 0, &["late"])]
-#[case::app_in_any_case(Some("KATE"), vec![], 0, 0, &["late"])]
-#[case::kinds(None, vec![WireKind::Dialog], 0, 0, &["Save?"])]
+#[case::everything(None, vec![], 0, None, &["early", "late", "Save?"])]
+#[case::overlapping_from(None, vec![], 40, None, &["late", "Save?"])]
+#[case::overlapping_to(None, vec![], 0, Some(40), &["early"])]
+#[case::app(Some("kate"), vec![], 0, None, &["late"])]
+#[case::app_in_any_case(Some("KATE"), vec![], 0, None, &["late"])]
+#[case::kinds(None, vec![WireKind::Dialog], 0, None, &["Save?"])]
 #[tokio::test]
 async fn search_filters_its_hits(
     home: Home,
     #[case] app: Option<&str>,
     #[case] kinds: Vec<WireKind>,
     #[case] from_secs_ago: u64,
-    #[case] to_secs_ago: u64,
+    #[case] to_secs_ago: Option<u64>,
     #[case] expected: &[&str],
 ) {
     let service = running(&home).await;
@@ -845,7 +848,7 @@ async fn search_filters_its_hits(
     ];
     let items = written(store, records).await;
     service.capture.index().expect("index").add(items).await.expect("index");
-    let millis_ago = |secs| match secs {
+    let from_ms = match from_secs_ago {
         0 => 0,
         secs => ago(secs).saturating_unix_millis(),
     };
@@ -853,8 +856,8 @@ async fn search_filters_its_hits(
         query: "needle".to_owned(),
         app: app.map(str::to_owned),
         kinds: kinds.into_iter().map(Into::into).collect(),
-        from_ms: millis_ago(from_secs_ago),
-        to_ms: millis_ago(to_secs_ago),
+        from_ms,
+        to_ms: to_secs_ago.map(|secs| ago(secs).saturating_unix_millis()),
         ..SearchRequest::default()
     };
 
@@ -1047,8 +1050,9 @@ async fn a_read_during_the_open_waits_for_the_store(
     read: StoreRead,
 ) {
     let settings = home.settings(&["gedit"]);
-    let held = HeldOpen::new(settings.desktop_capture_dir());
-    let capture = home.open_unsettled(&settings, &FakeSpawner::new([Script::Serve])).await;
+    let held = HeldOpen::new();
+    let capture =
+        home.open_held(&settings, &FakeSpawner::new([Script::Serve]), unwatched(), &held).await;
     let service = Service::new(Arc::new(capture));
     let reply = read.send(&service);
     tokio::pin!(reply);
@@ -1164,17 +1168,216 @@ async fn without_a_store_a_reported_login_answers(without_store: Service) {
 }
 
 #[rstest]
+#[case::no_apps(&[], true, State::NoApps, State::NoApps)]
+#[case::disabled(&["gedit"], false, State::Disabled, State::Disabled)]
+#[case::running(&["gedit"], true, State::Running, State::Stopped)]
 #[tokio::test]
-async fn status_reports_a_stop_without_apps(home: Home) {
-    let service = running(&home).await;
-    let stopped = async || {
-        let reply = service.status(Request::new(StatusRequest {})).await.expect("status");
-        reply.into_inner().stopped
-    };
-    assert!(!stopped().await);
+async fn status_reports_a_stop_across_capture_states(
+    home: Home,
+    #[case] apps: &[&str],
+    #[case] enabled: bool,
+    #[case] before: State,
+    #[case] after: State,
+) {
+    let spawner = FakeSpawner::new([Script::Serve]);
+    let mut settings = home.settings(apps);
+    settings.desktop_capture.enabled = enabled;
+    let capture = home.open(&settings, &spawner).await;
+    if before == State::Running {
+        state_becomes(&capture, |state| *state == CaptureState::Running).await;
+    }
+    let service = Service::new(Arc::new(capture));
+
+    let initial =
+        service.status(Request::new(StatusRequest {})).await.expect("status").into_inner();
+    assert_eq!((initial.state(), initial.stopped), (before, false));
 
     service.capture.stop().await.expect("stop");
-    assert!(stopped().await);
+    let stopped =
+        service.status(Request::new(StatusRequest {})).await.expect("status").into_inner();
+    assert_eq!((stopped.state(), stopped.stopped), (after, true));
+    service.capture.shutdown().await;
+}
+
+/// Explicit inverted time ranges where `from_ms > to_ms` and `to_ms` is set are refused with
+/// `INVALID_ARGUMENT` across listing, search, tally, and deletion.
+#[rstest]
+#[tokio::test]
+async fn inverted_time_ranges_are_refused(home: Home) {
+    let service = running(&home).await;
+    let earlier = ago(60).saturating_unix_millis();
+    let later = ago(10).saturating_unix_millis();
+
+    let list_err = service
+        .list_segments(Request::new(ListSegmentsRequest {
+            from_ms: later,
+            to_ms: Some(earlier),
+            ..Default::default()
+        }))
+        .await
+        .expect_err("list refused");
+    assert_eq!(list_err.code(), Code::InvalidArgument);
+
+    let search_err = service
+        .search(Request::new(SearchRequest {
+            query: "needle".to_owned(),
+            from_ms: later,
+            to_ms: Some(earlier),
+            ..Default::default()
+        }))
+        .await
+        .expect_err("search refused");
+    assert_eq!(search_err.code(), Code::InvalidArgument);
+
+    let tally_err = service
+        .tally_segments(Request::new(TallySegmentsRequest {
+            from_ms: later,
+            to_ms: Some(earlier),
+            app: None,
+        }))
+        .await
+        .expect_err("tally refused");
+    assert_eq!(tally_err.code(), Code::InvalidArgument);
+
+    let delete_err = service
+        .delete(Request::new(delete_matching(DeleteFilter {
+            app: None,
+            from_ms: Some(later),
+            to_ms: Some(earlier),
+        })))
+        .await
+        .expect_err("delete refused");
+    assert_eq!(delete_err.code(), Code::InvalidArgument);
+    service.capture.shutdown().await;
+}
+
+/// When `from_ms` is in the future and `to_ms` is omitted, or when `recent_activity` receives a
+/// future `since_ms`, queries return empty results cleanly without matching open or spanning
+/// segments.
+#[rstest]
+#[tokio::test]
+async fn future_start_with_open_end_returns_empty_without_matching_open_segments(home: Home) {
+    let service = running(&home).await;
+    let store = service.capture.store().expect("store");
+    let items = written(store, [
+        started(1, "gedit", "open", ago(60)),
+        snapshot(1, ago(30), window("needle")),
+    ])
+    .await;
+    service.capture.index().expect("index").add(items).await.expect("index");
+    let future_ms = (SystemTime::now() + Duration::from_secs(3600)).saturating_unix_millis();
+
+    let recent = service
+        .recent_activity(Request::new(RecentActivityRequest {
+            since_ms: future_ms,
+        }))
+        .await
+        .expect("recent")
+        .into_inner();
+    assert!(recent.segments.is_empty());
+    assert!(recent.dialogs.is_empty());
+
+    let listed = service
+        .list_segments(Request::new(ListSegmentsRequest {
+            from_ms: future_ms,
+            to_ms: None,
+            ..Default::default()
+        }))
+        .await
+        .expect("list")
+        .into_inner();
+    assert!(listed.segments.is_empty());
+
+    let searched = service
+        .search(Request::new(SearchRequest {
+            query: "needle".to_owned(),
+            from_ms: future_ms,
+            to_ms: None,
+            ..Default::default()
+        }))
+        .await
+        .expect("search")
+        .into_inner();
+    assert!(searched.hits.is_empty());
+
+    let tallied = service
+        .tally_segments(Request::new(TallySegmentsRequest {
+            from_ms: future_ms,
+            to_ms: None,
+            app: None,
+        }))
+        .await
+        .expect("tally")
+        .into_inner();
+    assert!(tallied.apps.is_empty());
+    assert_eq!((tallied.from_ms, tallied.to_ms), (None, None));
+    service.capture.shutdown().await;
+}
+
+/// `to_ms = Some(0)` selects the Unix epoch, so current segments are excluded.
+#[rstest]
+#[tokio::test]
+async fn to_ms_zero_means_unix_epoch(home: Home) {
+    let service = running(&home).await;
+    let store = service.capture.store().expect("store");
+    let items = written(store, [
+        started(1, "gedit", "today", ago(60)),
+        snapshot(1, ago(30), window("needle")),
+    ])
+    .await;
+    service.capture.index().expect("index").add(items).await.expect("index");
+
+    let listed = service
+        .list_segments(Request::new(ListSegmentsRequest {
+            from_ms: 0,
+            to_ms: Some(0),
+            ..Default::default()
+        }))
+        .await
+        .expect("list")
+        .into_inner();
+    assert!(listed.segments.is_empty());
+
+    let searched = service
+        .search(Request::new(SearchRequest {
+            query: "needle".to_owned(),
+            from_ms: 0,
+            to_ms: Some(0),
+            ..Default::default()
+        }))
+        .await
+        .expect("search")
+        .into_inner();
+    assert!(searched.hits.is_empty());
+
+    let tallied = service
+        .tally_segments(Request::new(TallySegmentsRequest {
+            from_ms: 0,
+            to_ms: Some(0),
+            app: None,
+        }))
+        .await
+        .expect("tally")
+        .into_inner();
+    assert!(tallied.apps.is_empty());
+    service.capture.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn read_segment_refuses_unknown_which_enum_value(home: Home) {
+    let service = running(&home).await;
+    let request = ReadSegmentRequest {
+        id: UNKNOWN.to_owned(),
+        which: 99,
+        record_id: String::new(),
+        max_bytes: 0,
+    };
+
+    let status = service.read_segment(Request::new(request)).await.expect_err("refused");
+
+    assert_eq!(status.code(), Code::InvalidArgument);
+    service.capture.shutdown().await;
 }
 
 /// A request that the daemon can't carry out at the moment is unavailable, and a request that

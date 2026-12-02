@@ -8,8 +8,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::backend::{
-    AppIdentity, Backend, Completeness, Error, Event, EventCount, Limits, Loading, Node, Platform,
-    ProcessApp, Purpose, ReadStats, Reading, Role, WindowClass, WindowKind,
+    AppIdentity, Backend, Completeness, Error, Event, Limits, Loading, Node, Platform,
+    PrivateWindows, ProcessApp, Purpose, ReadStats, Reading, Role, Screen, WindowClass, WindowKind,
 };
 
 /// A value that takes effect a number of milliseconds after the script starts.
@@ -117,8 +117,10 @@ pub struct Script {
     pub failing_reads: AtomicU32,
     /// The window that each application reports as active, when asked about the application.
     pub active_windows: HashMap<&'static str, &'static str>,
-    /// The event counts that the next call to `take_event_counts` hands out.
-    pub event_counts: Vec<EventCount<&'static str>>,
+    /// How many times each application was asked for its active window.
+    pub active_window_queries: parking_lot::Mutex<HashMap<&'static str, u32>>,
+    /// The initial state of the screen when capture starts.
+    pub screen: Screen,
     /// The application that runs as each process.
     pub processes: HashMap<u32, &'static str>,
     /// What each app id stands for.
@@ -161,7 +163,8 @@ impl Script {
             slow_reads: AtomicU32::new(0),
             failing_reads: AtomicU32::new(0),
             active_windows: HashMap::new(),
-            event_counts: Vec::new(),
+            active_window_queries: parking_lot::Mutex::default(),
+            screen: Screen::Unlocked,
             processes: HashMap::new(),
             app_ids: HashMap::new(),
             paused: Arc::new(AtomicBool::new(true)),
@@ -276,7 +279,12 @@ impl Backend for Script {
     }
 
     async fn active_window_of(&self, app: &Self::App) -> Option<Self::Window> {
+        *self.active_window_queries.lock().entry(app).or_default() += 1;
         self.active_windows.get(app).copied()
+    }
+
+    fn screen(&self) -> Screen {
+        self.screen
     }
 
     async fn window_class(&self, window: &Self::Window) -> Result<WindowClass, Error> {
@@ -301,7 +309,12 @@ impl Backend for Script {
         self.hidden.get(window).cloned().unwrap_or_default()
     }
 
-    async fn read(&self, window: &Self::Window, _: Limits) -> Result<Reading, Error> {
+    async fn read(
+        &self,
+        window: &Self::Window,
+        _: Limits,
+        private_windows: PrivateWindows,
+    ) -> Result<Reading, Error> {
         if self.closes.get(window).is_some_and(|&ms| self.has_come(ms)) {
             return Err(Error::NoAnswer);
         }
@@ -312,14 +325,22 @@ impl Backend for Script {
         if is_one_of(&self.failing_reads) {
             return Err(Error::NoAnswer);
         }
-        let page = self.page(window);
-        let out_of_time = is_one_of(&self.slow_reads);
-        let still_loading = is_one_of(&self.loading_reads);
-        let kind = if is_one_of(&self.terminal_reads) {
+        let raw_kind = if is_one_of(&self.terminal_reads) {
             WindowKind::Terminal
         } else {
             self.kinds.get(window).copied().unwrap_or(WindowKind::Other)
         };
+        if raw_kind == WindowKind::Private && private_windows == PrivateWindows::Exclude {
+            return Ok(Reading::of_private_window());
+        }
+        let kind = if raw_kind == WindowKind::Private {
+            WindowKind::Other
+        } else {
+            raw_kind
+        };
+        let page = self.page(window);
+        let out_of_time = is_one_of(&self.slow_reads);
+        let still_loading = is_one_of(&self.loading_reads);
         Ok(Reading {
             kind,
             loading: if still_loading {
@@ -344,7 +365,11 @@ impl Backend for Script {
     async fn next(&mut self) -> Option<Event<Self>> {
         let ms = self.events.front()?.ms;
         tokio::time::sleep_until(self.start + Duration::from_millis(ms)).await;
-        self.events.pop_front().map(|event| event.value)
+        let event = self.events.pop_front().map(|event| event.value)?;
+        if let Event::ScreenChanged { screen } = event {
+            self.screen = screen;
+        }
+        Some(event)
     }
 
     fn pause(&self) {
@@ -353,10 +378,6 @@ impl Backend for Script {
 
     fn resume(&self) {
         self.paused.store(false, Ordering::Relaxed);
-    }
-
-    fn take_event_counts(&mut self) -> impl Iterator<Item = EventCount<Self::App>> + use<> {
-        std::mem::take(&mut self.event_counts).into_iter()
     }
 }
 impl Platform for Script {}

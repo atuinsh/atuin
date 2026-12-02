@@ -3,29 +3,30 @@
 //! A document inside the window is read from one listing of its elements when it can be, which
 //! [`listing`] does.
 
+mod arena;
 mod budget;
+mod element;
 mod fetch;
+mod flat;
 mod listing;
 
 use std::collections::HashSet;
-use std::ops::Range;
 use std::pin::pin;
 
 use futures::future::{self, Either};
 use futures::stream::{self, StreamExt as _};
 use tokio::time::Instant;
 
+use self::arena::{Arena, ChildOrder, WalkTotals, Walked};
 use self::budget::ListingBudget;
-use self::fetch::{Indexed, in_order, optional};
-use self::listing::Listing;
+use self::element::{RoleFailure, UnknownRoles, answered_role, classify_web_element, option_mark};
+use self::fetch::{Indexed, optional};
+use self::listing::{Listing, ListingOutcome};
 use super::apps::{Profile, Profiles, ToolkitLookup, Waiter};
-use super::bus::{
-    App, Bus, IN_FLIGHT, Object, STATE_BUSY, STATE_CHECKED, STATE_SHOWING, STATE_VISIBLE, Toolkit,
-    has_state,
-};
+use super::bus::{App, Bus, IN_FLIGHT, Object, StateSet, Toolkit};
 use super::normalize::normalize;
-use super::private::{self, PrivateMarking, Subject};
-use super::quirks;
+use super::private::{PrivateMarking, PrivateWindowChecker, Subject};
+use super::quirks::{self, WebElement};
 use super::roles::{AtspiRole, Within};
 use super::unlisted::Unlisted;
 use crate::backend::{
@@ -33,7 +34,7 @@ use crate::backend::{
     Role, Visibility, WindowKind,
 };
 use crate::encoding;
-use crate::layout::{Rect, reading_order};
+use crate::layout::Rect;
 use crate::urls::is_visitable;
 
 /// How deep the tree of a read may nest, with the window at depth 0.
@@ -47,33 +48,14 @@ struct Embedded {
     url: Option<String>,
 }
 
-/// What a walk of a window found.
-struct Walked {
-    reading: Reading,
-    /// The URL of every showing document, in the order of the walk.
-    document_urls: Vec<String>,
-    /// How many showing documents the window holds.
-    documents: usize,
-    /// Whether a dialog or an alert covers the window. See [`quirks::dialog_covers_page`].
-    dialog_covers_page: bool,
-}
-
 /// Picks the URL that a window reports from the URLs of its documents.
 ///
 /// A browser window can hold the page next to developer tools or a side panel, which have
 /// URLs of the browser's own. Chromium points the window at whichever of them had the focus
-/// last. A URL that a person can visit wins: first the embedded document's, then the first
-/// in the walk. Without one, the same order decides among the rest.
+/// last. Only a URL that a person can visit is returned: first the embedded document's, then
+/// the first in the walk.
 fn page_url(embedded: Option<String>, walked: Vec<String>) -> Option<String> {
-    let mut candidates = embedded.into_iter().chain(walked);
-    let mut fallback = None;
-    for url in candidates.by_ref() {
-        if is_visitable(&url) {
-            return Some(url);
-        }
-        fallback.get_or_insert(url);
-    }
-    fallback
+    embedded.into_iter().chain(walked).find(|url| is_visitable(url))
 }
 
 /// Whether the application of a window may still be building the tree of a page. See
@@ -130,104 +112,6 @@ fn toolkit_for_check(
     }
 }
 
-/// Why an element did not tell its role.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoleFailure {
-    /// The application took longer than the timeout of a call, as a busy browser does. The
-    /// same call can succeed later.
-    TimedOut,
-    /// The call failed, for example because the element is gone.
-    Failed,
-}
-
-impl From<Error> for RoleFailure {
-    fn from(error: Error) -> Self {
-        match error {
-            Error::NoAnswer => Self::TimedOut,
-            _ => Self::Failed,
-        }
-    }
-}
-
-/// Reads the answer to a call for the role of an element.
-pub fn answered_role(answer: Result<AtspiRole, Error>) -> Result<AtspiRole, RoleFailure> {
-    answer.map_err(RoleFailure::from)
-}
-
-/// Whether `object`, an element of a document whose role
-/// [`quirks::may_be_web_terminal`] accepts, is the terminal of a web page or a part of one.
-///
-/// Fails like a call for the role when the element doesn't tell its classes, because the
-/// element could be a terminal.
-pub async fn is_web_terminal(bus: &Bus, object: &Object) -> Result<bool, RoleFailure> {
-    let matches =
-        bus.attribute_matches(object, "class", |class| class.is_some_and(quirks::is_web_terminal));
-    Ok(matches.await?)
-}
-
-/// The elements of a read that did not tell their role. The read leaves each of them out with
-/// everything below it, because such an element could be a password field.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct UnknownRoles {
-    pub count: usize,
-    /// Whether any of the calls for the roles timed out, so that the read can find more later.
-    pub timed_out: bool,
-}
-
-impl UnknownRoles {
-    /// Counts the element whose role call failed with `failure`.
-    pub fn add(&mut self, failure: RoleFailure) {
-        self.count += 1;
-        self.timed_out |= failure == RoleFailure::TimedOut;
-    }
-
-    fn merge(&mut self, other: Self) {
-        self.count += other.count;
-        self.timed_out |= other.timed_out;
-    }
-
-    /// The completeness of a read that would be `completeness` without these elements.
-    ///
-    /// A read in which a role call timed out ran out of time for that element.
-    fn completeness(self, completeness: Completeness) -> Completeness {
-        if self.timed_out {
-            Completeness::OutOfTime
-        } else {
-            completeness
-        }
-    }
-}
-
-/// An element whose children are still object references.
-struct Fetched {
-    node: Node,
-    /// The role of the element, when the element answered for it.
-    atspi: Option<AtspiRole>,
-    children: Vec<Object>,
-    url: Option<String>,
-    /// Whether the element is a showing document that is still loading.
-    loading: Loading,
-    /// Where the element is on screen, when the element is a showing terminal.
-    terminal: Option<Rect>,
-    /// How many elements below this one are already part of `node`, because the element is a
-    /// document that was read from a listing.
-    listed: usize,
-    /// Where the element is on screen. Only elements outside documents are located.
-    rect: Option<Rect>,
-    /// Where the children of the element lie.
-    within: Within,
-    /// The element, and the elements of its listing, that did not tell their role.
-    unknown_roles: UnknownRoles,
-}
-
-impl Fetched {
-    /// Takes the URL of a document, which the walk reports and the node keeps.
-    fn set_url(&mut self, url: Option<String>) {
-        self.node.url.clone_from(&url);
-        self.url = url;
-    }
-}
-
 /// Which elements count as showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShowingRule {
@@ -247,27 +131,103 @@ struct Seen {
 
 impl Seen {
     /// Reads the state bits of an element with the role `atspi`.
-    fn of(state: Option<&[u32]>, atspi: Option<AtspiRole>, rule: ShowingRule) -> Self {
+    fn of(state: Option<StateSet>, atspi: Option<AtspiRole>, rule: ShowingRule) -> Self {
         let visible_counts = atspi.is_some_and(quirks::shows_without_the_state);
         let showing = state.is_some_and(|state| {
             rule == ShowingRule::Everything
-                || has_state(state, STATE_SHOWING)
-                || (visible_counts && has_state(state, STATE_VISIBLE))
+                || state.is_showing()
+                || (visible_counts && state.is_visible())
         });
         Self {
-            busy: state.is_some_and(|state| has_state(state, STATE_BUSY)),
+            busy: state.is_some_and(StateSet::is_busy),
             showing,
         }
     }
 }
 
-/// What an element is.
+/// Whether the options below an element report their checked state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionState {
+    Reported,
+    /// The options lie in a GTK 3 popover. See [`quirks::hides_popover_option_state`].
+    Unknown,
+}
+
+/// Whether the application's popovers hide the checked state of their options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopoverOptions {
+    Reported,
+    /// GTK 3 omits `STATE_CHECKED` on popover check boxes and radio buttons.
+    HiddenByGtk3,
+}
+
+/// Where a queued element hangs in the tree that the reader builds.
 #[derive(Clone, Copy)]
-struct Identity {
-    atspi: AtspiRole,
-    /// Whether the element is the terminal of a web page or a part of one. See
-    /// [`is_web_terminal`].
-    web_terminal: bool,
+struct Origin {
+    /// The arena index of the parent element, or `None` for the root of the walk.
+    parent: Option<usize>,
+    /// How far below the window the element hangs.
+    depth: usize,
+    within: Within,
+    option_state: OptionState,
+}
+
+impl Origin {
+    /// The origin of the element that a walk starts from.
+    const fn root(within: Within) -> Self {
+        Self {
+            parent: None,
+            depth: 0,
+            within,
+            option_state: OptionState::Reported,
+        }
+    }
+
+    /// The origin of the children of `fetched`, which sits in the arena at `parent`.
+    const fn inside(self, parent: usize, fetched: &Fetched) -> Self {
+        Self {
+            parent: Some(parent),
+            depth: self.depth + 1,
+            within: fetched.within,
+            option_state: self.option_state,
+        }
+    }
+}
+
+/// An element whose children are still object references.
+struct Fetched {
+    node: Node,
+    /// The role of the element, when the element answered for it.
+    atspi: Option<AtspiRole>,
+    /// Whether `GetState` answered for this element.
+    state_answered: bool,
+    /// Whether reading a listed document for this element hit the read deadline.
+    out_of_time: bool,
+    children: Vec<Object>,
+    /// The raw URL of a document for `BrowserUi` classification and `page_url` selection.
+    url: Option<String>,
+    /// Whether the element is a showing document that is still loading.
+    loading: Loading,
+    /// Where the element is on screen, when the element is a showing terminal.
+    terminal: Option<Rect>,
+    /// How many elements below this one are already part of `node`, because the element is a
+    /// document that was read from a listing.
+    listed: usize,
+    /// Where the element is on screen. Only elements outside documents are located.
+    rect: Option<Rect>,
+    /// Where the children of the element lie.
+    within: Within,
+    /// The element, and the elements of its listing, that did not tell their role.
+    unknown_roles: UnknownRoles,
+}
+
+impl Fetched {
+    /// Stores the raw document URL for window classification and keeps only visitable URLs on
+    /// the serialized node.
+    fn set_url(&mut self, url: Option<String>) {
+        self.node.url = url.as_ref().filter(|u| is_visitable(u)).cloned();
+        self.url = url;
+    }
 }
 
 /// An element that waits to be fetched, and where it hangs in the tree.
@@ -284,233 +244,187 @@ struct Placed {
     fetched: Fetched,
 }
 
-/// The elements that a walk fetched, each before its children.
-#[derive(Default)]
-struct Arena {
-    nodes: Vec<Node>,
-    /// The index of the parent of each element.
-    parents: Vec<usize>,
-    /// Where each element is on screen, when it was located.
-    rects: Vec<Option<Rect>>,
-    /// Whether the children of each element lie outside every document.
-    in_window: Vec<bool>,
-    /// Whether each element is one that GTK 4 leaves out of the tree. See
-    /// [`quirks::drop_repeated_text`].
-    unlisted: Vec<bool>,
-}
-
-impl Arena {
-    fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    /// Adds `fetched` under the element at `parent`. `inside` is where its children lie.
-    fn push(&mut self, parent: usize, fetched: Fetched, inside: Place) {
-        self.nodes.push(fetched.node);
-        self.parents.push(parent);
-        self.rects.push(fetched.rect);
-        self.in_window.push(inside == Place::Window);
-        self.unlisted.push(fetched.atspi == Some(AtspiRole::INVALID));
-    }
-
-    /// The area that the window, the first element, covers on screen.
-    fn window_area(&self) -> i64 {
-        self.rects.first().copied().flatten().map_or(0, Rect::area)
-    }
-
-    /// Hangs every element under its parent, and returns the window with its tree.
-    ///
-    /// Outside documents, the children follow their reading order: toolkits report children
-    /// in creation order, which GTK reverses in a grid.
-    fn into_tree(self) -> Node {
-        let Self {
-            mut nodes,
-            parents,
-            rects,
-            in_window,
-            unlisted,
-        } = self;
-        // The walk fetches level by level and keeps the order of each level, so the children
-        // of each element lie next to each other in the arena.
-        let mut child_ranges: Vec<Range<usize>> = vec![0..0; nodes.len()];
-        for (index, &parent) in parents.iter().enumerate().skip(1) {
-            let range = &mut child_ranges[parent];
-            if range.end != index {
-                debug_assert_eq!(range.end, 0, "the children of an element lie together");
-                range.start = index;
-            }
-            range.end = index + 1;
-        }
-        // Children always follow their parent, so walking from the back completes each element
-        // before it moves into its parent.
-        for index in (0..nodes.len()).rev() {
-            let children = child_ranges[index].clone();
-            // A document from a listing brought its children along and has none in the arena.
-            if children.len() >= 2 && in_window[index] {
-                let order = reading_order(&rects[children.clone()]);
-                nodes[index].children = order
-                    .into_iter()
-                    .map(|i| std::mem::take(&mut nodes[children.start + i]))
-                    .collect();
-            } else if !children.is_empty() {
-                nodes[index].children = children.map(|c| std::mem::take(&mut nodes[c])).collect();
-            }
-            if unlisted[index] {
-                quirks::drop_repeated_text(&mut nodes[index]);
-            }
-        }
-        nodes.into_iter().next().unwrap_or_default()
-    }
-}
-
-/// What a walk counts across the elements that it fetched.
-#[derive(Default)]
-struct WalkTotals {
-    /// The URL of every showing document, in the order of the walk.
-    document_urls: Vec<String>,
-    /// How many showing documents the window holds.
-    documents: usize,
-    /// The largest area that a showing terminal covers.
-    terminal_area: i64,
-    loading: Loading,
-    /// How many elements came from listings of documents, on top of the arena.
-    listed: usize,
-    /// Whether a showing child of the window covers the page. See
-    /// [`quirks::dialog_covers_page`].
-    dialog_covers_page: bool,
-    unknown_roles: UnknownRoles,
-}
-
-impl WalkTotals {
-    /// Counts `fetched`, which hangs at `origin`, and takes its URL.
-    fn record(&mut self, origin: Origin, fetched: &mut Fetched) {
-        let showing = fetched.node.visibility == Visibility::Showing;
-        if fetched.node.role == Role::Document && showing {
-            self.documents += 1;
-        }
-        if origin.depth == 1 && showing && fetched.atspi.is_some_and(quirks::dialog_covers_page) {
-            self.dialog_covers_page = true;
-        }
-        self.document_urls.extend(fetched.url.take());
-        self.terminal_area = self.terminal_area.max(fetched.terminal.map_or(0, Rect::area));
-        self.listed += fetched.listed;
-        self.unknown_roles.merge(fetched.unknown_roles);
-        if fetched.loading == Loading::InProgress {
-            self.loading = Loading::InProgress;
-        }
-    }
-
-    /// Whether the window is a terminal, which keeps out the title of a terminal emulator that
-    /// capture doesn't know by name. Such a title usually names the running command.
-    ///
-    /// A window counts as a terminal when a terminal covers at least half of it. An editor
-    /// with a terminal panel stays an editor, and the read leaves out only the panel's content.
-    fn window_kind(&self, window_area: i64) -> WindowKind {
-        if self.terminal_area > 0 && self.terminal_area.saturating_mul(2) >= window_area {
-            WindowKind::Terminal
-        } else {
-            WindowKind::Other
-        }
-    }
-}
-
-/// The mark of a check box or a radio button with these state bits.
-pub fn option_mark(state: &[u32]) -> Mark {
-    if has_state(state, STATE_CHECKED) {
-        Mark::Checked
-    } else {
-        Mark::Unchecked
-    }
-}
-
-/// Whether an element lies inside a document or in the window around it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Place {
-    Window,
-    Document,
-}
-
-/// Whether the options below an element report their state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OptionState {
-    Reported,
-    /// The options lie in a GTK 3 popover. See [`quirks::hides_popover_option_state`].
-    Unknown,
+/// What an element is.
+#[derive(Clone, Copy)]
+struct Identity {
+    atspi: AtspiRole,
+    web: WebElement,
 }
 
 /// What the application of a window changes about how a walk reads the window's elements.
 struct Adjustments {
     /// Whether the options in the window's popovers report their state.
-    popovers: OptionState,
+    popovers: PopoverOptions,
     /// The elements that the application leaves out of the tree. See
     /// [`quirks::leaves_roleless_elements_out`].
     unlisted: Unlisted,
-    /// Whether an element without height is hidden. See [`quirks::hides_by_height`].
+    /// Whether an element without height is hidden. See [`Profile::hides_by_height`].
     hides_by_height: bool,
 }
 
 impl Adjustments {
-    /// The adjustments for the windows of `app`, whose profile is `profile`.
-    async fn of(bus: &Bus, app: &App, profile: &Profile) -> Self {
+    /// The adjustments for the windows of `app`, whose profile is `profile`, bounded by
+    /// `deadline`.
+    async fn of(bus: &Bus, app: &App, profile: &Profile, deadline: Instant) -> Self {
         let toolkit = profile.toolkit.named();
         let popovers = if toolkit.is_some_and(quirks::hides_popover_option_state) {
-            OptionState::Unknown
+            PopoverOptions::HiddenByGtk3
         } else {
-            OptionState::Reported
+            PopoverOptions::Reported
         };
         let unlisted = if toolkit.is_some_and(quirks::leaves_roleless_elements_out) {
-            bus.unlisted(app).await
+            tokio::time::timeout_at(deadline, Unlisted::fetch(bus, app)).await.unwrap_or_default()
         } else {
             Unlisted::default()
         };
         Self {
             popovers,
             unlisted,
-            hides_by_height: quirks::hides_by_height(profile),
+            hides_by_height: profile.hides_by_height(),
         }
     }
 }
 
-/// Where a queued element hangs in the tree that the reader builds.
-#[derive(Clone, Copy)]
-struct Origin {
-    parent: usize,
-    /// How far below the window the element hangs.
-    depth: usize,
-    place: Place,
-    within: Within,
-    option_state: OptionState,
+/// Fetches one breadth-first level for [`walk_levels`].
+trait LevelFetcher {
+    fn fetch_level(
+        &mut self,
+        level: Vec<Queued>,
+        budget: &ListingBudget,
+    ) -> impl Future<Output = LevelOutcome> + Send;
 }
 
-impl Origin {
-    /// The origin of the element that a walk starts from.
-    const fn root(place: Place) -> Self {
-        Self {
-            parent: usize::MAX,
-            depth: 0,
-            place,
-            within: match place {
-                Place::Window => Within::Window,
-                Place::Document => Within::Document,
-            },
-            option_state: OptionState::Reported,
-        }
-    }
+struct ReaderLevelFetcher<'a> {
+    reader: &'a Reader<'a>,
+    window: &'a Object,
+    adjustments: &'a Adjustments,
+}
 
-    /// The origin of the children of `fetched`, which hangs here at the index `parent`.
-    fn inside(self, parent: usize, fetched: &Fetched) -> Self {
-        Self {
-            parent,
-            depth: self.depth + 1,
-            place: if fetched.node.role == Role::Document {
-                Place::Document
+impl LevelFetcher for ReaderLevelFetcher<'_> {
+    async fn fetch_level(&mut self, level: Vec<Queued>, budget: &ListingBudget) -> LevelOutcome {
+        self.reader.fetch_level(self.window, level, self.adjustments, budget).await
+    }
+}
+
+/// Marks `completeness` as [`Completeness::Truncated`] while preserving
+/// [`Completeness::OutOfTime`].
+fn mark_truncated(completeness: &mut Completeness) {
+    if *completeness != Completeness::OutOfTime {
+        *completeness = Completeness::Truncated;
+    }
+}
+
+/// Walks levels breadth-first from `root` via `fetcher` until the frontier empties,
+/// `max_nodes` is reached, or `deadline` expires.
+async fn walk_levels<F: LevelFetcher>(
+    root: Queued,
+    max_nodes: usize,
+    deadline: Instant,
+    fetcher: &mut F,
+) -> Result<Walked, Error> {
+    let mut arena = Arena::default();
+    let mut totals = WalkTotals::default();
+    let mut completeness = Completeness::Complete;
+    // An application can list an element below itself, and the walk would never end.
+    let mut visited = HashSet::from([root.object.clone()]);
+    let mut frontier = vec![root];
+    while !frontier.is_empty() {
+        let remaining = max_nodes.saturating_sub(arena.len() + totals.listed);
+        if remaining == 0 {
+            mark_truncated(&mut completeness);
+            break;
+        }
+        if Instant::now() >= deadline {
+            completeness = Completeness::OutOfTime;
+            break;
+        }
+        if frontier.len() > remaining {
+            frontier.truncate(remaining);
+            mark_truncated(&mut completeness);
+        }
+        let budget = ListingBudget::new(remaining - frontier.len());
+        let level = std::mem::take(&mut frontier);
+        let LevelOutcome {
+            placed,
+            mut timed_out,
+        } = fetcher.fetch_level(level, &budget).await;
+        if timed_out {
+            completeness = Completeness::OutOfTime;
+        }
+        for Placed {
+            origin,
+            mut fetched,
+        } in placed
+        {
+            if origin.depth == 0 && !fetched.state_answered {
+                return Err(Error::NoAnswer);
+            }
+            if fetched.out_of_time {
+                timed_out = true;
+                completeness = Completeness::OutOfTime;
+            }
+            totals.record(origin, &mut fetched);
+            let inside = origin.inside(arena.len(), &fetched);
+            let children = std::mem::take(&mut fetched.children);
+            let child_order = if inside.within.in_document() {
+                ChildOrder::InTreeOrder
             } else {
-                self.place
-            },
-            within: fetched.within,
-            option_state: self.option_state,
+                ChildOrder::ByPosition
+            };
+            arena.push(origin.parent, fetched, child_order);
+            if timed_out {
+                continue;
+            }
+            if !children.is_empty() && inside.depth >= MAX_TREE_DEPTH {
+                mark_truncated(&mut completeness);
+                continue;
+            }
+            let unvisited = children.into_iter().filter(|child| visited.insert(child.clone()));
+            frontier.extend(unvisited.map(|object| Queued {
+                origin: inside,
+                object,
+                known_role: None,
+            }));
+        }
+        if timed_out {
+            break;
         }
     }
+    if arena.is_empty() {
+        return Err(Error::NoAnswer);
+    }
+    let nodes = arena.len() + totals.listed;
+    let kind = totals.window_kind(arena.window_area());
+    let unknown_roles = totals.unknown_roles;
+    if unknown_roles.count() > 0 {
+        tracing::debug!(
+            elements = unknown_roles.count(),
+            timed_out = unknown_roles.timed_out(),
+            "elements of a window did not tell their role"
+        );
+    }
+    Ok(Walked {
+        reading: Reading {
+            root: arena.into_tree(),
+            kind,
+            loading: totals.loading,
+            url: None,
+            stats: ReadStats {
+                nodes,
+                completeness: unknown_roles.completeness(completeness),
+                unknown_roles: unknown_roles.count(),
+            },
+        },
+        document_urls: totals.document_urls,
+        documents: totals.documents,
+        dialog_covers_page: totals.dialog_covers_page,
+    })
+}
+
+/// The outcome of fetching one breadth-first level.
+struct LevelOutcome {
+    placed: Vec<Placed>,
+    timed_out: bool,
 }
 
 pub struct Reader<'a> {
@@ -522,13 +436,13 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    pub fn new(bus: &'a Bus, limits: Limits) -> Self {
+    pub fn new(bus: &'a Bus, limits: Limits, private_windows: PrivateWindows) -> Self {
         Self {
             bus,
             deadline: Instant::now() + limits.budget,
             max_nodes: limits.max_nodes,
             extent: limits.extent,
-            private_windows: limits.private_windows,
+            private_windows,
         }
     }
 }
@@ -537,13 +451,14 @@ impl Reader<'_> {
     /// Reads `window`. `profiles` tells what the application of the window is, and `private`
     /// tells whether the window is a private browser window.
     ///
-    /// Fails when the application doesn't tell its toolkit, or when the check of a private
-    /// window can't finish.
+    /// Fails when the root window doesn't answer for its role or state, when the application
+    /// doesn't tell its toolkit while privacy checking is active, or when the privacy check
+    /// can't finish.
     pub async fn read(
         &self,
         window: &Object,
         profiles: &Profiles,
-        private: &private::PrivateWindows,
+        private: &PrivateWindowChecker,
     ) -> Result<Reading, Error> {
         let (profile, role) = future::join(
             profiles.profile(self.bus, window.app(), Waiter::Call),
@@ -551,15 +466,15 @@ impl Reader<'_> {
         )
         .await;
         let toolkit = toolkit_for_check(&profile.toolkit, self.private_windows)?;
-        let role = role.ok();
+        let role = role?;
         // A hidden document, such as a background tab, is read as a whole.
-        let place = match role.map(AtspiRole::role) {
-            Some(Role::Document) => Place::Document,
-            _ => Place::Window,
+        let within = match role.role() {
+            Role::Document => Within::Document,
+            _ => Within::Window,
         };
         // The check runs beside the walk, and a private window ends the walk.
         let check = pin!(self.is_private(window, Subject::of(role), toolkit, private));
-        let content = pin!(self.read_content(window, place, role, &profile, profiles));
+        let content = pin!(self.read_content(window, within, role, &profile, profiles));
         let (is_private, reading) = match future::select(check, content).await {
             Either::Left((is_private, content)) => {
                 if is_private? {
@@ -586,7 +501,7 @@ impl Reader<'_> {
         window: &Object,
         subject: Subject,
         toolkit: Option<&Toolkit>,
-        private: &private::PrivateWindows,
+        private: &PrivateWindowChecker,
     ) -> Result<bool, Error> {
         let marking = toolkit
             .and_then(PrivateMarking::of)
@@ -597,13 +512,13 @@ impl Reader<'_> {
         private.is_private(self.bus, window, subject, marking).await
     }
 
-    /// Reads the content of `window`, which a read starts from at `place`. `profile` is the
-    /// profile of the window's application.
+    /// Reads the content of `window`, starting inside `within`. `profile` is the profile of
+    /// the window's application.
     async fn read_content(
         &self,
         window: &Object,
-        place: Place,
-        role: Option<AtspiRole>,
+        within: Within,
+        role: AtspiRole,
         profile: &Profile,
         profiles: &Profiles,
     ) -> Result<Reading, Error> {
@@ -611,16 +526,21 @@ impl Reader<'_> {
         // document that it reads, and `page_url` picks the one to report.
         let embedded = async {
             profiles.asks_for_relations(window.app());
-            let embedded = self.bus.embedded_document(window).await?;
-            Some(Embedded {
-                url: self.bus.document_url(&embedded).await,
+            tokio::time::timeout_at(self.deadline, async {
+                let embedded = self.bus.embedded_document(window).await?;
+                Some(Embedded {
+                    url: self.bus.document_url(&embedded, quirks::DOCUMENT_URL_ATTRIBUTES).await,
+                })
             })
+            .await
+            .ok()
+            .flatten()
         };
-        let adjustments = Adjustments::of(self.bus, window.app(), profile).await;
+        let adjustments = Adjustments::of(self.bus, window.app(), profile, self.deadline).await;
         let root = Queued {
-            origin: Origin::root(place),
+            origin: Origin::root(within),
             object: window.clone(),
-            known_role: role,
+            known_role: Some(role),
         };
         let (walked, embedded) =
             future::join(self.walk(window, root, &adjustments), embedded).await;
@@ -639,93 +559,37 @@ impl Reader<'_> {
         root: Queued,
         adjustments: &Adjustments,
     ) -> Result<Walked, Error> {
-        let mut arena = Arena::default();
-        let mut totals = WalkTotals::default();
-        let mut completeness = Completeness::Complete;
-        // An application can list an element below itself, and the walk would never end.
-        let mut visited = HashSet::from([root.object.clone()]);
-        let mut frontier = vec![root];
-        while !frontier.is_empty() {
-            let queried = arena.len() + totals.listed + frontier.len();
-            if queried > self.max_nodes {
-                completeness = Completeness::Truncated;
-                break;
-            }
-            if Instant::now() >= self.deadline {
-                completeness = Completeness::OutOfTime;
-                break;
-            }
-            let budget = ListingBudget::new(self.max_nodes - queried);
-            let level = std::mem::take(&mut frontier);
-            for Placed {
-                origin,
-                mut fetched,
-            } in self.fetch_level(window, level, adjustments, &budget).await
-            {
-                totals.record(origin, &mut fetched);
-                let inside = origin.inside(arena.len(), &fetched);
-                let children = std::mem::take(&mut fetched.children);
-                arena.push(origin.parent, fetched, inside.place);
-                if !children.is_empty() && inside.depth >= MAX_TREE_DEPTH {
-                    completeness = Completeness::Truncated;
-                    continue;
-                }
-                let unvisited = children.into_iter().filter(|child| visited.insert(child.clone()));
-                frontier.extend(unvisited.map(|object| Queued {
-                    origin: inside,
-                    object,
-                    known_role: None,
-                }));
-            }
-        }
-        let nodes = arena.len() + totals.listed;
-        let kind = totals.window_kind(arena.window_area());
-        let unknown_roles = totals.unknown_roles;
-        if unknown_roles.count > 0 {
-            tracing::debug!(
-                elements = unknown_roles.count,
-                timed_out = unknown_roles.timed_out,
-                "elements of a window did not tell their role"
-            );
-        }
-        Ok(Walked {
-            reading: Reading {
-                root: arena.into_tree(),
-                kind,
-                loading: totals.loading,
-                url: None,
-                stats: ReadStats {
-                    nodes,
-                    completeness: unknown_roles.completeness(completeness),
-                    unknown_roles: unknown_roles.count,
-                },
-            },
-            document_urls: totals.document_urls,
-            documents: totals.documents,
-            dialog_covers_page: totals.dialog_covers_page,
-        })
+        let mut fetcher = ReaderLevelFetcher {
+            reader: self,
+            window,
+            adjustments,
+        };
+        walk_levels(root, self.max_nodes, self.deadline, &mut fetcher).await
     }
 
-    /// Fetches one level of the walk, many elements at a time. The listings of documents in
-    /// the level share `budget`.
+    /// Fetches one level of the walk, many elements at a time, stopping when
+    /// [`deadline`](Self::deadline) expires.
     ///
-    /// The results come back in the order of `level`. A slow element, such as a large document,
-    /// doesn't hold up the fetches of the elements after it.
+    /// Results are written directly into pre-sized slots by index, preserving the order of
+    /// `level` without sorting.
     async fn fetch_level(
         &self,
         window: &Object,
         level: Vec<Queued>,
         adjustments: &Adjustments,
         budget: &ListingBudget,
-    ) -> Vec<Placed> {
-        let placed = stream::iter(level.into_iter().enumerate())
+    ) -> LevelOutcome {
+        let len = level.len();
+        let mut slots: Vec<Option<Placed>> = (0..len).map(|_| None).collect();
+        let mut stream = stream::iter(level.into_iter().enumerate())
             .map(|(index, queued)| async move {
-                let origin =
-                    if queued.origin.parent == 0 && adjustments.popovers == OptionState::Unknown {
-                        self.find_popover(window, &queued.object, queued.origin).await
-                    } else {
-                        queued.origin
-                    };
+                let origin = if queued.origin.parent == Some(0)
+                    && adjustments.popovers == PopoverOptions::HiddenByGtk3
+                {
+                    self.find_popover(window, &queued.object, queued.origin).await
+                } else {
+                    queued.origin
+                };
                 Indexed {
                     index,
                     value: Placed {
@@ -734,18 +598,23 @@ impl Reader<'_> {
                     },
                 }
             })
-            .buffer_unordered(IN_FLIGHT)
-            .collect()
-            .await;
-        in_order(placed)
+            .buffer_unordered(IN_FLIGHT);
+        let timed_out = tokio::time::timeout_at(self.deadline, async {
+            while let Some(Indexed { index, value }) = stream.next().await {
+                slots[index] = Some(value);
+            }
+        })
+        .await
+        .is_err();
+        let placed = slots.into_iter().flatten().collect();
+        LevelOutcome { placed, timed_out }
     }
 
-    /// Marks `origin` as lying in a popover when `object`, a child of `window`, is a popover
-    /// that GTK 3 lists among the children of the window. The popover's parent is the element
-    /// that opened the popover, and every other child has the window as its parent.
+    /// Marks `origin` as lying in a popover when `object`, a child of `window`, is a GTK 3
+    /// popover. See [`quirks::is_popover_child`].
     async fn find_popover(&self, window: &Object, object: &Object, origin: Origin) -> Origin {
         match self.bus.parent(object).await {
-            Ok(parent) if parent != *window => Origin {
+            Ok(parent) if quirks::is_popover_child(window, &parent) => Origin {
                 option_state: OptionState::Unknown,
                 ..origin
             },
@@ -763,32 +632,37 @@ impl Reader<'_> {
         budget: &ListingBudget,
     ) -> Fetched {
         let object = &queued.object;
-        let Origin { place, within, .. } = origin;
+        let Origin { within, .. } = origin;
         let (state, answer) =
-            future::join(self.bus.state(object), self.identify(queued, place)).await;
+            future::join(self.bus.state(object), self.identify(queued, within)).await;
         let mut unknown_roles = UnknownRoles::default();
         let identity = answer.inspect_err(|&failure| unknown_roles.add(failure)).ok();
         let atspi = identity.map(|identity| identity.atspi);
         let role = match identity {
             Some(Identity {
-                web_terminal: true, ..
+                web: WebElement::Terminal,
+                ..
             }) => Role::Terminal,
+            Some(Identity {
+                web: WebElement::LiveRegion,
+                ..
+            }) => Role::Controls,
             Some(identity) => within.role(identity.atspi),
             None => Role::Container,
         };
         let is_option = atspi.is_some_and(|atspi| atspi.is_option(within));
-        let rule = if self.extent == Extent::Document && place == Place::Document {
+        let rule = if self.extent == Extent::Document && within.in_document() {
             ShowingRule::Everything
         } else {
             ShowingRule::ByState
         };
         let state = state.ok();
-        let seen = Seen::of(state.as_deref(), atspi, rule);
+        let seen = Seen::of(state, atspi, rule);
         let mut fetched = Fetched {
             node: Node {
                 role,
                 native_role: atspi.map(AtspiRole::native_name).unwrap_or_default(),
-                mark: match state.as_deref() {
+                mark: match state {
                     Some(_) if is_option && origin.option_state == OptionState::Unknown => {
                         Mark::None
                     }
@@ -803,6 +677,8 @@ impl Reader<'_> {
                 ..Node::default()
             },
             atspi,
+            state_answered: state.is_some(),
+            out_of_time: false,
             children: Vec::new(),
             url: None,
             loading: Loading::Finished,
@@ -827,38 +703,40 @@ impl Reader<'_> {
         if role == Role::Document && seen.busy {
             fetched.loading = Loading::InProgress;
         }
-        if role == Role::Document
-            && self.extent == Extent::Document
-            && let Some(listed) = self.listing(origin, budget).read_document(object, atspi).await
-        {
-            let (url, rect) =
-                future::join(self.bus.document_url(object), self.locate(object, place)).await;
-            fetched.node = listed.document;
-            fetched.listed = listed.nodes - 1;
-            fetched.unknown_roles.merge(listed.unknown_roles);
-            fetched.rect = rect;
-            fetched.set_url(url);
-            return fetched;
+        if role == Role::Document && self.extent == Extent::Document {
+            match self.listing(origin, budget).read_document(object, atspi).await {
+                ListingOutcome::Listed(listed) => {
+                    let rect = self.locate(object, within).await;
+                    fetched.node = listed.document;
+                    fetched.listed = listed.nodes - 1;
+                    fetched.unknown_roles.merge(listed.unknown_roles);
+                    fetched.rect = rect;
+                    fetched.url = listed.url;
+                    return fetched;
+                }
+                ListingOutcome::OutOfTime => {
+                    fetched.out_of_time = true;
+                    return fetched;
+                }
+                ListingOutcome::Fallback => {}
+            }
         }
         self.fetch_details(object, origin, adjustments, &mut fetched).await;
         fetched
     }
 
-    /// Finds what the element of `queued`, which lies at `place`, is.
-    async fn identify(&self, queued: &Queued, place: Place) -> Result<Identity, RoleFailure> {
+    /// Finds what the element of `queued`, which lies in `within`, is.
+    async fn identify(&self, queued: &Queued, within: Within) -> Result<Identity, RoleFailure> {
         let atspi = match queued.known_role {
             Some(role) => role,
             None => answered_role(self.bus.role(&queued.object).await)?,
         };
-        let web_terminal = if place == Place::Document && quirks::may_be_web_terminal(atspi) {
-            is_web_terminal(self.bus, &queued.object).await?
+        let web = if within.in_document() && quirks::may_be_web_terminal(atspi) {
+            classify_web_element(self.bus, &queued.object).await?
         } else {
-            false
+            WebElement::Normal
         };
-        Ok(Identity {
-            atspi,
-            web_terminal,
-        })
+        Ok(Identity { atspi, web })
     }
 
     /// The listing of a document that hangs at `origin`, within `budget`.
@@ -881,11 +759,14 @@ impl Reader<'_> {
             future::join5(
                 self.bus.name(object),
                 self.bus.children(object),
-                self.bus.text(object),
+                optional((role != Role::Row).then_some(async { self.bus.text(object).await.ok() })),
                 optional((role == Role::Heading).then(|| self.bus.heading_level(object))),
-                optional((role == Role::Document).then(|| self.bus.document_url(object))),
+                optional(
+                    (role == Role::Document)
+                        .then(|| self.bus.document_url(object, quirks::DOCUMENT_URL_ATTRIBUTES)),
+                ),
             ),
-            self.locate(object, origin.place),
+            self.locate(object, origin.within),
         )
         .await;
         fetched.rect = rect;
@@ -894,7 +775,7 @@ impl Reader<'_> {
             return;
         }
         fetched.node.name = name.unwrap_or_default();
-        fetched.node.text = text.ok();
+        fetched.node.text = text;
         if is_option && quirks::names_option_by_label(&fetched.node) {
             fetched.node.name = self.bus.label(object).await.unwrap_or_default();
         }
@@ -915,8 +796,8 @@ impl Reader<'_> {
     }
 
     /// Where `object` is on screen. Only elements outside documents are located.
-    async fn locate(&self, object: &Object, place: Place) -> Option<Rect> {
-        optional((place == Place::Window).then(|| self.bus.extents(object))).await
+    async fn locate(&self, object: &Object, within: Within) -> Option<Rect> {
+        optional((!within.in_document()).then(|| self.bus.extents(object))).await
     }
 }
 
@@ -928,18 +809,141 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[case::the_embedded_page(Some("https://a.example/"), &["devtools://x", "https://a.example/"], Some("https://a.example/"))]
-    #[case::a_side_panel_had_the_focus(Some("chrome://side-panel/"), &["file:///page.html", "chrome://side-panel/"], Some("file:///page.html"))]
-    #[case::only_a_browser_page(Some("chrome://bookmarks/"), &["chrome://bookmarks/"], Some("chrome://bookmarks/"))]
+    #[case::the_embedded_page(
+        Some("https://a.example/"),
+        &["devtools://x", "https://a.example/"],
+        Some("https://a.example/")
+    )]
+    #[case::a_side_panel_had_the_focus(
+        Some("chrome://side-panel/"),
+        &["file:///page.html", "chrome://side-panel/"],
+        Some("file:///page.html")
+    )]
+    #[case::only_a_browser_page(Some("chrome://bookmarks/"), &["chrome://bookmarks/"], None)]
+    #[case::vscode_internal(Some("vscode-file://vscode-app/index.html"), &[], None)]
     #[case::no_embedded_document(None, &["about:blank", "http://b.example/"], Some("http://b.example/"))]
     #[case::no_documents(None, &[], None)]
-    fn the_reported_url_is_the_page(
+    fn the_reported_url_is_only_a_visitable_page(
         #[case] embedded: Option<&str>,
         #[case] walked: &[&str],
         #[case] expected: Option<&str>,
     ) {
         let walked = walked.iter().map(|&url| url.to_owned()).collect();
         assert_eq!(page_url(embedded.map(str::to_owned), walked).as_deref(), expected);
+    }
+
+    fn walked_with(document_urls: &[&str], documents: usize, dialog_covers_page: bool) -> Walked {
+        Walked {
+            reading: Reading {
+                root: Node::default(),
+                kind: WindowKind::Other,
+                loading: Loading::Finished,
+                url: None,
+                stats: ReadStats {
+                    nodes: 1,
+                    completeness: Completeness::Complete,
+                    unknown_roles: 0,
+                },
+            },
+            document_urls: document_urls.iter().map(|&u| u.to_owned()).collect(),
+            documents,
+            dialog_covers_page,
+        }
+    }
+
+    #[rstest]
+    #[case::chrome_omnibox(
+        Some("chrome://omnibox-popup.top-chrome/"),
+        &["chrome://omnibox-popup.top-chrome/"],
+        WindowKind::BrowserUi,
+        None
+    )]
+    #[case::edge_top_chrome(
+        None,
+        &["edge://omnibox-popup.top-chrome/"],
+        WindowKind::BrowserUi,
+        None
+    )]
+    #[case::brave_top_chrome(
+        None,
+        &["brave://tab-search.top-chrome/"],
+        WindowKind::BrowserUi,
+        None
+    )]
+    #[case::chrome_untrusted_top_chrome(
+        None,
+        &["chrome-untrusted://read-anything-side-panel.top-chrome/"],
+        WindowKind::BrowserUi,
+        None
+    )]
+    #[case::browser_ui_beside_real_page(
+        Some("chrome://omnibox-popup.top-chrome/"),
+        &["https://atuin.sh/"],
+        WindowKind::Other,
+        Some("https://atuin.sh/")
+    )]
+    #[case::browser_settings_not_visitable(
+        Some("chrome://settings/"),
+        &["chrome://settings/"],
+        WindowKind::Other,
+        None
+    )]
+    fn classify_detects_browser_ui_before_dropping_non_visitable_urls(
+        #[case] embedded_url: Option<&str>,
+        #[case] walked_urls: &[&str],
+        #[case] expected_kind: WindowKind,
+        #[case] expected_url: Option<&str>,
+    ) {
+        let embedded = embedded_url.map(|u| Embedded {
+            url: Some(u.to_owned()),
+        });
+        let reading =
+            classify(walked_with(walked_urls, walked_urls.len(), false), embedded, PageBuild::Done);
+        assert_eq!(reading.kind, expected_kind);
+        assert_eq!(reading.url.as_deref(), expected_url);
+    }
+
+    #[rstest]
+    #[case::building_without_documents(
+        None,
+        0,
+        false,
+        PageBuild::MayBeBuilding,
+        Loading::InProgress
+    )]
+    #[case::embedded_without_documents(
+        Some("https://a.example/"),
+        0,
+        false,
+        PageBuild::Done,
+        Loading::InProgress
+    )]
+    #[case::dialog_covers_missing_document(
+        Some("https://a.example/"),
+        0,
+        true,
+        PageBuild::Done,
+        Loading::Finished
+    )]
+    #[case::document_present(
+        Some("https://a.example/"),
+        1,
+        false,
+        PageBuild::MayBeBuilding,
+        Loading::Finished
+    )]
+    fn classify_marks_loading_when_expected_document_is_missing(
+        #[case] embedded_url: Option<&str>,
+        #[case] documents: usize,
+        #[case] dialog_covers_page: bool,
+        #[case] pages: PageBuild,
+        #[case] expected_loading: Loading,
+    ) {
+        let embedded = embedded_url.map(|u| Embedded {
+            url: Some(u.to_owned()),
+        });
+        let reading = classify(walked_with(&[], documents, dialog_covers_page), embedded, pages);
+        assert_eq!(reading.loading, expected_loading);
     }
 
     #[rstest]
@@ -967,140 +971,187 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case::window(Some(AtspiRole::FRAME), Subject::Window)]
-    #[case::document(Some(AtspiRole::DOCUMENT_WEB), Subject::Document)]
-    #[case::unknown(None, Subject::Document)]
-    fn an_element_of_an_unknown_role_is_checked_against_its_window(
-        #[case] role: Option<AtspiRole>,
-        #[case] expected: Subject,
-    ) {
-        assert_eq!(Subject::of(role), expected);
+    struct FnFetcher<F>(F);
+
+    impl<F> LevelFetcher for FnFetcher<F>
+    where
+        F: FnMut(Vec<Queued>, &ListingBudget) -> LevelOutcome + Send,
+    {
+        fn fetch_level(
+            &mut self,
+            level: Vec<Queued>,
+            budget: &ListingBudget,
+        ) -> impl Future<Output = LevelOutcome> + Send {
+            std::future::ready((self.0)(level, budget))
+        }
     }
 
-    fn fetched(text: Option<&str>, atspi: AtspiRole) -> Fetched {
+    fn test_obj(path: &str) -> Object {
+        Object::new(App::new(":1.5"), zbus::ObjectPath::try_from(path).expect("valid path"))
+    }
+
+    fn test_fetched(children: Vec<Object>, out_of_time: bool, listed: usize) -> Fetched {
         Fetched {
-            node: Node {
-                text: text.map(str::to_owned),
-                ..Node::default()
-            },
-            atspi: Some(atspi),
-            children: Vec::new(),
+            node: Node::default(),
+            atspi: Some(AtspiRole::FRAME),
+            state_answered: true,
+            out_of_time,
+            children,
             url: None,
             loading: Loading::Finished,
             terminal: None,
-            listed: 0,
+            listed,
             rect: None,
             within: Within::Window,
             unknown_roles: UnknownRoles::default(),
         }
     }
 
-    /// GNOME Calculator's spin row: an element that GTK 4 leaves out of the tree, whose text
-    /// repeats the value of the spin button inside it.
     #[rstest]
-    #[case::unlisted(AtspiRole::INVALID, None)]
-    #[case::listed(AtspiRole::LABEL, Some("2"))]
-    fn only_unlisted_elements_lose_the_text_that_their_children_repeat(
-        #[case] row: AtspiRole,
-        #[case] expected: Option<&str>,
+    #[case::out_of_time_before_deep_node(true)]
+    #[case::deep_node_before_out_of_time(false)]
+    #[tokio::test]
+    async fn walk_preserves_out_of_time_when_max_tree_depth_is_hit_in_same_level(
+        #[case] out_of_time_first: bool,
     ) {
-        let mut arena = Arena::default();
-        arena.push(usize::MAX, fetched(None, AtspiRole::FRAME), Place::Window);
-        arena.push(0, fetched(Some("2"), row), Place::Window);
-        arena.push(1, fetched(Some("2"), AtspiRole::SPIN_BUTTON), Place::Window);
-        let window = arena.into_tree();
-        assert_eq!(window.children[0].text.as_deref(), expected);
-    }
-
-    #[rstest]
-    #[case::a_showing_alert(1, AtspiRole::ALERT, Visibility::Showing, true)]
-    #[case::a_hidden_dialog(1, AtspiRole::DIALOG, Visibility::Hidden, false)]
-    #[case::a_deeper_dialog(2, AtspiRole::DIALOG, Visibility::Showing, false)]
-    #[case::a_panel(1, AtspiRole::STATIC, Visibility::Showing, false)]
-    fn a_showing_dialog_of_the_window_covers_the_page(
-        #[case] depth: usize,
-        #[case] role: AtspiRole,
-        #[case] visibility: Visibility,
-        #[case] expected: bool,
-    ) {
-        let mut totals = WalkTotals::default();
-        let origin = Origin {
-            depth,
-            ..Origin::root(Place::Window)
+        let root = Queued {
+            origin: Origin {
+                depth: MAX_TREE_DEPTH - 2,
+                ..Origin::root(Within::Window)
+            },
+            object: test_obj("/root"),
+            known_role: Some(AtspiRole::FRAME),
         };
-        let mut child = fetched(None, role);
-        child.node.visibility = visibility;
-        totals.record(origin, &mut child);
-        assert_eq!(totals.dialog_covers_page, expected);
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let mut rounds = 0_usize;
+        let mut fetcher = FnFetcher(|level: Vec<Queued>, _: &ListingBudget| {
+            rounds += 1;
+            let placed = level
+                .into_iter()
+                .map(|queued| match queued.object.path() {
+                    "/root" => Placed {
+                        origin: queued.origin,
+                        fetched: test_fetched(vec![test_obj("/a"), test_obj("/b")], false, 0),
+                    },
+                    "/a" => Placed {
+                        origin: queued.origin,
+                        fetched: if out_of_time_first {
+                            test_fetched(Vec::new(), true, 0)
+                        } else {
+                            test_fetched(vec![test_obj("/too_deep")], false, 0)
+                        },
+                    },
+                    "/b" => Placed {
+                        origin: queued.origin,
+                        fetched: if out_of_time_first {
+                            test_fetched(vec![test_obj("/too_deep")], false, 0)
+                        } else {
+                            test_fetched(Vec::new(), true, 0)
+                        },
+                    },
+                    other => panic!("unexpected object {other}"),
+                })
+                .collect();
+            LevelOutcome {
+                placed,
+                timed_out: false,
+            }
+        });
+
+        let walked = walk_levels(root, 100, deadline, &mut fetcher).await.expect("walk completes");
+
+        assert_eq!(rounds, 2, "out_of_time must stop the walk after the current level");
+        assert_eq!(walked.reading.stats.completeness, Completeness::OutOfTime);
     }
 
     #[rstest]
-    #[case::a_timeout(Err(Error::NoAnswer), Err(RoleFailure::TimedOut))]
-    #[case::a_failure(Err(Error::Platform("gone".into())), Err(RoleFailure::Failed))]
-    #[case::an_answer(Ok(AtspiRole::LABEL), Ok(AtspiRole::LABEL))]
-    fn a_timed_out_role_call_is_told_apart(
-        #[case] answer: Result<AtspiRole, Error>,
-        #[case] expected: Result<AtspiRole, RoleFailure>,
+    #[case::frontier_truncated_to_max_nodes(3, 0)]
+    #[case::listed_nodes_exhaust_max_nodes(4, 2)]
+    #[tokio::test]
+    async fn walk_preserves_out_of_time_when_max_nodes_is_hit_in_same_level(
+        #[case] max_nodes: usize,
+        #[case] listed_on_sibling: usize,
     ) {
-        assert_eq!(answered_role(answer), expected);
-    }
-
-    #[rstest]
-    #[case::none(&[], Completeness::Complete, 0)]
-    #[case::a_failure(&[RoleFailure::Failed], Completeness::Complete, 1)]
-    #[case::a_timeout(&[RoleFailure::Failed, RoleFailure::TimedOut], Completeness::OutOfTime, 2)]
-    fn a_timed_out_role_call_makes_the_read_run_out_of_time(
-        #[case] failures: &[RoleFailure],
-        #[case] expected: Completeness,
-        #[case] count: usize,
-    ) {
-        let mut totals = WalkTotals::default();
-        for &failure in failures {
-            let mut element = fetched(None, AtspiRole::LABEL);
-            element.unknown_roles.add(failure);
-            totals.record(Origin::root(Place::Window), &mut element);
-        }
-        assert_eq!(totals.unknown_roles.count, count);
-        assert_eq!(totals.unknown_roles.completeness(Completeness::Complete), expected);
-    }
-
-    #[rstest]
-    fn each_element_takes_its_children_in_reading_order() {
-        let at = |text: &str, y: i32| {
-            let mut element = fetched(Some(text), AtspiRole::LABEL);
-            element.rect = Some(Rect {
-                x: 0,
-                y,
-                width: 10,
-                height: 10,
-            });
-            element
+        let root = Queued {
+            origin: Origin::root(Within::Window),
+            object: test_obj("/root"),
+            known_role: Some(AtspiRole::FRAME),
         };
-        let mut arena = Arena::default();
-        arena.push(usize::MAX, fetched(None, AtspiRole::FRAME), Place::Window);
-        arena.push(0, at("a", 0), Place::Window);
-        arena.push(0, at("b", 10), Place::Document);
-        // GTK 3 lists the children of a grid in reverse order.
-        arena.push(1, at("a2", 10), Place::Window);
-        arena.push(1, at("a1", 0), Place::Window);
-        arena.push(2, at("b2", 10), Place::Document);
-        arena.push(2, at("b1", 0), Place::Document);
-        let window = arena.into_tree();
-        let texts = |node: &Node| -> Vec<String> {
-            node.children.iter().filter_map(|child| child.text.clone()).collect()
-        };
-        assert_eq!(texts(&window), ["a", "b"]);
-        assert_eq!(texts(&window.children[0]), ["a1", "a2"]);
-        assert_eq!(texts(&window.children[1]), ["b2", "b1"], "a document keeps its order");
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let mut rounds = 0_usize;
+        let mut fetcher = FnFetcher(|level: Vec<Queued>, _: &ListingBudget| {
+            rounds += 1;
+            let placed = level
+                .into_iter()
+                .map(|queued| match queued.object.path() {
+                    "/root" => Placed {
+                        origin: queued.origin,
+                        fetched: test_fetched(
+                            vec![test_obj("/c1"), test_obj("/c2"), test_obj("/c3")],
+                            false,
+                            0,
+                        ),
+                    },
+                    "/c1" => Placed {
+                        origin: queued.origin,
+                        fetched: test_fetched(vec![test_obj("/grandchild")], true, 0),
+                    },
+                    "/c2" | "/c3" => Placed {
+                        origin: queued.origin,
+                        fetched: test_fetched(
+                            vec![test_obj("/other_grandchild")],
+                            false,
+                            listed_on_sibling,
+                        ),
+                    },
+                    other => panic!("unexpected object {other}"),
+                })
+                .collect();
+            LevelOutcome {
+                placed,
+                timed_out: false,
+            }
+        });
+
+        let walked =
+            walk_levels(root, max_nodes, deadline, &mut fetcher).await.expect("walk completes");
+
+        assert_eq!(rounds, 2, "out_of_time must stop before another level runs");
+        assert_eq!(walked.reading.stats.completeness, Completeness::OutOfTime);
     }
 
     #[rstest]
-    fn a_window_with_one_child_keeps_it() {
-        let mut arena = Arena::default();
-        arena.push(usize::MAX, fetched(None, AtspiRole::FRAME), Place::Window);
-        arena.push(0, fetched(Some("a"), AtspiRole::LABEL), Place::Window);
-        let window = arena.into_tree();
-        assert_eq!(window.children.len(), 1);
+    #[tokio::test]
+    async fn walk_reports_truncated_when_max_nodes_hit_without_timeout() {
+        let root = Queued {
+            origin: Origin::root(Within::Window),
+            object: test_obj("/root"),
+            known_role: Some(AtspiRole::FRAME),
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let mut fetcher = FnFetcher(|level: Vec<Queued>, _: &ListingBudget| {
+            let placed = level
+                .into_iter()
+                .map(|queued| match queued.object.path() {
+                    "/root" => Placed {
+                        origin: queued.origin,
+                        fetched: test_fetched(vec![test_obj("/c1"), test_obj("/c2")], false, 0),
+                    },
+                    _ => Placed {
+                        origin: queued.origin,
+                        fetched: test_fetched(Vec::new(), false, 0),
+                    },
+                })
+                .collect();
+            LevelOutcome {
+                placed,
+                timed_out: false,
+            }
+        });
+
+        let walked = walk_levels(root, 2, deadline, &mut fetcher).await.expect("walk completes");
+
+        assert_eq!(walked.reading.stats.completeness, Completeness::Truncated);
+        assert_eq!(walked.reading.stats.nodes, 2);
     }
 }

@@ -7,6 +7,7 @@ pub mod search;
 mod session_watch;
 pub mod signing;
 mod stop_file;
+mod storage;
 pub mod store;
 mod supervisor;
 #[cfg(test)]
@@ -21,13 +22,14 @@ use atuin_domain::record::HostId;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
+#[cfg(test)]
 use self::index::DesktopIndex;
 use self::session_watch::SessionWatch;
-use self::signing::Signing;
 pub use self::stop_file::{Requested, StopFile, StopFileError};
+pub use self::storage::{Opened, StorageDeleteError, StorageOptions};
 use self::store::{Deleted, DesktopStore, Selection};
 use self::supervisor::Supervisor;
-pub use self::supervisor::{DeleteError, HelperCommand, Opened, RequestError, Spawn};
+pub use self::supervisor::{DeleteError, HelperCommand, RequestError, Spawn};
 
 /// The name of the helper's executable, without the platform's extension.
 pub const HELPER_NAME: &str = "atuin-desktop-capture";
@@ -71,6 +73,13 @@ pub struct Published {
     pub requested: Requested,
 }
 
+/// An atomic snapshot of desktop capture's effective state and stop flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusSnapshot {
+    pub state: CaptureState,
+    pub stopped: bool,
+}
+
 /// Desktop capture in the daemon: the store and index, and the supervisor of the helper.
 pub struct DesktopCapture {
     published: watch::Receiver<Published>,
@@ -81,7 +90,10 @@ pub struct DesktopCapture {
 enum Control {
     Supervisor(Supervisor),
     /// The stop file alone, for a capture that doesn't run a supervisor.
-    StopFile(StopFile),
+    StopFile {
+        file: StopFile,
+        publisher: watch::Sender<Published>,
+    },
 }
 
 impl DesktopCapture {
@@ -94,13 +106,23 @@ impl DesktopCapture {
     pub async fn open(settings: &Settings) -> Self {
         match settings.host_id().await {
             Ok(host) => {
-                let spawner = Arc::new(HelperCommand::new(Signing::for_platform()));
-                Self::open_with(settings, host, spawner, session_watch::for_platform()).await
+                let spawner = Arc::new(HelperCommand::for_platform());
+                Self::open_with(
+                    settings,
+                    host,
+                    spawner,
+                    session_watch::for_platform(),
+                    StorageOptions::default(),
+                )
+                .await
             }
-            Err(err) => Self::failed(
-                format!("could not read this host's id: {err}"),
-                StopFile::in_dir(settings.desktop_capture_dir()),
-            ),
+            Err(err) => {
+                Self::failed(
+                    format!("could not read this host's id: {err}"),
+                    StopFile::in_dir(settings.desktop_capture_dir()),
+                )
+                .await
+            }
         }
     }
 
@@ -109,29 +131,34 @@ impl DesktopCapture {
     #[cfg(test)]
     #[must_use]
     pub fn nop() -> Self {
+        let (publisher, published) = watch::channel(Published {
+            state: CaptureState::Disabled,
+            requested: Requested::Running,
+        });
         Self {
-            published: watch::channel(Published {
-                state: CaptureState::Disabled,
-                requested: Requested::Running,
-            })
-            .1,
-            control: Control::StopFile(StopFile::in_dir(PathBuf::from(
-                "/nonexistent/desktop-capture",
-            ))),
+            published,
+            control: Control::StopFile {
+                file: StopFile::in_dir(PathBuf::from("/nonexistent/desktop-capture")),
+                publisher,
+            },
         }
     }
 
     /// A capture that serves nothing. Its `stop` and `start` still keep the stop file, so that a
     /// stop lasts until a later daemon starts capture.
-    fn failed(error: String, stop_file: StopFile) -> Self {
+    async fn failed(error: String, stop_file: StopFile) -> Self {
         error!(%error, "desktop capture is unavailable");
+        let requested = stop_file.requested().await;
+        let (publisher, published) = watch::channel(Published {
+            state: CaptureState::Failed { error },
+            requested,
+        });
         Self {
-            published: watch::channel(Published {
-                state: CaptureState::Failed { error },
-                requested: Requested::Running,
-            })
-            .1,
-            control: Control::StopFile(stop_file),
+            published,
+            control: Control::StopFile {
+                file: stop_file,
+                publisher,
+            },
         }
     }
 
@@ -140,9 +167,11 @@ impl DesktopCapture {
         host: HostId,
         spawner: Arc<dyn Spawn>,
         sessions: Box<dyn SessionWatch>,
+        storage_options: StorageOptions,
     ) -> Self {
         let stop_file = StopFile::in_dir(settings.desktop_capture_dir());
-        let supervisor = Supervisor::start(settings, host, spawner, sessions, stop_file).await;
+        let supervisor =
+            Supervisor::start(settings, host, spawner, sessions, stop_file, storage_options).await;
         Self {
             published: supervisor.published(),
             control: Control::Supervisor(supervisor),
@@ -152,30 +181,41 @@ impl DesktopCapture {
     const fn supervisor(&self) -> Option<&Supervisor> {
         match &self.control {
             Control::Supervisor(supervisor) => Some(supervisor),
-            Control::StopFile(_) => None,
+            Control::StopFile { .. } => None,
+        }
+    }
+
+    /// Reads the effective capture state and stop flag atomically from the same published snapshot.
+    #[must_use]
+    pub fn status_snapshot(&self) -> StatusSnapshot {
+        let published = self.published.borrow();
+        let state = match self.store().and_then(DesktopStore::failure) {
+            Some(error) => CaptureState::Failed {
+                error: error.to_string(),
+            },
+            None => published.state.clone(),
+        };
+        StatusSnapshot {
+            state,
+            stopped: published.requested == Requested::Stopped,
         }
     }
 
     /// Where capture stands. A store that fails every operation shows as `Failed`.
     #[must_use]
     pub fn state(&self) -> CaptureState {
-        if let Some(error) = self.store().and_then(DesktopStore::failure) {
-            return CaptureState::Failed {
-                error: error.to_string(),
-            };
-        }
-        self.published.borrow().state.clone()
+        self.status_snapshot().state
     }
 
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.state() == CaptureState::Running
+        self.store().and_then(DesktopStore::failure).is_none()
+            && self.published.borrow().state == CaptureState::Running
     }
 
     /// Whether the user stopped capture, which holds in every state, including `Disabled` and
     /// `NoApps`.
-    ///
-    /// A capture that doesn't run a supervisor reports `false`.
+    #[cfg(test)]
     #[must_use]
     pub fn stopped(&self) -> bool {
         self.published.borrow().requested == Requested::Stopped
@@ -221,7 +261,15 @@ impl DesktopCapture {
     async fn request(&self, requested: Requested) -> Result<(), RequestError> {
         match &self.control {
             Control::Supervisor(supervisor) => supervisor.request(requested).await,
-            Control::StopFile(file) => Ok(file.set(requested).await?),
+            Control::StopFile { file, publisher } => {
+                file.set(requested).await?;
+                publisher.send_if_modified(|published| {
+                    let changed = published.requested != requested;
+                    published.requested = requested;
+                    changed
+                });
+                Ok(())
+            }
         }
     }
 
@@ -263,6 +311,7 @@ impl DesktopCapture {
         self.supervisor()?.opened().map(Opened::store)
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn index(&self) -> Option<&DesktopIndex> {
         self.supervisor()?.opened()?.index()
@@ -282,7 +331,7 @@ pub fn helper_path(settings: &Settings) -> PathBuf {
     if let Some(path) = &settings.desktop_capture.helper_path {
         return path.clone();
     }
-    let mut path = std::env::current_exe().unwrap_or_else(|err| {
+    let mut path = atuin_common::os::process::current_exe().unwrap_or_else(|err| {
         warn!(?err, "could not find the running executable, so the helper is looked up in PATH");
         PathBuf::new()
     });
@@ -326,5 +375,31 @@ mod tests {
         }
 
         assert_eq!(store_exists(&dir), exists);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn failed_capture_reads_and_updates_stop_file_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stop_file = StopFile::in_dir(dir.path().join("desktop-capture"));
+        stop_file.create().await.expect("create stop file");
+
+        let capture = DesktopCapture::failed("host id failed".to_owned(), stop_file).await;
+        assert!(capture.stopped());
+        assert!(!capture.is_running());
+        assert_eq!(capture.status_snapshot(), StatusSnapshot {
+            state: CaptureState::Failed {
+                error: "host id failed".to_owned(),
+            },
+            stopped: true,
+        });
+
+        capture.start().await.expect("start");
+        assert!(!capture.stopped());
+        assert!(!capture.status_snapshot().stopped);
+
+        capture.stop().await.expect("stop");
+        assert!(capture.stopped());
+        assert!(capture.status_snapshot().stopped);
     }
 }

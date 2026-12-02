@@ -79,6 +79,7 @@ getrandom = "0.4"
 glob-match = "0.2"
 http = "1"
 humantime = "2"
+hyper = "1"
 hyper-tls = "0.6"
 hyper-util = "0.1"
 i18n-embed = { version = "0.16", features = ["fluent-system"] }

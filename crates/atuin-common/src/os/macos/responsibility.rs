@@ -106,15 +106,19 @@ impl DisclaimedCommand {
         let mut entry = key.into();
         entry.push("=");
         entry.push(value);
-        let entry = c_string(entry);
-        if let (Ok(entries), Ok(entry)) = (&mut self.env, &entry)
-            && let Some(earlier) =
-                entries.iter_mut().find(|earlier| key_of(earlier) == key_of(entry))
-        {
-            *earlier = entry.clone();
-            return self;
+        match (&mut self.env, c_string(entry)) {
+            (Ok(entries), Ok(entry)) => {
+                if let Some(earlier) =
+                    entries.iter_mut().find(|earlier| key_of(earlier) == key_of(&entry))
+                {
+                    *earlier = entry;
+                } else {
+                    entries.push(entry);
+                }
+            }
+            (Ok(_), Err(error)) => self.env = Err(error),
+            (Err(_), _) => {}
         }
-        push(&mut self.env, entry);
         self
     }
 

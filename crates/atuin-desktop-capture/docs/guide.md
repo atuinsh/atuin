@@ -20,20 +20,20 @@ stored. [Known gaps](known-gaps.md) lists what capture is known to miss.
    cargo install --path crates/atuin --locked --features desktop-capture
    ```
 
-2. If mainline atuin is installed, such as from the install script or from
-   Homebrew, take it off `PATH`. Otherwise that atuin replaces the daemon, and
-   capture stops without a message:
+2. If mainline `atuin` is installed, such as from the install script or from
+   Homebrew, take it off `PATH`. Otherwise that `atuin` replaces the daemon,
+   and capture stops without a message:
 
    ```sh
-   # atuin from the install script:
+   # Atuin from the install script:
    mv ~/.atuin/bin/atuin ~/.atuin/bin/atuin.mainline
-   # Homebrew's atuin, and its service if you started one:
+   # Homebrew's Atuin, and its service if you started one:
    brew unlink atuin
    brew services stop atuin
    ```
 
    Then open a new terminal, and check that `which atuin` prints
-   `~/.cargo/bin/atuin`. [Run only this atuin](#run-only-this-atuin) has the
+   `~/.cargo/bin/atuin`. [Run only this `atuin`](#run-only-this-atuin) has the
    details.
 
 3. Run `atuin setup`. Turn on desktop capture in the Desktop row, and turn on
@@ -67,23 +67,24 @@ The rest of this guide explains each step in more detail. [The
 reference](#reference) at the end lists the commands, the MCP tools, the prompt
 hook, and the settings.
 
-## Go back to mainline atuin
+## Go back to mainline `atuin`
 
-Mainline atuin is any atuin without desktop capture. For example, it can be an
-atuin from the install script, from Homebrew, or from your own build of `main`.
+Mainline `atuin` is any `atuin` binary without desktop capture. For example, it
+can be an `atuin` from the install script, from Homebrew, or from your own
+build of `main`.
 
-1. Run `atuin setup --only --no-desktop-capture` with the atuin that has
+1. Run `atuin setup --only --no-desktop-capture` with the `atuin` that has
    capture. The command removes what setup wrote for capture, including the
    prompt hook.
-2. Restore mainline atuin. Run `mv ~/.atuin/bin/atuin.mainline
+2. Restore mainline `atuin`. Run `mv ~/.atuin/bin/atuin.mainline
    ~/.atuin/bin/atuin` or `brew link atuin`, and then `cargo uninstall atuin`.
    For your own build, run `cargo install` from its checkout instead.
-3. Run mainline atuin's `atuin setup` again, from a terminal where `claude` is
-   on `PATH`. Check with `claude mcp get atuin` that Claude Code's MCP entry
-   names mainline atuin.
+3. Run `atuin setup` with mainline `atuin` again, from a terminal where
+   `claude` is on `PATH`. Check with `claude mcp get atuin` that Claude Code's
+   MCP entry names mainline `atuin`.
 
 If you skip step 1, remove the `UserPromptSubmit` hook from
-`~/.claude/settings.json` by hand, because mainline atuin doesn't know that
+`~/.claude/settings.json` by hand, because mainline `atuin` doesn't know that
 hook.
 
 ## Install
@@ -102,27 +103,28 @@ To update, pull the branch and run the same `cargo install` again. The next
 `atuin` command replaces the daemon of the old build. On macOS, the new helper
 keeps the Accessibility permission.
 
-### Run only this atuin
+### Run only this `atuin`
 
-Your shells, their hooks, and the daemon must all run the atuin in
-`~/.cargo/bin`. Each atuin replaces a daemon of another build, and the daemon
-of mainline atuin doesn't run capture. One old terminal or tmux pane that still
-runs mainline atuin is enough to stop capture. On macOS, each replacement also
-shows a "Background Items Added" notification.
+Your shells, their hooks, and the daemon must all run the `atuin` in
+`~/.cargo/bin`. Each `atuin` replaces a daemon of another build, and the daemon
+of mainline `atuin` doesn't run capture. One old terminal or tmux pane that
+still runs mainline `atuin` is enough to stop capture. On macOS, each
+replacement also shows a "Background Items Added" notification.
 
-Mainline atuin often comes first on `PATH`, even after `cargo install`.
-The install script adds `~/.atuin/bin` to `PATH` in your shell's startup files.
-On macOS, rustup's default setup puts `~/.cargo/bin` last.
+Mainline `atuin` often comes first on `PATH`, even after `cargo install`. The
+install script adds `~/.atuin/bin` to `PATH` in your shell's startup files. On
+macOS, rustup's default setup puts `~/.cargo/bin` last.
 
-To switch to this atuin:
+To switch to this `atuin`:
 
-1. Take the other atuin off `PATH`. For atuin from the install script, rename
-   it with `mv ~/.atuin/bin/atuin ~/.atuin/bin/atuin.mainline`. For Homebrew's
-   atuin, run `brew unlink atuin`, which keeps the package installed. If you
-   ran `brew services start atuin`, also run `brew services stop atuin`,
-   because that service runs Homebrew's atuin regardless of `PATH`.
+1. Take the other `atuin` off `PATH`. For `atuin` from the install script,
+   rename it with `mv ~/.atuin/bin/atuin ~/.atuin/bin/atuin.mainline`. For
+   Homebrew's `atuin`, run `brew unlink atuin`, which keeps the package
+   installed. If you ran `brew services start atuin`, also run
+   `brew services stop atuin`, because that service runs Homebrew's `atuin`
+   regardless of `PATH`.
 2. Put `~/.cargo/bin` first on `PATH`. Add this line to your shell's startup
-   file, after the line that sets up the other atuin and before `atuin init`:
+   file, after the line that sets up the other `atuin` and before `atuin init`:
 
    ```sh
    export PATH="$HOME/.cargo/bin:$PATH"
@@ -133,12 +135,12 @@ To switch to this atuin:
    the change.
 4. Open a new terminal, and check that the first line of `which -a atuin` is
    `~/.cargo/bin/atuin`. Then run `atuin setup`, which moves the daemon, its
-   launch agent or login files, and the hooks to this atuin.
+   launch agent or login files, and the hooks to this `atuin`.
 
-Atuin warns you when another atuin is in the way. `atuin setup`,
-`atuin desktop-capture status`, and `atuin doctor` each name the other atuin
+Atuin warns you when another `atuin` is in the way. `atuin setup`,
+`atuin desktop-capture status`, and `atuin doctor` each name the other `atuin`
 and the command that fixes the problem. If `status` itself fails with "needs an
-`atuin` with desktop capture", mainline atuin is still first on `PATH`.
+`atuin` with desktop capture", mainline `atuin` is still first on `PATH`.
 
 ## Turn capture on
 
@@ -164,9 +166,9 @@ Items Added" notification covers the switch, close the notification first.
 Capture starts as soon as setup notices the grant. If you press esc to grant
 the permission later, run `atuin setup` again when you are ready.
 
-If you turned capture off before, the pane may show the entry as on while setup
-keeps waiting. That entry belongs to an old certificate. Remove it with the
-minus button, and turn on the new entry that appears within a minute.
+If you turned capture off before, the pane may show the entry as on even though
+setup keeps waiting. That entry belongs to an old certificate. Remove it with
+the minus button, and turn on the new entry that appears within a minute.
 
 Capture pauses while the screen is locked, and it never stores the lock screen.
 
@@ -182,12 +184,15 @@ need a restart. `atuin desktop-capture apps` tells you which ones.
 
 ### VS Code
 
-VS Code exposes the text of its editor only with this line in its
+On Linux, VS Code exposes the text of its editor only with this line in its
 `settings.json`, followed by a restart:
 
 ```json
 "editor.accessibilitySupport": "on"
 ```
+
+On macOS, VS Code's default `"auto"` works on its own after a short startup
+delay. Setting `"on"` on macOS avoids that delay.
 
 Capture never reads VS Code's terminal panel.
 
@@ -223,9 +228,9 @@ changes the limit.
 What capture stored can leave your machine through an agent:
 
 - With Atuin's Claude Code hooks, each prompt carries a list of the windows,
-  dialogs, and notifications of the last 10 minutes. The list holds their
-  titles and URLs, and the message of each dialog. It doesn't hold the text of
-  the windows.
+  dialogs, and notifications since the previous prompt in that session, up to
+  10 minutes back by default. The list holds their titles and URLs, and the
+  message of each dialog. It doesn't hold the text of the windows.
 - With the MCP server, an agent can search and read the text of every captured
   window. Claude Code asks you before it calls a tool, unless you allowed the
   tool.
@@ -251,9 +256,10 @@ Add the applications that capture should never read to `exclude` in the
 exclude = ["KeePassXC", "Signal"]
 ```
 
-The config file is `~/.atuin/config.toml` if that file exists, and
-`~/.config/atuin/config.toml` otherwise. The running daemon applies the change
-at once.
+The config file is `~/.atuin/config.toml` by default, unless `ATUIN_CONFIG_DIR`
+or `ATUIN_HOME` overrides that path. On an existing installation that already
+has a config file at `~/.config/atuin/config.toml` and none in `~/.atuin/`,
+Atuin uses that file instead. The running daemon applies the change at once.
 
 To capture only the applications that you name, run
 `atuin desktop-capture apps`, which offers to replace `apps = "all"` with a
@@ -292,7 +298,7 @@ open windows again.
 Setup stops the helper, takes the prompt hook out of Claude Code, and undoes
 what it wrote for capture. On macOS, you can remove the entry in the
 Accessibility pane with the minus button. Turn capture off before you switch to
-an atuin without capture, because only a build with capture can undo its setup.
+an `atuin` without capture, because only a build with capture can undo its setup.
 
 ## When an application reads as empty
 
@@ -330,24 +336,28 @@ of your windows, so check their output before you pass it on.
   `atuin setup`. `start` resumes capture, and it also retries at once after a
   failure. `start` waits up to 5 seconds and prints the state that capture
   reached.
-- `log` lists the most recent segments with their ids. `--kind` keeps one kind
-  and can be repeated. The kinds are `active`, `dialog`, `background`, and
-  `notification`. `--limit` caps the list.
+- `log` lists the most recent segments with their ids. `--kind` takes one kind
+  or a comma-separated list, and can be repeated. The kinds are `active`,
+  `dialog`, `background`, and `notification`. `--limit` caps the list, and
+  `--style` picks `table`, `json`, or `ndjson`.
 - `search <words>` searches the text, applications, and titles of the captured
-  windows and notifications. It takes these filters:
+  windows and notifications. It takes these options:
   - `--kind`, as for `log`.
   - `--app`, by the name that the hits show, ignoring case.
   - `--after` and `--before`. They take a duration such as `2h`, an RFC 3339
     time, or a date such as `yesterday`.
-  - `--style`, which is `plain`, `pretty`, `json`, or `ndjson`.
+  - `--limit`, which caps the number of hits.
+  - `--style`, which is `auto`, `plain`, `pretty`, `json`, or `ndjson`.
 - `delete` deletes the segments that `--app`, `--after`, and `--before` select.
-  `--all` deletes everything, and `--id <id>` deletes one segment. The command
-  asks first, and `--yes` skips the question. The deleted content doesn't
-  remain in the files of the store or of the search index.
+  `--all` deletes everything, and `--id <id>` deletes one segment by its own id
+  or the id of one of its snapshots. The command asks first, and `--yes` skips
+  the question. The deleted content doesn't remain in the files of the store or
+  of the search index.
 - `show <id>` prints the latest snapshot of a segment, or the snapshot with
   that id. `--first` prints the first snapshot, and `--snapshot <id>` picks
   another snapshot.
-- `snapshots <id>` lists every snapshot of a segment, oldest first.
+- `snapshots <id>` lists every snapshot of a segment, oldest first. `--style`
+  picks `table`, `json`, or `ndjson`.
 - `stats` totals the store, and each application's segments of the last 24
   hours.
 - `apps` finds the applications that expose content, and asks for a restart of

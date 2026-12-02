@@ -8,8 +8,8 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::{DefaultTerminal, Frame};
 
-use super::super::view::next_key;
-use super::super::widgets::{button, hints, paragraph, title};
+use super::super::view::{ScreenEvent, next_screen_event};
+use super::super::widgets::{Focus, button, hints, paragraph, title};
 
 /// How the user left the start page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +27,7 @@ pub(super) async fn ask(terminal: &mut DefaultTerminal) -> Result<StartOutcome> 
     let mut page = StartPage::default();
     loop {
         terminal.draw(|frame| page.draw(frame))?;
-        if let Some(key) = next_key().await?
+        if let ScreenEvent::Key(key) = next_screen_event().await?
             && let Some(outcome) = page.handle(key)
         {
             return Ok(outcome);
@@ -76,16 +76,20 @@ impl StartPage {
         None
     }
 
+    fn focus_for(self, button: Button) -> Focus {
+        Focus::at(self.button, button)
+    }
+
     fn draw(self, frame: &mut Frame<'_>) {
-        let mut lines = title(Vec::new());
+        let mut lines = title([]);
         lines.push(Line::from("  Desktop capture is stopped".bold()));
         lines.push(Line::default());
         for text in Self::EXPLANATION {
             lines.extend(paragraph(text, 2, frame.area().width, Style::default()));
             lines.push(Line::default());
         }
-        lines.push(button(self.button == Button::Start, "Start desktop capture now"));
-        lines.push(button(self.button == Button::LeaveStopped, "Leave it stopped"));
+        lines.push(button(self.focus_for(Button::Start), "Start desktop capture now"));
+        lines.push(button(self.focus_for(Button::LeaveStopped), "Leave it stopped"));
         lines.push(Line::default());
         lines.push(hints(&[("enter", "choose"), ("↑↓", "move"), ("esc", "leave it stopped")]));
         frame.render_widget(Paragraph::new(lines), frame.area());

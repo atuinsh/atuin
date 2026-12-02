@@ -317,6 +317,14 @@ impl Cmd {
         // Logging is set up from the settings, so what loading them logs waits for it.
         let (settings, held) = HeldEvents::hold(Settings::new);
         let settings = settings.wrap_err("could not load client settings")?;
+        #[cfg(feature = "desktop-capture")]
+        if let Self::DesktopCapture(cmd) = &self
+            && cmd.is_login()
+            && (!settings.desktop_capture.enabled || !settings.daemon.enabled)
+        {
+            drop(sink);
+            return Ok(None);
+        }
         let logging = self
             .log_config(&settings)
             .map_or_else(LogCtx::without_logs, |config| LogCtx::try_enable("atuin", &config))
@@ -382,7 +390,7 @@ impl Cmd {
         let theme = theme_manager.load_theme(theme_name.as_str());
 
         match self {
-            Self::Setup(setup) => setup.run(&settings, &db, &sqlite_store).await,
+            Self::Setup(setup) => setup.run(&Arc::new(settings), &db, &sqlite_store).await,
             Self::Import(import) => {
                 import.run(&db).await?;
                 // Sync sends the record store, and the importers only write the history database.
@@ -541,6 +549,9 @@ impl Cmd {
             Self::Ai(cmd) => cmd.log_config(settings),
 
             Self::Internal(cmd) => cmd.log_config(),
+
+            #[cfg(feature = "desktop-capture")]
+            Self::DesktopCapture(cmd) if cmd.is_login() => None,
 
             _ => Some(LogConfig::stderr_only()),
         }

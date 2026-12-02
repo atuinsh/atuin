@@ -103,7 +103,7 @@ impl Pacing {
     }
 
     pub fn rest_after(self, read_time: Duration) -> Duration {
-        (read_time * self.factor).clamp(self.min, self.max)
+        read_time.saturating_mul(self.factor).min(self.max).max(self.min)
     }
 }
 

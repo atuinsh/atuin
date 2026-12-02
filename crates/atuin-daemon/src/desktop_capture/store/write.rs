@@ -1,12 +1,11 @@
 //! The write path: the transactions that start, observe, and end segments.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use atuin_desktop_capture::{
-    Background, Content, Dialog, Notification, Segment, SegmentId, Snapshot, SnapshotContent,
-    Trigger,
+    Background, Content, Dialog, Notification, Snapshot, SnapshotContent, Trigger,
 };
 use tracing::warn;
 
@@ -14,14 +13,13 @@ use super::delta;
 use super::keyspaces::{Keyspaces, Reader, Writer};
 use super::model::{ContentKey, IndexItem, SegmentInfo, SegmentKey, SegmentKind, StoreError};
 use super::open::OpenSegments;
-use super::run::{BackgroundEnd, OpenSegment, Unstarted};
-use super::schema::{BodyKind, SegmentStart, StoredBody, StoredContent};
+use super::schema::{BodyKind, SegmentStart, StoredBody, StoredContent, Timestamp};
 use super::tree::Expanded;
 
 /// One snapshot of a segment's window, on its way to the store.
 pub struct Observation {
     at: SystemTime,
-    /// `None` for a dialog, which capture reads when it appears.
+    /// `None` for a dialog or a notification, which capture reads when it appears.
     trigger: Option<Trigger>,
     content: SnapshotContent,
 }
@@ -124,30 +122,6 @@ impl From<Background> for FirstObservation {
     }
 }
 
-/// A record that starts an active segment.
-pub struct ActiveStart {
-    /// The helper's id of the segment.
-    pub id: SegmentId,
-    pub start: Unstarted,
-}
-
-impl From<Segment> for ActiveStart {
-    fn from(segment: Segment) -> Self {
-        Self {
-            id: segment.id,
-            start: Unstarted {
-                at: segment.started,
-                start: SegmentStart {
-                    kind: SegmentKind::Active,
-                    app: segment.app,
-                    title: segment.title,
-                    url: segment.url,
-                },
-            },
-        }
-    }
-}
-
 /// An observation that is ready to store.
 pub struct PendingObservation {
     segment: SegmentKey,
@@ -177,6 +151,19 @@ pub struct NewContent {
     pub tree: Vec<u8>,
     /// The text that the search index makes searchable.
     pub text: String,
+}
+
+/// A segment end to commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentEnd {
+    pub key: SegmentKey,
+    pub at: SystemTime,
+}
+
+/// A started segment returned from [`start`].
+pub struct StartedSegment {
+    pub key: SegmentKey,
+    pub info: SegmentInfo,
 }
 
 impl PendingObservation {
@@ -245,15 +232,15 @@ fn observe(
     };
     let text = IndexItem::text_of(&tree.decode().map_err(StoreError::SentTree)?);
     let tree = tree.into_bytes();
-    let bytes = match base {
-        Some(base) => delta::delta(&tree, &base.tree),
-        None => delta::whole(&tree),
-    };
-    let content = StoredContent {
-        base: base.map(|base| base.hash),
-        bytes: &bytes,
-    };
-    writer.insert_content(key, &content)?;
+    let base_hash = base.map(|base| base.hash);
+    let base_tree = base.map(|base| base.tree.as_slice());
+    delta::compress_with(&tree, base_tree, |bytes| {
+        let content = StoredContent {
+            base: base_hash,
+            bytes,
+        };
+        writer.insert_content(key, &content)
+    })?;
     Ok(Observed::New(NewContent { key, tree, text }))
 }
 
@@ -263,7 +250,7 @@ pub fn start(
     open: &OpenSegments,
     at: SystemTime,
     start: &SegmentStart,
-) -> Result<OpenSegment, StoreError> {
+) -> Result<StartedSegment, StoreError> {
     let mut writer = keyspaces.write()?;
     let segment = start_in(&mut writer, open, at, start)?;
     commit_started(writer, open, segment)
@@ -272,7 +259,7 @@ pub fn start(
 /// A background segment that [`start_background`] started, with what its first observation
 /// stored.
 pub struct StartedBackground {
-    pub segment: OpenSegment,
+    pub segment: StartedSegment,
     pub observed: Observed,
     /// The URL of the segment's start.
     pub url: Option<String>,
@@ -322,19 +309,19 @@ fn start_in(
     open: &OpenSegments,
     at: SystemTime,
     start: &SegmentStart,
-) -> Result<OpenSegment, StoreError> {
-    let info = SegmentInfo::new(at, start);
+) -> Result<StartedSegment, StoreError> {
+    let info = start.info(at);
     let key = writer.start_segment(at.into(), start)?;
     open.insert(key);
-    Ok(OpenSegment::new(key, info))
+    Ok(StartedSegment { key, info })
 }
 
 /// Commits the start of `segment`, and takes the segment out of `open` when the commit fails.
 fn commit_started(
     writer: Writer<'_>,
     open: &OpenSegments,
-    segment: OpenSegment,
-) -> Result<OpenSegment, StoreError> {
+    segment: StartedSegment,
+) -> Result<StartedSegment, StoreError> {
     let key = segment.key;
     writer.commit().inspect_err(|_| open.remove(key)).map(|()| segment)
 }
@@ -355,17 +342,18 @@ pub fn end(
     clippy::significant_drop_tightening,
     reason = "false positive: the commit consumes the transaction"
 )]
-pub fn end_background(
+pub fn end_background<E: AsRef<SegmentEnd>>(
     keyspaces: &Keyspaces,
     open: &OpenSegments,
-    ends: &[BackgroundEnd],
+    ends: &[E],
 ) -> Result<(), StoreError> {
     let mut writer = keyspaces.write()?;
     for end in ends {
+        let end = end.as_ref();
         writer.append(end.key, end.at.into(), StoredBody::SegmentEnded)?;
     }
     writer.commit()?;
-    open.remove_all(ends.iter().map(|end| end.key));
+    open.remove_all(ends.iter().map(|end| end.as_ref().key));
     Ok(())
 }
 
@@ -390,7 +378,7 @@ pub fn one_shot(
 
 /// Adds the one observation and the end of a segment that `writer` started as `key` with
 /// `first.start`. Returns the new content for the search index.
-pub fn observe_once(
+fn observe_once(
     writer: &mut Writer<'_>,
     key: SegmentKey,
     first: FirstObservation,
@@ -403,7 +391,7 @@ pub fn observe_once(
     let observed = observe(writer, key, observation, None)?;
     writer.append(key, at.into(), StoredBody::SegmentEnded)?;
     Ok(match observed {
-        Observed::New(new) => Some(SegmentInfo::new(at, &start).into_item(new.key, new.text)),
+        Observed::New(new) => Some(start.into_info(at).into_item(new.key, new.text)),
         Observed::Known | Observed::Missing => None,
     })
 }
@@ -416,53 +404,54 @@ pub fn observe_once(
 )]
 pub fn close_open_segments(keyspaces: &Keyspaces, open: &OpenSegments) -> Result<(), StoreError> {
     let reader = keyspaces.read();
-    let mut keys = if open.is_swept() {
-        BTreeSet::new()
+    let mut open_keys = BTreeSet::new();
+    open.copy_into(&mut open_keys);
+    let to_end = if open.is_swept() {
+        dangling_in(&reader, open_keys.iter().copied().map(Ok))?
     } else {
-        dangling_segments(&reader)?
+        dangling_in(&reader, reader.segments())?
     };
-    open.copy_into(&mut keys);
-    if !keys.is_empty() {
+    if !to_end.is_empty() {
         let mut writer = keyspaces.write()?;
-        for &segment in &keys {
-            end_at_last_record(&reader, &mut writer, segment)?;
+        for (&segment, &at) in &to_end {
+            writer.append(segment, at, StoredBody::SegmentEnded)?;
         }
         drop(reader);
         writer.commit()?;
-        open.remove_all(keys);
+        open.remove_all(to_end.keys().copied().chain(open_keys));
+    } else if !open_keys.is_empty() {
+        drop(reader);
+        open.remove_all(open_keys);
     }
     open.mark_swept();
     Ok(())
 }
 
-/// The segments whose last record is not their end.
+/// The segments in `segments` whose last intact record is not their end, mapped to that record's
+/// timestamp.
 ///
-/// A segment whose records are all damaged is logged and left out.
-fn dangling_segments(reader: &Reader<'_>) -> Result<BTreeSet<SegmentKey>, StoreError> {
-    let mut dangling = BTreeSet::new();
-    for segment in reader.segments() {
-        let segment = segment?;
+/// Malformed segment keys and segments whose records are all damaged are logged and skipped.
+fn dangling_in(
+    reader: &Reader<'_>,
+    segments: impl Iterator<Item = Result<SegmentKey, StoreError>>,
+) -> Result<BTreeMap<SegmentKey, Timestamp>, StoreError> {
+    let mut dangling = BTreeMap::new();
+    for segment in segments {
+        let segment = match segment {
+            Ok(segment) => segment,
+            Err(err) if err.is_damage() => {
+                warn!(%err, "skipped a malformed desktop capture segment key during sweep");
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         match reader.last_intact_head(segment)? {
             Some(last) if last.head.body != BodyKind::SegmentEnded => {
-                dangling.insert(segment);
+                dangling.insert(segment, last.head.at);
             }
             Some(_) => {}
             None => warn!(%segment, "a desktop capture segment doesn't have an intact record"),
         }
     }
     Ok(dangling)
-}
-
-/// Adds an end to `segment` at the time of the segment's last intact record. That record is the
-/// segment's start when the segment doesn't have any other intact record.
-fn end_at_last_record(
-    reader: &Reader<'_>,
-    writer: &mut Writer<'_>,
-    segment: SegmentKey,
-) -> Result<(), StoreError> {
-    let Some(last) = reader.last_intact_head(segment)? else {
-        warn!(%segment, "could not end a desktop capture segment, because none of its records is intact");
-        return Ok(());
-    };
-    writer.append(segment, last.head.at, StoredBody::SegmentEnded).map(|_| ())
 }

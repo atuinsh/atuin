@@ -1,29 +1,50 @@
 //! MCP tools over the desktop capture store that the daemon keeps: `atuin_desktop_activity`,
 //! `atuin_desktop_read`, and `atuin_desktop_search`.
 
-pub mod activity;
-pub mod read;
-pub mod search;
+mod activity;
+mod read;
+mod search;
 
 use std::fmt::{self, Write as _};
+use std::sync::LazyLock;
+use std::time::Duration;
 
-use atuin_client::settings::{GivenEnd, RangeEnd, Settings, TimeRange, TimeRangeError};
+use atuin_client::settings::{GivenEnd, Settings, TimeRange, TimeRangeError, UpperEnd};
 use atuin_common::time::UnixMillisDisplay;
-use atuin_daemon::DesktopCaptureClient;
+use atuin_daemon::client::FromSettingsError;
 use atuin_daemon::grpc::desktop_capture::pb::{Segment, SegmentKind};
+use atuin_daemon::service::ActiveService;
+use atuin_daemon::{DaemonStatusError, DesktopCaptureClient};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::sync::Mutex;
 
-use self::activity::AtuinDesktopActivityToolCall;
+use self::activity::{AtuinDesktopActivityToolCall, PreparedActivity};
 use self::read::AtuinDesktopReadToolCall;
-use self::search::AtuinDesktopSearchToolCall;
-use crate::mcp::parse;
-use crate::tools::ToolOutcome;
+use self::search::{AtuinDesktopSearchToolCall, PreparedSearch};
+use crate::tools::{ToolOutcome, parse_arguments};
+
+/// How long locating and connecting to the daemon may take before failing.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long one desktop-tool RPC may take before failing.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What the tool descriptions say about the store and when to use the tools.
+macro_rules! description_scope {
+    () => {
+        "Desktop capture holds what the user's desktop showed: active windows with their titles, \
+         URLs, and text, plus dialogs, notifications, and windows that stayed in the background. \
+         Use these tools when the user refers to something on screen, or to something that they \
+         read, saw, or changed recently."
+    };
+}
+
+/// The definitions of the desktop capture tools, built once for `tools/list` and error messages.
+static DEFINITIONS: LazyLock<[Tool; 3]> = LazyLock::new(build_definitions);
 
 /// Returns whether the desktop capture tools are listed: they are, once the daemon has made the
 /// store.
@@ -32,35 +53,229 @@ pub fn is_listed(settings: &Settings) -> bool {
     atuin_daemon::store_exists(&settings.desktop_capture_dir())
 }
 
-/// Returns whether a tool name belongs to the desktop capture tools.
-#[must_use]
-pub fn is_desktop_tool(name: &str) -> bool {
-    name.starts_with("atuin_desktop_")
-}
-
 /// The desktop capture tools, with one connection to the daemon that their calls share.
 #[derive(Default)]
 pub struct DesktopTools {
-    /// The connection that the calls share, until a call fails.
-    client: Mutex<Option<DesktopCaptureClient>>,
+    cache: parking_lot::Mutex<ClientCache>,
 }
 
-/// A call of one of the desktop capture tools, with its arguments.
+/// The shared connection to the daemon, if one is open.
+#[derive(Default)]
+struct ClientCache {
+    client: Option<CachedClient>,
+    /// The generation of the most recently opened connection.
+    generation: u64,
+}
+
+/// A connection to the daemon, with the generation that tells it apart from the connections that
+/// replace it.
 #[derive(Clone)]
-enum Call {
-    Activity(AtuinDesktopActivityToolCall),
-    Read(AtuinDesktopReadToolCall),
-    Search(AtuinDesktopSearchToolCall),
+struct CachedClient {
+    client: DesktopCaptureClient,
+    generation: u64,
 }
 
-impl Call {
-    async fn execute(self, client: DesktopCaptureClient, settings: &Settings) -> ToolOutcome {
+/// A validated desktop capture tool call, ready to send to the daemon.
+enum PreparedCall {
+    Activity(PreparedActivity),
+    Read(AtuinDesktopReadToolCall),
+    Search(PreparedSearch),
+}
+
+impl PreparedCall {
+    const fn action(&self) -> &'static str {
         match self {
-            Self::Activity(call) => call.execute(client, settings).await,
-            Self::Read(call) => call.execute(client, settings).await,
-            Self::Search(call) => call.execute(client, settings).await,
+            Self::Activity(_) => "Listing desktop activity",
+            Self::Read(_) => "Reading the segment",
+            Self::Search(_) => "Searching desktop capture",
         }
     }
+
+    /// Sends the call over `client`, bounded by [`CALL_TIMEOUT`].
+    async fn execute(
+        &self,
+        client: DesktopCaptureClient,
+        tz: &TimeZone,
+    ) -> Result<String, RpcError> {
+        let rpc = async {
+            match self {
+                Self::Activity(call) => call.execute(client, tz).await,
+                Self::Read(call) => call.execute(client, tz).await,
+                Self::Search(call) => call.execute(client, tz).await,
+            }
+        };
+        tokio::time::timeout(CALL_TIMEOUT, rpc).await.unwrap_or(Err(RpcError::TimedOut {
+            action: self.action(),
+        }))
+    }
+}
+
+/// Error from a desktop-capture daemon RPC.
+#[derive(Debug, thiserror::Error)]
+enum RpcError {
+    #[error("{action} failed: {source}")]
+    Daemon {
+        action: &'static str,
+        source: DaemonStatusError,
+    },
+    #[error("{action} timed out")]
+    TimedOut {
+        action: &'static str,
+    },
+}
+
+impl RpcError {
+    /// Whether the call failed because the transport dropped or the daemon became unavailable.
+    fn is_transport_error(&self) -> bool {
+        match self {
+            Self::Daemon { source, .. } => source.is_transport_error(),
+            Self::TimedOut { .. } => false,
+        }
+    }
+
+    /// Whether the connection that the call used is unfit for another call: its transport
+    /// dropped, or the call timed out.
+    fn breaks_connection(&self) -> bool {
+        matches!(self, Self::TimedOut { .. }) || self.is_transport_error()
+    }
+}
+
+impl DesktopTools {
+    fn cached(&self) -> Option<CachedClient> {
+        self.cache.lock().client.clone()
+    }
+
+    /// Caches `client` as the newest connection.
+    fn cache(&self, client: DesktopCaptureClient) -> CachedClient {
+        let mut cache = self.cache.lock();
+        cache.generation = cache.generation.wrapping_add(1);
+        let cached = CachedClient {
+            client,
+            generation: cache.generation,
+        };
+        cache.client = Some(cached.clone());
+        cached
+    }
+
+    /// Drops the cached connection if it is still the connection of `generation`. A call that
+    /// failed on an old connection then leaves a newer connection cached.
+    fn evict(&self, generation: u64) {
+        let mut cache = self.cache.lock();
+        if cache.client.as_ref().is_some_and(|cached| cached.generation == generation) {
+            cache.client = None;
+        }
+    }
+
+    /// Runs `call` over `cached`, or over a new connection if `cached` is `None`.
+    ///
+    /// A call that fails because the cached connection dropped runs once more over a new
+    /// connection.
+    async fn run(
+        &self,
+        call: &PreparedCall,
+        cached: Option<CachedClient>,
+        settings: &Settings,
+        tz: &TimeZone,
+    ) -> ToolOutcome {
+        if let Some(cached) = cached {
+            match self.attempt(call, cached, tz).await {
+                Err(err) if err.is_transport_error() => {}
+                result => return result.map_err(|err| err.to_string()),
+            }
+        }
+        let fresh = match self.cached() {
+            Some(cached) => cached,
+            None => self.cache(connect_fresh(settings).await?),
+        };
+        self.attempt(call, fresh, tz).await.map_err(|err| err.to_string())
+    }
+
+    /// Runs `call` over `cached`, and evicts `cached` if the failure of the call shows that the
+    /// connection is broken.
+    async fn attempt(
+        &self,
+        call: &PreparedCall,
+        cached: CachedClient,
+        tz: &TimeZone,
+    ) -> Result<String, RpcError> {
+        let result = call.execute(cached.client, tz).await;
+        if let Err(err) = &result
+            && err.breaks_connection()
+        {
+            self.evict(cached.generation);
+        }
+        result
+    }
+}
+
+/// Locates and connects to the daemon off the async executor, bounded by [`CONNECT_TIMEOUT`].
+async fn connect_fresh(settings: &Settings) -> Result<DesktopCaptureClient, String> {
+    let daemon = settings.daemon.clone();
+    let connect = async {
+        let address = tokio::task::spawn_blocking(move || ActiveService::locate(&daemon))
+            .await
+            .map_err(|err| format!("locating the daemon failed: {err}"))?
+            .map_err(FromSettingsError::from)
+            .map_err(|err| err.to_string())?;
+        DesktopCaptureClient::new(address)
+            .await
+            .map_err(FromSettingsError::from)
+            .map_err(|err| err.to_string())
+    };
+    match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+        Ok(Ok(client)) => Ok(client),
+        Ok(Err(err)) => {
+            Err(format!("desktop capture needs the Atuin daemon: {err}. Run `atuin daemon start`."))
+        }
+        Err(_) => Err("desktop capture needs the Atuin daemon: connecting timed out. Run `atuin \
+                       daemon start`."
+            .to_owned()),
+    }
+}
+
+/// Which desktop capture tool a call names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopTool {
+    Activity,
+    Read,
+    Search,
+}
+
+impl DesktopTool {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "atuin_desktop_activity" => Some(Self::Activity),
+            "atuin_desktop_read" => Some(Self::Read),
+            "atuin_desktop_search" => Some(Self::Search),
+            _ => None,
+        }
+    }
+
+    /// Validates `arguments` for the tool `name`, which names this tool.
+    fn prepare(
+        self,
+        name: &str,
+        arguments: JsonObject,
+        tz: &TimeZone,
+        settings: &Settings,
+    ) -> Result<PreparedCall, String> {
+        match self {
+            Self::Activity => parse::<AtuinDesktopActivityToolCall>(name, arguments)
+                .and_then(|call| call.prepare(tz, settings))
+                .map(PreparedCall::Activity),
+            Self::Read => {
+                parse::<AtuinDesktopReadToolCall>(name, arguments).map(PreparedCall::Read)
+            }
+            Self::Search => parse::<AtuinDesktopSearchToolCall>(name, arguments)
+                .and_then(|call| call.prepare(tz, settings))
+                .map(PreparedCall::Search),
+        }
+    }
+}
+
+/// Parses `arguments` for desktop tool `tool`, including its input schema on error.
+fn parse<T: serde::de::DeserializeOwned>(tool: &str, arguments: JsonObject) -> Result<T, String> {
+    parse_arguments(&*DEFINITIONS, tool, arguments)
 }
 
 impl DesktopTools {
@@ -72,113 +287,92 @@ impl DesktopTools {
         arguments: JsonObject,
         settings: &Settings,
     ) -> Option<ToolOutcome> {
-        let call = match name {
-            "atuin_desktop_activity" => parse(name, arguments).map(Call::Activity),
-            "atuin_desktop_read" => parse(name, arguments).map(Call::Read),
-            "atuin_desktop_search" => parse(name, arguments).map(Call::Search),
-            _ => return None,
-        };
-        if !is_listed(settings) {
+        let tool = DesktopTool::from_name(name)?;
+        // A cached connection skips the check for the store.
+        let cached = self.cached();
+        if cached.is_none() && !is_listed(settings) {
             return Some(Err("Desktop capture hasn't stored anything, because it is off or \
                              hasn't captured yet. See `atuin desktop-capture status`."
                 .to_owned()));
         }
-        Some(match call {
-            Ok(call) => self.run(call, settings).await,
+        let tz = settings.timezone.time_zone();
+        Some(match tool.prepare(name, arguments, &tz, settings) {
+            Ok(call) => self.run(&call, cached, settings, &tz).await,
             Err(err) => Err(err),
         })
     }
 
-    /// Runs `call` over the connection that the last call used, and again over a new connection
-    /// when that fails.
-    ///
-    /// The daemon may have stopped since the last call, and a new connection then fails with
-    /// the message that says so. The tools only read, so a second run is safe.
-    async fn run(&self, call: Call, settings: &Settings) -> ToolOutcome {
-        let cached = self.client.lock().await.clone();
-        if let Some(client) = cached {
-            let outcome = call.clone().execute(client, settings).await;
-            if outcome.is_ok() {
-                return outcome;
-            }
-            self.client.lock().await.take();
-        }
-        let outcome = call.execute(self.connect(settings).await?, settings).await;
-        if outcome.is_err() {
-            self.client.lock().await.take();
-        }
-        outcome
-    }
-
-    /// A new connection to the daemon, which the next calls share.
-    async fn connect(&self, settings: &Settings) -> Result<DesktopCaptureClient, String> {
-        let mut cached = self.client.lock().await;
-        let client = DesktopCaptureClient::from_settings(settings).await.map_err(|_| {
-            "desktop capture needs the Atuin daemon: run `atuin daemon start`".to_owned()
-        })?;
-        Ok(cached.insert(client).clone())
-    }
-
     /// The definitions of the desktop capture tools, for `tools/list`.
-    pub fn definitions() -> [Tool; 3] {
-        [
-            Tool::new(
-                "atuin_desktop_activity",
-                format!(
-                    "List the windows, dialogs, and notifications that desktop capture saw in a \
-                     time range (the last 24 hours by default), oldest first. {DESCRIPTION_SCOPE} \
-                     Each line gives the segment id, application, kind (active, dialog, \
-                     notification, or background), title, URL, and local start and end times. \
-                     Pass the id to atuin_desktop_read to read the text, which for a notification \
-                     is its body. Windows that stayed in the background are left out unless kinds \
-                     names them. Requires the Atuin daemon with desktop capture running."
-                ),
-                schema_for_type::<AtuinDesktopActivityToolCall>(),
-            )
-            .annotate(ToolAnnotations::with_title("List desktop activity").read_only(true)),
-            Tool::new(
-                "atuin_desktop_read",
-                format!(
-                    "Read the text of a captured window, dialog, or notification, by the segment \
-                     id from atuin_desktop_activity or atuin_desktop_search. {DESCRIPTION_SCOPE} \
-                     The snapshot argument chooses the first snapshot, the latest one (the \
-                     default), or a snapshot id from atuin_desktop_search. To see what changed in \
-                     a window, pass snapshot \"changes\". For example, \"changes\" shows the \
-                     settings that the user toggled, including changes on pages that the window \
-                     no longer shows. A text longer than 32 KiB keeps its beginning and its end. \
-                     Requires the Atuin daemon."
-                ),
-                schema_for_type::<AtuinDesktopReadToolCall>(),
-            )
-            .annotate(
-                ToolAnnotations::with_title("Read a captured window, dialog, or notification")
-                    .read_only(true),
-            ),
-            Tool::new(
-                "atuin_desktop_search",
-                format!(
-                    "Full-text search over the text of every captured window, dialog, and \
-                     notification, background windows included. {DESCRIPTION_SCOPE} Use it when \
-                     you know what the window said but not where it was. Narrow it to a time \
-                     range, an application, or segment kinds. Each hit gives the segment id, \
-                     application, kind, title, the id and time of the snapshot that matched, and \
-                     a snippet. To read the text that matched, pass the segment id as id and the \
-                     snapshot id as snapshot to atuin_desktop_read. Requires the Atuin daemon."
-                ),
-                schema_for_type::<AtuinDesktopSearchToolCall>(),
-            )
-            .annotate(
-                ToolAnnotations::with_title("Search captured windows and notifications")
-                    .read_only(true),
-            ),
-        ]
+    #[must_use]
+    pub fn definitions() -> &'static [Tool; 3] {
+        &DEFINITIONS
     }
+}
+
+fn build_definitions() -> [Tool; 3] {
+    [
+        Tool::new(
+            "atuin_desktop_activity",
+            concat!(
+                "List the windows, dialogs, and notifications that desktop capture saw in a time \
+                 range, oldest first. The range defaults to the last 24 hours. ",
+                description_scope!(),
+                " Each line gives the segment id, application, kind, title, URL, and local start \
+                 and end times. The kind is active, dialog, notification, or background. Pass the \
+                 id to atuin_desktop_read to read the text, which for a notification is its body. \
+                 Windows that stayed in the background are left out unless kinds names them. \
+                 Requires the Atuin daemon."
+            ),
+            schema_for_type::<AtuinDesktopActivityToolCall>(),
+        )
+        .annotate(ToolAnnotations::with_title("List desktop activity").read_only(true)),
+        Tool::new(
+            "atuin_desktop_read",
+            concat!(
+                "Read the text of a captured window, dialog, or notification by segment id or \
+                 snapshot id from atuin_desktop_activity or atuin_desktop_search. ",
+                description_scope!(),
+                " The snapshot argument chooses the first snapshot, the latest snapshot by \
+                 default, or a snapshot id from atuin_desktop_search. To see what changed in a \
+                 window, pass snapshot \"changes\". Passing \"changes\" starts with the first \
+                 snapshot's line count and lists each later snapshot whose text changed. If the \
+                 output reaches 32 KiB, \"changes\" stops and lists the remaining snapshot ids. \
+                 For example, \"changes\" shows the settings that the user toggled, including \
+                 changes on pages that the window no longer shows. A text longer than 32 KiB \
+                 keeps its beginning and its end. Requires the Atuin daemon."
+            ),
+            schema_for_type::<AtuinDesktopReadToolCall>(),
+        )
+        .annotate(
+            ToolAnnotations::with_title("Read a captured window, dialog, or notification")
+                .read_only(true),
+        ),
+        Tool::new(
+            "atuin_desktop_search",
+            concat!(
+                "Full-text search over the text of every captured window, dialog, and \
+                 notification, including background windows. ",
+                description_scope!(),
+                " Use this tool when you know words from a window, dialog, or notification and \
+                 want to find the matching segment. Narrow the search to a time range, an \
+                 application, or segment kinds. Each hit gives the segment id, application, kind, \
+                 title, the id and time of the snapshot that matched, and a snippet. To read the \
+                 text that matched, pass the segment id as id and the snapshot id as snapshot to \
+                 atuin_desktop_read. Requires the Atuin daemon."
+            ),
+            schema_for_type::<AtuinDesktopSearchToolCall>(),
+        )
+        .annotate(
+            ToolAnnotations::with_title("Search captured windows and notifications")
+                .read_only(true),
+        ),
+    ]
 }
 
 /// The kind of a segment: a window, a dialog, or a notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-pub enum Kind {
+enum Kind {
     /// A window that the user looked at.
     Active,
     /// A dialog.
@@ -200,23 +394,16 @@ impl From<Kind> for SegmentKind {
     }
 }
 
-/// The segment kinds of `kinds` as the daemon's requests take them.
-fn wire_kinds(kinds: impl IntoIterator<Item = Kind>) -> Vec<i32> {
-    kinds.into_iter().map(|kind| SegmentKind::from(kind).into()).collect()
+/// The segment kinds of `kinds` as the daemon client's requests take them.
+fn segment_kinds(kinds: impl IntoIterator<Item = Kind>) -> Vec<SegmentKind> {
+    kinds.into_iter().map(SegmentKind::from).collect()
 }
 
-/// Returns the `map_err` function that turns an error of `action` into the tool's error.
+/// Writes `value` into a new string pre-sized to `capacity`.
 ///
-/// For example, `failed("Reading the segment")` turns an error into "Reading the segment failed:"
-/// followed by the error.
-fn failed<E: fmt::Display>(action: &'static str) -> impl FnOnce(E) -> String {
-    move |error| format!("{action} failed: {error}")
-}
-
-/// Writes `value` into a new string. A `Display` that fails leaves the text that it wrote
-/// before the failure.
-fn rendered(value: impl fmt::Display) -> String {
-    let mut text = String::new();
+/// A `Display` that fails leaves the text that it wrote before the failure.
+fn rendered_with_capacity(capacity: usize, value: impl fmt::Display) -> String {
+    let mut text = String::with_capacity(capacity);
     let _ = write!(text, "{value}");
     text
 }
@@ -233,7 +420,7 @@ fn tool_range(
     TimeRange::parse(
         from.map(|text| GivenEnd { name: "from", text }),
         to.map(|text| GivenEnd { name: "to", text }),
-        RangeEnd::Through,
+        UpperEnd::Through,
         default_from,
         now,
         settings.dialect,
@@ -272,26 +459,30 @@ impl fmt::Display for SegmentLine<'_> {
     }
 }
 
-/// What the tool descriptions say about the store and when to use the tools.
-pub const DESCRIPTION_SCOPE: &str = "Desktop capture holds what the user's desktop showed: active \
-                                     windows with their titles, URLs, and text, plus dialogs, \
-                                     notifications, and windows that stayed in the background. \
-                                     Use these tools when the user refers to something on screen, \
-                                     or to something that they read, saw, or changed recently.";
-
 #[cfg(test)]
 mod tests {
     use atuin_daemon::grpc::desktop_capture::pb::SegmentKind;
     use rstest::rstest;
+    use serde_json::{Value, json};
 
     use super::*;
 
-    /// A call over the connection of a daemon that stopped since the last call says that the
-    /// daemon has to run.
+    fn json_object(value: Value) -> JsonObject {
+        match value {
+            Value::Object(map) => map,
+            other => panic!("expected JSON object, got {other}"),
+        }
+    }
+
     #[cfg(unix)]
-    #[rstest]
-    #[tokio::test]
-    async fn a_stopped_daemon_gets_the_message_that_it_has_to_run() {
+    struct StoppedDaemonHarness {
+        _dir: tempfile::TempDir,
+        settings: Settings,
+        tools: DesktopTools,
+    }
+
+    #[cfg(unix)]
+    async fn cached_tools_with_stopped_daemon() -> StoppedDaemonHarness {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("d.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -300,22 +491,146 @@ mod tests {
         settings.daemon.pidfile_path = dir.path().join("atuin-daemon.pid").try_into().unwrap();
         settings.daemon.socket_path = Some(socket.clone().try_into().unwrap());
         settings.daemon.systemd_socket = false;
-        let connect = DesktopCaptureClient::from_settings(&settings);
-        let client = tokio::time::timeout(std::time::Duration::from_secs(5), connect);
-        let client = client.await.unwrap().unwrap();
+        let connect = DesktopCaptureClient::new(socket.clone());
+        let client = tokio::time::timeout(Duration::from_secs(5), connect).await.unwrap().unwrap();
         drop(listener);
         fs_err::remove_file(&socket).unwrap();
-        let tools = DesktopTools {
-            client: Mutex::new(Some(client)),
+        let tools = DesktopTools::default();
+        tools.cache(client);
+        StoppedDaemonHarness {
+            _dir: dir,
+            settings,
+            tools,
+        }
+    }
+
+    /// A call over the connection of a daemon that stopped since the last call evicts the cached
+    /// client, fails to reconnect, and reports the underlying connection error.
+    #[cfg(unix)]
+    #[rstest]
+    #[tokio::test]
+    async fn a_stopped_daemon_gets_the_message_that_it_has_to_run() {
+        let harness = cached_tools_with_stopped_daemon().await;
+
+        let outcome = harness
+            .tools
+            .call("atuin_desktop_activity", json_object(json!({})), &harness.settings)
+            .await
+            .unwrap();
+
+        let err = outcome.unwrap_err();
+        assert!(err.starts_with("desktop capture needs the Atuin daemon: "), "{err}");
+        assert!(err.ends_with(". Run `atuin daemon start`."), "{err}");
+        assert!(harness.tools.cached().is_none());
+    }
+
+    /// Invalid arguments fail before any daemon RPC runs and never evict a healthy cached client.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::bad_time("atuin_desktop_activity", json!({"from": "soon"}))]
+    #[case::backwards_range("atuin_desktop_search", json!({"query": "x", "from": "1h", "to": "2h"}))]
+    #[case::unknown_field("atuin_desktop_read", json!({"id": RECORD, "extra": 1}))]
+    #[tokio::test]
+    async fn invalid_arguments_keep_the_cached_client(#[case] tool: &str, #[case] args: Value) {
+        let harness = cached_tools_with_stopped_daemon().await;
+
+        let outcome = harness.tools.call(tool, json_object(args), &harness.settings).await.unwrap();
+
+        let err = outcome.unwrap_err();
+        assert!(err.starts_with("Invalid arguments: "), "{err}");
+        assert!(harness.tools.cached().is_some());
+    }
+
+    /// JSON schema errors on desktop tools still include the tool's input schema.
+    #[rstest]
+    fn desktop_parse_error_includes_input_schema() {
+        let err = parse::<AtuinDesktopReadToolCall>(
+            "atuin_desktop_read",
+            json_object(json!({"id": RECORD, "unknown": true})),
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown") && err.contains("input schema"), "{err}");
+        assert!(err.contains("\"snapshot\""), "{err}");
+    }
+
+    /// When there is no store and no cached connection, `call` refuses before parsing arguments.
+    #[rstest]
+    #[tokio::test]
+    async fn unlisted_store_refuses_before_parsing_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::utc();
+        settings.data_dir = dir.path().to_path_buf().try_into().unwrap();
+        let tools = DesktopTools::default();
+
+        let err = tools
+            .call("atuin_desktop_read", json_object(json!({"not_a_field": 1})), &settings)
+            .await
+            .unwrap()
+            .unwrap_err();
+
+        assert!(err.contains("Desktop capture hasn't stored anything"), "{err}");
+    }
+
+    /// A failure that shows a broken connection evicts the connection only while the connection
+    /// is still the one in the cache. A newer connection that another call opened stays cached.
+    #[cfg(unix)]
+    #[rstest]
+    #[tokio::test]
+    async fn eviction_spares_a_newer_connection() {
+        let harness = cached_tools_with_stopped_daemon().await;
+        let tools = &harness.tools;
+        let old = tools.cached().unwrap();
+        let new = tools.cache(old.client.clone());
+
+        tools.evict(old.generation);
+        assert_eq!(tools.cached().map(|cached| cached.generation), Some(new.generation));
+
+        tools.evict(new.generation);
+        assert!(tools.cached().is_none());
+    }
+
+    /// A dropped transport is retried over a new connection. A timeout evicts the connection
+    /// without a retry, which would wait through a second timeout. A refusal keeps the connection.
+    #[rstest]
+    #[case::refusal(daemon_error(tonic::Status::not_found("gone")), false, false)]
+    #[case::failure(daemon_error(tonic::Status::internal("oops")), false, false)]
+    #[case::unavailable_from_the_daemon(
+        daemon_error(tonic::Status::unavailable("the store isn't open")),
+        false,
+        false
+    )]
+    #[case::timeout(RpcError::TimedOut { action: "Reading the segment" }, false, true)]
+    fn failures_decide_retry_and_eviction(
+        #[case] error: RpcError,
+        #[case] retried: bool,
+        #[case] evicted: bool,
+    ) {
+        assert_eq!(error.is_transport_error(), retried);
+        assert_eq!(error.breaks_connection(), evicted);
+    }
+
+    fn daemon_error(status: tonic::Status) -> RpcError {
+        RpcError::Daemon {
+            action: "Reading the segment",
+            source: status.into(),
+        }
+    }
+
+    /// The error of a call over the connection of a stopped daemon counts as a dropped transport.
+    #[cfg(unix)]
+    #[rstest]
+    #[tokio::test]
+    async fn a_stopped_daemon_drops_the_transport() {
+        let harness = cached_tools_with_stopped_daemon().await;
+        let mut client = harness.tools.cached().unwrap().client;
+        let source =
+            client.list_segments(atuin_daemon::SegmentsFilter::default()).await.unwrap_err();
+
+        let error = RpcError::Daemon {
+            action: "Listing desktop activity",
+            source,
         };
-        let call = Call::Activity(serde_json::from_value(serde_json::json!({})).unwrap());
-
-        let outcome = tools.run(call, &settings).await;
-
-        assert_eq!(
-            outcome,
-            Err("desktop capture needs the Atuin daemon: run `atuin daemon start`".to_owned())
-        );
+        assert!(error.is_transport_error(), "{error:?}");
     }
 
     /// A stop alone creates the store's directory, to hold the stop file, and doesn't make a

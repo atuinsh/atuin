@@ -209,6 +209,6 @@ pub fn everything() -> SegmentFilter {
         from: SystemTime::UNIX_EPOCH,
         to: SystemTime::now() + Duration::from_secs(3600),
         app: None,
-        kinds: Kinds::All,
+        kinds: Kinds::ALL,
     }
 }

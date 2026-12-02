@@ -34,7 +34,7 @@ const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The most that a probe reads of an answer. An answer is a pid and a path, so a longer answer
-/// comes from something other than atuin.
+/// comes from something other than Atuin.
 const MAX_ANSWER: u64 = 64 * 1024;
 
 /// The path to `atuin` that tools should be configured to use.
@@ -53,7 +53,7 @@ pub async fn launch_path() -> Result<&'static Path, LaunchPathError> {
         .map_err(LaunchPathError)
 }
 
-/// Error returned when [`launch_path`] can't find atuin's executable.
+/// Error returned when [`launch_path`] can't find Atuin's executable.
 #[derive(Debug, thiserror::Error)]
 #[error("could not determine the path to `atuin`")]
 pub struct LaunchPathError(#[source] std::io::Error);
@@ -83,8 +83,8 @@ pub struct LaunchPathError(#[source] std::io::Error);
 /// determining if a candidate path is a link or shim, instead of checking it against `exe`, we
 /// probe the first `atuin` in `$PATH` to tell what binary it actually runs, and check the candidate
 /// paths against that instead. This has essentially the same result as if we were to run
-/// [`calculate_launch_path`] in the first `atuin` itself. If that probe gets no answer and `exe`
-/// doesn't exist, the result is an error, since a path that doesn't exist can't be run.
+/// [`calculate_launch_path`] in the first `atuin` itself. If that probe doesn't get an answer and
+/// `exe` doesn't exist, the result is an error, since a path that doesn't exist can't be run.
 ///
 /// If this function needs to probe[^2] a candidate executable, `timeout` controls how long the
 /// probe can take before giving up.
@@ -137,7 +137,7 @@ async fn calculate_launch_path(
             let Some(atuin) = atuins.peek() else {
                 return exe;
             };
-            let Some(answer) = probe_exe(atuin, timeout).await else {
+            let Some(answer) = probe_exe(atuin, timeout, ProbeEnv::Minimal).await else {
                 return exe;
             };
             let Ok(theirs) = AbsPathBuf::canonicalize_async(&answer.exe).await else {
@@ -164,7 +164,7 @@ async fn calculate_launch_path(
         let launch = match cached {
             Some(launch) => launch,
             None => {
-                let Some(answer) = probe_exe(&atuin, timeout).await else {
+                let Some(answer) = probe_exe(&atuin, timeout, ProbeEnv::Minimal).await else {
                     // Wasn't a valid shim.
                     break;
                 };
@@ -205,7 +205,7 @@ pub enum PathAtuin {
         /// The first of the later `atuin`s in `$PATH` that is this executable or a link to it.
         later: Option<PathBuf>,
     },
-    /// `$PATH` holds no `atuin`.
+    /// `$PATH` doesn't contain an `atuin` executable.
     Absent,
 }
 
@@ -239,7 +239,7 @@ async fn compare_path_atuin(exe: PathBuf, timeout: Duration) -> std::io::Result<
     if is_ours(&first).await {
         return Ok(PathAtuin::This(first));
     }
-    if let Some(answer) = probe_exe(&first, timeout).await
+    if let Some(answer) = probe_exe(&first, timeout, ProbeEnv::Inherited).await
         && is_ours(&answer.exe).await
     {
         return Ok(PathAtuin::This(first));
@@ -271,11 +271,21 @@ fn atuins_in(paths: &OsStr) -> impl Iterator<Item = PathBuf> {
     executable::resolve_all_in_dirs(dirs, Path::new(ATUIN))
 }
 
+/// Which environment [`probe_exe`] gives to the probed `atuin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeEnv {
+    /// Only `$HOME` and [`SYSTEM_PATH`], matching a service manager like launchd or systemd.
+    Minimal,
+    /// The inherited environment of the current process, matching the user's shell.
+    Inherited,
+}
+
 /// Probe the given `atuin` executable: ask it to print its own path by passing `__internal
 /// print-exe`.
 ///
-/// The answer's [`Answer::launch`] says whether a shim replaced itself with the atuin that it runs.
-async fn probe_exe(atuin: &Path, timeout: Duration) -> Option<Answer> {
+/// The answer's [`Answer::launch`] says whether a shim replaced itself with the `atuin` that it
+/// runs.
+async fn probe_exe(atuin: &Path, timeout: Duration, env: ProbeEnv) -> Option<Answer> {
     let home = crate::dirs::try_home_dir().ok()?;
     let mut command = tokio::process::Command::new(atuin);
     command
@@ -286,10 +296,17 @@ async fn probe_exe(atuin: &Path, timeout: Duration) -> Option<Answer> {
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
-    // Use a minimal `$PATH` for the probe to prevent landing on a shim script that can't be run
-    // in certain environments like systemd or launchd (see `SYSTEM_PATH`).
+    // Use a minimal `$PATH` for `launch_path` probes to prevent landing on a shim script that
+    // can't run in environments like systemd or launchd (see `SYSTEM_PATH`).
     #[cfg(unix)]
-    command.env_clear().env("HOME", &home).env("PATH", SYSTEM_PATH).process_group(0);
+    {
+        if env == ProbeEnv::Minimal {
+            command.env_clear().env("HOME", &home).env("PATH", SYSTEM_PATH);
+        }
+        command.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = env;
 
     let mut child = command.spawn().ok()?;
     let child_pid = child.id();
@@ -507,15 +524,15 @@ mod tests {
     }
 
     /// A shell command that answers the probe for `exe` as `atuin __internal print-exe` would, from
-    /// a shim that has replaced itself with atuin: the shim's own pid, which `exec` keeps, a NUL
+    /// a shim that has replaced itself with `atuin`: the shim's own pid, which `exec` keeps, a NUL
     /// byte, and the path.
     #[cfg(unix)]
     fn answer(exe: impl std::fmt::Display) -> String {
         format!(r#"printf '%s\0%s' "$$" '{exe}'"#)
     }
 
-    /// A shim that runs atuin as its child doesn't count, since it would sit between atuin and
-    /// whatever runs atuin. A shim that replaces itself with atuin does count.
+    /// A shim that runs `atuin` as its child doesn't count, since it would sit between `atuin` and
+    /// whatever runs `atuin`. A shim that replaces itself with `atuin` does count.
     #[cfg(unix)]
     #[rstest]
     // `sh -c` runs the answer in a new process, which has a pid of its own. `exec sh -c` replaces
@@ -588,7 +605,7 @@ mod tests {
         assert_eq!(calculate(in_path.real.clone()).await, in_path.real);
     }
 
-    /// A mise- or asdf-style shim: a script that runs some atuin, which says what it is.
+    /// A mise- or asdf-style shim: a script that runs some `atuin`, which says what it is.
     #[cfg(unix)]
     #[rstest]
     #[case::runs_this_executable(Some("real/atuin"), "bin/atuin")]
@@ -775,7 +792,7 @@ mod tests {
         }
     }
 
-    /// A shim whose own path is UTF-8 can run an atuin whose path isn't, since the stored path is
+    /// A shim whose own path is UTF-8 can run an `atuin` whose path isn't, since the stored path is
     /// the shim's. APFS rejects names that aren't UTF-8, so this can't run on macOS.
     #[cfg(all(unix, not(target_os = "macos")))]
     #[rstest]
@@ -820,7 +837,7 @@ mod tests {
     #[cfg(unix)]
     #[derive(Debug, Clone, Copy)]
     enum BinAtuin {
-        /// Nothing: `PATH` holds no `atuin`.
+        /// `PATH` doesn't contain an `atuin` executable.
         Missing,
         /// A symbolic link to the running executable, as Homebrew links into its Cellar.
         Link,
@@ -892,6 +909,34 @@ mod tests {
             later: Some(later.joined("atuin")),
         };
         assert_eq!(compare(in_path.real).await, expected);
+    }
+
+    /// `compare_path_atuin` probes shims with the inherited environment rather than the minimal
+    /// service-manager environment, so a shim relying on shell environment variables still works.
+    #[cfg(unix)]
+    #[rstest]
+    #[tokio::test]
+    async fn compare_path_atuin_probes_with_inherited_environment() {
+        let expected_path = crate::env::var_os("PATH");
+        let expected_pkg = crate::env::var("CARGO_PKG_NAME").unwrap_or_default();
+        let in_path = in_path();
+
+        let seen_path = in_path.dir.path().join("seen_path");
+        let seen_pkg = in_path.dir.path().join("seen_pkg");
+        let body = format!(
+            "printf '%s' \"$PATH\" > '{}'; printf '%s' \"$CARGO_PKG_NAME\" > '{}'; {}",
+            seen_path.display(),
+            seen_pkg.display(),
+            answer(in_path.real.display()),
+        );
+        write_shim(&in_path.bin, &body);
+
+        assert_eq!(compare(in_path.real).await, PathAtuin::This(in_path.bin.joined("atuin")));
+        if let Some(expected_path) = expected_path {
+            use std::os::unix::ffi::OsStrExt as _;
+            assert_eq!(std::fs::read(&seen_path).unwrap(), expected_path.as_bytes());
+        }
+        assert_eq!(std::fs::read_to_string(&seen_pkg).unwrap(), expected_pkg);
     }
 
     /// The running executable, reached through a directory link or a `..` in `PATH`, is still the

@@ -403,12 +403,17 @@ struct DoctorDump<'a> {
 
 impl<'a> DoctorDump<'a> {
     pub async fn new(settings: &'a Settings) -> Self {
+        #[cfg(feature = "desktop-capture")]
+        let (atuin, desktop_capture) =
+            tokio::join!(AtuinInfo::new(settings), super::desktop_capture::report(settings));
+        #[cfg(not(feature = "desktop-capture"))]
+        let atuin = AtuinInfo::new(settings).await;
         Self {
-            atuin: AtuinInfo::new(settings).await,
+            atuin,
             shell: ShellInfo::new(),
             system: SystemInfo::new(),
             #[cfg(feature = "desktop-capture")]
-            desktop_capture: super::desktop_capture::report(settings).await,
+            desktop_capture,
             #[cfg(not(feature = "desktop-capture"))]
             settings: std::marker::PhantomData,
         }

@@ -1360,18 +1360,22 @@ The capture helper's executable, for development.
 
 Default: `10`
 
-How many minutes of desktop activity the Claude Code prompt hook adds to each
-prompt. Setup installs the hook when desktop capture is on.
+The maximum number of minutes of desktop activity that the Claude Code prompt
+hook adds to a prompt. Each prompt includes only activity since the previous
+prompt in that session, up to `hook_minutes`. Setting `hook_minutes` to `0`
+turns the prompt hook off. Setup installs the hook when desktop capture is on
+and Atuin's Claude Code hooks are installed.
 
 ### `max_disk_usage`
 
 Default: `"10%"`
 
-The most disk space that captured windows may use: a size (`"10GB"`), a share
-of the total size of the disk that holds Atuin's data directory (`"10%"`), or
-`"unlimited"`. Past the limit, the daemon deletes the oldest windows and
-notifications first. A window that capture is still reading is kept. Restart
-the daemon after you change this setting.
+The most disk space that captured windows may use: an absolute size, a share of
+the total size of the disk that holds Atuin's data directory, or `"unlimited"`.
+For example, `"10GB"` sets an absolute limit, and `"10%"` sets a share of the
+disk. Past the limit, the daemon deletes the oldest windows and notifications
+first. A window that capture is still reading is kept. Restart the daemon after
+you change this setting.
 
 ```toml
 [desktop_capture]
@@ -1392,8 +1396,9 @@ application reports a change.
 
 Default: `"1500ms"`
 
-How long one read of a window may take. A read that takes longer keeps the
-part of the window that it read, and capture reads the window again later.
+How long one read of a window may take. This value must be non-zero, so `"0s"`
+is rejected. A read that takes longer keeps the part of the window that it
+read, and capture reads the window again later.
 
 ## Security
 

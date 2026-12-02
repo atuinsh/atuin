@@ -107,6 +107,11 @@ impl Element {
 
     /// Fetches the attributes that `names` lists in one call.
     pub fn attributes(&self, names: &AttributeNames) -> Option<AttributeValues> {
+        self.try_attributes(names).ok()
+    }
+
+    /// Fetches the attributes that `names` lists in one call, returning the AX error on failure.
+    pub fn try_attributes(&self, names: &AttributeNames) -> Result<AttributeValues, ffi::AXError> {
         let mut values = ptr::null();
         // SAFETY: `self` and the array of names are live, and `values` outlives the call.
         let error = unsafe {
@@ -117,11 +122,14 @@ impl Element {
                 &raw mut values,
             )
         };
-        if error != ffi::AX_SUCCESS || values.is_null() {
-            return None;
+        if error != ffi::AX_SUCCESS {
+            return Err(error);
+        }
+        if values.is_null() {
+            return Err(ffi::AX_CANNOT_COMPLETE);
         }
         // SAFETY: a successful call stores an array that the caller owns.
-        Some(AttributeValues(unsafe { CFArray::wrap_under_create_rule(values) }))
+        Ok(AttributeValues(unsafe { CFArray::wrap_under_create_rule(values) }))
     }
 
     pub fn string(&self, name: &'static str) -> Option<String> {
@@ -204,17 +212,34 @@ impl AttributeValues {
     pub fn element(&self, index: usize) -> Option<Element> {
         Element::from_value(self.get(index)?)
     }
+
+    /// Returns the attribute value at `index`, or `None` when the element lacks the attribute or
+    /// lacks a value for it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the AX error when the call could not read the attribute.
+    pub fn try_get(&self, index: usize) -> Result<Option<CFType>, ffi::AXError> {
+        let Some(value) = self.get(index) else {
+            return Err(ffi::AX_CANNOT_COMPLETE);
+        };
+        match ax_error_of(&value) {
+            None => Ok(Some(value)),
+            Some(error) if is_missing(error) => Ok(None),
+            Some(error) => Err(error),
+        }
+    }
 }
 
 /// Whether `error` tells that an element lacks an attribute or a value for it. The same call
 /// gives the same answer when it is made again.
-pub const fn is_missing(error: ffi::AXError) -> bool {
+const fn is_missing(error: ffi::AXError) -> bool {
     matches!(error, ffi::AX_ATTRIBUTE_UNSUPPORTED | ffi::AX_NO_VALUE)
 }
 
-/// The AX error that `value` holds, for a value that [`Element::attributes`] fetched in place
-/// of an attribute that it couldn't read.
-pub fn ax_error_of(value: &CFType) -> Option<ffi::AXError> {
+/// Returns the AX error stored in `value` when [`Element::attributes`] could not read an
+/// attribute.
+fn ax_error_of(value: &CFType) -> Option<ffi::AXError> {
     // SAFETY: the function only returns a constant.
     if value.type_of() != unsafe { ffi::AXValueGetTypeID() } {
         return None;
@@ -272,30 +297,34 @@ impl Deref for AxStr<'_> {
 /// unless CoreFoundation stores it as UTF-8 already. A string that the AX API creates at run
 /// time is never stored as UTF-8.
 pub fn str_of(string: &CFString) -> AxStr<'_> {
-    let mut bytes = [0; INLINE_BYTES];
     let length = string.char_len();
     let capacity = CFIndex::try_from(INLINE_BYTES).unwrap_or(CFIndex::MAX);
-    let mut used: CFIndex = 0;
-    // SAFETY: `string` is live, the range covers it, and `bytes` has room for `capacity` bytes.
-    // `used` outlives the call.
-    let converted = unsafe {
-        CFStringGetBytes(
-            string.as_concrete_TypeRef(),
-            CFRange::init(0, length),
-            kCFStringEncodingUTF8,
-            0,
-            0,
-            bytes.as_mut_ptr(),
-            capacity,
-            &raw mut used,
-        )
-    };
-    // The call converts what fits, so a string that it did not convert whole is too long.
-    if converted == length
-        && let Ok(len) = usize::try_from(used)
-        && std::str::from_utf8(&bytes[..len]).is_ok()
-    {
-        return AxStr::Inline { bytes, len };
+    // Every UTF-16 code unit encodes to at least one UTF-8 byte, so a string longer than
+    // `capacity` UTF-16 code units cannot fit in the stack buffer.
+    if (0..=capacity).contains(&length) {
+        let mut bytes = [0; INLINE_BYTES];
+        let mut used: CFIndex = 0;
+        // SAFETY: `string` is live, the range covers it, and `bytes` has room for `capacity`
+        // bytes. `used` outlives the call.
+        let converted = unsafe {
+            CFStringGetBytes(
+                string.as_concrete_TypeRef(),
+                CFRange::init(0, length),
+                kCFStringEncodingUTF8,
+                0,
+                0,
+                bytes.as_mut_ptr(),
+                capacity,
+                &raw mut used,
+            )
+        };
+        // The call converts what fits, so a string that it did not convert whole is too long.
+        if converted == length
+            && let Ok(len) = usize::try_from(used)
+            && std::str::from_utf8(&bytes[..len]).is_ok()
+        {
+            return AxStr::Inline { bytes, len };
+        }
     }
     AxStr::Other(Cow::from(string))
 }
@@ -378,17 +407,33 @@ impl DoubleEndedIterator for Elements {
 
 impl std::iter::FusedIterator for Elements {}
 
-/// Reads an `AXValue` that holds a pair of doubles, such as a `CGPoint` or a `CGSize`.
-pub fn pair_of(value: &CFType, kind: u32) -> Option<[f64; 2]> {
+/// The two-double `AXValue` kinds that [`pair_of`] reads into `[f64; 2]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairKind {
+    Point,
+    Size,
+}
+
+impl PairKind {
+    const fn raw(self) -> u32 {
+        match self {
+            Self::Point => ffi::AX_VALUE_CGPOINT,
+            Self::Size => ffi::AX_VALUE_CGSIZE,
+        }
+    }
+}
+
+/// Reads an `AXValue` that holds a pair of doubles: a `CGPoint` or a `CGSize`.
+pub fn pair_of(value: &CFType, kind: PairKind) -> Option<[f64; 2]> {
     // SAFETY: the function only returns a constant.
     if value.type_of() != unsafe { ffi::AXValueGetTypeID() } {
         return None;
     }
     let mut pair = [0.0f64; 2];
-    // SAFETY: `value` is an `AXValue`. The call writes two doubles only when `kind` matches the
-    // stored type, and `pair` has room for them.
+    // SAFETY: `value` is an `AXValue`. `PairKind` allows only `CGPoint` and `CGSize`, each of
+    // which writes two doubles, and `pair` has room for them.
     let stored =
-        unsafe { ffi::AXValueGetValue(value.as_CFTypeRef(), kind, pair.as_mut_ptr().cast()) };
+        unsafe { ffi::AXValueGetValue(value.as_CFTypeRef(), kind.raw(), pair.as_mut_ptr().cast()) };
     (stored != 0).then_some(pair)
 }
 
@@ -447,5 +492,13 @@ mod tests {
         let elements = elements_of(&CFString::new("text").as_CFType());
         assert_eq!(elements.entries(), 0);
         assert_eq!(elements.count(), 0);
+    }
+
+    #[rstest]
+    #[case::point(PairKind::Point, ffi::AX_VALUE_CGPOINT)]
+    #[case::size(PairKind::Size, ffi::AX_VALUE_CGSIZE)]
+    fn pair_kind_maps_to_two_double_ax_value_types(#[case] kind: PairKind, #[case] raw: u32) {
+        assert_eq!(kind.raw(), raw);
+        assert_eq!(pair_of(&CFString::new("not a pair").as_CFType(), kind), None);
     }
 }

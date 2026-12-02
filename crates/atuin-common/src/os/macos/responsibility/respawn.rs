@@ -15,14 +15,14 @@ static CHILD: AtomicI32 = AtomicI32::new(0);
 #[derive(Debug, thiserror::Error)]
 pub enum RespawnError {
     #[error("can't find this program's executable: {0}")]
-    CurrentExe(std::io::Error),
+    CurrentExe(#[source] std::io::Error),
     #[error("can't spawn this program as its own responsible process: {0}")]
-    Spawn(SpawnDisclaimedError),
+    Spawn(#[source] SpawnDisclaimedError),
     #[error(
         "can't watch the parent process, so this process will keep running if the parent is \
          killed: {0}"
     )]
-    ParentUnwatched(std::io::Error),
+    ParentUnwatched(#[source] std::io::Error),
 }
 
 /// Runs the rest of the program in a child process that is responsible for itself.
@@ -87,11 +87,41 @@ fn exit_with(parent: Pid) -> Result<(), RespawnError> {
 }
 
 extern "C" fn forward(signal: c_int) {
-    let child = CHILD.load(Ordering::Relaxed);
+    // SAFETY: `__error` returns the thread-local errno pointer and is async-signal-safe on macOS.
+    let errno_ptr = unsafe { libc::__error() };
+    // SAFETY: `errno_ptr` is non-null and valid for reads and writes on the current thread.
+    let saved_errno = unsafe { *errno_ptr };
+    let child = CHILD.load(Ordering::Acquire);
     if child > 0 {
         // SAFETY: `kill` is async-signal-safe.
         unsafe { libc::kill(child, signal) };
     }
+    // SAFETY: restoring the thread-local errno value saved on entry.
+    unsafe { *errno_ptr = saved_errno };
+}
+
+/// Installs `handler` for `signal` unless `signal` is already ignored (`SIG_IGN`).
+fn install_forwarding_handler(signal: c_int, handler: libc::sighandler_t) {
+    let mut previous = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: `previous` is writable memory for a `sigaction`, and a null `act` only queries.
+    if unsafe { libc::sigaction(signal, std::ptr::null(), previous.as_mut_ptr()) } != 0 {
+        return;
+    }
+    // SAFETY: `sigaction` returned 0, so it initialized `previous`.
+    let previous = unsafe { previous.assume_init() };
+    if previous.sa_sigaction == libc::SIG_IGN {
+        return;
+    }
+    // SAFETY: the all-zero pattern is a valid `sigaction`, and every field is set below.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = handler;
+    action.sa_flags = libc::SA_RESTART;
+    // SAFETY: `action.sa_mask` is writable memory for a `sigset_t`.
+    if unsafe { libc::sigemptyset(&raw mut action.sa_mask) } != 0 {
+        return;
+    }
+    // SAFETY: `forward` only calls async-signal-safe functions, and `action` is initialized.
+    unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) };
 }
 
 /// Passes signals that end a process on to `child`, waits for `child`, and returns the status to
@@ -100,23 +130,29 @@ extern "C" fn forward(signal: c_int) {
 /// A child that a signal ends gives the status that a shell reports, 128 plus the signal's number.
 fn wait_forwarding_signals(child: Pid) -> i32 {
     let child = child.as_raw_nonzero().get();
-    CHILD.store(child, Ordering::Relaxed);
-    #[expect(clippy::fn_to_numeric_cast_any, reason = "`signal` takes the handler as an address")]
+    CHILD.store(child, Ordering::Release);
+    #[expect(
+        clippy::fn_to_numeric_cast_any,
+        reason = "`sigaction` takes the handler as an address"
+    )]
     let handler = forward as extern "C" fn(c_int) as libc::sighandler_t;
     for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
-        // SAFETY: `forward` only calls async-signal-safe functions.
-        unsafe { libc::signal(signal, handler) };
+        install_forwarding_handler(signal, handler);
     }
     let mut status = 0;
-    loop {
+    let waited = loop {
         // SAFETY: `status` outlives the wait.
         let waited = unsafe { libc::waitpid(child, &raw mut status, 0) };
         if waited != -1 {
-            break;
+            break Ok(());
         }
         if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return 1;
+            break Err(());
         }
+    };
+    CHILD.store(0, Ordering::Release);
+    if waited.is_err() {
+        return 1;
     }
     if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)

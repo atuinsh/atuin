@@ -41,6 +41,7 @@ fixedbitset = { workspace = true }
 frizbee = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+hyper = { workspace = true }
 hyper-util = { workspace = true }
 itertools = { workspace = true }
 lasso = { workspace = true }

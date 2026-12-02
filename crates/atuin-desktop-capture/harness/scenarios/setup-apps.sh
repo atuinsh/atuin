@@ -112,8 +112,9 @@ LEFT=$(cd "$HOME" && grep -rl "atuin setup" .profile .xsessionrc .config/autosta
 echo "files with setup's marker after the removal: ${LEFT:-none}"
 
 echo
+EXPECTED_LOGIN_FILES=$(expected_login_files)
 check "a fresh setup writes apps = \"all\"" '[ "$FRESH" = "apps = \"all\"" ]'
-check "a fresh setup writes the login files" '[ "$LOGIN_FILES" -eq 4 ]'
+check "a fresh setup writes the login files" '[ "$LOGIN_FILES" -eq "$EXPECTED_LOGIN_FILES" ]'
 check "capture runs after setup alone" 'grep -q "^Desktop capture: running" <<< "$STATUS_ALL"'
 check "gedit is captured after setup alone" '[ -n "$HIT" ]'
 check "--desktop-apps listed writes apps = []" '[ "$LISTED" = "apps = []" ]'

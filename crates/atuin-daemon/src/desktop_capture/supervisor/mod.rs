@@ -6,13 +6,11 @@
 //!   and routes the helper's records through [`records`].
 //! - [`process`]: starts the helper's process.
 //! - [`helper_file`]: notices a replacement of the helper's file, which can fix a failed helper.
-//! - [`opened`]: the store and the index, and the tasks that maintain them.
 //! - [`settings`]: what the supervisor takes from the settings.
 
 mod helper;
 mod helper_file;
 mod link;
-mod opened;
 mod process;
 mod records;
 mod settings;
@@ -28,12 +26,10 @@ use std::time::Duration;
 use atuin_client::settings::Settings;
 use atuin_domain::record::HostId;
 use futures::FutureExt as _;
-use opened::Storage;
-pub use opened::{Opened, StorageDeleteError};
 use parking_lot::Mutex;
-#[cfg(test)]
-pub use process::HelperProcess;
 pub use process::{HelperCommand, Spawn};
+#[cfg(test)]
+pub use process::{HelperProcess, PrepareError};
 use settings::HelperSettings;
 use task::{Command, DeleteRequest, Task};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -43,6 +39,7 @@ use tracing::{error, warn};
 
 use super::session_watch::SessionWatch;
 use super::stop_file::{Requested, StopFile, StopFileError};
+use super::storage::{Opened, Storage, StorageDeleteError, StorageOptions};
 use super::store::{Deleted, Selection};
 use super::{CaptureState, Published, StoreNotOpen};
 
@@ -102,8 +99,9 @@ impl Supervisor {
         spawner: Arc<dyn Spawn>,
         sessions: Box<dyn SessionWatch>,
         stop_file: StopFile,
+        storage_options: StorageOptions,
     ) -> Self {
-        let storage = Arc::new(Storage::new(settings, host));
+        let storage = Arc::new(Storage::with_options(settings, host, storage_options));
         let (commands, receiver) = mpsc::unbounded_channel();
         let requested = stop_file.requested().await;
         let task = Task::new(

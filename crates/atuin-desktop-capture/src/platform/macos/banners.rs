@@ -23,30 +23,34 @@
 //!   banner whose description has any other form is skipped, and a banner that doesn't tell
 //!   its sender is handed out without a name.
 //! - **Localized names:** the name is the sender's name in the language of the system, such as
-//!   ターミナル for Terminal on a Japanese system. The notice of a banner therefore names the
-//!   running application of that name as its process, so that capture can tell a terminal by
-//!   its bundle id. A banner of a terminal that no longer runs is told by the localized names
-//!   of the installed terminals.
+//!   ターミナル for Terminal on a Japanese system. Terminal banners are filtered immediately on
+//!   the main thread by both the running application's bundle id and the localized names of
+//!   installed terminals so a terminal that exits before worker lookup cannot bypass exclusion.
 //! - **Observed:** macOS 13.7.4, 14.8.7, 15.7.7, and 27.2.1, in English, with banners from
 //!   `UNUserNotificationCenter`, from `display notification` in `osascript`, and from the
 //!   system.
 
 use std::collections::VecDeque;
+use std::sync::LazyLock;
+use std::time::Instant;
 
 use atuin_common::string::StrExt as _;
-use core_foundation::string::CFString;
-use objc2_foundation::NSProcessInfo;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2_app_kit::NSRunningApplication;
+use objc2_foundation::{NSProcessInfo, NSString};
 use tracing::debug;
 
-use super::desktop::{localized_terminal_names, running_app_named};
-use super::element::{Element, str_of};
-use super::observer::AxNotification;
+use super::desktop::{
+    self, BundleIds, is_terminal_app, localized_terminal_names, running_app_named,
+};
+use super::element::{AttributeNames, Element, Pid, str_of, string_from};
+use super::observer::{AxNotification, AxObserver, Delivery, ObserveRetry, observe};
 use crate::backend::Notice;
 
-pub const BUNDLE_ID: &str = "com.apple.notificationcenterui";
+const BUNDLE_ID: &str = "com.apple.notificationcenterui";
 
 /// The notifications that announce a banner.
-pub const NOTIFICATIONS: [AxNotification; 1] = [AxNotification::LayoutChanged];
+const NOTIFICATIONS: [AxNotification; 1] = [AxNotification::LayoutChanged];
 
 /// The subroles of a banner, which disappears by itself, and of an alert, which stays.
 const SUBROLES: [&str; 2] = ["AXNotificationCenterBanner", "AXNotificationCenterAlert"];
@@ -54,8 +58,95 @@ const SUBROLES: [&str; 2] = ["AXNotificationCenterBanner", "AXNotificationCenter
 /// How many banners are remembered to recognize a banner that is announced again.
 const REMEMBERED: usize = 32;
 
+static BANNER_ATTRIBUTES: LazyLock<AttributeNames> =
+    LazyLock::new(|| AttributeNames::new(["AXSubrole", "AXIdentifier", "AXDescription"]));
+
+static CHILD_ATTRIBUTES: LazyLock<AttributeNames> =
+    LazyLock::new(|| AttributeNames::new(["AXIdentifier", "AXValue"]));
+
+/// What [`BannerWatcher::handle`] did with an incoming AX notification element.
+pub enum BannerEvent {
+    /// The element does not belong to the observed Notification Center process.
+    NotBanner,
+    /// The element belonged to Notification Center, and did not produce a new notice.
+    Ignored,
+    /// The element produced a new notification notice.
+    Notified(Notice),
+}
+
+/// Observes Notification Center, follows it when it restarts, and backs off when it refuses an
+/// observer.
+#[derive(Default)]
+pub struct BannerWatcher {
+    active: Option<ActiveBanner>,
+    retry: ObserveRetry,
+}
+
+struct ActiveBanner {
+    app: Retained<NSRunningApplication>,
+    pid: Pid,
+    _observer: AxObserver,
+    seen: Seen,
+}
+
+impl BannerWatcher {
+    /// Observes Notification Center when the screen is unlocked, following restarts with backoff.
+    pub fn follow(&mut self, delivery: Delivery) {
+        if self.active.as_ref().is_some_and(|active| !active.app.isTerminated()) {
+            return;
+        }
+        self.active = None;
+        let app = autoreleasepool(|_| {
+            let id = NSString::from_str(BUNDLE_ID);
+            NSRunningApplication::runningApplicationsWithBundleIdentifier(&id).firstObject()
+        });
+        let Some(app) = app else {
+            return;
+        };
+        let pid = Pid::new(app.processIdentifier());
+        self.retry.retain(|&kept| kept == pid);
+        if self.retry.backs_off(pid, Instant::now()) {
+            return;
+        }
+        if let Some(observer) = self.retry.attempt(pid, || observe(pid, &NOTIFICATIONS, delivery)) {
+            self.active = Some(ActiveBanner {
+                app,
+                pid,
+                _observer: observer,
+                seen: Seen::default(),
+            });
+        }
+    }
+
+    /// Drops the active Notification Center observer, such as when the screen locks or capture
+    /// pauses.
+    pub fn stop(&mut self) {
+        self.active = None;
+    }
+
+    /// Reads `element` as a notification banner when `pid` matches the observed Notification
+    /// Center process.
+    pub fn handle(
+        &mut self,
+        element: &Element,
+        pid: Option<Pid>,
+        bundles: &BundleIds,
+    ) -> BannerEvent {
+        let Some(active) = &mut self.active else {
+            return BannerEvent::NotBanner;
+        };
+        if pid != Some(active.pid) {
+            return BannerEvent::NotBanner;
+        }
+        match active.seen.read(element, bundles) {
+            Some(notice) => BannerEvent::Notified(notice),
+            None => BannerEvent::Ignored,
+        }
+    }
+}
+
 /// The banners that were already handed out.
-pub struct Seen {
+struct Seen {
     banners: VecDeque<String>,
     form: DescriptionForm,
     /// The localized names of the installed terminals, once a banner needed them.
@@ -64,15 +155,30 @@ pub struct Seen {
 
 impl Default for Seen {
     fn default() -> Self {
-        Self {
-            banners: VecDeque::new(),
-            form: DescriptionForm::of_this_system(),
-            terminal_names: None,
-        }
+        Self::with_form(DescriptionForm::of_this_system())
     }
 }
 
 impl Seen {
+    fn with_form(form: DescriptionForm) -> Self {
+        Self {
+            banners: VecDeque::new(),
+            form,
+            terminal_names: None,
+        }
+    }
+
+    fn already_seen(&self, id: &str) -> bool {
+        self.banners.iter().any(|seen| seen == id)
+    }
+
+    fn remember(&mut self, id: &str) {
+        if self.banners.len() == REMEMBERED {
+            self.banners.pop_front();
+        }
+        self.banners.push_back(id.to_owned());
+    }
+
     /// Reads the notification that `element` shows, when `element` is a banner that has not
     /// been read yet.
     ///
@@ -82,22 +188,34 @@ impl Seen {
     /// description doesn't match its texts. A banner can show either while it slides in.
     /// Notification Center announces a banner twice while it slides in, and the second
     /// announcement reads such a banner again.
-    pub fn read(&mut self, element: &Element) -> Option<Notice> {
-        let subrole = element.attribute("AXSubrole")?.downcast::<CFString>()?;
-        if !SUBROLES.contains(&&*str_of(&subrole)) {
+    fn read(&mut self, element: &Element, bundles: &BundleIds) -> Option<Notice> {
+        let values = element.attributes(&BANNER_ATTRIBUTES)?;
+        let subrole = values.text(0)?;
+        let subrole_str = str_of(&subrole);
+        if !SUBROLES.contains(&&*subrole_str) {
             return None;
         }
         // Every banner has an identifier of its own.
-        let id = element.string("AXIdentifier")?;
-        if self.banners.contains(&id) {
+        let id = values.text(1)?;
+        let id_str = str_of(&id);
+        if self.already_seen(&id_str) {
             return None;
         }
+        let Some(description) = values.text(2) else {
+            debug!(
+                subrole = &*subrole_str,
+                title = false,
+                "a banner is skipped, because its description or its title is missing"
+            );
+            return None;
+        };
 
         let mut parts = Parts::default();
         for child in element.elements("AXChildren") {
-            let Some(identifier) =
-                child.attribute("AXIdentifier").and_then(|value| value.downcast::<CFString>())
-            else {
+            let Some(child_values) = child.attributes(&CHILD_ATTRIBUTES) else {
+                continue;
+            };
+            let Some(identifier) = child_values.text(0) else {
                 continue;
             };
             let slot = match &*str_of(&identifier) {
@@ -106,39 +224,43 @@ impl Seen {
                 "body" => &mut parts.body,
                 _ => continue,
             };
-            *slot = child.string("AXValue").filter(|text| !text.is_empty());
+            *slot =
+                child_values.text(1).map(|text| string_from(&text)).filter(|text| !text.is_empty());
         }
-        let Some(mut app) = element.string("AXDescription").filter(|_| parts.title.is_some())
-        else {
+        if parts.title.is_none() {
             debug!(
-                subrole = &*str_of(&subrole),
-                title = parts.title.is_some(),
+                subrole = &*subrole_str,
+                title = false,
                 "a banner is skipped, because its description or its title is missing"
             );
             return None;
-        };
-        match sender(&app, &parts, self.form) {
-            Sender::Named(name) => app.truncate(name.len()),
+        }
+        let description_str = str_of(&description);
+        let app = match sender(&description_str, &parts, self.form) {
+            Sender::Named(name) => name.to_owned(),
             Sender::Untold => {
-                debug!(subrole = &*str_of(&subrole), "a banner doesn't tell its sender");
-                app.clear();
+                debug!(subrole = &*subrole_str, "a banner doesn't tell its sender");
+                String::new()
             }
             Sender::Unrecognized => {
                 debug!(
-                    subrole = &*str_of(&subrole),
+                    subrole = &*subrole_str,
                     form = ?self.form,
                     "a banner is skipped, because its description doesn't match its texts"
                 );
                 return None;
             }
-        }
+        };
 
-        if self.banners.len() == REMEMBERED {
-            self.banners.pop_front();
-        }
-        self.banners.push_back(id);
+        self.remember(&id_str);
         let pid = match running_app_named(&app) {
-            Some(pid) => u32::try_from(pid.raw()).ok(),
+            Some(pid) => {
+                if is_terminal_app(pid, bundles) || self.is_terminal_name(&app) {
+                    debug!("a banner of a terminal is skipped");
+                    return None;
+                }
+                u32::try_from(pid.raw()).ok()
+            }
             None if !app.is_empty() && self.is_terminal_name(&app) => {
                 debug!("a banner of a terminal that no longer runs is skipped");
                 return None;
@@ -162,20 +284,20 @@ impl Seen {
         Some(Notice {
             app,
             pid,
-            app_id: String::new(),
+            app_id: None,
             title: title.unwrap_or_default(),
             body,
         })
     }
-}
 
-impl Seen {
-    /// Whether `name` is the localized name of an installed terminal.
+    /// Whether `name` is the English or localized name of a terminal emulator.
     fn is_terminal_name(&mut self, name: &str) -> bool {
-        self.terminal_names
-            .get_or_insert_with(localized_terminal_names)
-            .iter()
-            .any(|terminal| terminal.eq_ignoring_case(name))
+        desktop::is_terminal_name(name)
+            || self
+                .terminal_names
+                .get_or_insert_with(localized_terminal_names)
+                .iter()
+                .any(|terminal| terminal.eq_ignoring_case(name))
     }
 }
 
@@ -190,11 +312,13 @@ enum DescriptionForm {
 
 impl DescriptionForm {
     fn of_this_system() -> Self {
-        if NSProcessInfo::processInfo().operatingSystemVersion().majorVersion < 15 {
-            Self::Name
-        } else {
-            Self::NameAndTexts
-        }
+        autoreleasepool(|_| {
+            if NSProcessInfo::processInfo().operatingSystemVersion().majorVersion < 15 {
+                Self::Name
+            } else {
+                Self::NameAndTexts
+            }
+        })
     }
 }
 
@@ -277,7 +401,7 @@ mod tests {
     use rstest::rstest;
 
     use super::DescriptionForm::{Name, NameAndTexts};
-    use super::{DescriptionForm, Parts, Sender, sender};
+    use super::{DescriptionForm, Parts, REMEMBERED, Seen, Sender, sender};
 
     /// The descriptions and the texts of banners as macOS showed them, and descriptions whose
     /// form isn't known.
@@ -525,6 +649,36 @@ mod tests {
             if let Sender::Named(name) = sender(description, &parts, form) {
                 assert!(!name.contains("123456"), "{name:?} holds the code");
             }
+        }
+    }
+
+    /// Remembering more than `REMEMBERED` banners evicts the oldest entries in FIFO order while
+    /// keeping the most recent `REMEMBERED` identifiers deduplicated.
+    #[rstest]
+    fn remembered_banners_evict_oldest_entries_past_limit() {
+        let mut seen = Seen::with_form(NameAndTexts);
+        let total = REMEMBERED + 10;
+
+        for index in 0..REMEMBERED {
+            let id = format!("banner-{index}");
+            assert!(!seen.already_seen(&id));
+            seen.remember(&id);
+            assert!(seen.already_seen(&id));
+        }
+        assert_eq!(seen.banners.len(), REMEMBERED);
+
+        for index in REMEMBERED..total {
+            let id = format!("banner-{index}");
+            assert!(!seen.already_seen(&id));
+            seen.remember(&id);
+            assert_eq!(seen.banners.len(), REMEMBERED);
+        }
+
+        for index in 0..10 {
+            assert!(!seen.already_seen(&format!("banner-{index}")));
+        }
+        for index in 10..total {
+            assert!(seen.already_seen(&format!("banner-{index}")));
         }
     }
 

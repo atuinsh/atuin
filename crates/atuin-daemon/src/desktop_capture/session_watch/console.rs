@@ -1,13 +1,14 @@
 //! The watch on macOS, where the user at the screen owns the console.
 
-use futures::future::BoxFuture;
+use futures::future::{self, BoxFuture};
+use tracing::info;
 
-use super::{Desktop, POLL, SessionWatch};
+use super::{DesktopWait, POLL, SessionWatch};
 
 /// Sees this user at the screen, after a login or a switch back from another user.
 ///
 /// On macOS, a helper finds a desktop exactly when its user is at the screen, so the watch knows
-/// whether a helper would find one, and a mark changes nothing.
+/// definitively whether a helper can spawn without waiting for a session.
 #[derive(Debug)]
 pub struct Console<P> {
     /// Tells whether this user is at the screen.
@@ -21,22 +22,29 @@ impl<P: Fn() -> bool> Console<P> {
 }
 
 impl<P: Fn() -> bool + Send + Sync> SessionWatch for Console<P> {
-    fn desktop(&self) -> Desktop {
-        if (self.at_screen)() {
-            Desktop::Present
-        } else {
-            Desktop::Absent
-        }
+    fn can_spawn_without_start(&self) -> bool {
+        (self.at_screen)()
     }
 
-    fn mark(&mut self) {}
+    fn on_no_desktop(&mut self) -> BoxFuture<'_, DesktopWait> {
+        let wait = if (self.at_screen)() {
+            // The watch sees a desktop that the helper didn't find. For example, the user may have
+            // come back as the helper was looking. Backing off keeps helpers few if the watch and
+            // helpers keep disagreeing.
+            DesktopWait::Backoff
+        } else {
+            DesktopWait::UntilSession
+        };
+        Box::pin(future::ready(wait))
+    }
 
     /// Resolves once this user is at the screen, at once when the user is there already.
-    fn started(&mut self) -> BoxFuture<'_, ()> {
+    fn wait_for_session(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             while !(self.at_screen)() {
                 tokio::time::sleep(POLL).await;
             }
+            info!("this user is at the screen, so desktop capture starts a helper");
         })
     }
 }
@@ -66,12 +74,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case::at_the_screen(true, Desktop::Present)]
-    #[case::away(false, Desktop::Absent)]
-    fn knows_whether_a_helper_finds_a_desktop(#[case] at_screen: bool, #[case] desktop: Desktop) {
-        let watch = Console::new(move || at_screen);
+    #[case::at_the_screen(true, true, DesktopWait::Backoff)]
+    #[case::away(false, false, DesktopWait::UntilSession)]
+    #[tokio::test]
+    async fn knows_whether_a_helper_finds_a_desktop(
+        #[case] at_screen: bool,
+        #[case] can_spawn: bool,
+        #[case] expected_wait: DesktopWait,
+    ) {
+        let mut watch = Console::new(move || at_screen);
 
-        assert_eq!(watch.desktop(), desktop);
+        assert_eq!(watch.can_spawn_without_start(), can_spawn);
+        assert_eq!(watch.on_no_desktop().await, expected_wait);
     }
 
     /// Each answer is one poll's.
@@ -84,7 +98,8 @@ mod tests {
     async fn sees_the_user_at_the_screen(#[case] answers: &[bool], #[case] started: bool) {
         let mut watch = Console::new(screen(answers));
 
-        let seen = tokio::time::timeout(Duration::from_mins(1), watch.started()).await.is_ok();
+        let seen =
+            tokio::time::timeout(Duration::from_mins(1), watch.wait_for_session()).await.is_ok();
 
         assert_eq!(seen, started);
     }

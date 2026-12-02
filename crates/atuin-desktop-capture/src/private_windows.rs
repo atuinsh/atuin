@@ -27,10 +27,6 @@ use crate::backend::Error;
 /// The user can remove the button from the toolbar, so the title is checked as well.
 pub const FIREFOX_MARKER_ID: &str = "reset-pbm-toolbar-button";
 
-/// The placeholders that stand for the page's title in a browser's format of a window title.
-/// Chromium writes `$1`, and Cocoa writes `%@` or `%1$@`.
-const PLACEHOLDERS: [&str; 3] = ["%1$@", "%@", "$1"];
-
 /// Whether a window carries Firefox's marker of a private window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Marker {
@@ -87,24 +83,17 @@ enum TitleFormat {
 }
 
 impl TitleFormat {
-    /// Parses a format with at most one placeholder. Returns `None` for a format that would
-    /// match every title.
-    fn parse(format: &str) -> Option<Self> {
-        let parsed = PLACEHOLDERS.iter().find_map(|placeholder| {
-            let (prefix, suffix) = format.split_once(placeholder)?;
-            Some(Self::Around {
+    /// Parses a format with at most one of `placeholders`. Returns `None` for a format that
+    /// would match every title.
+    fn parse(format: &str, placeholders: &[&str]) -> Option<Self> {
+        match placeholders.iter().find_map(|placeholder| format.split_once(placeholder)) {
+            Some((prefix, suffix)) if prefix.trim().is_empty() && suffix.trim().is_empty() => None,
+            Some((prefix, suffix)) => Some(Self::Around {
                 prefix: prefix.to_owned(),
                 suffix: suffix.to_owned(),
-            })
-        });
-        match parsed.unwrap_or_else(|| Self::Exact(format.to_owned())) {
-            Self::Around { prefix, suffix }
-                if prefix.trim().is_empty() && suffix.trim().is_empty() =>
-            {
-                None
-            }
-            Self::Exact(title) if title.trim().is_empty() => None,
-            format => Some(format),
+            }),
+            None if format.trim().is_empty() => None,
+            None => Some(Self::Exact(format.to_owned())),
         }
     }
 
@@ -128,18 +117,31 @@ pub struct PrivateTitles {
 }
 
 impl PrivateTitles {
-    /// The titles that `formats` describe. A format holds `$1`, `%@`, or `%1$@` where the
-    /// page's title goes, or no placeholder for a title that must match exactly.
+    /// The titles that `formats` describe.
+    ///
+    /// A format holds one of `placeholders` where the page's title goes, or doesn't hold a
+    /// placeholder for a title that must match exactly.
     #[must_use]
-    pub fn from_formats<S: AsRef<str>>(formats: impl IntoIterator<Item = S>) -> Self {
+    pub fn from_formats<S: AsRef<str>>(
+        formats: impl IntoIterator<Item = S>,
+        placeholders: &[&str],
+    ) -> Self {
         let mut titles = Self::default();
-        titles.extend(formats);
+        titles.extend(formats, placeholders);
         titles
     }
 
-    /// Adds `formats` to the titles. Formats that are already present are skipped.
-    pub fn extend<S: AsRef<str>>(&mut self, formats: impl IntoIterator<Item = S>) {
-        for format in formats.into_iter().filter_map(|format| TitleFormat::parse(format.as_ref())) {
+    /// Adds `formats` to the titles using `placeholders` to locate the page's title. Formats
+    /// that are already present are skipped.
+    pub fn extend<S: AsRef<str>>(
+        &mut self,
+        formats: impl IntoIterator<Item = S>,
+        placeholders: &[&str],
+    ) {
+        for format in formats {
+            let Some(format) = TitleFormat::parse(format.as_ref(), placeholders) else {
+                continue;
+            };
             if !self.formats.contains(&format) {
                 self.formats.push(format);
             }
@@ -165,8 +167,11 @@ mod tests {
 
     use super::*;
 
+    const CHROMIUM: &[&str] = &["$1"];
+    const COCOA: &[&str] = &["%1$@", "%@"];
+
     fn titles() -> PrivateTitles {
-        PrivateTitles::from_formats(["$1 (Incognito)"])
+        PrivateTitles::from_formats(["$1 (Incognito)"], CHROMIUM)
     }
 
     #[rstest]
@@ -196,48 +201,54 @@ mod tests {
     }
 
     #[rstest]
-    #[case::chromium("$1 (Incognito)", "Rich page - Chromium (Incognito)", true)]
-    #[case::chromium_normal("$1 (Incognito)", "Rich page - Chromium", false)]
-    #[case::only_the_suffix("$1 (Incognito)", " (Incognito)", false)]
-    #[case::suffix_in_the_middle("$1 (Incognito)", "a (Incognito) b", false)]
-    #[case::full_width_parentheses("$1（无痕）", "页面 - Brave（无痕）", true)]
+    #[case::chromium(CHROMIUM, "$1 (Incognito)", "Rich page - Chromium (Incognito)", true)]
+    #[case::chromium_normal(CHROMIUM, "$1 (Incognito)", "Rich page - Chromium", false)]
+    #[case::only_the_suffix(CHROMIUM, "$1 (Incognito)", " (Incognito)", false)]
+    #[case::suffix_in_the_middle(CHROMIUM, "$1 (Incognito)", "a (Incognito) b", false)]
+    #[case::full_width_parentheses(CHROMIUM, "$1（无痕）", "页面 - Brave（无痕）", true)]
     #[case::right_to_left_mark(
+        CHROMIUM,
         "$1\u{200f} (InPrivate)",
         "דף - Microsoft Edge\u{200f} (InPrivate)",
         true
     )]
-    #[case::safari("%@, Private Browsing", "#infra - Chat, Private Browsing", true)]
-    #[case::safari_numbered("%1$@, Private Browsing", "Notes, Private Browsing", true)]
-    #[case::safari_german("%@, „Privates Surfen“", "Notizen, „Privates Surfen“", true)]
-    #[case::prefix("Private: $1", "Private: Notes", true)]
-    #[case::prefix_alone("Private: $1", "Private: ", false)]
-    #[case::exact("Private Browsing", "Private Browsing", true)]
-    #[case::exact_with_more("Private Browsing", "Notes, Private Browsing", false)]
-    fn matches_titles(#[case] format: &str, #[case] title: &str, #[case] expected: bool) {
-        assert_eq!(PrivateTitles::from_formats([format]).matches(title), expected);
+    #[case::safari(COCOA, "%@, Private Browsing", "#infra - Chat, Private Browsing", true)]
+    #[case::safari_numbered(COCOA, "%1$@, Private Browsing", "Notes, Private Browsing", true)]
+    #[case::safari_german(COCOA, "%@, „Privates Surfen“", "Notizen, „Privates Surfen“", true)]
+    #[case::prefix(CHROMIUM, "Private: $1", "Private: Notes", true)]
+    #[case::prefix_alone(CHROMIUM, "Private: $1", "Private: ", false)]
+    #[case::exact(COCOA, "Private Browsing", "Private Browsing", true)]
+    #[case::exact_with_more(COCOA, "Private Browsing", "Notes, Private Browsing", false)]
+    fn matches_titles(
+        #[case] placeholders: &[&str],
+        #[case] format: &str,
+        #[case] title: &str,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(PrivateTitles::from_formats([format], placeholders).matches(title), expected);
     }
 
     #[rstest]
     fn empty_titles_match_nothing() {
-        let titles = PrivateTitles::from_formats(["$1", ""]);
+        let titles = PrivateTitles::from_formats(["$1", ""], CHROMIUM);
         assert!(titles.is_empty());
         assert!(!titles.matches(""));
-        assert!(!PrivateTitles::from_formats(["$1 (Incognito)"]).is_empty());
+        assert!(!PrivateTitles::from_formats(["$1 (Incognito)"], CHROMIUM).is_empty());
     }
 
     #[rstest]
-    #[case::placeholder_alone("$1")]
-    #[case::placeholder_with_blanks(" %@ ")]
-    #[case::empty("")]
-    #[case::blank("  ")]
-    fn skips_formats_that_match_everything(#[case] format: &str) {
-        assert_eq!(PrivateTitles::from_formats([format]), PrivateTitles::default());
+    #[case::placeholder_alone(CHROMIUM, "$1")]
+    #[case::placeholder_with_blanks(COCOA, " %@ ")]
+    #[case::empty(CHROMIUM, "")]
+    #[case::blank(CHROMIUM, "  ")]
+    fn skips_formats_that_match_everything(#[case] placeholders: &[&str], #[case] format: &str) {
+        assert_eq!(PrivateTitles::from_formats([format], placeholders), PrivateTitles::default());
     }
 
     #[rstest]
     fn extend_skips_duplicates() {
-        let mut titles = PrivateTitles::from_formats(["$1 (Privat)"]);
-        titles.extend(["$1 (Privat)", "$1 (Private)"]);
+        let mut titles = PrivateTitles::from_formats(["$1 (Privat)"], CHROMIUM);
+        titles.extend(["$1 (Privat)", "$1 (Private)"], CHROMIUM);
         assert_eq!(titles.formats.len(), 2);
     }
 }

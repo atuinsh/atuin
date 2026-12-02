@@ -87,7 +87,7 @@ one case among several.
    to the command that fetched the binary. Another variant: a notification
    about a failed backup or update disappears before the user reads it. Error
    popups that close or disappear and take their message with them are a common
-   frustration, so this demo needs no explanation.
+   frustration, so this demo doesn't need an explanation.
 2. **"Is everything back to how it was?" (GNOME, KDE, macOS settings).** The
    user changes settings to fix a problem, fails, and wants to restore the
    settings, but does not remember what they were. The baseline is the first
@@ -241,9 +241,7 @@ runs from the feature branch, as [the guide](guide.md) describes.
 
    A helper built from source on macOS has only an ad-hoc signature. For such a
    helper, the certificate that setup creates keeps the grant across updates.
-3. **Sync captured records between machines.** The team has asked for it, and
-   it should ship with the first release. Deletions have to sync too.
-4. **Decide the privacy defaults.** Capture selects every application by
+3. **Decide the privacy defaults.** Capture selects every application by
    default, and excludes [private browser
    windows](architecture/privacy.md#private-browser-windows). Use of the
    preview may change these defaults. Decide which applications are excluded by
@@ -252,13 +250,13 @@ runs from the feature branch, as [the guide](guide.md) describes.
    also whether the prompt hook needs an opt-in of its own. Today turning
    capture on registers the hook when Atuin's Claude Code hooks are installed,
    and setup says which context leaves the machine with each prompt.
-5. **Show that capture is on.** The feature will be compared to Microsoft
+4. **Show that capture is on.** The feature will be compared to Microsoft
    Recall, so the user needs a visible indicator when capture is running. The
    preview runs without one. Find out first what each platform allows. For
    example, macOS has menu bar items, and stock GNOME shows tray icons only
    with an extension. The indicator may need a process that stays in the
    session, such as the helper.
-6. **Write the user documentation.** The docs site has guides for output
+5. **Write the user documentation.** The docs site has guides for output
    capture but not for desktop capture. [The guide](guide.md) in this crate is
    the starting point: it covers what is captured, the privacy controls, setup
    on each platform, and how to use `doctor` when an application reads as
@@ -340,15 +338,20 @@ in both demos. What remains:
    have to apply to it as well.
 6. Consider which other applications `atuin desktop-capture apps` should leave
    out of its suggestion. The suggestion names every application with a known
-   name and readable text, in the order of the scan, apart from the names in
-   the helper's `LEFT_OUT`. That list holds the macOS permission alert and the
-   system prompt agents, such as `kwalletd6`, whose first-run wizard had stayed
-   open for days in a GNOME session in daily use. Other groups may belong too,
-   such as desktop shells and panels, notification daemons, input methods, and
-   settings applets. A filter would change only the suggestion. `apps = "all"`
-   would still capture these applications, because a prompt that the user sees
-   can be useful context.
-7. Decide how a deletion erases content on disk, for history, output capture,
+   name and readable text, in the order of the scan, apart from what
+   `Backend::is_left_out` and `Inspect::shows_only_prompts` exclude. Those
+   checks leave out the macOS permission alert, loginwindow, and system prompt
+   agents such as `kwalletd6`, whose first-run wizard had stayed open for days
+   in a GNOME session in daily use. Other groups may belong too, such as
+   desktop shells and panels, notification daemons, input methods, and settings
+   applets. A filter would change only the suggestion. `apps = "all"` would
+   still capture these applications, because a prompt that the user sees can be
+   useful context.
+7. **Sync captured records between machines.** Sync isn't necessary before the
+   first release. If Atuin adds sync for desktop capture eventually, that work
+   will likely happen alongside sync for output capture. Deletions will have to
+   sync too.
+8. Decide how a deletion erases content on disk, for history, output capture,
    and desktop capture together, because all three can hold the same secret. A
    deletion in any of them removes the content from what Atuin reads and
    searches, and the bytes stay on disk until the storage engine rewrites them.
@@ -360,16 +363,16 @@ in both demos. What remains:
    encrypted with its own key, and a deletion destroys the key. It only works
    if the keys live somewhere that can really be erased, such as the system
    keychain. The record store already encrypts each record with its own key, so
-   the idea fits with syncing captured records, in step 3 of [Before the first
-   release](#before-the-first-release). Destroying a key would also erase the
+   the idea fits with syncing captured records, in step 7 of [After the first
+   release](#after-the-first-release). Destroying a key would also erase the
    copy on the sync server.
-8. Consider reading a whole browser page on macOS through text markers, if the
+9. Consider reading a whole browser page on macOS through text markers, if the
    cost of reads matters in practice. The 12,000-element page took 33 to 57 ms
    that way, against 300 ms for a walk, as
    [Performance](architecture/performance.md) shows.
-9. Consider reporting a stop apart from the state of capture. The daemon's
-   status reply has `Stopped` as a state and a `stopped` field as well, so
-   `status` has to avoid saying the stop twice.
+10. Consider reporting a stop apart from the state of capture. The daemon's
+    status reply has `Stopped` as a state and a `stopped` field as well, so
+    `status` has to avoid saying the stop twice.
 
 ## Possible directions
 
@@ -378,7 +381,7 @@ the terminal. That could make a graphical interface worth considering at some
 point, for example for setup. Desktop capture doesn't depend on one, and the
 first release ships with Atuin as a terminal tool. Some parts of capture would
 suit a graphical interface if Atuin ever had one. Two examples are the
-indicator from step 5 of [Before the first release](#before-the-first-release),
+indicator from step 4 of [Before the first release](#before-the-first-release),
 and the setup steps that only work at the Mac's screen.
 
 ## Open questions
@@ -393,15 +396,15 @@ and the setup steps that only work at the Mac's screen.
 - Does a Developer ID signature keep the grant across updates the way the
   self-signed certificate does?
 - Can a dialog be read while it is still filling in? Capture hands out the
-  first read of a dialog that is not blank, and reads it no further, so a
-  dialog that adds its content a moment later would be stored incomplete. Every
-  dialog read so far was complete: GTK 3, GTK 4, Qt 6, and zenity build a
-  dialog before they announce it. Electron and web dialogs, which can fill in
-  asynchronously, are untested. If it happens, capture can read the dialog
-  again after another settle, hand out a further record of the same window
-  while the content keeps changing, and stop when two reads match, when the
-  dialog closes, or after the longest wait. A dialog that holds a loading
-  document would get the same treatment.
+  first read of a dialog that is not blank, and doesn't read the dialog again.
+  A dialog that adds its content a moment later would therefore be stored
+  incomplete. Every dialog read so far was complete: GTK 3, GTK 4, Qt 6, and
+  zenity build a dialog before they announce it. Electron and web dialogs,
+  which can fill in asynchronously, are untested. If this happens, capture can
+  read the dialog again after another settle, hand out a further record of the
+  same window as long as the content keeps changing, and stop when two reads
+  match, when the dialog closes, or after the longest wait. A dialog that holds
+  a loading document would get the same treatment.
 - Is Windows UI Automation worth a backend? It has a similar model. Under the
   current policy it would be best-effort.
 

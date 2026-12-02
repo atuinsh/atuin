@@ -8,8 +8,8 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::{DefaultTerminal, Frame};
 
-use super::super::view::next_key;
-use super::super::widgets::{button, hints, paragraph, title};
+use super::super::view::{ScreenEvent, next_screen_event};
+use super::super::widgets::{Focus, button, hints, paragraph, title};
 
 /// Shows `explanation` until the user moves on.
 ///
@@ -18,12 +18,14 @@ use super::super::widgets::{button, hints, paragraph, title};
 /// Fails when drawing fails, or when reading a key fails.
 pub(super) async fn show(terminal: &mut DefaultTerminal, explanation: &str) -> Result<()> {
     let page = PathPage { explanation };
+    terminal.draw(|frame| page.draw(frame))?;
     loop {
-        terminal.draw(|frame| page.draw(frame))?;
-        if let Some(key) = next_key().await?
-            && PathPage::closes(key)
-        {
-            return Ok(());
+        match next_screen_event().await? {
+            ScreenEvent::Key(key) if PathPage::closes(key) => return Ok(()),
+            ScreenEvent::Key(_) => {}
+            ScreenEvent::Resize => {
+                terminal.draw(|frame| page.draw(frame))?;
+            }
         }
     }
 }
@@ -43,8 +45,8 @@ impl PathPage<'_> {
     }
 
     fn draw(self, frame: &mut Frame<'_>) {
-        let mut lines = title(Vec::new());
-        lines.push(Line::from("  Another atuin will stop desktop capture".bold()));
+        let mut lines = title([]);
+        lines.push(Line::from("  Another `atuin` will stop desktop capture".bold()));
         lines.push(Line::default());
         lines.extend(paragraph(self.explanation, 2, frame.area().width, Style::default()));
         lines.push(Line::default());
@@ -55,7 +57,7 @@ impl PathPage<'_> {
             Style::default(),
         ));
         lines.push(Line::default());
-        lines.push(button(true, "Continue"));
+        lines.push(button(Focus::Focused, "Continue"));
         lines.push(Line::default());
         lines.push(hints(&[("enter", "continue")]));
         frame.render_widget(Paragraph::new(lines), frame.area());
@@ -84,7 +86,7 @@ mod tests {
     fn the_page_shows_the_explanation() {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let page = PathPage {
-            explanation: "PATH runs /opt/released/atuin, another atuin.",
+            explanation: "PATH runs /opt/released/atuin, another `atuin`.",
         };
         let screen = terminal.draw(|frame| page.draw(frame)).unwrap().buffer.clone();
         let rows = screen.content().chunks(80);
@@ -93,8 +95,8 @@ mod tests {
         let text = shown.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
 
         for expected in [
-            "Another atuin will stop desktop capture",
-            "PATH runs /opt/released/atuin, another atuin.",
+            "Another `atuin` will stop desktop capture",
+            "PATH runs /opt/released/atuin, another `atuin`.",
             "Continue",
         ] {
             assert!(text.contains(expected), "{expected:?} isn't in {shown:#?}");

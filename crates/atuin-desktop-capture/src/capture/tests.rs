@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -704,11 +703,11 @@ async fn a_window_keeps_its_id_when_the_user_returns(timing: Timing) {
 struct Stars;
 
 impl Redact for Stars {
-    fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+    fn redact_before(&self, text: &str, _: std::time::Instant) -> Redacted {
         if text.contains("hunter2") {
-            Cow::Owned(text.replace("hunter2", "****"))
+            Redacted::Replaced(text.replace("hunter2", "****"))
         } else {
-            Cow::Borrowed(text)
+            Redacted::Unchanged
         }
     }
 }
@@ -730,7 +729,7 @@ async fn credentials_leave_neither_in_content_nor_in_titles(timing: Timing) {
                 notice: Notice {
                     app: "mail".into(),
                     pid: None,
-                    app_id: String::new(),
+                    app_id: None,
                     title: "Your password is hunter2".into(),
                     body: "Code hunter2 expires soon".into(),
                 },
@@ -1226,7 +1225,7 @@ fn notice(app: &str, title: &str) -> Event<Script> {
         notice: Notice {
             app: app.to_owned(),
             pid: None,
-            app_id: String::new(),
+            app_id: None,
             title: title.to_owned(),
             body: "body".to_owned(),
         },
@@ -1243,7 +1242,7 @@ async fn notification_codes_are_scrubbed(timing: Timing) {
                 notice: Notice {
                     app: "mail".into(),
                     pid: None,
-                    app_id: String::new(),
+                    app_id: None,
                     title: "Code 482913 for https://a.example/s?token=x".into(),
                     body: "Your login code is 99812".into(),
                 },
@@ -1335,7 +1334,7 @@ async fn notifications_are_filtered_by_their_process(
                     notice: Notice {
                         app: "mail".to_owned(),
                         pid: Some(pid),
-                        app_id: String::new(),
+                        app_id: None,
                         title: "New message".to_owned(),
                         body: "body".to_owned(),
                     },
@@ -1365,55 +1364,95 @@ async fn notifications_are_filtered_by_their_process(
 ///
 /// The filter applies to the names that the id stands for.
 #[rstest]
-#[case::excluded_by_its_entry_name(Scope::All, &["flare"], "de.schmidhuberj.Flare", "", None)]
+#[case::excluded_by_its_entry_name(Scope::All, &["flare"], "de.schmidhuberj.Flare", None, None)]
 #[case::excluded_by_a_translation(
     Scope::All,
     &["Flare (Signal)"],
     "de.schmidhuberj.Flare",
-    "",
+    None,
     None
 )]
 #[case::allowed(
     Scope::All,
     &["mail"],
     "de.schmidhuberj.Flare",
-    "",
+    None,
     Some("de.schmidhuberj.Flare")
 )]
-#[case::excluded_by_its_hint(Scope::All, &["Flare"], "Flare Messenger", "de.schmidhuberj.Flare", None)]
-#[case::excluded_by_its_running_app(Scope::All, &["signal"], "org.signal.Signal", "", None)]
-#[case::run_by_a_terminal(Scope::All, &[], "org.example.Term", "", None)]
+#[case::excluded_by_its_hint(
+    Scope::All,
+    &["Flare"],
+    "Flare Messenger",
+    Some("de.schmidhuberj.Flare"),
+    None
+)]
+#[case::excluded_by_its_running_app(Scope::All, &["signal"], "org.signal.Signal", None, None)]
+#[case::run_by_a_terminal(Scope::All, &[], "org.example.Term", None, None)]
 #[case::listed_by_its_entry_name(
     Scope::Only(vec!["Flare".into()]),
     &[],
     "de.schmidhuberj.Flare",
-    "",
+    None,
     Some("de.schmidhuberj.Flare")
 )]
-#[case::an_unknown_id(Scope::All, &["Flare"], "org.other.App", "", Some("org.other.App"))]
+#[case::an_unknown_id(Scope::All, &["Flare"], "org.other.App", None, Some("org.other.App"))]
+#[case::excluded_by_the_entry_name_of_its_declared_id_besides_its_hint(
+    Scope::All,
+    &["Flare"],
+    "de.schmidhuberj.Flare",
+    Some("org.other.App"),
+    None
+)]
+#[case::non_dotted_terminal_app_id(Scope::All, &[], "My Shell", Some("kitty"), None)]
+#[case::non_dotted_app_id_resolved(
+    Scope::All,
+    &["Signal"],
+    "Signal Messenger",
+    Some("signal-desktop"),
+    None
+)]
+#[case::direct_app_id_exclusion(
+    Scope::All,
+    &["signal-desktop"],
+    "Messenger",
+    Some("signal-desktop"),
+    None
+)]
+#[case::empty_app_with_excluded_app_id(Scope::All, &["Signal"], "", Some("signal-desktop"), None)]
+#[case::empty_app_with_allowed_app_id(
+    Scope::All,
+    &["mail"],
+    "",
+    Some("signal-desktop"),
+    Some("signal-desktop")
+)]
 #[tokio::test(start_paused = true)]
 async fn notifications_are_filtered_by_the_names_of_their_app_ids(
     timing: Timing,
     #[case] scope: Scope,
     #[case] excluded: &[&str],
     #[case] app: &str,
-    #[case] app_id: &str,
+    #[case] app_id: Option<&str>,
     #[case] expected: Option<&str>,
 ) {
     let script = Script {
         apps: vec!["mail", "signal", "kitty"],
         app_ids: HashMap::from([
             ("de.schmidhuberj.Flare", AppIdentity {
-                entry_names: vec!["Flare".to_owned(), "Flare (Signal)".to_owned()],
+                names: vec!["Flare".to_owned(), "Flare (Signal)".to_owned()],
                 apps: Vec::new(),
             }),
             ("org.signal.Signal", AppIdentity {
-                entry_names: Vec::new(),
+                names: Vec::new(),
                 apps: vec!["signal"],
             }),
             ("org.example.Term", AppIdentity {
-                entry_names: Vec::new(),
+                names: Vec::new(),
                 apps: vec!["kitty"],
+            }),
+            ("signal-desktop", AppIdentity {
+                names: vec!["Signal".to_owned()],
+                apps: Vec::new(),
             }),
         ]),
         ..Script::new(
@@ -1423,7 +1462,7 @@ async fn notifications_are_filtered_by_the_names_of_their_app_ids(
                     notice: Notice {
                         app: app.to_owned(),
                         pid: None,
-                        app_id: app_id.to_owned(),
+                        app_id: app_id.map(str::to_owned),
                         title: "New message".to_owned(),
                         body: "body".to_owned(),
                     },
@@ -1552,7 +1591,7 @@ async fn a_notification_without_an_application_takes_its_process_application(
                     notice: Notice {
                         app: String::new(),
                         pid: Some(pid),
-                        app_id: String::new(),
+                        app_id: None,
                         title: "New message".to_owned(),
                         body: "body".to_owned(),
                     },
@@ -1566,6 +1605,61 @@ async fn a_notification_without_an_application_takes_its_process_application(
         timing,
         filter: AppFilter {
             scope,
+            excluded: excluded.iter().map(|&name| name.to_owned()).collect(),
+        },
+        ..Config::default()
+    };
+    let mut capture = Capture::new(script, config);
+
+    let apps: Vec<String> = drain(&mut capture)
+        .await
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::Notification(notification) => Some(notification.app),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(apps, Vec::from_iter(expected));
+}
+
+/// A notification that names only its app id takes the name of the application that runs as its
+/// process, or else the app id.
+#[rstest]
+#[case::an_allowed_process(&[], 2, Some("mail"))]
+#[case::an_excluded_process(&["secrets"], 1, None)]
+#[case::a_process_without_an_application(&["secrets"], 99, Some("org.other.App"))]
+#[case::an_excluded_app_id(&["org.other.App"], 2, None)]
+#[tokio::test(start_paused = true)]
+async fn a_notification_with_only_an_app_id_takes_its_process_application(
+    timing: Timing,
+    #[case] excluded: &[&str],
+    #[case] pid: u32,
+    #[case] expected: Option<&str>,
+) {
+    let script = Script {
+        processes: HashMap::from([(1, "secrets"), (2, "mail")]),
+        ..Script::new(
+            [
+                at(0, activated("mail/1")),
+                at(2_000, Event::Notified {
+                    notice: Notice {
+                        app: String::new(),
+                        pid: Some(pid),
+                        app_id: Some("org.other.App".to_owned()),
+                        title: "New message".to_owned(),
+                        body: "body".to_owned(),
+                    },
+                }),
+                at(6_000, deactivated("mail/1")),
+            ],
+            [Page::new("mail/1", "Inbox")],
+        )
+    };
+    let config = Config {
+        timing,
+        filter: AppFilter {
+            scope: Scope::All,
             excluded: excluded.iter().map(|&name| name.to_owned()).collect(),
         },
         ..Config::default()
@@ -1602,7 +1696,7 @@ async fn a_failed_process_lookup_is_asked_again(
         notice: Notice {
             app: "mail".to_owned(),
             pid: Some(pid),
-            app_id: String::new(),
+            app_id: None,
             title: title.to_owned(),
             body: "body".to_owned(),
         },
@@ -2141,7 +2235,6 @@ async fn events_become_segments_and_snapshots(without_secrets: Config) {
             max_nodes: 100,
             budget: Duration::from_secs(1),
             extent: Extent::Document,
-            ..Limits::default()
         },
         background: BackgroundReads::On,
         ..without_secrets
@@ -2178,27 +2271,6 @@ async fn events_become_segments_and_snapshots(without_secrets: Config) {
         snapshot(3, Trigger::TitleChanged, "Build failed"),
         Seen::Ended { segment: 3 },
     ]);
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn event_counts_name_their_applications(timing: Timing) {
-    let script = Script {
-        event_counts: vec![EventCount {
-            app: "editor",
-            event: "focus",
-            detail: "gained".to_owned(),
-            count: 3,
-        }],
-        ..Script::new([], [])
-    };
-    let mut capture = capture(script, timing);
-    assert_eq!(capture.take_event_counts().await, [EventCount {
-        app: "editor".to_owned(),
-        event: "focus",
-        detail: "gained".to_owned(),
-        count: 3,
-    }]);
 }
 
 /// A dialog that opens while its application is too busy to tell the dialog's class is
@@ -2440,4 +2512,537 @@ async fn capture_keeps_no_text_of_a_terminal(timing: Timing) {
         ("dialog", "Terminate the running process?\n[terminal]".to_owned()),
         ("snapshot", "fn main() {}\n[terminal]".to_owned()),
     ]);
+}
+
+/// Switching between two windows of the same application flushes any pending edit in the first
+/// window even when `Deactivated` arrives before the second window's `Activated`.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn pending_edit_is_flushed_when_switching_same_app_windows(timing: Timing) {
+    let script = Script {
+        active_windows: HashMap::from([("editor", "editor/2#inner")]),
+        later_pages: vec![at(2_000, Page::new("editor/1", "saved edit"))],
+        ..Script::new(
+            [
+                at(0, activated("editor/1")),
+                at(2_000, Event::ContentChanged {
+                    app: "editor",
+                    window: Some("editor/1"),
+                    cause: Cause::Edited,
+                }),
+                // Deactivated arrives before editor/2's Activated while the edit is still settling.
+                at(2_200, deactivated("editor/1")),
+                at(2_250, activated("editor/2")),
+                at(5_000, deactivated("editor/2")),
+            ],
+            [Page::new("editor/1", "initial"), Page::new("editor/2", "other")],
+        )
+    };
+    let mut capture = capture(script, timing);
+    let snapshots: Vec<(Trigger, String)> = drain(&mut capture)
+        .await
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::Snapshot(Snapshot {
+                trigger,
+                content: SnapshotContent::Changed(content),
+                ..
+            }) => Some((trigger, rendered(&content, usize::MAX))),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        snapshots.iter().any(|(trigger, text)| *trigger == Trigger::Edited && text == "saved edit"),
+        "expected flushed edit snapshot: {snapshots:?}"
+    );
+}
+
+/// A content change in a declined active window must not fall through to background reading.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn content_change_in_declined_window_does_not_read_in_background(timing: Timing) {
+    let script = Script {
+        kinds: HashMap::from([("browser/private", WindowKind::Private)]),
+        ..Script::new(
+            [
+                at(0, activated("browser/private")),
+                at(1_000, Event::ContentChanged {
+                    app: "browser",
+                    window: Some("browser/private"),
+                    cause: Cause::Edited,
+                }),
+                at(20_000, deactivated("browser/private")),
+            ],
+            [Page::new("browser/private", "secret")],
+        )
+    };
+    let mut capture = Capture::new(script, Config {
+        timing,
+        background: BackgroundReads::On,
+        ..Config::default()
+    });
+    let records = drain(&mut capture).await;
+    assert!(records.is_empty(), "declined private window produced records: {records:?}");
+    assert_eq!(capture.backend().reads.lock().get("browser/private").copied(), Some(1));
+}
+
+/// Excluded and terminal applications are never queried for `window_class` when a window opens
+/// or an application joins.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn dialogs_skip_window_class_for_excluded_and_terminal_apps(without_secrets: Config) {
+    let script = Script {
+        classes: HashMap::from([
+            ("secrets/alert", WindowClass::Dialog),
+            ("kitty/alert", WindowClass::Dialog),
+        ]),
+        ..Script::new(
+            [
+                at(0, Event::Opened {
+                    window: "secrets/alert",
+                }),
+                at(0, Event::Opened {
+                    window: "kitty/alert",
+                }),
+                at(500, Event::Joined { app: "secrets" }),
+                at(2_000, deactivated("secrets/alert")),
+            ],
+            [Page::new("secrets/alert", "Prompt"), Page::new("kitty/alert", "Prompt")],
+        )
+    };
+    let mut capture = Capture::new(script, without_secrets);
+    assert!(drain(&mut capture).await.is_empty());
+    assert!(
+        capture.backend().classifications.lock().is_empty(),
+        "excluded apps were classified: {:?}",
+        capture.backend().classifications.lock()
+    );
+}
+
+/// When `Activated` is followed by `Opened` for a dialog that capture already handed out, the
+/// reopened dialog is still recorded.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn opened_upgrades_queued_activation_for_reopened_dialog(timing: Timing) {
+    let script = Script {
+        classes: HashMap::from([("files/alert", WindowClass::Dialog)]),
+        later_pages: vec![at(5_000, Page::new("files/alert", "Second warning"))],
+        ..Script::new(
+            [
+                at(0, Event::Opened {
+                    window: "files/alert",
+                }),
+                at(5_000, activated("files/alert")),
+                at(5_020, Event::Opened {
+                    window: "files/alert",
+                }),
+                at(8_000, deactivated("files/alert")),
+            ],
+            [Page::new("files/alert", "First warning")],
+        )
+    };
+    let mut capture = capture(script, timing);
+    let dialogs: Vec<String> = drain(&mut capture)
+        .await
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::Dialog(dialog) => Some(rendered(&dialog.content, usize::MAX)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dialogs, ["First warning", "Second warning"]);
+}
+
+/// A blank active window backs off polling instead of polling at its initial interval forever.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_blank_window_backs_off_polling(timing: Timing) {
+    let script = Script::new([at(0, activated("blank/1")), at(200_000, deactivated("blank/1"))], [
+        Page::new("blank/1", "   "),
+    ]);
+    let mut capture = Capture::new(script, Config {
+        timing: Timing {
+            poll_interval: Some(30_000 * MS),
+            max_poll_interval: 240_000 * MS,
+            ..timing
+        },
+        ..Config::default()
+    });
+    let _ = drain(&mut capture).await;
+    // 1 initial read + 3 empty retries (4 reads by ~5s), then polls at +30s (~35s), +60s (~95s),
+    // and +120s (~215s, after deactivation at 200s) => 6 reads total (without backoff it would be 10).
+    let reads = capture.backend().reads.lock().get("blank/1").copied().unwrap_or(0);
+    assert!(reads <= 7, "expected polling backoff on blank window, got {reads} reads");
+}
+
+/// Capture starting on a locked screen skips reading windows until the screen unlocks, and
+/// preserves locked state across stop/resume via `Parts`.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn locked_screen_state_is_honored_at_start_and_across_resume(timing: Timing) {
+    let script = Script {
+        active: Some("editor/1"),
+        screen: Screen::Locked,
+        ..Script::new(
+            [
+                at(2_000, Event::ScreenChanged {
+                    screen: Screen::Unlocked,
+                }),
+                at(5_000, deactivated("editor/1")),
+            ],
+            [Page::new("editor/1", "fn main() {}")],
+        )
+    };
+    let mut cap = capture(script, timing);
+    let first = cap.next_output().await;
+    assert_eq!(first, Some(Output::Screen(Screen::Unlocked)));
+    let records = drain(&mut cap).await;
+    assert_eq!(segment_apps(&records), ["editor"]);
+
+    // Preserve `Screen::Locked` across `into_stopped` -> `resume`.
+    let script2 = Script {
+        active: Some("editor/1"),
+        screen: Screen::Locked,
+        ..Script::new(
+            [
+                at(3_000, Event::ScreenChanged {
+                    screen: Screen::Unlocked,
+                }),
+                at(6_000, deactivated("editor/1")),
+            ],
+            [Page::new("editor/1", "resumed")],
+        )
+    };
+    let mut cap2 = Capture::new(script2, Config {
+        timing,
+        ..Config::default()
+    });
+    cap2.stop(WaitingEdit::Discard).await;
+    let Stopped { parts, config } = cap2.into_stopped();
+    assert_eq!(parts.screen, Screen::Locked);
+    let mut resumed = Capture::resume(parts, config);
+    assert_eq!(resumed.next_output().await, Some(Output::Screen(Screen::Unlocked)));
+    let resumed_records = drain(&mut resumed).await;
+    assert_eq!(segment_apps(&resumed_records), ["editor"]);
+}
+
+/// `Script::read` honors `PrivateWindows::Exclude` vs `PrivateWindows::Capture`.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn script_read_honors_private_windows_policy() {
+    let script = Script {
+        kinds: HashMap::from([("browser/private", WindowKind::Private)]),
+        ..Script::new([], [Page::new("browser/private", "secret page")])
+    };
+    let excluded =
+        script.read(&"browser/private", Limits::default(), PrivateWindows::Exclude).await.unwrap();
+    assert_eq!(excluded.kind, WindowKind::Private);
+    assert!(crate::render::is_blank(&excluded.root));
+
+    let captured =
+        script.read(&"browser/private", Limits::default(), PrivateWindows::Capture).await.unwrap();
+    assert_eq!(captured.kind, WindowKind::Other);
+    assert!(!crate::render::is_blank(&captured.root));
+}
+
+/// Re-activating the currently followed window clears any pending handover timer so a stale
+/// deactivation check cannot later end the segment.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn reactivating_current_window_clears_handover_timer(timing: Timing) {
+    let script = Script::new(
+        [
+            at(0, activated("editor/1")),
+            // Deactivated with no active window schedules a 200 ms handover check.
+            at(1_000, deactivated("editor/1")),
+            // Re-activating the same window before handover fires must cancel it.
+            at(1_050, activated("editor/1")),
+            at(5_000, deactivated("editor/1")),
+        ],
+        [Page::new("editor/1", "fn main() {}")],
+    );
+    let mut cap = capture(script, timing);
+    let ended: Vec<SegmentId> = drain(&mut cap)
+        .await
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::SegmentEnded { segment, .. } => Some(segment),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended, [SegmentId(1)]);
+}
+
+/// After exhausting its failure retries, a background window still rests for
+/// `background_interval` before a subsequent content change reads it again.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn background_window_rests_after_final_failed_retry(timing: Timing) {
+    let start = Instant::now();
+    // 1 initial read + 3 retries = 4 failing reads, then the 5th read succeeds.
+    let script = Script {
+        failing_reads: AtomicU32::new(4),
+        ..Script::new(
+            [
+                at(0, Event::ContentChanged {
+                    app: "notes",
+                    window: Some("notes/1"),
+                    cause: Cause::Edited,
+                }),
+                // Content change arrives right after the 4th failed read (~31_500 ms).
+                // Without updating `rests_until` on the final failed retry, this would read at
+                // ~33_500 ms instead of resting for `background_interval` (10_000 ms) until ~41_500 ms.
+                at(32_000, Event::ContentChanged {
+                    app: "notes",
+                    window: Some("notes/1"),
+                    cause: Cause::Edited,
+                }),
+                at(60_000, deactivated("notes/1")),
+            ],
+            [Page::new("notes/1", "recovered")],
+        )
+    };
+    let mut cap = Capture::new(script, Config {
+        timing,
+        background: BackgroundReads::On,
+        ..Config::default()
+    });
+    let mut background_at = None;
+    while let Some(record) = cap.next().await {
+        if let Record::Background(_) = record {
+            background_at = Some(start.elapsed());
+        }
+    }
+    let at = background_at.expect("background read succeeded after recovery");
+    assert!(at >= 41_000 * MS, "expected rest after final failed retry, read at {at:?}");
+}
+
+/// `Event::FocusMoved` for an excluded application cancels pending missed activations without
+/// following the excluded application when no window is currently followed.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn focus_moved_to_excluded_app_cancels_missed_activation(without_secrets: Config) {
+    let script = Script {
+        terminal_reads: AtomicU32::new(1),
+        active_windows: HashMap::from([("editor", "editor/1"), ("secrets", "secrets/1")]),
+        ..Script::new(
+            [
+                at(0, activated("editor/1")),
+                // Declined at 400 ms; activation at 1_000 ms queues a missed activation.
+                at(1_000, activated("editor/1")),
+                // Focus moves to an excluded app while no window is followed.
+                at(2_000, Event::FocusMoved { app: "secrets" }),
+                at(30_000, deactivated("secrets/1")),
+            ],
+            [Page::new("editor/1", "now capturable"), Page::new("secrets/1", "secret")],
+        )
+    };
+    let mut cap = Capture::new(script, without_secrets);
+    let records = drain(&mut cap).await;
+    assert!(records.is_empty(), "expected no records after focus moved away: {records:?}");
+}
+
+/// `Event::FocusMoved` for an excluded application ends the segment of the followed window after
+/// reading its pending edit, and capture doesn't ask the excluded application for its window.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn focus_moved_to_excluded_app_ends_the_followed_segment(without_secrets: Config) {
+    let script = Script {
+        active_windows: HashMap::from([("editor", "editor/1"), ("secrets", "secrets/1")]),
+        ..Script::new(
+            [
+                at(0, activated("editor/1")),
+                at(2_000, changed("editor/1", Cause::Edited)),
+                at(2_500, Event::FocusMoved { app: "secrets" }),
+                at(30_000, deactivated("secrets/1")),
+            ],
+            [Page::new("editor/1", "draft"), Page::new("secrets/1", "secret")],
+        )
+    };
+    let mut cap = Capture::new(script, without_secrets);
+    let mut kinds = Vec::new();
+    while let Some(record) = cap.next().await {
+        kinds.push(match record {
+            Record::SegmentStarted(_) => "started",
+            Record::Snapshot(_) => "snapshot",
+            Record::SegmentEnded { .. } => "ended",
+            _ => "other",
+        });
+    }
+    assert_eq!(kinds, ["started", "snapshot", "snapshot", "ended"]);
+    assert_eq!(cap.backend().active_window_queries.lock().get("secrets"), None);
+}
+
+/// Plain display names in `Notice::app` do not trigger `identify_app_id` lookups, while explicit
+/// `Notice::app_id` values always do.
+#[rstest]
+#[case::plain_app_without_id("Firefox", None, true)]
+#[case::plain_app_with_other_id("Firefox", Some("org.mozilla.firefox"), true)]
+#[case::explicit_non_dotted_id("Firefox", Some("firefox"), false)]
+#[case::dotted_app_without_id("org.example.blocked", None, false)]
+#[tokio::test(start_paused = true)]
+async fn identify_app_id_is_not_called_for_plain_display_names(
+    timing: Timing,
+    #[case] app: &str,
+    #[case] app_id: Option<&str>,
+    #[case] kept: bool,
+) {
+    let script = Script {
+        // Poison both `"Firefox"` and `"firefox"` to map to an excluded name: only explicit
+        // `app_id: Some("firefox")` or a reverse-DNS `app` should resolve.
+        app_ids: HashMap::from([
+            ("Firefox", AppIdentity {
+                names: vec!["blocked".to_owned()],
+                apps: Vec::new(),
+            }),
+            ("firefox", AppIdentity {
+                names: vec!["blocked".to_owned()],
+                apps: Vec::new(),
+            }),
+            ("org.example.blocked", AppIdentity {
+                names: vec!["blocked".to_owned()],
+                apps: Vec::new(),
+            }),
+        ]),
+        ..Script::new(
+            [
+                at(0, activated("mail/1")),
+                at(1_000, Event::Notified {
+                    notice: Notice {
+                        app: app.to_owned(),
+                        pid: None,
+                        app_id: app_id.map(str::to_owned),
+                        title: "Update".to_owned(),
+                        body: "Ready".to_owned(),
+                    },
+                }),
+                at(3_000, deactivated("mail/1")),
+            ],
+            [Page::new("mail/1", "Inbox")],
+        )
+    };
+    let mut cap = Capture::new(script, Config {
+        timing,
+        filter: AppFilter {
+            scope: Scope::All,
+            excluded: vec!["blocked".to_owned()],
+        },
+        ..Config::default()
+    });
+    let notifications = drain(&mut cap)
+        .await
+        .into_iter()
+        .filter(|record| matches!(record, Record::Notification(_)))
+        .count();
+    assert_eq!(notifications, usize::from(kept));
+}
+
+/// When `Opened` arrives while a brand-new dialog is already queued from `Activated`, the queued
+/// entry upgrades without re-querying an already-known `WindowClass`, and still retries when the
+/// initial classification failed.
+#[rstest]
+#[case::known_class_not_reclassified(0, 1)]
+#[case::unknown_class_upgraded_and_classified(1, 2)]
+#[tokio::test(start_paused = true)]
+async fn opened_while_activation_is_queued_preserves_known_class(
+    timing: Timing,
+    #[case] failures: u32,
+    #[case] expected_classifications: u32,
+) {
+    let script = Script {
+        classes: HashMap::from([("files/alert", WindowClass::Dialog)]),
+        failing_classifications: HashMap::from([("files/alert", AtomicU32::new(failures))]),
+        ..Script::new(
+            [
+                at(0, activated("files/alert")),
+                at(20, Event::Opened {
+                    window: "files/alert",
+                }),
+                at(2_000, deactivated("files/alert")),
+            ],
+            [Page::new("files/alert", "Confirm action")],
+        )
+    };
+    let mut cap = capture(script, timing);
+    let dialogs: Vec<String> = drain(&mut cap)
+        .await
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::Dialog(dialog) => Some(rendered(&dialog.content, usize::MAX)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dialogs, ["Confirm action"]);
+    assert_eq!(
+        cap.backend().classifications.lock().get("files/alert").copied(),
+        Some(expected_classifications)
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DocumentChange {
+    Title,
+    Url,
+}
+
+/// Starting a new segment via a title change or a new document URL resets the poll backoff back
+/// to the configured `poll_interval`.
+#[rstest]
+#[case::title_change(DocumentChange::Title)]
+#[case::url_change(DocumentChange::Url)]
+#[tokio::test(start_paused = true)]
+async fn starting_a_new_document_resets_poll_backoff(
+    timing: Timing,
+    #[case] change: DocumentChange,
+) {
+    let start = Instant::now();
+    let poll = 10_000 * MS;
+    let mut script =
+        Script::new([], [Page::new("browser/1", "Same body").with_url("https://example.com/one")]);
+    script.events.push_back(at(0, activated("browser/1")));
+    // After activation (400 ms), 1st poll at 10_400 ms is unchanged (poll -> 20s),
+    // 2nd poll at 30_400 ms is unchanged (poll -> 40s).
+    match change {
+        DocumentChange::Title => {
+            // Retitle at 35_000 ms resets poll -> 10s, so the 3rd poll happens at
+            // 35_400 + 10_000 = 45_400 ms instead of 75_400 ms.
+            script.events.push_back(at(35_000, Event::TitleChanged {
+                window: "browser/1",
+                title: "Page two".to_owned(),
+            }));
+        }
+        DocumentChange::Url => {
+            // A `Cause::Loaded` navigation at 35_000 ms (which `Debounce::observed` ignores)
+            // changes the URL, so `leaves_document` resets poll -> 10s and the 3rd poll happens at
+            // 35_400 + 10_000 = 45_400 ms instead of 75_400 ms.
+            script.later_pages.push(at(
+                35_000,
+                Page::new("browser/1", "Page two body").with_url("https://example.com/two"),
+            ));
+            script.events.push_back(at(35_000, Event::ContentChanged {
+                app: "browser",
+                window: Some("browser/1"),
+                cause: Cause::Loaded,
+            }));
+        }
+    }
+    script.events.push_back(at(55_000, deactivated("browser/1")));
+
+    let mut cap = Capture::new(script, Config {
+        timing: Timing {
+            poll_interval: Some(poll),
+            max_poll_interval: 80_000 * MS,
+            ..timing
+        },
+        ..Config::default()
+    });
+    let mut poll_times = Vec::new();
+    while let Some(record) = cap.next().await {
+        if let Record::Snapshot(snapshot) = record
+            && snapshot.trigger == Trigger::Polled
+        {
+            poll_times.push(start.elapsed());
+        }
+    }
+    assert_eq!(poll_times, [10_400 * MS, 30_400 * MS, 45_400 * MS]);
 }

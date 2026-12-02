@@ -76,7 +76,7 @@ mod tests {
 
     use super::*;
 
-    /// An open segment has no end, and an empty URL is absent.
+    /// An open segment doesn't have an end, and an empty URL is absent.
     #[rstest]
     #[case::ended(
         Some(1_700_000_060_000),
@@ -112,7 +112,7 @@ mod tests {
         );
     }
 
-    /// A dialog's snapshot has no trigger.
+    /// A dialog's snapshot doesn't have a trigger.
     #[rstest]
     #[case::window("edited", r#""edited""#)]
     #[case::dialog("", "null")]

@@ -54,6 +54,21 @@ pub fn current_exe_name() -> Option<String> {
     Some(exe.file_name()?.to_string_lossy().into_owned())
 }
 
+/// The path of the executable that the parent of this process is running.
+///
+/// Returns `None` when the parent process cannot be inspected, or on non-Unix platforms.
+#[must_use]
+pub fn parent_exe() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        unix::process::parent_exe()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Gracefully (and then forcefully) terminate the process.
 ///
 /// TODO(taylordotfish): On Unix, if the process doesn't exist, this function returns [`Ok`], but on
@@ -88,5 +103,12 @@ mod tests {
     fn the_running_executable_has_a_name() {
         let name = current_exe_name().expect("the test binary has a path");
         assert!(name.starts_with("atuin_common"), "{name}");
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    fn parent_exe_returns_a_path_on_unix() {
+        let parent = parent_exe().expect("the test runner process has an executable");
+        assert!(!parent.as_os_str().is_empty());
     }
 }

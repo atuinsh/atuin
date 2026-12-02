@@ -60,6 +60,21 @@ struct Current<B: Backend> {
     segment: Option<Open>,
 }
 
+/// Whether an activation of a window should proceed or rest because the window was declined a
+/// moment ago.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decline {
+    Proceed,
+    Rest,
+}
+
+/// Whether a snapshot should wait while the window's document is still loading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadingWait {
+    Wait,
+    Proceed,
+}
+
 /// Whether the active window could be read for a snapshot.
 enum Ready {
     Read(Timed<Reading>),
@@ -222,37 +237,57 @@ impl<B: Backend> Active<B> {
         })
     }
 
-    /// Whether capture skips an activation of `window`, because the window's content wasn't
+    /// Whether `window` is currently declined from capture or awaiting classification.
+    pub fn is_pending_or_declined(&self, window: &B::Window) -> bool {
+        self.declined.as_ref().is_some_and(|declined| declined.window == *window)
+            || self.unclassified.as_ref().is_some_and(|unclassified| unclassified.window == *window)
+    }
+
+    /// Checks whether an activation of `window` must rest because the window's content wasn't
     /// captured a moment ago.
     ///
     /// A skipped activation is due again once the window has rested. An activation of another
     /// window cancels the skipped activation.
-    pub fn declines(&mut self, window: &B::Window) -> bool {
+    pub fn check_declined(&mut self, window: &B::Window) -> Decline {
         let Some(declined) = &mut self.declined else {
-            return false;
+            return Decline::Proceed;
         };
         if declined.window != *window {
             declined.missed_activation = false;
-            return false;
+            return Decline::Proceed;
         }
         if Instant::now() >= declined.until {
-            return false;
+            return Decline::Proceed;
         }
         declined.missed_activation = true;
-        true
+        Decline::Rest
     }
 
-    /// When the activation that [`declines`](Self::declines) skipped is due again.
+    /// When the activation that [`check_declined`](Self::check_declined) skipped is due again.
     pub fn missed_activation_due(&self) -> Option<Instant> {
         let declined = self.declined.as_ref().filter(|declined| declined.missed_activation)?;
         Some(declined.until)
     }
 
-    /// Takes the window whose activation [`declines`](Self::declines) skipped.
+    /// Takes the window whose activation [`check_declined`](Self::check_declined) skipped.
     pub fn take_missed_activation(&mut self) -> Option<B::Window> {
-        let declined = self.declined.as_mut().filter(|declined| declined.missed_activation)?;
-        declined.missed_activation = false;
-        Some(declined.window.clone())
+        self.declined.take_if(|declined| declined.missed_activation).map(|declined| declined.window)
+    }
+
+    /// Cancels any pending missed-activation or classification retry when focus moves to an
+    /// excluded application.
+    pub fn cancel_pending_activations(&mut self) {
+        if let Some(declined) = &mut self.declined {
+            declined.missed_activation = false;
+        }
+        self.unclassified = None;
+    }
+
+    /// Clears all pending timers when capture pauses on a locked screen.
+    pub fn clear_pending(&mut self) {
+        self.handover = None;
+        self.declined = None;
+        self.unclassified = None;
     }
 
     /// Activates `window` again after `settle`, because the window's class was unknown at its
@@ -330,7 +365,11 @@ impl<B: Backend> Active<B> {
         else {
             return;
         };
+        let had_segment = current.segment.is_some();
         current.start_over(title, records);
+        if had_segment {
+            self.debounce.reset_poll();
+        }
         self.poke(Trigger::TitleChanged);
     }
 
@@ -346,6 +385,8 @@ impl<B: Backend> Active<B> {
     /// Ends the segment of the current window, and stops following the window.
     pub fn end_segment(&mut self, records: &mut VecDeque<Record>) -> Option<Left<B::Window>> {
         self.debounce.reset();
+        self.handover = None;
+        self.unclassified = None;
         let current = self.current.take()?;
         let open = current.segment?;
         records.push_back(Record::SegmentEnded {
@@ -417,7 +458,9 @@ impl<B: Backend> Active<B> {
                 read_time: read.elapsed,
             };
         }
-        if reading.loading == Loading::InProgress && self.waits_for_loading(started, trigger) {
+        if reading.loading == Loading::InProgress
+            && self.defer_while_loading(started, trigger) == LoadingWait::Wait
+        {
             return Ready::Wait;
         }
         Ready::Read(Timed {
@@ -451,6 +494,7 @@ impl<B: Backend> Active<B> {
             // The new document's title may not have arrived as an event yet.
             let title = ctx.title(&current.window).await;
             current.start_over(title, &mut ctx.records);
+            self.debounce.reset_poll();
         }
         if url.is_some() {
             current.url = url;
@@ -463,6 +507,7 @@ impl<B: Backend> Active<B> {
                 nodes = reading.stats.nodes,
                 "the active window has nothing readable"
             );
+            self.debounce.observed(trigger, Change::Unchanged);
             return;
         }
         let completeness = reading.stats.completeness;
@@ -528,19 +573,18 @@ impl<B: Backend> Active<B> {
     }
 
     /// Postpones the snapshot while the document of the current window is still loading.
-    /// Returns whether the snapshot waits.
     ///
     /// A page that never finishes loading is captured as it is after the longest wait.
-    fn waits_for_loading(&mut self, started: Instant, trigger: Trigger) -> bool {
+    fn defer_while_loading(&mut self, started: Instant, trigger: Trigger) -> LoadingWait {
         let Some(current) = &mut self.current else {
-            return false;
+            return LoadingWait::Proceed;
         };
         let since = *current.loading_since.get_or_insert(started);
         if started.duration_since(since) >= self.debounce.max_wait() {
-            return false;
+            return LoadingWait::Proceed;
         }
         debug!("the document is still loading");
         self.debounce.defer(Instant::now(), trigger);
-        true
+        LoadingWait::Wait
     }
 }

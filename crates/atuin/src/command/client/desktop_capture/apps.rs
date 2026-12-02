@@ -13,7 +13,7 @@ use eyre::Result;
 use itertools::Itertools as _;
 use toml_edit::Value;
 
-use super::setup::find_apps;
+use super::helper::find_apps;
 use crate::command::client::config::{listed_apps_value, update_config_file};
 use crate::error::Refusal;
 use crate::i18n::fl;
@@ -45,7 +45,7 @@ impl AppsCmd {
         if answer == Answer::Yes {
             update_config_file(vec![(APPS_KEY, change.value())]).await?;
         }
-        write_outcome(&mut io::stdout().lock(), answer, answered)?;
+        write_outcome(&mut io::stdout().lock(), &change, answer, answered)?;
         Ok(())
     }
 
@@ -175,13 +175,19 @@ impl<'a> Change<'a> {
 }
 
 /// Writes the outcome of `answer`. `answered` says who gave the answer.
-fn write_outcome(out: &mut impl Write, answer: Answer, answered: Answered) -> io::Result<()> {
+fn write_outcome(
+    out: &mut impl Write,
+    change: &Change<'_>,
+    answer: Answer,
+    answered: Answered,
+) -> io::Result<()> {
     let outcome = match (answer, answered) {
         (Answer::Yes, _) => fl!("desktop-capture-apps-written"),
         (Answer::No, Answered::ByUser) => fl!("desktop-capture-apps-declined"),
-        (Answer::No, Answered::ByFlag(_) | Answered::NoTerminal) => {
-            fl!("desktop-capture-apps-unwritten")
-        }
+        (Answer::No, Answered::ByFlag(_) | Answered::NoTerminal) => match change {
+            Change::Extend { .. } => fl!("desktop-capture-apps-unwritten"),
+            Change::Narrow { .. } => fl!("desktop-capture-apps-unwritten-narrow"),
+        },
     };
     writeln!(out, "{INDENT}{outcome}")
 }
@@ -302,5 +308,22 @@ mod tests {
 
         let names: Vec<_> = value.as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert_eq!(names, ["code", "kate"]);
+    }
+
+    #[rstest]
+    #[case::extend_mentions_write(listed(&["code"]), true)]
+    #[case::narrow_omits_write(Apps::All, false)]
+    fn unwritten_outcome_only_advises_write_for_lists(
+        #[case] apps: Apps,
+        #[case] advises_write: bool,
+    ) {
+        let change = Change::new(&apps, &[], names(&["kate"])).expect("a change");
+        let mut out = Vec::new();
+
+        write_outcome(&mut out, &change, Answer::No, Answered::NoTerminal).unwrap();
+
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("put this line"), "{text}");
+        assert_eq!(text.contains("--write"), advises_write, "{text}");
     }
 }

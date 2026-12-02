@@ -1,12 +1,14 @@
 //! Variables that keep applications from exposing their content to accessibility clients.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use atuin_common::dirs::try_home_dir;
+use atuin_common::fs::files_with_extension;
 use atuin_common::path::PathBufExt as _;
 use atuin_desktop_capture::{Desktop, Platform as _, SessionVariable};
 
-use super::session::ENVIRONMENT_FILE;
+use super::session::{ENVIRONMENT_DIR, ENVIRONMENT_FILE, SYSTEM_ENVIRONMENT_DIR};
 use crate::i18n::fl;
 
 /// A variable that hides applications, at the value that hides them.
@@ -111,8 +113,8 @@ fn overrides_file(path: &Path, files: SetupFiles) -> bool {
 
 /// Finds the hiding variables in this process's environment and in the files that can set
 /// variables for any session.
-pub fn find() -> impl Iterator<Item = Hiding> {
-    let here = rules()
+pub fn find() -> Vec<Hiding> {
+    let mut found: Vec<Hiding> = rules()
         .filter(|rule| {
             let SessionVariable {
                 name, hiding_value, ..
@@ -122,24 +124,31 @@ pub fn find() -> impl Iterator<Item = Hiding> {
         .map(|rule| Hiding {
             rule,
             source: Source::ThisSession,
-        });
-    let in_files = files().flat_map(|file| {
-        let content = std::fs::read_to_string(&file).unwrap_or_default();
-        // The hits borrow `content`, which lives only in this closure.
-        hiding_in(&content)
-            .map(|rule| Hiding {
+        })
+        .collect();
+    let mut content = String::new();
+    for file in files() {
+        content.clear();
+        let Ok(mut opened) = std::fs::File::open(&file) else {
+            continue;
+        };
+        if opened.read_to_string(&mut content).is_err() {
+            continue;
+        }
+        for rule in hiding_in(&content) {
+            found.push(Hiding {
                 rule,
                 source: Source::File(file.clone()),
-            })
-            .collect::<Vec<_>>()
-    });
-    here.chain(in_files)
+            });
+        }
+    }
+    found
 }
 
 /// The files that can set variables for any session.
 fn files() -> impl Iterator<Item = PathBuf> {
-    let user = try_home_dir().ok().map(|home| home.joined(".config/environment.d"));
-    let dirs = std::iter::once(PathBuf::from("/etc/environment.d")).chain(user);
+    let user = try_home_dir().ok().map(|home| home.joined(ENVIRONMENT_DIR));
+    let dirs = std::iter::once(PathBuf::from(SYSTEM_ENVIRONMENT_DIR)).chain(user);
     std::iter::once(PathBuf::from("/etc/environment"))
         .chain(dirs.flat_map(|dir| conf_files(&dir)))
         .chain(std::iter::once(PathBuf::from("/etc/sway/env")))
@@ -147,13 +156,7 @@ fn files() -> impl Iterator<Item = PathBuf> {
 
 /// The `.conf` files of `dir`, in the order that systemd reads them.
 fn conf_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|extension| extension == "conf"))
-        .collect();
+    let mut files: Vec<PathBuf> = files_with_extension(dir, "conf").collect();
     files.sort();
     files
 }

@@ -485,11 +485,13 @@ impl<U> SerializeAs<Option<NonZeroDuration>> for AsDisableableDuration<U> {
     }
 }
 
-/// `serde_with` marker for a duration written with its units, such as `"500ms"` or `"30s"`;
-/// serializes the same way.
+/// `serde_with` marker for a duration written with its units, serializing the same way.
 ///
-/// Targets [`std::time::Duration`], and `Option<NonZeroDuration>`, where a zero duration such as
-/// `"0s"` is `None`. Use as `#[serde_as(as = "AsUnitsDuration")]`.
+/// Targets [`std::time::Duration`], [`NonZeroDuration`], and `Option<NonZeroDuration>`. Zero
+/// durations are rejected for [`NonZeroDuration`] and deserialize as `None` for
+/// `Option<NonZeroDuration>`. For example, `"500ms"` and `"30s"` parse as non-zero durations,
+/// and `"0s"` parses as `None` for `Option<NonZeroDuration>`. Use as
+/// `#[serde_as(as = "AsUnitsDuration")]`.
 pub struct AsUnitsDuration;
 
 /// Parses a duration that names its units.
@@ -522,6 +524,13 @@ impl<'de> DeserializeAs<'de, std::time::Duration> for AsUnitsDuration {
     }
 }
 
+impl<'de> DeserializeAs<'de, NonZeroDuration> for AsUnitsDuration {
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<NonZeroDuration, D::Error> {
+        NonZeroDuration::new(parse_units(deserializer)?)
+            .ok_or_else(|| de::Error::custom("duration must be non-zero"))
+    }
+}
+
 impl<'de> DeserializeAs<'de, Option<NonZeroDuration>> for AsUnitsDuration {
     fn deserialize_as<D: Deserializer<'de>>(
         deserializer: D,
@@ -539,6 +548,15 @@ impl SerializeAs<std::time::Duration> for AsUnitsDuration {
     }
 }
 
+impl SerializeAs<NonZeroDuration> for AsUnitsDuration {
+    fn serialize_as<S: Serializer>(
+        source: &NonZeroDuration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Self::serialize_as(&source.get(), serializer)
+    }
+}
+
 impl SerializeAs<Option<NonZeroDuration>> for AsUnitsDuration {
     fn serialize_as<S: Serializer>(
         source: &Option<NonZeroDuration>,
@@ -549,12 +567,20 @@ impl SerializeAs<Option<NonZeroDuration>> for AsUnitsDuration {
     }
 }
 
+/// Whether the JSON Schema description states that zero turns the feature off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZeroBehavior {
+    /// Zero does not turn the feature off.
+    Ordinary,
+    /// Zero turns the feature off.
+    Disables,
+}
+
 /// The schema of a duration that [`AsUnitsDuration`] reads.
-fn units_schema(disableable: bool) -> Schema {
-    let off = if disableable {
-        " `0s` turns it off."
-    } else {
-        ""
+fn units_schema(zero: ZeroBehavior) -> Schema {
+    let off = match zero {
+        ZeroBehavior::Ordinary => "",
+        ZeroBehavior::Disables => " `0s` turns it off.",
     };
     json_schema!({
         "type": "string",
@@ -572,7 +598,7 @@ impl JsonSchema for AsUnitsDuration {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        units_schema(false)
+        units_schema(ZeroBehavior::Ordinary)
     }
 }
 
@@ -590,22 +616,21 @@ impl JsonSchema for DisableableUnitsDurationSchema {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        units_schema(true)
+        units_schema(ZeroBehavior::Disables)
     }
 }
 
 /// The schema of a duration field: a units string, or a bare number in the field's unit.
-fn duration_schema<U: DurationUnit>(disableable: bool) -> Schema {
+fn duration_schema<U: DurationUnit>(zero: ZeroBehavior) -> Schema {
     let unit = match U::SECS_PER_UNIT {
         1 => "seconds",
         60 => "minutes",
         86_400 => "days",
         _ => "units",
     };
-    let off = if disableable {
-        " `0` turns it off."
-    } else {
-        ""
+    let off = match zero {
+        ZeroBehavior::Ordinary => "",
+        ZeroBehavior::Disables => " `0` turns it off.",
     };
     json_schema!({
         "type": ["string", "number"],
@@ -626,7 +651,7 @@ impl JsonSchema for NonZeroDuration {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        duration_schema::<Seconds>(false)
+        duration_schema::<Seconds>(ZeroBehavior::Ordinary)
     }
 }
 
@@ -646,7 +671,7 @@ impl<U: DurationUnit> JsonSchema for DurationSchema<U> {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        duration_schema::<U>(false)
+        duration_schema::<U>(ZeroBehavior::Ordinary)
     }
 }
 
@@ -664,7 +689,7 @@ impl<U: DurationUnit> JsonSchema for DisableableDurationSchema<U> {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        duration_schema::<U>(true)
+        duration_schema::<U>(ZeroBehavior::Disables)
     }
 }
 
@@ -703,8 +728,39 @@ mod tests {
         assert_eq!(serde_json::from_str::<Units>(json).ok(), expected);
     }
 
+    #[serde_with::serde_as]
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct NonZeroUnits {
+        #[serde_as(as = "AsUnitsDuration")]
+        budget: NonZeroDuration,
+    }
+
+    #[rstest]
+    #[case::millis(r#"{"budget": "150ms"}"#, Some(150))]
+    #[case::compound(r#"{"budget": "1m 30s"}"#, Some(90_000))]
+    #[case::zero_rejected(r#"{"budget": "0s"}"#, None)]
+    #[case::zero_ms_rejected(r#"{"budget": "0ms"}"#, None)]
+    #[case::bare_number_rejected(r#"{"budget": 150}"#, None)]
+    fn nonzero_units_durations_parse(#[case] json: &str, #[case] expected_ms: Option<u64>) {
+        let parsed = serde_json::from_str::<NonZeroUnits>(json)
+            .ok()
+            .map(|value| u64::try_from(value.budget.get().as_millis()).unwrap());
+        assert_eq!(parsed, expected_ms);
+    }
+
     proptest! {
-        #[test]
+        #[rstest]
+        fn nonzero_units_durations_round_trip(budget_ms in 1u64..10_000_000) {
+            let value = NonZeroUnits {
+                budget: NonZeroDuration::new(std::time::Duration::from_millis(budget_ms)).unwrap(),
+            };
+            let json = serde_json::to_string(&value).unwrap();
+            prop_assert_eq!(serde_json::from_str::<NonZeroUnits>(&json).unwrap(), value);
+        }
+    }
+
+    proptest! {
+        #[rstest]
         fn units_durations_round_trip(exact_ms in 0u64..10_000_000, disableable_ms in 0u64..10_000_000) {
             let units = units(exact_ms, disableable_ms);
             let json = serde_json::to_string(&units).unwrap();

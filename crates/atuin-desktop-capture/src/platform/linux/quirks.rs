@@ -1,15 +1,14 @@
 //! The adjustments that single toolkits need on Linux, in one place.
 //!
 //! The rest of the backend follows rules that hold for every application on the accessibility
-//! bus. An adjustment belongs here when it only exists because of one toolkit. Each one names
-//! the toolkit, what the toolkit does differently, and how that was observed. An adjustment
-//! whose arguments don't name the toolkit has a **Scope** line, which tells which applications
-//! the adjustment reaches, and why that is safe.
+//! bus. An adjustment belongs here when it only exists because of one toolkit or window
+//! manager. Each entry names the toolkit, what the toolkit does differently, and how that was
+//! observed. An adjustment whose arguments don't name the toolkit includes a **Scope** line
+//! that tells which applications the adjustment reaches and why that is safe.
 
 use std::time::Duration;
 
-use super::apps::{AppKind, Profile};
-use super::bus::{Toolkit, ToolkitFamily};
+use super::bus::{Object, Toolkit, ToolkitFamily};
 use super::normalize::EMBEDDED;
 use super::roles::AtspiRole;
 use crate::backend::Node;
@@ -36,6 +35,48 @@ use crate::readiness::{Exposure, MissingAppNotes, SessionVariable};
 ///   snapshot of the bars alone, and the content events that follow fill the page in.
 pub const PAGE_BUILD_TIME: Duration = Duration::from_secs(1);
 
+/// Qt on Wayland: how long an activation waits for a deactivation of the same window, which
+/// cancels it.
+///
+/// - **Differs:** when another application takes focus, Qt on Wayland briefly emits a spurious
+///   activation and immediate deactivation of its own window.
+/// - **Observed:** Qt applications on Wayland compositors when focus moved to another window.
+/// - **Scope:** every activation signal on Linux waits at most 50 ms before becoming an
+///   event, which is short enough to keep capture responsive and reliably absorbs Qt's ghost
+///   activation pair.
+pub const ACTIVATION_HOLD: Duration = Duration::from_millis(50);
+
+/// GTK 4 and other early-announcing toolkits: how many times
+/// [`Backend::app_name`](crate::backend::Backend::app_name) asks an application's root object
+/// for its name.
+///
+/// - **Differs:** an application can announce a window on the accessibility bus before its
+///   root object answers for its `Name` property, briefly failing with a D-Bus error.
+/// - **Observed:** newly launched applications whose initial `Name` call on the root object
+///   returned a transient D-Bus error before succeeding on a retry.
+/// - **Scope:** applies to `AtSpi::app_name` on every application only when `Name` fails with
+///   a platform error.
+pub const APP_NAME_ATTEMPTS: u32 = 4;
+
+/// GTK 4 and other early-announcing toolkits: how long
+/// [`Backend::app_name`](crate::backend::Backend::app_name) waits between retries after a
+/// transient platform error.
+///
+/// - **Differs:** see [`APP_NAME_ATTEMPTS`].
+/// - **Observed:** see [`APP_NAME_ATTEMPTS`].
+/// - **Scope:** applies only on transient platform errors in `AtSpi::app_name`.
+pub const APP_NAME_RETRY_DELAY: Duration = Duration::from_millis(150);
+
+/// Firefox and Chromium: the `org.a11y.atspi.Document` attribute keys that carry a document's
+/// URL, in lookup order.
+///
+/// - **Differs:** Firefox exposes the document URL under `DocURL`, whereas Chromium and
+///   Electron expose it under `URI`.
+/// - **Observed:** Firefox ESR 153 and Chromium 156 on Linux AT-SPI.
+/// - **Scope:** checked on every `org.a11y.atspi.Document.GetAttributes` reply; the first
+///   non-empty value wins.
+pub const DOCUMENT_URL_ATTRIBUTES: &[&str] = &["DocURL", "URI"];
+
 /// Firefox and the other browsers on Gecko: whether an application with this toolkit marks
 /// its private windows with [`FIREFOX_MARKER_ID`](crate::private_windows::FIREFOX_MARKER_ID).
 ///
@@ -58,7 +99,7 @@ pub fn marks_private_windows(toolkit: &Toolkit) -> bool {
 ///   "— Mozilla Firefox Private Browsing". The message `browser-main-private-window-title` in
 ///   the browser.ftl of Firefox ESR 153 titles a window without a page.
 pub fn gecko_private_titles() -> PrivateTitles {
-    PrivateTitles::from_formats(["$1 Private Browsing"])
+    PrivateTitles::from_formats(["$1 Private Browsing"], &["$1"])
 }
 
 /// Chromium, Chrome, Edge, Brave, and Electron: whether an application with this toolkit
@@ -76,6 +117,7 @@ pub fn titles_private_windows_in_packs(toolkit: &Toolkit) -> bool {
 }
 
 /// The variables of the session that decide whether toolkits join the accessibility bus.
+///
 /// Setup writes the setup values into the files that sessions read at login, in this order.
 ///
 /// - **`ACCESSIBILITY_ENABLED`, Chromium, Chrome, and Electron:** these applications decide
@@ -105,29 +147,29 @@ pub const SESSION_VARIABLES: [SessionVariable; 5] = [
         exposure: Exposure::Overrides("0"),
         hiding_value: "1",
         unless_set: &[],
-        reason: "GTK 3 applications stay off the accessibility bus while this variable is 1.",
+        reason: "GTK 3 applications stay off the accessibility bus when this variable is 1.",
     },
     SessionVariable {
         name: "GTK_A11Y",
         exposure: Exposure::Unless,
         hiding_value: "none",
         unless_set: &[],
-        reason: "GTK 4 applications stay off the accessibility bus while this variable is none.",
+        reason: "GTK 4 applications stay off the accessibility bus when this variable is none.",
     },
     SessionVariable {
         name: "GNOME_ACCESSIBILITY",
         exposure: Exposure::Unless,
         hiding_value: "0",
         unless_set: &[],
-        reason: "Firefox, Chromium, and Electron applications stay off the accessibility bus \
-                 while this variable is 0.",
+        reason: "Firefox, Chromium, and Electron applications stay off the accessibility bus when \
+                 this variable is 0.",
     },
     SessionVariable {
         name: "QT_ACCESSIBILITY",
         exposure: Exposure::Unless,
         hiding_value: "0",
         unless_set: &["ACCESSIBILITY_ENABLED", "GNOME_ACCESSIBILITY"],
-        reason: "Chromium and Electron applications stay off the accessibility bus while this \
+        reason: "Chromium and Electron applications stay off the accessibility bus when this \
                  variable is 0 and neither ACCESSIBILITY_ENABLED nor GNOME_ACCESSIBILITY is set.",
     },
 ];
@@ -191,30 +233,36 @@ pub const MISSING_APP_NOTES: MissingAppNotes = MissingAppNotes {
          connected.",
     ),
     just_woken: Some(
-        "Qt applications and Firefox are visible only while capture runs. They were just asked to \
-         join. If one is missing or shows few bytes, run this again while capture runs, or \
-         restart that application then.",
+        "Qt applications and Firefox are visible only when capture is running. They were just \
+         asked to join. If one is missing or shows few bytes, run this again when capture is \
+         running, or restart that application then.",
     ),
 };
 
-/// GNOME Shell, GTK 3, and GTK 4: whether an element of the application with `profile` is
-/// hidden when its height is 0, regardless of its showing state.
+/// GTK 3 and GTK 4: whether an element of an application with `toolkit` is hidden when its
+/// height is 0, regardless of its showing state.
 ///
-/// - **Differs:** these toolkits hide an element by setting its height to 0, and leave its
+/// - **Differs:** GTK 3 and GTK 4 hide an element by setting its height to 0 while leaving its
 ///   showing state on. Some GTK 3 lists report a width of 0 for cells that do show, so only the
 ///   height counts.
-/// - **Scope:** only these toolkits, because another toolkit can report a height of 0 for a
-///   container whose children show, and the rule hides the container with its children.
-/// - **Observed:** GNOME Shell hides the warning about Caps Lock in its password prompts this
-///   way. In GTK 4.18 with libadwaita 1.7, a banner that isn't revealed is a showing
-///   grouping of height 0 that carries the banner's title. A revealer that is collapsed is a
-///   showing grouping of height 0, whose child GTK 4 leaves out of the tree.
-pub fn hides_by_height(profile: &Profile) -> bool {
-    profile.kind == AppKind::Shell
-        || profile
-            .toolkit
-            .named()
-            .is_some_and(|toolkit| matches!(toolkit.family, ToolkitFamily::Gtk { major: 3 | 4 }))
+/// - **Observed:** in GTK 4.18 with libadwaita 1.7, a banner that isn't revealed is a showing
+///   grouping of height 0 that carries the banner's title. A collapsed revealer is a showing
+///   grouping of height 0 whose child GTK 4 leaves out of the tree.
+/// - **Scope:** only GTK 3 and GTK 4 toolkits, because another toolkit can report a height of 0
+///   for a container whose children show.
+pub fn hides_by_height(toolkit: &Toolkit) -> bool {
+    matches!(toolkit.family, ToolkitFamily::Gtk { major: 3 | 4 })
+}
+
+/// GNOME Shell: whether the application named `app_name` hides elements by setting their height
+/// to 0, regardless of their showing state.
+///
+/// - **Differs:** GNOME Shell sets height to 0 on hidden elements such as the Caps Lock warning
+///   in password prompts while leaving `STATE_SHOWING` enabled.
+/// - **Observed:** GNOME Shell 48.7 password prompts on Wayland.
+/// - **Scope:** applies only to `"gnome-shell"` rather than every desktop shell.
+pub fn shell_hides_by_height(app_name: &str) -> bool {
+    app_name == "gnome-shell"
 }
 
 /// GTK 4: whether `option`, a check box or a radio button in a menu, names itself only through
@@ -259,7 +307,7 @@ pub fn shows_without_the_state(role: AtspiRole) -> bool {
 }
 
 /// xterm.js: whether an element with `role` inside a document may be the terminal of a web
-/// page or a part of one, which [`is_web_terminal`] tells from the element's classes.
+/// page or a part of one, which [`classify_web_element`] determines from the element's classes.
 ///
 /// - **Differs:** a native terminal has the role `terminal`. xterm.js draws its terminal on a
 ///   canvas and gives the terminal element no role, so browsers report a `section`. The
@@ -274,27 +322,49 @@ pub fn may_be_web_terminal(role: AtspiRole) -> bool {
     matches!(role, AtspiRole::SECTION | AtspiRole::LIST | AtspiRole::ENTRY)
 }
 
-/// xterm.js: whether an element with the attribute `class` is the terminal of a web page or a
-/// part of one, such as in VS Code's terminal panel, a cloud shell, or JupyterLab's terminal.
+/// How CSS classes classify a candidate element inside a web document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebElement {
+    /// An ordinary page element that keeps its AT-SPI role.
+    Normal,
+    /// An xterm.js terminal or one of its `xterm-*` parts, mapped to
+    /// [`Role::Terminal`](crate::backend::Role::Terminal).
+    Terminal,
+    /// A standalone `live-region` element without an `xterm` class, mapped to
+    /// [`Role::Controls`](crate::backend::Role::Controls).
+    LiveRegion,
+}
+
+/// xterm.js: classifies an element with the attribute `class` inside a web document.
 ///
 /// - **Differs:** xterm.js gives its terminal element the class `xterm`, and its parts classes
 ///   that start with `xterm-`, such as `xterm-accessibility-tree` for the list of rows and
-///   `xterm-helper-textarea` for the input field. The live region has the class `live-region`.
-///   Chromium, Electron, and Firefox copy the classes of an element into its attribute
-///   `class`, separated by blanks. A browser can leave the terminal element out of its tree,
-///   and the parts then hang below the page, so each part counts as a terminal too.
+///   `xterm-helper-textarea` for the input field. Its output live region has the class
+///   `live-region`, which Firefox can detach from its terminal parent. Generic web apps also
+///   use `live-region` for ARIA status regions, so standalone `live-region` classifies as
+///   [`WebElement::LiveRegion`] instead of emitting a `[terminal]` marker.
 /// - **Observed:** VS Code 1.146 named the element `terminal xterm column-select focus`.
 ///   xterm.js 6.1 in Chromium 156 and Firefox ESR 153 named it
-///   `terminal xterm xterm-dom-renderer-owner-1`. Firefox leaves out the element
-///   `xterm-accessibility` between the terminal and its rows. Firefox ESR 153 left out the
-///   terminal element of a page that copies xterm.js's elements in some reads and not in
-///   others, and the live region then held the terminal's output.
-/// - **Scope:** an element of another page with the class `live-region` is left out too. Such
-///   an element only repeats what the page announces to screen readers.
-pub fn is_web_terminal(class: &str) -> bool {
-    class
-        .split_ascii_whitespace()
-        .any(|name| name == "xterm" || name.starts_with("xterm-") || name == "live-region")
+///   `terminal xterm xterm-dom-renderer-owner-1`. Firefox ESR 153 detached the `live-region`
+///   child in some reads.
+/// - **Scope:** candidate elements in documents (`section`, `list`, `entry`) across browsers.
+///   Standalone `live-region` elements are skipped as controls because they only repeat
+///   screen-reader announcements.
+pub fn classify_web_element(class: &str) -> WebElement {
+    let mut live_region = false;
+    for name in class.split_ascii_whitespace() {
+        if name == "xterm" || name.starts_with("xterm-") {
+            return WebElement::Terminal;
+        }
+        if name == "live-region" {
+            live_region = true;
+        }
+    }
+    if live_region {
+        WebElement::LiveRegion
+    } else {
+        WebElement::Normal
+    }
 }
 
 /// GTK 3: whether the options in the popovers of an application with `toolkit` leave their
@@ -310,6 +380,18 @@ pub fn is_web_terminal(class: &str) -> bool {
 ///   through the events, against the check boxes of gedit's preferences.
 pub fn hides_popover_option_state(toolkit: &Toolkit) -> bool {
     toolkit.family == ToolkitFamily::Gtk { major: 3 }
+}
+
+/// GTK 3: whether `parent` of a direct child of `window` indicates that the child is a popover.
+///
+/// - **Differs:** GTK 3 lists an open popover among the direct children of `window`, whereas
+///   the popover's `Parent` property points to the widget that opened the popover instead of
+///   `window`. Every other direct child of `window` reports `window` as its parent.
+/// - **Observed:** the tab width popover of gedit on GTK 3.24.49.
+/// - **Scope:** checked only on direct children of windows of applications where
+///   [`hides_popover_option_state`] is true.
+pub fn is_popover_child(window: &Object, parent: &Object) -> bool {
+    parent != window
 }
 
 /// Mutter: whether the application named `app_name` only draws the frames of the windows of
@@ -360,6 +442,17 @@ pub fn leaves_roleless_elements_out(toolkit: &Toolkit) -> bool {
     toolkit.family == ToolkitFamily::Gtk { major: 4 }
 }
 
+/// GTK 4: whether `role` marks an element that GTK 4 leaves out of its parent's children.
+///
+/// - **Differs:** GTK 4 reports [`AtspiRole::INVALID`] for elements with the ARIA or GTK role
+///   "none" or "presentation" and omits them from `GetChildren`.
+/// - **Observed:** GNOME Calculator 48 on GTK 4.18 and libadwaita 1.7.
+/// - **Scope:** filters cache items in GTK 4 apps and identifies restored elements for
+///   [`drop_repeated_text`].
+pub const fn is_unlisted_role(role: AtspiRole) -> bool {
+    role.0 == AtspiRole::INVALID.0
+}
+
 /// GTK 4: drops the text of `element`, an element that GTK 4 leaves out of the tree, when an
 /// element inside it repeats that text. See [`leaves_roleless_elements_out`].
 ///
@@ -367,8 +460,8 @@ pub fn leaves_roleless_elements_out(toolkit: &Toolkit) -> bool {
 ///   own text. An element with text shows the text in place of its children, so the row read
 ///   as its value alone, without its title.
 /// - **Observed:** the "Number of Decimals" row of GNOME Calculator 48's preferences.
-/// - **Scope:** only the elements that answer with the role "invalid", which GTK 4 gives the
-///   elements that it leaves out of the tree.
+/// - **Scope:** applies only to elements that answer with the role "invalid". GTK 4 assigns
+///   that role to elements that it leaves out of the tree.
 pub fn drop_repeated_text(element: &mut Node) {
     fn repeats(node: &Node, text: &str) -> bool {
         node.children.iter().any(|child| {
@@ -411,19 +504,21 @@ pub fn is_desktop_shell(app_name: &str) -> bool {
     app_name == "gnome-shell"
 }
 
-/// Chromium, Chrome, and Electron: whether the document at `url` is part of the browser's
-/// own interface.
+/// Chromium, Chrome, Edge, Brave, and Electron: whether the document at `url` is part of the
+/// browser's own interface.
 ///
-/// - **Differs:** Chromium draws some of its interface as web pages in windows of their own,
-///   with URLs such as `chrome://omnibox-popup.top-chrome/`. Such a window holds the
+/// - **Differs:** Chromium-based browsers draw some of their interface as web pages in windows
+///   of their own, with URLs such as `chrome://omnibox-popup.top-chrome/`. Such a window holds
 ///   suggestions for what the user types into the address bar, and never a page. Other
 ///   browsers draw their interface with toolkit elements, which capture skips by role.
 /// - **Observed:** Chromium 156 on GNOME 48. Each URL typed into the address bar left a
 ///   background window without a title, named only by the URL of the suggestions.
-/// - **Scope:** the documents whose URL has the `chrome://` scheme and a host that ends in
-///   `.top-chrome`, which only Chromium's own interface uses.
+/// - **Scope:** documents whose URL uses `chrome://`, `chrome-untrusted://`, `edge://`, or
+///   `brave://` with a host ending in `.top-chrome`, which only Chromium-family browser chrome
+///   surfaces use.
 pub fn is_browser_ui(url: &str) -> bool {
-    url.strip_prefix("chrome://").is_some_and(|rest| {
+    const SCHEMES: [&str; 4] = ["chrome://", "chrome-untrusted://", "edge://", "brave://"];
+    SCHEMES.iter().find_map(|scheme| url.strip_prefix(scheme)).is_some_and(|rest| {
         let host = rest.split('/').next().unwrap_or_default();
         host.ends_with(".top-chrome")
     })
@@ -455,16 +550,15 @@ pub enum Piece<'a> {
     },
 }
 
-/// Whether `text`, the text of an element with this many children, may lack a blank that the
-/// page shows between two of the children. See [`Piece`].
+/// Whether `text`, the text of an element whose child count is `children`, may lack a blank
+/// that the page shows between two of the children. See [`Piece`].
 ///
 /// Words that the page sets apart with blanks usually come with a run of blanks between every
 /// two of them, so the text holds at least half as many words as the element has children.
-/// Text that lost those runs holds fewer. This check doesn't make any calls, so it saves a call
-/// for every run of text that [`seams`] would make. For example, a CI log can have thousands of
-/// lines.
+/// Text that lost those runs holds fewer. Short-circuiting at `children / 2` avoids scanning
+/// the rest of long lines such as CI logs.
 pub fn may_lack_blanks(text: &str, children: usize) -> bool {
-    children >= 2 && text.split_whitespace().count() * 2 < children + 1
+    children >= 2 && text.split_whitespace().nth(children / 2).is_none()
 }
 
 /// Two children that meet without a blank between them.
@@ -489,14 +583,14 @@ pub fn seams(text: &str, pieces: &[Piece<'_>]) -> Option<Vec<Seam>> {
     /// The characters at the edges of one child, where they can stand next to a blank.
     struct Edges {
         index: usize,
-        first: Option<char>,
-        last: Option<char>,
+        starts_with_word: bool,
+        ends_with_word: bool,
         /// The number of characters of the child's own text.
         characters: usize,
     }
 
-    fn word_character(c: char) -> Option<char> {
-        (!c.is_whitespace() && c != EMBEDDED).then_some(c)
+    fn is_word_char(c: char) -> bool {
+        !c.is_whitespace() && c != EMBEDDED
     }
 
     let mut rest = text;
@@ -504,34 +598,70 @@ pub fn seams(text: &str, pieces: &[Piece<'_>]) -> Option<Vec<Seam>> {
     let mut previous: Option<Edges> = None;
     let mut seams = Vec::new();
     for (index, piece) in pieces.iter().enumerate() {
-        let (own, length) = match *piece {
+        let (edges, length) = match *piece {
             Piece::Run { characters } => {
-                let end = rest.char_indices().nth(characters).map_or(rest.len(), |(at, _)| at);
-                let (run, after) = rest.split_at(end);
-                if run.chars().count() != characters || run.contains(EMBEDDED) {
+                let mut first = None;
+                let mut last = None;
+                let mut count = 0;
+                let mut end = 0;
+                for (at, c) in rest.char_indices() {
+                    if count == characters {
+                        break;
+                    }
+                    if c == EMBEDDED {
+                        return None;
+                    }
+                    first.get_or_insert(c);
+                    last = Some(c);
+                    count += 1;
+                    end = at + c.len_utf8();
+                }
+                if count != characters {
                     return None;
                 }
-                rest = after;
-                (Some(run), characters)
+                rest = &rest[end..];
+                let edges = Edges {
+                    index,
+                    starts_with_word: first.is_some_and(is_word_char),
+                    ends_with_word: last.is_some_and(is_word_char),
+                    characters,
+                };
+                (Some(edges), characters)
             }
             Piece::Embedded { text } => {
                 rest = rest.strip_prefix(EMBEDDED)?;
-                (text, 1)
+                let edges = text.map(|own| {
+                    let mut chars = own.chars();
+                    let first = chars.next();
+                    let (last, count) = match first {
+                        None => (None, 0),
+                        Some(first_char) => {
+                            let mut last = first_char;
+                            let mut count = 1;
+                            for c in chars {
+                                last = c;
+                                count += 1;
+                            }
+                            (Some(last), count)
+                        }
+                    };
+                    Edges {
+                        index,
+                        starts_with_word: first.is_some_and(is_word_char),
+                        ends_with_word: last.is_some_and(is_word_char),
+                        characters: count,
+                    }
+                });
+                (edges, 1)
             }
         };
-        let Some(own) = own else {
+        let Some(edges) = edges else {
             offset += length;
             continue;
         };
-        let edges = Edges {
-            index,
-            first: own.chars().next().and_then(word_character),
-            last: own.chars().next_back().and_then(word_character),
-            characters: own.chars().count(),
-        };
         if let Some(before) = &previous
-            && before.last.is_some()
-            && edges.first.is_some()
+            && before.ends_with_word
+            && edges.starts_with_word
         {
             seams.push(Seam {
                 before: before.index,
@@ -553,16 +683,24 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[case::vs_code("terminal xterm column-select focus", true)]
-    #[case::a_page("terminal xterm xterm-dom-renderer-owner-1", true)]
-    #[case::alone("xterm", true)]
-    #[case::the_list_of_rows("xterm-accessibility-tree", true)]
-    #[case::the_input_field("xterm-helper-textarea", true)]
-    #[case::the_live_region("live-region", true)]
-    #[case::another_word("terminal-xterm-host", false)]
-    #[case::no_class("", false)]
-    fn xterm_js_marks_its_terminal_by_class(#[case] class: &str, #[case] expected: bool) {
-        assert_eq!(is_web_terminal(class), expected);
+    #[case::vs_code("terminal xterm column-select focus", WebElement::Terminal)]
+    #[case::a_page("terminal xterm xterm-dom-renderer-owner-1", WebElement::Terminal)]
+    #[case::alone("xterm", WebElement::Terminal)]
+    #[case::the_list_of_rows("xterm-accessibility-tree", WebElement::Terminal)]
+    #[case::the_input_field("xterm-helper-textarea", WebElement::Terminal)]
+    #[case::live_region_with_xterm("live-region xterm-accessibility", WebElement::Terminal)]
+    #[case::standalone_live_region("live-region", WebElement::LiveRegion)]
+    #[case::live_region_with_other_classes(
+        "status-bar live-region sr-only",
+        WebElement::LiveRegion
+    )]
+    #[case::another_word("terminal-xterm-host", WebElement::Normal)]
+    #[case::no_class("", WebElement::Normal)]
+    fn web_elements_classify_xterm_and_live_regions_separately(
+        #[case] class: &str,
+        #[case] expected: WebElement,
+    ) {
+        assert_eq!(classify_web_element(class), expected);
     }
 
     #[rstest]
@@ -600,9 +738,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::omnibox("chrome://omnibox-popup.top-chrome/", true)]
-    #[case::tab_search("chrome://tab-search.top-chrome/", true)]
-    #[case::settings("chrome://settings/", false)]
+    #[case::chrome_omnibox("chrome://omnibox-popup.top-chrome/", true)]
+    #[case::chrome_tab_search("chrome://tab-search.top-chrome/", true)]
+    #[case::chrome_untrusted("chrome-untrusted://read-anything-side-panel.top-chrome/", true)]
+    #[case::edge_top_chrome("edge://omnibox-popup.top-chrome/", true)]
+    #[case::brave_top_chrome("brave://tab-search.top-chrome/", true)]
+    #[case::chrome_settings("chrome://settings/", false)]
+    #[case::edge_settings("edge://settings/", false)]
+    #[case::brave_settings("brave://settings/", false)]
     #[case::page("https://example.com/x.top-chrome/", false)]
     fn browser_ui_is_known_by_its_url(#[case] url: &str, #[case] expected: bool) {
         assert_eq!(is_browser_ui(url), expected);

@@ -2,7 +2,10 @@ use atuin_client::history::{AuthorPattern, History};
 use atuin_client::settings::FilterMode;
 use atuin_common::filter::OrFilter;
 use eyre::Result;
+use rmcp::model::{JsonObject, Tool};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 use strum_macros::{EnumIter, EnumString, IntoStaticStr};
 
 /// Page-size bounds for `atuin_history`; mirrored in the MCP schema.
@@ -18,6 +21,30 @@ pub use output::get::AtuinOutputToolCall;
 
 /// What a tool says back: its text, or an error to show the model.
 pub type ToolOutcome = Result<String, String>;
+
+/// Parses `arguments` for the tool `tool` among `definitions`.
+///
+/// An error carries the tool's input schema, as [`invalid_arguments`] describes.
+pub fn parse_arguments<T: DeserializeOwned>(
+    definitions: &[Tool],
+    tool: &str,
+    arguments: JsonObject,
+) -> Result<T, String> {
+    serde_json::from_value(Value::Object(arguments))
+        .map_err(|err| invalid_arguments(definitions, tool, err))
+}
+
+/// Describes invalid arguments `err` for the tool `tool` among `definitions`.
+///
+/// The message carries the tool's input schema, because a model that guessed the arguments often
+/// never saw the schema: clients like Claude Code defer MCP schemas until the model asks for them.
+pub fn invalid_arguments(definitions: &[Tool], tool: &str, err: impl std::fmt::Display) -> String {
+    let schema = definitions.iter().find(|def| def.name == tool).map(|def| &def.input_schema);
+    format!(
+        "Invalid arguments: {err}. Retry with arguments matching this input schema: {}",
+        serde_json::to_string(&schema).unwrap_or_default()
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct AtuinHistoryToolCall {

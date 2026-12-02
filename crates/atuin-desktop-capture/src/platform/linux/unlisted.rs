@@ -1,5 +1,5 @@
 //! The elements that GTK 4 leaves out of the tree. See
-//! [`quirks::leaves_roleless_elements_out`](super::quirks::leaves_roleless_elements_out).
+//! [`quirks::leaves_roleless_elements_out`].
 
 use std::collections::HashMap;
 use std::fmt;
@@ -8,7 +8,8 @@ use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
 use zbus::{ObjectPath, Signature, Type};
 
-use super::bus::{App, Object};
+use super::bus::{App, Bus, Object};
+use super::quirks;
 use super::roles::AtspiRole;
 
 /// The elements that GTK 4 leaves out of the children of their parents, by parent.
@@ -25,6 +26,11 @@ struct UnlistedChild {
 }
 
 impl Unlisted {
+    /// Fetches the elements of `app` that GTK 4 leaves out of the tree.
+    pub async fn fetch(bus: &Bus, app: &App) -> Self {
+        bus.cache_items(app).await.unwrap_or_default()
+    }
+
     /// Puts the elements that belong under `parent` into `children`, the listed children of
     /// `parent`.
     pub fn insert_into(&self, parent: &Object, children: &mut Vec<Object>) {
@@ -61,15 +67,24 @@ impl<'de> Visitor<'de> for CacheItems {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Unlisted, A::Error> {
         let mut by_parent = HashMap::<Object, Vec<UnlistedChild>>::new();
+        let mut last_app: Option<App> = None;
         while let Some(item) = items.next_element::<CacheItem<'de>>()? {
-            if AtspiRole(item.role) != AtspiRole::INVALID {
+            if !quirks::is_unlisted_role(AtspiRole(item.role)) {
                 continue;
             }
             let Ok(index) = usize::try_from(item.index) else {
                 continue;
             };
-            let object = Object::new(App::new(item.object.bus), item.object.path);
-            let parent = Object::reference(item.parent.bus, item.parent.path, object.app());
+            let app = match &last_app {
+                Some(cached) if cached.as_str() == item.object.bus => cached.clone(),
+                _ => {
+                    let app = App::new(item.object.bus);
+                    last_app = Some(app.clone());
+                    app
+                }
+            };
+            let parent = Object::reference(item.parent.bus, item.parent.path, &app);
+            let object = Object::new(app, item.object.path);
             by_parent.entry(parent).or_default().push(UnlistedChild { index, object });
         }
         for children in by_parent.values_mut() {

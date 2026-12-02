@@ -69,6 +69,7 @@ arboard = { workspace = true, features = ["wayland-data-control"] }
 atuin-common = { workspace = true, features = ["test-utils"] }
 proptest = { workspace = true }
 rstest = { workspace = true }
+tonic = { workspace = true }
 
 [lints]
 workspace = true

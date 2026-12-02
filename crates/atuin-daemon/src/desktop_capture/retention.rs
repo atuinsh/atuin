@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use tracing::warn;
 
 use super::index::DesktopIndex;
+use super::storage::{IndexRemoval, RemovalFollow};
 use super::store::{DesktopStore, Evicted, StoreError};
 use crate::disk_budget::Evict;
 
@@ -90,21 +91,15 @@ impl Evict for Retention {
 
 impl Retention {
     /// Evicts from the store, and then removes the evicted segments from `index`.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "false positive: `follow.finish` consumes the follow guard"
+    )]
     async fn evict_from_both(&self, index: &DesktopIndex, bytes: u64) -> Result<(), StoreError> {
-        let _following = index.follow_store().await;
-        let owed_before = self.store.owes_index_removal().await?;
+        let follow = RemovalFollow::begin(&self.store, index).await?;
         let Evicted { segments, .. } = self.store.evict(bytes).await?;
-        if segments.is_empty() {
-            return Ok(());
-        }
-        if let Err(err) = index.remove_evicted(&segments).await {
+        if let Err(err) = follow.finish(&segments, IndexRemoval::Evict).await {
             warn!(?err, "could not remove evicted segments from the desktop capture index");
-            return Ok(());
-        }
-        // A removal that the index owed before this eviction is still waiting for the daemon's
-        // retry.
-        if !owed_before && let Err(err) = self.store.settle_index_removal().await {
-            warn!(?err, "could not note that the desktop capture index followed an eviction");
         }
         Ok(())
     }
@@ -144,6 +139,7 @@ impl Retention {
 mod tests {
     use std::time::SystemTime;
 
+    use atuin_common::path::PathBufExt as _;
     use atuin_desktop_capture::Node;
     use rstest::rstest;
     use tempfile::TempDir;
@@ -376,7 +372,7 @@ mod tests {
         let _ = written(&store, [dialog("gedit", "kept", SystemTime::now(), window("kept"))]).await;
         store.add_evicted(store.estimated_disk_space());
         // A file where the rewrite builds its copy makes the rewrite fail.
-        let blocker = dir.path().join("store").join("db-2.partial");
+        let blocker = dir.path().join("store").joined("db-2.partial");
         std::fs::write(&blocker, b"").expect("block the rewrite");
         let retention = Retention::new(store, None);
         let evicted = || async { retention.store.evicted_since_rewrite().await.expect("read") };

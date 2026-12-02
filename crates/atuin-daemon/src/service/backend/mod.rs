@@ -12,10 +12,10 @@ pub use launchd::Launchd;
 pub use subproc::{DaemonizeError, Subproc};
 
 use crate::grpc::versioning::VersionMatchError;
-use crate::service::PidfileWaitError;
 use crate::service::address::DaemonAddress;
 use crate::service::connection::{Connection, FindError};
 use crate::service::run_mode::ExternalManager;
+use crate::service::{PidfileWaitError, StartupLockError};
 
 /// An error from a [`Backend`], each of which fails in its own ways.
 #[derive(Debug, thiserror::Error)]
@@ -37,6 +37,8 @@ impl BackendError {
 /// Errors from spawning a service.
 #[derive(Debug, thiserror::Error)]
 pub enum SpawnError {
+    #[error(transparent)]
+    StartupLock(#[from] StartupLockError),
     #[error(transparent)]
     Pidfile(#[from] PidfileWaitError),
     #[error(transparent)]

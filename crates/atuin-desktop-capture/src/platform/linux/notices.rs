@@ -18,7 +18,7 @@ use zbus::names::UniqueName;
 use zbus::zvariant::Type;
 use zbus::{Connection, MessageStream, Variant, message};
 
-use super::bus::{DBUS, DBUS_PATH, connection_pid};
+use super::bus::{DBUS, DBUS_PATH, connection_pid, name_owner_with};
 use crate::backend::Notice;
 
 /// The calls that post a notification: the freedesktop interface, and the interface of GLib's
@@ -49,7 +49,8 @@ pub struct Notices {
 }
 
 impl Notices {
-    pub async fn watch() -> Result<Self, zbus::Error> {
+    /// Starts monitoring notifications on the session bus, reusing `queries` for sender lookups.
+    pub async fn watch(queries: Connection) -> Result<Self, zbus::Error> {
         let conn = Connection::session().await?;
         conn.call_method(
             Some(DBUS),
@@ -61,9 +62,20 @@ impl Notices {
         .await?;
         Ok(Self {
             messages: MessageStream::from(conn),
-            queries: Connection::session().await?,
+            queries,
             pending: None,
         })
+    }
+
+    /// Drops any in-flight sender lookup without making D-Bus calls.
+    pub fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+
+    /// Reads and discards the next raw message on the monitor stream without parsing it or
+    /// making any D-Bus calls. Returns `None` when the stream ends.
+    pub async fn drain_raw(&mut self) -> Option<()> {
+        self.messages.next().await.map(|_| ())
     }
 
     /// Waits for the next notification. Cancelling the wait doesn't lose any notification.
@@ -87,9 +99,11 @@ impl Notices {
             let Some(sender) = header.sender().map(UniqueName::to_owned) else {
                 return Some(notice);
             };
+            let destination =
+                Destination::of(sender.as_str(), header.destination().map(|d| d.as_str()));
             let route = Route {
                 sender,
-                destination: header.destination().map(|destination| destination.to_string()),
+                destination,
             };
             self.pending =
                 Some(Mutex::new(from_sender(self.queries.clone(), route, notice).boxed()));
@@ -97,46 +111,54 @@ impl Notices {
     }
 }
 
-/// The connection that sent a notification, and the name that the notification went to.
+/// Where a notification call was addressed, relative to the notification service and sender.
+///
+/// GNOME Shell serves the freedesktop interface in a separate process,
+/// `org.gnome.Shell.Notifications`, which forwards each call to the shell's unique bus name.
+/// A call addressed to [`SERVICE`] or to the sender itself is never a forwarded copy, so only
+/// [`Self::Other`] needs a `GetNameOwner` check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    ServiceOrSelf,
+    Other,
+}
+
+impl Destination {
+    fn of(sender: &str, destination: Option<&str>) -> Self {
+        match destination {
+            Some(dest) if dest != SERVICE && dest != sender => Self::Other,
+            _ => Self::ServiceOrSelf,
+        }
+    }
+}
+
+/// The connection that sent a notification, and whether it may be a forwarded copy.
 struct Route {
     sender: UniqueName<'static>,
-    destination: Option<String>,
+    destination: Destination,
 }
 
 /// Fills in the process of `notice`, which went along `route`. Returns `None` for the copy of
 /// a notification that the notification service passes on.
 async fn from_sender(queries: Connection, route: Route, mut notice: Notice) -> Option<Notice> {
     let sender = route.sender.as_str();
-    let (owner, pid) =
-        future::join(service_owner(&queries), connection_pid(&queries, sender, QUERY_TIMEOUT))
-            .await;
-    if is_passed_on(sender, route.destination.as_deref(), owner.as_deref()) {
+    let passed_on = async {
+        match route.destination {
+            Destination::ServiceOrSelf => false,
+            Destination::Other => {
+                name_owner_with(&queries, SERVICE, QUERY_TIMEOUT, |owner| owner == sender)
+                    .await
+                    .unwrap_or(false)
+            }
+        }
+    };
+    let (passed_on, pid) =
+        future::join(passed_on, connection_pid(&queries, sender, QUERY_TIMEOUT)).await;
+    if passed_on {
         return None;
     }
     notice.pid = pid;
     Some(notice)
-}
-
-/// Whether a notification that `sender` sent to `destination` is the copy that the
-/// notification service passes on, when the connection `owner` owns the service's name.
-///
-/// GNOME Shell serves the freedesktop interface in a process of its own,
-/// `org.gnome.Shell.Notifications`, which passes each call on to the shell, so the bus carries
-/// each notification twice. The copy comes from the connection that owns the service's name,
-/// and goes to the shell. A notification that the service posts to itself goes to the
-/// service's name or to the owner, and is kept. Plasma 6.6 doesn't put such a notification on
-/// the bus at all, because Qt delivers a call to a name of the calling connection in the
-/// process.
-fn is_passed_on(sender: &str, destination: Option<&str>, owner: Option<&str>) -> bool {
-    owner == Some(sender)
-        && destination.is_some_and(|destination| destination != SERVICE && destination != sender)
-}
-
-/// The connection that owns the name of the notification service, when the bus tells in time.
-async fn service_owner(queries: &Connection) -> Option<String> {
-    let call = queries.call_method(Some(DBUS), DBUS_PATH, Some(DBUS), "GetNameOwner", &SERVICE);
-    let reply = tokio::time::timeout(QUERY_TIMEOUT, call).await.ok()?.ok()?;
-    reply.body().deserialize::<String>().ok()
 }
 
 /// The arguments of `org.freedesktop.Notifications.Notify`.
@@ -191,28 +213,28 @@ struct Picked<'a, K, const N: usize> {
 }
 
 impl<K, const N: usize> Picked<'_, K, N> {
-    /// The text at `index` of the keys, or an empty string when it is missing or isn't text.
-    fn text(&self, index: usize) -> String {
+    /// The borrowed text at `index` of the keys, or `""` when it is missing or isn't text.
+    fn as_str(&self, index: usize) -> &str {
         match &self.values[index] {
-            Some(Variant::Str(text)) => text.as_str().to_owned(),
-            _ => String::new(),
+            Some(Variant::Str(text)) => text.as_str(),
+            _ => "",
         }
     }
 }
 
 impl Picked<'_, DesktopEntry, 1> {
-    fn desktop_entry(&self) -> String {
-        self.text(0)
+    fn desktop_entry(&self) -> &str {
+        self.as_str(0)
     }
 }
 
 impl Picked<'_, TitleAndBody, 2> {
     fn title(&self) -> String {
-        self.text(0)
+        self.as_str(0).to_owned()
     }
 
     fn body(&self) -> String {
-        self.text(1)
+        self.as_str(1).to_owned()
     }
 }
 
@@ -258,13 +280,10 @@ fn parse(msg: &zbus::Message) -> Option<Notice> {
         ("org.freedesktop.Notifications", "Notify") => {
             let notify: Notify<'_> = body.deserialize().ok()?;
             let desktop_entry = notify.hints.desktop_entry();
-            let (app, app_id) = if notify.app.is_empty() {
-                (desktop_entry, String::new())
-            } else {
-                (notify.app.to_owned(), desktop_entry)
-            };
+            let desktop_entry = desktop_entry.strip_suffix(".desktop").unwrap_or(desktop_entry);
+            let app_id = (!desktop_entry.is_empty()).then(|| desktop_entry.to_owned());
             Some(Notice {
-                app,
+                app: notify.app.to_owned(),
                 pid: None,
                 app_id,
                 title: notify.title.to_owned(),
@@ -273,10 +292,11 @@ fn parse(msg: &zbus::Message) -> Option<Notice> {
         }
         ("org.gtk.Notifications", "AddNotification") => {
             let added: AddNotification<'_> = body.deserialize().ok()?;
+            let app_id = (!added.app.is_empty()).then(|| added.app.to_owned());
             Some(Notice {
                 app: added.app.to_owned(),
                 pid: None,
-                app_id: String::new(),
+                app_id,
                 title: added.fields.title(),
                 body: added.fields.body(),
             })
@@ -353,7 +373,8 @@ fn tag_len(text: &str) -> Option<usize> {
 
 /// Decodes the entity at the start of `text`.
 fn entity(text: &str) -> Option<Entity> {
-    let end = text.get(..12).unwrap_or(text).find(';')?;
+    let limit = text.floor_char_boundary(12.min(text.len()));
+    let end = text[..limit].find(';')?;
     let name = &text[1..end];
     let c = match name {
         "amp" => '&',
@@ -387,19 +408,16 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[case::gnome_copy(":1.30", Some(":1.12"), Some(":1.30"), true)]
-    #[case::application(":1.75", Some(":1.30"), Some(":1.30"), false)]
-    #[case::service_to_its_name(":1.30", Some(SERVICE), Some(":1.30"), false)]
-    #[case::service_to_itself(":1.30", Some(":1.30"), Some(":1.30"), false)]
-    #[case::without_a_destination(":1.30", None, Some(":1.30"), false)]
-    #[case::owner_unknown(":1.30", Some(":1.12"), None, false)]
-    fn only_the_copy_that_the_service_passes_on_is_dropped(
+    #[case::gnome_copy(":1.30", Some(":1.12"), Destination::Other)]
+    #[case::service_name(":1.75", Some(SERVICE), Destination::ServiceOrSelf)]
+    #[case::service_to_itself(":1.30", Some(":1.30"), Destination::ServiceOrSelf)]
+    #[case::without_destination(":1.30", None, Destination::ServiceOrSelf)]
+    fn destination_classifies_only_third_party_routes_as_other(
         #[case] sender: &str,
         #[case] destination: Option<&str>,
-        #[case] owner: Option<&str>,
-        #[case] expected: bool,
+        #[case] expected: Destination,
     ) {
-        assert_eq!(is_passed_on(sender, destination, owner), expected);
+        assert_eq!(Destination::of(sender, destination), expected);
     }
 
     fn serialized<T: serde::Serialize + Type>(value: &T) -> Data<'static, 'static> {
@@ -424,20 +442,55 @@ mod tests {
     }
 
     #[rstest]
-    fn add_notification_takes_the_title_and_the_body() {
+    #[case::plain_desktop_entry("", Some("firefox"), "", Some("firefox"))]
+    #[case::strips_desktop_suffix("Firefox", Some("firefox.desktop"), "Firefox", Some("firefox"))]
+    #[case::empty_app_keeps_dotted_id(
+        "",
+        Some("org.mozilla.firefox.desktop"),
+        "",
+        Some("org.mozilla.firefox")
+    )]
+    #[case::empty_desktop_entry("Mail", Some(""), "Mail", None)]
+    #[case::only_desktop_suffix("Mail", Some(".desktop"), "Mail", None)]
+    #[case::missing_hint("Mail", None, "Mail", None)]
+    fn parse_notify_handles_desktop_entry_hint(
+        #[case] app: &str,
+        #[case] hint: Option<&str>,
+        #[case] expected_app: &str,
+        #[case] expected_id: Option<&str>,
+    ) {
+        let mut hints: HashMap<&str, Variant<'_>> = HashMap::new();
+        if let Some(hint) = hint {
+            hints.insert("desktop-entry", Variant::from(hint));
+        }
+        let actions: Vec<&str> = Vec::new();
+        let msg = zbus::Message::method_call("/org/freedesktop/Notifications", "Notify")
+            .interface("org.freedesktop.Notifications")
+            .build(&(app, 0_u32, "", "Title", "<b>Body</b>", actions, hints, -1_i32))
+            .expect("valid message");
+        let notice = parse(&msg).expect("message parses");
+        assert_eq!(notice.app, expected_app);
+        assert_eq!(notice.app_id.as_deref(), expected_id);
+        assert_eq!(notice.title, "Title");
+        assert_eq!(notice.body, "Body");
+    }
+
+    #[rstest]
+    fn parse_add_notification_reads_title_body_and_app_id() {
         let fields: HashMap<&str, Variant<'_>> = HashMap::from([
             ("title", Variant::from("Backup failed")),
             ("priority", Variant::from("high")),
             ("body", Variant::from("Disk full")),
         ]);
-        let data = serialized(&("org.example.Backup", "id-1", fields));
-        let (added, _) =
-            data.deserialize::<AddNotification<'_>>().expect("the arguments deserialize");
-        assert_eq!(added.app, "org.example.Backup");
-        assert_eq!(
-            (added.fields.title(), added.fields.body()),
-            ("Backup failed".to_owned(), "Disk full".to_owned())
-        );
+        let msg = zbus::Message::method_call("/org/gtk/Notifications", "AddNotification")
+            .interface("org.gtk.Notifications")
+            .build(&("org.example.Backup", "id-1", fields))
+            .expect("valid message");
+        let notice = parse(&msg).expect("message parses");
+        assert_eq!(notice.app, "org.example.Backup");
+        assert_eq!(notice.app_id.as_deref(), Some("org.example.Backup"));
+        assert_eq!(notice.title, "Backup failed");
+        assert_eq!(notice.body, "Disk full");
     }
 
     #[rstest]
@@ -448,6 +501,9 @@ mod tests {
     #[case::entities("a &lt; b &amp;&amp; c &#62; d &#x41;", "a < b && c > d A")]
     #[case::stray_markup_characters("1 < 2 & 3 <br> &unknown;", "1 < 2 & 3 <br> &unknown;")]
     #[case::unclosed_tag("<b unclosed", "<b unclosed")]
+    #[case::multibyte_across_byte_12("&amp;ééééééé", "&ééééééé")]
+    #[case::non_entity_multibyte_across_byte_12("&abcdefghijé;rest", "&abcdefghijé;rest")]
+    #[case::wide_cjk_at_byte_12("&1234567890日;end", "&1234567890日;end")]
     fn markup_becomes_plain_text(#[case] body: &str, #[case] expected: &str) {
         assert_eq!(plain_text(body), expected);
     }

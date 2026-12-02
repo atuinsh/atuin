@@ -14,10 +14,10 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
 use super::link::{LinkState, LivenessCheck};
-use super::opened::Opened;
 use super::process::HelperProcess;
-use super::records::RunWriter;
+use super::records::{RunWriter, WritePolicy};
 use crate::desktop_capture::stop_file::Requested;
+use crate::desktop_capture::storage::Opened;
 use crate::grpc::versioning::BUILD_STR;
 
 /// How long a helper has to exit after `Shutdown`, before it is killed.
@@ -65,6 +65,8 @@ pub enum Received {
     Nothing,
     /// The helper connected to the desktop and is capturing.
     Connected,
+    /// The helper resumed after a pause.
+    Resumed,
     /// The helper lacks the permission to read the desktop.
     NeedsPermission,
     /// The screen locked, and the helper doesn't read anything until the screen unlocks.
@@ -121,12 +123,15 @@ impl Helper {
                 self.link.lacks_permission();
                 return Received::NeedsPermission;
             }
-            HelperFrame::Status(status @ (HelperStatus::Paused | HelperStatus::Resumed)) => {
-                debug!(?status, "the helper answered");
+            HelperFrame::Status(HelperStatus::Paused) => {
+                debug!("the helper paused");
             }
+            HelperFrame::Status(HelperStatus::Resumed) => return Received::Resumed,
             HelperFrame::Status(HelperStatus::ScreenLocked) => return Received::ScreenLocked,
             HelperFrame::Status(HelperStatus::ScreenUnlocked) => return Received::ScreenUnlocked,
-            HelperFrame::Record(record) => self.records.write(opened, requested, record).await,
+            HelperFrame::Record(record) => {
+                self.records.write(opened, WritePolicy::from(requested), record).await;
+            }
             HelperFrame::Pong => {
                 if self.link.pong().is_err() {
                     debug!("the helper sent a pong without a ping to answer");
@@ -154,8 +159,14 @@ impl Helper {
 
     /// Whether the helper reported how its start went: it connected, or it lacks the
     /// permission.
-    pub fn has_outcome(&self) -> bool {
+    pub const fn has_outcome(&self) -> bool {
         self.link.has_outcome()
+    }
+
+    /// What a configured helper was last told about stopping. `None` until the helper is
+    /// configured.
+    pub fn told(&self) -> Option<Requested> {
+        self.link.told()
     }
 
     /// When the supervisor next pings the helper, or gives up on it.
@@ -165,24 +176,8 @@ impl Helper {
 
     /// Sends `frame`. Returns [`HelperEnd::Unanswered`] when the helper does not take the frame
     /// within [`SEND_TIMEOUT`].
-    ///
-    /// A helper that closed its input closes its output soon after, which ends the run, so a
-    /// failed send doesn't need handling of its own.
     async fn send(&mut self, frame: &DaemonFrame<&LinkConfig>) -> Option<HelperEnd> {
-        match timeout(SEND_TIMEOUT, self.stdin.send(frame)).await {
-            Ok(Ok(())) => None,
-            Ok(Err(err)) => {
-                debug!(?err, "could not send a frame to the helper");
-                None
-            }
-            Err(_) => {
-                warn!(
-                    "the helper didn't take a frame within {} s, so the helper counts as hung",
-                    SEND_TIMEOUT.as_secs()
-                );
-                Some(HelperEnd::Unanswered)
-            }
-        }
+        send_frame(&mut self.stdin, frame).await
     }
 
     /// Answers the helper's hello: configures a helper of this build with `config`, in the mode
@@ -231,22 +226,30 @@ impl Helper {
 
     /// Pings the helper, or gives up on the helper if the helper did not answer the last ping.
     pub async fn check_liveness(&mut self) -> Option<HelperEnd> {
-        match self.link.check_liveness() {
+        match self.link.check_liveness()? {
             LivenessCheck::Unanswered => Some(HelperEnd::Unanswered),
             LivenessCheck::Ping => self.send(&DaemonFrame::Ping).await,
         }
     }
 
-    /// Asks the helper to exit, stores the records that the helper sends meanwhile, and kills the
-    /// helper if the helper doesn't exit in time.
-    pub async fn stop(&mut self, opened: &Opened, requested: Requested) {
+    /// Asks the helper to exit, drains incoming frames concurrently so full pipes cannot deadlock,
+    /// stores records permitted by `policy`, and kills the helper if it doesn't exit in time.
+    pub async fn stop(&mut self, opened: &Opened, policy: WritePolicy) {
         let graceful = async {
-            let _ = self.send(&DaemonFrame::Shutdown).await;
-            while let Some(frame) = self.frames.recv().await {
-                if let Ok(HelperFrame::Record(record)) = frame {
-                    self.records.write(opened, requested, record).await;
+            let stdin = &mut self.stdin;
+            let frames = &mut self.frames;
+            let records = &mut self.records;
+            let send_shutdown = async {
+                let _ = send_frame(stdin, &DaemonFrame::Shutdown).await;
+            };
+            let drain = async {
+                while let Some(frame) = frames.recv().await {
+                    if let Ok(HelperFrame::Record(record)) = frame {
+                        records.write(opened, policy, record).await;
+                    }
                 }
-            }
+            };
+            tokio::join!(send_shutdown, drain);
             (&mut self.exit).await
         };
         match timeout(SHUTDOWN_GRACE, graceful).await {
@@ -283,10 +286,103 @@ impl Helper {
     }
 }
 
+/// Sends `frame` over `stdin`. Returns [`HelperEnd::Unanswered`] when the helper does not take
+/// the frame within [`SEND_TIMEOUT`].
+///
+/// A helper that closed its input closes its output soon after, which ends the run, so a failed
+/// send doesn't need handling of its own.
+async fn send_frame(
+    stdin: &mut FrameWriter<Box<dyn AsyncWrite + Send + Unpin>>,
+    frame: &DaemonFrame<&LinkConfig>,
+) -> Option<HelperEnd> {
+    match timeout(SEND_TIMEOUT, stdin.send(frame)).await {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => {
+            debug!(?err, "could not send a frame to the helper");
+            None
+        }
+        Err(_) => {
+            warn!(
+                "the helper didn't take a frame within {} s, so the helper counts as hung",
+                SEND_TIMEOUT.as_secs()
+            );
+            Some(HelperEnd::Unanswered)
+        }
+    }
+}
+
 /// The mode that a helper runs in when the user asked for `requested`.
 const fn mode(requested: Requested) -> Mode {
     match requested {
         Requested::Running => Mode::Running,
         Requested::Stopped => Mode::Paused,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use atuin_common::rmp::frame::{read_frame, write_frame};
+    use rstest::rstest;
+
+    use super::*;
+    use crate::desktop_capture::storage::{IndexMode, Storage, StorageOptions};
+    use crate::desktop_capture::testing::records::{dialog, everything, window};
+    use crate::desktop_capture::testing::{HOST, Home, home};
+
+    #[cfg(unix)]
+    fn ok_exit_status() -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt as _;
+        ExitStatus::from_raw(0)
+    }
+
+    #[cfg(windows)]
+    fn ok_exit_status() -> ExitStatus {
+        use std::os::windows::process::ExitStatusExt as _;
+        ExitStatus::from_raw(0)
+    }
+
+    /// `Helper::stop` drains stdout concurrently with sending `Shutdown`, so a helper blocked on
+    /// writing a burst to stdout before reading stdin completes shutdown without deadlocking.
+    #[rstest]
+    #[tokio::test]
+    async fn stop_drains_stdout_concurrently_with_sending_shutdown(home: Home) {
+        let storage = Storage::with_options(&home.settings(&["gedit"]), HOST, StorageOptions {
+            index: IndexMode::Disabled,
+            open_gate: None,
+        });
+        let opened = storage.get_or_open().await.expect("open");
+
+        // Tiny pipe buffers force backpressure on both directions unless the daemon drains stdout
+        // while writing `Shutdown` to stdin.
+        let (stdin, mut helper_in) = tokio::io::duplex(4);
+        let (mut helper_out, stdout) = tokio::io::duplex(64);
+        let child = tokio::spawn(async move {
+            for i in 0..8 {
+                let record =
+                    dialog("gedit", &format!("burst {i}"), SystemTime::now(), window("payload"));
+                write_frame(&mut helper_out, &HelperFrame::Record(record)).await.expect("write");
+            }
+            let frame: Option<DaemonFrame> = read_frame(&mut helper_in).await.expect("read");
+            assert_eq!(frame, Some(DaemonFrame::Shutdown));
+            drop(helper_out);
+            ok_exit_status()
+        });
+
+        let mut helper = Helper::new(HelperProcess {
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            exit: Box::pin(async move { child.await.map_err(std::io::Error::other) }),
+        });
+
+        // Give the child task a chance to fill the bounded queue and block on stdout.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let started = Instant::now();
+        helper.stop(opened, WritePolicy::All).await;
+        assert!(started.elapsed() < SHUTDOWN_GRACE, "stop hit shutdown grace timeout");
+        assert_eq!(opened.store().segments(everything()).await.expect("segments").len(), 8);
+        opened.close().await;
     }
 }

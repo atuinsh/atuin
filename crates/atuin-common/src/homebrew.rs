@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::path::{AbsPathBuf, PathBufExt as _};
+use crate::path::AbsPathBuf;
 
 /// The prefixes of the labels of the launchd jobs that `brew services` installs. The first is the
 /// current one, and the second is the one that older versions of Homebrew used.
@@ -28,12 +28,23 @@ pub fn linked_formula(executable: &Path) -> Option<String> {
     if bin.file_name()? != "bin" {
         return None;
     }
-    let cellar = AbsPathBuf::canonicalize(bin.parent()?).ok()?.into_path_buf().joined("Cellar");
+    let prefix = prefix_of_bin(bin)?;
+    let cellar = AbsPathBuf::canonicalize(prefix.join("Cellar")).ok()?;
     let resolved = AbsPathBuf::canonicalize(executable).ok()?;
     if !resolved.starts_with(&cellar) {
         return None;
     }
     formula_in_keg(&resolved).map(str::to_owned)
+}
+
+/// The prefix directory holding a `bin` directory, treating a relative `bin` as living under `.`.
+fn prefix_of_bin(bin: &Path) -> Option<&Path> {
+    let parent = bin.parent()?;
+    Some(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })
 }
 
 /// The formula of the keg that holds `path`, when `path` is
@@ -52,7 +63,10 @@ fn formula_in_keg(path: &Path) -> Option<&str> {
 /// The formula that the `brew services` launchd job `label` runs.
 #[must_use]
 pub fn service_formula(label: &str) -> Option<&str> {
-    SERVICE_LABEL_PREFIXES.iter().find_map(|prefix| label.strip_prefix(prefix))
+    SERVICE_LABEL_PREFIXES
+        .iter()
+        .find_map(|prefix| label.strip_prefix(prefix))
+        .filter(|formula| !formula.is_empty())
 }
 
 /// The launch agent that `brew services start` installed for `formula` in the home directory
@@ -80,6 +94,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::path::PathBufExt as _;
 
     /// A Homebrew prefix with Atuin 18.25.1 installed and linked, as `brew install atuin` leaves
     /// it, and a release of Atuin outside Homebrew.
@@ -127,10 +142,38 @@ mod tests {
     #[rstest]
     #[case::current("sh.brew.atuin", Some("atuin"))]
     #[case::legacy("homebrew.mxcl.atuin", Some("atuin"))]
+    #[case::empty_current("sh.brew.", None)]
+    #[case::empty_legacy("homebrew.mxcl.", None)]
     #[case::atuins_own_agent("sh.atuin.daemon", None)]
     #[case::other_job("org.nix-community.home.atuin-daemon", None)]
     fn finds_the_formula_of_a_service(#[case] label: &str, #[case] expected: Option<&str>) {
         assert_eq!(service_formula(label), expected);
+    }
+
+    #[rstest]
+    #[case::relative_bin("bin", Some("."))]
+    #[case::nested_bin("/opt/homebrew/bin", Some("/opt/homebrew"))]
+    fn prefix_of_bin_handles_relative_paths(#[case] bin: &str, #[case] expected: Option<&str>) {
+        assert_eq!(prefix_of_bin(Path::new(bin)), expected.map(Path::new));
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    fn linked_formula_canonicalizes_symlinked_cellar() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let real_cellar = root.path().join("real-storage/Cellar");
+        let keg_bin = real_cellar.join("atuin/18.25.1/bin");
+        std::fs::create_dir_all(&keg_bin).unwrap();
+        std::fs::write(keg_bin.joined("atuin"), "").unwrap();
+
+        let prefix = root.path().join("prefix");
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        symlink(&real_cellar, prefix.join("Cellar")).unwrap();
+        symlink("../Cellar/atuin/18.25.1/bin/atuin", prefix.join("bin/atuin")).unwrap();
+
+        assert_eq!(linked_formula(&prefix.joined("bin/atuin")).as_deref(), Some("atuin"));
     }
 
     #[rstest]

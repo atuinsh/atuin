@@ -18,6 +18,30 @@ pub fn is_first_line_of_setups_file(first_line: &[u8]) -> bool {
     [MARKER, ENVIRONMENT_HEADER].into_iter().any(|prefix| first_line.starts_with(prefix.as_bytes()))
 }
 
+/// Whether `content` is an autostart entry that setup owns: either it starts with setup's header,
+/// or it is a `[Desktop Entry]` whose `Exec=` invokes `desktop-capture login`.
+pub fn is_setups_autostart_entry(content: &[u8]) -> bool {
+    let first = content.split(|&byte| byte == b'\n').next().unwrap_or_default();
+    if is_first_line_of_setups_file(first) {
+        return true;
+    }
+    let mut has_section = false;
+    let mut has_exec = false;
+    let call = LOGIN_SUBCOMMAND.as_bytes();
+    for line in content.split(|&byte| byte == b'\n') {
+        let trimmed = line.trim_ascii();
+        if trimmed == b"[Desktop Entry]" {
+            has_section = true;
+        } else if let Some(equals) = trimmed.iter().position(|&byte| byte == b'=')
+            && trimmed[..equals].trim_ascii() == b"Exec"
+            && trimmed[equals + 1..].windows(call.len()).any(|window| window == call)
+        {
+            has_exec = true;
+        }
+    }
+    has_section && has_exec
+}
+
 /// The arguments of `atuin` in every call that setup writes, which also identify setup's calls.
 pub const LOGIN_SUBCOMMAND: &str = "desktop-capture login";
 
@@ -25,13 +49,18 @@ pub const LOGIN_SUBCOMMAND: &str = "desktop-capture login";
 /// desktop session that exists now, so that a running daemon tries a helper at once.
 pub const IN_DESKTOP_SESSION_FLAG: &str = "--in-desktop-session";
 
-/// The file in `environment.d` that sets the session variables.
+/// Builds the content of the `environment.d` file from [`variables`](super::variables).
 ///
 /// The format of `environment.d` allows only assignments, so the file holds the variables
-/// themselves, which are [`variables`](super::variables).
-pub const ENVIRONMENT_CONTENT: &str = "# Written by atuin setup. `atuin desktop-capture login` \
-                                       keeps this file up to \
-                                       date.\nACCESSIBILITY_ENABLED=1\nNO_AT_BRIDGE=0\n";
+/// themselves.
+pub fn environment_content() -> String {
+    let mut content =
+        format!("{ENVIRONMENT_HEADER} `atuin {LOGIN_SUBCOMMAND}` keeps this file up to date.\n");
+    for super::Variable { name, value } in super::variables() {
+        let _ = writeln!(content, "{name}={value}");
+    }
+    content
+}
 
 /// The keys with which a desktop turns an autostart entry off, at the values that turn it off.
 const DISABLING_KEYS: [DesktopKey; 2] = [
@@ -266,7 +295,8 @@ mod tests {
     #[rstest]
     #[cfg_attr(not(target_os = "linux"), ignore = "only the Linux backend names session variables")]
     fn the_environment_file_sets_every_variable() {
-        let (header, variables) = ENVIRONMENT_CONTENT.split_once('\n').unwrap();
+        let content = environment_content();
+        let (header, variables) = content.split_once('\n').unwrap();
         assert!(header.starts_with(ENVIRONMENT_HEADER), "{header}");
         let mut expected = String::new();
         for super::super::Variable { name, value } in super::super::variables() {

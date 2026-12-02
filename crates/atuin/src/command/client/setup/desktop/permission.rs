@@ -1,5 +1,5 @@
-//! The last page of `atuin setup` on macOS, which waits while the user grants desktop capture
-//! the Accessibility permission.
+//! The page of `atuin setup` on macOS that waits until the user grants desktop capture the
+//! Accessibility permission.
 
 use atuin_client::settings::Settings;
 use atuin_daemon::Signing;
@@ -12,7 +12,7 @@ use ratatui::{DefaultTerminal, Frame};
 
 use super::super::super::desktop_capture::{helper_name, request_access};
 use super::super::view::next_key;
-use super::super::widgets::{ACCENT, SPINNER, button, hints, paragraph, title};
+use super::super::widgets::{ACCENT, Focus, SPINNER, button, hints, paragraph, title};
 
 /// How the user left the permission page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +40,7 @@ enum PageAction {
 pub(super) async fn ask(
     terminal: &mut DefaultTerminal,
     settings: &Settings,
-    signing: Option<&Signing>,
+    signing: &Signing,
 ) -> Result<PermissionOutcome> {
     let mut page = Permission::new(&helper_name(signing).await);
     // Dropping a request stops its helper, so each way out of the loop stops the helper.
@@ -128,8 +128,12 @@ impl Permission {
         None
     }
 
+    fn focus_for(&self, button: Button) -> Focus {
+        Focus::at(self.button, button)
+    }
+
     fn draw(&self, frame: &mut Frame<'_>, tick: usize) {
-        let mut lines = title(Vec::new());
+        let mut lines = title([]);
         lines.push(Line::from("  Desktop capture needs a permission".bold()));
         lines.push(Line::default());
         for text in &self.explanation {
@@ -142,8 +146,8 @@ impl Permission {
             Span::raw(" Waiting for the permission…"),
         ]));
         lines.push(Line::default());
-        lines.push(button(self.button == Button::OpenAgain, "Open System Settings again"));
-        lines.push(button(self.button == Button::TurnOff, "Turn off desktop capture"));
+        lines.push(button(self.focus_for(Button::OpenAgain), "Open System Settings again"));
+        lines.push(button(self.focus_for(Button::TurnOff), "Turn off desktop capture"));
         lines.push(Line::default());
         lines.push(hints(&[("enter", "choose"), ("↑↓", "move"), ("esc", "grant it later")]));
         frame.render_widget(Paragraph::new(lines), frame.area());

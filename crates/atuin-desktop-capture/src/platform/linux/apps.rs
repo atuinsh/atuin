@@ -1,21 +1,21 @@
 //! What each application on the bus is: the kind of application, and its toolkit.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use atuin_common::collections::ForgetfulMap;
+use atuin_common::collections::{ForgetfulMap, PausePolicy, Pauses};
 use futures::future;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use super::bus::{App, Bus, CALL_TIMEOUT, Object, Toolkit, is_missing};
-use super::pauses::{PausePolicy, Pauses};
 use super::quirks;
 use crate::backend::Error;
 
 /// How many applications the cache holds. A full cache is emptied, and fills again as the
 /// applications send events.
-const MAX_PROFILES: usize = 1_000;
+const MAX_PROFILES: NonZeroUsize = NonZeroUsize::new(1_000).unwrap();
 
 /// How long finding out about an application may take while an event waits. Every event
 /// waits for it, and so do the events of other applications.
@@ -105,6 +105,9 @@ impl ToolkitLookup {
 pub struct Profile {
     pub kind: AppKind,
     pub toolkit: ToolkitLookup,
+    /// Whether this specific application hides elements by setting height to 0, independent of
+    /// its toolkit. For example, GNOME Shell does this.
+    shell_hides_by_height: bool,
 }
 
 impl Profile {
@@ -112,6 +115,7 @@ impl Profile {
     pub const UNKNOWN: Self = Self {
         kind: AppKind::Application,
         toolkit: ToolkitLookup::Failed,
+        shell_hides_by_height: false,
     };
 
     /// Asks `app` for its name and its toolkit, within `budget`.
@@ -132,7 +136,18 @@ impl Profile {
         } else {
             AppKind::Application
         };
-        Ok(Self { kind, toolkit })
+        let shell_hides_by_height = quirks::shell_hides_by_height(&name);
+        Ok(Self {
+            kind,
+            toolkit,
+            shell_hides_by_height,
+        })
+    }
+
+    /// Whether an element of this application is hidden when its height is 0, regardless of its
+    /// showing state.
+    pub fn hides_by_height(&self) -> bool {
+        self.shell_hides_by_height || self.toolkit.named().is_some_and(quirks::hides_by_height)
     }
 
     /// Whether the application announces some of its dialogs only by adding them inside a
@@ -175,7 +190,7 @@ impl Default for Profiles {
 struct Known {
     profiles: ForgetfulMap<App, Profile>,
     /// The applications that exceeded the [`BUDGET`], which go without calls for events.
-    paused: Pauses,
+    paused: Pauses<App>,
     /// When the backend first asked each application for the relations of an element.
     first_relations: ForgetfulMap<App, Instant>,
 }
@@ -207,16 +222,14 @@ impl Profiles {
                 profile: profile.clone(),
             });
         }
-        let paused = known.paused.is_paused(app, Instant::now());
-        drop(known);
-        paused.then(|| KnownApp {
-            app: App::new(app),
+        known.paused.paused_key(app, Instant::now()).map(|app| KnownApp {
+            app: app.clone(),
             profile: Profile::UNKNOWN,
         })
     }
 
-    /// Notes that the backend is asking `app` for the relations of an element, which can make `app`
-    /// start to build the trees of its pages. See [`quirks::PAGE_BUILD_TIME`].
+    /// Notes that the backend is asking `app` for the relations of an element, which can make
+    /// `app` start to build the trees of its pages. See [`quirks::PAGE_BUILD_TIME`].
     pub fn asks_for_relations(&self, app: &App) {
         self.0.lock().first_relations.get_or_insert_with(app.clone(), Instant::now);
     }
@@ -280,6 +293,7 @@ mod tests {
         Profile {
             kind: AppKind::Shell,
             toolkit: ToolkitLookup::Unnamed,
+            shell_hides_by_height: true,
         }
     }
 
@@ -299,8 +313,34 @@ mod tests {
                 name: "GTK".to_owned(),
                 family: ToolkitFamily::of("GTK", gtk),
             })),
+            shell_hides_by_height: false,
         };
         assert_eq!(profile.adds_dialogs_inside_windows(), expected);
+    }
+
+    #[rstest]
+    #[case::gnome_shell(true, None, true)]
+    #[case::other_shell(false, None, false)]
+    #[case::gtk3(false, Some(("GTK", "3.24")), true)]
+    #[case::gtk4(false, Some(("GTK", "4.18")), true)]
+    #[case::gecko(false, Some(("Gecko", "153.0")), false)]
+    fn hides_by_height_applies_only_to_gtk_and_gnome_shell(
+        #[case] shell_hides_by_height: bool,
+        #[case] toolkit: Option<(&str, &str)>,
+        #[case] expected: bool,
+    ) {
+        let profile = Profile {
+            kind: AppKind::Shell,
+            toolkit: match toolkit {
+                Some((name, version)) => ToolkitLookup::Named(Arc::new(Toolkit {
+                    name: name.to_owned(),
+                    family: ToolkitFamily::of(name, version),
+                })),
+                None => ToolkitLookup::Unnamed,
+            },
+            shell_hides_by_height,
+        };
+        assert_eq!(profile.hides_by_height(), expected);
     }
 
     #[rstest]
@@ -358,6 +398,7 @@ mod tests {
         let failed = Profile {
             kind: AppKind::Application,
             toolkit: ToolkitLookup::Failed,
+            shell_hides_by_height: false,
         };
         let profile = profiles.note(&app(), Ok(failed), waiter);
         assert!(matches!(profile.toolkit, ToolkitLookup::Failed));

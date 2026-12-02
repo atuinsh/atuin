@@ -55,10 +55,9 @@ pub fn rewrite(keyspaces: Keyspaces, dir: &mut StoreDir) -> Rewritten {
         partial.abandon();
         return Rewritten::Kept { keyspaces, error };
     }
-    let replaced = match dir.commit(&partial) {
+    let replaced = match dir.commit(partial) {
         Ok(replaced) => replaced,
         Err(err) => {
-            partial.abandon();
             return Rewritten::Kept {
                 keyspaces,
                 error: StoreError::Files(err),

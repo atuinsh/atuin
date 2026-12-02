@@ -3,83 +3,118 @@
 use std::fmt;
 
 use atuin_client::settings::{Settings, TimeRange, TimeRangeError};
-use atuin_daemon::DesktopCaptureClient;
-use atuin_daemon::grpc::desktop_capture::pb::{ListSegmentsRequest, Segment};
+use atuin_daemon::grpc::desktop_capture::pb::{Segment, SegmentKind};
+use atuin_daemon::{DesktopCaptureClient, SegmentsFilter};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::{Kind, SegmentLine, failed, rendered, tool_range, wire_kinds};
-use crate::tools::ToolOutcome;
+use super::{Kind, RpcError, SegmentLine, rendered_with_capacity, segment_kinds, tool_range};
 
 /// The most segments that one reply lists. The newest are kept.
 const MAX_SEGMENTS: usize = 200;
 /// How far back the listing reaches when `from` is absent.
 const DEFAULT_LOOK_BACK: SignedDuration = SignedDuration::from_hours(24);
+/// Rough output size per segment line, used to pre-size the response buffer.
+const BYTES_PER_SEGMENT: usize = 128;
 
 // Doc comments on the fields are the descriptions that the model reads in the tool schema; the
 // struct deliberately has none, as it would become the schema's top-level description.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct AtuinDesktopActivityToolCall {
+pub(super) struct AtuinDesktopActivityToolCall {
     /// The start of the range: an RFC 3339 time, a duration back from now, or a day. For
     /// example, '2h', '1d 12h', 'today', 'yesterday', or '3 days ago'. Defaults to 24 hours ago.
     #[serde(default)]
-    pub from: Option<String>,
+    from: Option<String>,
     /// The end of the range, in the same forms as from. A day, such as 'yesterday', reaches to
     /// the end of that day. Defaults to now.
     #[serde(default)]
-    pub to: Option<String>,
+    to: Option<String>,
     /// Only the segments of this application, as the listing names it, ignoring case.
     #[serde(default)]
-    pub app: Option<String>,
-    /// Only the segments of these kinds. Defaults to every kind apart from background, because
-    /// background windows are numerous and the user never looked at them.
+    app: Option<String>,
+    /// Only the segments of these kinds. Defaults to active, dialog, and notification, because
+    /// background segments are numerous.
     #[serde(default)]
-    pub kinds: Vec<Kind>,
+    kinds: Vec<Kind>,
 }
 
 /// The kinds that a listing shows when the call doesn't name any.
 const DEFAULT_KINDS: [Kind; 3] = [Kind::Active, Kind::Dialog, Kind::Notification];
 
+/// Validated parameters for an `atuin_desktop_activity` daemon call.
+pub(super) struct PreparedActivity {
+    from_ms: i64,
+    to_ms: Option<i64>,
+    app: Option<String>,
+    /// Segment kinds to request, resolved to [`DEFAULT_KINDS`] when the request omitted them.
+    kinds: Vec<SegmentKind>,
+}
+
 impl AtuinDesktopActivityToolCall {
-    pub(crate) async fn execute(
+    /// Validates the time range and builds the daemon query parameters before any RPC runs.
+    pub(super) fn prepare(
         self,
-        mut client: DesktopCaptureClient,
+        tz: &TimeZone,
         settings: &Settings,
-    ) -> ToolOutcome {
-        let tz = settings.timezone.time_zone();
+    ) -> Result<PreparedActivity, String> {
         let now = Timestamp::now().to_zoned_datetime(tz.clone());
         let range = self.range(&now, settings).map_err(|e| format!("Invalid arguments: {e}"))?;
         let kinds = if self.kinds.is_empty() {
-            wire_kinds(DEFAULT_KINDS)
+            segment_kinds(DEFAULT_KINDS)
         } else {
-            wire_kinds(self.kinds)
+            segment_kinds(self.kinds)
         };
-        // The daemon lists oldest first, as the proto says and its tests pin. One more than the
-        // cap tells whether older entries were left out.
-        let segments = client
-            .list_segments(ListSegmentsRequest {
-                from_ms: range.start_ms(),
-                to_ms: range.wire_to_ms(),
-                app: self.app,
-                kinds,
-                limit: Some(cap_with_one_more(MAX_SEGMENTS)),
-            })
-            .await
-            .map_err(failed("Listing desktop activity"))?
-            .segments;
-        Ok(rendered(Activity {
-            segments: &segments,
-            tz: &tz,
-            max_segments: MAX_SEGMENTS,
-        }))
+        Ok(PreparedActivity {
+            from_ms: range.start_ms(),
+            to_ms: range.to_ms(),
+            app: self.app,
+            kinds,
+        })
     }
 
     fn range(&self, now: &ZonedDateTime, settings: &Settings) -> Result<TimeRange, TimeRangeError> {
         let default_from = now.timestamp() - DEFAULT_LOOK_BACK;
         tool_range(self.from.as_deref(), self.to.as_deref(), default_from, now, settings)
+    }
+}
+
+impl PreparedActivity {
+    /// Lists the segments. The request copies the arguments because a call that fails over a
+    /// dropped connection runs again over a new one.
+    pub(super) async fn execute(
+        &self,
+        mut client: DesktopCaptureClient,
+        tz: &TimeZone,
+    ) -> Result<String, RpcError> {
+        let filter = SegmentsFilter {
+            from_ms: self.from_ms,
+            to_ms: self.to_ms,
+            app: self.app.clone(),
+            kinds: self.kinds.clone(),
+            limit: Some(cap_with_one_more(MAX_SEGMENTS)),
+        };
+        // The daemon lists oldest first, as the proto says and its tests pin. One more than the
+        // cap tells whether older entries were left out.
+        let segments = client
+            .list_segments(filter)
+            .await
+            .map_err(|source| RpcError::Daemon {
+                action: "Listing desktop activity",
+                source,
+            })?
+            .segments;
+        let shown = segments.len().min(MAX_SEGMENTS);
+        Ok(rendered_with_capacity(
+            shown.saturating_mul(BYTES_PER_SEGMENT).saturating_add(128),
+            Activity {
+                segments: &segments,
+                tz,
+                max_segments: MAX_SEGMENTS,
+            },
+        ))
     }
 }
 
@@ -214,9 +249,26 @@ mod tests {
         true
     )]
     #[case::unknown_argument(json!({"since": "2h"}), false)]
-    #[case::the_old_flag(json!({"include_background": true}), false)]
+    #[case::unknown_background_flag(json!({"include_background": true}), false)]
     #[case::unknown_kind(json!({"kinds": ["window"]}), false)]
     fn arguments_parse(#[case] args: serde_json::Value, #[case] ok: bool) {
         assert_eq!(serde_json::from_value::<AtuinDesktopActivityToolCall>(args).is_ok(), ok);
+    }
+
+    #[rstest]
+    #[case::defaults(Vec::new(), vec![SegmentKind::Active, SegmentKind::Dialog, SegmentKind::Notification])]
+    #[case::explicit(vec![Kind::Background], vec![SegmentKind::Background])]
+    fn prepare_resolves_default_kinds_once(
+        #[case] input: Vec<Kind>,
+        #[case] expected: Vec<SegmentKind>,
+    ) {
+        let call = AtuinDesktopActivityToolCall {
+            from: None,
+            to: None,
+            app: None,
+            kinds: input,
+        };
+        let prepared = call.prepare(&TimeZone::UTC, &Settings::utc()).unwrap();
+        assert_eq!(prepared.kinds, expected);
     }
 }

@@ -28,6 +28,14 @@ pub const HEADER_LEN: usize = 1;
 /// Readers keep their trees within this depth, so that every tree that they produce decodes.
 pub const MAX_DEPTH: usize = 1024;
 
+/// The fewest bytes that one encoded element takes: role, flags, two empty strings, and zero
+/// children.
+const MIN_ELEMENT_BYTES: usize = 5;
+
+/// The largest child-vector reservation that the decoder makes upfront before reading the
+/// children, so corrupt child counts cannot trigger huge upfront allocations.
+const MAX_INITIAL_CHILD_CAPACITY: usize = 1024;
+
 const HIDDEN: u8 = 1 << 0;
 const CHECKED: u8 = 1 << 1;
 const UNCHECKED: u8 = 1 << 2;
@@ -36,25 +44,51 @@ const HAS_URL: u8 = 1 << 4;
 const HAS_HEADING_LEVEL: u8 = 1 << 5;
 const KNOWN_FLAGS: u8 = HIDDEN | CHECKED | UNCHECKED | HAS_TEXT | HAS_URL | HAS_HEADING_LEVEL;
 
-/// The codes are part of the stored form, so a role keeps its code forever.
-const ROLES: [(Role, u8); 16] = [
-    (Role::Container, 0),
-    (Role::Window, 1),
-    (Role::Document, 2),
-    (Role::Heading, 3),
-    (Role::Paragraph, 4),
-    (Role::ListItem, 5),
-    (Role::Cell, 6),
-    (Role::Label, 7),
-    (Role::InlineText, 8),
-    (Role::Link, 9),
-    (Role::Editable, 10),
-    (Role::Secret, 11),
-    (Role::Controls, 12),
-    (Role::Row, 13),
-    (Role::ColumnHeader, 14),
-    (Role::Terminal, 15),
-];
+/// Returns the stored wire code for `role`. The codes are part of the stored form, so a role
+/// keeps its code forever.
+const fn role_code(role: Role) -> u8 {
+    match role {
+        Role::Container => 0,
+        Role::Window => 1,
+        Role::Document => 2,
+        Role::Heading => 3,
+        Role::Paragraph => 4,
+        Role::ListItem => 5,
+        Role::Cell => 6,
+        Role::Label => 7,
+        Role::InlineText => 8,
+        Role::Link => 9,
+        Role::Editable => 10,
+        Role::Secret => 11,
+        Role::Controls => 12,
+        Role::Row => 13,
+        Role::ColumnHeader => 14,
+        Role::Terminal => 15,
+    }
+}
+
+/// Decodes a wire role code into its [`Role`].
+const fn decode_role(code: u8) -> Result<Role, DecodeError> {
+    match code {
+        0 => Ok(Role::Container),
+        1 => Ok(Role::Window),
+        2 => Ok(Role::Document),
+        3 => Ok(Role::Heading),
+        4 => Ok(Role::Paragraph),
+        5 => Ok(Role::ListItem),
+        6 => Ok(Role::Cell),
+        7 => Ok(Role::Label),
+        8 => Ok(Role::InlineText),
+        9 => Ok(Role::Link),
+        10 => Ok(Role::Editable),
+        11 => Ok(Role::Secret),
+        12 => Ok(Role::Controls),
+        13 => Ok(Role::Row),
+        14 => Ok(Role::ColumnHeader),
+        15 => Ok(Role::Terminal),
+        other => Err(DecodeError::UnknownRole(other)),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DecodeError {
@@ -153,8 +187,9 @@ pub fn encode(root: &Node) -> Vec<u8> {
     encode_with_capacity(root, length.0)
 }
 
-/// Encodes the tree under `root` into a buffer that starts with room for `capacity` bytes. A
-/// caller that knows the length of the encoded tree avoids a walk of the tree that counts the
+/// Encodes the tree under `root` into a buffer that starts with room for `capacity` bytes.
+///
+/// A caller that knows the length of the encoded tree avoids a walk of the tree that counts the
 /// length.
 #[must_use]
 pub fn encode_with_capacity(root: &Node, capacity: usize) -> Vec<u8> {
@@ -191,9 +226,7 @@ fn encode_node(node: &Node, out: &mut impl Sink) {
 
 /// Encodes `node` up to its number of children.
 fn encode_element(node: &Node, out: &mut impl Sink) {
-    let code = ROLES.iter().find(|(role, _)| *role == node.role).map(|&(_, code)| code);
-    // A role that was added without a code is written as a container, which loses the role
-    // and keeps the tree. The test below fails when a role has no code.
+    let code = role_code(node.role);
     let mut flags = match node.mark {
         Mark::None => 0,
         Mark::Checked => CHECKED,
@@ -211,7 +244,7 @@ fn encode_element(node: &Node, out: &mut impl Sink) {
     if node.heading_level.is_some() {
         flags |= HAS_HEADING_LEVEL;
     }
-    out.put(&[code.unwrap_or(0), flags]);
+    out.put(&[code, flags]);
     if let Some(level) = node.heading_level {
         out.put(&[level]);
     }
@@ -294,14 +327,9 @@ impl Reader<'_> {
         if depth > MAX_DEPTH {
             return Err(DecodeError::TooDeep);
         }
-        let code = self.byte()?;
-        let role = ROLES
-            .iter()
-            .find(|(_, known)| *known == code)
-            .map(|&(role, _)| role)
-            .ok_or(DecodeError::UnknownRole(code))?;
+        let role = decode_role(self.byte()?)?;
         let flags = self.byte()?;
-        if flags & !KNOWN_FLAGS != 0 {
+        if flags & !KNOWN_FLAGS != 0 || (flags & (CHECKED | UNCHECKED) == (CHECKED | UNCHECKED)) {
             return Err(DecodeError::UnknownFlags(flags));
         }
         let heading_level = if flags & HAS_HEADING_LEVEL == 0 {
@@ -343,12 +371,10 @@ impl Reader<'_> {
             children: Vec::new(),
         };
         let children = self.number()?;
-        // Every child takes at least four bytes, so a count beyond the data is a lie that
-        // must not reserve memory.
-        if children > self.rest.len() {
+        if children > self.rest.len() / MIN_ELEMENT_BYTES {
             return Err(DecodeError::Truncated);
         }
-        node.children.reserve_exact(children);
+        node.children.reserve(children.min(MAX_INITIAL_CHILD_CAPACITY));
         for _ in 0..children {
             node.children.push(self.node(depth + 1)?);
         }
@@ -358,6 +384,7 @@ impl Reader<'_> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use rstest::{fixture, rstest};
 
     use super::*;
@@ -484,31 +511,12 @@ mod tests {
     }
 
     #[rstest]
-    fn every_role_has_a_code_of_its_own() {
-        // The match fails to compile when a role is added, which is the reminder to give the
-        // new role a code.
-        let all = ROLES.map(|(role, _)| match role {
-            Role::Container
-            | Role::Window
-            | Role::Document
-            | Role::Heading
-            | Role::Paragraph
-            | Role::ListItem
-            | Role::Cell
-            | Role::Label
-            | Role::InlineText
-            | Role::Link
-            | Role::Editable
-            | Role::Secret
-            | Role::Controls
-            | Role::Row
-            | Role::ColumnHeader
-            | Role::Terminal => role,
-        });
-        for (index, (role, code)) in ROLES.into_iter().enumerate() {
-            assert_eq!(usize::from(code), index, "{role:?}");
-            assert_eq!(all.iter().filter(|other| **other == role).count(), 1, "{role:?}");
+    fn every_role_round_trips_through_a_distinct_code() {
+        for code in 0u8..=15 {
+            let role = decode_role(code).expect("code is defined");
+            assert_eq!(role_code(role), code, "{role:?}");
         }
+        assert_eq!(decode_role(16), Err(DecodeError::UnknownRole(16)));
     }
 
     #[rstest]
@@ -516,10 +524,18 @@ mod tests {
     #[case::newer_version(&[2, 0, 0, 0, 0, 0], DecodeError::UnknownVersion(2))]
     #[case::unknown_role(&[VERSION, 200, 0, 0, 0, 0], DecodeError::UnknownRole(200))]
     #[case::unknown_flag(&[VERSION, 0, 0x80, 0, 0, 0], DecodeError::UnknownFlags(0x80))]
+    #[case::conflicting_marks(
+        &[VERSION, 0, CHECKED | UNCHECKED, 0, 0, 0],
+        DecodeError::UnknownFlags(CHECKED | UNCHECKED)
+    )]
     #[case::cut_short(&[VERSION, 0, 0, 0], DecodeError::Truncated)]
     #[case::string_past_the_end(&[VERSION, 0, 0, 9, b'a'], DecodeError::Truncated)]
     #[case::not_utf8(&[VERSION, 0, 0, 1, 0xff, 0, 0], DecodeError::InvalidText)]
     #[case::children_past_the_end(&[VERSION, 0, 0, 0, 0, 7], DecodeError::Truncated)]
+    #[case::children_exceed_min_element_bytes(
+        &[VERSION, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        DecodeError::Truncated
+    )]
     #[case::left_over(&[VERSION, 0, 0, 0, 0, 0, 0], DecodeError::TrailingBytes)]
     #[case::endless_number(&[VERSION, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], DecodeError::Overflow)]
     fn bad_data_is_rejected(#[case] bytes: &[u8], #[case] error: DecodeError) {
@@ -533,5 +549,58 @@ mod tests {
             bytes.extend([0, 0, 0, 0, 1]);
         }
         assert_eq!(decode(&bytes), Err(DecodeError::TooDeep));
+    }
+
+    fn arb_role() -> impl Strategy<Value = Role> {
+        (0u8..=15).prop_map(|code| decode_role(code).unwrap())
+    }
+
+    fn arb_leaf() -> impl Strategy<Value = Node> {
+        (
+            arb_role(),
+            ".{0,12}",
+            prop::option::of(".{0,16}"),
+            prop_oneof![Just(Visibility::Showing), Just(Visibility::Hidden)],
+            ".{0,12}",
+            prop::option::of(".{0,24}"),
+            prop::option::of(any::<u8>()),
+            prop_oneof![Just(Mark::None), Just(Mark::Checked), Just(Mark::Unchecked)],
+        )
+            .prop_map(
+                |(role, native_role, url, visibility, name, text, heading_level, mark)| Node {
+                    role,
+                    native_role: native_role.into(),
+                    url,
+                    visibility,
+                    name,
+                    text,
+                    heading_level,
+                    mark,
+                    ..Node::default()
+                },
+            )
+    }
+
+    fn arb_tree() -> impl Strategy<Value = Node> {
+        arb_leaf().prop_recursive(4, 40, 4, |inner| {
+            (arb_leaf(), prop::collection::vec(inner, 0..4))
+                .prop_map(|(node, children)| Node { children, ..node })
+        })
+    }
+
+    proptest! {
+        #[rstest]
+        fn arbitrary_trees_round_trip_and_match_hash(root in arb_tree()) {
+            let bytes = encode(&root);
+            prop_assert_eq!(decode(&bytes), Ok(root.clone()));
+            prop_assert_eq!(hash(&root), blake3::hash(&bytes));
+        }
+
+        #[rstest]
+        fn arbitrary_bytes_never_panic_on_decode(bytes in prop::collection::vec(any::<u8>(), 0..256)) {
+            if let Ok(node) = decode(&bytes) {
+                prop_assert_eq!(decode(&encode(&node)), Ok(node));
+            }
+        }
     }
 }

@@ -1,9 +1,10 @@
 //! Takes URL parameters, one-time codes, and credentials out of what capture hands out.
 
 use std::borrow::Cow;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::time::Instant;
+use atuin_common::secrets::REDACTED;
+use atuin_common::string::StrExt as _;
 use tracing::debug;
 
 use super::record::{Content, ContentHash, EncodedTree, SnapshotContent};
@@ -11,14 +12,32 @@ use crate::backend::{Completeness, Node, ReadStats, Role};
 use crate::encoding::{self, MAX_DEPTH, element_len};
 use crate::scrub::{scrub_one_time_codes, scrub_text_urls, scrub_title, scrub_url};
 
+/// The total time that redacting one title, URL, notification, or element tree may take.
+///
+/// When this budget runs out, the text that was being redacted and every remaining non-empty text
+/// in the same tree or record are replaced with [`REDACTED`], because keeping unchecked text is
+/// worse than losing it.
+pub const REDACTION_BUDGET: Duration = Duration::from_secs(2);
+
+/// The outcome of redacting one piece of text before a deadline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Redacted {
+    /// The text didn't hold any credentials.
+    Unchanged,
+    /// The text held credentials that were replaced.
+    Replaced(String),
+    /// Redaction ran past its deadline, so the caller must replace the text with [`REDACTED`].
+    TimedOut,
+}
+
 /// Takes credentials out of captured text before the text leaves capture.
 ///
 /// Capture applies the redactor to the name and the text of every element, to URLs, and to
 /// window titles. The patterns come from the caller, because Atuin already maintains them and
 /// Atuin's redactor fits this trait.
 pub trait Redact: Send + Sync {
-    /// Returns `text` with every credential replaced, borrowed when there was none.
-    fn redact<'a>(&self, text: &'a str) -> Cow<'a, str>;
+    /// Redacts credentials in `text` before `deadline`.
+    fn redact_before(&self, text: &str, deadline: Instant) -> Redacted;
 }
 
 /// Cleans titles, trees, and notifications.
@@ -44,6 +63,39 @@ enum Fit {
     TooDeep,
     /// The elements after the point where the tree ran out of room are dropped.
     OutOfRoom,
+}
+
+/// Result of fitting one node and its descendants into the remaining byte budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FitOutcome {
+    /// The node and every descendant fit within the budget.
+    Whole,
+    /// The node fits after trimming its own text or truncating its children.
+    Trimmed,
+    /// Even empty of text and children, the node exceeds the remaining budget and its parent must
+    /// drop it.
+    Drop,
+}
+
+/// Tracks the shared redaction deadline for one title, URL, notification, or tree scrub.
+struct Pass {
+    deadline: Instant,
+    timed_out: bool,
+}
+
+impl Pass {
+    fn start() -> Self {
+        Self {
+            deadline: Instant::now() + REDACTION_BUDGET,
+            timed_out: false,
+        }
+    }
+}
+
+/// A cleaned notification title and body produced under one shared redaction deadline.
+pub struct CleanedNotification {
+    pub title: String,
+    pub content: Content,
 }
 
 /// A tree that a read found, within [`MAX_DEPTH`], with what the read cost.
@@ -144,9 +196,8 @@ impl Scrubber {
 
     /// Removes URL parameters, credentials, and one-time codes from a title.
     pub fn title(&self, title: String) -> String {
-        let mut title = scrub_title(title);
-        self.clean_text(&mut title);
-        title
+        let mut pass = Pass::start();
+        self.clean_title(title, &mut pass)
     }
 
     /// Removes URL parameters, credentials, and one-time codes from the name of an
@@ -156,17 +207,23 @@ impl Scrubber {
     /// name can carry any text.
     pub fn app_name(&self, name: String) -> String {
         let mut name = self.title(name);
-        if let Some((end, _)) = name.char_indices().nth(MAX_APP_NAME_CHARS) {
-            name.truncate(end);
-        }
+        let kept = name.truncate_chars(MAX_APP_NAME_CHARS).len();
+        name.truncate(kept);
         name
     }
 
     /// Reduces `url` to its scheme, host, and path, and takes credentials out of what remains.
     pub fn url(&self, url: String) -> String {
-        let mut url = scrub_url(url);
-        self.redact(&mut url);
-        url
+        let mut pass = Pass::start();
+        self.clean_url(url, &mut pass)
+    }
+
+    /// Cleans a notification's title and body under one shared redaction deadline.
+    pub fn clean_notification(&self, title: String, body: Found) -> CleanedNotification {
+        let mut pass = Pass::start();
+        let title = self.clean_title(title, &mut pass);
+        let content = self.clean_with(body, &mut pass).into_content();
+        CleanedNotification { title, content }
     }
 
     /// Cleans the tree that a read found, and encodes it.
@@ -208,17 +265,14 @@ impl Scrubber {
         }
     }
 
-    /// Takes the parameters of the URLs that `text` mentions, credentials, and one-time codes
-    /// out of `text`.
-    fn clean_text(&self, text: &mut String) {
-        *text = scrub_text_urls(std::mem::take(text));
-        self.redact(text);
-        *text = scrub_one_time_codes(std::mem::take(text));
-    }
-
     /// Cleans the tree that a read found, and then cuts the clean tree to its bytes, so that a
     /// cut never leaves part of a credential that redaction would have replaced whole.
     pub fn clean(&self, found: Found) -> Cleaned {
+        let mut pass = Pass::start();
+        self.clean_with(found, &mut pass)
+    }
+
+    fn clean_with(&self, found: Found, pass: &mut Pass) -> Cleaned {
         let Found {
             mut root,
             read_time,
@@ -226,45 +280,116 @@ impl Scrubber {
             max_bytes,
         } = found;
         let started = Instant::now();
-        self.clean_node(&mut root);
+        self.clean_node(&mut root, pass);
         if self.redactor.is_some() {
-            debug!(elapsed = ?started.elapsed(), "redacted the content");
+            debug!(
+                elapsed = ?started.elapsed(),
+                timed_out = pass.timed_out,
+                "redacted the content"
+            );
         }
         let mut room = max_bytes.saturating_sub(encoding::HEADER_LEN);
-        let fit = fit(&mut root, &mut room);
+        let fit = match fit_node(&mut root, &mut room) {
+            FitOutcome::Whole => Fit::Whole,
+            FitOutcome::Trimmed => Fit::OutOfRoom,
+            FitOutcome::Drop => {
+                root.native_role = Cow::Borrowed("");
+                room = room.saturating_sub(element_len(&root));
+                Fit::OutOfRoom
+            }
+        };
         if fit != Fit::Whole {
             debug!(max_bytes, "the tree encodes too large, and is cut");
             count_as_truncated(&mut read);
         }
+        let encoded_len = if fit == Fit::OutOfRoom {
+            (max_bytes - room).max(encoding::HEADER_LEN + element_len(&root))
+        } else {
+            max_bytes - room
+        };
         Cleaned {
             root,
             read_time,
             read,
-            encoded_len: max_bytes - room,
+            encoded_len,
             fit,
         }
     }
 
-    /// Redacts `text` in place, and leaves a text without credentials untouched.
-    fn redact(&self, text: &mut String) {
+    fn clean_title(&self, mut title: String, pass: &mut Pass) -> String {
+        if title.is_empty() {
+            return title;
+        }
+        if pass.timed_out {
+            REDACTED.clone_into(&mut title);
+            return title;
+        }
+        let mut title = scrub_title(title);
+        self.clean_text(&mut title, pass);
+        title
+    }
+
+    fn clean_url(&self, mut url: String, pass: &mut Pass) -> String {
+        if url.is_empty() {
+            return url;
+        }
+        if pass.timed_out {
+            REDACTED.clone_into(&mut url);
+            return url;
+        }
+        let mut url = scrub_url(url);
+        self.redact(&mut url, pass);
+        url
+    }
+
+    /// Takes the parameters of the URLs that `text` mentions, credentials, and one-time codes
+    /// out of `text`.
+    fn clean_text(&self, text: &mut String, pass: &mut Pass) {
         if text.is_empty() {
             return;
         }
-        if let Some(redactor) = &self.redactor
-            && let Cow::Owned(redacted) = redactor.redact(text)
-        {
-            *text = redacted;
+        if pass.timed_out {
+            REDACTED.clone_into(text);
+            return;
+        }
+        *text = scrub_text_urls(std::mem::take(text));
+        self.redact(text, pass);
+        if !pass.timed_out {
+            *text = scrub_one_time_codes(std::mem::take(text));
+        }
+    }
+
+    /// Redacts `text` in place under `pass`, replacing `text` with [`REDACTED`] if redaction times
+    /// out.
+    fn redact(&self, text: &mut String, pass: &mut Pass) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(redactor) = &self.redactor else {
+            return;
+        };
+        if pass.timed_out {
+            REDACTED.clone_into(text);
+            return;
+        }
+        match redactor.redact_before(text, pass.deadline) {
+            Redacted::Unchanged => {}
+            Redacted::Replaced(redacted) => *text = redacted,
+            Redacted::TimedOut => {
+                pass.timed_out = true;
+                REDACTED.clone_into(text);
+            }
         }
     }
 
     /// Takes URL parameters, credentials, and one-time codes out of `node` and the elements
     /// under it.
-    fn clean_node(&self, node: &mut Node) {
-        // Readers leave the content of a terminal unread, and capture keeps only the element,
-        // regardless of what a reader handed over.
-        if node.role == Role::Terminal {
+    fn clean_node(&self, node: &mut Node, pass: &mut Pass) {
+        // Readers leave the content of terminals and secret fields unread, and capture keeps
+        // only the bare element regardless of what a reader handed over.
+        if matches!(node.role, Role::Terminal | Role::Secret) {
             *node = Node {
-                role: Role::Terminal,
+                role: node.role,
                 native_role: std::mem::take(&mut node.native_role),
                 visibility: node.visibility,
                 ..Node::default()
@@ -272,18 +397,26 @@ impl Scrubber {
             return;
         }
         if let Some(url) = node.url.take() {
-            node.url = Some(self.url(url));
+            node.url = Some(self.clean_url(url, pass));
         }
         // A window or a document is named after its title, which can carry URL parameters.
-        if matches!(node.role, Role::Window | Role::Document) {
+        if !pass.timed_out
+            && matches!(node.role, Role::Window | Role::Document)
+            && !node.name.is_empty()
+        {
             node.name = scrub_title(std::mem::take(&mut node.name));
         }
-        let texts = std::iter::once(&mut node.name).chain(node.text.as_mut());
-        for text in texts {
-            self.clean_text(text);
+        let same_text = !node.name.is_empty() && node.text.as_deref() == Some(node.name.as_str());
+        self.clean_text(&mut node.name, pass);
+        if same_text {
+            if let Some(text) = node.text.as_mut() {
+                text.clone_from(&node.name);
+            }
+        } else if let Some(text) = node.text.as_mut() {
+            self.clean_text(text, pass);
         }
         for child in &mut node.children {
-            self.clean_node(child);
+            self.clean_node(child, pass);
         }
     }
 }
@@ -310,9 +443,11 @@ fn cut_deep(node: &mut Node, depth: usize) -> Fit {
 /// Drops the elements under `node` that don't fit in `room`, and takes the bytes of the elements
 /// that stay from `room`. `room` holds the bytes that remain of the encoded tree.
 ///
-/// Once the room runs out, the element that doesn't fit loses its children and the end of its
-/// texts, and the elements after it in reading order are dropped.
-fn fit(node: &mut Node, room: &mut usize) -> Fit {
+/// Once `room` runs out, the element that doesn't fit loses its children and the end of its
+/// texts. When the element's fixed overhead still exceeds `room`, `fit_node` returns
+/// [`FitOutcome::Drop`] so the parent drops that child completely and the encoded tree stays
+/// within the byte budget.
+fn fit_node(node: &mut Node, room: &mut usize) -> FitOutcome {
     let own = element_len(node);
     if own > *room {
         node.children.clear();
@@ -322,17 +457,28 @@ fn fit(node: &mut Node, room: &mut usize) -> Fit {
         {
             over = over.saturating_sub(cut_end(text, over));
         }
-        *room = room.saturating_sub(element_len(node));
-        return Fit::OutOfRoom;
+        let trimmed = element_len(node);
+        if trimmed > *room {
+            return FitOutcome::Drop;
+        }
+        *room -= trimmed;
+        return FitOutcome::Trimmed;
     }
     *room -= own;
     for i in 0..node.children.len() {
-        if self::fit(&mut node.children[i], room) == Fit::OutOfRoom {
-            node.children.truncate(i + 1);
-            return Fit::OutOfRoom;
+        match fit_node(&mut node.children[i], room) {
+            FitOutcome::Whole => {}
+            FitOutcome::Trimmed => {
+                node.children.truncate(i + 1);
+                return FitOutcome::Trimmed;
+            }
+            FitOutcome::Drop => {
+                node.children.truncate(i);
+                return FitOutcome::Trimmed;
+            }
         }
     }
-    Fit::Whole
+    FitOutcome::Whole
 }
 
 /// Cuts up to `bytes` bytes off the end of `text`, at a character boundary. Returns how many
@@ -351,17 +497,49 @@ mod tests {
     use rstest::{fixture, rstest};
 
     use super::*;
+    use crate::backend::Visibility;
     use crate::encoding;
 
     /// Replaces every `hunter2`, the way a real redactor replaces a credential.
     struct Stars;
 
     impl Redact for Stars {
-        fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        fn redact_before(&self, text: &str, _: Instant) -> Redacted {
             if text.contains("hunter2") {
-                Cow::Owned(text.replace("hunter2", "****"))
+                Redacted::Replaced(text.replace("hunter2", REDACTED))
             } else {
-                Cow::Borrowed(text)
+                Redacted::Unchanged
+            }
+        }
+    }
+
+    /// Times out after `succeed_calls` calls and counts how many times it was invoked.
+    #[derive(Clone)]
+    struct TimingOut {
+        succeed_calls: usize,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl TimingOut {
+        fn after(succeed_calls: usize) -> Self {
+            Self {
+                succeed_calls,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Redact for TimingOut {
+        fn redact_before(&self, text: &str, _: Instant) -> Redacted {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call < self.succeed_calls {
+                Stars.redact_before(text, Instant::now())
+            } else {
+                Redacted::TimedOut
             }
         }
     }
@@ -473,6 +651,80 @@ mod tests {
         assert!(encoded <= max_bytes, "{encoded} bytes of {whole}");
         assert!(encoded > max_bytes / 2, "{encoded} bytes of {whole}");
         assert!(encoded <= bound, "{encoded} bytes, {bound} expected at most");
+        assert_eq!(content.read.completeness, Completeness::Truncated);
+        assert!(content.tree.decode().is_ok());
+    }
+
+    #[rstest]
+    #[case::zero_bytes_left(0)]
+    #[case::one_byte_left(1)]
+    #[case::four_bytes_left(4)]
+    #[case::five_bytes_left(5)]
+    #[case::native_role_exceeds_room(10)]
+    fn over_budget_child_is_dropped_without_exceeding_max_bytes(
+        scrubber: Scrubber,
+        #[case] extra_room: usize,
+    ) {
+        let first_child = Node {
+            role: Role::Paragraph,
+            text: Some("first".to_owned()),
+            ..Node::default()
+        };
+        let second_child = Node {
+            role: Role::Paragraph,
+            native_role: "paragraph-with-long-native-role".into(),
+            text: Some("second".to_owned()),
+            ..Node::default()
+        };
+        let root = Node {
+            role: Role::Window,
+            children: vec![first_child.clone(), second_child],
+            ..Node::default()
+        };
+        let one_child_len = encoding::encode(&Node {
+            role: Role::Window,
+            children: vec![first_child],
+            ..Node::default()
+        })
+        .len();
+        let max_bytes = one_child_len + extra_room;
+        let found = Found::within(root, Duration::ZERO, stats(Completeness::Complete), max_bytes);
+        let cleaned = scrubber.clean(found);
+        let bound = cleaned.encoded_len;
+        assert_eq!(cleaned.root.children.len(), 1);
+        let content = cleaned.into_content();
+        let encoded = content.tree.bytes().len();
+        assert!(encoded <= max_bytes, "{encoded} > {max_bytes}");
+        assert!(encoded <= bound, "{encoded} > {bound}");
+        assert_eq!(content.read.completeness, Completeness::Truncated);
+    }
+
+    #[rstest]
+    #[case::tiny_budget(2)]
+    #[case::smaller_than_root_native_role(10)]
+    fn root_exceeding_max_bytes_clears_native_role_and_stays_within_encoded_len(
+        scrubber: Scrubber,
+        #[case] max_bytes: usize,
+    ) {
+        let root = Node {
+            role: Role::Window,
+            native_role: "application-window-with-long-native-role".into(),
+            name: "Title".to_owned(),
+            text: Some("Body".to_owned()),
+            children: vec![Node {
+                role: Role::Paragraph,
+                text: Some("Child".to_owned()),
+                ..Node::default()
+            }],
+            ..Node::default()
+        };
+        let found = Found::within(root, Duration::ZERO, stats(Completeness::Complete), max_bytes);
+        let cleaned = scrubber.clean(found);
+        let bound = cleaned.encoded_len;
+        assert!(cleaned.root.native_role.is_empty());
+        assert!(cleaned.root.children.is_empty());
+        let content = cleaned.into_content();
+        assert!(content.tree.bytes().len() <= bound);
         assert_eq!(content.read.completeness, Completeness::Truncated);
         assert!(content.tree.decode().is_ok());
     }
@@ -648,6 +900,39 @@ mod tests {
     }
 
     #[rstest]
+    #[case::terminal(Role::Terminal)]
+    #[case::secret(Role::Secret)]
+    fn terminals_and_secrets_are_stripped(scrubber: Scrubber, #[case] role: Role) {
+        let root = Node {
+            role: Role::Window,
+            children: vec![Node {
+                role,
+                native_role: "password text".into(),
+                visibility: Visibility::Hidden,
+                name: "Password".to_owned(),
+                text: Some("super-secret".to_owned()),
+                url: Some("https://secret.example/".to_owned()),
+                children: vec![Node {
+                    role: Role::InlineText,
+                    text: Some("nested".to_owned()),
+                    ..Node::default()
+                }],
+                ..Node::default()
+            }],
+            ..Node::default()
+        };
+        let cleaned = scrubber.clean(found(root, stats(Completeness::Complete)));
+        let stripped = &cleaned.root.children[0];
+        assert_eq!(stripped.role, role);
+        assert_eq!(stripped.native_role, "password text");
+        assert_eq!(stripped.visibility, Visibility::Hidden);
+        assert!(stripped.name.is_empty());
+        assert_eq!(stripped.text, None);
+        assert_eq!(stripped.url, None);
+        assert!(stripped.children.is_empty());
+    }
+
+    #[rstest]
     #[case::plain("Firefox", "Firefox")]
     #[case::credential("deploy token hunter2", "deploy token ****")]
     #[case::code("Your code is 482913", "Your code is [one-time code]")]
@@ -666,6 +951,65 @@ mod tests {
         assert_eq!(scrubber.title(title), "Code [one-time code] for a password ****");
     }
 
+    #[rstest]
+    fn timed_out_redaction_fails_closed_for_titles_urls_and_trees() {
+        let redactor = TimingOut::after(0);
+        let mut scrubber = Scrubber::default();
+        scrubber.set_redactor(redactor);
+
+        assert_eq!(scrubber.title("Secret title".to_owned()), REDACTED);
+        assert_eq!(scrubber.url("https://example.com/secret".to_owned()), REDACTED);
+        assert_eq!(scrubber.title(String::new()), "");
+        assert_eq!(scrubber.url(String::new()), "");
+
+        // Timeout mid-tree replaces the failing node and every remaining non-empty text in the
+        // tree without calling the redactor again.
+        let mid_tree = TimingOut::after(1);
+        let mut tree_scrubber = Scrubber::default();
+        tree_scrubber.set_redactor(mid_tree.clone());
+        let root = Node {
+            role: Role::Document,
+            url: Some("https://ok.example/path".to_owned()),
+            name: "Second text triggers timeout".to_owned(),
+            children: vec![
+                Node {
+                    role: Role::Paragraph,
+                    text: Some("Third text must fail closed without invoking redactor".to_owned()),
+                    ..Node::default()
+                },
+                Node {
+                    role: Role::Paragraph,
+                    text: Some(String::new()),
+                    ..Node::default()
+                },
+            ],
+            ..Node::default()
+        };
+        let cleaned = tree_scrubber.clean(found(root, stats(Completeness::Complete)));
+        assert_eq!(cleaned.root.url.as_deref(), Some("https://ok.example/path"));
+        assert_eq!(cleaned.root.name, REDACTED);
+        assert_eq!(cleaned.root.children[0].text.as_deref(), Some(REDACTED));
+        assert_eq!(cleaned.root.children[1].text.as_deref(), Some(""));
+        assert_eq!(mid_tree.calls(), 2);
+
+        // A notification shares one deadline across its title and body.
+        let notif_redactor = TimingOut::after(0);
+        let mut notif_scrubber = Scrubber::default();
+        notif_scrubber.set_redactor(notif_redactor.clone());
+        let body = Node {
+            role: Role::Paragraph,
+            text: Some("secret body".to_owned()),
+            ..Node::default()
+        };
+        let cleaned = notif_scrubber.clean_notification(
+            "secret title".to_owned(),
+            found(body, stats(Completeness::Complete)),
+        );
+        assert_eq!(cleaned.title, REDACTED);
+        assert_eq!(cleaned.content.tree.decode().unwrap().text.as_deref(), Some(REDACTED));
+        assert_eq!(notif_redactor.calls(), 1);
+    }
+
     /// Counts the texts that it is asked to redact.
     #[derive(Clone, Default)]
     struct Counting(Arc<AtomicUsize>);
@@ -677,9 +1021,9 @@ mod tests {
     }
 
     impl Redact for Counting {
-        fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        fn redact_before(&self, text: &str, deadline: Instant) -> Redacted {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Stars.redact(text)
+            Stars.redact_before(text, deadline)
         }
     }
 
@@ -695,6 +1039,23 @@ mod tests {
             }],
             ..Node::default()
         }
+    }
+
+    #[rstest]
+    fn identical_name_and_text_are_scrubbed_once() {
+        let counting = Counting::default();
+        let mut scrubber = Scrubber::default();
+        scrubber.set_redactor(counting.clone());
+        let root = Node {
+            role: Role::Label,
+            name: "Password hunter2".to_owned(),
+            text: Some("Password hunter2".to_owned()),
+            ..Node::default()
+        };
+        let cleaned = scrubber.clean(found(root, stats(Completeness::Complete)));
+        assert_eq!(cleaned.root.name, "Password ****");
+        assert_eq!(cleaned.root.text.as_deref(), Some("Password ****"));
+        assert_eq!(counting.calls(), 1);
     }
 
     #[rstest]

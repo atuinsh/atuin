@@ -10,6 +10,8 @@ mod access;
 mod apps;
 mod caller;
 mod doctor;
+#[cfg(unix)]
+mod record_fd;
 mod redact;
 mod serve;
 mod session;
@@ -62,14 +64,23 @@ enum Command {
 
 #[derive(Subcommand)]
 enum AccessAction {
-    /// Print nothing, and exit with a status that tells whether the permission is granted.
+    /// Exit quietly with a status that tells whether the permission is granted.
     Check,
     /// Ask the user for the permission, and exit once the user grants it.
     Request {
-        /// Also exit once stdin closes, which happens when the program that holds the other end
-        /// of stdin exits, regardless of how it exits.
+        /// Also exit once stdin closes. Stdin closes whenever the program on the other end exits.
         #[arg(long, hide = true)]
         until_stdin_closes: bool,
+    },
+}
+
+/// A parsed command together with any file descriptors claimed before starting the runtime.
+enum Action {
+    Capture,
+    Apps(apps::Output),
+    Access(AccessAction),
+    Doctor {
+        outline: Option<String>,
     },
 }
 
@@ -79,6 +90,14 @@ fn main() -> eyre::Result<ExitCode> {
         return Ok(exit);
     }
     let cli = Cli::parse();
+    // Inspect any inherited record descriptor before `Desktop::take_responsibility` without
+    // setting `FD_CLOEXEC`, so macOS's disclaimed child inherits the descriptor and an unopened
+    // descriptor can never be confused with the `kqueue` descriptor that `take_responsibility`
+    // opens.
+    let pending_apps_output = match &cli.command {
+        Command::Apps => Some(inspect_apps_output()?),
+        Command::Capture | Command::Access { .. } | Command::Doctor { .. } => None,
+    };
     // The accessibility permission must attach to the helper instead of the program that
     // started it. On macOS, `take_responsibility` runs the rest of the helper in a new process.
     let responsibility = Desktop::take_responsibility();
@@ -91,9 +110,19 @@ fn main() -> eyre::Result<ExitCode> {
     if let Err(error) = responsibility {
         warn!(%error, "the helper can't take responsibility for its permission");
     }
+    // Claim any inherited record descriptor before starting the main-thread event loop or the
+    // Tokio runtime, so that reactor descriptors can never collide with its file descriptor number.
+    let action = match cli.command {
+        Command::Capture => Action::Capture,
+        Command::Apps => Action::Apps(claim_apps_output(
+            pending_apps_output.expect("checked for Command::Apps above"),
+        )?),
+        Command::Access { action } => Action::Access(action),
+        Command::Doctor { outline } => Action::Doctor { outline },
+    };
     Desktop::serve_main_thread(|| {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let status = runtime.block_on(run(cli));
+        let status = runtime.block_on(run(action));
         // The read of stdin can block a thread of the runtime until the daemon closes stdin,
         // and the daemon may wait for this process to exit first.
         runtime.shutdown_background();
@@ -101,15 +130,15 @@ fn main() -> eyre::Result<ExitCode> {
     })
 }
 
-async fn run(cli: Cli) -> eyre::Result<ExitCode> {
-    match cli.command {
-        Command::Capture => capture().await,
-        Command::Apps => {
-            apps::run(&command_name(), apps_output()?).await?;
+async fn run(action: Action) -> eyre::Result<ExitCode> {
+    match action {
+        Action::Capture => capture().await,
+        Action::Apps(output) => {
+            apps::run(&command_name(), output).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Access { action } => Ok(access::run(action).await),
-        Command::Doctor { outline } => {
+        Action::Access(action) => Ok(access::run(action).await),
+        Action::Doctor { outline } => {
             doctor::run(outline.as_deref(), &command_name()).await?;
             Ok(ExitCode::SUCCESS)
         }
@@ -124,66 +153,98 @@ fn command_name() -> String {
         .unwrap_or_else(program_name)
 }
 
-/// Where `apps` puts the applications to capture: the file descriptor that Atuin names in
-/// [`APPS_RECORD_FD_VARIABLE`], or else the terminal.
-///
-/// The helper takes ownership of the descriptor, and marks it close-on-exec so that only the
-/// helper holds it. Atuin reads until every copy of the descriptor is closed, so a child of the
-/// helper that kept a copy would keep Atuin waiting.
+/// Where `apps` will write the applications to capture, validated before
+/// [`Desktop::take_responsibility`] runs.
 #[cfg(unix)]
-fn apps_output() -> eyre::Result<apps::Output> {
-    use std::os::fd::{BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+enum PendingAppsOutput {
+    Terminal,
+    Inherited(std::os::fd::RawFd),
+}
 
+/// Validates any descriptor named in [`APPS_RECORD_FD_VARIABLE`] without setting `FD_CLOEXEC`.
+///
+/// Running this check before [`Desktop::take_responsibility`] keeps the descriptor inheritable
+/// across macOS's disclaimed respawn and ensures that an unopened descriptor number can never
+/// alias a descriptor opened by `take_responsibility`.
+#[cfg(unix)]
+fn inspect_apps_output() -> eyre::Result<PendingAppsOutput> {
     let Some(fd) = atuin_common::env::var_os(APPS_RECORD_FD_VARIABLE) else {
-        return Ok(apps::Output::Terminal);
+        return Ok(PendingAppsOutput::Terminal);
     };
-    let fd: RawFd = fd.to_str().and_then(|fd| fd.parse().ok()).ok_or_else(|| {
-        eyre::eyre!("{APPS_RECORD_FD_VARIABLE} must name a file descriptor, but it is {fd:?}")
-    })?;
-    // SAFETY: Atuin opens the descriptor for this process, and nothing else in this process
-    // uses it. A descriptor that isn't open makes the call fail with EBADF.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    rustix::io::fcntl_setfd(borrowed, rustix::io::FdFlags::CLOEXEC)
-        .wrap_err_with(|| format!("{APPS_RECORD_FD_VARIABLE} names {fd}, which isn't open"))?;
-    // SAFETY: the descriptor is open, as the call above showed, and only this value owns it.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    Ok(apps::Output::Record(owned.into()))
+    record_fd::inspect(&fd).map(PendingAppsOutput::Inherited)
+}
+
+/// Claims the validated record descriptor after [`Desktop::take_responsibility`] returns.
+///
+/// The helper marks the descriptor close-on-exec so that only the helper holds it. Atuin reads
+/// until every copy of the descriptor is closed, so a child of the helper that kept a copy would
+/// keep Atuin waiting.
+#[cfg(unix)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "consumes the one-shot validated descriptor token so it cannot be claimed twice"
+)]
+fn claim_apps_output(pending: PendingAppsOutput) -> eyre::Result<apps::Output> {
+    match pending {
+        PendingAppsOutput::Terminal => Ok(apps::Output::Terminal),
+        PendingAppsOutput::Inherited(fd) => {
+            // SAFETY: `fd` was verified to be an open non-standard writable pipe or regular file
+            // before `Desktop::take_responsibility` ran, no runtime or worker threads have
+            // started yet, and only the returned `File` takes ownership of `fd`.
+            unsafe { record_fd::claim(fd) }.map(apps::Output::Record)
+        }
+    }
+}
+
+/// Placeholder for non-Unix targets, where Atuin never passes a record descriptor.
+#[cfg(not(unix))]
+struct PendingAppsOutput;
+
+#[cfg(not(unix))]
+#[expect(clippy::unnecessary_wraps, reason = "the Unix version can fail")]
+fn inspect_apps_output() -> eyre::Result<PendingAppsOutput> {
+    Ok(PendingAppsOutput)
 }
 
 /// Puts the applications to capture on the terminal, because Atuin passes a descriptor only on
 /// Unix.
 #[cfg(not(unix))]
 #[expect(clippy::unnecessary_wraps, reason = "the Unix version can fail")]
-fn apps_output() -> eyre::Result<apps::Output> {
+fn claim_apps_output(_pending: PendingAppsOutput) -> eyre::Result<apps::Output> {
     Ok(apps::Output::Terminal)
 }
 
-async fn capture() -> eyre::Result<ExitCode> {
+async fn send_needs_permission() -> eyre::Result<ExitCode> {
     let mut stdout = tokio::io::stdout();
+    warn!("the Accessibility permission is missing. Run `atuin setup`.");
+    // The daemon expects the hello as the first frame.
+    let frames = [
+        HelperFrame::Hello {
+            build: BUILD.to_owned(),
+        },
+        HelperFrame::Status(HelperStatus::NeedsPermission),
+    ];
+    for frame in &frames {
+        write_frame(&mut stdout, frame).await.wrap_err("writing to the daemon")?;
+    }
+    Ok(ExitCode::from(CaptureExit::NeedsPermission.code()))
+}
+
+async fn capture() -> eyre::Result<ExitCode> {
     if Desktop::access() == Access::Denied {
-        warn!("the Accessibility permission is missing. Run `atuin setup`.");
-        // The daemon expects the hello as the first frame.
-        let frames = [
-            HelperFrame::Hello {
-                build: BUILD.to_owned(),
-            },
-            HelperFrame::Status(HelperStatus::NeedsPermission),
-        ];
-        for frame in &frames {
-            write_frame(&mut stdout, frame).await.wrap_err("writing to the daemon")?;
-        }
-        return Ok(ExitCode::from(CaptureExit::NeedsPermission.code()));
+        return send_needs_permission().await;
     }
     // The daemon starts the helper again soon after a `NoDesktop` exit, so the helper logs the
     // reason at the debug level to keep the daemon's log quiet when no desktop session is running.
     let backend = match connect_if_present(Purpose::Capture).await? {
         Presence::Present(backend) => backend,
+        Presence::Denied => return send_needs_permission().await,
         Presence::Absent(reason) => {
             debug!("{reason}");
             return Ok(ExitCode::from(CaptureExit::NoDesktop.code()));
         }
     };
-    match Box::pin(serve(backend, tokio::io::stdin(), stdout, BUILD)).await? {
+    match Box::pin(serve(backend, tokio::io::stdin(), tokio::io::stdout(), BUILD)).await? {
         Served::Finished => Ok(ExitCode::SUCCESS),
         // On macOS, the events end when the user revokes the permission.
         Served::DesktopEnded if Desktop::access() == Access::Denied => {
@@ -216,7 +277,7 @@ mod tests {
         &["helper", "access", "request", "--until-stdin-closes"],
         true
     )]
-    #[case::setup_is_gone(&["helper", "setup"], false)]
+    #[case::unknown_subcommand(&["helper", "setup"], false)]
     #[case::access_needs_an_action(&["helper", "access"], false)]
     fn commands_parse(#[case] args: &[&str], #[case] parses: bool) {
         assert_eq!(Cli::try_parse_from(args).is_ok(), parses);

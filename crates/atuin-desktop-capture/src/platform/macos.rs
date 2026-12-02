@@ -4,7 +4,9 @@
 // - `desktop`: the applications and windows on the desktop.
 // - `dialogs`: which windows, and which groups inside a window, are dialogs.
 // - `private`: whether a window belongs to a browser's private browsing mode.
-// - `reader`: reads a window into a tree, or into an outline.
+// - `roles`: maps macOS AX roles, subroles, and control states to platform-neutral roles.
+// - `reader`: reads a window into a tree of `Node`s.
+// - `outline`: builds a structural `Outline` of a window without fetching text values.
 // - `watcher`: watches the desktop from the main thread, and sends the events.
 // - `observer`: the observers, subscriptions, and timer that the watcher keeps on the run loop.
 // - `owners`: the applications that own windows, which the watcher observes.
@@ -12,7 +14,7 @@
 // - `banners`: reads the notification banners that Notification Center draws.
 // - `main_thread`: runs the main thread's run loop, where the watcher lives.
 // - `permission`: whether macOS trusts this process to use the AX API, and for how long.
-// - `quirks`: what the backend does differently for one application.
+// - `quirks`: what the backend does differently for specific applications or engines.
 // - `ffi`: the C functions of the AX API and CoreGraphics.
 
 mod banners;
@@ -22,11 +24,13 @@ mod element;
 mod ffi;
 mod main_thread;
 mod observer;
+mod outline;
 mod owners;
 mod permission;
 mod private;
 mod quirks;
 mod reader;
+mod roles;
 mod wakes;
 mod watcher;
 
@@ -35,22 +39,24 @@ use std::time::Duration;
 
 use atuin_common::os::macos::responsibility;
 use atuin_common::os::process::current_exe_name;
+use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSRunningApplication;
 use tokio::sync::mpsc;
 
 use self::desktop::{
-    focused_window, is_terminal, is_terminal_name, readable_apps, screen_now, set_messaging_timeout,
+    BundleId, focused_window, frontmost_pid, is_terminal, is_terminal_name, readable_apps,
+    set_messaging_timeout,
 };
 use self::dialogs::DialogProbe;
 use self::element::Element;
 pub use self::element::Pid;
 use self::permission::{Prompt, close_permission_alert, is_trusted};
+use self::private::PrivateWindowChecker;
 use self::reader::Reader;
 use self::watcher::{Shared, Watcher, WatcherHandle};
 use crate::backend::{
-    Access, AppInfo, Backend, Error, Event, EventCount, Inspect, Limits, Loading, Platform,
-    PrivateWindows, ProcessApp, Purpose, Reading, ResponsibilityError, Screen, WindowClass,
-    WindowKind,
+    Access, AppInfo, Backend, Error, Event, Inspect, Limits, Loading, Platform, PrivateWindows,
+    ProcessApp, Purpose, Reading, ResponsibilityError, Screen, WindowClass, WindowKind,
 };
 use crate::outline::Outline;
 use crate::readiness::{AccessLifetime, UnreadyApp};
@@ -77,8 +83,7 @@ pub struct MacAx {
     events: mpsc::UnboundedReceiver<Event<Self>>,
     shared: Arc<Shared>,
     watcher: Option<WatcherHandle>,
-    dialogs: DialogProbe,
-    private_windows: private::PrivateWindows,
+    private_windows: PrivateWindowChecker,
 }
 
 #[expect(
@@ -112,8 +117,7 @@ impl Backend for MacAx {
             events: receiver,
             shared,
             watcher,
-            dialogs: DialogProbe::default(),
-            private_windows: private::PrivateWindows::default(),
+            private_windows: PrivateWindowChecker::default(),
         })
     }
 
@@ -147,9 +151,13 @@ impl Backend for MacAx {
         let Ok(pid) = i32::try_from(pid) else {
             return ProcessApp::NoApp;
         };
-        match NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-            Some(_) => ProcessApp::App(Pid::new(pid)),
-            None => ProcessApp::NoApp,
+        let running = autoreleasepool(|_| {
+            NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_some()
+        });
+        if running {
+            ProcessApp::App(Pid::new(pid))
+        } else {
+            ProcessApp::NoApp
         }
     }
 
@@ -191,9 +199,25 @@ impl Backend for MacAx {
         self.shared.active_window()
     }
 
+    /// Returns the focused window of `app`, unless another application is known to be frontmost.
+    ///
+    /// The watcher doesn't know the frontmost application after it failed to observe that
+    /// application, and `app` may then be frontmost.
     async fn active_window_of(&self, app: &Pid) -> Option<Window> {
+        let front = if self.watcher.is_some() {
+            self.shared.front_pid()
+        } else {
+            frontmost_pid()
+        };
+        if !may_be_frontmost(*app, front) {
+            return None;
+        }
         let element = focused_window(*app)?;
         Some(Window::new(element, *app))
+    }
+
+    fn screen(&self) -> Screen {
+        self.shared.screen_now()
     }
 
     /// Returns the window that a sheet is attached to, and any other window as it is.
@@ -215,11 +239,7 @@ impl Backend for MacAx {
     /// The watcher follows the focused window of the frontmost application. macOS reports
     /// notifications as banners, which capture reads as notices.
     async fn window_class(&self, window: &Window) -> Result<WindowClass, Error> {
-        if self.dialogs.is_dialog(&window.element, window.pid, self.shared.bundles()) {
-            Ok(WindowClass::Dialog)
-        } else {
-            Ok(WindowClass::Regular)
-        }
+        DialogProbe::window_class(&window.element, window.pid, self.shared.bundles())
     }
 
     async fn window_title(&self, window: &Window) -> Result<String, Error> {
@@ -245,21 +265,27 @@ impl Backend for MacAx {
         Element::application(*app).string("AXTitle").ok_or(Error::NoAnswer)
     }
 
-    /// Fails when the screen is locked. The watcher can learn of a lock a moment after the
-    /// lock screen shows, and a read in that moment could otherwise find the lock screen.
-    async fn read(&self, window: &Window, limits: Limits) -> Result<Reading, Error> {
-        if screen_now() == Screen::Locked {
+    /// Fails when the screen is locked or the Mac is asleep. The watcher can learn of a lock a
+    /// moment after the lock screen shows, and a read in that moment could otherwise find the
+    /// lock screen.
+    async fn read(
+        &self,
+        window: &Window,
+        limits: Limits,
+        private_windows: PrivateWindows,
+    ) -> Result<Reading, Error> {
+        if self.shared.screen_now() == Screen::Locked {
             return Err(Error::Unavailable(Box::new(ScreenIsLocked)));
         }
-        if limits.private_windows == PrivateWindows::Exclude {
-            let bundle_id = self.shared.bundles().get(window.pid);
-            if self.private_windows.is_private(&window.element, window.pid, bundle_id)? {
-                return Ok(Reading::of_private_window());
-            }
+        let bundle_id = self.shared.bundles().get(window.pid);
+        if private_windows == PrivateWindows::Exclude
+            && self.private_windows.is_private(&window.element, window.pid, bundle_id.clone())?
+        {
+            return Ok(Reading::of_private_window());
         }
-        let read = Reader::read_window(&window.element, limits).ok_or(Error::NoAnswer)?;
-        // An editor reports its file here. A browser reports the page on its web area instead.
-        let url = window.element.string("AXDocument").or(read.url);
+        let read =
+            Reader::read_window(&window.element, limits, bundle_id.as_ref().map(BundleId::as_str))
+                .ok_or(Error::NoAnswer)?;
         // An application can show its window before the document in it, for a moment after it
         // was first asked to build its tree. Safari on macOS 27.2 showed an empty browser view,
         // added the page about a second later, and announced nothing.
@@ -273,17 +299,12 @@ impl Backend for MacAx {
             // Terminals are known by their applications on this platform. See `is_terminal`.
             kind: WindowKind::Other,
             loading,
-            url,
+            url: read.url,
             stats: read.stats,
         })
     }
-
-    /// Returns an empty iterator. Only a connection for capture receives events, and nothing asks a
-    /// capture for its counts.
-    fn take_event_counts(&mut self) -> impl Iterator<Item = EventCount<Pid>> + use<> {
-        std::iter::empty()
-    }
 }
+
 impl Platform for MacAx {
     fn access() -> Access {
         if is_trusted(Prompt::Skip) {
@@ -356,8 +377,14 @@ impl Inspect for MacAx {
     }
 
     async fn outline(&self, window: &Window, max_entries: usize) -> Result<Outline, Error> {
-        Reader::outline(&window.element, max_entries).ok_or(Error::NoAnswer)
+        outline::outline(&window.element, max_entries)
     }
+}
+
+/// Whether `app` may be the frontmost application, given `front`, the frontmost application if
+/// it is known.
+fn may_be_frontmost(app: Pid, front: Option<Pid>) -> bool {
+    front.is_none_or(|front| front == app)
 }
 
 /// The reason that a user who isn't logged in at the Mac's screen doesn't have a desktop to
@@ -370,3 +397,22 @@ struct NotAtScreen;
 #[derive(Debug, thiserror::Error)]
 #[error("the screen is locked")]
 struct ScreenIsLocked;
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// An application counts as frontmost unless another application is known to be frontmost.
+    #[rstest]
+    #[case::unknown(None, true)]
+    #[case::same(Some(Pid::new(7)), true)]
+    #[case::other(Some(Pid::new(8)), false)]
+    fn may_be_frontmost_unless_another_app_is_known(
+        #[case] front: Option<Pid>,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(may_be_frontmost(Pid::new(7), front), expected);
+    }
+}

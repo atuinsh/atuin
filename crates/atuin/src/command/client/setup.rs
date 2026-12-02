@@ -63,6 +63,8 @@ mod widgets;
 use agents::AnyHarness;
 #[cfg(feature = "ai")]
 use agents::Harness;
+#[cfg(all(feature = "ai", feature = "desktop-capture"))]
+use desktop::PromptHookState;
 #[cfg(feature = "desktop-capture")]
 use desktop::{AppsWrite, DesktopChange, capture_desktop};
 use form::{Flag, Form as _};
@@ -70,7 +72,7 @@ use form::{Flag, Form as _};
 use plan::{AgentHistory, Mcp};
 use plan::{
     AiResume, Asks, AtuinHub, Choices, Confirm, CtrlR, Daemon, DesktopApps, DesktopCapture,
-    OutputCapture, Plan, ShellHistory, ThreadUploads, Threads, UpArrow,
+    ListedApps, OutputCapture, Plan, ShellHistory, ThreadUploads, Threads, UpArrow,
 };
 use shell_init::{
     RcDirs, Stripped, Unhooked, install_shell_init, remove_shell_init, shell_inits, shells_here,
@@ -101,7 +103,12 @@ pub struct Cmd {
 
 impl Cmd {
     #[instrument(level = "trace", skip_all, err)]
-    pub async fn run(self, settings: &Settings, db: &Sqlite, store: &SqliteStore) -> Result<()> {
+    pub async fn run(
+        self,
+        settings: &Arc<Settings>,
+        db: &Sqlite,
+        store: &SqliteStore,
+    ) -> Result<()> {
         let confirm = if self.yes || self.only || !io::stdout().is_terminal() {
             Confirm::Yes
         } else {
@@ -118,7 +125,17 @@ impl Cmd {
             let scope = self.scope();
             let (tx, mut rx) = mpsc::unbounded_channel();
             let (_answer, answers) = mpsc::unbounded_channel();
-            let offer = Box::pin(apply(&plan, &found, scope, store, &tx, answers)).await?;
+            let Applied {
+                offer,
+                #[cfg_attr(
+                    not(any(feature = "octavo", feature = "desktop-capture")),
+                    expect(
+                        unused_variables,
+                        reason = "only Hub and desktop capture read fresh settings"
+                    )
+                )]
+                settings,
+            } = Box::pin(apply(&plan, &found, scope, store, &tx, answers)).await?;
             if self.no_import {
                 skip_import(&offer, &tx);
             } else {
@@ -127,10 +144,11 @@ impl Cmd {
             #[cfg(feature = "octavo")]
             if let Some(Hub::On { backfill }) = plan.hub() {
                 // Not watched: there's no screen to watch it on.
-                let _upload = turn_on_hub(store, &plan, &found, scope, backfill, &tx).await;
+                let _upload =
+                    turn_on_hub(&settings, store, &plan, &found, scope, backfill, &tx).await;
             }
             #[cfg(feature = "desktop-capture")]
-            desktop::report_what_capture_waits_for(&plan, scope, settings, &tx).await;
+            desktop::report_what_capture_waits_for(&plan, scope, &settings, &tx).await;
             let mut steps = Vec::new();
             while let Ok(update) = rx.try_recv() {
                 match update {
@@ -149,7 +167,7 @@ impl Cmd {
         } else {
             view::Mouse::Capture
         };
-        Box::pin(view::run(found, &plan, settings, !self.no_import, mouse, store)).await
+        Box::pin(view::run(found, &plan, !self.no_import, mouse, store)).await
     }
 
     /// What setup sets up: with `--only`, just what the flags name.
@@ -253,14 +271,14 @@ const DESKTOP_CAPTURE: bool =
 enum Login {
     /// At the screen, or on a platform that doesn't tie the permission to the screen.
     AtScreen,
-    /// Elsewhere, such as over SSH, on a Mac.
+    /// Elsewhere, such as over SSH, on a platform that requires console presence.
     Elsewhere,
 }
 
 impl Login {
     fn current() -> Self {
-        #[cfg(target_os = "macos")]
-        if !atuin_common::os::macos::console::is_at_screen() {
+        #[cfg(feature = "desktop-capture")]
+        if desktop::is_away_from_screen() {
             return Self::Elsewhere;
         }
         Self::AtScreen
@@ -330,6 +348,8 @@ pub struct Found {
     desktop_capture: bool,
     /// Which applications desktop capture reads, as the first screen offers it.
     desktop_apps: DesktopApps,
+    /// Whether `desktop_capture.apps` already lists at least one application.
+    desktop_listed_apps: ListedApps,
     /// Whether the daemon keeps the output proxies send it, `output.enabled`, which it does for
     /// one started by hand without `pty_proxy.enabled`.
     saves_output: bool,
@@ -436,6 +456,7 @@ impl Found {
             output: settings.output.limits().is_some() && settings.pty_proxy.enabled,
             desktop_capture: settings.desktop_capture.enabled,
             desktop_apps: DesktopApps::found(&settings.desktop_capture),
+            desktop_listed_apps: ListedApps::found(&settings.desktop_capture),
             saves_output: settings.output.limits().is_some(),
             daemon: settings.daemon.enabled,
             daemon_running: daemon_running(settings),
@@ -501,6 +522,18 @@ impl Found {
     /// Where this machine syncs now, if it's signed in.
     fn syncing(&self) -> Option<Sync> {
         self.signed_in.then(|| self.server.clone().map_or(Sync::Cloud, Sync::Server))
+    }
+
+    /// Whether Atuin is already set up on this machine, so turning everything off still removes
+    /// existing setup.
+    pub(super) fn is_set_up(&self) -> bool {
+        self.hooked
+            || !self.inits.is_empty()
+            || !self.connections.is_empty()
+            || self.threads
+            || self.output
+            || self.desktop_capture
+            || self.syncing().is_some()
     }
 }
 
@@ -660,9 +693,18 @@ fn send_also(tx: &Updates, step: Step, status: Status) {
     let _ = tx.send(Update::Also(step, status));
 }
 
+/// What [`apply`] produced for the steps that follow it.
+pub(super) struct Applied {
+    /// What setup offers to import, once sign-in has said what the account holds.
+    pub(super) offer: Offer,
+    /// Settings reloaded after writing the config.
+    pub(super) settings: Arc<Settings>,
+}
+
 /// Do what `plan` says, telling the screen as it goes, up to the imports and Atuin Hub.
-/// Sign-in, if any, reads `answers`. Returns what there is to import, now sign-in has said what
-/// the account holds.
+///
+/// Sign-in, if any, reads `answers`. Returns what there is to import together with the freshly
+/// reloaded settings.
 async fn apply(
     plan: &Plan,
     found: &Found,
@@ -670,7 +712,7 @@ async fn apply(
     store: &SqliteStore,
     tx: &Updates,
     answers: mpsc::UnboundedReceiver<Answer>,
-) -> Result<Offer> {
+) -> Result<Applied> {
     let changed = write_config(plan, found, scope).await?;
     if matches!(scope, Scope::Flagged(_)) && !changed.is_empty() {
         let changed = format!("Set {} in your config", join_with_and(&changed));
@@ -698,46 +740,13 @@ async fn apply(
     // Before anything writes records, so the daemon and sign-in agree on it.
     paseto_v4::Key::try_load_or_generate(&settings.key_path)?;
 
-    let hooks = async {
-        if scope.covers::<ShellHistory>() || scope.covers::<plan::Shells>() {
-            let named = scope.flagged::<plan::Shells>().map(|shells| shells.0);
-            let shells = changes::<_, ShellHistory>(
-                scope,
-                plan.shell.0,
-                &plan.shells.0,
-                &found.inits,
-                named.as_deref(),
-                PartialEq::eq,
-            );
-            let elsewhere = !plan.shell.0 && found.hooked && found.inits.is_empty();
-            hook_shells(&shells, elsewhere, notes, tx);
-        } else if let Some(status) = summary(notes.done, notes.failed) {
-            send(tx, Step::Shells, status);
-        }
-        #[cfg(feature = "ai")]
-        connect(plan, found, scope, &settings, tx).await;
-        if scope.covers::<OutputCapture>() && found.output_changes(plan.output.0) {
-            capture_output(plan.output.0, &settings, tx).await;
-        }
-        #[cfg(feature = "desktop-capture")]
-        if let Some(change) = DesktopChange::of(plan, found, scope) {
-            let apps = if changed.contains(&APPS_KEY) {
-                AppsWrite::Written
-            } else {
-                AppsWrite::Kept
-            };
-            capture_desktop(change, apps, &settings, tx).await;
-        }
-        if stops_daemon(plan, found, scope) {
-            stop_daemon(&settings, tx).await;
-        }
-        if wakes_daemon(plan, found, scope) {
-            start_daemon(&settings, tx).await;
-        }
-    };
+    let hooks = apply_hooks(plan, found, scope, &changed, notes, &settings, tx);
     if !scope.covers::<Sync>() {
         hooks.await;
-        return Ok(Offer::default());
+        return Ok(Applied {
+            offer: Offer::default(),
+            settings,
+        });
     }
     let sync = sync(plan, found, &settings, store, tx, answers);
 
@@ -766,10 +775,73 @@ async fn apply(
     } else {
         Account::None
     };
-    if matches!(scope, Scope::Flagged(_)) {
-        return Ok(Offer::default());
+    let offer = if matches!(scope, Scope::Flagged(_)) {
+        Offer::default()
+    } else {
+        offer(plan, found, account, tx)
+    };
+    Ok(Applied { offer, settings })
+}
+
+/// Applies the local shell, agent, output, desktop capture, and daemon steps of `plan`.
+async fn apply_hooks(
+    plan: &Plan,
+    found: &Found,
+    scope: Scope<'_>,
+    #[cfg_attr(
+        not(feature = "desktop-capture"),
+        expect(unused_variables, reason = "only desktop capture checks which keys changed")
+    )]
+    changed: &[&str],
+    notes: ShellNotes,
+    settings: &Settings,
+    tx: &Updates,
+) {
+    if scope.covers::<ShellHistory>() || scope.covers::<plan::Shells>() {
+        let named = scope.flagged::<plan::Shells>().map(|shells| shells.0);
+        let shells = changes::<_, ShellHistory>(
+            scope,
+            plan.shell.0,
+            &plan.shells.0,
+            &found.inits,
+            named.as_deref(),
+            PartialEq::eq,
+        );
+        let elsewhere = !plan.shell.0 && found.hooked && found.inits.is_empty();
+        hook_shells(&shells, elsewhere, notes, tx);
+    } else if let Some(status) = summary(notes.done, notes.failed) {
+        send(tx, Step::Shells, status);
     }
-    Ok(offer(plan, found, account, tx))
+    #[cfg(all(feature = "ai", feature = "desktop-capture"))]
+    let prompt_hook = connect(plan, found, scope, settings, tx).await;
+    #[cfg(all(feature = "ai", not(feature = "desktop-capture")))]
+    let _ = connect(plan, found, scope, settings, tx).await;
+    if scope.covers::<OutputCapture>() && found.output_changes(plan.output.0) {
+        capture_output(plan.output.0, settings, tx).await;
+    }
+    #[cfg(feature = "desktop-capture")]
+    if let Some(change) = DesktopChange::of(plan, found, scope) {
+        let apps = if changed.contains(&APPS_KEY) {
+            AppsWrite::Written
+        } else {
+            AppsWrite::Kept
+        };
+        capture_desktop(
+            change,
+            apps,
+            #[cfg(feature = "ai")]
+            prompt_hook,
+            settings,
+            tx,
+        )
+        .await;
+    }
+    if stops_daemon(plan, found, scope) {
+        stop_daemon(settings, tx).await;
+    }
+    if wakes_daemon(plan, found, scope) {
+        start_daemon(settings, tx).await;
+    }
 }
 
 /// Turn Atuin Hub on, once sign-in has said who the account is, so the hub can say whether
@@ -777,6 +849,7 @@ async fn apply(
 /// with Atuin's hooks get its plugin. Returns the upload to watch, if it started one.
 #[cfg(feature = "octavo")]
 async fn turn_on_hub(
+    settings: &Arc<Settings>,
     store: &SqliteStore,
     plan: &Plan,
     found: &Found,
@@ -784,18 +857,8 @@ async fn turn_on_hub(
     backfill: bool,
     tx: &Updates,
 ) -> Option<upload::Upload> {
-    let hub::Enabled { status, upload } = match Settings::new() {
-        Ok(settings) => {
-            let uploads = plan.upload_threads.0;
-            hub::enable(&Arc::new(settings), store, backfill, uploads, tx).await
-        }
-        Err(e) => hub::Enabled {
-            status: Status::Failed(format!(
-                "Couldn't turn on Atuin Hub ({e:#}). Run `atuin setup --hub` to try again"
-            )),
-            upload: None,
-        },
-    };
+    let uploads = plan.upload_threads.0;
+    let hub::Enabled { status, upload } = hub::enable(settings, store, backfill, uploads, tx).await;
     let plugins = agent_changes(plan, found, scope).plugins.changes(HubChange::TurnedOn);
     send_hub(status, &plugins, tx).await;
     upload
@@ -1251,17 +1314,39 @@ fn hook_shells(changes: &Changes<Shell>, elsewhere: bool, notes: ShellNotes, tx:
 
 /// Hook the agents into Atuin and connect them to its MCP server, as far as `scope` reaches.
 #[cfg(feature = "ai")]
-async fn connect(plan: &Plan, found: &Found, scope: Scope<'_>, settings: &Settings, tx: &Updates) {
+async fn connect(
+    plan: &Plan,
+    found: &Found,
+    scope: Scope<'_>,
+    settings: &Settings,
+    tx: &Updates,
+) -> ConnectOutcome {
     let AgentChanges {
         hooks,
         plugins,
         mcp,
     } = agent_changes(plan, found, scope);
-    if let Some(hooks) = hooks {
-        hook_agents(&hooks, &plugins, settings, tx).await;
-    }
+    let outcome = if let Some(hooks) = hooks {
+        hook_agents(&hooks, &plugins, settings, tx).await
+    } else {
+        ConnectOutcome::unchecked()
+    };
     if let Some(mcp) = mcp {
         connect_agents(&mcp, tx).await;
+    }
+    outcome
+}
+
+#[cfg(all(feature = "ai", feature = "desktop-capture"))]
+type ConnectOutcome = PromptHookState;
+
+#[cfg(all(feature = "ai", not(feature = "desktop-capture")))]
+struct ConnectOutcome;
+
+#[cfg(all(feature = "ai", not(feature = "desktop-capture")))]
+impl ConnectOutcome {
+    const fn unchecked() -> Self {
+        Self
     }
 }
 
@@ -1386,18 +1471,24 @@ async fn hook_agents(
     plugins: &PluginChanges,
     settings: &Settings,
     tx: &Updates,
-) {
+) -> ConnectOutcome {
     let unplug = plugins.changes(HubChange::untouched()).remove;
     if changes.add.is_empty() && changes.remove.is_empty() && unplug.is_empty() {
-        return;
+        return ConnectOutcome::unchecked();
     }
     send(tx, Step::AgentHooks, Status::Running("Recording what your agents run".into()));
     let (mut hooked, mut unhooked, mut restart) = (Vec::new(), Vec::new(), Vec::new());
     let mut unload = Vec::new();
     let (mut failed, mut stuck) = (Vec::new(), Vec::new());
+    #[cfg(feature = "desktop-capture")]
+    let mut prompt_hook = PromptHookState::Unchecked;
     for &agent in &changes.add {
         match agent.install_hooks().await {
             Ok(_) | Err(InstallHookError::AlreadyInstalled) => {
+                #[cfg(feature = "desktop-capture")]
+                if settings.desktop_capture.enabled && matches!(agent, AnyHarness::ClaudeCode(_)) {
+                    prompt_hook = PromptHookState::Handled;
+                }
                 if let Err(e) = add_prompt_hook(agent, settings).await {
                     failed.push(format!("{} ({e})", agent.display_name()));
                     continue;
@@ -1455,14 +1546,21 @@ async fn hook_agents(
     if let Some(status) = summary(done, failures) {
         send(tx, Step::AgentHooks, status);
     }
+    #[cfg(feature = "desktop-capture")]
+    return prompt_hook;
+    #[cfg(not(feature = "desktop-capture"))]
+    ConnectOutcome
 }
 
 /// Registers the prompt hook of desktop capture for `agent` when capture is on and `agent` is
 /// Claude Code.
+///
+/// The caller has just installed or confirmed Atuin's Claude Code hooks, so this installs the
+/// prompt hook directly without re-reading Claude Code's settings to verify installation.
 #[cfg(all(feature = "ai", feature = "desktop-capture"))]
 async fn add_prompt_hook(agent: AnyHarness, settings: &Settings) -> Result<(), InstallHookError> {
     if settings.desktop_capture.enabled && matches!(agent, AnyHarness::ClaudeCode(_)) {
-        super::desktop_capture::ensure_prompt_hook().await?;
+        desktop::install_prompt_hook().await?;
     }
     Ok(())
 }
@@ -1644,7 +1742,7 @@ async fn start_daemon(settings: &Settings, tx: &Updates) {
     drop(quiet);
     let status = match started {
         Ok(_) => Status::Done("Started the daemon".into()),
-        // A refusal already says how to let this atuin run the daemon.
+        // A refusal already says how to let this `atuin` run the daemon.
         Err(e) => Status::Failed(e.other_program().map_or_else(
             || format!("Couldn't start the daemon ({e:#}): run `atuin daemon start`"),
             |refusal| format!("Couldn't start the daemon: {refusal}"),
@@ -1700,7 +1798,7 @@ async fn connect_agents(changes: &Changes<AnyHarness>, tx: &Updates) {
             McpAction::Connect => connect.push(agent),
             McpAction::ReportStale { command } => failed.push(format!(
                 "{} (`{command}` isn't on your PATH, so setup couldn't point its Atuin MCP server \
-                 at this atuin: run setup again where `{command}` is on your PATH)",
+                 at this `atuin`: run setup again where `{command}` is on your PATH)",
                 agent.display_name(),
             )),
             McpAction::ReportMissing { command, ago } => failed.push(format!(
@@ -1778,7 +1876,8 @@ enum McpAction {
         ago: Duration,
     },
     /// Setup reports that the agent's command isn't on `PATH`, so setup can't update the MCP
-    /// server that the agent already has. That server may run another atuin, or one that is gone.
+    /// server that the agent already has. That server may run another `atuin`, or one that is
+    /// gone.
     ReportStale {
         command: &'static str,
     },
@@ -1805,7 +1904,7 @@ impl McpAction {
             return Self::Connect;
         }
         let entry = match agent.has_mcp().await {
-            Ok(true) => McpEntry::Present,
+            Ok(true) => return Self::without_command(command, McpEntry::Present, None),
             Ok(false) | Err(_) => McpEntry::Absent,
         };
         let sessions = agent.sessions(pool);
@@ -1823,7 +1922,7 @@ impl McpAction {
     /// Atuin's MCP server as `entry` says. The agent was last used here `ago`.
     ///
     /// An entry that setup can't update is reported however long ago the agent was used, because
-    /// the entry keeps the path of whichever atuin set it up.
+    /// the entry keeps the path of whichever `atuin` set it up.
     fn without_command(command: &'static str, entry: McpEntry, ago: Option<Duration>) -> Self {
         if entry == McpEntry::Present {
             return Self::ReportStale { command };
@@ -2917,6 +3016,7 @@ mod tests {
             output: false,
             desktop_capture: false,
             desktop_apps: DesktopApps::All,
+            desktop_listed_apps: ListedApps::Empty,
             saves_output: false,
             daemon: false,
             daemon_running: false,
@@ -3075,16 +3175,17 @@ mod tests {
         assert!(help.contains("--no-up-arrow"), "{help}");
     }
 
-    /// On a Mac, setup turns desktop capture on only for the user at the screen, and leaves
-    /// capture that is on already to the user wherever the user is.
+    /// On platforms that tie capture permissions to console presence, setup turns desktop
+    /// capture on only for the user at the screen, and leaves capture that is on already to the
+    /// user wherever the user is.
     #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
     #[rstest]
     #[case::away_turning_on(
         false,
         Login::Elsewhere,
         Err(
-            "`--desktop-capture` needs you to run setup at this Mac's screen: log in there, then \
-             run `atuin setup` in a terminal there"
+            "`--desktop-capture` needs you to run setup at this computer's screen: log in there, \
+             then run `atuin setup` in a terminal there"
         )
     )]
     #[case::at_screen_turning_on(false, Login::AtScreen, Ok(true))]
@@ -3122,7 +3223,7 @@ mod tests {
         assert!(plan.is_err());
         let plan = setup(&[]).plan_for(&found, Confirm::Ask, Login::Elsewhere).unwrap();
         let needs = plan.ask::<DesktopCapture>().and_then(Result::err).map(|needs| needs.what);
-        assert_eq!(needs, Some("you to run setup at this Mac's screen"));
+        assert_eq!(needs, Some("you to run setup at this computer's screen"));
         assert!(!plan.effective().desktop_capture.0);
     }
 
@@ -3174,7 +3275,13 @@ mod tests {
         all(feature = "ai", feature = "daemon"),
         case::mcp(
             &["--no-shell-history", "--no-threads", "--no-agent-history", "--mcp"],
-            "`--mcp` needs history or threads to search: `--shell-history`, `--agent-history` or `--threads`",
+            if DESKTOP_CAPTURE {
+                "`--mcp` needs history, threads, or desktop capture to search: `--shell-history`, \
+                 `--agent-history`, `--threads`, or `--desktop-capture`"
+            } else {
+                "`--mcp` needs history or threads to search: `--shell-history`, `--agent-history` \
+                 or `--threads`"
+            },
         )
     )]
     #[cfg_attr(feature = "octavo", case::backfill(&["--backfill"], "`--backfill` can't be on here: setup asks about Atuin Hub only with `--hub`"))]
@@ -3207,6 +3314,27 @@ mod tests {
         (found.imported, found.threads_here) = (imported, threads);
         let args = ["--no-shell-history", "--no-threads", "--no-agent-history", "--mcp"];
         assert_eq!(setup(&args).plan_at_screen(&found, Confirm::Ask).unwrap().mcp, Mcp(true));
+    }
+
+    /// MCP is allowed when desktop capture is the only enabled capture source.
+    #[cfg(all(
+        feature = "ai",
+        feature = "daemon",
+        feature = "desktop-capture",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[rstest]
+    fn mcp_searches_desktop_capture(found: Found) {
+        let args = [
+            "--no-shell-history",
+            "--no-threads",
+            "--no-agent-history",
+            "--desktop-capture",
+            "--daemon",
+            "--mcp",
+        ];
+        let plan = setup(&args).plan_at_screen(&found, Confirm::Ask).unwrap().effective();
+        assert_eq!((plan.desktop_capture, plan.mcp), (DesktopCapture(true), Mcp(true)));
     }
 
     #[rstest]
@@ -3317,7 +3445,7 @@ mod tests {
         },
         &[("desktop_capture.apps", "[]")],
     ))]
-    #[cfg_attr(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")), case::desktop_apps_left_while_capture_is_off(
+    #[cfg_attr(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")), case::desktop_apps_left_when_capture_is_off(
         &["--only", "--no-desktop-capture", "--desktop-apps", "listed"],
         |found: &mut Found, settings: &mut Settings| {
             daemon_on(found, settings);
@@ -3541,8 +3669,8 @@ mod tests {
     #[rstest]
     #[case::all(false, Apps::All, DesktopApps::All)]
     #[case::listed(false, Apps::Listed(vec!["firefox".to_owned()]), DesktopApps::Listed)]
-    #[case::empty_while_on(true, Apps::Listed(Vec::new()), DesktopApps::Listed)]
-    #[case::empty_while_off(false, Apps::Listed(Vec::new()), DesktopApps::All)]
+    #[case::empty_when_on(true, Apps::Listed(Vec::new()), DesktopApps::Listed)]
+    #[case::empty_when_off(false, Apps::Listed(Vec::new()), DesktopApps::All)]
     fn found_desktop_apps(
         #[case] enabled: bool,
         #[case] apps: Apps,

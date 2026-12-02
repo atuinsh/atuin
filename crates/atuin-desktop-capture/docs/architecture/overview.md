@@ -121,9 +121,9 @@ link accessibility code.
   as unavailable at once. A stop, a start, and a shutdown take effect during
   the open, and a deletion waits until the store is open. A store that fails to
   open shows as `Failed`, and the supervisor tries again with a backoff. A
-  panic while the store opens also shows as `Failed`. The supervisor spawns the
-  helper, which it finds next to the daemon's executable or at `helper_path`,
-  and restarts it with a backoff when it exits. The backoff starts at a second
+  panic while the store is opening also shows as `Failed`. The supervisor
+  spawns the helper, which it finds next to the daemon's executable or at
+  `helper_path`, and restarts it with a backoff when it exits. The backoff starts at a second
   and doubles up to a minute. During the backoff, the supervisor checks the
   helper's file every 2 s, and a new file ends the backoff at once, because a
   reinstall can fix a missing helper, a helper of another build, or a broken
@@ -145,13 +145,13 @@ link accessibility code.
   the backoff. On Linux, only a helper can find out whether a session lets it
   in, so the supervisor retries. It starts a helper again every 2 s for 2
   minutes. After those quick retries, the supervisor starts a helper only on a
-  hint that a desktop session may have started, so that a machine that never
-  has a desktop session, such as a server that shares the user's configuration,
-  doesn't start helpers in a loop. Each hint starts a helper at once and brings
-  back the quick retries, because a session can become ready a little after its
-  hint. The quick retries after a hint last 20 s, which keeps the helpers few
-  for a hint without a desktop, such as the X server of `xvfb-run`. Two cheap
-  signals give the hints:
+  hint that a desktop session may have started. Waiting for a hint keeps a
+  headless machine from starting helpers in a loop. For example, a server that
+  shares the user's configuration never has a desktop session. Each hint starts
+  a helper at once and brings back the quick retries, because a session can
+  become ready a little after its hint. The quick retries after a hint last
+  20 s, which keeps the helpers few for a hint without a desktop, such as the X
+  server of `xvfb-run`. Two cheap signals give the hints:
   - The XDG autostart entry runs
     `atuin desktop-capture login --in-desktop-session` once the desktop session
     is up, and the command then calls `SessionStarted` on a running daemon. The
@@ -177,8 +177,8 @@ link accessibility code.
     compositor whose socket has another name. Such a session is seen through
     the autostart entry when the desktop runs it. On macOS, the watch checks
     every 2 s whether the user owns `/dev/console`. A helper whose user isn't
-    at the screen counts as finding no desktop, at its start and when the user
-    logs out or switches away.
+    at the screen counts as not finding a desktop, both at its start and when
+    the user logs out or switches away.
 
   Where the session bus can start the accessibility bus on request, as
   systemd's user bus can, a helper connects even without a desktop session, and
@@ -201,9 +201,9 @@ link accessibility code.
   5 s for that outcome, so that it prints the state that the start led to.
   If a helper is capturing, a start only resumes a stopped capture. The
   supervisor reports one of the states `Disabled`, `NoApps`, `Stopped`,
-  `Starting`, `Running`, `NeedsPermission`, `NoDesktop`, and `Failed`. A panic
-  of the supervisor shows as `Failed`. A stop after the panic still writes the
-  stop file, and `status` reports capture as stopped.
+  `Starting`, `Running`, `NeedsPermission`, `NoDesktop`, `ScreenLocked`, and
+  `Failed`. A panic of the supervisor shows as `Failed`. A stop after the panic
+  still writes the stop file, and `status` reports capture as stopped.
 - **Stops.** A stop is kept in a small file in the store's directory, so that
   it lasts across daemon restarts. A directory that holds only the stop file
   doesn't count as a store, so a stop before capture ever ran doesn't make the
@@ -228,8 +228,8 @@ link accessibility code.
   so the daemon reads the end from the store and takes more candidates when the
   store excludes some. A search removes the rows of the segments and the
   contents that the store no longer holds, and renders only the hits that it
-  returns. The store opens whenever its directory holds a store, so it serves
-  reads while capture is off. Nothing syncs.
+  returns. The store opens whenever its directory holds a store, so the daemon
+  serves reads even when capture is off. Nothing syncs.
 - **gRPC.** The daemon's `DesktopCapture` service has `Status`, `Stop`,
   `Start`, `SessionStarted`, `RecentActivity`, `ListSegments`, `TallySegments`,
   `ListSnapshots`, `ReadSegment`, `ReadSnapshots`, `Search`, `Lookup`, and

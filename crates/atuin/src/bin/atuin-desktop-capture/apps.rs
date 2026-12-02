@@ -1,17 +1,19 @@
 //! The `apps` command: lists the applications that expose readable content.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs::File;
-use std::io::{IsTerminal as _, Write as _};
+use std::io::{BufWriter, IsTerminal as _, Write as _};
 
 use atuin_desktop_capture::link::process::AppsRecord;
 use atuin_desktop_capture::{
-    Access, AccessLifetime, Desktop, Inspect as _, Platform as _, Purpose, Remedy, UnreadyApp,
+    Access, AccessLifetime, Backend, Desktop, Inspect as _, Platform as _, Purpose, Remedy,
+    UnreadyApp,
 };
 use eyre::WrapErr as _;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, BufReader};
 
 use crate::access::{Presence, connect_if_present};
-use crate::doctor::ReadableApp;
+use crate::doctor::{ReadableApp, ReportCaller};
 use crate::session::{self, Woken};
 
 /// Walks through the steps that list the applications whose content this desktop exposes.
@@ -29,7 +31,7 @@ pub async fn run(command: &str, output: Output) -> eyre::Result<()> {
     check_access()?;
 
     step(2, "Accessibility service");
-    let Some(backend) = find_service(command).await? else {
+    let Some(mut backend) = find_service(command).await? else {
         return Ok(());
     };
 
@@ -39,20 +41,27 @@ pub async fn run(command: &str, output: Output) -> eyre::Result<()> {
     step(4, "Running applications");
     // The command stays connected from here on, which keeps the applications awake while the user
     // restarts one.
-    let woken = ready_apps(&backend).await?;
+    let woken = ready_apps(&mut backend).await?;
 
     step(5, "Result");
-    let readable = crate::doctor::report(&backend, woken, command).await?;
+    let readable = crate::doctor::report(&backend, woken, command, ReportCaller::Apps).await?;
 
     step(6, "Applications to capture");
     let suggested = suggestion(readable);
-    if suggested.is_empty() {
+    for name in &suggested.prompt_only {
+        if suggested.kept.is_empty() {
+            println!("   Leaving out {name}, which shows only system prompts.");
+        } else {
+            println!("   The list below leaves out {name}, which shows only system prompts.");
+        }
+    }
+    if suggested.kept.is_empty() {
         println!("   No application exposes readable content yet.");
         return Ok(());
     }
     match output {
-        Output::Terminal => print_apps_setting(suggested),
-        Output::Record(file) => write_record(file, suggested)?,
+        Output::Terminal => print_apps_setting(&suggested.kept),
+        Output::Record(file) => write_record(file, suggested.kept)?,
     }
     Ok(())
 }
@@ -104,6 +113,12 @@ async fn find_service(command: &str) -> eyre::Result<Option<Desktop>> {
             println!("   Found.");
             Ok(Some(backend))
         }
+        Presence::Denied => {
+            let program = crate::program_name();
+            eyre::bail!(
+                "{program} needs the Accessibility permission. Run `atuin setup` to grant it."
+            );
+        }
         Presence::Absent(reason) => {
             println!("   Not available: {reason}");
             if let Some(instructions) = Desktop::service_instructions() {
@@ -116,7 +131,7 @@ async fn find_service(command: &str) -> eyre::Result<Option<Desktop>> {
 
 /// Wakes the running applications of `backend`, and walks the user through the applications
 /// that stay unready.
-async fn ready_apps(backend: &Desktop) -> eyre::Result<Woken> {
+async fn ready_apps(backend: &mut Desktop) -> eyre::Result<Woken> {
     let woken = session::wake_apps(
         backend,
         "   Asked the running applications to expose their content. Waiting…",
@@ -126,82 +141,170 @@ async fn ready_apps(backend: &Desktop) -> eyre::Result<Woken> {
     if unready.is_empty() {
         println!("   Nothing to do.");
     }
+    let mut stdin = (!unready.is_empty() && std::io::stdin().is_terminal())
+        .then(|| BufReader::new(tokio::io::stdin()));
     for app in &unready {
-        remedy(app);
+        if remedy(backend, app, stdin.as_mut()).await == WaitOutcome::Eof {
+            stdin = None;
+        }
     }
     Ok(woken)
 }
 
-/// The names of the applications in `readable`, apart from the ones that show only the
-/// system's prompts. Prints a line for each application that the suggestion leaves out.
+/// The applications that `apps` proposes to capture, separated from those that show only system
+/// prompts.
+#[derive(Debug, PartialEq, Eq)]
+struct Suggestion {
+    kept: Vec<String>,
+    prompt_only: Vec<String>,
+}
+
+/// Partitions `readable` into applications to suggest and applications that show only system
+/// prompts.
 ///
 /// The text of a system prompt says nothing about the user's work. Atuin writes the suggestion
 /// into the configuration, so a name in the suggestion keeps that application captured until
 /// the user removes it. `apps = "all"` still captures the prompts.
-fn suggestion(readable: impl IntoIterator<Item = ReadableApp>) -> Vec<String> {
-    readable
-        .into_iter()
-        .filter_map(|app| {
-            if app.shows_only_prompts {
-                println!(
-                    "   The list below leaves out {}, which shows only system prompts.",
-                    app.name
-                );
-                None
-            } else {
-                Some(app.name)
+fn suggestion(readable: Vec<ReadableApp>) -> Suggestion {
+    let mut kept = Vec::with_capacity(readable.len());
+    let mut prompt_only = Vec::new();
+    for app in readable {
+        if app.shows_only_prompts {
+            prompt_only.push(app.name);
+        } else {
+            kept.push(app.name);
+        }
+    }
+    Suggestion { kept, prompt_only }
+}
+
+/// Formats a slice of strings as a TOML array of basic strings without intermediate allocations.
+struct TomlStringArray<'a>(&'a [String]);
+
+impl fmt::Display for TomlStringArray<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_char('[')?;
+        for (index, item) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
             }
-        })
-        .collect()
+            f.write_char('"')?;
+            for c in item.chars() {
+                match c {
+                    '"' => f.write_str("\\\"")?,
+                    '\\' => f.write_str("\\\\")?,
+                    '\u{0008}' => f.write_str("\\b")?,
+                    '\t' => f.write_str("\\t")?,
+                    '\n' => f.write_str("\\n")?,
+                    '\u{000C}' => f.write_str("\\f")?,
+                    '\r' => f.write_str("\\r")?,
+                    '\u{0000}'..='\u{001F}' | '\u{007F}' => {
+                        write!(f, "\\u{:04X}", u32::from(c))?;
+                    }
+                    _ => f.write_char(c)?,
+                }
+            }
+            f.write_char('"')?;
+        }
+        f.write_char(']')
+    }
 }
 
 /// Prints the configuration line that selects the applications named `suggested`.
-fn print_apps_setting(suggested: Vec<String>) {
+fn print_apps_setting(suggested: &[String]) {
     println!("   To capture the applications that exposed readable content above, put this");
     println!("   line into the [desktop_capture] section of the Atuin configuration, or");
     println!("   write apps = \"all\" to capture every application:");
-    println!(
-        "   apps = {}",
-        toml::Value::Array(suggested.into_iter().map(toml::Value::String).collect())
-    );
+    println!("   apps = {}", TomlStringArray(suggested));
 }
 
 /// Writes `suggested` to `file` as one [`AppsRecord`].
 fn write_record(file: File, suggested: Vec<String>) -> eyre::Result<()> {
-    serde_json::to_writer(file, &AppsRecord { apps: suggested })
-        .wrap_err("writing the applications to capture")
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer(&mut writer, &AppsRecord { apps: suggested })
+        .wrap_err("writing the applications to capture")?;
+    writer.flush().wrap_err("flushing the applications to capture")
 }
 
-fn remedy(app: &UnreadyApp) {
+/// Outcome of waiting for the user to press Enter on standard input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitOutcome {
+    /// The user pressed Enter, or waiting was not required.
+    Continued,
+    /// Standard input reached EOF or failed to read, so later prompts skip waiting.
+    Eof,
+}
+
+async fn remedy<B, R>(backend: &mut B, app: &UnreadyApp, stdin: Option<&mut R>) -> WaitOutcome
+where
+    B: Backend,
+    R: AsyncBufRead + Unpin,
+{
     let UnreadyApp { name, pid, .. } = app;
     match app.remedy {
-        Remedy::Restart => hand_over(format_args!(
-            "{name} (pid {pid}) started before a client was connected and keeps its content to \
-             itself. Restart it now."
-        )),
-        Remedy::RestartWithVariable => hand_over(format_args!(
-            "{name} (pid {pid}) runs in a sandbox that hides whether a client is connected, and \
-             keeps its content to itself. Restart it once the session has the variable above."
-        )),
+        Remedy::Restart => {
+            println!(
+                "   ACTION NEEDED: {name} (pid {pid}) started before a client was connected and \
+                 keeps its content to itself. Restart it now."
+            );
+            wait_if_interactive(backend, stdin).await
+        }
+        Remedy::RestartWithVariable => {
+            println!(
+                "   ACTION NEEDED: {name} (pid {pid}) runs in a sandbox that hides whether a \
+                 client is connected, and keeps its content to itself. Restart it once the \
+                 session has the variable above."
+            );
+            wait_if_interactive(backend, stdin).await
+        }
         // The library can name remedies that this version does not know.
-        _ => println!("   {name} (pid {pid}) does not expose its content."),
+        _ => {
+            println!("   {name} (pid {pid}) does not expose its content.");
+            WaitOutcome::Continued
+        }
     }
 }
 
-/// Tells the user to do something by hand, then waits until the user confirms it.
-fn hand_over(instruction: impl fmt::Display) {
-    println!("   ACTION NEEDED: {instruction}");
-    if std::io::stdin().is_terminal() {
-        print!("   Press Enter when that is done. ");
-        wait_for_enter();
-    }
-}
-
-fn wait_for_enter() {
-    let mut line = String::new();
-    // A failed flush or read ends the wait, as Enter does.
+/// Waits for Enter when `stdin` is available, draining `backend` concurrently.
+async fn wait_if_interactive<B, R>(backend: &mut B, stdin: Option<&mut R>) -> WaitOutcome
+where
+    B: Backend,
+    R: AsyncBufRead + Unpin,
+{
+    let Some(reader) = stdin else {
+        return WaitOutcome::Continued;
+    };
+    print!("   Press Enter when that is done. ");
     let _ = std::io::stdout().flush();
-    let _ = std::io::stdin().read_line(&mut line);
+    let outcome = wait_for_enter_from(backend, reader).await;
+    if outcome == WaitOutcome::Eof {
+        println!();
+    }
+    outcome
+}
+
+/// Reads a line from `reader` while draining `backend.next()` concurrently.
+async fn wait_for_enter_from<B, R>(backend: &mut B, reader: &mut R) -> WaitOutcome
+where
+    B: Backend,
+    R: AsyncBufRead + Unpin,
+{
+    let mut line = String::new();
+    let mut read = std::pin::pin!(reader.read_line(&mut line));
+    let result = loop {
+        tokio::select! {
+            result = &mut read => break result,
+            event = backend.next() => {
+                if event.is_none() {
+                    break read.await;
+                }
+            }
+        }
+    };
+    match result {
+        Ok(0) | Err(_) => WaitOutcome::Eof,
+        Ok(_) => WaitOutcome::Continued,
+    }
 }
 
 fn step(number: u8, title: &str) {
@@ -210,20 +313,26 @@ fn step(number: u8, title: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read as _;
+    use std::io::{Read as _, Seek as _};
+    use std::time::Duration;
 
+    use atuin_desktop_capture::Event;
+    use atuin_desktop_capture::testing::{Page, Script, at};
+    use proptest::prelude::*;
     use rstest::rstest;
+    use tokio::io::AsyncWriteExt as _;
 
     use super::*;
 
     #[rstest]
-    #[case::prompt(true, &["firefox"])]
-    #[case::application(false, &["kate", "firefox"])]
+    #[case::prompt(true, &["firefox"], &["kate"])]
+    #[case::application(false, &["kate", "firefox"], &[])]
     fn the_suggestion_leaves_out_system_prompts(
         #[case] shows_only_prompts: bool,
-        #[case] expected: &[&str],
+        #[case] kept: &[&str],
+        #[case] prompt_only: &[&str],
     ) {
-        let readable = [
+        let readable = vec![
             ReadableApp {
                 name: "kate".to_owned(),
                 shows_only_prompts,
@@ -233,21 +342,98 @@ mod tests {
                 shows_only_prompts: false,
             },
         ];
-        assert_eq!(suggestion(readable), expected);
+        assert_eq!(suggestion(readable), Suggestion {
+            kept: names(kept),
+            prompt_only: names(prompt_only),
+        });
     }
 
-    /// The record reaches Atuin through the pipe that Atuin passes.
+    /// The record reaches Atuin through the file that Atuin passes.
     #[rstest]
     fn the_record_reaches_the_reader() {
-        let (mut reader, writer) = std::io::pipe().unwrap();
+        let writer = tempfile::tempfile().unwrap();
+        let mut reader = writer.try_clone().unwrap();
 
-        write_record(std::os::fd::OwnedFd::from(writer).into(), names(&["kate", "firefox"]))
-            .unwrap();
+        write_record(writer, names(&["kate", "firefox"])).unwrap();
 
+        reader.rewind().unwrap();
         let mut json = String::new();
         reader.read_to_string(&mut json).unwrap();
         let record: AppsRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(record.apps, ["kate", "firefox"]);
+    }
+
+    #[derive(serde::Deserialize)]
+    struct AppsConfig {
+        apps: Vec<String>,
+    }
+
+    proptest! {
+        #[rstest]
+        fn toml_string_array_round_trips_through_toml(
+            values in prop::collection::vec(".*", 0..8)
+        ) {
+            let doc = format!("apps = {}", TomlStringArray(&values));
+            let parsed: AppsConfig = toml::from_str(&doc).unwrap();
+            prop_assert_eq!(parsed.apps, values);
+        }
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_enter_drains_backend_events_while_waiting() {
+        let mut script = Script::new(
+            [
+                at(10, Event::Activated { window: "kate/1" }),
+                at(20, Event::Deactivated { window: "kate/1" }),
+            ],
+            [Page::new("kate/1", "notes")],
+        );
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(reader);
+
+        let press_enter = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            writer.write_all(b"\n").await.unwrap();
+        });
+
+        assert_eq!(wait_for_enter_from(&mut script, &mut reader).await, WaitOutcome::Continued);
+        press_enter.await.unwrap();
+        assert!(script.events.is_empty(), "all backend events were drained before Enter");
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_enter_returns_eof_when_input_closes() {
+        let mut script = Script::new([at(10, Event::Activated { window: "kate/1" })], [Page::new(
+            "kate/1", "notes",
+        )]);
+        let (writer, reader) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(reader);
+
+        let close_input = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(writer);
+        });
+
+        assert_eq!(wait_for_enter_from(&mut script, &mut reader).await, WaitOutcome::Eof);
+        close_input.await.unwrap();
+        assert!(script.events.is_empty(), "backend events were drained before EOF");
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_enter_shares_one_buf_reader_across_consecutive_prompts() {
+        let mut script = Script::new([], [Page::new("kate/1", "notes")]);
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(reader);
+
+        writer.write_all(b"first\nsecond\n").await.unwrap();
+        drop(writer);
+
+        assert_eq!(wait_for_enter_from(&mut script, &mut reader).await, WaitOutcome::Continued);
+        assert_eq!(wait_for_enter_from(&mut script, &mut reader).await, WaitOutcome::Continued);
+        assert_eq!(wait_for_enter_from(&mut script, &mut reader).await, WaitOutcome::Eof);
     }
 
     fn names(names: &[&str]) -> Vec<String> {

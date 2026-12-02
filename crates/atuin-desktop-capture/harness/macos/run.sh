@@ -43,8 +43,6 @@ SIGNED=$HOME/.atuin/desktop-capture
 if [ -z "${HELPER:-}" ]; then
     if [ -f "$SIGNED/signing.name" ]; then
         HELPER=$SIGNED/$(cat "$SIGNED/signing.name")
-    elif [ -x "$SIGNED/atuin-desktop-capture" ]; then
-        HELPER=$SIGNED/atuin-desktop-capture
     else
         HELPER=$(dirname "$ATUIN")/atuin-desktop-capture
     fi
@@ -73,6 +71,9 @@ finish() {
 }
 trap finish EXIT
 trap 'exit 130' INT TERM HUP
+FAILED=0
+pass() { echo "ok    $1"; }
+fail() { echo "FAIL  $1"; FAILED=1; }
 
 case $SCENARIO in
 launch-after)
@@ -83,7 +84,7 @@ launch-after)
     records
     echo
     records | grep -qE '^segment [0-9a-f-]+: (edited|restructured) snapshot' \
-        && echo "ok    TwoWin's edits are recorded" || echo "FAIL  TwoWin's edits are recorded"
+        && pass "TwoWin's edits are recorded" || fail "TwoWin's edits are recorded"
     ;;
 launch-before)
     pkill -x TwoWin; sleep 1
@@ -202,20 +203,20 @@ private)
     # Capture names the applications as they name themselves.
     for app in Safari Firefox Chrome Edge Brave; do
         grep -qE ": $app — Reference manual" "$W/excluded.txt" \
-            && echo "ok    the normal $app window is captured" \
-            || echo "FAIL  the normal $app window is captured"
+            && pass "the normal $app window is captured" \
+            || fail "the normal $app window is captured"
         grep -qE ": $app — Rich page" "$W/excluded.txt" \
-            && echo "FAIL  the private $app window isn't recorded" \
-            || echo "ok    the private $app window isn't recorded"
+            && fail "the private $app window isn't recorded" \
+            || pass "the private $app window isn't recorded"
         grep -qE ": $app — Rich page" "$W/captured.txt" \
-            && echo "ok    the private $app window is captured on request" \
-            || echo "FAIL  the private $app window is captured on request"
+            && pass "the private $app window is captured on request" \
+            || fail "the private $app window is captured on request"
     done
     grep -qE 'Rich page|Privat' "$W/excluded.txt" \
-        && echo "FAIL  no record names a private window" || echo "ok    no record names a private window"
+        && fail "no record names a private window" || pass "no record names a private window"
     grep -q 'Brave (Privat)' "$W/captured.txt" \
-        && echo "ok    Brave titles its private window in German" \
-        || echo "FAIL  Brave titles its private window in German"
+        && pass "Brave titles its private window in German" \
+        || fail "Brave titles its private window in German"
     ;;
 terminals)
     # Chrome runs with a profile of its own, so that it leaves the account's own windows alone.
@@ -248,26 +249,27 @@ terminals)
     echo
     for app in Chrome Safari; do
         grep -qE ": $app — Cloud shell" <<< "$(records)" \
-            && echo "ok    $app gets a segment" || echo "FAIL  $app gets a segment"
+            && pass "$app gets a segment" || fail "$app gets a segment"
         if [ -n "${XTERM:-}" ]; then
             grep -qE ": $app — xterm.js terminal" <<< "$(records)" \
-                && echo "ok    $app reads the xterm.js page" \
-                || echo "FAIL  $app reads the xterm.js page"
+                && pass "$app reads the xterm.js page" \
+                || fail "$app reads the xterm.js page"
         fi
     done
     for text in KEEPME-777 KEEPME-888 '[terminal]'; do
-        grep -qF "$text" <<< "$texts" && echo "ok    the texts hold $text" \
-            || echo "FAIL  the texts hold $text"
+        grep -qF "$text" <<< "$texts" && pass "the texts hold $text" \
+            || fail "the texts hold $text"
     done
-    grep -qF TERMPROBE <<< "$texts" && echo "FAIL  no stored text holds the terminal's marker" \
-        || echo "ok    no stored text holds the terminal's marker"
-    [ -z "$hits" ] && echo "ok    a search for the marker finds nothing" \
-        || echo "FAIL  a search for the marker finds nothing"
-    grep -rqaF TERMPROBE "$ATUIN_DATA_DIR" && echo "FAIL  the data directory holds no marker" \
-        || echo "ok    the data directory holds no marker"
+    grep -qF TERMPROBE <<< "$texts" && fail "no stored text holds the terminal's marker" \
+        || pass "no stored text holds the terminal's marker"
+    [ -z "$hits" ] && pass "a search for the marker finds nothing" \
+        || fail "a search for the marker finds nothing"
+    grep -rqaF TERMPROBE "$ATUIN_DATA_DIR" && fail "the data directory holds no marker" \
+        || pass "the data directory holds no marker"
     ;;
 *)
     echo "unknown scenario: $SCENARIO" >&2
     exit 2
     ;;
 esac
+exit "$FAILED"

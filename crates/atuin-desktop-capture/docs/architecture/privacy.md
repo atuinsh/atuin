@@ -16,7 +16,7 @@ out. In detail:
 - Menus, toolbars, buttons, and scroll bars are never read, because their
   labels are the same in every snapshot of an application and don't say
   anything about the work in the window. On Linux, a menu that a button opened
-  is read while it shows, with its options.
+  is read when it is showing, with its options.
 - The browser address bar is never read, so the full URL stays out of a
   snapshot's text.
 - Terminal emulators are left out entirely, with their window titles, on every
@@ -43,17 +43,17 @@ out. In detail:
   `https://docs.example/guide#install` stays as it is. A word counts as a URL
   when it has a scheme, or when it starts with a host name, such as
   `example.org`, that a path, a query, or a fragment follows.
-- Titles that a window shows only while it loads are never stored.
+- Titles that a window shows only while it is loading are never stored.
 - A notification follows the application filter by the name of its sender, and
   terminals' notifications are left out. The filter also applies to the
-  application that runs as the sender's process, because a sender can declare
-  any name. On macOS, that is the running application that has the name that
-  the banner shows. A notification that names its sender by an app id, such as
-  `org.gnome.Fractal`, is left out when the filter excludes the name in the
-  app's desktop entry or the name of a running application of that id. A
-  Flatpak application's notifications arrive that way on GNOME. A notification
-  without a sender is kept only when capture selects every application and
-  doesn't exclude any.
+  application behind the sender's process, because a sender can declare any
+  name. On macOS, capture resolves that process by finding the running
+  application whose name matches the banner's sender. A notification that names
+  its sender by an app id, such as `org.gnome.Fractal`, is left out when the
+  filter excludes the name in the app's desktop entry or the name of a running
+  application of that id. A Flatpak application's notifications arrive that way
+  on GNOME. A notification without a sender is kept only when capture selects
+  every application and doesn't exclude any.
 - Application names are cleaned like titles, and cut to 64 characters, because
   a notification's sender chooses its name.
 - Credentials are taken out of content, titles, URLs, and notifications with
@@ -74,7 +74,7 @@ The reasons behind the rules above come from testing:
 - A token in a URL appeared in the address bar, the tab title, and the window
   title during page load. Field masking does not cover any of them, which is
   why URLs and titles are scrubbed and why titles that are shown only while a
-  window loads are never stored.
+  window is loading are never stored.
 - Applications expose whatever they display. An editor's output panel exposed a
   `PATH` dump, which is why content goes through the secret filtering that
   history uses.
@@ -100,9 +100,12 @@ The reasons behind the rules above come from testing:
   pages about PINs, ZIP codes, and one-time passwords. Without the rules for
   years, references, and whole words, 70 lines lost numbers that weren't codes,
   mostly years and issue numbers.
-- Secret filtering is best-effort and can be slow on large pages. It took about
-  36 ms for a 170 KB page. A text that takes more than 2 seconds to filter is
-  dropped whole, because keeping it unchecked is worse than losing it.
+- Secret filtering is best-effort and can be slow on large pages. Filtering
+  took about 36 ms for a 170 KB page. Each title, URL, notification, or element
+  tree shares one 2-second redaction budget, set by `REDACTION_BUDGET`. When
+  that budget runs out, capture replaces the current text and every remaining
+  non-empty text in the same tree or record with `****`, because keeping
+  unchecked text is worse than losing that text.
 
 The feature will be compared to Microsoft Recall. It is text-only, local, and
 opt-in, and the defaults have to hold up to that scrutiny. Capture selects
@@ -136,12 +139,13 @@ finds a terminal by what the element reports:
   each part counts as a terminal too.
 
 A terminal stays in the tree as an element with the role `Terminal`, without
-its name, text, or children, and the text shows it as a `[terminal]` line,
-which tells an agent where the terminal is. The parts of one terminal that
-stand side by side show as one line. Capture's scrubber drops the name, the
-text, and the children of a terminal regardless of what a reader handed over,
-so the active window, dialogs, background windows, and the prompt hook all
-follow the same rule. A dialog of a terminal panel, such as VS Code's question
+its name, text, or children. Rendered text shows the element as a `[terminal]`
+line, which tells an agent where the terminal is. The parts of one terminal
+that stand side by side show as one line. Capture's scrubber strips the name,
+text, URL, and children of every `Role::Terminal` and `Role::Secret` element
+regardless of what a reader handed over. As a result, the active window,
+dialogs, background windows, and the prompt hook all follow the same rule as
+defense in depth. A dialog of a terminal panel, such as VS Code's question
 before it ends a running process, is a window of its own and stays readable.
 
 On Linux, a window that a terminal fills by half or more still counts as a
@@ -190,11 +194,12 @@ Edge 158, and Brave 1.100 on Linux, under X11 and sway. It also covered Firefox
   `%@, Private Browsing` builds. The window's identifier,
   `SafariWindow?IsSecure=false&UUID=…`, is the same for both kinds of window.
   Every language's translation of the format is in
-  `/System/Library/PrivateFrameworks/Safari.framework/Resources/<lang>.lproj/Localizable.strings`
-  under the key `"%@, Private Browsing"`. For example, the German format is
+  `/System/Library/PrivateFrameworks/Safari.framework/Resources/`, in
+  `Localizable.loctable` and in `<lang>.lproj/Localizable.strings`, under the
+  key `"%@, Private Browsing"`. For example, the German format is
   `%@, „Privates Surfen“`. The key `"Private Browsing (window title)"` names a
-  private window without a page. Capture reads the formats of every language
-  directory, because Safari can run in another language than the helper.
+  private window without a page. Capture reads the formats of every language,
+  because Safari can run in another language than the helper.
 - **Browsers built on Chromium** mark the window only in the accessible title.
   Chromium and Chrome append " (Incognito)", Edge appends " (InPrivate)", and
   Brave appends " (Private)". Chromium's X11 title lacks the suffix, and the
@@ -219,10 +224,10 @@ The platform backends mark a window as `WindowKind::Private`, and
 active window, the background sweep, and dialogs all ask it, so capture doesn't
 store a segment, a title, or a background record for a private window.
 `private_windows = "capture"` turns the exclusion off. Capture passes the
-setting to every read in `Limits::private_windows`. With the exclusion on, the
-read of a private window holds only the window's kind, so the backend stops
-reading the window as soon as the check finds a mark. With the exclusion off,
-the backend skips the check.
+setting to every `Backend::read` call as a `PrivateWindows` parameter. With the
+exclusion on, the read of a private window holds only the window's kind, so the
+backend stops reading the window as soon as the check finds a mark. With the
+exclusion off, the backend skips the check.
 
 - **A failed check fails the read.** A window counts as private only when it
   carries a mark. A check that can't finish makes the read fail, so capture
@@ -251,9 +256,12 @@ the backend skips the check.
   reaches as a document, takes the privacy of the window above it. An element
   whose role doesn't arrive is checked in the same way, which finds the element
   itself when it is a window. The packs are found beside the executable of the
-  process that owns the application's connection to the bus, through
-  `/proc/<pid>/root` first, so that a sandboxed browser's own view of its files
-  counts. The packs are read on tokio's blocking pool, because the helper runs
+  process that owns the application's connection to the bus, checking
+  `/proc/<pid>/root` first so that a sandboxed browser's own filesystem view
+  counts. For a Flatpak application whose bus connection belongs to
+  `xdg-dbus-proxy`, capture finds the browser or Electron main process in the
+  same Flatpak instance and reads packs beside that process's executable
+  instead. The packs are read on tokio's blocking pool, because the helper runs
   one thread for its events.
 - **On macOS,** a Gecko browser is known by the `Contents/MacOS/XUL` library in
   its bundle, and a browser that is built on Chromium by a framework with
@@ -262,13 +270,15 @@ the backend skips the check.
   `NSRunningApplication` doesn't know fails the check. The check runs before
   the read. Firefox's button is found in the top three levels of the window,
   outside web areas, with one AX call for each element. A sheet or a dialog
-  group takes the privacy of the window that its `AXWindow` names, and of its
-  nearest ancestor that is a window when the named element isn't one. A browser
-  that is built on Chromium shows a page's alert in a window of its own, whose
-  attributes don't name the page's window. The page's window holds the same
-  dialog element below its first group, so the alert's window takes the privacy
-  of the other window of the process that holds the dialog. When no window
-  holds the dialog, the check fails.
+  group resolves to its enclosing window through `AXWindow` or its nearest
+  window ancestor. A browser built on Chromium shows a page's alert in a
+  standalone window whose attributes don't name the page's window. Capture
+  finds the owning browser window through the shared alert element and takes
+  that window's privacy. For any other non-standard browser dialog window
+  without an identified owner, capture checks the dialog's own title and then
+  treats the dialog as private whenever that browser currently has an open
+  private standard window. If any attribute or marker check fails during that
+  scan, the read fails closed.
 
 The harness's `private` scenario passed under sway, X11, KWin, and GNOME with
 Firefox, Chromium, Edge, and Brave in German. The macOS runner's `private`

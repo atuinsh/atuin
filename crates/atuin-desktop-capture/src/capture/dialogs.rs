@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 use tracing::debug;
 
-use super::context::Context;
+use super::context::{Context, WindowRegistry};
 use super::pacing::{Retries, Retry};
 use super::record::{ContentHash, Dialog, Notification, Record, WindowId};
 use super::scrubber::Found;
@@ -61,6 +61,13 @@ impl Appearance {
     }
 }
 
+/// Whether a dialog's content was already handed out within [`REPEAT_WINDOW`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Repeat {
+    Seen,
+    New,
+}
+
 /// What appeared on the desktop.
 enum Arrival<B: Backend> {
     Window(Expected<B>),
@@ -68,10 +75,19 @@ enum Arrival<B: Backend> {
     App(B::App),
 }
 
+/// How capture first learned of an expected dialog window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Opened,
+    Activated,
+}
+
 /// A window that may be a dialog, and waits to be read.
 struct Expected<B: Backend> {
     window: B::Window,
-    announcement: Announcement,
+    source: Source,
+    /// Classification already obtained during activation, preserved if `Opened` upgrades `source`.
+    known_class: Option<WindowClass>,
     retries: DialogRetries,
 }
 
@@ -104,28 +120,70 @@ impl<B: Backend> Dialogs<B> {
         }
     }
 
+    /// Whether an activation of `window` with `class` needs a deferred dialog check.
+    ///
+    /// Regular windows, popups, notice windows, already-queued windows, and windows already
+    /// handed out are skipped so ordinary window switches don't clone handles or schedule timers.
+    pub fn expects_activated(
+        &self,
+        windows: &WindowRegistry<B::Window>,
+        window: &B::Window,
+        class: Option<WindowClass>,
+    ) -> bool {
+        !windows.was_handed_out(window)
+            && matches!(class, None | Some(WindowClass::Dialog | WindowClass::Notification))
+            && !self.appeared.iter().any(|appeared| {
+                matches!(&appeared.arrival, Arrival::Window(expected) if expected.window == *window)
+            })
+    }
+
     /// Looks at `window` once it settles, unless the window waits already.
+    ///
+    /// When [`Announcement::Opened`] arrives for a window that is already queued from an
+    /// activation, the queued entry upgrades to `Opened` and preserves any already-known
+    /// [`WindowClass`], so a reopened dialog isn't skipped and doesn't re-query its class.
     pub fn expect_window(
         &mut self,
         window: B::Window,
         announcement: Announcement,
         settle: Duration,
     ) {
-        if !self.awaits(&window) {
-            self.expect(
-                Arrival::Window(Expected {
-                    window,
-                    announcement,
-                    retries: DialogRetries::default(),
-                }),
-                Instant::now() + settle,
-            );
+        let (source, known_class) = match announcement {
+            Announcement::Opened => (Source::Opened, None),
+            Announcement::Activated(class) => (Source::Activated, class),
+        };
+        for appeared in &mut self.appeared {
+            if let Arrival::Window(expected) = &mut appeared.arrival
+                && expected.window == window
+            {
+                if source == Source::Opened {
+                    expected.source = Source::Opened;
+                }
+                if expected.known_class.is_none() {
+                    expected.known_class = known_class;
+                }
+                return;
+            }
         }
+        self.expect(
+            Arrival::Window(Expected {
+                window,
+                source,
+                known_class,
+                retries: DialogRetries::default(),
+            }),
+            Instant::now() + settle,
+        );
     }
 
     /// Looks at the windows of `app` once the application settles.
     pub fn expect_app(&mut self, app: B::App, settle: Duration) {
         self.expect(Arrival::App(app), Instant::now() + settle);
+    }
+
+    /// Drops pending arrivals when capture pauses on a locked screen.
+    pub fn clear_pending(&mut self) {
+        self.appeared.clear();
     }
 
     /// When the next arrival is due to be looked at.
@@ -142,6 +200,9 @@ impl<B: Backend> Dialogs<B> {
         match self.appeared.swap_remove(first).arrival {
             Arrival::Window(expected) => self.read(ctx, expected).await,
             Arrival::App(app) => {
+                if !ctx.allows_app(&app).await {
+                    return;
+                }
                 for window in ctx.backend.windows(&app).await.unwrap_or_default() {
                     self.expect_window(window, Announcement::Opened, Duration::ZERO);
                 }
@@ -153,40 +214,33 @@ impl<B: Backend> Dialogs<B> {
         self.appeared.push(Appeared { arrival, due });
     }
 
-    /// Whether `window` already waits to be looked at.
-    fn awaits(&self, window: &B::Window) -> bool {
-        self.appeared.iter().any(|appeared| {
-            matches!(&appeared.arrival, Arrival::Window(expected) if expected.window == *window)
-        })
-    }
-
     /// Hands out the expected window as a dialog or a notification when it is one.
     ///
     /// An activation doesn't add a record for a window that capture already handed out. A
     /// window whose class is unknown is classified again once it settles.
     async fn read(&mut self, ctx: &mut Context<B>, expected: Expected<B>) {
         let window = &expected.window;
-        let class = match expected.announcement {
-            Announcement::Activated(_) if ctx.windows.was_handed_out(window) => return,
-            Announcement::Activated(Some(class)) => class,
-            Announcement::Activated(None) | Announcement::Opened => {
-                match ctx.backend.window_class(window).await {
-                    Ok(class) => class,
-                    Err(error) => {
-                        debug!(%error, "the class of a window that may be a dialog is unknown");
-                        self.retry(ctx, expected);
-                        return;
-                    }
-                }
-            }
-        };
-        let Some(appearance) = Appearance::of(class) else {
+        if expected.source == Source::Activated && ctx.windows.was_handed_out(window) {
             return;
-        };
+        }
         let app = ctx.backend.app_of(window);
         if !ctx.allows_app(&app).await {
             return;
         }
+        let class = match expected.known_class {
+            Some(class) => class,
+            None => match ctx.backend.window_class(window).await {
+                Ok(class) => class,
+                Err(error) => {
+                    debug!(%error, "the class of a window that may be a dialog is unknown");
+                    self.retry(ctx, expected);
+                    return;
+                }
+            },
+        };
+        let Some(appearance) = Appearance::of(class) else {
+            return;
+        };
         let read = ctx.read(window).await;
         let reading = match read.value {
             Ok(reading) => reading,
@@ -241,7 +295,7 @@ impl<B: Backend> Dialogs<B> {
             title
         };
         let content = cleaned.into_content();
-        if self.is_repeat(ctx.windows.id(window), content.hash()) {
+        if self.record_recent(ctx.windows.id(window), content.hash()) == Repeat::Seen {
             debug!("the dialog was announced again");
             return None;
         }
@@ -267,19 +321,19 @@ impl<B: Backend> Dialogs<B> {
         })
     }
 
-    /// Whether the same content of the same window was handed out a moment ago. A dialog that
-    /// isn't a repeat is remembered for the next check.
-    fn is_repeat(&mut self, window: WindowId, hash: ContentHash) -> bool {
+    /// Records `(window, hash)` as recently handed out, returning [`Repeat::Seen`] when the same
+    /// window handed out the same content within [`REPEAT_WINDOW`].
+    fn record_recent(&mut self, window: WindowId, hash: ContentHash) -> Repeat {
         let now = Instant::now();
         self.recent.retain(|recent| now.duration_since(recent.at) < REPEAT_WINDOW);
         if self.recent.iter().any(|recent| recent.window == window && recent.hash == hash) {
-            return true;
+            return Repeat::Seen;
         }
         self.recent.push(RecentDialog {
             window,
             hash,
             at: now,
         });
-        false
+        Repeat::New
     }
 }

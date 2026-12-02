@@ -23,10 +23,10 @@ A running daemon applies `atuin setup --desktop-capture` by itself, and setup
 starts the daemon when the daemon isn't running. A daemon that runs with
 `autostart = false` and is not running needs `atuin daemon start`.
 
-A development build and an installed atuin can replace each other's daemon, as
-[Run only this atuin](guide.md#run-only-this-atuin) explains. Keep the shell,
-its hooks, the MCP server, and the daemon on one build, or give a test daemon
-its own `ATUIN_HOME`, configuration, and socket, as the harness does.
+A development build and an installed `atuin` can replace each other's daemon,
+as [Run only this `atuin`](guide.md#run-only-this-atuin) explains. Keep the
+shell, its hooks, the MCP server, and the daemon on one build, or give a test
+daemon its own `ATUIN_HOME`, configuration, and socket, as the harness does.
 
 ## Running another helper
 
@@ -44,25 +44,31 @@ without a daemon restart.
 
 ## The library
 
+On macOS, capture needs the main thread to serve the event loop, so run the
+program inside `Desktop::serve_main_thread`, called from `main`. A backend that
+connects for `Purpose::Capture` starts paused, so call `backend.resume()`
+before polling `Capture`.
+
 ```rust
 use atuin_desktop_capture::{
     Backend as _, Capture, Config, Desktop, Purpose, Record,
 };
 
 let backend = Desktop::connect(Purpose::Capture).await?;
+backend.resume();
 let mut capture = Capture::new(backend, Config::default());
 while let Some(record) = capture.next().await {
     match record {
-        // App, title, URL, start time.
+        // Segment id, window id, app, title, URL, start time.
         Record::SegmentStarted(segment) => {}
-        // Trigger, and a changed tree or the hash of an unchanged one.
+        // Segment id, time, trigger, and changed content or an unchanged hash and read cost.
         Record::Snapshot(snapshot) => {}
         Record::SegmentEnded { segment, at } => {}
-        // App, title, element tree, hash, read cost.
+        // Window id, app, title, time, and content.
         Record::Dialog(dialog) => {}
-        // App, title, content.
+        // App, title, time, and content.
         Record::Notification(notification) => {}
-        // App, title, URL, element tree, hash, read cost.
+        // Window id, app, title, URL, time, trigger, and content.
         Record::Background(background) => {}
     }
 }
@@ -157,9 +163,12 @@ step 8.
    `dialog`.
 
 10. In the same Claude Code session, ask "what was that error?". The prompt's
-    context holds a line `<time> dialog in zenity: Error`. To answer, Claude
-    Code reads the dialog with `atuin_desktop_read`, so the answer must quote
-    "Copy failed: no space left on device".
+    context holds a line
+    `<time> dialog in zenity: Copy failed: no space left on device`. Because
+    the dialog's message is already in the prompt context, the answer must
+    quote "Copy failed: no space left on device". Claude Code needs
+    `atuin_desktop_read` only when a longer dialog is truncated past 300
+    columns, or when Claude Code needs the full text of a window.
 
 To watch the hook run, start Claude Code with
 `claude --debug=hooks --debug-file /tmp/claude-hooks.log`, and look for the

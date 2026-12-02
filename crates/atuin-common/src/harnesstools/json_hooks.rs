@@ -1,4 +1,4 @@
-//! Shared install logic for harnesses that register atuin through a Claude-Code-style JSON hook
+//! Shared install logic for harnesses that register Atuin through a Claude-Code-style JSON hook
 //! config.
 //!
 //! TODO(markovejnovic): This is a little bit of legacy slop and should be revisited.
@@ -9,58 +9,59 @@ use serde_json::{Map, Value, json};
 
 use super::InstallHookError;
 
-/// The tool events atuin records a shell command's start and end from, each under the matcher of
-/// the harness's shell tool.
+/// The tool events that Atuin records a shell command's start and end from, each under the matcher
+/// of the harness's shell tool.
 const HOOK_EVENT_TYPES: &[&str] = &["PreToolUse", "PostToolUse", "PostToolUseFailure"];
 
 /// The event for the prompts that the user submits, which Atuin registers only for desktop
 /// capture. [`install_prompt_hook`] registers it.
 const PROMPT_EVENT_TYPE: &str = "UserPromptSubmit";
 
-/// The event a harness runs as a session starts, before its first message, which atuin hears to
-/// tell who the session's thread will be shared with before then.
+/// The event that a harness runs as a session starts, before its first message, which Atuin hears
+/// to tell who the session's thread will be shared with before then.
 const SESSION_START: &str = "SessionStart";
 
-/// What atuin's `SessionStart` hook matches: each way a session starts (`startup`, `resume`,
+/// What Atuin's `SessionStart` hook matches: each way a session starts (`startup`, `resume`,
 /// `clear`, `compact`), as a regex both Claude Code and Codex take. A matcher at all, rather than
 /// none, as Codex hashes the hooks it trusts with their matcher.
 const EVERY_START: &str = ".*";
 
-/// Whether atuin hears of a harness's sessions starting, as well as of its shell commands.
+/// Whether Atuin hears of a harness's sessions starting, as well as of its shell commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionStarts {
     Heard,
-    /// The harness has no `SessionStart` event in this shape, or atuin hasn't checked it has.
+    /// The harness doesn't provide a `SessionStart` event in this shape, or Atuin hasn't checked
+    /// whether it does.
     Unheard,
 }
 
-/// The events atuin hooks, each with the matcher its entry runs under.
+/// The events that Atuin hooks, each with the matcher its entry runs under.
 fn hooked_events(matcher: &str, starts: SessionStarts) -> Vec<(&'static str, &str)> {
     let tools = HOOK_EVENT_TYPES.iter().map(|event| (*event, matcher));
     let start = (starts == SessionStarts::Heard).then_some((SESSION_START, EVERY_START));
     tools.chain(start).collect()
 }
 
-/// Every event an atuin hook can sit in, which taking atuin's hooks out looks through. The
+/// Every event that an Atuin hook can sit in, which taking Atuin's hooks out looks through. The
 /// prompt hook's event is among them.
 fn every_event() -> impl Iterator<Item = &'static str> {
     HOOK_EVENT_TYPES.iter().copied().chain([SESSION_START, PROMPT_EVENT_TYPE])
 }
 
-/// How a hook entry tells the harness to run atuin.
+/// How a hook entry tells the harness to run `atuin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookStyle {
     /// A `command` string, run through the harness's shell.
     Shell,
-    /// `exec` and `args`, run directly with no shell. Avoids quoting the executable path, which
+    /// `exec` and `args`, run directly without a shell. Avoids quoting the executable path, which
     /// PowerShell rejects at the start of a command.
     Exec,
 }
 
-/// Merge atuin's command hooks into a Claude-Code-style JSON hook config at `config_path`, leaving
+/// Merge Atuin's command hooks into a Claude-Code-style JSON hook config at `config_path`, leaving
 /// the user's existing keys, values, and ordering intact.
 ///
-/// The hooks run atuin by absolute path, since harnesses do not necessarily run them with the
+/// The hooks run `atuin` by absolute path, since harnesses do not necessarily run them with the
 /// user's shell `PATH`. The path is the one that [`launch_path`](crate::atuin_exe::launch_path)
 /// gives, which outlasts a package manager's upgrade.
 pub async fn install(
@@ -93,16 +94,14 @@ pub async fn install_in(
 /// Merge Atuin's hook for the prompts that the user submits into the JSON hook config at
 /// `config_path`, leaving the other hooks as they are.
 ///
-/// The hook has no matcher, so it runs for every prompt.
+/// The hook omits a matcher so that it runs for every prompt.
 pub async fn install_prompt_hook(
     config_path: &Path,
     harness: &str,
 ) -> Result<(), InstallHookError> {
     let hook = hook_entry(crate::atuin_exe::launch_path().await?, harness, HookStyle::Shell)?;
     edit_hooks(config_path, Value::Object(Map::new()), |hooks| {
-        let before = hooks.clone();
-        add_hook_entry(hooks, PROMPT_EVENT_TYPE, json!({"hooks": [hook]}), harness)?;
-        Ok(*hooks != before)
+        add_hook_entry(hooks, PROMPT_EVENT_TYPE, json!({"hooks": [hook]}), harness)
     })
     .await
 }
@@ -141,7 +140,7 @@ async fn edit_hooks(
     Ok(())
 }
 
-/// Replace the atuin hooks of each of `events` with one `hook` entry under the event's matcher,
+/// Replace the Atuin hooks of each of `events` with one `hook` entry under the event's matcher,
 /// returning whether `hooks` changed.
 ///
 /// Atuin hooks are removed wherever they sit, so reinstalling after an upgrade or a moved binary
@@ -154,28 +153,33 @@ fn add_hook_entries(
     harness: &str,
     hook: &Value,
 ) -> Result<bool, InstallHookError> {
-    let before = hooks.clone();
+    let mut changed = false;
     for (event_type, matcher) in events {
         let installed = json!({
             "matcher": matcher,
             "hooks": [hook],
         });
-        add_hook_entry(hooks, event_type, installed, harness)?;
+        changed |= add_hook_entry(hooks, event_type, installed, harness)?;
     }
 
-    Ok(*hooks != before)
+    Ok(changed)
 }
 
-/// Make `installed` the only entry of `event_type` in `hooks` that runs `atuin hook <harness>`.
+/// Make `installed` the only entry of `event_type` in `hooks` that runs `atuin hook <harness>`,
+/// returning whether `hooks` changed.
 fn add_hook_entry(
     hooks: &mut Map<String, Value>,
     event_type: &str,
     installed: Value,
     harness: &str,
-) -> Result<(), InstallHookError> {
+) -> Result<bool, InstallHookError> {
+    let mut changed = false;
     let entries = hooks
         .entry(event_type)
-        .or_insert_with(|| Value::Array(Vec::new()))
+        .or_insert_with(|| {
+            changed = true;
+            Value::Array(Vec::new())
+        })
         .as_array_mut()
         .ok_or(InstallHookError::Malformed("a hook event is not an array"))?;
 
@@ -185,17 +189,26 @@ fn add_hook_entry(
             continue;
         }
         if let Some(entry_hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+            let before_len = entry_hooks.len();
             entry_hooks.retain(|hook| !hook_invokes_atuin(hook, harness));
+            if entry_hooks.len() != before_len {
+                changed = true;
+            }
         }
     }
+    let before_entries = entries.len();
     entries.retain(|entry| {
         entry.get("hooks").and_then(Value::as_array).is_none_or(|hooks| !hooks.is_empty())
     });
+    if entries.len() != before_entries {
+        changed = true;
+    }
 
     if kept.is_none() {
         entries.push(installed);
+        changed = true;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Build the hook entry that runs `atuin hook <harness>` through `executable`.
@@ -295,8 +308,8 @@ pub async fn uninstall_prompt_hook(
     Ok(true)
 }
 
-/// [`uninstall`] for a config atuin made from `skeleton`, which goes once only that's left of it.
-/// What another tool merged into it keeps it, and stays.
+/// [`uninstall`] for a config that Atuin made from `skeleton`, which goes once only that's left of
+/// it. What another tool merged into it keeps it, and stays.
 pub async fn uninstall_own(
     config_path: &Path,
     harness: &str,
@@ -341,7 +354,7 @@ fn remove_from_stages<'a>(
     stages: impl IntoIterator<Item = &'a str>,
     harness: &str,
 ) -> bool {
-    let before = hooks.clone();
+    let mut changed = false;
     let ours = this_atuins(harness);
     for stage in stages {
         let Some(entries) = hooks.get_mut(stage).and_then(Value::as_array_mut) else {
@@ -350,20 +363,29 @@ fn remove_from_stages<'a>(
         let had_some = !entries.is_empty();
         for entry in entries.iter_mut() {
             if let Some(entry_hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+                let before_len = entry_hooks.len();
                 entry_hooks.retain(|hook| !is_atuins(hook, harness, &ours));
+                if entry_hooks.len() != before_len {
+                    changed = true;
+                }
             }
         }
+        let before_entries = entries.len();
         entries.retain(|entry| {
             entry.get("hooks").and_then(Value::as_array).is_none_or(|hooks| !hooks.is_empty())
         });
+        if entries.len() != before_entries {
+            changed = true;
+        }
         if had_some && entries.is_empty() {
             hooks.remove(stage);
+            changed = true;
         }
     }
-    *hooks != before
+    changed
 }
 
-/// The hook entries this atuin writes for `harness`, in each style.
+/// The hook entries that this `atuin` writes for `harness`, in each style.
 ///
 /// Install writes [`crate::atuin_exe::launch_path`], which is either the running executable or an
 /// `atuin` on `PATH`. [`is_atuins`] already matches an executable named `atuin`, so the running
@@ -376,8 +398,8 @@ fn this_atuins(harness: &str) -> Vec<Value> {
     styles.into_iter().filter_map(|style| hook_entry(&exe, harness, style).ok()).collect()
 }
 
-/// Whether `hook` runs `atuin hook <harness>`: an executable named atuin, or this one, whatever
-/// it's called, as one of `ours`.
+/// Whether `hook` runs `atuin hook <harness>`: an executable named `atuin`, or this one, regardless
+/// of what it is called, as one of `ours`.
 fn is_atuins(hook: &Value, harness: &str, ours: &[Value]) -> bool {
     hook_invokes_atuin(hook, harness) || ours.contains(hook)
 }
@@ -413,7 +435,7 @@ pub fn has_installed(config_path: &Path, harness: &str) -> bool {
     })
 }
 
-/// Whether `command` runs `atuin hook <harness>`, through any path to the atuin executable.
+/// Whether `command` runs `atuin hook <harness>`, through any path to the `atuin` executable.
 pub fn invokes_atuin_hook(command: &str, harness: &str) -> bool {
     let Some(parts) = shlex::split(command) else {
         return false;
@@ -459,7 +481,8 @@ mod tests {
 
     use super::*;
 
-    /// A config atuin made goes with its hooks, unless something else was put in it, which stays.
+    /// A config that Atuin made goes with its hooks, unless something else was put in it, which
+    /// stays.
     #[rstest]
     #[case::alone(json!({}), None)]
     #[case::beside_theirs(
@@ -498,7 +521,8 @@ mod tests {
         assert!(!uninstall_own(&path, "copilot", &skeleton).await.unwrap());
     }
 
-    /// Taken out, atuin's hooks leave the user's behind, and drop the stages they were alone in.
+    /// Taken out, Atuin's hooks leave the user's behind, and drop the stages that they were alone
+    /// in.
     #[rstest]
     #[tokio::test]
     async fn uninstall_leaves_the_users_hooks() {
@@ -558,7 +582,8 @@ mod tests {
         assert!(!uninstall(&path, "claude-code").await.unwrap());
     }
 
-    /// What this atuin installs is found and taken out, whatever its executable is called.
+    /// What this `atuin` installs is found and taken out, regardless of what its executable is
+    /// called.
     #[rstest]
     #[tokio::test]
     async fn the_hooks_this_atuin_installs_come_out(
@@ -635,7 +660,7 @@ mod tests {
         );
     }
 
-    /// A harness that hears sessions start gets atuin's hook for each way one starts, beside its
+    /// A harness that hears sessions start gets Atuin's hook for each way one starts, beside its
     /// tool hooks, and loses it with them.
     #[rstest]
     #[tokio::test]
@@ -658,7 +683,7 @@ mod tests {
         assert_eq!(left, json!({"hooks": {}}));
     }
 
-    /// Installed again, atuin's entry stays where it is, ahead of the user's added since.
+    /// Installed again, Atuin's entry stays where it is, ahead of the user's added since.
     #[rstest]
     fn add_hook_entries_keeps_an_installed_entry_in_place() {
         let command = "/opt/atuin/bin/atuin hook codex";

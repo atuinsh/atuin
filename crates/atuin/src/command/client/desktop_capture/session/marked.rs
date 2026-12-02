@@ -1,10 +1,12 @@
-//! The marked block that setup keeps in a shell file that the user also writes, such as
-//! `~/.profile`: the comment [`MARKER`] and one line that calls `atuin`.
+//! The marked block that setup keeps in user-edited shell files, such as `~/.profile`: the
+//! comment [`MARKER`] and one line that calls `atuin`.
 //!
 //! The functions work on bytes, because the user's file may be in any encoding. The markers and
 //! the lines that setup matches are ASCII.
 
+use std::iter::Peekable;
 use std::ops::Range;
+use std::slice::SplitInclusive;
 
 use super::exec::{ExecPlacement, exec_without_grammar, statement_before_exec};
 use super::syntax::{LOGIN_SUBCOMMAND, MARKER};
@@ -59,17 +61,20 @@ pub enum Placement {
 pub fn with_line(existing: &[u8], line: &str, syntax: Syntax) -> Placed {
     let mut updated = without_line(existing);
     let before_exec = syntax.exec_placement(&updated);
-    let block = MARKER.bytes().chain(*b"\n").chain(line.bytes()).chain(*b"\n");
     let placement = match before_exec {
         ExecPlacement::Before(at) => {
-            updated.splice(at..at, block.chain(*b"\n"));
+            let mut text = Vec::with_capacity(updated.len() + MARKER.len() + line.len() + 3);
+            text.extend_from_slice(&updated[..at]);
+            push_block(&mut text, line);
+            text.push(b'\n');
+            text.extend_from_slice(&updated[at..]);
             return Placed {
-                text: updated,
+                text,
                 placement: Placement::BeforeAnyExec,
             };
         }
-        ExecPlacement::Unknown { .. } => {
-            if let Some(placement) = current_block_placement(existing, line, syntax) {
+        ExecPlacement::Unknown { exec_line } => {
+            if let Some(placement) = current_block_placement(existing, line, exec_line) {
                 return Placed {
                     text: existing.to_vec(),
                     placement,
@@ -79,25 +84,38 @@ pub fn with_line(existing: &[u8], line: &str, syntax: Syntax) -> Placed {
         }
         ExecPlacement::NoExec => Placement::BeforeAnyExec,
     };
+    updated.reserve(MARKER.len() + line.len() + 4);
     match updated.last() {
         None => {}
         Some(b'\n') => updated.push(b'\n'),
         Some(_) => updated.extend_from_slice(b"\n\n"),
     }
-    updated.extend(block);
+    push_block(&mut updated, line);
     Placed {
         text: updated,
         placement,
     }
 }
 
-/// Where the block of `text` is, relative to the first `exec` of `text` that replaces the shell,
-/// when `text`, a file of `syntax`, holds only one block of setup's, and that block holds `line`.
-fn current_block_placement(text: &[u8], line: &str, syntax: Syntax) -> Option<Placement> {
-    let spans = spans(text);
-    let [span] = spans.as_slice() else {
+/// Appends `MARKER` and `line`, each terminated by a newline, to `out`.
+fn push_block(out: &mut Vec<u8>, line: &str) {
+    out.extend_from_slice(MARKER.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(line.as_bytes());
+    out.push(b'\n');
+}
+
+/// Returns the placement of setup's block in `text` relative to `exec_line`.
+///
+/// Returns `None` unless `text` contains a single block from setup whose call matches `line`.
+/// `exec_line` is the byte offset of the first `exec` line after setup's block is removed from
+/// `text`.
+fn current_block_placement(text: &[u8], line: &str, exec_line: usize) -> Option<Placement> {
+    let mut found = spans(text);
+    let span = found.next()?;
+    if found.next().is_some() {
         return None;
-    };
+    }
     let mut block = lines(&text[span.range.start..span.range.end]);
     let is_current =
         block.next().is_some_and(|marker| marker.trim_ascii_end() == MARKER.as_bytes())
@@ -105,11 +123,10 @@ fn current_block_placement(text: &[u8], line: &str, syntax: Syntax) -> Option<Pl
     if !is_current {
         return None;
     }
-    Some(match syntax.exec_placement(text) {
-        ExecPlacement::Unknown { exec_line } if span.range.start < exec_line => {
-            Placement::BeforeAnyExec
-        }
-        _ => Placement::AfterExec,
+    Some(if span.range.start <= exec_line {
+        Placement::BeforeAnyExec
+    } else {
+        Placement::AfterExec
     })
 }
 
@@ -117,13 +134,12 @@ fn current_block_placement(text: &[u8], line: &str, syntax: Syntax) -> Option<Pl
 ///
 /// The blank line that setup added next to a block goes with the block.
 pub fn without_line(existing: &[u8]) -> Vec<u8> {
-    let spans = spans(existing);
     let mut updated = Vec::with_capacity(existing.len());
     let mut kept_from = 0;
     for Span {
         range,
         added_blank_line,
-    } in spans
+    } in spans(existing)
     {
         updated.extend_from_slice(&existing[kept_from..range.start]);
         kept_from = range.end;
@@ -138,50 +154,78 @@ pub fn without_line(existing: &[u8]) -> Vec<u8> {
             } else {
                 1
             };
-        } else if range.end == existing.len() && (updated.ends_with(b"\n\n") || updated == b"\n") {
+        } else if range.end == existing.len() {
             // The blank line before a block at the end.
-            updated.pop();
+            pop_trailing_blank_line(&mut updated);
         }
     }
     updated.extend_from_slice(&existing[kept_from..]);
     updated
 }
 
+/// Removes one trailing blank line that precedes a removed block at the end of the file, handling
+/// both LF and CRLF endings.
+fn pop_trailing_blank_line(updated: &mut Vec<u8>) {
+    if updated.ends_with(b"\n\r\n") || updated == b"\r\n" {
+        updated.truncate(updated.len() - 2);
+    } else if updated.ends_with(b"\n\n") || updated.ends_with(b"\r\n\n") || updated == b"\n" {
+        updated.pop();
+    }
+}
+
 /// What setup wrote in a file, and that removal takes out.
-struct Span {
+pub(super) struct Span {
     range: Range<usize>,
     /// Whether setup added a blank line next to the span, which goes with the span.
     added_blank_line: bool,
 }
 
+type ByteLines<'a> = SplitInclusive<'a, u8, fn(&u8) -> bool>;
+
 /// The lines of `text`, each with its newline.
-fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
-    text.split_inclusive(|&byte| byte == b'\n')
+fn lines(text: &[u8]) -> ByteLines<'_> {
+    text.split_inclusive(|byte| *byte == b'\n')
 }
 
-/// Setup's blocks in `text`. Each holds a marker's line and, when it is setup's own, the line
-/// after the marker. A line of the user's after a marker stays outside, and so does the blank
-/// line next to a marker without a call, which the user may have written.
-fn spans(text: &[u8]) -> Vec<Span> {
-    let mut spans = Vec::new();
-    let mut lines = lines(text).peekable();
-    let mut offset = 0;
-    while let Some(line) = lines.next() {
-        let start = offset;
-        offset += line.len();
-        if !is_marker(line) {
-            continue;
+/// Lazy iterator over setup's marked blocks in a file.
+pub(super) struct Spans<'a> {
+    lines: Peekable<ByteLines<'a>>,
+    offset: usize,
+}
+
+impl Iterator for Spans<'_> {
+    type Item = Span;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(line) = self.lines.next() {
+            let start = self.offset;
+            self.offset += line.len();
+            if !is_marker(line) {
+                continue;
+            }
+            let with_call = self.lines.peek().is_some_and(|next| is_setups_call_line(next));
+            if with_call {
+                self.offset += self.lines.next().map_or(0, <[u8]>::len);
+            }
+            return Some(Span {
+                range: start..self.offset,
+                added_blank_line: with_call,
+            });
         }
-        let with_call = lines.peek().is_some_and(|next| is_setups_call_line(next));
-        if with_call {
-            offset += lines.next().map_or(0, <[u8]>::len);
-        }
-        spans.push(Span {
-            range: start..offset,
-            added_blank_line: with_call,
-        });
+        None
     }
-    spans
+}
+
+/// Yields setup's marked blocks in `text`.
+///
+/// Each block holds a marker line and, when the following line is setup's call, that line as well.
+/// A line of the user's after a marker stays outside the block, and so does any blank line next
+/// to a marker without a call.
+pub(super) fn spans(text: &[u8]) -> Spans<'_> {
+    Spans {
+        lines: lines(text).peekable(),
+        offset: 0,
+    }
 }
 
 fn is_marker(line: &[u8]) -> bool {

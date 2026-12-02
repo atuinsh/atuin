@@ -75,15 +75,18 @@ Scenarios, in `scenarios/`:
   search index, or the data directory.
 - `slow-read`: with a read budget of 150 ms, the page in Chromium is read in
   part and tried again three times.
-- `daemon`: desktop capture through Atuin's daemon, end to end. It installs
-  Atuin's Claude Code hooks, runs
-  `atuin setup --only --desktop-capture --daemon`, starts `atuin daemon start`,
-  and focuses gedit, Kate, and a stand-in for the WG14 proposal N3254 in
-  Firefox. It checks `atuin desktop-capture log` and `status`, and pipes a
-  recorded `UserPromptSubmit` event into the hook command that the Claude Code
-  settings now hold. The context that the hook prints must name the page and
-  Kate. After `atuin desktop-capture stop`, a change of focus must not add a
-  segment.
+- `daemon`: desktop capture through Atuin's daemon, end to end. The scenario
+  runs `atuin setup --only --desktop-capture --daemon` first and installs
+  Atuin's Claude Code hooks second, so that hook installation adds the prompt
+  hook itself. It starts `atuin daemon start` and focuses gedit, Kate, and a
+  stand-in for the WG14 proposal N3254 in Firefox. Then it shows a zenity
+  error dialog for 2 s and sends a notification with a login code. It checks
+  `atuin desktop-capture log` and `status`, and pipes a recorded
+  `UserPromptSubmit` event into the hook command that Claude Code's settings
+  hold. The context that the hook prints must name the N3254 page, Kate, and
+  the zenity dialog. Where the session has a notification service, the stored
+  notification must replace the login code with `[one-time code]`. After
+  `atuin desktop-capture stop`, a change of focus must not add a segment.
 
   The scenario keeps everything in the session's work directory.
   `ATUIN_CONFIG_DIR` and `ATUIN_DATA_DIR` point there, the config gives the

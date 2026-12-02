@@ -13,6 +13,9 @@ use tracing::debug;
 use super::pak::{FoundText, Pak};
 use super::{PrivateTitles, Translations};
 
+/// The placeholder that Chromium's packs use for the page's title.
+const CHROMIUM_PLACEHOLDERS: &[&str] = &["$1"];
+
 /// The English formats of the accessible title of a private window. Each one is the text of
 /// exactly one message in its browser's English pack.
 ///
@@ -31,7 +34,7 @@ impl PrivateTitles {
     /// Chromium, for a browser whose translations can't be read.
     #[must_use]
     pub fn chromium_in_english() -> Self {
-        Self::from_formats(ENGLISH_FORMATS)
+        Self::from_formats(ENGLISH_FORMATS, CHROMIUM_PLACEHOLDERS)
     }
 }
 
@@ -58,7 +61,8 @@ pub fn chromium_titles<P: AsRef<Path>>(
             return None;
         }
     };
-    let mut titles = PrivateTitles::from_formats(found.iter().map(|found| found.text));
+    let mut titles =
+        PrivateTitles::from_formats(found.iter().map(|found| found.text), CHROMIUM_PLACEHOLDERS);
     if found.is_empty() {
         return Some(Translations::Complete(titles));
     }
@@ -96,7 +100,7 @@ fn add_translations(
         return Ok(());
     };
     for found in found {
-        titles.extend(pak.get(found.id)?);
+        titles.extend(pak.get(found.id)?, CHROMIUM_PLACEHOLDERS);
     }
     Ok(())
 }

@@ -9,11 +9,13 @@
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs::{File, TryLockError};
+use std::fs::File;
 use std::io;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use atuin_common::fs::lock::{LockError, LockMode, LockOptions};
+use atuin_common::fs::{sync_dir, sync_tree};
 use atuin_common::os::disk::Disk;
 use atuin_common::units::ByteSize;
 use tracing::warn;
@@ -78,12 +80,18 @@ impl StoreDir {
     ///
     /// The directory must exist.
     pub fn lock(dir: PathBuf) -> Result<Self, StoreError> {
-        let lock = File::create(dir.join(LOCK_FILE)).map_err(StoreError::Files)?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(StoreError::Locked),
-            Err(TryLockError::Error(err)) => return Err(StoreError::Files(err)),
+        let lock = LockOptions {
+            create: true,
+            mode: LockMode::Exclusive,
         }
+        .try_open(&dir.join(LOCK_FILE))
+        .map_err(|err| match err {
+            LockError::WouldBlock => StoreError::Locked,
+            LockError::CreateDir(err) | LockError::Open(err) | LockError::Lock(err) => {
+                StoreError::Files(err)
+            }
+            LockError::Timeout => unreachable!("try_open does not wait for a lock"),
+        })?;
         let newest = newest_generation(&dir).map_err(StoreError::Files)?;
         let store = Self {
             dir,
@@ -121,7 +129,10 @@ impl StoreDir {
 
     /// Starts the next generation in an empty directory.
     pub fn begin(&self) -> io::Result<Partial> {
-        let generation = self.current + 1;
+        let generation = self
+            .current
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("store generation counter overflowed"))?;
         let path = self.path_of(generation, PARTIAL_SUFFIX);
         remove_dir_if_present(&path)?;
         Ok(Partial { path, generation })
@@ -130,10 +141,14 @@ impl StoreDir {
     /// Makes `partial` the current generation, once every file of its database is on disk.
     ///
     /// The generation that `partial` replaces stays on disk until [`remove`](Self::remove). A
-    /// failed commit leaves the current generation current.
-    pub fn commit(&mut self, partial: &Partial) -> io::Result<Replaced> {
-        sync_tree(&partial.path)?;
-        std::fs::rename(&partial.path, self.path_of(partial.generation, ""))?;
+    /// failed commit abandons `partial` and leaves the current generation current.
+    pub fn commit(&mut self, partial: Partial) -> io::Result<Replaced> {
+        let result = sync_tree(&partial.path)
+            .and_then(|()| std::fs::rename(&partial.path, self.path_of(partial.generation, "")));
+        if let Err(err) = result {
+            partial.abandon();
+            return Err(err);
+        }
         self.owes_removal.store(true, Ordering::Release);
         self.current = partial.generation;
         Ok(Replaced(()))
@@ -227,27 +242,6 @@ fn remove_dir_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Syncs every file and directory under `dir`, and `dir` itself.
-fn sync_tree(dir: &Path) -> io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            sync_tree(&entry.path())?;
-        } else {
-            File::open(entry.path())?.sync_all()?;
-        }
-    }
-    sync_dir(dir)
-}
-
-/// Syncs a directory's entries, on the platforms that can open a directory as a file.
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    if cfg!(unix) {
-        File::open(dir)?.sync_all()?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use rstest::{fixture, rstest};
@@ -322,7 +316,7 @@ mod tests {
         let partial = store.begin().expect("begin");
         std::fs::create_dir(partial.path()).expect("create");
         std::fs::write(partial.path().join("0.jnl"), b"").expect("write");
-        store.commit(&partial).expect("commit")
+        store.commit(partial).expect("commit")
     }
 
     #[rstest]

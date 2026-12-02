@@ -38,33 +38,31 @@ pub mod backend;
 pub mod capture;
 mod content;
 pub mod encoding;
-#[cfg(all(feature = "platform", target_os = "linux"))]
-mod flat;
 pub mod layout;
 #[cfg(feature = "link")]
 pub mod link;
 pub mod outline;
 #[cfg(feature = "platform")]
 pub mod platform;
-#[cfg(feature = "platform")]
+#[cfg(all(feature = "platform", any(target_os = "linux", target_os = "macos")))]
 mod private_windows;
 pub mod readiness;
 pub mod render;
 pub mod scrub;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
-#[cfg(all(feature = "platform", target_os = "linux"))]
-mod urls;
+pub mod urls;
 
 pub use crate::backend::{
-    Access, AppIdentity, AppInfo, Backend, Cause, Completeness, Error, Event, EventCount, Extent,
-    Inspect, Limits, Loading, Mark, Node, Notice, Platform, PrivateWindows, ProcessApp, Purpose,
-    ReadStats, Reading, ResponsibilityError, Role, Screen, Visibility, WindowClass, WindowKind,
+    Access, AppIdentity, AppInfo, Backend, Cause, Completeness, Error, Event, Extent, Inspect,
+    Limits, Loading, Mark, Node, Notice, Platform, PrivateWindows, ProcessApp, Purpose, ReadStats,
+    Reading, ResponsibilityError, Role, Screen, Visibility, WindowClass, WindowKind,
 };
 pub use crate::capture::{
     AppFilter, Background, BackgroundReads, Capture, Change, Config, Content, ContentHash, Dialog,
-    EncodedTree, HashMismatch, NextIds, Notification, Output, Parts, Record, Redact, Scope,
-    Segment, SegmentId, Snapshot, SnapshotContent, Stopped, Timing, Trigger, WaitingEdit, WindowId,
+    EncodedTree, HashMismatch, NextIds, Notification, Output, Parts, REDACTION_BUDGET, Record,
+    Redact, Redacted, Scope, Segment, SegmentId, Snapshot, SnapshotContent, Stopped, Timing,
+    Trigger, WaitingEdit, WindowId,
 };
 pub use crate::layout::Frame;
 pub use crate::outline::{Outline, OutlineEntry, Skip};
@@ -73,4 +71,4 @@ pub use crate::platform::Desktop;
 pub use crate::readiness::{
     AccessLifetime, Exposure, MissingAppNotes, Remedy, SessionVariable, UnreadyApp,
 };
-pub use crate::render::{Rendered, is_blank, render};
+pub use crate::render::{Rendered, is_blank, render, render_plain};

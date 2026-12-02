@@ -5,18 +5,19 @@ use std::path::Path;
 use std::sync::Arc;
 
 use atuin_common::db::sqlite::fts::FtsQueryExt as _;
-use atuin_common::db::sqlite::{Sqlite, SqliteOpenOrCreateError};
+use atuin_common::db::sqlite::{Sqlite, SqliteBuilder, SqliteOpenOrCreateError};
 use atuin_common::db::{self};
 use atuin_common::string::StrExt as _;
 use atuin_common::time::SystemTimeExt as _;
 use atuin_desktop_capture::ContentHash;
+use futures::TryStreamExt as _;
 use sqlx::Row as _;
 use uuid::Uuid;
 
-use super::store::{ContentKey, IndexItem, Kinds, SegmentFilter, SegmentKey, SegmentKind};
+use super::store::{ContentKey, IndexItem, SegmentFilter, SegmentKey, SegmentKind};
 
 /// The version of the index's schema, which the index keeps in SQLite's `user_version`.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IndexError {
@@ -30,8 +31,8 @@ pub enum IndexError {
     CheckpointBusy,
 }
 
-/// The most contents that one statement of [`DesktopIndex::missing`] looks up, which keeps the
-/// statement's parameters well under SQLite's limit.
+/// The most items that one bulk statement looks up or deletes, keeping bound parameters well under
+/// SQLite's limit.
 const LOOKUPS_PER_STATEMENT: usize = 256;
 
 /// A full-text index over the text, application, and title of each distinct content.
@@ -49,21 +50,25 @@ pub struct DesktopIndex {
     /// Held by each change of the store that the index then follows, until the index has
     /// followed the change.
     following: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes full-index scrubs so concurrent callers don't contend on FTS5 optimize merges or
+    /// WAL checkpoints.
+    scrubbing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DesktopIndex {
     /// Opens the index at `path`, creating it or rebuilding it empty when its schema version
     /// differs.
     pub async fn open(path: &Path) -> Result<Self, IndexError> {
-        let db = Sqlite::builder(path.as_os_str())
-            .restrict_permissions()
-            .secure_delete()
-            .open()
+        Self::open_with(Sqlite::builder(path.as_os_str()).restrict_permissions().secure_delete())
             .await
-            .map_err(IndexError::Open)?;
+    }
+
+    async fn open_with(builder: SqliteBuilder<'_>) -> Result<Self, IndexError> {
+        let db = builder.open().await.map_err(IndexError::Open)?;
         let index = Self {
             db,
             following: Arc::default(),
+            scrubbing: Arc::default(),
         };
         index.migrate().await?;
         Ok(index)
@@ -78,9 +83,11 @@ impl DesktopIndex {
 
         for statement in [
             "DROP TABLE IF EXISTS scrub_owed",
-            // The one row of `scrub_owed` counts the removals since the last scrub.
+            // The permanent row of `scrub_owed` tracks monotonic counters of removals and
+            // completed scrubs so a scrub can never clear a removal that arrived after it began.
             "CREATE TABLE scrub_owed(id INTEGER PRIMARY KEY CHECK (id = 1), removals INTEGER NOT \
-             NULL)",
+             NULL, scrubbed INTEGER NOT NULL)",
+            "INSERT INTO scrub_owed(id, removals, scrubbed) VALUES (1, 0, 0)",
             "DROP TABLE IF EXISTS text",
             "DROP TABLE IF EXISTS indexed",
             "CREATE TABLE indexed(rowid INTEGER PRIMARY KEY, segment BLOB NOT NULL, hash BLOB NOT \
@@ -93,16 +100,16 @@ impl DesktopIndex {
         ] {
             db::query(statement).execute(pool).await?;
         }
+        // A new file doesn't hold any text. When rebuilding an existing file, checkpoint the
+        // zeroed pages into the main file before advancing `user_version`, so a failed checkpoint
+        // or crash retries the rebuild on the next open.
+        if version != 0 {
+            self.empty_journal().await?;
+        }
         db::query(sqlx::AssertSqlSafe(format!("PRAGMA user_version = {VERSION}")))
             .execute(pool)
             .await?;
-        // A new file doesn't hold any text.
-        if version == 0 {
-            return Ok(());
-        }
-        // `secure_delete` zeroed the pages of the dropped tables in the journal, and the
-        // checkpoint carries the zeroed pages into the main file.
-        self.empty_journal().await
+        Ok(())
     }
 
     /// Waits until no other caller is between a change of the store and the index's update for
@@ -120,6 +127,10 @@ impl DesktopIndex {
 
     /// Indexes `items`, skipping each content that the index already holds.
     pub async fn add<I: IntoIterator<Item = IndexItem>>(&self, items: I) -> Result<(), IndexError> {
+        let mut items = items.into_iter().peekable();
+        if items.peek().is_none() {
+            return Ok(());
+        }
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         Self::insert(&mut tx, items).await?;
         tx.commit().await?;
@@ -154,7 +165,9 @@ impl DesktopIndex {
         tx: &mut sqlx::SqliteConnection,
         items: I,
     ) -> Result<(), IndexError> {
+        let mut app_lower = String::new();
         for item in items {
+            write_lowercase(&item.app, &mut app_lower);
             let rowid: Option<i64> = db::query_scalar(
                 "INSERT INTO indexed(segment, hash, kind, app_lowercase, started_ms) VALUES (?, \
                  ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING rowid",
@@ -162,7 +175,7 @@ impl DesktopIndex {
             .bind(&item.key.segment.0.as_bytes()[..])
             .bind(&item.key.hash.0[..])
             .bind(kind_bit(item.kind))
-            .bind(lowercase(&item.app))
+            .bind(app_lower.as_str())
             .bind(item.started.saturating_unix_millis())
             .fetch_optional(&mut *tx)
             .await?;
@@ -182,23 +195,26 @@ impl DesktopIndex {
 
     /// The contents of `keys` that the index lacks, in the order of `keys`.
     pub async fn missing(&self, keys: &[ContentKey]) -> Result<Vec<ContentKey>, IndexError> {
-        let mut held = HashSet::new();
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut held = HashSet::with_capacity(keys.len());
+        let prefix = "SELECT segment, hash FROM indexed WHERE (segment, hash) IN (VALUES ";
+        let mut statement =
+            String::with_capacity(prefix.len() + LOOKUPS_PER_STATEMENT.min(keys.len()) * 8 + 1);
+        let mut built_len = 0;
         for chunk in keys.chunks(LOOKUPS_PER_STATEMENT) {
-            let mut statement =
-                String::from("SELECT segment, hash FROM indexed WHERE (segment, hash) IN (VALUES ");
-            for n in 0..chunk.len() {
-                statement.push_str(if n == 0 {
-                    "(?, ?)"
-                } else {
-                    ", (?, ?)"
-                });
+            if chunk.len() != built_len {
+                build_pair_values_sql(&mut statement, prefix, chunk.len(), ")");
+                built_len = chunk.len();
             }
-            statement.push(')');
-            let mut query = db::query(sqlx::AssertSqlSafe(statement));
+            let mut query = db::query(sqlx::AssertSqlSafe(statement.as_str()))
+                .persistent(chunk.len() == LOOKUPS_PER_STATEMENT);
             for key in chunk {
                 query = query.bind(&key.segment.0.as_bytes()[..]).bind(&key.hash.0[..]);
             }
-            for row in query.fetch_all(self.db.pool()).await? {
+            let mut rows = query.fetch(self.db.pool());
+            while let Some(row) = rows.try_next().await? {
                 held.insert(key_from_row(&row)?);
             }
         }
@@ -207,23 +223,36 @@ impl DesktopIndex {
 
     /// Removes the rows of the contents `keys`.
     pub async fn remove_contents(&self, keys: &[ContentKey]) -> Result<(), IndexError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
-        for key in keys {
-            let segment = &key.segment.0.as_bytes()[..];
-            let hash = &key.hash.0[..];
-            db::query(
-                "DELETE FROM text WHERE rowid IN (SELECT rowid FROM indexed WHERE segment = ? AND \
-                 hash = ?)",
-            )
-            .bind(segment)
-            .bind(hash)
-            .execute(&mut *tx)
-            .await?;
-            db::query("DELETE FROM indexed WHERE segment = ? AND hash = ?")
-                .bind(segment)
-                .bind(hash)
-                .execute(&mut *tx)
-                .await?;
+        let text_prefix = "DELETE FROM text WHERE rowid IN (SELECT rowid FROM indexed WHERE \
+                           (segment, hash) IN (VALUES ";
+        let indexed_prefix = "DELETE FROM indexed WHERE (segment, hash) IN (VALUES ";
+        let chunk_cap = LOOKUPS_PER_STATEMENT.min(keys.len()) * 8 + 2;
+        let mut text_sql = String::with_capacity(text_prefix.len() + chunk_cap);
+        let mut indexed_sql = String::with_capacity(indexed_prefix.len() + chunk_cap);
+        let mut built_len = 0;
+        for chunk in keys.chunks(LOOKUPS_PER_STATEMENT) {
+            if chunk.len() != built_len {
+                build_pair_values_sql(&mut text_sql, text_prefix, chunk.len(), "))");
+                build_pair_values_sql(&mut indexed_sql, indexed_prefix, chunk.len(), ")");
+                built_len = chunk.len();
+            }
+            let persistent = chunk.len() == LOOKUPS_PER_STATEMENT;
+            let mut text_query =
+                db::query(sqlx::AssertSqlSafe(text_sql.as_str())).persistent(persistent);
+            let mut indexed_query =
+                db::query(sqlx::AssertSqlSafe(indexed_sql.as_str())).persistent(persistent);
+            for key in chunk {
+                let segment = &key.segment.0.as_bytes()[..];
+                let hash = &key.hash.0[..];
+                text_query = text_query.bind(segment).bind(hash);
+                indexed_query = indexed_query.bind(segment).bind(hash);
+            }
+            text_query.execute(&mut *tx).await?;
+            indexed_query.execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -232,10 +261,13 @@ impl DesktopIndex {
     /// Removes every content of `segments`, and notes that the index owes a
     /// [scrub](Self::scrub).
     pub async fn remove(&self, segments: &[SegmentKey]) -> Result<(), IndexError> {
+        if segments.is_empty() {
+            return Ok(());
+        }
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         db::query(
-            "INSERT INTO scrub_owed(id, removals) VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET \
-             removals = removals + 1",
+            "INSERT INTO scrub_owed(id, removals, scrubbed) VALUES (1, 1, 0) ON CONFLICT(id) DO \
+             UPDATE SET removals = removals + 1",
         )
         .execute(&mut *tx)
         .await?;
@@ -249,6 +281,9 @@ impl DesktopIndex {
     /// The removal doesn't note a scrub, because the scrub after the store's next rewrite takes
     /// the text of evicted segments out of the index's files.
     pub async fn remove_evicted(&self, segments: &[SegmentKey]) -> Result<(), IndexError> {
+        if segments.is_empty() {
+            return Ok(());
+        }
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         Self::delete_segments(&mut tx, segments).await?;
         tx.commit().await?;
@@ -259,18 +294,31 @@ impl DesktopIndex {
         tx: &mut sqlx::SqliteConnection,
         segments: &[SegmentKey],
     ) -> Result<(), IndexError> {
-        for segment in segments {
-            let segment = &segment.0.as_bytes()[..];
-            db::query(
-                "DELETE FROM text WHERE rowid IN (SELECT rowid FROM indexed WHERE segment = ?)",
-            )
-            .bind(segment)
-            .execute(&mut *tx)
-            .await?;
-            db::query("DELETE FROM indexed WHERE segment = ?")
-                .bind(segment)
-                .execute(&mut *tx)
-                .await?;
+        let text_prefix =
+            "DELETE FROM text WHERE rowid IN (SELECT rowid FROM indexed WHERE segment IN (";
+        let indexed_prefix = "DELETE FROM indexed WHERE segment IN (";
+        let chunk_cap = LOOKUPS_PER_STATEMENT.min(segments.len()) * 3 + 2;
+        let mut text_sql = String::with_capacity(text_prefix.len() + chunk_cap);
+        let mut indexed_sql = String::with_capacity(indexed_prefix.len() + chunk_cap);
+        let mut built_len = 0;
+        for chunk in segments.chunks(LOOKUPS_PER_STATEMENT) {
+            if chunk.len() != built_len {
+                build_in_list_sql(&mut text_sql, text_prefix, chunk.len(), "))");
+                build_in_list_sql(&mut indexed_sql, indexed_prefix, chunk.len(), ")");
+                built_len = chunk.len();
+            }
+            let persistent = chunk.len() == LOOKUPS_PER_STATEMENT;
+            let mut text_query =
+                db::query(sqlx::AssertSqlSafe(text_sql.as_str())).persistent(persistent);
+            let mut indexed_query =
+                db::query(sqlx::AssertSqlSafe(indexed_sql.as_str())).persistent(persistent);
+            for segment in chunk {
+                let bytes = &segment.0.as_bytes()[..];
+                text_query = text_query.bind(bytes);
+                indexed_query = indexed_query.bind(bytes);
+            }
+            text_query.execute(&mut *tx).await?;
+            indexed_query.execute(&mut *tx).await?;
         }
         Ok(())
     }
@@ -283,46 +331,53 @@ impl DesktopIndex {
     /// merge holds the database, the reconciler's next pass indexes the write's contents. A scrub
     /// that succeeds settles the scrubs that the index owed before the scrub began.
     pub async fn scrub(&self) -> Result<(), IndexError> {
-        let pool = self.db.pool();
-        let removals = self.owed_removals().await?;
+        let _scrubbing = self.scrubbing.lock().await;
+        let removals = self.removal_counter().await?;
         // A removal from a contentless table leaves the row's tokens in the full-text segments
         // until a merge drops them.
-        db::query("INSERT INTO text(text) VALUES('optimize')").execute(pool).await?;
+        db::query("INSERT INTO text(text) VALUES('optimize')").execute(self.db.pool()).await?;
         // The journal keeps the pages that held the text, from before the merge zeroed them.
         self.empty_journal().await?;
-        // A removal during the scrub counts one more, so its note stays.
-        if let Some(removals) = removals {
-            db::query("DELETE FROM scrub_owed WHERE id = 1 AND removals = ?")
-                .bind(removals)
-                .execute(pool)
-                .await?;
-        }
-        Ok(())
+        // A removal that arrived during the scrub incremented `removals`, so advancing `scrubbed`
+        // only to the count read before the merge leaves `removals > scrubbed`.
+        self.settle_scrub(removals).await
     }
 
     /// Whether a removal is waiting for a [scrub](Self::scrub).
     pub async fn owes_scrub(&self) -> Result<bool, IndexError> {
-        Ok(self.owed_removals().await?.is_some())
+        let owed: bool =
+            db::query_scalar("SELECT removals > scrubbed FROM scrub_owed WHERE id = 1")
+                .fetch_one(self.db.pool())
+                .await?;
+        Ok(owed)
     }
 
-    /// How many removals the owed scrub follows, or `None` when the index doesn't owe a scrub.
-    async fn owed_removals(&self) -> Result<Option<i64>, IndexError> {
+    /// The current monotonic count of removals recorded in `scrub_owed`.
+    async fn removal_counter(&self) -> Result<i64, IndexError> {
         Ok(db::query_scalar("SELECT removals FROM scrub_owed WHERE id = 1")
-            .fetch_optional(self.db.pool())
+            .fetch_one(self.db.pool())
             .await?)
+    }
+
+    /// Advances the settled scrub counter up to `removals` without ever moving it backward.
+    async fn settle_scrub(&self, removals: i64) -> Result<(), IndexError> {
+        db::query("UPDATE scrub_owed SET scrubbed = max(scrubbed, ?) WHERE id = 1")
+            .bind(removals)
+            .execute(self.db.pool())
+            .await?;
+        Ok(())
     }
 
     /// Every segment that the index holds a content of.
     pub async fn indexed_segments(&self) -> Result<Vec<SegmentKey>, IndexError> {
-        let rows: Vec<Vec<u8>> = db::query_scalar("SELECT DISTINCT segment FROM indexed")
-            .fetch_all(self.db.pool())
-            .await?;
-        rows.iter()
-            .map(|bytes| {
-                let segment = Uuid::from_slice(bytes).map_err(|_| IndexError::MalformedKey)?;
-                Ok(SegmentKey(segment))
-            })
-            .collect()
+        let mut rows = db::query("SELECT DISTINCT segment FROM indexed").fetch(self.db.pool());
+        let mut segments = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            let bytes: &[u8] = row.try_get(0)?;
+            let segment = Uuid::from_slice(bytes).map_err(|_| IndexError::MalformedKey)?;
+            segments.push(SegmentKey(segment));
+        }
+        Ok(segments)
     }
 
     /// Moves the journal's pages into the main file and truncates the journal to nothing.
@@ -347,6 +402,9 @@ impl DesktopIndex {
         filter: &SegmentFilter,
         limit: u32,
     ) -> Result<Vec<ContentKey>, IndexError> {
+        if limit == 0 || filter.matches_nothing() {
+            return Ok(Vec::new());
+        }
         // The newest of two contents that rank the same comes first.
         let statement = db::query(
             "SELECT segment, hash FROM (SELECT segment, hash, rank, rowid, row_number() OVER \
@@ -360,51 +418,80 @@ impl DesktopIndex {
             return Ok(Vec::new());
         };
         let app = filter.app.as_deref().map(lowercase);
-        let rows = statement
-            .bind(kinds_mask(&filter.kinds))
+        let mut rows = statement
+            .bind(i64::from(filter.kinds.bits()))
             .bind(app.as_deref())
             .bind(app.as_deref())
             .bind(filter.to.saturating_unix_millis())
             .bind(i64::from(limit))
-            .fetch_all(self.db.pool())
-            .await?;
-        rows.iter().map(key_from_row).collect()
+            .fetch(self.db.pool());
+        let mut results = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            results.push(key_from_row(&row)?);
+        }
+        Ok(results)
     }
 
     /// The last `Observed` record that a reconciliation indexed.
     pub async fn reconciled_through(&self) -> Result<Option<Uuid>, IndexError> {
-        let record: Option<Vec<u8>> =
-            db::query_scalar("SELECT record FROM reconciled WHERE id = 1")
-                .fetch_optional(self.db.pool())
-                .await?;
-        record
-            .map(|record| Uuid::from_slice(&record).map_err(|_| IndexError::MalformedKey))
-            .transpose()
+        let Some(row) = db::query("SELECT record FROM reconciled WHERE id = 1")
+            .fetch_optional(self.db.pool())
+            .await?
+        else {
+            return Ok(None);
+        };
+        let bytes: &[u8] = row.try_get(0)?;
+        let record = Uuid::from_slice(bytes).map_err(|_| IndexError::MalformedKey)?;
+        Ok(Some(record))
     }
+}
+
+/// Writes `prefix` followed by `count` `(?, ?)` placeholders and `suffix` into `out`.
+fn build_pair_values_sql(out: &mut String, prefix: &str, count: usize, suffix: &str) {
+    out.clear();
+    out.push_str(prefix);
+    for n in 0..count {
+        out.push_str(if n == 0 {
+            "(?, ?)"
+        } else {
+            ", (?, ?)"
+        });
+    }
+    out.push_str(suffix);
+}
+
+/// Writes `prefix` followed by `count` `?` placeholders and `suffix` into `out`.
+fn build_in_list_sql(out: &mut String, prefix: &str, count: usize, suffix: &str) {
+    out.clear();
+    out.push_str(prefix);
+    for n in 0..count {
+        out.push_str(if n == 0 {
+            "?"
+        } else {
+            ", ?"
+        });
+    }
+    out.push_str(suffix);
+}
+
+/// Writes the lowercase comparison form of `app` into `out`, matching [`SegmentFilter::matches_app`].
+fn write_lowercase(app: &str, out: &mut String) {
+    out.clear();
+    out.reserve(app.len());
+    out.extend(app.lowercase_chars());
 }
 
 /// The form of an application's name that the index compares, which matches names as
 /// [`SegmentFilter::matches_app`] does.
 fn lowercase(app: &str) -> String {
-    app.lowercase_chars().collect()
+    let mut out = String::with_capacity(app.len());
+    out.extend(app.lowercase_chars());
+    out
 }
 
 /// The bit of a segment kind in a mask of kinds.
 const fn kind_bit(kind: SegmentKind) -> i64 {
-    match kind {
-        SegmentKind::Active => 1,
-        SegmentKind::Dialog => 2,
-        SegmentKind::Background => 4,
-        SegmentKind::Notification => 8,
-    }
-}
-
-/// The mask of the bits of `kinds`.
-fn kinds_mask(kinds: &Kinds) -> i64 {
-    match kinds {
-        Kinds::All => -1,
-        Kinds::Only(kinds) => kinds.iter().fold(0, |mask, &kind| mask | kind_bit(kind)),
-    }
+    kind.bit() as i64
 }
 
 fn key_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ContentKey, IndexError> {
@@ -425,16 +512,23 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::desktop_capture::store::Kinds;
     use crate::desktop_capture::testing::records::everything;
     use crate::desktop_capture::testing::{
         OpenedIndex, dir, files_holding, indexed_keys as found, opened_index,
     };
 
     fn item(n: u8, app: &str, title: &str, text: &str) -> IndexItem {
+        item_u32(u32::from(n), app, title, text)
+    }
+
+    fn item_u32(n: u32, app: &str, title: &str, text: &str) -> IndexItem {
+        let mut hash = [0_u8; 32];
+        hash[..4].copy_from_slice(&n.to_be_bytes());
         IndexItem {
             key: ContentKey {
                 segment: SegmentKey(Uuid::from_u128(n.into())),
-                hash: ContentHash([n; 32]),
+                hash: ContentHash(hash),
             },
             kind: SegmentKind::Active,
             app: Arc::from(app),
@@ -510,6 +604,38 @@ mod tests {
         assert_eq!(rows, 1);
     }
 
+    /// Bulk segment and content removals work across the 256-item statement chunk boundary.
+    #[rstest]
+    #[tokio::test]
+    async fn bulk_removals_cross_chunk_boundaries(#[future(awt)] opened_index: OpenedIndex) {
+        let index = &opened_index.index;
+        let total = u32::try_from(LOOKUPS_PER_STATEMENT).expect("small") + 50;
+        let items: Vec<_> = (1..=total).map(|n| item_u32(n, "kate", "t", "needle")).collect();
+        index.add(items.clone()).await.expect("add");
+
+        let half = LOOKUPS_PER_STATEMENT + 10;
+        let content_keys: Vec<_> = items[..half].iter().map(|i| i.key).collect();
+        index.remove_contents(&content_keys).await.expect("remove_contents");
+        assert_eq!(index.indexed_segments().await.expect("segments").len(), items.len() - half);
+
+        let rest_segments: Vec<_> = items[half..].iter().map(|i| i.key.segment).collect();
+        index.remove(&rest_segments).await.expect("remove segments");
+        assert!(index.indexed_segments().await.expect("segments").is_empty());
+        assert!(found(index, "needle").await.is_empty());
+    }
+
+    /// Empty input slices short-circuit without marking `scrub_owed`.
+    #[rstest]
+    #[tokio::test]
+    async fn empty_mutations_do_not_mark_scrub_owed(#[future(awt)] opened_index: OpenedIndex) {
+        let index = &opened_index.index;
+        index.add([]).await.expect("add empty");
+        index.remove(&[]).await.expect("remove empty");
+        index.remove_evicted(&[]).await.expect("remove_evicted empty");
+        index.remove_contents(&[]).await.expect("remove_contents empty");
+        assert!(!index.owes_scrub().await.expect("owes_scrub"));
+    }
+
     #[rstest]
     #[tokio::test]
     async fn search_finds_text_app_and_title(#[future(awt)] opened_index: OpenedIndex) {
@@ -557,14 +683,14 @@ mod tests {
     /// A search keeps the segments of the filter's application and kinds, and leaves out the
     /// segments that started after the filter's range.
     #[rstest]
-    #[case::everything(None, Kinds::All, 100, &[1, 2, 3, 4])]
-    #[case::app(Some("kate"), Kinds::All, 100, &[2, 3])]
-    #[case::app_in_any_case(Some("KaTe"), Kinds::All, 100, &[2, 3])]
-    #[case::non_ascii_app_in_any_case(Some("éCRIRE"), Kinds::All, 100, &[4])]
-    #[case::kind(None, Kinds::Only(vec![SegmentKind::Dialog]), 100, &[3])]
-    #[case::kinds(None, Kinds::Only(vec![SegmentKind::Active, SegmentKind::Dialog]), 100, &[1, 3, 4])]
-    #[case::started_by(None, Kinds::All, 2, &[1, 2])]
-    #[case::none(Some("gedit"), Kinds::Only(vec![SegmentKind::Background]), 100, &[])]
+    #[case::everything(None, Kinds::ALL, 100, &[1, 2, 3, 4])]
+    #[case::app(Some("kate"), Kinds::ALL, 100, &[2, 3])]
+    #[case::app_in_any_case(Some("KaTe"), Kinds::ALL, 100, &[2, 3])]
+    #[case::non_ascii_app_in_any_case(Some("éCRIRE"), Kinds::ALL, 100, &[4])]
+    #[case::kind(None, Kinds::only(SegmentKind::Dialog), 100, &[3])]
+    #[case::kinds(None, Kinds::from_slice(&[SegmentKind::Active, SegmentKind::Dialog]), 100, &[1, 3, 4])]
+    #[case::started_by(None, Kinds::ALL, 2, &[1, 2])]
+    #[case::none(Some("gedit"), Kinds::only(SegmentKind::Background), 100, &[])]
     #[tokio::test]
     async fn search_applies_the_filter(
         #[future(awt)] opened_index: OpenedIndex,
@@ -640,28 +766,69 @@ mod tests {
         assert_eq!(found(index, "one").await, [gone.key]);
     }
 
-    /// A removal owes a scrub until a scrub succeeds, also after the index opens again. The
+    /// A removal owes a scrub until a scrub succeeds, across multiple rounds and reopens. The
     /// removal of evicted segments leaves the scrub to the store's next rewrite.
     #[rstest]
     #[tokio::test]
     async fn a_removal_owes_a_scrub_until_a_scrub_succeeds(dir: TempDir) {
         let path = dir.path().join("index.sqlite");
-        let index = DesktopIndex::open(&path).await.expect("open");
-        let evicted = item(1, "kate", "a", "first");
-        let deleted = item(2, "kate", "b", "second");
-        index.add([evicted.clone(), deleted.clone()]).await.expect("add");
-        assert!(!index.owes_scrub().await.expect("read"));
+        for round in 0_u8..2 {
+            let index = DesktopIndex::open(&path).await.expect("open");
+            let evicted = item(round * 2 + 1, "kate", "a", "first");
+            let deleted = item(round * 2 + 2, "kate", "b", "second");
+            index.add([evicted.clone(), deleted.clone()]).await.expect("add");
+            assert!(!index.owes_scrub().await.expect("read"));
 
-        index.remove_evicted(&[evicted.key.segment]).await.expect("remove");
-        assert!(!index.owes_scrub().await.expect("read"));
-        index.remove(&[deleted.key.segment]).await.expect("remove");
-        assert!(index.owes_scrub().await.expect("read"));
-        index.db.close().await;
-        let index = DesktopIndex::open(&path).await.expect("open again");
-        assert!(index.owes_scrub().await.expect("read"));
+            index.remove_evicted(&[evicted.key.segment]).await.expect("remove");
+            assert!(!index.owes_scrub().await.expect("read"));
+            index.remove(&[deleted.key.segment]).await.expect("remove");
+            assert!(index.owes_scrub().await.expect("read"));
+            index.db.close().await;
 
-        index.scrub().await.expect("scrub");
-        assert!(!index.owes_scrub().await.expect("read"));
+            let index = DesktopIndex::open(&path).await.expect("open again");
+            assert!(index.owes_scrub().await.expect("read"));
+
+            index.scrub().await.expect("scrub");
+            assert!(!index.owes_scrub().await.expect("read"));
+            index.db.close().await;
+        }
+    }
+
+    /// An earlier scrub that finishes after a newer removal cannot clear the newer removal's
+    /// owed-scrub state, across multiple rounds.
+    #[rstest]
+    #[tokio::test]
+    async fn an_earlier_scrub_does_not_clear_a_newer_removal(dir: TempDir) {
+        let path = dir.path().join("index.sqlite");
+        for round in 0_u8..2 {
+            let index = DesktopIndex::open(&path).await.expect("open");
+            let first = item(round * 2 + 1, "kate", "a", "first");
+            let second = item(round * 2 + 2, "kate", "b", "second");
+            index.add([first.clone(), second.clone()]).await.expect("add");
+
+            // First removal bumps the counter; scrub snapshots that counter before running.
+            index.remove(&[first.key.segment]).await.expect("first remove");
+            let started_at = index.removal_counter().await.expect("read counter");
+
+            // A second removal arrives before the earlier scrub settles.
+            index.remove(&[second.key.segment]).await.expect("second remove");
+            index.settle_scrub(started_at).await.expect("settle earlier scrub");
+            assert!(
+                index.owes_scrub().await.expect("owes_scrub"),
+                "round {round}: second removal must still owe a scrub"
+            );
+
+            // Even settling an older counter again never moves `scrubbed` backward or hides the
+            // owed scrub across a reopen.
+            index.db.close().await;
+            let index = DesktopIndex::open(&path).await.expect("reopen");
+            assert!(index.owes_scrub().await.expect("owes_scrub after reopen"));
+
+            // A full scrub now settles both removals.
+            index.scrub().await.expect("full scrub");
+            assert!(!index.owes_scrub().await.expect("cleared after full scrub"));
+            index.db.close().await;
+        }
     }
 
     #[rstest]
@@ -712,7 +879,8 @@ mod tests {
     }
 
     /// A scrub after a removal doesn't leave any word of the removed content in the index's main
-    /// file, journal, or shared memory file, also among many other contents.
+    /// file, journal, or shared memory file, also among many other contents and across multiple
+    /// rounds.
     #[rstest]
     #[tokio::test]
     async fn a_scrub_leaves_no_trace_in_the_index_files(
@@ -726,20 +894,23 @@ mod tests {
             item(n, "kate", "notes", &text.join(" "))
         });
         index.add(filler).await.expect("add");
-        let secret = item(1, "rhythmbox", "zanzibar", "quokka zanzibar");
-        index.add([secret.clone()]).await.expect("add");
         let dir = opened_index.dir.path();
-        assert_eq!(files_holding_secret_words(dir).len(), SECRET_WORDS.len());
 
-        match removal {
-            Removal::Segment => index.remove(&[secret.key.segment]).await,
-            Removal::Content => index.remove_contents(&[secret.key]).await,
+        for round in 1_u8..=2 {
+            let secret = item(round, "rhythmbox", "zanzibar", "quokka zanzibar");
+            index.add([secret.clone()]).await.expect("add");
+            assert_eq!(files_holding_secret_words(dir).len(), SECRET_WORDS.len());
+
+            match removal {
+                Removal::Segment => index.remove(&[secret.key.segment]).await,
+                Removal::Content => index.remove_contents(&[secret.key]).await,
+            }
+            .expect("remove");
+            index.scrub().await.expect("scrub");
+
+            assert_eq!(files_holding_secret_words(dir), []);
+            assert_eq!(found(index, "w10000").await.len(), 1);
         }
-        .expect("remove");
-        index.scrub().await.expect("scrub");
-
-        assert_eq!(files_holding_secret_words(dir), []);
-        assert_eq!(found(index, "w10000").await.len(), 1);
     }
 
     /// A rebuild for a different schema version doesn't leave any of the old index's text in
@@ -805,5 +976,63 @@ mod tests {
         reopened.add([item(2, "a", "b", "fresh")]).await.expect("add");
         let again = DesktopIndex::open(&path).await.expect("open at the same version");
         assert_eq!(found(&again, "fresh").await.len(), 1);
+    }
+
+    /// A `CheckpointBusy` failure during a rebuild leaves `user_version` un-advanced so the next
+    /// open retries the rebuild and empties the journal once the reader finishes.
+    #[rstest]
+    #[tokio::test]
+    async fn migrate_checkpoint_busy_leaves_user_version_for_retry(
+        #[future(awt)] opened_index: OpenedIndex,
+    ) {
+        use sqlx::Connection as _;
+
+        let OpenedIndex { dir, index } = opened_index;
+        let path = dir.path().join("index.sqlite");
+        let secret = item(1, "rhythmbox", "zanzibar", "quokka zanzibar");
+        index.add([secret]).await.expect("add");
+        let stale_version = VERSION + 1;
+        db::query(sqlx::AssertSqlSafe(format!("PRAGMA user_version = {stale_version}")))
+            .execute(index.db.pool())
+            .await
+            .expect("set stale version");
+        index.db.close().await;
+        drop(index);
+
+        // Hold a WAL read snapshot on a second connection so the rebuild's checkpoint fails.
+        let mut reader =
+            sqlx::SqliteConnection::connect(&path.to_string_lossy()).await.expect("connect reader");
+        db::query("BEGIN DEFERRED").execute(&mut reader).await.expect("begin read");
+        let rows: i64 = db::query_scalar("SELECT count(*) FROM indexed")
+            .fetch_one(&mut reader)
+            .await
+            .expect("read");
+        assert_eq!(rows, 1);
+
+        let blocked = DesktopIndex::open_with(
+            Sqlite::builder(path.as_os_str())
+                .restrict_permissions()
+                .secure_delete()
+                .busy_timeout(Duration::from_millis(50)),
+        )
+        .await;
+        assert!(matches!(blocked, Err(IndexError::CheckpointBusy)), "{blocked:?}");
+
+        db::query("ROLLBACK").execute(&mut reader).await.expect("end read");
+        let version_after_failure: i64 =
+            db::query_scalar("PRAGMA user_version").fetch_one(&mut reader).await.expect("version");
+        assert_eq!(version_after_failure, stale_version);
+        reader.close().await.expect("close reader");
+
+        // With the reader gone, the next open retries the rebuild, advances `user_version`, and
+        // scrubs the old text from disk.
+        let reopened = DesktopIndex::open(&path).await.expect("retry open");
+        let version: i64 = db::query_scalar("PRAGMA user_version")
+            .fetch_one(reopened.db.pool())
+            .await
+            .expect("version");
+        assert_eq!(version, VERSION);
+        assert!(found(&reopened, "zanzibar").await.is_empty());
+        assert_eq!(files_holding_secret_words(dir.path()), []);
     }
 }

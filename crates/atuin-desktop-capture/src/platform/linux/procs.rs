@@ -1,18 +1,16 @@
 //! Finds running browsers and Electron applications through `/proc`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::PathBuf;
-
-use memchr::memmem;
+use std::path::{Path, PathBuf};
 
 pub struct Process {
     pid: u32,
     parent: u32,
     exe: PathBuf,
-    /// The arguments, separated by NUL bytes.
-    cmdline: Vec<u8>,
-    sandbox: Sandbox,
+    is_helper: bool,
 }
 
 /// The sandbox that a process runs in.
@@ -29,81 +27,136 @@ pub enum Sandbox {
 }
 
 /// Lists the processes of the current user.
+///
+/// Reusable scratch buffers keep `/proc` scanning from retaining command lines or reallocating
+/// intermediate strings. Flatpak sandbox metadata is queried lazily via [`sandbox_of`].
 pub fn own_processes() -> impl Iterator<Item = Process> {
     let own_uid = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
+    let mut path = PathBuf::with_capacity(64);
+    let mut cmdline = Vec::with_capacity(256);
+    let mut stat = String::with_capacity(256);
     std::fs::read_dir("/proc").into_iter().flatten().filter_map(move |entry| {
         let entry = entry.ok()?;
-        let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
-        let mut path = entry.path();
+        let file_name = entry.file_name();
+        let pid: u32 = file_name.to_str()?.parse().ok()?;
+        path.as_mut_os_string().clear();
+        path.as_mut_os_string().push("/proc");
+        path.push(&file_name);
         if Some(std::fs::metadata(&path).ok()?.uid()) != own_uid {
             return None;
         }
         path.push("exe");
         let exe = std::fs::read_link(&path).ok()?;
         path.set_file_name("cmdline");
-        let cmdline = std::fs::read(&path).ok()?;
+        read_bytes_into(&path, &mut cmdline).ok()?;
+        let is_helper = is_helper_cmdline(&cmdline);
         path.set_file_name("stat");
-        let parent = parent_of(&std::fs::read_to_string(&path).ok()?)?;
-        path.set_file_name("root");
-        path.push(".flatpak-info");
-        let sandbox = match std::fs::read_to_string(&path) {
-            Ok(info) => Sandbox::Flatpak {
-                instance: flatpak_instance(&info),
-            },
-            Err(_) => Sandbox::None,
-        };
+        read_string_into(&path, &mut stat).ok()?;
+        let parent = parent_of(&stat)?;
         Some(Process {
             pid,
             parent,
             exe,
-            cmdline,
-            sandbox,
+            is_helper,
         })
     })
 }
 
+/// Reads the sandbox that `pid` runs in by inspecting `/proc/<pid>/root/.flatpak-info`.
+pub fn sandbox_of(pid: u32) -> Sandbox {
+    let mut path = String::with_capacity(48);
+    write_proc_path(&mut path, pid, "root/.flatpak-info");
+    match std::fs::read_to_string(&path) {
+        Ok(info) => Sandbox::Flatpak {
+            instance: flatpak_instance(&info),
+        },
+        Err(_) => Sandbox::None,
+    }
+}
+
+/// The Flatpak instance id that `pid` runs in, when `pid` runs in a Flatpak sandbox that names
+/// an instance.
+pub fn flatpak_instance_of(pid: u32) -> Option<u64> {
+    match sandbox_of(pid) {
+        Sandbox::Flatpak { instance } => instance,
+        Sandbox::None => None,
+    }
+}
+
 /// The two paths of a file beside the executable of a process.
 pub struct BesideExe {
-    /// The path through `/proc/<pid>/root`, which is the process's own view of the file
-    /// system.
+    /// The path through `/proc/<pid>/root`, which is the process's own view of the file system.
     pub own_view: PathBuf,
     /// The path in the helper's view of the file system.
     pub host_view: PathBuf,
 }
 
-/// The paths of the file `name` beside the executable of the process `pid`. Returns `None`
-/// when the executable can't be read.
+/// The paths of the file `name` beside the executable of the process `pid`.
+///
+/// Returns `None` when the executable link can't be read.
 pub fn beside_exe(pid: u32, name: &str) -> Option<BesideExe> {
-    let mut process = PathBuf::from(format!("/proc/{pid}/exe"));
-    let mut host_view = std::fs::read_link(&process).ok()?;
+    let mut path = String::with_capacity(32);
+    write_proc_path(&mut path, pid, "exe");
+    let mut host_view = std::fs::read_link(&path).ok()?;
     host_view.set_file_name(name);
-    process.set_file_name("root");
-    process.push(host_view.strip_prefix("/").ok()?);
+    let relative = host_view.strip_prefix("/").ok()?;
+    path.truncate(path.len() - "exe".len());
+    path.push_str("root");
+    let mut own_view = PathBuf::from(path);
+    own_view.push(relative);
     Some(BesideExe {
-        own_view: process,
+        own_view,
         host_view,
     })
+}
+
+/// Reusable scratch buffers for checking whether processes run a given application id.
+#[derive(Default)]
+pub struct AppIdMatcher {
+    path: String,
+    contents: String,
+}
+
+impl AppIdMatcher {
+    /// Whether the process `pid` runs the application whose app id is `id`.
+    ///
+    /// A Flatpak sandbox names its application in `/.flatpak-info`. Desktops start other
+    /// applications in a systemd unit that they name after the application's desktop entry,
+    /// such as `app-gnome-org.gnome.Nautilus-1234.scope`.
+    pub fn runs_app_id(&mut self, pid: u32, id: &str) -> bool {
+        write_proc_path(&mut self.path, pid, "root/.flatpak-info");
+        if read_string_into(Path::new(&self.path), &mut self.contents).is_ok() {
+            return flatpak_app(&self.contents) == Some(id);
+        }
+        write_proc_path(&mut self.path, pid, "cgroup");
+        read_string_into(Path::new(&self.path), &mut self.contents).is_ok()
+            && cgroup_runs_app_id(&self.contents, id)
+    }
+}
+
+/// Reads the bytes of `path` into `buf`, reusing its allocation.
+fn read_bytes_into(path: &Path, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    buf.clear();
+    std::fs::File::open(path)?.read_to_end(buf)?;
+    Ok(())
+}
+
+/// Reads the UTF-8 contents of `path` into `buf`, reusing its allocation.
+fn read_string_into(path: &Path, buf: &mut String) -> std::io::Result<()> {
+    buf.clear();
+    std::fs::File::open(path)?.read_to_string(buf)?;
+    Ok(())
+}
+
+/// Formats `/proc/<pid>/<suffix>` into `buf`, reusing its allocation.
+fn write_proc_path(buf: &mut String, pid: u32, suffix: &str) {
+    buf.clear();
+    let _ = write!(buf, "/proc/{pid}/{suffix}");
 }
 
 /// Reads the instance id from the contents of `/.flatpak-info`.
 fn flatpak_instance(info: &str) -> Option<u64> {
     info.lines().find_map(|line| line.strip_prefix("instance-id=")?.trim().parse().ok())
-}
-
-/// Whether the process `pid` runs the application whose app id is `id`.
-///
-/// A Flatpak sandbox names its application in `/.flatpak-info`. Desktops start other
-/// applications in a systemd unit that they name after the application's desktop entry, such as
-/// `app-gnome-org.gnome.Nautilus-1234.scope`.
-pub fn runs_app_id(pid: u32, id: &str) -> bool {
-    if let Ok(info) = std::fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")) {
-        return flatpak_app(&info) == Some(id);
-    }
-    std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|cgroups| {
-        cgroups
-            .lines()
-            .any(|line| line.rsplit('/').next().is_some_and(|unit| unit_runs_app_id(unit, id)))
-    })
 }
 
 /// Reads the app id of the application from the contents of `/.flatpak-info`.
@@ -119,34 +172,85 @@ fn flatpak_app(info: &str) -> Option<&str> {
     None
 }
 
+/// Whether any cgroup path component in `cgroups` belongs to a systemd unit for `id`.
+///
+/// Each `/proc/<pid>/cgroup` line has the form `id:controllers:path`. Checking every
+/// `/`-separated component of `path` handles processes that live in a sub-cgroup inside their
+/// application's scope, such as Flatpak's `/app` sub-cgroup, and preserves colons inside unit
+/// names such as `app-dbus-:1.2-org.gnome.Nautilus@0.service`.
+fn cgroup_runs_app_id(cgroups: &str, id: &str) -> bool {
+    cgroups.lines().any(|line| {
+        let Some(path) = line.splitn(3, ':').nth(2) else {
+            return false;
+        };
+        path.split('/').any(|component| unit_runs_app_id(component, id))
+    })
+}
+
 /// Whether the systemd unit `unit` runs the application whose app id is `id`.
 ///
 /// systemd's convention names an application's unit `app-[<launcher>-]<id>-<random>.scope`
 /// or `app-[<launcher>-]<id>[@<random>].service`, with each `-` of the id escaped as `\x2d`.
 fn unit_runs_app_id(unit: &str, id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
     let Some(rest) = unit.strip_prefix("app-") else {
         return false;
     };
-    let escaped = id.replace('-', "\\x2d");
-    rest.match_indices(&escaped).any(|(at, _)| {
-        let after = &rest[at + escaped.len()..];
-        (at == 0 || rest.as_bytes()[at - 1] == b'-')
-            && (after.starts_with(['-', '@']) || after == ".service" || after == ".scope")
-    })
+    let body = if let Some(scope) = rest.strip_suffix(".scope") {
+        let Some((before_random, _)) = scope.rsplit_once('-') else {
+            return false;
+        };
+        before_random
+    } else if let Some(service) = rest.strip_suffix(".service") {
+        service.split_once('@').map_or(service, |(before_at, _)| before_at)
+    } else {
+        return false;
+    };
+    // Every `-` inside the application id is escaped as `\x2d`, so the last `-`-separated
+    // segment of `body` is the application id itself, after any `<launcher>-` prefix.
+    let unit_id = body.rsplit_once('-').map_or(body, |(_, app_id)| app_id);
+    unit_id_matches(unit_id, id)
 }
 
-/// The Flatpak instance that the process `pid` runs in, if it runs in one.
-pub fn instance_of(processes: &[Process], pid: u32) -> Option<u64> {
-    match processes.iter().find(|process| process.pid == pid)?.sandbox {
-        Sandbox::Flatpak { instance } => instance,
-        Sandbox::None => None,
+/// Whether the escaped application id segment `unit_id` from a systemd unit name matches `id`,
+/// where each `-` in `id` is escaped as `\x2d`.
+fn unit_id_matches(unit_id: &str, id: &str) -> bool {
+    let mut rest = unit_id;
+    for (i, part) in id.split('-').enumerate() {
+        if i > 0 {
+            let Some(after_escape) = rest.strip_prefix("\\x2d") else {
+                return false;
+            };
+            rest = after_escape;
+        }
+        let Some(after_part) = rest.strip_prefix(part) else {
+            return false;
+        };
+        rest = after_part;
     }
+    rest.is_empty()
 }
 
-/// Reads the parent's pid from the contents of `/proc/<pid>/stat`. The command name in
-/// parentheses can hold spaces and parentheses, so the fields count from the last `)`.
+/// Reads the parent's pid from the contents of `/proc/<pid>/stat`.
+///
+/// The command name in parentheses can hold spaces and parentheses, so the fields count from
+/// the last `)`.
 fn parent_of(stat: &str) -> Option<u32> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Whether a NUL-separated `/proc/<pid>/cmdline` buffer carries a browser helper argument.
+///
+/// Chromium and Electron pass a helper a `--type=` argument, and Gecko passes a helper
+/// `-contentproc`. Matching NUL-delimited `argv[1..]` avoids false matches on the executable
+/// name or arbitrary substrings inside another argument.
+fn is_helper_cmdline(cmdline: &[u8]) -> bool {
+    cmdline
+        .split(|&byte| byte == 0)
+        .skip(1)
+        .any(|arg| arg.starts_with(b"--type=") || arg == b"-contentproc")
 }
 
 /// The main process of a browser or an Electron application.
@@ -154,55 +258,71 @@ fn parent_of(stat: &str) -> Option<u32> {
 pub struct Browser {
     pub pid: u32,
     pub name: String,
-    pub sandbox: Sandbox,
 }
 
 /// How many parents a walk up the process tree passes at most.
 const MAX_ANCESTORS: usize = 64;
 
-/// The arguments that mark a helper process of a browser: Chromium's and Electron's, then
-/// Gecko's.
-const HELPER_ARGUMENTS: [&[u8]; 2] = [b"--type=", b"-contentproc"];
-
 /// Finds the main process of every browser and Electron application.
 ///
 /// A main process is recognized by its helper processes, which run the same executable below
-/// the main process. Chromium and Electron pass a helper a `--type=` argument, and Gecko passes
-/// a helper `-contentproc`. A launcher that wraps an application can also look like a main
-/// process, because some copies of the launcher run the helpers and so carry the helpers'
-/// arguments. For example, Flatpak's `bwrap` does this. Of two processes found where one runs
-/// inside the other, only the inner one is the application.
+/// the main process. A launcher that wraps an application can also look like a main process
+/// because some copies of the launcher run the helpers and so carry the helpers' arguments.
+/// For example, Flatpak's `bwrap` does this. When one candidate process runs inside another,
+/// only the inner one is returned.
 pub fn find_browsers(processes: &[Process]) -> Vec<Browser> {
-    let parents: HashMap<u32, u32> = processes.iter().map(|p| (p.pid, p.parent)).collect();
-    let descends_from = |pid: u32, ancestor: u32| {
-        let mut current = pid;
-        for _ in 0..MAX_ANCESTORS {
-            match parents.get(&current) {
-                Some(&parent) if parent == ancestor => return true,
-                Some(&parent) if parent != current => current = parent,
-                _ => return false,
-            }
+    let by_pid: HashMap<u32, &Process> =
+        processes.iter().map(|process| (process.pid, process)).collect();
+
+    let mut candidates: HashSet<u32> = HashSet::new();
+    for process in processes {
+        if !process.is_helper {
+            continue;
         }
-        false
-    };
-    let is_helper = |process: &Process| {
-        HELPER_ARGUMENTS.iter().any(|argument| memmem::find(&process.cmdline, argument).is_some())
-    };
-    let has_helpers = |main: &Process| {
-        processes
-            .iter()
-            .any(|p| p.exe == main.exe && is_helper(p) && descends_from(p.pid, main.pid))
-    };
-    let found: Vec<&Process> =
-        processes.iter().filter(|process| !is_helper(process) && has_helpers(process)).collect();
-    found
+        let mut current = process.parent;
+        for _ in 0..MAX_ANCESTORS {
+            let Some(&ancestor) = by_pid.get(&current) else {
+                break;
+            };
+            if !ancestor.is_helper && ancestor.exe == process.exe {
+                candidates.insert(ancestor.pid);
+            }
+            if ancestor.parent == ancestor.pid {
+                break;
+            }
+            current = ancestor.parent;
+        }
+    }
+
+    let mut outer_launchers: HashSet<u32> = HashSet::new();
+    for &pid in &candidates {
+        let mut current = by_pid[&pid].parent;
+        for _ in 0..MAX_ANCESTORS {
+            let Some(&ancestor) = by_pid.get(&current) else {
+                break;
+            };
+            if ancestor.pid == pid {
+                break;
+            }
+            if candidates.contains(&ancestor.pid) {
+                outer_launchers.insert(ancestor.pid);
+            }
+            if ancestor.parent == ancestor.pid {
+                break;
+            }
+            current = ancestor.parent;
+        }
+    }
+
+    processes
         .iter()
-        .filter(|outer| !found.iter().any(|inner| descends_from(inner.pid, outer.pid)))
+        .filter(|process| {
+            candidates.contains(&process.pid) && !outer_launchers.contains(&process.pid)
+        })
         .filter_map(|process| {
             Some(Browser {
                 pid: process.pid,
                 name: process.exe.file_name()?.to_str()?.to_owned(),
-                sandbox: process.sandbox,
             })
         })
         .collect()
@@ -228,12 +348,98 @@ mod tests {
     #[case::id_inside_another("app-gnome-xorg.gnome.Nautilus-1.scope", "org.gnome.Nautilus", false)]
     #[case::not_an_app("session-2.scope", "org.gnome.Nautilus", false)]
     #[case::other_app("app-gnome-org.gnome.Calculator-9.scope", "org.gnome.Nautilus", false)]
+    #[case::launcher_gnome("app-gnome-org.gnome.Terminal-1234.scope", "gnome", false)]
+    #[case::launcher_flatpak("app-flatpak-com.slack.Slack-4165938694.scope", "flatpak", false)]
+    #[case::random_suffix("app-gnome-org.gnome.Terminal-1234.scope", "1234", false)]
+    #[case::non_dotted_app("app-gnome-kitty-1234.scope", "kitty", true)]
+    #[case::non_dotted_escaped_hyphen(
+        "app-gnome-signal\\x2ddesktop-1234.scope",
+        "signal-desktop",
+        true
+    )]
+    #[case::launcher_service("app-gnome-org.gnome.Terminal@autostart.service", "gnome", false)]
+    #[case::app_in_launcher_service(
+        "app-gnome-org.gnome.Terminal@autostart.service",
+        "org.gnome.Terminal",
+        true
+    )]
+    #[case::scope_without_launcher("app-org.gnome.Terminal-1234.scope", "org.gnome.Terminal", true)]
+    #[case::service_instance_suffix(
+        "app-gnome-org.gnome.Terminal@autostart.service",
+        "autostart",
+        false
+    )]
+    #[case::empty_id("app-gnome-org.gnome.Terminal-1234.scope", "", false)]
     fn units_run_the_app_ids_that_they_name(
         #[case] unit: &str,
         #[case] id: &str,
         #[case] expected: bool,
     ) {
         assert_eq!(unit_runs_app_id(unit, id), expected);
+    }
+
+    #[rstest]
+    #[case::top_level_scope(
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-org.gnome.\
+         Nautilus-1234.scope\n",
+        "org.gnome.Nautilus",
+        true
+    )]
+    #[case::flatpak_sub_cgroup(
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.mozilla.\
+         firefox-1234.scope/app\n",
+        "org.mozilla.firefox",
+        true
+    )]
+    #[case::vte_sub_cgroup(
+        "0::/user.slice/app-gnome-org.gnome.Terminal-99.scope/vte-spawn-abc.scope\n",
+        "org.gnome.Terminal",
+        true
+    )]
+    #[case::cgroup_v1_named_controller(
+        "12:pids:/user.slice/app-org.kde.dolphin@1.service/sub\n",
+        "org.kde.dolphin",
+        true
+    )]
+    #[case::dbus_activated_unit_with_colon(
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dbus-:1.2-org.gnome.\
+         Nautilus@0.service\n",
+        "org.gnome.Nautilus",
+        true
+    )]
+    #[case::malformed_single_colon(
+        "0:app-gnome-org.gnome.Nautilus-1234.scope\n",
+        "org.gnome.Nautilus",
+        false
+    )]
+    #[case::other_app(
+        "0::/user.slice/app-gnome-org.gnome.Calculator-1.scope/app\n",
+        "org.gnome.Nautilus",
+        false
+    )]
+    fn cgroup_matches_any_path_component(
+        #[case] cgroups: &str,
+        #[case] id: &str,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(cgroup_runs_app_id(cgroups, id), expected);
+    }
+
+    #[rstest]
+    #[case::chromium_renderer(&["chromium", "--type=renderer"], true)]
+    #[case::gecko_contentproc(&["firefox-esr", "-contentproc", "tab"], true)]
+    #[case::empty(&[], false)]
+    #[case::only_argv0_with_flag(&["--type=renderer"], false)]
+    #[case::only_argv0_contentproc(&["-contentproc"], false)]
+    #[case::substring_in_url(&["chromium", "https://example.com/?x=--type=renderer"], false)]
+    #[case::prefixed_contentproc(&["tool", "--foo-contentproc"], false)]
+    #[case::suffixed_contentproc(&["tool", "-contentproc-extra"], false)]
+    fn helper_cmdline_matches_only_exact_argv_flags(#[case] args: &[&str], #[case] expected: bool) {
+        let mut cmdline = args.join("\0").into_bytes();
+        if !cmdline.is_empty() {
+            cmdline.push(0);
+        }
+        assert_eq!(is_helper_cmdline(&cmdline), expected);
     }
 
     #[rstest]
@@ -245,12 +451,12 @@ mod tests {
     }
 
     fn process(pid: u32, parent: u32, exe: &str, args: &[&str]) -> Process {
+        let cmdline = args.join("\0").into_bytes();
         Process {
             pid,
             parent,
             exe: exe.into(),
-            cmdline: args.join("\0").into_bytes(),
-            sandbox: Sandbox::None,
+            is_helper: is_helper_cmdline(&cmdline),
         }
     }
 
@@ -258,7 +464,6 @@ mod tests {
         Browser {
             pid,
             name: name.to_owned(),
-            sandbox: Sandbox::None,
         }
     }
 
@@ -304,6 +509,16 @@ mod tests {
             process(282, 156, "/app/obsidian", &["/app/obsidian", "--type=renderer"]),
         ];
         assert_eq!(find_browsers(&processes), [found(156, "obsidian")]);
+    }
+
+    #[rstest]
+    fn cycles_in_parent_pids_terminate_cleanly() {
+        let processes = [
+            process(10, 20, "/usr/lib/chromium/chromium", &["chromium"]),
+            process(20, 10, "/usr/lib/chromium/chromium", &["chromium", "--type=renderer"]),
+            process(30, 30, "/usr/lib/firefox/firefox", &["firefox", "-contentproc"]),
+        ];
+        assert_eq!(find_browsers(&processes), [found(10, "chromium")]);
     }
 
     #[rstest]

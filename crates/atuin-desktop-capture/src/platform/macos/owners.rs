@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use super::desktop::{BundleIds, WindowOwners, append_regular_apps, is_terminal_bundle};
+use super::desktop::{BundleIds, WindowOwners, append_regular_apps, is_terminal_app};
 use super::element::Pid;
 use super::observer::{AxNotification, AxObserver, Delivery, ObserveRetry, observe};
 use crate::backend::Screen;
@@ -27,13 +27,6 @@ const OWNER_NOTIFICATIONS: [AxNotification; 6] = [
 const TERMINAL_NOTIFICATIONS: [AxNotification; 2] =
     [AxNotification::WindowCreated, AxNotification::SheetCreated];
 
-/// What [`Owners`] needs to observe an application.
-pub struct Observing<'a> {
-    pub delivery: Delivery,
-    pub retry: &'a mut ObserveRetry,
-    pub bundles: &'a BundleIds,
-}
-
 /// The frontmost application now, and before the look that is under way.
 #[derive(Debug, Clone, Copy)]
 pub struct Fronts {
@@ -45,7 +38,7 @@ pub struct Fronts {
 #[derive(Default)]
 pub struct Owners {
     /// The owners of the on-screen windows where a dialog can appear, as of the last scan.
-    /// Nothing owns such a window while the screen is locked.
+    /// Nothing owns such a window when the screen is locked.
     windows: WindowOwners,
     /// The applications in `windows` that were announced, or that owned a window when capture
     /// started.
@@ -56,22 +49,16 @@ pub struct Owners {
     /// An observer of [`OWNER_NOTIFICATIONS`] for every application in `followed`, and for the
     /// frontmost application.
     observers: HashMap<Pid, AxObserver>,
+    /// Backoff state for owner-level observers, kept separate from the frontmost-window observer.
+    retry: ObserveRetry,
     /// Whether `windows` was filled once. Only the applications that come to own a window after
     /// the first scan are announced.
     started: bool,
 }
 
 impl Owners {
-    /// Lists the owners of the windows on screen.
-    pub fn scan(&mut self, screen: Screen, bundles: &BundleIds) {
-        match screen {
-            Screen::Locked => self.windows.clear(),
-            Screen::Unlocked => self.windows.collect(bundles),
-        }
-    }
-
-    /// Observes new windows, sheets, and changes of content in every application that owns a window
-    /// on screen, and in every regular application.
+    /// Scans on-screen window owners and observes new windows, sheets, and content changes in
+    /// every application that owns a window on screen and every regular application.
     ///
     /// Returns the applications that came to own a window on screen since the last scan.
     ///
@@ -81,31 +68,40 @@ impl Owners {
         &mut self,
         screen: Screen,
         fronts: Fronts,
-        mut observing: Observing<'_>,
+        delivery: Delivery,
+        bundles: &BundleIds,
     ) -> &[Pid] {
+        match screen {
+            Screen::Locked => self.windows.clear(),
+            Screen::Unlocked => self.windows.collect(bundles),
+        }
         let mut followed = std::mem::take(&mut self.followed);
         followed.clone_from(&self.windows.readable);
-        // Nothing is followed while the screen is locked.
+        // Nothing is followed when the screen is locked.
         if screen == Screen::Unlocked {
             append_regular_apps(&mut followed);
         }
         let kept = |pid: &Pid| followed.contains(pid) || fronts.now == Some(*pid);
         self.observers.retain(|pid, _| kept(pid) || fronts.before == Some(*pid));
-        observing.retry.retain(kept);
+        self.retry.retain(kept);
         // Every scan looks up the bundle ids of the processes that own windows, so those stay.
-        observing.bundles.retain(|pid| kept(pid) || self.windows.owns_a_window(*pid));
-        let now = Instant::now();
+        bundles.retain(|pid| kept(pid) || self.windows.owns_a_window(*pid));
         for &pid in &followed {
-            if self.observers.contains_key(&pid) || observing.retry.backs_off(pid, now) {
+            if self.observers.contains_key(&pid) || self.retry.backs_off(pid, Instant::now()) {
                 continue;
             }
             // An application that is not ready is announced once a later scan observes it.
-            if let Some(observer) = observe_owner(pid, &mut observing, now) {
+            if let Some(observer) = observe_owner(pid, delivery, bundles, &mut self.retry) {
                 self.observers.insert(pid, observer);
             }
         }
         self.followed = followed;
         self.announce()
+    }
+
+    /// Whether `pid` was followed on the most recent scan.
+    pub fn is_followed(&self, pid: Pid) -> bool {
+        self.followed.contains(&pid)
     }
 
     /// Notes the applications that own a window on screen and have an observer, and returns
@@ -115,28 +111,33 @@ impl Owners {
     /// application can have an observer already, because it became frontmost before its window
     /// showed. For example, UserNotificationCenter becomes frontmost before its alerts show.
     fn announce(&mut self) -> &[Pid] {
-        self.announced.retain(|pid| self.windows.readable.contains(pid));
-        let known = self.announced.len();
-        for &pid in &self.windows.readable {
-            if self.observers.contains_key(&pid) && !self.announced.contains(&pid) {
-                self.announced.push(pid);
-            }
-        }
-        if std::mem::replace(&mut self.started, true) {
-            &self.announced[known..]
-        } else {
-            &[]
-        }
+        announce_window_owners(
+            &mut self.announced,
+            &self.windows.readable,
+            &mut self.started,
+            |pid| self.observers.contains_key(&pid),
+        )
     }
 
     /// Observes `app`, which just became frontmost. The frontmost application can change
     /// content before a scan finds its first window.
-    pub fn observe_front(&mut self, app: Pid, mut observing: Observing<'_>, now: Instant) {
+    pub fn observe_front(&mut self, app: Pid, delivery: Delivery, bundles: &BundleIds) {
         if !self.observers.contains_key(&app)
-            && let Some(observer) = observe_owner(app, &mut observing, now)
+            && !self.retry.backs_off(app, Instant::now())
+            && let Some(observer) = observe_owner(app, delivery, bundles, &mut self.retry)
         {
             self.observers.insert(app, observer);
         }
+    }
+
+    /// Whether `app` refused its last owner observer.
+    pub fn refused(&self, app: Pid) -> bool {
+        self.retry.refused(app)
+    }
+
+    /// Forgets backoff state for `app`, whose process exited.
+    pub fn forget(&mut self, app: Pid) {
+        self.retry.forget(app);
     }
 
     /// Drops every observer.
@@ -153,13 +154,85 @@ impl Owners {
     }
 }
 
+/// Updates `announced` from the currently `readable` window owners that satisfy `is_observed`,
+/// returning the newly announced applications on scans after the first.
+fn announce_window_owners<'a>(
+    announced: &'a mut Vec<Pid>,
+    readable: &[Pid],
+    started: &mut bool,
+    is_observed: impl Fn(Pid) -> bool,
+) -> &'a [Pid] {
+    announced.retain(|pid| readable.contains(pid));
+    let known = announced.len();
+    for &pid in readable {
+        if is_observed(pid) && !announced.contains(&pid) {
+            announced.push(pid);
+        }
+    }
+    if std::mem::replace(started, true) {
+        &announced[known..]
+    } else {
+        &[]
+    }
+}
+
 /// Observes the notifications that capture needs from `app`, which owns a window.
-fn observe_owner(app: Pid, observing: &mut Observing<'_>, now: Instant) -> Option<AxObserver> {
-    let notifications: &[AxNotification] = if observing.bundles.matches(app, is_terminal_bundle) {
+fn observe_owner(
+    app: Pid,
+    delivery: Delivery,
+    bundles: &BundleIds,
+    retry: &mut ObserveRetry,
+) -> Option<AxObserver> {
+    let notifications: &[AxNotification] = if is_terminal_app(app, bundles) {
         &TERMINAL_NOTIFICATIONS
     } else {
         &OWNER_NOTIFICATIONS
     };
-    let delivery = observing.delivery;
-    observing.retry.attempt(app, now, || observe(app, notifications, delivery))
+    retry.attempt(app, || observe(app, notifications, delivery))
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// Announces only newly observed window owners after the first scan, re-announces an
+    /// application that closes all windows and opens a new one, and resets after `start_over`.
+    #[rstest]
+    fn announce_tracks_window_owners_across_multiple_scans() {
+        let mut owners = Owners::default();
+        let [app1, app2, app3, app4, app5] = [1, 2, 3, 4, 5].map(Pid::new);
+        let run = |owners: &mut Owners, readable: &[Pid], observed: &[Pid]| {
+            owners.windows.readable = readable.to_vec();
+            announce_window_owners(
+                &mut owners.announced,
+                &owners.windows.readable,
+                &mut owners.started,
+                |pid| observed.contains(&pid),
+            )
+            .to_vec()
+        };
+
+        // Scan 1 records initial window owners without announcing them.
+        assert!(run(&mut owners, &[app1, app2], &[app1, app2]).is_empty());
+
+        // Scan 2 with the same window owners announces nothing new.
+        assert!(run(&mut owners, &[app1, app2], &[app1, app2]).is_empty());
+
+        // Scan 3 adds unobserved `app3` and observed `app4`, so only `app4` is announced.
+        assert_eq!(run(&mut owners, &[app1, app2, app3, app4], &[app1, app2, app4]), [app4]);
+
+        // Scan 4 observes `app3` and announces it once.
+        assert_eq!(run(&mut owners, &[app1, app2, app3, app4], &[app1, app2, app3, app4]), [app3]);
+
+        // Scan 5 drops `app2` when its windows close; scan 6 re-announces `app2` when it returns.
+        assert!(run(&mut owners, &[app1, app3, app4], &[app1, app3, app4]).is_empty());
+        assert_eq!(run(&mut owners, &[app1, app2, app3, app4], &[app1, app2, app3, app4]), [app2]);
+
+        // `start_over` treats the next scan as an initial scan again.
+        owners.start_over();
+        assert!(run(&mut owners, &[app1, app2], &[app1, app2]).is_empty());
+        assert_eq!(run(&mut owners, &[app1, app2, app5], &[app1, app2, app5]), [app5]);
+    }
 }

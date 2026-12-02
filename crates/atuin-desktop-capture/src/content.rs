@@ -10,6 +10,9 @@ pub fn is_inline_shaped(node: &Node) -> bool {
 
 /// Whether `text` shows anything besides blanks and icons.
 pub fn has_words(text: &str) -> bool {
+    if text.is_ascii() {
+        return text.bytes().any(|b| !b.is_ascii_whitespace());
+    }
     text.chars().any(|c| !c.is_whitespace() && !is_icon(c))
 }
 

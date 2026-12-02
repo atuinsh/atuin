@@ -2,13 +2,15 @@
 
 use std::ops::Range;
 
+use atuin_common::string::StrExt as _;
+
 /// Reduces `url` to its scheme, host, and path.
 ///
 /// Query strings, fragments, and user info often hold tokens. A `data:` URL holds the whole
 /// document, so only its media type survives.
 #[must_use]
 pub fn scrub_url(mut url: String) -> String {
-    if url.starts_with("data:") {
+    if url.starts_with_ignoring_ascii_case("data:") {
         let end = url.find([',', ';']).unwrap_or(url.len());
         url.truncate(end);
         return url;
@@ -25,14 +27,19 @@ pub fn scrub_url(mut url: String) -> String {
     url
 }
 
-/// Removes query strings and fragments from the URL-like words of a window title.
+/// Removes query strings, fragments, and `data:` payloads from the URL-like words of a window
+/// title.
 ///
 /// Browsers show the URL as the title while a page loads.
 #[must_use]
 pub fn scrub_title(title: String) -> String {
-    let carries_parameters =
-        |word: &str| word.find(['?', '#']).filter(|&start| word[start..].contains('='));
-    if !title.split(' ').any(|word| carries_parameters(word).is_some()) {
+    let title_word_cut = |word: &str| {
+        if word.starts_with_ignoring_ascii_case("data:") {
+            return word.find([',', ';']);
+        }
+        word.find(['?', '#']).filter(|&start| word[start..].contains('='))
+    };
+    if !title.split(' ').any(|word| title_word_cut(word).is_some()) {
         return title;
     }
     let mut scrubbed = String::with_capacity(title.len());
@@ -40,21 +47,80 @@ pub fn scrub_title(title: String) -> String {
         if i > 0 {
             scrubbed.push(' ');
         }
-        scrubbed.push_str(&word[..carries_parameters(word).unwrap_or(word.len())]);
+        scrubbed.push_str(&word[..title_word_cut(word).unwrap_or(word.len())]);
     }
     scrubbed
 }
 
-/// Removes the parameters and the credentials from the URLs that `text` mentions.
+/// Whether a `data:` URL in text is enclosed in `<…>`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DataWrap {
+    Plain,
+    AngleBracketed,
+}
+
+/// Returns the byte offset inside `tail` where a `data:` URL's payload ends.
+///
+/// For an angle-bracketed URL such as `<data:text/html,<h1>secret</h1>>`, nested `<…>` pairs stay
+/// inside the payload and scanning stops before the closing `>` that matches the opening `<`.
+fn data_payload_end(tail: &str, wrap: DataWrap) -> usize {
+    let mut angle_depth: usize = match wrap {
+        DataWrap::Plain => 0,
+        DataWrap::AngleBracketed => 1,
+    };
+    for (offset, ch) in tail.char_indices() {
+        if ends_data_payload(ch) {
+            return offset;
+        }
+        if wrap == DataWrap::AngleBracketed {
+            match ch {
+                '<' => angle_depth += 1,
+                '>' => {
+                    angle_depth -= 1;
+                    if angle_depth == 0 {
+                        return offset;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    tail.len()
+}
+
+/// Removes the parameters, credentials, and `data:` payloads from the URLs that `text` mentions.
 ///
 /// A page, a message, or a document can show a link that carries a token, such as a callback
 /// URL with `#access_token=…`. A query or fragment without `=`, such as `#install`, stays.
 #[must_use]
 pub fn scrub_text_urls(text: String) -> String {
+    if !may_hold_scrubbed_url(text.as_bytes()) {
+        return text;
+    }
     let mut scrubbed: Option<String> = None;
     let mut copied = 0;
     for word in words(&text) {
-        for removal in url_removals(&text[word.clone()]).into_iter().flatten() {
+        if word.start < copied {
+            continue;
+        }
+        let slice = &text[word.clone()];
+        if !may_hold_scrubbed_url(slice.as_bytes()) {
+            continue;
+        }
+        if let Some(cut) = data_url_cut(slice) {
+            let remove_start = word.start + cut;
+            let wrap = if word.start.checked_sub(1).is_some_and(|i| text.as_bytes()[i] == b'<') {
+                DataWrap::AngleBracketed
+            } else {
+                DataWrap::Plain
+            };
+            let remove_end = remove_start + data_payload_end(&text[remove_start..], wrap);
+            let out = scrubbed.get_or_insert_with(|| String::with_capacity(text.len()));
+            out.push_str(&text[copied..remove_start]);
+            copied = remove_end;
+            continue;
+        }
+        for removal in url_removals(slice).into_iter().flatten() {
             let out = scrubbed.get_or_insert_with(|| String::with_capacity(text.len()));
             out.push_str(&text[copied..word.start + removal.start]);
             copied = word.start + removal.end;
@@ -69,10 +135,71 @@ pub fn scrub_text_urls(text: String) -> String {
     }
 }
 
+/// Whether `bytes` contains the bytes of any URL part that [`scrub_text_urls`] can remove: `@`
+/// for credentials, `?` or `#` followed by `=` for parameters, or a `data:` scheme.
+fn may_hold_scrubbed_url(bytes: &[u8]) -> bool {
+    let mut has_param_start = false;
+    for (i, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'@' => return true,
+            b'?' | b'#' => has_param_start = true,
+            b'=' if has_param_start => return true,
+            b':' if i >= 4 && bytes[i - 4..i].eq_ignore_ascii_case(b"data") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether `c` ends a URL that text mentions: a blank, or a character that encloses a URL in
 /// markup or prose.
+///
+/// Parentheses and brackets can belong to a URL, such as `https://en.wikipedia.org/wiki/Foo_(bar)`,
+/// so [`url_end`] decides where they end one.
 fn ends_url(c: char) -> bool {
     c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '|')
+}
+
+/// Where the URL that starts at `start` inside `word` ends: at the first `)` or `]` that no
+/// opener within the URL balances.
+///
+/// For example, the URL in `(see https://x.com/?a=b)` ends before the closing parenthesis, and
+/// the URL `https://en.wikipedia.org/wiki/Foo_(bar)?t=1` ends at the end of the word.
+fn url_end(word: &str, start: usize) -> usize {
+    let mut parens: usize = 0;
+    let mut brackets: usize = 0;
+    for (offset, c) in word[start..].char_indices() {
+        let depth = match c {
+            '(' => &mut parens,
+            '[' => &mut brackets,
+            ')' => &mut parens,
+            ']' => &mut brackets,
+            _ => continue,
+        };
+        if matches!(c, '(' | '[') {
+            *depth += 1;
+        } else if *depth == 0 {
+            return start + offset;
+        } else {
+            *depth -= 1;
+        }
+    }
+    word.len()
+}
+
+/// Whether `c` ends a `data:` URL's payload. Angle brackets stay inside the payload because
+/// `data:text/html,<h1>…</h1>` carries markup directly after its comma.
+fn ends_data_payload(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '|' | '(' | ')' | '[' | ']')
+}
+
+/// Where a `data:` URL's payload starts inside `word`, if `word` holds one.
+fn data_url_cut(word: &str) -> Option<usize> {
+    let start = bare_url_start(word)?;
+    if !word[start..].starts_with_ignoring_ascii_case("data:") {
+        return None;
+    }
+    word[start..].find([',', ';']).map(|cut| start + cut)
 }
 
 /// The byte ranges of the runs of `text` between the characters that [`ends_url`] accepts.
@@ -89,35 +216,102 @@ fn words(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     })
 }
 
-/// The byte ranges of `word` that hold a URL's credentials and its parameters, in that order.
+/// The byte ranges of `word` that hold a URL's credentials and its parameters, in order.
 /// Both are `None` when `word` isn't a URL.
+///
+/// A relative URL that carries a URL, such as `/login?next=https://example.com/cb?code=1`, loses
+/// all of its parameters.
 fn url_removals(word: &str) -> [Option<Range<usize>>; 2] {
-    let Some(host) = url_host_start(word) else {
-        return [None, None];
+    let (credentials, path_start) = match url_host_start(word) {
+        Some(host) => {
+            let host_end = word[host..].find(['/', '?', '#']).map_or(word.len(), |end| host + end);
+            let credentials = word[host..host_end].rfind('@').map(|at| host..host + at + 1);
+            (credentials, host_end)
+        }
+        None if word.contains("://") => (None, bare_url_start(word).unwrap_or(0)),
+        None => return [None, None],
     };
-    let host_end = word[host..].find(['/', '?', '#']).map_or(word.len(), |end| host + end);
-    let credentials = word[host..host_end].rfind('@').map(|at| host..host + at + 1);
-    let parameters = word[host_end..]
+    let end = url_end(word, path_start);
+    let parameters = word[path_start..end]
         .find(['?', '#'])
-        .map(|start| host_end + start)
-        .filter(|&start| word[start..].contains('='))
-        .map(|start| start..word.len());
+        .map(|start| path_start + start)
+        .filter(|&start| word[start..end].contains('='))
+        .map(|start| start..end);
     [credentials, parameters]
 }
 
-/// Where the host of the URL in `word` starts, when `word` holds a URL.
-///
-/// A URL either has a scheme, such as `https://`, or starts with a host name such as
-/// `example.com` that a path, a query, or a fragment follows directly.
-fn url_host_start(word: &str) -> Option<usize> {
-    if let Some(scheme_end) = word.find("://") {
-        return word[..scheme_end]
-            .ends_with(|c: char| c.is_ascii_alphanumeric())
-            .then_some(scheme_end + 3);
-    }
+/// Where a bare URL or a `data:` URL can start inside `word`, skipping leading punctuation and
+/// a prefix such as `url=` in `url=example.com/cb?t=1` or `[link](` in a Markdown link.
+fn bare_url_start(word: &str) -> Option<usize> {
     let start = word.find(|c: char| c.is_ascii_alphanumeric())?;
-    let end = word[start..].find(['/', '?', '#']).map(|end| start + end)?;
-    is_host_name(&word[start..end]).then_some(start)
+    let prefix_end =
+        word[start..].find(['/', '?', '#', ':', '@']).map_or(word.len(), |end| start + end);
+    if let Some(prefix) = word[start..prefix_end].rfind(['=', '(', '[']) {
+        let after_prefix = start + prefix + 1;
+        return word[after_prefix..]
+            .find(|c: char| c.is_ascii_alphanumeric())
+            .map(|i| after_prefix + i);
+    }
+    Some(start)
+}
+
+/// What follows the authority of a bare-host URL candidate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthorityContext {
+    /// A path, query, or fragment follows the authority.
+    WithSuffix,
+    /// Nothing follows the authority, so both userinfo and a port are required to tell the URL
+    /// apart from an email address.
+    Standalone,
+}
+
+/// Where the authority of the URL in `word` starts, when `word` holds a URL.
+///
+/// A URL either has a scheme such as `https://`, or starts with a bare authority such as
+/// `example.com`, `localhost:8080`, or `user:pw@example.com:8080` followed by a path, query, or
+/// fragment. A standalone `userinfo@host:port` authority also counts.
+fn url_host_start(word: &str) -> Option<usize> {
+    if let Some(scheme_end) = word.find("://")
+        && !word[..scheme_end].contains(['/', '?', '#'])
+        && word[..scheme_end].ends_with(|c: char| c.is_ascii_alphanumeric())
+    {
+        return Some(scheme_end + 3);
+    }
+    let start = bare_url_start(word)?;
+    match word[start..].find(['/', '?', '#']) {
+        Some(end) => {
+            is_authority(&word[start..start + end], AuthorityContext::WithSuffix).then_some(start)
+        }
+        None => is_authority(&word[start..], AuthorityContext::Standalone).then_some(start),
+    }
+}
+
+/// Whether `authority` is a valid bare-host authority in `context`.
+///
+/// For example, `user:pw@example.com:8080` and `localhost:8080` are valid authorities.
+fn is_authority(authority: &str, context: AuthorityContext) -> bool {
+    let (has_userinfo, host_port) = match authority.rsplit_once('@') {
+        Some((userinfo, rest)) => {
+            if userinfo.is_empty() || userinfo.starts_with_ignoring_ascii_case("mailto:") {
+                return false;
+            }
+            (true, rest)
+        }
+        None => (false, authority),
+    };
+    let (host, has_port) = match host_port.rsplit_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return false;
+            }
+            (host, true)
+        }
+        None => (host_port, false),
+    };
+    if context == AuthorityContext::Standalone && !(has_userinfo && has_port) {
+        return false;
+    }
+    is_host_name(host) || (has_port && host.eq_ignore_ascii_case("localhost"))
 }
 
 /// Whether `host` reads as a host name: labels of letters, digits, and dashes, joined by dots,
@@ -151,6 +345,20 @@ const CODE_WORDS: [&str; 10] = [
     "login",
     "security",
 ];
+
+/// Returns the entries of [`CODE_WORDS`] whose first byte matches `first` ignoring ASCII case.
+const fn code_words_starting_with(first: u8) -> &'static [&'static str] {
+    match first.to_ascii_lowercase() {
+        b'c' => &["code"],
+        b'o' => &["otp", "one-time"],
+        b'p' => &["passcode", "pin"],
+        b'v' => &["verification", "verify"],
+        b'2' => &["2fa"],
+        b'l' => &["login"],
+        b's' => &["security"],
+        _ => &[],
+    }
+}
 
 /// The number of characters on each side of a number in which a code word counts.
 const CODE_WORD_REACH: usize = 40;
@@ -210,14 +418,21 @@ struct Scan {
 /// Returns the code, if the number is one, and the offset after the number.
 fn scan_number(text: &str, at: usize) -> Scan {
     let bytes = text.as_bytes();
+    let Some(start) = code_start(bytes, at) else {
+        return Scan {
+            code: None,
+            next: digits_end(bytes, at),
+        };
+    };
     let digits = digit_groups(bytes, at);
-    let code = code_start(bytes, at)
-        .filter(|_| (4..=8).contains(&digits.count) && !chains_on(bytes, &digits))
-        .map(|start| Span {
-            start,
-            digits_start: at,
-            end: digits.end,
-        });
+    let code = ((4..=8).contains(&digits.count)
+        && !chains_on(bytes, &digits)
+        && !bytes.get(digits.end).is_some_and(u8::is_ascii_lowercase))
+    .then_some(Span {
+        start,
+        digits_start: at,
+        end: digits.end,
+    });
     Scan {
         code,
         next: digits.end,
@@ -233,39 +448,69 @@ struct Digits {
     groups: Groups,
 }
 
+/// What splits the two groups of a split code.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Separator {
+    Space,
+    Hyphen,
+}
+
 /// How many groups the digits of a number form.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Groups {
     One,
     /// A blank or a hyphen splits the digits into two groups.
-    Two,
+    Two(Separator),
 }
 
-/// Reads the digits from `at`, with a second group when the two groups hold 8 digits at most.
+/// Returns the offset right after the run of ASCII digits starting at `from`.
+fn digits_end(bytes: &[u8], from: usize) -> usize {
+    bytes[from..].iter().position(|b| !b.is_ascii_digit()).map_or(bytes.len(), |n| from + n)
+}
+
+/// Whether the digit run starting at `start` after `sep` belongs to a separate timestamp, date,
+/// decimal, comma-formatted number, or unit-suffixed quantity rather than continuing a split code.
+fn token_belongs_elsewhere(bytes: &[u8], start: usize, sep: Separator) -> bool {
+    let end = digits_end(bytes, start);
+    bytes.get(end).is_some_and(|&next| {
+        let followed_by_digit = bytes.get(end + 1).is_some_and(u8::is_ascii_digit);
+        match sep {
+            Separator::Hyphen => matches!(next, b'.' | b',' | b':') && followed_by_digit,
+            Separator::Space => {
+                (matches!(next, b'.' | b',' | b':' | b'-') && followed_by_digit)
+                    || next.is_ascii_alphabetic()
+            }
+        }
+    })
+}
+
+/// Reads the digits from `at`, with a second group when the two groups hold 8 digits at most
+/// and the second group isn't itself the start of a separate timestamp, date, decimal,
+/// comma-formatted number, or unit-suffixed quantity.
 fn digit_groups(bytes: &[u8], at: usize) -> Digits {
-    let digits_end = |from: usize| {
-        bytes[from..].iter().position(|b| !b.is_ascii_digit()).map_or(bytes.len(), |n| from + n)
-    };
-    let first_end = digits_end(at);
+    let first_end = digits_end(bytes, at);
     let first = Digits {
         end: first_end,
         count: first_end - at,
         groups: Groups::One,
     };
-    if !matches!(bytes.get(first_end), Some(b' ' | b'-'))
-        || !bytes.get(first_end + 1).is_some_and(u8::is_ascii_digit)
-    {
+    let sep = match bytes.get(first_end) {
+        Some(b' ') => Separator::Space,
+        Some(b'-') => Separator::Hyphen,
+        _ => return first,
+    };
+    if !bytes.get(first_end + 1).is_some_and(u8::is_ascii_digit) {
         return first;
     }
-    let second_end = digits_end(first_end + 1);
+    let second_end = digits_end(bytes, first_end + 1);
     let count = first.count + (second_end - first_end - 1);
-    if count > 8 {
+    if count > 8 || token_belongs_elsewhere(bytes, first_end + 1, sep) {
         return first;
     }
     Digits {
         end: second_end,
         count,
-        groups: Groups::Two,
+        groups: Groups::Two(sep),
     }
 }
 
@@ -278,7 +523,7 @@ fn code_start(bytes: &[u8], at: usize) -> Option<usize> {
     if before.is_ascii_alphabetic() {
         return None;
     }
-    if matches!(before, b'.' | b',' | b':') && at > 1 && bytes[at - 2].is_ascii_digit() {
+    if matches!(before, b'.' | b',' | b':' | b'-') && at > 1 && bytes[at - 2].is_ascii_digit() {
         return None;
     }
     if before == b'-' {
@@ -291,15 +536,26 @@ fn code_start(bytes: &[u8], at: usize) -> Option<usize> {
     Some(at)
 }
 
-/// Whether the number of `digits` goes on as part of a larger one. A split number also goes on
-/// after a hyphen or a blank.
+/// Whether the number of `digits` goes on as part of a larger one.
+///
+/// A standalone or hyphen-split number chains on `.,:-`. A space-split number also chains on a
+/// following space-separated plain digit group, and allows a following timestamp, date, decimal,
+/// comma-formatted number, or unit-suffixed quantity.
 fn chains_on(bytes: &[u8], digits: &Digits) -> bool {
-    let separators: &[u8] = match digits.groups {
-        Groups::One => b".,:",
-        Groups::Two => b".,:- ",
+    let Some(&sep) = bytes.get(digits.end) else {
+        return false;
     };
-    bytes.get(digits.end).is_some_and(|b| separators.contains(b))
-        && bytes.get(digits.end + 1).is_some_and(u8::is_ascii_digit)
+    if !bytes.get(digits.end + 1).is_some_and(u8::is_ascii_digit) {
+        return false;
+    }
+    match digits.groups {
+        Groups::One | Groups::Two(Separator::Hyphen) => matches!(sep, b'.' | b',' | b':' | b'-'),
+        Groups::Two(Separator::Space) => match sep {
+            b'.' | b',' | b':' | b'-' => true,
+            b' ' => !token_belongs_elsewhere(bytes, digits.end + 1, Separator::Space),
+            _ => false,
+        },
+    }
 }
 
 /// Whether a code word occurs near `code`, or in its letter prefix.
@@ -309,18 +565,32 @@ fn has_code_word(text: &str, code: &Span) -> bool {
         digits_start,
         end,
     } = *code;
-    let before_start =
-        text[..start].char_indices().rev().nth(CODE_WORD_REACH - 1).map_or(0, |(offset, _)| offset);
-    let after_end = text[end..]
-        .char_indices()
-        .nth(CODE_WORD_REACH)
-        .map_or(text.len(), |(offset, _)| end + offset);
     if reads_as_year_or_reference(text, code) {
-        return ends_with_code_word(&text[..digits_start])
-            || (starts_with_ignoring_case(&text[end..], " is your ")
-                && contains_code_word(text, end..after_end));
+        if ends_with_code_word(&text[..digits_start]) {
+            return true;
+        }
+        if !text[end..].starts_with_ignoring_ascii_case(" is your ") {
+            return false;
+        }
+        let after_end = chars_after(text, end, CODE_WORD_REACH);
+        return contains_code_word(text, end..after_end);
     }
-    contains_code_word(text, before_start..digits_start) || contains_code_word(text, end..after_end)
+    let before_start = chars_before(text, start, CODE_WORD_REACH);
+    if contains_code_word(text, before_start..digits_start) {
+        return true;
+    }
+    let after_end = chars_after(text, end, CODE_WORD_REACH);
+    contains_code_word(text, end..after_end)
+}
+
+/// The byte offset `chars` characters before `start` in `text`, or `0` when fewer precede it.
+fn chars_before(text: &str, start: usize, chars: usize) -> usize {
+    text[..start].char_indices().rev().nth(chars - 1).map_or(0, |(offset, _)| offset)
+}
+
+/// The byte offset `chars` characters after `end` in `text`, or `text.len()` when fewer follow.
+fn chars_after(text: &str, end: usize, chars: usize) -> usize {
+    text[end..].char_indices().nth(chars).map_or(text.len(), |(offset, _)| end + offset)
 }
 
 /// Whether the number of `code` reads as a year, such as "2019", or as a reference, such as
@@ -347,7 +617,7 @@ fn reads_as_year_or_reference(text: &str, code: &Span) -> bool {
 fn ends_with_code_word(text: &str) -> bool {
     let separators: &[char] = &[' ', ':', '-', '#', '='];
     let mut text = text.trim_end_matches(separators);
-    if let Some(rest) = strip_suffix_ignoring_case(text, " is") {
+    if let Some(rest) = text.strip_suffix_ignoring_ascii_case(" is") {
         text = rest.trim_end_matches(separators);
     }
     let bytes = text.as_bytes();
@@ -362,11 +632,22 @@ fn ends_with_code_word(text: &str) -> bool {
 /// Whether a code word occurs within `window` of `text` as a word of its own, ignoring case.
 fn contains_code_word(text: &str, window: Range<usize>) -> bool {
     let bytes = text.as_bytes();
-    window.clone().any(|at| {
-        CODE_WORDS
+    for at in window.clone() {
+        let words = code_words_starting_with(bytes[at]);
+        if words.is_empty() {
+            continue;
+        }
+        if at.checked_sub(1).is_some_and(|before| bytes[before].is_ascii_alphanumeric()) {
+            continue;
+        }
+        if words
             .iter()
-            .any(|word| code_word_at(bytes, at, word).is_some_and(|end| end <= window.end))
-    })
+            .any(|word| code_word_at_boundary(bytes, at, word).is_some_and(|end| end <= window.end))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Where the code word `word` ends when it starts at `at` in `bytes`, ignoring case.
@@ -374,10 +655,17 @@ fn contains_code_word(text: &str, window: Range<usize>) -> bool {
 /// The code word may take a plural "s", as in "codes". It counts only as a whole word, and
 /// "code" doesn't count after a word of [`CODE_QUALIFIERS`].
 fn code_word_at(bytes: &[u8], at: usize, word: &str) -> Option<usize> {
+    if at.checked_sub(1).is_some_and(|before| bytes[before].is_ascii_alphanumeric()) {
+        return None;
+    }
+    code_word_at_boundary(bytes, at, word)
+}
+
+/// Like [`code_word_at`], when the caller has already verified that `at` does not follow an
+/// ASCII alphanumeric byte.
+fn code_word_at_boundary(bytes: &[u8], at: usize, word: &str) -> Option<usize> {
     let candidate = bytes.get(at..at + word.len())?;
-    if !candidate.eq_ignore_ascii_case(word.as_bytes())
-        || at.checked_sub(1).is_some_and(|before| bytes[before].is_ascii_alphanumeric())
-    {
+    if !candidate.eq_ignore_ascii_case(word.as_bytes()) {
         return None;
     }
     let is_word_byte = |offset: usize| bytes.get(offset).is_some_and(u8::is_ascii_alphanumeric);
@@ -385,10 +673,26 @@ fn code_word_at(bytes: &[u8], at: usize, word: &str) -> Option<usize> {
     if matches!(bytes.get(end), Some(b's' | b'S')) && !is_word_byte(end + 1) {
         end += 1;
     }
-    if is_word_byte(end) || (word == "code" && is_qualified(&bytes[..at])) {
+    if is_word_byte(end) || is_placeholder_word(bytes, at, word) {
+        return None;
+    }
+    if word == "code" && is_qualified(&bytes[..at]) {
         return None;
     }
     Some(end)
+}
+
+/// Whether `word` at `at` sits inside [`ONE_TIME_CODE`], so an already scrubbed placeholder does
+/// not turn an unrelated nearby number into a code on a second pass.
+fn is_placeholder_word(bytes: &[u8], at: usize, word: &str) -> bool {
+    let placeholder = ONE_TIME_CODE.as_bytes();
+    match word {
+        "one-time" => {
+            at.checked_sub(1).is_some_and(|start| bytes[start..].starts_with(placeholder))
+        }
+        "code" => at.checked_sub(10).is_some_and(|start| bytes[start..].starts_with(placeholder)),
+        _ => false,
+    }
 }
 
 /// The words that make a following "code" name something other than a one-time code. For
@@ -405,23 +709,20 @@ fn is_qualified(before: &[u8]) -> bool {
     CODE_QUALIFIERS.iter().any(|qualifier| last_word.eq_ignore_ascii_case(qualifier.as_bytes()))
 }
 
-fn starts_with_ignoring_case(text: &str, prefix: &str) -> bool {
-    text.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
-}
-
-fn strip_suffix_ignoring_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
-    let start = text.len().checked_sub(suffix.len())?;
-    let rest = text.get(..start)?;
-    text.as_bytes()[start..].eq_ignore_ascii_case(suffix.as_bytes()).then_some(rest)
-}
-
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn code_word_dispatch_covers_every_code_word() {
+        for word in CODE_WORDS {
+            let candidates = code_words_starting_with(word.as_bytes()[0]);
+            assert!(candidates.contains(&word), "{word} missing from dispatch");
+        }
+    }
 
     #[rstest]
     #[case::plain("https://example.com/a/b", "https://example.com/a/b")]
@@ -433,6 +734,8 @@ mod tests {
     #[case::file("file:///home/u/ci.html?token=x", "file:///home/u/ci.html")]
     #[case::data("data:text/html,<h1>secret</h1>", "data:text/html")]
     #[case::data_with_encoding("data:text/html;base64,c2VjcmV0", "data:text/html")]
+    #[case::uppercase_data("DATA:text/html,<h1>secret</h1>", "DATA:text/html")]
+    #[case::mixed_case_data("Data:text/plain;base64,c2VjcmV0", "Data:text/plain")]
     #[case::no_scheme("about:blank", "about:blank")]
     fn scrubs_urls(#[case] url: &str, #[case] expected: &str) {
         assert_eq!(scrub_url(url.to_owned()), expected);
@@ -444,6 +747,8 @@ mod tests {
     #[case::query("ci.html?token=hunter2 - Chromium", "ci.html - Chromium")]
     #[case::fragment("example.com/cb#access_token=abc - Firefox", "example.com/cb - Firefox")]
     #[case::two_words("a?x=1 b?y=2", "a b")]
+    #[case::data("data:text/html,<h1>secret</h1> - Chromium", "data:text/html - Chromium")]
+    #[case::uppercase_data("DATA:text/html;base64,c2VjcmV0 - Firefox", "DATA:text/html - Firefox")]
     fn scrubs_titles(#[case] title: &str, #[case] expected: &str) {
         assert_eq!(scrub_title(title.to_owned()), expected);
     }
@@ -460,8 +765,76 @@ mod tests {
     #[case::credentials_and_query("ftp://u:p@h.example/f?k=v", "ftp://h.example/f")]
     #[case::at_in_path("https://example.com/@user/repo", "https://example.com/@user/repo")]
     #[case::bare_host("open example.com/cb?token=x now", "open example.com/cb now")]
+    #[case::bare_host_with_port(
+        "open example.com:8080/cb?token=x now",
+        "open example.com:8080/cb now"
+    )]
+    #[case::bare_host_with_userinfo("curl user:pw@example.com/cb?token=x", "curl example.com/cb")]
+    #[case::bare_host_with_userinfo_and_port(
+        "connect user:pw@example.com:5432 today",
+        "connect example.com:5432 today"
+    )]
+    #[case::localhost_with_port("open localhost:8080/cb?token=x now", "open localhost:8080/cb now")]
+    #[case::localhost_with_userinfo_and_port(
+        "connect user:pw@localhost:5432/db?ssl=1",
+        "connect localhost:5432/db"
+    )]
     #[case::www("www.example.com?ref=mail", "www.example.com")]
-    #[case::in_parentheses("(https://example.com/a?t=1)", "(https://example.com/a")]
+    #[case::in_parentheses("(https://example.com/a?t=1)", "(https://example.com/a)")]
+    #[case::in_brackets("[https://example.com/a?t=1]", "[https://example.com/a]")]
+    #[case::markdown_link(
+        "[sign in](https://example.com/a?t=1)",
+        "[sign in](https://example.com/a)"
+    )]
+    #[case::markdown_link_to_bare_host("[sign in](example.com/a?t=1)", "[sign in](example.com/a)")]
+    #[case::parenthesized_prose("(see https://x.com/?a=b)", "(see https://x.com/)")]
+    #[case::parentheses_in_path(
+        "https://en.wikipedia.org/wiki/Foo_(bar)?access_token=abc",
+        "https://en.wikipedia.org/wiki/Foo_(bar)"
+    )]
+    #[case::parentheses_in_path_in_parentheses(
+        "(https://en.wikipedia.org/wiki/Foo_(bar)?access_token=abc)",
+        "(https://en.wikipedia.org/wiki/Foo_(bar))"
+    )]
+    #[case::brackets_in_query("https://example.com/a?ids[0]=1&token=abc", "https://example.com/a")]
+    #[case::relative_url_carrying_a_url("/login?next=https://foo.com/cb?code=123", "/login")]
+    #[case::relative_url_carrying_a_url_in_parentheses(
+        "(/login?next=https://foo.com/cb?code=123)",
+        "(/login)"
+    )]
+    #[case::key_equals_bare_url("redirect=example.com/cb?token=x", "redirect=example.com/cb")]
+    #[case::key_equals_schemed_url(
+        "url=https://example.com/cb?token=x",
+        "url=https://example.com/cb"
+    )]
+    #[case::bare_host_with_nested_scheme(
+        "example.com/cb?token=secret&next=https://app.example/home",
+        "example.com/cb"
+    )]
+    #[case::bare_host_userinfo_with_nested_scheme(
+        "user:pw@example.com/cb?next=https://app.example",
+        "example.com/cb"
+    )]
+    #[case::bare_host_with_scheme_marker_in_query(
+        "example.com/cb?token=secret&x=://foo",
+        "example.com/cb"
+    )]
+    #[case::data_url("see data:text/html,<h1>secret</h1> here", "see data:text/html here")]
+    #[case::data_url_in_attr(
+        "<a href=\"data:text/html,<h1>secret</h1>\">",
+        "<a href=\"data:text/html\">"
+    )]
+    #[case::data_url_angle_wrapped("<data:text/html,secret>", "<data:text/html>")]
+    #[case::data_url_angle_wrapped_html("<data:text/html,<h1>secret</h1>>", "<data:text/html>")]
+    #[case::data_url_angle_wrapped_followed_by_markup(
+        "<data:text/html,secret><b>next</b>",
+        "<data:text/html><b>next</b>"
+    )]
+    #[case::data_url_angle_wrapped_html_followed_by_markup(
+        "<data:text/html,<h1>secret</h1>><p>after</p>",
+        "<data:text/html><p>after</p>"
+    )]
+    #[case::uppercase_data_url("src=DATA:text/html;base64,c2VjcmV0", "src=DATA:text/html")]
     #[case::in_markup("<a href=\"https://e.com/?t=1\">", "<a href=\"https://e.com/\">")]
     #[case::two_urls(
         "https://a.com/?x=1 and https://b.org/#y=2",
@@ -471,6 +844,7 @@ mod tests {
     #[case::prose("What is this? token=x", "What is this? token=x")]
     #[case::version("v1.2/x?y=1", "v1.2/x?y=1")]
     #[case::email("mail alice@example.com today", "mail alice@example.com today")]
+    #[case::mailto("mailto:alice@example.com?subject=hi", "mailto:alice@example.com?subject=hi")]
     #[case::unicode(
         "ドキュメント https://例.jp/a?t=1 終わり",
         "ドキュメント https://例.jp/a 終わり"
@@ -480,16 +854,52 @@ mod tests {
         assert_eq!(scrub_text_urls(text.to_owned()), expected);
     }
 
-    proptest::proptest! {
-        /// A scrubbed text is scrubbed again to itself, and a text without `?`, `#`, or `@`
+    proptest! {
+        /// A scrubbed text is scrubbed again to itself, and a text without the pre-check markers
         /// stays as it is.
-        #[test]
-        fn scrubbing_text_urls_is_idempotent(text in "[a-z.:/?#=@ ()-]{0,40}") {
+        #[rstest]
+        fn scrubbing_text_urls_is_idempotent(text in "[a-zA-Z0-9.:/?#=@,;<> ()\\[\\]é-]{0,40}") {
             let once = scrub_text_urls(text.clone());
-            if !text.contains(['?', '#', '@']) {
-                proptest::prop_assert_eq!(&once, &text);
+            if !may_hold_scrubbed_url(text.as_bytes()) {
+                prop_assert_eq!(&once, &text);
             }
-            proptest::prop_assert_eq!(scrub_text_urls(once.clone()), once);
+            prop_assert_eq!(scrub_text_urls(once.clone()), once);
+        }
+
+        #[rstest]
+        fn scrubbing_urls_is_idempotent(url in "[a-zA-Z0-9.:/?#=@,;é-]{0,40}") {
+            let once = scrub_url(url);
+            prop_assert_eq!(scrub_url(once.clone()), once);
+        }
+
+        #[rstest]
+        fn scrubbing_titles_is_idempotent(title in "[a-zA-Z0-9.:/?#=@,; é-]{0,40}") {
+            let once = scrub_title(title);
+            prop_assert_eq!(scrub_title(once.clone()), once);
+        }
+
+        #[rstest]
+        fn scrubbing_one_time_codes_is_idempotent_and_utf8_safe(
+            parts in prop::collection::vec(
+                prop_oneof![
+                    Just("code".to_owned()),
+                    Just("PIN".to_owned()),
+                    Just("login".to_owned()),
+                    Just("is your".to_owned()),
+                    Just("G-482913".to_owned()),
+                    "[0-9]{1,9}",
+                    "[a-zA-Zé]{1,6}",
+                    "[ .,:;#-]{1,3}",
+                ],
+                0..10,
+            ),
+        ) {
+            let text: String = parts.concat();
+            let once = scrub_one_time_codes(text.clone());
+            if !text.bytes().any(|b| b.is_ascii_digit()) {
+                prop_assert_eq!(&once, &text);
+            }
+            prop_assert_eq!(scrub_one_time_codes(once.clone()), once);
         }
     }
 
@@ -506,6 +916,57 @@ mod tests {
     #[case::split_by_dash(
         "Use 8842-1190 to log in. Login code expires soon",
         "Use [one-time code] to log in. Login code expires soon"
+    )]
+    #[case::split_by_dash_followed_by_number(
+        "Your login code is 482-913 10 minutes",
+        "Your login code is [one-time code] 10 minutes"
+    )]
+    #[case::code_followed_by_timestamp(
+        "Your login code is 482913 12:30",
+        "Your login code is [one-time code] 12:30"
+    )]
+    #[case::pin_followed_by_date(
+        "Your PIN is 4829 11-30-2026",
+        "Your PIN is [one-time code] 11-30-2026"
+    )]
+    #[case::pin_followed_by_short_date(
+        "Your PIN is 4829 11-30",
+        "Your PIN is [one-time code] [one-time code]"
+    )]
+    #[case::code_followed_by_comma_number("Code 482913 1,000", "Code [one-time code] 1,000")]
+    #[case::code_followed_by_decimal("Your code is 482913 2.5", "Your code is [one-time code] 2.5")]
+    #[case::code_followed_by_duration(
+        "Your code is 482913 5ms",
+        "Your code is [one-time code] 5ms"
+    )]
+    #[case::hyphenated_date_not_split("Order 4829-11-30 code", "Order 4829-11-30 code")]
+    #[case::phone_number_not_scrubbed(
+        "Call 555-123-4567 for login help",
+        "Call 555-123-4567 for login help"
+    )]
+    #[case::hyphenated_trailing_four_digits("Order 11-30-4829 code", "Order 11-30-4829 code")]
+    #[case::date_followed_by_code(
+        "Your login code is 2026-11-30 482913",
+        "Your login code is 2026-11-30 [one-time code]"
+    )]
+    #[case::long_hyphenated_order_id("Order 12345-6789 login", "Order 12345-6789 login")]
+    #[case::space_split_code_before_timestamp(
+        "Your login code is 123 456 12:30",
+        "Your login code is [one-time code] 12:30"
+    )]
+    #[case::space_split_code_before_unit(
+        "Your login code is 123 456 5m",
+        "Your login code is [one-time code] 5m"
+    )]
+    #[case::three_space_groups_not_scrubbed(
+        "Your login code is 123 456 789",
+        "Your login code is 123 456 789"
+    )]
+    #[case::digits_followed_by_letter_commit("commit 482913a in login", "commit 482913a in login")]
+    #[case::digits_followed_by_unit("verification took 1234ms", "verification took 1234ms")]
+    #[case::digits_followed_by_a_sentence(
+        "Your code is 482913Do not share it",
+        "Your code is [one-time code]Do not share it"
     )]
     #[case::no_code_word("Meeting at 1430 in room 4021", "Meeting at 1430 in room 4021")]
     #[case::decimal("Order total 1299.00, code word: none", "Order total 1299.00, code word: none")]

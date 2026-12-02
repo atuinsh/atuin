@@ -24,7 +24,7 @@ const MEMORY_BACKEND: &str = "'memory' GSettings backend";
 /// The state of the key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Toolkit {
-    /// The machine has no `gsettings`, or no schema with the key.
+    /// The machine doesn't have `gsettings` or a schema with the key.
     Absent,
     /// `GSettings` doesn't have a dconf backend, so a value lasts only as long as the `gsettings`
     /// process.
@@ -75,64 +75,94 @@ pub async fn read() -> Toolkit {
     }
 }
 
-/// Sets the key to `true`. The first call keeps the old value, so that [`restore`] can put it
-/// back.
+/// Sets the key to `true`.
+///
+/// The first call records that the key was off so [`restore`] can turn it back off. If setting the
+/// key fails, a newly created record is removed.
 pub async fn turn_on() -> Result<(), ToolkitError> {
-    keep_off(&record_path()?)?;
-    set("true").await
+    turn_on_with(record_path()?, || set("true")).await
+}
+
+/// Records the pre-setup off state at `record`, runs `enable`, and cleans up a newly created
+/// record if `enable` fails.
+async fn turn_on_with<F>(record: PathBuf, enable: impl FnOnce() -> F) -> Result<(), ToolkitError>
+where
+    F: Future<Output = Result<(), ToolkitError>>,
+{
+    let state = keep_off(record.as_path())?;
+    if let Err(err) = enable().await {
+        if state == RecordState::Created {
+            let _ = std::fs::remove_file(&record);
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Puts back the value that [`turn_on`] kept, and forgets it.
 pub async fn restore() -> Result<Restored, ToolkitError> {
-    restore_from(&record_path()?).await
+    restore_with(record_path()?, || set("false")).await
 }
 
-/// The file that keeps the value of the key from before setup turned it on.
+/// The file that records that the key was off before setup turned it on.
 ///
-/// The file lives in Atuin's `desktop-capture` directory, which also holds the signing
-/// certificate on macOS. It stays outside the store, because the store's directory tells the MCP
-/// server that capture has run.
+/// The file lives in Atuin's `desktop-capture` directory, outside the store, because the store's
+/// directory tells the MCP server that capture has run.
 fn record_path() -> Result<PathBuf, ToolkitError> {
-    let home = atuin_common::dirs::try_atuin_home().map_err(ToolkitError::Home)?;
-    Ok(PathBuf::from(home).joined("desktop-capture").joined("toolkit-accessibility-before"))
+    let dir = atuin_common::dirs::try_desktop_capture_dir().map_err(ToolkitError::Home)?;
+    Ok(dir.joined("toolkit-accessibility-before"))
 }
 
-/// Records in `record` that the key was off, unless `record` exists.
-fn keep_off(record: &Path) -> Result<(), ToolkitError> {
-    if record.exists() {
-        return Ok(());
+/// Whether [`keep_off`] created a new record file or found an existing one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordState {
+    Created,
+    Existed,
+}
+
+/// Records in `record` that the key was off, unless `record` already exists.
+fn keep_off(record: impl AsRef<Path> + Into<PathBuf>) -> Result<RecordState, ToolkitError> {
+    let path = record.as_ref();
+    if path.exists() {
+        return Ok(RecordState::Existed);
     }
-    let written = record
+    let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(record, "false\n"));
-    written.map_err(|source| ToolkitError::Record {
-        path: record.to_path_buf(),
-        source,
-    })
+        .and_then(|()| std::fs::write(path, "false\n"));
+    match written {
+        Ok(()) => Ok(RecordState::Created),
+        Err(source) => Err(ToolkitError::Record {
+            path: record.into(),
+            source,
+        }),
+    }
 }
 
-/// Puts back the value that `record` holds, and removes `record`.
-async fn restore_from(record: &Path) -> Result<Restored, ToolkitError> {
-    let restored = match std::fs::read_to_string(record) {
-        Ok(value) if value.trim() == "false" => {
-            set("false").await?;
-            Restored::Off
-        }
-        Ok(_) => Restored::Nothing,
+/// Turns the key back off using `disable` if `record` exists, then removes `record`.
+async fn restore_with<F>(
+    record: impl AsRef<Path> + Into<PathBuf>,
+    disable: impl FnOnce() -> F,
+) -> Result<Restored, ToolkitError>
+where
+    F: Future<Output = Result<(), ToolkitError>>,
+{
+    match std::fs::metadata(record.as_ref()) {
+        Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Restored::Nothing),
         Err(source) => {
             return Err(ToolkitError::Record {
-                path: record.to_path_buf(),
+                path: record.into(),
                 source,
             });
         }
-    };
-    std::fs::remove_file(record).map_err(|source| ToolkitError::Record {
-        path: record.to_path_buf(),
+    }
+    disable().await?;
+    std::fs::remove_file(record.as_ref()).map_err(|source| ToolkitError::Record {
+        path: record.into(),
         source,
     })?;
-    Ok(restored)
+    Ok(Restored::Off)
 }
 
 /// What [`restore`] did.
@@ -181,38 +211,125 @@ mod tests {
     async fn restoring_without_a_record_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
 
-        let restored =
-            restore_from(&dir.path().join("toolkit-accessibility-before")).await.unwrap();
+        let restored = restore_with(dir.path().join("toolkit-accessibility-before"), || async {
+            panic!("disable must not run without a record")
+        })
+        .await
+        .unwrap();
 
         assert_eq!(restored, Restored::Nothing);
     }
 
-    /// The first record stays, so that a second setup keeps the value from before the first
-    /// setup.
+    /// The first record stays so a second setup keeps the state recorded before the first setup.
     #[rstest]
     fn the_first_record_stays() {
         let dir = tempfile::tempdir().unwrap();
         let record = dir.path().join("desktop-capture/toolkit-accessibility-before");
-        keep_off(&record).unwrap();
+        assert_eq!(keep_off(record.as_path()).unwrap(), RecordState::Created);
         assert_eq!(std::fs::read_to_string(&record).unwrap(), "false\n");
 
-        std::fs::write(&record, "true\n").unwrap();
-        keep_off(&record).unwrap();
-
-        assert_eq!(std::fs::read_to_string(&record).unwrap(), "true\n");
+        assert_eq!(keep_off(record.as_path()).unwrap(), RecordState::Existed);
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), "false\n");
     }
 
-    /// A record of `true` means the key was on before setup, so restoring only drops the record.
+    /// A failed enable removes a newly created record, but preserves one that already existed.
+    #[rstest]
+    #[case::fresh_record_removed_on_failure(false, false, false)]
+    #[case::existing_record_kept_on_failure(true, false, true)]
+    #[case::fresh_record_kept_on_success(false, true, true)]
+    #[tokio::test]
+    async fn turn_on_only_keeps_the_record_when_appropriate(
+        #[case] existed_before: bool,
+        #[case] succeeds: bool,
+        #[case] exists_after: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("desktop-capture/toolkit-accessibility-before");
+        if existed_before {
+            keep_off(record.as_path()).unwrap();
+        }
+
+        let result = turn_on_with(record.clone(), || async move {
+            if succeeds {
+                Ok(())
+            } else {
+                Err(ToolkitError::Set {
+                    stderr: "failed".to_owned(),
+                })
+            }
+        })
+        .await;
+
+        assert_eq!(result.is_ok(), succeeds);
+        assert_eq!(record.exists(), exists_after);
+    }
+
+    /// Repeated `turn_on` followed by repeated `restore` toggles the key cleanly and deletes the
+    /// record on the first restore.
     #[rstest]
     #[tokio::test]
-    async fn a_record_of_true_is_dropped_without_a_change() {
+    async fn turn_on_and_restore_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let record = dir.path().join("toolkit-accessibility-before");
-        std::fs::write(&record, "true\n").unwrap();
+        let record = dir.path().join("desktop-capture/toolkit-accessibility-before");
+        let mut calls = Vec::new();
 
-        let restored = restore_from(&record).await.unwrap();
+        turn_on_with(record.clone(), || {
+            calls.push("true");
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert!(record.exists());
 
-        assert_eq!(restored, Restored::Nothing);
+        turn_on_with(record.clone(), || {
+            calls.push("true");
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert!(record.exists());
+
+        let first_restore = restore_with(record.clone(), || {
+            calls.push("false");
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(first_restore, Restored::Off);
+        assert!(!record.exists());
+
+        let second_restore = restore_with(record.clone(), || {
+            calls.push("false");
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(second_restore, Restored::Nothing);
+        assert!(!record.exists());
+        assert_eq!(calls, ["true", "true", "false"]);
+    }
+
+    /// When disabling the key fails during restore, the record stays on disk so a later retry can
+    /// turn the key back off.
+    #[rstest]
+    #[tokio::test]
+    async fn failed_restore_keeps_the_record_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("desktop-capture/toolkit-accessibility-before");
+        turn_on_with(record.clone(), || async { Ok(()) }).await.unwrap();
+        assert!(record.exists());
+
+        let failed = restore_with(record.clone(), || async {
+            Err(ToolkitError::Set {
+                stderr: "dconf unavailable".to_owned(),
+            })
+        })
+        .await;
+        assert!(matches!(failed, Err(ToolkitError::Set { .. })));
+        assert!(record.exists());
+
+        let retried = restore_with(record.clone(), || async { Ok(()) }).await.unwrap();
+        assert_eq!(retried, Restored::Off);
         assert!(!record.exists());
     }
 }

@@ -14,7 +14,9 @@ use tracing::{error, warn};
 use crate::desktop_capture::index::{DesktopIndex, IndexError};
 use crate::desktop_capture::reconciler::spawn_reconciler;
 use crate::desktop_capture::retention::Retention;
-use crate::desktop_capture::store::{DeleteFailed, Deleted, DesktopStore, Selection, StoreError};
+use crate::desktop_capture::store::{
+    DeleteFailed, Deleted, DesktopStore, SegmentKey, Selection, StoreError,
+};
 use crate::desktop_capture::store_exists;
 use crate::disk_budget::Gc;
 
@@ -35,6 +37,121 @@ pub enum StorageDeleteError {
     Store(#[from] DeleteFailed),
     #[error("deleted from the store, but could not remove the content from the search index: {0}")]
     Index(#[from] IndexError),
+}
+
+/// Whether [`Storage`] opens the full-text search index alongside the store.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IndexMode {
+    #[default]
+    Enabled,
+    /// Skips opening the SQLite search index, for paused-clock tests whose runtime cannot wait on
+    /// SQLite's dedicated threads.
+    #[cfg(test)]
+    Disabled,
+}
+
+/// Configuration options for opening [`Storage`].
+#[derive(Debug, Clone, Default)]
+pub struct StorageOptions {
+    pub index: IndexMode,
+    /// When set in tests, [`Storage::get_or_open`] waits on this semaphore before opening.
+    #[cfg(test)]
+    pub open_gate: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+/// Whether [`Storage`] is currently attempting to open or has settled into its current state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenState {
+    Opening,
+    Settled,
+}
+
+/// Which index removal operation matches a store removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IndexRemoval {
+    /// User-initiated deletion, which marks the index as owing a scrub.
+    Delete,
+    /// Disk-budget eviction, which removes rows without forcing an immediate scrub.
+    Evict,
+}
+
+impl IndexRemoval {
+    const fn action(self) -> &'static str {
+        match self {
+            Self::Delete => "deletion",
+            Self::Evict => "eviction",
+        }
+    }
+}
+
+/// Serializes a store removal with the search index so the index removes the same segments and
+/// settles the store's removal note only when no earlier removal was already owed.
+pub(super) struct RemovalFollow<'a> {
+    store: &'a DesktopStore,
+    index: &'a DesktopIndex,
+    owed_before: bool,
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> RemovalFollow<'a> {
+    /// Acquires the index's follow-store lock and reads whether an earlier removal was already
+    /// owed before the store removal runs.
+    pub(super) async fn begin(
+        store: &'a DesktopStore,
+        index: &'a DesktopIndex,
+    ) -> Result<Self, StoreError> {
+        let guard = index.follow_store().await;
+        let owed_before = store.owes_index_removal().await?;
+        Ok(Self {
+            store,
+            index,
+            owed_before,
+            _guard: guard,
+        })
+    }
+
+    /// Acquires the index's follow-store lock, treating an unreadable removal note as owed so a
+    /// previous removal is never mistakenly settled.
+    async fn begin_lenient(store: &'a DesktopStore, index: &'a DesktopIndex) -> Self {
+        let guard = index.follow_store().await;
+        let owed_before = store.owes_index_removal().await.unwrap_or_else(|err| {
+            warn!(?err, "could not read whether the desktop capture index owes a removal");
+            true
+        });
+        Self {
+            store,
+            index,
+            owed_before,
+            _guard: guard,
+        }
+    }
+
+    /// Removes `segments` from the index and settles the store's removal note when no earlier
+    /// removal was owed before this operation began.
+    pub(super) async fn finish(
+        self,
+        segments: &[SegmentKey],
+        removal: IndexRemoval,
+    ) -> Result<(), IndexError> {
+        if segments.is_empty() {
+            return Ok(());
+        }
+        match removal {
+            IndexRemoval::Delete => self.index.remove(segments).await?,
+            IndexRemoval::Evict => self.index.remove_evicted(segments).await?,
+        }
+        // A removal that the index owed before this mutation is still waiting for catch-up.
+        if !self.owed_before
+            && let Err(err) = self.store.settle_index_removal().await
+        {
+            warn!(
+                ?err,
+                action = removal.action(),
+                "could not note that the desktop capture index followed a store removal"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// The store and the index, once they are open.
@@ -75,13 +192,25 @@ impl Opened {
         if let Some(index) = &index {
             follow_watermark(&store, index).await;
         }
+        if let Err(err) = store.close_open_segments().await {
+            warn!(?err, "could not end the open desktop capture segments");
+        }
         if let Some(index) = &index {
             catch_up_index(&store, index).await;
         }
-        let budget = storage.max_disk_usage.resolve_for_path(&storage.dir).unwrap_or_else(|err| {
-            warn!(?err, path = ?storage.dir, "could not resolve the desktop capture disk budget");
-            None
-        });
+        let limit = storage.max_disk_usage;
+        let dir = storage.dir.clone();
+        let budget = tokio::task::spawn_blocking(move || limit.resolve_for_path(&dir))
+            .await
+            .expect("resolving the desktop capture disk budget panicked")
+            .unwrap_or_else(|err| {
+                warn!(
+                    ?err,
+                    path = ?storage.dir,
+                    "could not resolve the desktop capture disk budget"
+                );
+                None
+            });
         let retention =
             budget.is_some().then(|| Arc::new(Retention::new(store.clone(), index.clone())));
         let gc = budget
@@ -163,8 +292,15 @@ impl Opened {
     /// Closing waits for the reconciler, for the deletions in flight, and for a rewrite of the
     /// store that is already running, which can take a while on a large store.
     pub async fn close(&self) {
-        drop(self.gc.lock().take());
-        drop(self.owed_upkeep.lock().take());
+        let gc = self.gc.lock().take();
+        if let Some(gc) = gc {
+            gc.stop().await;
+        }
+        let owed_upkeep = self.owed_upkeep.lock().take();
+        if let Some(owed_upkeep) = owed_upkeep {
+            owed_upkeep.abort();
+            let _ = owed_upkeep.await;
+        }
         self.stop_reconciler().await;
         self.deletions.close();
         self.deletions.wait().await;
@@ -281,6 +417,10 @@ async fn remove_what_the_store_lacks(
 }
 
 /// Deletes from the store, and then removes what the store deleted from the index.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "false positive: `follow.finish` consumes the follow guard"
+)]
 async fn delete_from_both(
     store: &DesktopStore,
     index: Option<&DesktopIndex>,
@@ -289,13 +429,7 @@ async fn delete_from_both(
     let Some(index) = index else {
         return Ok(store.delete(selection).await?);
     };
-    // An eviction between this deletion and the index's removal could otherwise settle the
-    // store's note of this deletion's removal from the index.
-    let _following = index.follow_store().await;
-    let owed_before = store.owes_index_removal().await.unwrap_or_else(|err| {
-        warn!(?err, "could not read whether the desktop capture index owes a removal");
-        true
-    });
+    let follow = RemovalFollow::begin_lenient(store, index).await;
     let deleted = match store.delete(selection).await {
         Ok(deleted) => deleted,
         Err(failed) => {
@@ -309,14 +443,7 @@ async fn delete_from_both(
             return Err(failed.into());
         }
     };
-    index.remove(&deleted.segments).await?;
-    // A removal that the index owed before this deletion is still waiting for the daemon's retry.
-    if !owed_before
-        && !deleted.segments.is_empty()
-        && let Err(err) = store.settle_index_removal().await
-    {
-        warn!(?err, "could not note that the desktop capture index followed a deletion");
-    }
+    follow.finish(&deleted.segments, IndexRemoval::Delete).await?;
     Ok(deleted)
 }
 
@@ -344,39 +471,41 @@ pub struct Storage {
     host: HostId,
     max_disk_usage: DiskUsageLimit,
     opened: OnceLock<Opened>,
-    /// Whether the store may open soon: from the start until the supervisor leaves the store
-    /// closed, and during each attempt to open the store.
-    opening: tokio::sync::watch::Sender<bool>,
-    /// Counts the attempts to open the store that have ended, for the tests.
+    /// Tracks whether the store may open soon: `Opening` from the start until the supervisor
+    /// settles, and during each open attempt.
+    state: tokio::sync::watch::Sender<OpenState>,
+    options: StorageOptions,
+    /// Counts the attempts to open the store that have ended, for tests.
     #[cfg(test)]
     attempts: tokio::sync::watch::Sender<u32>,
-    /// Whether the index opens with the store. A test that pauses the clock can't wait for the
-    /// index.
-    #[cfg(test)]
-    opens_index: bool,
 }
 
 impl Storage {
-    pub fn new(settings: &Settings, host: HostId) -> Self {
+    pub fn with_options(settings: &Settings, host: HostId, options: StorageOptions) -> Self {
         Self {
             dir: settings.desktop_capture_dir(),
             index: settings.data_dir.join(INDEX_FILE),
             host,
             max_disk_usage: settings.desktop_capture.max_disk_usage,
             opened: OnceLock::new(),
-            opening: tokio::sync::watch::Sender::new(true),
+            state: tokio::sync::watch::Sender::new(OpenState::Opening),
+            options,
             #[cfg(test)]
             attempts: tokio::sync::watch::Sender::new(0),
-            #[cfg(test)]
-            opens_index: crate::desktop_capture::testing::opens_index(&settings.data_dir),
         }
+    }
+
+    #[cfg(test)]
+    pub fn new(settings: &Settings, host: HostId) -> Self {
+        Self::with_options(settings, host, StorageOptions::default())
     }
 
     /// Opens the index. An index that fails to open is logged, and the store works without it.
     async fn open_index(&self) -> Option<DesktopIndex> {
-        #[cfg(test)]
-        if !self.opens_index {
-            return None;
+        match self.options.index {
+            IndexMode::Enabled => {}
+            #[cfg(test)]
+            IndexMode::Disabled => return None,
         }
         DesktopIndex::open(&self.index)
             .await
@@ -411,15 +540,19 @@ impl Storage {
         if let Some(opened) = self.opened.get() {
             return Some(opened);
         }
-        let mut opening = self.opening.subscribe();
-        let _ = tokio::time::timeout(patience, opening.wait_for(|opening| !opening)).await;
+        let mut state = self.state.subscribe();
+        let _ = tokio::time::timeout(patience, state.wait_for(|s| *s == OpenState::Settled)).await;
         self.opened.get()
     }
 
-    /// Notes that the store stays closed until a later attempt opens it, so that the reads that
-    /// wait for the store fail.
+    /// Notes that the store stays closed until a later attempt opens it, so that reads waiting for
+    /// the store return right away.
     pub fn leave_closed(&self) {
-        self.opening.send_replace(false);
+        self.mark_settled();
+    }
+
+    fn mark_settled(&self) {
+        self.state.send_replace(OpenState::Settled);
     }
 
     /// The store and the index. The call opens them when they are not open yet.
@@ -429,7 +562,9 @@ impl Storage {
         }
         let _attempt = OpenAttempt::begin(self);
         #[cfg(test)]
-        crate::desktop_capture::testing::held_open(&self.dir).await;
+        if let Some(gate) = &self.options.open_gate {
+            let _ = gate.acquire().await;
+        }
         let opened = Opened::open(self).await;
         #[cfg(test)]
         self.attempts.send_modify(|attempts| *attempts += 1);
@@ -438,20 +573,19 @@ impl Storage {
     }
 }
 
-/// Shows an attempt to open the store in [`Storage::opening`] until the attempt ends or the
-/// caller drops the attempt.
+/// Shows an attempt to open the store in [`Storage::state`] until the attempt ends or is dropped.
 struct OpenAttempt<'s>(&'s Storage);
 
 impl<'s> OpenAttempt<'s> {
     fn begin(storage: &'s Storage) -> Self {
-        storage.opening.send_replace(true);
+        storage.state.send_replace(OpenState::Opening);
         Self(storage)
     }
 }
 
 impl Drop for OpenAttempt<'_> {
     fn drop(&mut self) {
-        self.0.leave_closed();
+        self.0.mark_settled();
     }
 }
 
@@ -569,7 +703,7 @@ mod tests {
     }
 
     /// A deletion doesn't leave any copy of the deleted text in any file of the store or the index,
-    /// also after the store opens again.
+    /// across multiple rounds and after the store opens again.
     ///
     /// fjall keeps every write in its journal until the journal grows past 64 MB, and a removal
     /// alone leaves the journal as it is. SQLite keeps removed rows in the index's journal and
@@ -588,49 +722,78 @@ mod tests {
             || SECRET.split(' ').flat_map(|word| files_holding(dir, word)).collect::<Vec<_>>();
         let earlier = SystemTime::now() - Duration::from_hours(2);
         let now = SystemTime::now();
+        let mut expected = Vec::new();
+
+        for _round in 0..2 {
+            let storage = Storage::new(&settings, HOST);
+            let opened = storage.get_or_open().await.expect("open");
+            let secret =
+                written(opened.store(), [dialog("kate", SECRET, earlier, window(SECRET))]).await;
+            let kept =
+                written(opened.store(), [dialog("gedit", "kept", now, window("kept"))]).await;
+            let index = opened.index().expect("an index");
+            index.add(secret.iter().chain(&kept).cloned()).await.expect("index");
+            let holding = holding_secret();
+            assert!(
+                holding.iter().any(|path| path.starts_with(settings.desktop_capture_dir())),
+                "the store's journal holds the text"
+            );
+            assert!(
+                holding.iter().any(|path| !path.starts_with(settings.desktop_capture_dir())),
+                "the index holds the text"
+            );
+
+            let selection = match deletion {
+                Deletion::ById => Selection::Segment(secret[0].key.segment),
+                Deletion::ByApp => Selection::from(SegmentFilter {
+                    app: Some("kate".to_owned()),
+                    ..everything()
+                }),
+                Deletion::ByTime => Selection::from(SegmentFilter {
+                    to: now - Duration::from_hours(1),
+                    ..everything()
+                }),
+                Deletion::Everything => Selection::from(everything()),
+            };
+            let _ = opened.delete(selection).await.expect("delete");
+
+            assert_eq!(holding_secret(), Vec::<PathBuf>::new());
+            match deletion {
+                Deletion::Everything => expected.clear(),
+                Deletion::ById | Deletion::ByApp | Deletion::ByTime => {
+                    expected.push(kept[0].key.segment);
+                }
+            }
+            assert_eq!(segment_keys(opened.store()).await, expected);
+            opened.close().await;
+
+            let storage = Storage::new(&settings, HOST);
+            let opened = storage.get_or_open().await.expect("open again");
+            assert_eq!(segment_keys(opened.store()).await, expected);
+            assert_eq!(holding_secret(), Vec::<PathBuf>::new());
+            opened.close().await;
+        }
+    }
+
+    /// Opening storage sweeps crash-dangling segments even when no helper starts, so disk-budget
+    /// eviction can reclaim them.
+    #[rstest]
+    #[tokio::test]
+    async fn opening_storage_sweeps_dangling_segments_for_eviction(home: Home) {
+        let settings = home.settings(&["gedit"]);
+        let now = SystemTime::now();
+        let store = DesktopStore::open(settings.desktop_capture_dir(), HOST).await.expect("open");
+        let items =
+            written(&store, [started(1, "gedit", "dangling", now), snapshot(1, now, window("hi"))])
+                .await;
+        let dangling = items[0].key.segment;
+        store.close().await.expect("close");
+        drop(store);
+
         let storage = Storage::new(&settings, HOST);
         let opened = storage.get_or_open().await.expect("open");
-        let secret =
-            written(opened.store(), [dialog("kate", SECRET, earlier, window(SECRET))]).await;
-        let kept = written(opened.store(), [dialog("gedit", "kept", now, window("kept"))]).await;
-        let index = opened.index().expect("an index");
-        index.add(secret.iter().chain(&kept).cloned()).await.expect("index");
-        let holding = holding_secret();
-        assert!(
-            holding.iter().any(|path| path.starts_with(settings.desktop_capture_dir())),
-            "the store's journal holds the text"
-        );
-        assert!(
-            holding.iter().any(|path| !path.starts_with(settings.desktop_capture_dir())),
-            "the index holds the text"
-        );
-
-        let selection = match deletion {
-            Deletion::ById => Selection::Segment(secret[0].key.segment),
-            Deletion::ByApp => Selection::from(SegmentFilter {
-                app: Some("kate".to_owned()),
-                ..everything()
-            }),
-            Deletion::ByTime => Selection::from(SegmentFilter {
-                to: now - Duration::from_hours(1),
-                ..everything()
-            }),
-            Deletion::Everything => Selection::from(everything()),
-        };
-        let _ = opened.delete(selection).await.expect("delete");
-
-        assert_eq!(holding_secret(), Vec::<PathBuf>::new());
-        let expected = match deletion {
-            Deletion::Everything => Vec::new(),
-            Deletion::ById | Deletion::ByApp | Deletion::ByTime => vec![kept[0].key.segment],
-        };
-        assert_eq!(segment_keys(opened.store()).await, expected);
-        opened.close().await;
-
-        let storage = Storage::new(&settings, HOST);
-        let opened = storage.get_or_open().await.expect("open again");
-        assert_eq!(segment_keys(opened.store()).await, expected);
-        assert_eq!(holding_secret(), Vec::<PathBuf>::new());
+        let evicted = opened.store().evict(u64::MAX).await.expect("evict");
+        assert_eq!(evicted.segments, [dangling]);
         opened.close().await;
     }
 
@@ -714,5 +877,89 @@ mod tests {
             eventually(async || indexed(opened).await, |segments| segments.contains(&xerus)).await;
         assert_eq!(indexed(opened).await, rest);
         opened.close().await;
+    }
+
+    /// A subsequent deletion or eviction preserves a previously owed index-removal note so the
+    /// next open still removes the earlier segment that the index missed.
+    #[rstest]
+    #[tokio::test]
+    async fn removal_follow_preserves_previously_owed_index_removal(
+        home: Home,
+        #[values(IndexRemoval::Delete, IndexRemoval::Evict)] removal: IndexRemoval,
+    ) {
+        use crate::disk_budget::Evict as _;
+
+        let settings = home.settings(&["gedit"]);
+        let now = SystemTime::now();
+        let store = DesktopStore::open(settings.desktop_capture_dir(), HOST).await.expect("open");
+        let index = DesktopIndex::open(&settings.data_dir.join(INDEX_FILE)).await.expect("open");
+        let missed = written(&store, [dialog(
+            "kate",
+            "missed",
+            now - Duration::from_hours(3),
+            window("missed"),
+        )])
+        .await;
+        let second = written(&store, [dialog(
+            "kate",
+            "second",
+            now - Duration::from_hours(2),
+            window("second"),
+        )])
+        .await;
+        let kept = written(&store, [dialog(
+            "gedit",
+            "kept",
+            now - Duration::from_hours(1),
+            window("kept"),
+        )])
+        .await;
+        index.add(missed.iter().chain(&second).chain(&kept).cloned()).await.expect("index");
+        let missed_key = missed[0].key.segment;
+        let second_key = second[0].key.segment;
+        let kept_key = kept[0].key.segment;
+
+        // Simulate a removal from the store that never reached the index.
+        store.delete(Selection::Segment(missed_key)).await.expect("store-only delete");
+        assert!(store.owes_index_removal().await.expect("read owed note"));
+
+        // Perform a normal deletion or eviction through `RemovalFollow`.
+        match removal {
+            IndexRemoval::Delete => {
+                let deleted = delete_stopped(
+                    store.clone(),
+                    Some(index.clone()),
+                    Selection::Segment(second_key),
+                )
+                .await
+                .expect("delete second");
+                assert_eq!(deleted.segments, [second_key]);
+            }
+            IndexRemoval::Evict => {
+                let retention = Retention::new(store.clone(), Some(index.clone()));
+                retention.evict(1).await.expect("evict second");
+            }
+        }
+
+        // The second segment left the index, and the earlier owed note stayed set.
+        let mut after_second = index.indexed_segments().await.expect("indexed");
+        after_second.sort_by_key(|key| key.0);
+        assert_eq!(after_second, [missed_key, kept_key]);
+        assert!(
+            store.owes_index_removal().await.expect("read owed note"),
+            "subsequent removal must preserve the earlier owed index-removal note"
+        );
+        store.close().await.expect("close");
+        drop(store);
+        drop(index);
+
+        // Reopening storage twice confirms catch-up removes `missed` and settles the note.
+        for _ in 0..2 {
+            let storage = Storage::new(&settings, HOST);
+            let opened = storage.get_or_open().await.expect("reopen");
+            assert_eq!(indexed(opened).await, [kept_key]);
+            assert!(!opened.store().owes_index_removal().await.expect("read owed note"));
+            opened.close().await;
+        }
     }
 }

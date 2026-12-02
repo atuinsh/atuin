@@ -50,7 +50,19 @@ where
     write_frame_with(writer, frame, &mut Vec::new()).await
 }
 
-/// Writes one frame through `buffer`, which keeps its capacity for the next frame.
+/// Clears and trims a reusable frame buffer on drop so an oversized frame never leaves excess
+/// capacity retained after normal return, error, or future cancellation.
+struct TrimOnDrop<'a>(&'a mut Vec<u8>);
+
+impl Drop for TrimOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+        self.0.shrink_to(KEPT_BUFFER_BYTES);
+    }
+}
+
+/// Writes one frame through `buffer`, which keeps up to [`KEPT_BUFFER_BYTES`] of capacity for the
+/// next frame.
 async fn write_frame_with<W, F>(
     writer: &mut W,
     frame: &F,
@@ -60,18 +72,19 @@ where
     W: AsyncWrite + Unpin,
     F: Serialize,
 {
-    buffer.clear();
-    buffer.shrink_to(KEPT_BUFFER_BYTES);
-    buffer.extend_from_slice(&[0; PREFIX_BYTES]);
-    rmp_serde::encode::write_named(buffer, frame)?;
-    let body = buffer.len() - PREFIX_BYTES;
+    let buffer = TrimOnDrop(buffer);
+    buffer.0.clear();
+    buffer.0.extend_from_slice(&[0; PREFIX_BYTES]);
+    rmp_serde::encode::write_named(&mut *buffer.0, frame)?;
+    let body = buffer.0.len() - PREFIX_BYTES;
     let length = u32::try_from(body).ok().filter(|&length| length <= MAX_FRAME_BYTES).ok_or(
         FrameError::TooLarge {
             bytes: u32::try_from(body).unwrap_or(u32::MAX),
         },
     )?;
-    buffer[..PREFIX_BYTES].copy_from_slice(&length.to_be_bytes());
-    writer.write_all(buffer).await?;
+    buffer.0[..PREFIX_BYTES].copy_from_slice(&length.to_be_bytes());
+    writer.write_all(buffer.0).await?;
+    drop(buffer);
     writer.flush().await?;
     Ok(())
 }
@@ -116,7 +129,8 @@ where
     read_frame_with(reader, &mut Vec::new()).await
 }
 
-/// Reads one frame through `buffer`, which keeps its capacity for the next frame.
+/// Reads one frame through `buffer`, which keeps up to [`KEPT_BUFFER_BYTES`] of capacity for the
+/// next frame.
 async fn read_frame_with<R, F>(
     reader: &mut R,
     buffer: &mut Vec<u8>,
@@ -125,6 +139,7 @@ where
     R: AsyncRead + Unpin,
     F: DeserializeOwned,
 {
+    let buffer = TrimOnDrop(buffer);
     let mut prefix = [0; PREFIX_BYTES];
     let mut filled = 0;
     while filled < PREFIX_BYTES {
@@ -138,17 +153,16 @@ where
     if length > MAX_FRAME_BYTES {
         return Err(FrameError::TooLarge { bytes: length });
     }
-    buffer.clear();
-    buffer.shrink_to(KEPT_BUFFER_BYTES);
+    buffer.0.clear();
     // A prefix can promise more than the stream delivers, so the reservation is capped, and
     // the buffer grows with the bytes that arrive beyond it.
     let length = usize::try_from(length).expect("a frame length fits in usize");
-    buffer.reserve(length.min(KEPT_BUFFER_BYTES));
-    let read = reader.take(length as u64).read_to_end(buffer).await?;
+    buffer.0.reserve(length.min(KEPT_BUFFER_BYTES));
+    let read = reader.take(length as u64).read_to_end(buffer.0).await?;
     if read != length {
         return Err(FrameError::Truncated);
     }
-    Ok(Some(rmp_serde::from_slice(buffer)?))
+    Ok(Some(rmp_serde::from_slice(buffer.0)?))
 }
 
 /// Reads frames from `reader` and sends them to `sender` until the stream ends, the stream
@@ -161,11 +175,12 @@ where
 ///
 /// A read of a frame cannot be cancelled without losing the part of the frame that it
 /// consumed, so callers run this in a task of its own and wait on the channel.
-pub async fn forward_frames<R, F>(mut reader: R, sender: mpsc::Sender<Result<F, FrameError>>)
+pub async fn forward_frames<R, F>(reader: R, sender: mpsc::Sender<Result<F, FrameError>>)
 where
     R: AsyncRead + Unpin,
     F: DeserializeOwned,
 {
+    let mut reader = tokio::io::BufReader::new(reader);
     let mut buffer = Vec::new();
     loop {
         let frame = match read_frame_with(&mut reader, &mut buffer).await {
@@ -186,14 +201,22 @@ where
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use rstest::rstest;
     use serde::Deserialize;
 
     use super::*;
 
-    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     struct Hello {
         build: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct Payload {
+        label: String,
+        #[serde(with = "crate::rmp::byte_buf")]
+        bytes: Vec<u8>,
     }
 
     fn hello() -> Hello {
@@ -281,5 +304,115 @@ mod tests {
         let next = frames.recv().await;
         assert!(matches!(next, Some(Err(FrameError::Truncated))), "{next:?}");
         assert!(frames.recv().await.is_none());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn oversized_frame_buffer_trims_immediately_after_write_and_read() {
+        let large = Payload {
+            label: "large".to_owned(),
+            bytes: vec![0x5a; KEPT_BUFFER_BYTES + 4096],
+        };
+        let mut wire = Vec::new();
+        let mut write_buf = Vec::new();
+        write_frame_with(&mut wire, &large, &mut write_buf).await.unwrap();
+        assert!(write_buf.is_empty());
+        assert!(
+            write_buf.capacity() <= KEPT_BUFFER_BYTES,
+            "write buffer kept {} bytes",
+            write_buf.capacity()
+        );
+
+        let mut reader = wire.as_slice();
+        let mut read_buf = Vec::new();
+        let decoded: Option<Payload> = read_frame_with(&mut reader, &mut read_buf).await.unwrap();
+        assert_eq!(decoded, Some(large));
+        assert!(read_buf.is_empty());
+        assert!(
+            read_buf.capacity() <= KEPT_BUFFER_BYTES,
+            "read buffer kept {} bytes",
+            read_buf.capacity()
+        );
+
+        let small = Payload {
+            label: "small".to_owned(),
+            bytes: vec![1, 2, 3],
+        };
+        let mut next_wire = Vec::new();
+        write_frame_with(&mut next_wire, &small, &mut write_buf).await.unwrap();
+        let mut next_reader = next_wire.as_slice();
+        let next_decoded: Option<Payload> =
+            read_frame_with(&mut next_reader, &mut read_buf).await.unwrap();
+        assert_eq!(next_decoded, Some(small));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn frame_buffer_trims_immediately_on_error() {
+        let large = Payload {
+            label: "large".to_owned(),
+            bytes: vec![0x5a; KEPT_BUFFER_BYTES + 4096],
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &large).await.unwrap();
+
+        // Truncated read after growing the buffer past `KEPT_BUFFER_BYTES`.
+        let mut read_buf = Vec::new();
+        let truncated = &wire[..wire.len() - 1];
+        let result = read_frame_with::<_, Payload>(&mut &truncated[..], &mut read_buf).await;
+        assert!(matches!(result, Err(FrameError::Truncated)));
+        assert!(read_buf.is_empty());
+        assert!(
+            read_buf.capacity() <= KEPT_BUFFER_BYTES,
+            "read buffer kept {} bytes after error",
+            read_buf.capacity()
+        );
+
+        let small = Payload {
+            label: "after-error".to_owned(),
+            bytes: vec![4, 5, 6],
+        };
+        let mut valid_wire = Vec::new();
+        write_frame(&mut valid_wire, &small).await.unwrap();
+        let decoded: Option<Payload> =
+            read_frame_with(&mut valid_wire.as_slice(), &mut read_buf).await.unwrap();
+        assert_eq!(decoded, Some(small));
+    }
+
+    proptest! {
+        #[rstest]
+        fn arbitrary_frames_round_trip_through_writer_and_forward_frames(
+            items in prop::collection::vec(
+                (any::<String>(), prop::collection::vec(any::<u8>(), 0..512)),
+                0..8,
+            ),
+        ) {
+            let frames: Vec<Payload> = items
+                .into_iter()
+                .map(|(label, bytes)| Payload { label, bytes })
+                .collect();
+            futures::executor::block_on(async {
+                let mut wire = Vec::new();
+                let mut writer = FrameWriter::new(&mut wire);
+                for frame in &frames {
+                    writer.send(frame).await.unwrap();
+                }
+
+                let mut reader = wire.as_slice();
+                let mut decoded = Vec::with_capacity(frames.len());
+                while let Some(frame) = read_frame::<_, Payload>(&mut reader).await.unwrap() {
+                    decoded.push(frame);
+                }
+                assert_eq!(decoded, frames);
+
+                let (sender, mut receiver) = mpsc::channel::<Result<Payload, FrameError>>(16);
+                forward_frames(wire.as_slice(), sender).await;
+                let mut forwarded = Vec::with_capacity(frames.len());
+                while let Some(frame) = receiver.recv().await {
+                    forwarded.push(frame.unwrap());
+                }
+                assert_eq!(forwarded, frames);
+            });
+        }
     }
 }

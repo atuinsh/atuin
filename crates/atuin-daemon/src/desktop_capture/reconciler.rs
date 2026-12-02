@@ -45,15 +45,15 @@ async fn reconcile(store: &DesktopStore, index: &DesktopIndex) -> Result<(), Rec
     loop {
         let _following = index.follow_store().await;
         let batch = store.reconcile_batch(pass, BATCH).await?;
-        let Some(through) = batch.through else {
+        let Some(through) = batch.through() else {
             return Ok(());
         };
-        let missing = index.missing(&batch.candidates).await?;
+        let missing = index.missing(batch.candidates()).await?;
         let items = if missing.is_empty() {
-            pass = batch.pass;
+            pass = batch.skip();
             Vec::new()
         } else {
-            let expansion = store.expand_candidates(batch.pass, missing).await?;
+            let expansion = store.expand_batch(batch, missing).await?;
             pass = expansion.pass;
             expansion.items
         };
@@ -220,7 +220,8 @@ mod tests {
         assert!(index.reconciled_through().await.expect("watermark").is_some());
     }
 
-    /// A damaged record or content is skipped, and the pass indexes what comes after it.
+    /// A damaged record, content, or malformed key is skipped, and the pass indexes what comes
+    /// after it.
     #[rstest]
     #[tokio::test]
     async fn a_pass_carries_on_past_damage(#[future(awt)] opened: Opened) {
@@ -235,6 +236,8 @@ mod tests {
                 .await;
         store.put_raw_content(damaged[0].key, b"not a content");
         store.put_raw_record(uuid::Uuid::now_v7(), b"not a record");
+        store.put_raw_record_key(b"bad", b"short key");
+        store.put_raw_record_key(&[0xff; 4], b"trailing short key");
         let kept =
             written(&store, [started(2, "kate", "notes", now), snapshot(2, now, window("kept"))])
                 .await;

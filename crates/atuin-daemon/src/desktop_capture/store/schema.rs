@@ -13,6 +13,7 @@
 //! Values in `records` and `contents` are MessagePack with named fields. The store never rewrites
 //! a stored record or a content.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use atuin_desktop_capture::{ContentHash, Trigger};
@@ -24,7 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_with::{DeserializeAs, SerializeAs, serde_as};
 use uuid::Uuid;
 
-use super::model::{ContentKey, SegmentKey, SegmentKind};
+use super::model::{ContentKey, SegmentInfo, SegmentKey, SegmentKind};
 
 pub const RECORDS: &str = "records";
 pub const SEGMENT_RECORDS: &str = "segment_records";
@@ -132,8 +133,8 @@ pub enum StoredBody<S = SegmentStart> {
     Observed {
         #[serde_as(as = "HashBytes")]
         hash: ContentHash,
-        /// What led capture to read the window. `None` for a dialog, which capture reads when
-        /// it appears.
+        /// What led capture to read the window. `None` for a dialog or a notification, which
+        /// capture reads when it appears.
         trigger: Option<Trigger>,
         read_us: u64,
         nodes: u64,
@@ -148,6 +149,28 @@ pub struct SegmentStart {
     pub app: String,
     pub title: String,
     pub url: Option<String>,
+}
+
+impl SegmentStart {
+    /// What this segment's start says about every content of the segment.
+    pub(super) fn info(&self, at: SystemTime) -> SegmentInfo {
+        SegmentInfo {
+            kind: self.kind,
+            app: Arc::from(self.app.as_str()),
+            title: Arc::from(self.title.as_str()),
+            started: at,
+        }
+    }
+
+    /// Moves the start's fields into a [`SegmentInfo`].
+    pub(super) fn into_info(self, at: SystemTime) -> SegmentInfo {
+        SegmentInfo {
+            kind: self.kind,
+            app: Arc::from(self.app),
+            title: Arc::from(self.title),
+            started: at,
+        }
+    }
 }
 
 /// One distinct tree of a segment, compressed with zstd.
@@ -180,16 +203,21 @@ impl<'de> DeserializeAs<'de, ContentHash> for HashBytes {
 }
 
 /// The smallest record key whose time is `time` or later.
-pub fn first_key_at(time: SystemTime) -> [u8; 16] {
+pub fn first_key_at(time: SystemTime) -> Uuid {
     let millis = time.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |since| since.as_millis());
     // A UUIDv7 starts with its time in milliseconds, in 48 bits.
     let millis = millis.min((1 << 48) - 1);
-    Uuid::from_u128(millis << 80).into_bytes()
+    Uuid::from_u128(millis << 80)
 }
 
 /// The smallest record key after `id`. `None` when no key follows it.
-pub fn key_after(id: Uuid) -> Option<[u8; 16]> {
-    id.as_u128().checked_add(1).map(u128::to_be_bytes)
+pub fn key_after(id: Uuid) -> Option<Uuid> {
+    id.as_u128().checked_add(1).map(Uuid::from_u128)
+}
+
+/// The smallest segment key after `segment`. `None` when no key follows it.
+pub fn segment_after(segment: SegmentKey) -> Option<SegmentKey> {
+    key_after(segment.0).map(SegmentKey)
 }
 
 pub fn segment_record_key(segment: SegmentKey, record: Uuid) -> [u8; 32] {
@@ -405,13 +433,13 @@ mod tests {
             let id = uuid::Builder::from_unix_timestamp_millis(millis, &random).into_uuid();
             let time = SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos);
             let time_millis = u64::try_from(Duration::from_nanos(nanos).as_millis()).unwrap();
-            prop_assert_eq!(id.into_bytes() >= first_key_at(time), millis >= time_millis);
+            prop_assert_eq!(id >= first_key_at(time), millis >= time_millis);
         }
 
         #[rstest]
         fn key_after_is_the_next_key(id in uuid()) {
             match key_after(id) {
-                Some(next) => prop_assert_eq!(u128::from_be_bytes(next), id.as_u128() + 1),
+                Some(next) => prop_assert_eq!(next.as_u128(), id.as_u128() + 1),
                 None => prop_assert_eq!(id.as_u128(), u128::MAX),
             }
         }

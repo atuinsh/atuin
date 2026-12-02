@@ -1,7 +1,7 @@
 //! Files and directories that only the current user can open.
 //!
-//! On Unix, these set the mode when they create the file or directory. Other platforms get the
-//! default permissions.
+//! On Unix, these functions set the mode when they create the file or directory. Other platforms
+//! get the default permissions.
 
 use std::io;
 use std::path::Path;
@@ -41,7 +41,8 @@ pub async fn ensure_private_dir(dir: impl AsRef<Path>) -> io::Result<()> {
     Ok(())
 }
 
-/// Writes `contents` to the file at `path`, which this creates with mode `0600`, or truncates.
+/// Writes `contents` to the file at `path`, creating it with mode `0600` or truncating an existing
+/// file.
 ///
 /// A file that exists already keeps its mode.
 ///
@@ -58,6 +59,23 @@ pub async fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Re
     let mut file = options.open(path).await?;
     file.write_all(contents.as_ref()).await?;
     file.flush().await
+}
+
+/// Returns [`std::fs::OpenOptions`] for a private file, which don't follow a symbolic link at the
+/// end of the path.
+///
+/// On Unix, the options set mode `0600` and `O_NOFOLLOW`.
+#[must_use]
+pub fn open_options() -> std::fs::OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut, reason = "only Unix sets flags"))]
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed()).mode(0o600);
+    }
+    options
 }
 
 #[cfg(all(test, unix))]
@@ -107,5 +125,17 @@ mod tests {
         ensure_private_dir(&dir).await.expect("ensure");
 
         assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[rstest]
+    fn open_options_use_owner_only_mode_and_reject_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("secret");
+        open_options().write(true).create_new(true).open(&file).expect("create");
+        assert_eq!(mode(&file), 0o600);
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).expect("link");
+        assert!(open_options().read(true).open(&link).is_err());
     }
 }

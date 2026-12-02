@@ -1,14 +1,16 @@
 //! What `atuin setup` does about desktop capture.
 //!
 //! Setup turns capture on and off, and offers to start capture that `atuin desktop-capture stop`
-//! stopped. On macOS, setup also asks for the Accessibility permission.
+//! stopped. Platform-specific setup steps live in [`platform`].
 
 mod path;
 mod permission;
+mod platform;
 mod start;
 
 use atuin_client::settings::{AppSelection, Settings, desktop_capture};
-use atuin_daemon::{Signing, SigningFiles};
+#[cfg(feature = "ai")]
+use atuin_common::harnesstools::{InstallHookError, ccode};
 use eyre::Result;
 use ratatui::DefaultTerminal;
 use toml_edit::Value;
@@ -17,11 +19,14 @@ use self::permission::PermissionOutcome;
 use self::start::StartOutcome;
 use super::super::config::update_config_file;
 use super::super::desktop_capture::{
-    Autostart, CertificateOutcome, Conflict, HelperAccess, Logins, Notes, StopState,
-    ensure_certificate, helper_access, start_through_daemon, stop_state,
+    Conflict, HelperAccess, StopState, start_through_daemon, stop_state,
 };
 use super::plan::{DesktopCapture, Plan};
 use super::{Found, Scope, Status, Step, Updates, send, send_also, summary};
+
+pub(super) fn is_away_from_screen() -> bool {
+    platform::is_away_from_screen()
+}
 
 /// What setup does about desktop capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,12 +57,12 @@ impl DesktopChange {
         }
     }
 
-    const fn is_on(self) -> bool {
+    pub(super) const fn is_on(self) -> bool {
         matches!(self, Self::TurnOn | Self::KeepOn)
     }
 
     /// Whether the change turns capture on or off.
-    const fn flips(self) -> bool {
+    pub(super) const fn flips(self) -> bool {
         matches!(self, Self::TurnOn | Self::TurnOff)
     }
 }
@@ -67,6 +72,33 @@ impl DesktopChange {
 pub(super) enum AppsWrite {
     Written,
     Kept,
+}
+
+/// Whether Claude Code's prompt hook was already handled earlier in the same setup run.
+#[cfg(feature = "ai")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PromptHookState {
+    /// Agent hook installation already installed or reported the prompt hook in this run.
+    Handled,
+    /// The prompt hook has not been checked yet in this run.
+    Unchecked,
+}
+
+#[cfg(feature = "ai")]
+impl PromptHookState {
+    pub(super) const fn unchecked() -> Self {
+        Self::Unchecked
+    }
+}
+
+/// Registers Claude Code's prompt hook directly when Atuin's Claude Code hooks are already known
+/// to be installed.
+#[cfg(feature = "ai")]
+pub(super) async fn install_prompt_hook() -> Result<(), InstallHookError> {
+    match ccode::install_prompt_hook().await {
+        Ok(_) | Err(InstallHookError::AlreadyInstalled) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// The phrase of the summary that says what `change` and `apps` did to capture, when they did
@@ -105,20 +137,18 @@ fn capture_phrase(
 
 /// The phrases of what a change to capture did, and of what failed, for the summary.
 #[derive(Debug, Default)]
-struct Phrases {
-    done: Vec<String>,
-    failed: Vec<String>,
+pub(super) struct Phrases {
+    pub(super) done: Vec<String>,
+    pub(super) failed: Vec<String>,
 }
 
-/// Applies `change` to desktop capture.
+/// Applies `change` to desktop capture, including platform setup and Claude Code's prompt hook.
 ///
-/// Capture that ends up on gets the certificate that signs the helper on macOS, so that the
-/// Accessibility permission lasts across updates. On Linux, it gets the files that start capture
-/// at each login. It also gets Claude Code's prompt hook. Capture that ends up off loses all of
-/// them. A running daemon reads the config's change by itself.
+/// A running daemon reads the config's change by itself.
 pub(super) async fn capture_desktop(
     change: DesktopChange,
     apps: AppsWrite,
+    #[cfg(feature = "ai")] prompt_hook: PromptHookState,
     settings: &Settings,
     tx: &Updates,
 ) {
@@ -136,119 +166,41 @@ pub(super) async fn capture_desktop(
     if let Some(phrase) = capture_phrase(change, apps, selection, stop) {
         phrases.done.push(phrase.to_owned());
     }
-    let signing = Signing::for_platform();
-    let logins = Logins::for_platform();
-    let notes = if change.flips() {
-        Notes::Always
-    } else {
-        Notes::WhenDone
-    };
+    platform::apply(change, &mut phrases).await;
+    #[cfg(feature = "ai")]
     if change.is_on() {
-        if let Some(signing) = &signing {
-            ensure_signing(signing, &mut phrases).await;
+        if prompt_hook == PromptHookState::Unchecked {
+            ensure_prompt_hook(&mut phrases).await;
         }
-        if let Some(logins) = &logins {
-            let autostart = if change == DesktopChange::TurnOn {
-                Autostart::TurnBackOn
-            } else {
-                Autostart::KeepDesktopsChoice
-            };
-            logins.start(autostart).await.add_to(&mut phrases.done, &mut phrases.failed, notes);
-        }
-        #[cfg(feature = "ai")]
-        add_prompt_hook(&mut phrases).await;
     } else {
-        if let Some(logins) = &logins {
-            logins.stop().await.add_to(&mut phrases.done, &mut phrases.failed, notes);
-        }
-        #[cfg(feature = "ai")]
         remove_prompt_hook(&mut phrases).await;
-        if let Some(signing) = &signing {
-            remove_signing(signing, &mut phrases).await;
-        }
     }
     if let Some(status) = summary(phrases.done, phrases.failed) {
         send(tx, Step::DesktopCapture, status);
     }
 }
 
-/// Creates the certificate that signs the helper, unless it exists.
-async fn ensure_signing(signing: &Signing, phrases: &mut Phrases) {
-    match ensure_certificate(signing).await {
-        Ok(CertificateOutcome::Created) => phrases.done.push(
-            "created a certificate so that the Accessibility permission lasts across updates"
-                .to_owned(),
-        ),
-        Ok(CertificateOutcome::Present) => {}
-        Err(e) => phrases.failed.push(format!(
-            "couldn't create the certificate that keeps the Accessibility permission across \
-             updates ({e})"
-        )),
-    }
-}
-
-/// Removes the certificate that signs the helper, with its keychain and the signed copy.
-async fn remove_signing(signing: &Signing, phrases: &mut Phrases) {
-    match signing.remove().await {
-        Ok(SigningFiles::Removed) => phrases.done.push(
-            "removed the certificate that signed desktop capture's helper, with its keychain"
-                .to_owned(),
-        ),
-        Ok(SigningFiles::Absent) => {}
-        Err(e) => phrases.failed.push(format!(
-            "couldn't remove the certificate that signed desktop capture's helper ({e})"
-        )),
-    }
-}
-
-/// Registers Claude Code's prompt hook, when Atuin's Claude Code hooks are installed.
+/// Registers Claude Code's prompt hook when Atuin's Claude Code hooks are installed.
 #[cfg(feature = "ai")]
-async fn add_prompt_hook(phrases: &mut Phrases) {
-    if let Err(e) = super::super::desktop_capture::ensure_prompt_hook().await {
+async fn ensure_prompt_hook(phrases: &mut Phrases) {
+    if !ccode::is_installed().await {
+        return;
+    }
+    if let Err(e) = install_prompt_hook().await {
         phrases.failed.push(format!("couldn't add the prompt hook to Claude Code ({e})"));
     }
 }
 
-/// Takes Claude Code's prompt hook out.
+/// Takes Claude Code's prompt hook out, keeping Atuin's other Claude Code hooks.
 #[cfg(feature = "ai")]
 async fn remove_prompt_hook(phrases: &mut Phrases) {
-    use super::super::desktop_capture::PromptHookRemoval;
-
-    match super::super::desktop_capture::remove_prompt_hook().await {
-        Ok(PromptHookRemoval::Removed) => {
+    match ccode::uninstall_prompt_hook().await {
+        Ok(true) => {
             phrases.done.push("took the prompt hook out of Claude Code".to_owned());
         }
-        Ok(PromptHookRemoval::Absent) => {}
+        Ok(false) => {}
         Err(e) => {
             phrases.failed.push(format!("couldn't take the prompt hook out of Claude Code ({e})"));
-        }
-    }
-}
-
-/// The helper's access to the Accessibility permission, when this run sets up capture on a platform
-/// that signs the helper.
-///
-/// A failed check of the access adds a failed line to the summary, and also gives `None`.
-async fn permission_check(
-    plan: &Plan,
-    scope: Scope<'_>,
-    settings: &Settings,
-    signing: Option<&Signing>,
-    tx: &Updates,
-) -> Option<HelperAccess> {
-    // Checking the access runs the helper, so setup checks only when the result can make setup
-    // ask.
-    if !sets_up_capture(plan, scope) {
-        return None;
-    }
-    let signing = signing?;
-    match helper_access(settings, Some(signing)).await {
-        Ok(access) => Some(access),
-        Err(e) => {
-            let failed =
-                format!("Couldn't check desktop capture's Accessibility permission ({e:#})");
-            send_also(tx, Step::DesktopCapture, Status::Failed(failed));
-            None
         }
     }
 }
@@ -258,32 +210,57 @@ fn sets_up_capture(plan: &Plan, scope: Scope<'_>) -> bool {
     scope.covers::<DesktopCapture>() && plan.desktop_capture.0
 }
 
-/// Says in the summary what desktop capture waits for, when this run sets up capture: a start after
-/// `atuin desktop-capture stop`, and the Accessibility permission when the helper lacks it.
+/// Says in the summary what desktop capture waits for when this run sets up capture.
 ///
-/// A run without the pages that ask calls this in place of [`offer_start`] and
-/// [`ask_for_permission`].
+/// A run without interactive pages calls this in place of [`finish`].
 pub(super) async fn report_what_capture_waits_for(
     plan: &Plan,
     scope: Scope<'_>,
     settings: &Settings,
     tx: &Updates,
 ) {
-    if sets_up_capture(plan, scope) {
-        report_stop(stop_state(settings).await, tx);
+    if !sets_up_capture(plan, scope) {
+        return;
     }
-    let signing = Signing::for_platform();
-    let access = permission_check(plan, scope, settings, signing.as_ref(), tx).await;
-    report_access(access, tx);
-    if let Some(conflict) = later_conflict(plan).await {
+    let (stop, permission, conflict) = tokio::join!(
+        stop_state(settings),
+        platform::check_permission(settings),
+        later_conflict(plan, scope),
+    );
+    report_stop(stop, tx);
+    match permission {
+        Some(Ok(access)) => report_access(Some(access), tx),
+        Some(Err(e)) => {
+            let failed =
+                format!("Couldn't check desktop capture's Accessibility permission ({e:#})");
+            send_also(tx, Step::DesktopCapture, Status::Failed(failed));
+        }
+        None => {}
+    }
+    if let Some(conflict) = conflict {
         report_conflict(conflict, tx);
     }
 }
 
-/// Explains how another `atuin` will stop desktop capture, when capture ends up on and another
-/// `atuin` will take the daemon.
-async fn later_conflict(plan: &Plan) -> Option<String> {
-    if !plan.desktop_capture.0 {
+/// Runs the interactive desktop-capture pages after setup applies the plan.
+///
+/// Offers to start stopped capture, asks for Accessibility permission when needed, and warns
+/// about another `atuin` binary that will stop capture.
+pub(super) async fn finish(
+    terminal: &mut DefaultTerminal,
+    plan: &mut Plan,
+    settings: &Settings,
+    tx: &Updates,
+) -> Result<()> {
+    offer_start(terminal, plan, settings, tx).await?;
+    ask_for_permission(terminal, plan, settings, tx).await?;
+    warn_about_conflict(terminal, plan, tx).await
+}
+
+/// Explains how another `atuin` will stop desktop capture when this run sets up capture and
+/// another `atuin` will take the daemon.
+async fn later_conflict(plan: &Plan, scope: Scope<'_>) -> Option<String> {
+    if !sets_up_capture(plan, scope) {
         return None;
     }
     Conflict::later().await.explain()
@@ -296,12 +273,12 @@ fn report_conflict(conflict: String, tx: &Updates) {
 
 /// Shows the page that says that another `atuin` will stop desktop capture, and repeats the
 /// explanation in the summary, when capture ends up on.
-pub(super) async fn warn_about_conflict(
+async fn warn_about_conflict(
     terminal: &mut DefaultTerminal,
     plan: &Plan,
     tx: &Updates,
 ) -> Result<()> {
-    let Some(conflict) = later_conflict(plan).await else {
+    let Some(conflict) = later_conflict(plan, Scope::All).await else {
         return Ok(());
     };
     terminal.clear()?;
@@ -310,7 +287,7 @@ pub(super) async fn warn_about_conflict(
     Ok(())
 }
 
-/// Says in the summary that desktop capture waits for the Accessibility permission, when
+/// Says in the summary that desktop capture is waiting for the Accessibility permission, when
 /// `access` says that the permission is missing.
 fn report_access(access: Option<HelperAccess>, tx: &Updates) {
     if access == Some(HelperAccess::Denied) {
@@ -320,7 +297,7 @@ fn report_access(access: Option<HelperAccess>, tx: &Updates) {
 
 /// Shows the page that offers to start desktop capture, when this run sets up capture and
 /// `atuin desktop-capture stop` keeps capture off, and starts capture when the user asks.
-pub(super) async fn offer_start(
+async fn offer_start(
     terminal: &mut DefaultTerminal,
     plan: &Plan,
     settings: &Settings,
@@ -366,26 +343,31 @@ fn leave_stopped(tx: &Updates) {
 
 /// Shows the permission page when desktop capture lacks the Accessibility permission, and
 /// records how the user left the page. Turning capture off there turns it off in `plan`.
-pub(super) async fn ask_for_permission(
+async fn ask_for_permission(
     terminal: &mut DefaultTerminal,
     plan: &mut Plan,
     settings: &Settings,
     tx: &Updates,
 ) -> Result<()> {
-    let signing = Signing::for_platform();
-    let access = permission_check(plan, Scope::All, settings, signing.as_ref(), tx).await;
-    if access != Some(HelperAccess::Denied) {
+    if !sets_up_capture(plan, Scope::All) {
         return Ok(());
     }
-    terminal.clear()?;
-    match permission::ask(terminal, settings, signing.as_ref()).await {
+    let Some(outcome) = platform::ask_permission_if_denied(terminal, settings, |e| {
+        let failed = format!("Couldn't check desktop capture's Accessibility permission ({e:#})");
+        send_also(tx, Step::DesktopCapture, Status::Failed(failed));
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    match outcome {
         Ok(PermissionOutcome::Granted) => {
-            // Setup wrote the applications to the config, so the config on disk says what
-            // capture selects.
-            let fresh = Settings::new();
-            let config = fresh.as_ref().unwrap_or(settings);
-            let selection = config.desktop_capture.selection();
-            let after = start_after_grant(selection, stop_state(settings).await, settings).await;
+            let selection = settings.desktop_capture.selection();
+            let after = if matches!(selection, AppSelection::None) {
+                AfterGrant::Waits
+            } else {
+                start_after_grant(selection, stop_state(settings).await, settings).await
+            };
             send_also(tx, Step::DesktopCapture, Status::Done(after.phrase().into()));
         }
         Ok(PermissionOutcome::TurnOff) => turn_off_desktop_capture(plan, settings, tx).await,
@@ -416,7 +398,7 @@ impl AfterGrant {
             Self::Waits => "Desktop capture has the Accessibility permission",
             Self::Starts => "Desktop capture has the Accessibility permission, and is starting",
             Self::StartsWithinAMinute => {
-                "Desktop capture has the Accessibility permission, and starts within a minute"
+                "Desktop capture has the Accessibility permission, and will start within a minute"
             }
         }
     }
@@ -457,14 +439,22 @@ async fn turn_off_desktop_capture(plan: &mut Plan, settings: &Settings, tx: &Upd
         return;
     }
     plan.desktop_capture = DesktopCapture(false);
-    capture_desktop(DesktopChange::TurnOff, AppsWrite::Kept, settings, tx).await;
+    capture_desktop(
+        DesktopChange::TurnOff,
+        AppsWrite::Kept,
+        #[cfg(feature = "ai")]
+        PromptHookState::Unchecked,
+        settings,
+        tx,
+    )
+    .await;
 }
 
 /// The phrase that says how to grant the Accessibility permission later.
 const PERMISSION_LATER: &str =
-    "Desktop capture waits for the Accessibility permission: run `atuin setup` to grant it";
+    "Desktop capture is waiting for the Accessibility permission: run `atuin setup` to grant it";
 
-/// Says in the summary that desktop capture waits for the Accessibility permission.
+/// Says in the summary that desktop capture is waiting for the Accessibility permission.
 fn leave_permission_for_later(tx: &Updates) {
     send_also(tx, Step::DesktopCapture, Status::Failed(PERMISSION_LATER.into()));
 }
@@ -532,18 +522,6 @@ mod tests {
         assert_eq!(phrase, expected);
     }
 
-    #[rstest]
-    fn turning_capture_on_without_a_stop_says_that_it_captures() {
-        let phrase = capture_phrase(
-            DesktopChange::TurnOn,
-            AppsWrite::Kept,
-            AppSelection::All,
-            StopState::NotStopped,
-        );
-
-        assert_eq!(phrase, Some("capturing your desktop"));
-    }
-
     /// A run checks the permission only when the run sets up desktop capture, so that a run
     /// scoped to other parts says nothing about capture.
     #[rstest]
@@ -551,7 +529,7 @@ mod tests {
     #[case::only_capture(&["--only", "--desktop-capture"], true)]
     #[case::only_elsewhere(&["--only", "--no-up-arrow"], false)]
     #[case::turned_off(&["--no-desktop-capture"], false)]
-    fn the_permission_is_checked_only_while_capture_is_set_up(
+    fn the_permission_is_checked_only_when_capture_is_set_up(
         mut found: Found,
         #[case] args: &[&str],
         #[case] expected: bool,
@@ -563,12 +541,30 @@ mod tests {
         assert_eq!(sets_up_capture(&plan, cmd.scope()), expected);
     }
 
+    /// A scoped run that does not cover desktop capture never reports a desktop-capture conflict.
+    #[rstest]
+    #[tokio::test]
+    async fn later_conflict_respects_scope(mut found: Found) {
+        found.daemon = true;
+        found.desktop_capture = true;
+        let cmd = setup(&["--only", "--no-up-arrow"]);
+        let plan = cmd.plan_at_screen(&found, Confirm::Yes).unwrap().effective();
+        assert!(plan.desktop_capture.0);
+        assert_eq!(later_conflict(&plan, cmd.scope()).await, None);
+    }
+
     /// Each change to capture or to its applications gets one phrase, and a run that changes
     /// neither gets none.
     #[rstest]
     #[case::turn_on_all(
         DesktopChange::TurnOn,
         AppsWrite::Written,
+        AppSelection::All,
+        Some("capturing your desktop")
+    )]
+    #[case::turn_on_all_kept(
+        DesktopChange::TurnOn,
+        AppsWrite::Kept,
         AppSelection::All,
         Some("capturing your desktop")
     )]
@@ -585,11 +581,17 @@ mod tests {
         AppSelection::All,
         Some("capturing every application")
     )]
-    #[case::switch_to_listed(
+    #[case::switch_to_listed_empty(
         DesktopChange::KeepOn,
         AppsWrite::Written,
         AppSelection::None,
         Some("capturing your desktop once you run")
+    )]
+    #[case::switch_to_listed_populated(
+        DesktopChange::KeepOn,
+        AppsWrite::Written,
+        AppSelection::Only(&["firefox".to_owned()]),
+        Some("capturing the applications in `desktop_capture.apps`")
     )]
     #[case::keep_none(DesktopChange::KeepOn, AppsWrite::Kept, AppSelection::None, None)]
     #[case::keep_all(DesktopChange::KeepOn, AppsWrite::Kept, AppSelection::All, None)]
@@ -639,7 +641,7 @@ mod tests {
     #[case::denied(
         Some(HelperAccess::Denied),
         Status::Failed(
-            "Capturing your desktop; created a certificate; desktop capture waits for the \
+            "Capturing your desktop; created a certificate; desktop capture is waiting for the \
              Accessibility permission: run `atuin setup` to grant it"
                 .into()
         )
@@ -675,7 +677,8 @@ mod tests {
     /// so the summary shows it on a line of its own.
     #[rstest]
     fn the_conflict_has_a_line_of_its_own() {
-        let conflict = "PATH runs /opt/homebrew/bin/atuin, another atuin. Run `brew unlink atuin`.";
+        let conflict =
+            "PATH runs /opt/homebrew/bin/atuin, another `atuin`. Run `brew unlink atuin`.";
         let steps = desktop_steps_after(|tx| report_conflict(conflict.into(), tx));
         assert_eq!(steps, [
             (Step::DesktopCapture, Status::Done(CERTIFICATE.into())),
@@ -689,8 +692,8 @@ mod tests {
         let steps =
             desktop_steps_after(|tx| permission_failed("Couldn't ask (it broke)".into(), tx));
         let expected = "Capturing your desktop; created a certificate; couldn't ask (it broke); \
-                        desktop capture waits for the Accessibility permission: run `atuin setup` \
-                        to grant it";
+                        desktop capture is waiting for the Accessibility permission: run `atuin \
+                        setup` to grant it";
         assert_eq!(steps, [(Step::DesktopCapture, Status::Failed(expected.into()))]);
     }
 }

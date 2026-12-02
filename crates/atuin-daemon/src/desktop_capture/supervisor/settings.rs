@@ -14,7 +14,8 @@ use crate::desktop_capture::helper_path;
 pub struct HelperSettings {
     pub enabled: bool,
     pub helper: PathBuf,
-    /// What the helper captures. `None` when the settings don't select any application.
+    /// What the helper captures. `None` when capture is disabled or when the settings don't
+    /// select any application.
     pub link: Option<LinkConfig>,
 }
 
@@ -32,6 +33,13 @@ pub enum Change {
 impl HelperSettings {
     pub fn from_settings(settings: &Settings) -> Self {
         let capture = &settings.desktop_capture;
+        if !capture.enabled {
+            return Self {
+                enabled: false,
+                helper: PathBuf::new(),
+                link: None,
+            };
+        }
         let scope = match capture.selection() {
             AppSelection::None => None,
             AppSelection::All => Some(Scope::All),
@@ -48,14 +56,14 @@ impl HelperSettings {
                 .collect(),
             builtin_secrets: settings.builtin_secrets(),
             poll_interval: capture.poll_interval.map(NonZeroDuration::get),
-            read_budget: capture.read_budget,
+            read_budget: capture.read_budget.get(),
             private_windows: match capture.private_windows {
                 atuin_client::settings::PrivateWindows::Exclude => PrivateWindows::Exclude,
                 atuin_client::settings::PrivateWindows::Capture => PrivateWindows::Capture,
             },
         });
         Self {
-            enabled: capture.enabled,
+            enabled: true,
             helper: helper_path(settings),
             link,
         }
@@ -85,6 +93,7 @@ impl HelperSettings {
 mod tests {
     use std::time::Duration;
 
+    use atuin_client::settings::{Apps, DesktopCapture};
     use atuin_common::secrets::BuiltinSecrets;
     use rstest::{fixture, rstest};
 
@@ -159,5 +168,25 @@ mod tests {
         assert!(with.captures());
         assert_eq!(without.change_to(&without), Change::None);
         assert_eq!(without.change_to(&with), Change::Respawn);
+    }
+
+    #[rstest]
+    fn disabled_settings_skip_link_and_helper_path() {
+        let settings = Settings {
+            desktop_capture: DesktopCapture {
+                enabled: false,
+                apps: Apps::Listed(vec!["gedit".to_owned()]),
+                exclude: vec!["kate".to_owned()],
+                ..DesktopCapture::default()
+            },
+            ..Settings::default()
+        };
+
+        let helper = HelperSettings::from_settings(&settings);
+
+        assert!(!helper.enabled);
+        assert!(!helper.captures());
+        assert_eq!(helper.link, None);
+        assert!(helper.helper.as_os_str().is_empty());
     }
 }

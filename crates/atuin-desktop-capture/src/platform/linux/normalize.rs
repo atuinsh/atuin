@@ -5,6 +5,8 @@
 //! a marker. [`normalize`] turns the text of each such element into runs of text that sit
 //! between the children, so that no reader of a [`Node`] needs to know about markers.
 
+use atuin_common::string::StrExt as _;
+
 use crate::backend::{Mark, Node, Role, Visibility};
 use crate::content::{has_words, is_inline_shaped};
 
@@ -26,13 +28,16 @@ pub enum Layout {
 }
 
 impl Layout {
-    /// Finds the layout of `text`, the text of an element with `children` children, of which
-    /// `runs` are plain runs of text. See [`is_run`].
+    /// Finds the layout of `text`, which belongs to an element whose child count is `children`
+    /// and whose plain-text run count is `runs`. See [`is_run`].
     pub fn of(text: &str, children: usize, runs: usize) -> Self {
         let markers = text.matches(EMBEDDED).count();
         if markers == children {
             Self::EveryChildMarked
-        } else if runs > 0 && markers == children - runs {
+        } else if runs > 0
+            && markers == children - runs
+            && text.len() > markers * EMBEDDED.len_utf8()
+        {
             Self::RunsInText
         } else {
             Self::Unknown
@@ -55,17 +60,20 @@ pub fn is_run(node: &Node) -> bool {
 /// An element that has text and children too shows its text in place of the children.
 /// A table without row elements gets one row element for each line of cells.
 pub fn normalize(node: &mut Node) {
-    let runs = node.children.iter().filter(|child| is_run(child)).count();
-    let layout = node.text.as_deref().map(|text| Layout::of(text, node.children.len(), runs));
-    let runs_in_text = match (layout, node.text.as_deref()) {
-        (Some(Layout::RunsInText), _) => true,
-        (Some(Layout::Unknown), Some(text)) if text.contains(EMBEDDED) => {
-            repeats_runs(text, &node.children)
+    if !node.children.is_empty()
+        && let Some(text) = node.text.as_deref()
+    {
+        let runs = node.children.iter().filter(|child| is_run(child)).count();
+        if runs > 0 {
+            let runs_in_text = match Layout::of(text, node.children.len(), runs) {
+                Layout::RunsInText => true,
+                Layout::Unknown if text.contains(EMBEDDED) => repeats_runs(text, &node.children),
+                Layout::EveryChildMarked | Layout::Unknown => false,
+            };
+            if runs_in_text {
+                node.children.retain(|child| !is_run(child));
+            }
         }
-        _ => false,
-    };
-    if runs_in_text {
-        node.children.retain(|child| !is_run(child));
     }
     for child in &mut node.children {
         normalize(child);
@@ -102,31 +110,12 @@ fn repeats_runs(text: &str, children: &[Node]) -> bool {
         let Some(run) = run.text.as_deref().filter(|run| has_words(run)) else {
             continue;
         };
-        match find_ignoring_blanks(rest, run) {
-            Some(end) => rest = &rest[end..],
+        match rest.find_ignoring_whitespace(run) {
+            Some(range) => rest = &rest[range.end..],
             None => return false,
         }
     }
     true
-}
-
-/// Finds `needle` in `haystack` with the blanks of both left out, and returns the byte offset
-/// in `haystack` where the first match ends. An empty `needle` is never found.
-fn find_ignoring_blanks(haystack: &str, needle: &str) -> Option<usize> {
-    let solid = |c: &char| !c.is_whitespace();
-    let first = needle.chars().find(solid)?;
-    haystack.char_indices().filter(|&(_, c)| c == first).find_map(|(start, _)| {
-        let mut candidate = haystack[start..].char_indices().filter(|(_, c)| solid(c));
-        let mut end = start;
-        for wanted in needle.chars().filter(solid) {
-            let (at, c) = candidate.next()?;
-            if c != wanted {
-                return None;
-            }
-            end = start + at + c.len_utf8();
-        }
-        Some(end)
-    })
 }
 
 /// Places `children` between the pieces of `text` that the markers separate.
@@ -134,7 +123,7 @@ fn find_ignoring_blanks(haystack: &str, needle: &str) -> Option<usize> {
 /// The markers and the children pair up in order. Children without a marker follow the text,
 /// and markers without a child disappear.
 fn embed(text: &str, children: Vec<Node>) -> Vec<Node> {
-    let mut out = Vec::with_capacity(children.len() * 2 + 1);
+    let mut out = Vec::with_capacity(children.len());
     let mut children = children.into_iter();
     let mut pieces = text.split(EMBEDDED).peekable();
     let mut before = pieces.next().unwrap_or_default();
@@ -164,7 +153,7 @@ fn embed(text: &str, children: Vec<Node>) -> Vec<Node> {
         push_piece(&mut out, before, previous, None);
     } else {
         let rest: String = std::iter::once(before).chain(pieces).collect();
-        push_piece(&mut out, &rest, previous, None);
+        push_piece(&mut out, rest, previous, None);
     }
     out.extend(children);
     out
@@ -199,18 +188,19 @@ impl Neighbour {
 
 /// Adds `piece` to `out` as a run of text. A piece of blanks beside a block is left out,
 /// because the blanks don't show.
-fn push_piece(
+fn push_piece<S: AsRef<str> + Into<String>>(
     out: &mut Vec<Node>,
-    piece: &str,
+    piece: S,
     before: Option<Neighbour>,
     after: Option<Neighbour>,
 ) {
+    let text = piece.as_ref();
     let beside_block =
         before.is_some_and(Neighbour::is_block) || after.is_some_and(Neighbour::is_block);
-    if piece.is_empty() || (piece.trim().is_empty() && beside_block) {
+    if text.is_empty() || (text.trim().is_empty() && beside_block) {
         return;
     }
-    out.push(run(piece.to_owned()));
+    out.push(run(piece.into()));
 }
 
 fn run(text: String) -> Node {
@@ -230,12 +220,17 @@ fn is_inline_container(node: &Node) -> bool {
         && is_inline_shaped(node)
 }
 
-/// Adds the content of `node`, a container in running text, to `out` as runs and links.
+/// Adds the content of `node`, a node inside an inline-shaped container, to `out` as runs and
+/// links.
+///
+/// The caller has already verified [`is_inline_shaped`] on the root of the spliced subtree, so
+/// every descendant is known to be inline-shaped without re-traversing its subtree.
 fn splice(node: Node, out: &mut Vec<Node>) {
-    if !is_inline_container(&node) {
-        if node.visibility == Visibility::Showing {
-            out.push(node);
-        }
+    if node.visibility != Visibility::Showing {
+        return;
+    }
+    if node.role != Role::Container || node.mark != Mark::None {
+        out.push(node);
         return;
     }
     match node.text {
@@ -256,14 +251,26 @@ fn splice(node: Node, out: &mut Vec<Node>) {
 
 /// Puts the cells of a table without row elements into one row element for each line.
 ///
-/// Qt lists the column headings of a tree view and then every cell, row after row.
+/// Qt lists the column headings of a tree view and then every cell, row after row, sometimes
+/// alongside control elements such as scroll bars.
 fn group_rows(node: &mut Node) {
-    let columns = node.children.iter().take_while(|child| child.role == Role::ColumnHeader).count();
-    let only_cells = node.children[columns..].iter().all(|child| child.role == Role::Cell);
-    if node.role == Role::Row || columns < 2 || !only_cells {
+    if node.role == Role::Row {
         return;
     }
-    let mut cells = std::mem::take(&mut node.children).into_iter();
+    let columns = node.children.iter().take_while(|child| child.role == Role::ColumnHeader).count();
+    if columns < 2 {
+        return;
+    }
+    let only_cells_and_controls = node.children[columns..]
+        .iter()
+        .all(|child| matches!(child.role, Role::Cell | Role::Controls));
+    if !only_cells_and_controls {
+        return;
+    }
+    let total = node.children.len();
+    let mut cells =
+        std::mem::take(&mut node.children).into_iter().filter(|child| child.role != Role::Controls);
+    node.children.reserve(total.div_ceil(columns));
     loop {
         let row: Vec<Node> = cells.by_ref().take(columns).collect();
         if row.is_empty() {
@@ -322,6 +329,8 @@ mod tests {
     #[case::firefox("a \u{fffc} b \u{fffc}", 2, 1, Layout::EveryChildMarked)]
     #[case::chromium("a \u{fffc} b", 3, 2, Layout::RunsInText)]
     #[case::chromium_only_runs("a b", 2, 2, Layout::RunsInText)]
+    #[case::empty_text_with_runs("", 2, 2, Layout::Unknown)]
+    #[case::marker_only_text_with_runs("\u{fffc}", 3, 2, Layout::Unknown)]
     #[case::literal_marker_in_firefox("a \u{fffc} b \u{fffc}", 1, 0, Layout::Unknown)]
     #[case::literal_marker_in_chromium("a \u{fffc} b \u{fffc}", 3, 2, Layout::Unknown)]
     #[case::text_over_children("label", 1, 0, Layout::Unknown)]
@@ -332,6 +341,31 @@ mod tests {
         #[case] expected: Layout,
     ) {
         assert_eq!(Layout::of(text, children, runs), expected);
+    }
+
+    #[rstest]
+    fn empty_parent_text_keeps_child_runs() {
+        let mut root = Node {
+            role: Role::Paragraph,
+            text: Some(String::new()),
+            children: vec![
+                node(Role::InlineText, "hello ", vec![]),
+                node(Role::InlineText, "world", vec![]),
+            ],
+            ..Node::default()
+        };
+        normalize(&mut root);
+        assert_eq!(root.children.len(), 2);
+        assert_eq!(render(&root, usize::MAX).text, "hello world");
+    }
+
+    #[rstest]
+    fn marker_only_parent_text_keeps_child_runs() {
+        let root = node(Role::Paragraph, "\u{fffc}", vec![
+            node(Role::Link, "docs", vec![]),
+            node(Role::InlineText, " details", vec![]),
+        ]);
+        assert_eq!(rendered(root), "docs details");
     }
 
     #[rstest]
@@ -574,33 +608,34 @@ mod tests {
     }
 
     #[rstest]
+    fn controls_siblings_do_not_prevent_row_grouping() {
+        let mut root = node(Role::Container, "", vec![
+            named(Role::ColumnHeader, "Key"),
+            named(Role::ColumnHeader, "Value"),
+            named(Role::Cell, "host"),
+            named(Role::Cell, "localhost"),
+            named(Role::Controls, "scrollbar"),
+        ]);
+        normalize(&mut root);
+        let shape: Vec<(Role, usize)> =
+            root.children.iter().map(|row| (row.role, row.children.len())).collect();
+        assert_eq!(shape, [(Role::Row, 2); 2]);
+        assert_eq!(render(&root, usize::MAX).text, "Key | Value\nhost | localhost");
+    }
+
+    #[rstest]
     #[case::one_column(&[Role::ColumnHeader, Role::Cell, Role::Cell])]
     #[case::other_children(&[Role::ColumnHeader, Role::ColumnHeader, Role::Paragraph])]
-    fn other_children_form_no_rows(#[case] roles: &[Role]) {
+    fn other_children_do_not_form_rows(#[case] roles: &[Role]) {
         let mut root =
             node(Role::Container, "", roles.iter().map(|&role| named(role, "x")).collect());
         normalize(&mut root);
         assert!(root.children.iter().all(|child| child.role != Role::Row));
     }
 
-    #[rstest]
-    #[case::blanks("a b", " ", Some(1))]
-    #[case::match_across_blanks("ab cd", "abc", Some(4))]
-    #[case::first_candidate_fails("aab", "ab", Some(3))]
-    #[case::missing("abc", "x", None)]
-    #[case::empty_needle("abc", " ", None)]
-    #[case::wide("日本 語", "本語", Some(10))]
-    fn needles_are_found_without_blanks(
-        #[case] haystack: &str,
-        #[case] needle: &str,
-        #[case] expected: Option<usize>,
-    ) {
-        let expected = expected.filter(|_| needle.chars().any(|c| !c.is_whitespace()));
-        assert_eq!(find_ignoring_blanks(haystack, needle), expected);
-    }
-
     mod properties {
         use proptest::prelude::*;
+        use rstest::rstest;
 
         use super::*;
 
@@ -629,7 +664,7 @@ mod tests {
         }
 
         proptest! {
-            #[test]
+            #[rstest]
             fn no_marker_survives(mut root in tree()) {
                 normalize(&mut root);
                 prop_assert!(!has_markers(&root));

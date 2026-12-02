@@ -1,5 +1,6 @@
 //! The `DesktopCapture` gRPC service, which serves what desktop capture stored.
 
+mod convert;
 pub mod pb;
 #[cfg(test)]
 mod tests;
@@ -7,28 +8,28 @@ mod tests;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use atuin_common::string::excerpt_around;
 use atuin_common::time::SystemTimeExt as _;
 use tonic::{Request, Response, Status};
 use tracing::{Level, instrument, warn};
 use uuid::Uuid;
 
+use self::convert::{DeleteSelection, ReadTarget, SnapshotsTarget, StateReply, parse_id};
 use self::pb::desktop_capture_server::DesktopCapture as GrpcService;
 use self::pb::{
-    DeleteReply, DeleteRequest, DeleteSelection, ListSegmentsReply, ListSegmentsRequest,
-    ListSnapshotsReply, ListSnapshotsRequest, LookupReply, LookupRequest, ReadSegmentReply,
-    ReadSegmentRequest, ReadSnapshotsReply, ReadSnapshotsRequest, ReadTarget, RecentActivityReply,
-    RecentActivityRequest, SearchHit, SearchReply, SearchRequest, SessionStartedReply,
-    SessionStartedRequest, SnapshotsTarget, StartReply, StartRequest, State, StatusReply,
-    StatusRequest, StopReply, StopRequest, TallySegmentsReply, TallySegmentsRequest, parse_id,
+    DeleteReply, DeleteRequest, ListSegmentsReply, ListSegmentsRequest, ListSnapshotsReply,
+    ListSnapshotsRequest, LookupReply, LookupRequest, ReadSegmentReply, ReadSegmentRequest,
+    ReadSnapshotsReply, ReadSnapshotsRequest, RecentActivityReply, RecentActivityRequest,
+    SearchHit, SearchReply, SearchRequest, SessionStartedReply, SessionStartedRequest, StartReply,
+    StartRequest, StatusReply, StatusRequest, StopReply, StopRequest, TallySegmentsReply,
+    TallySegmentsRequest,
 };
 use crate::desktop_capture::store::{
     DesktopStore, MatchedContent, RecentActivity, SegmentFilter, Selection, Which,
 };
-use crate::desktop_capture::{CaptureState, DesktopCapture, Opened, StoreNotOpen, search};
+use crate::desktop_capture::{DesktopCapture, Opened, StatusSnapshot, StoreNotOpen, search};
 
 /// The length of a search hit's snippet, in characters.
-const SNIPPET_CHARS: usize = 200;
+pub const SNIPPET_CHARS: usize = 200;
 
 /// The most bytes of a dialog's text that recent activity sends.
 const DIALOG_TEXT_BYTES: usize = 2048;
@@ -62,27 +63,6 @@ impl Service {
     }
 }
 
-/// What a status reply says about the state of capture.
-struct StateReply {
-    state: State,
-    error: String,
-}
-
-impl From<CaptureState> for StateReply {
-    fn from(state: CaptureState) -> Self {
-        match state {
-            CaptureState::Failed { error } => Self {
-                state: State::Failed,
-                error,
-            },
-            state => Self {
-                state: State::from(&state),
-                error: String::new(),
-            },
-        }
-    }
-}
-
 #[tonic::async_trait]
 impl GrpcService for Service {
     #[instrument(skip_all, level = Level::TRACE)]
@@ -90,7 +70,6 @@ impl GrpcService for Service {
         &self,
         _request: Request<StatusRequest>,
     ) -> Result<Response<StatusReply>, Status> {
-        let StateReply { state, error } = self.capture.state().into();
         let counts = match self.capture.store() {
             Some(store) => store
                 .counts()
@@ -99,12 +78,14 @@ impl GrpcService for Service {
                 .ok(),
             None => None,
         };
+        let StatusSnapshot { state, stopped } = self.capture.status_snapshot();
+        let StateReply { state, error } = state.into();
         Ok(Response::new(StatusReply {
             state: state.into(),
             error,
             segments: counts.map(|counts| counts.segments),
             records: counts.map(|counts| counts.records),
-            stopped: self.capture.stopped(),
+            stopped,
         }))
     }
 
@@ -136,7 +117,7 @@ impl GrpcService for Service {
         &self,
         request: Request<RecentActivityRequest>,
     ) -> Result<Response<RecentActivityReply>, Status> {
-        let since = pb::time("since_ms", request.into_inner().since_ms)?;
+        let since = convert::time("since_ms", request.into_inner().since_ms)?;
         let store = self.store().await?;
         let capture_running = self.capture.is_running();
         let RecentActivity { segments, dialogs } =
@@ -157,7 +138,7 @@ impl GrpcService for Service {
         let limit = request.limit;
         let filter = SegmentFilter::try_from(request)?;
         let store = self.store().await?;
-        let segments = match limit.map(pb::limit) {
+        let segments = match limit.map(convert::limit) {
             None => store.segments(filter).await?,
             Some(limit) => store.newest_segments(filter, limit).await?,
         };
@@ -281,33 +262,33 @@ impl GrpcService for Service {
         request: Request<SearchRequest>,
     ) -> Result<Response<SearchReply>, Status> {
         let mut request = request.into_inner();
-        let limit = pb::search_limit(request.limit);
+        let limit = convert::search_limit(request.limit);
         let query = std::mem::take(&mut request.query);
         let filter = SegmentFilter::try_from(request)?;
         let opened = self.opened().await?;
         let index = opened.index().ok_or_else(|| {
             Status::unavailable("desktop capture search is unavailable: its index is not open")
         })?;
-        let hits = search::search(opened.store(), index, &query, filter, limit).await?;
+        let hits =
+            search::search(opened.store(), index, &query, filter, limit, SNIPPET_CHARS).await?;
         let hits = hits
             .into_iter()
-            .map(|MatchedContent { item, record, at }| SearchHit {
-                segment: item.key.segment.0.to_string(),
-                kind: pb::SegmentKind::from(item.kind).into(),
-                snippet: excerpt_around(&item.text, query.split_whitespace(), SNIPPET_CHARS)
-                    .to_owned(),
-                app: item.app.to_string(),
-                title: item.title.to_string(),
-                record_id: record.to_string(),
-                at_ms: at.saturating_unix_millis(),
+            .map(|hit: MatchedContent| SearchHit {
+                segment: hit.key.segment.0.to_string(),
+                kind: pb::SegmentKind::from(hit.kind).into(),
+                snippet: hit.snippet,
+                app: (*hit.app).to_owned(),
+                title: (*hit.title).to_owned(),
+                record_id: hit.record.to_string(),
+                at_ms: hit.at.saturating_unix_millis(),
             })
             .collect();
         Ok(Response::new(SearchReply { hits }))
     }
 }
 
-/// The error of a read of `which` snapshot of the segment that `id` names, which found no
-/// snapshot.
+/// The error of a read of `which` snapshot of the segment that `id` names, when no snapshot is
+/// found.
 fn no_such_snapshot(id: Uuid, which: Option<Which>) -> Status {
     Status::not_found(match which {
         Some(Which::Record(record)) => format!(

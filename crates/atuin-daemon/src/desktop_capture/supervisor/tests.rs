@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use atuin_common::path::PathBufExt as _;
+use atuin_common::time::NonZeroDuration;
 use atuin_desktop_capture::Scope;
 use atuin_desktop_capture::link::{DaemonFrame, Mode};
 use futures::future::{self, BoxFuture};
@@ -12,13 +13,10 @@ use tokio::time::Instant;
 
 use super::helper::{SEND_TIMEOUT, SHUTDOWN_GRACE};
 use super::link::{PING_INTERVAL, PONG_TIMEOUT};
-use super::task::{
-    HINT_PATIENCE, IDLE_CHECK, NO_DESKTOP_PATIENCE, NO_DESKTOP_RETRY, PREPARE_TIMEOUT,
-    STOPPED_ANSWERING,
-};
+use super::task::{IDLE_CHECK, PREPARE_TIMEOUT, STOPPED_ANSWERING};
 use super::*;
 use crate::desktop_capture::DesktopCapture;
-use crate::desktop_capture::signing::SigningError;
+use crate::desktop_capture::session_watch::{HINT_PATIENCE, NO_DESKTOP_PATIENCE, NO_DESKTOP_RETRY};
 use crate::desktop_capture::stop_file::StopFile;
 use crate::desktop_capture::store::{
     DesktopStore, Kinds, RunState, SegmentFilter, SegmentKind, SegmentSummary, StoreError, Which,
@@ -54,7 +52,9 @@ async fn failure_within(capture: &DesktopCapture, patience: Duration) -> String 
 /// Opens a capture of gedit with `spawner`, which doesn't need a fake helper.
 async fn open_with(home: &Home, spawner: Arc<dyn Spawn>) -> DesktopCapture {
     let settings = home.settings(&["gedit"]);
-    let capture = DesktopCapture::open_with(&settings, HOST, spawner, unwatched()).await;
+    let capture =
+        DesktopCapture::open_with(&settings, HOST, spawner, unwatched(), home.storage_options())
+            .await;
     store_opened(&capture, &settings).await;
     capture
 }
@@ -92,7 +92,7 @@ impl HangingSpawner {
 }
 
 impl Spawn for HangingSpawner {
-    fn prepare(&self, _program: PathBuf) -> BoxFuture<'_, Result<PathBuf, SigningError>> {
+    fn prepare(&self, _program: PathBuf) -> BoxFuture<'_, Result<PathBuf, PrepareError>> {
         self.prepares.fetch_add(1, Ordering::SeqCst);
         let counter = DropCounter(Arc::clone(&self.dropped));
         Box::pin(async move {
@@ -110,7 +110,7 @@ impl Spawn for HangingSpawner {
 struct PanickingSpawner;
 
 impl Spawn for PanickingSpawner {
-    fn prepare(&self, _program: PathBuf) -> BoxFuture<'_, Result<PathBuf, SigningError>> {
+    fn prepare(&self, _program: PathBuf) -> BoxFuture<'_, Result<PathBuf, PrepareError>> {
         panic!("the spawner broke")
     }
 
@@ -369,15 +369,32 @@ async fn a_reported_session_during_the_last_helper_of_the_quick_retries_holds(
     assert!(after >= 5, "{after}");
 }
 
+/// Which kind of session watch a test runs the capture with.
+#[derive(Debug, Clone, Copy)]
+enum WatchKind {
+    /// A watch that guesses from hints, as the watch of display sockets does.
+    Hints,
+    /// A watch that knows that the user is at the screen, as the watch on macOS does.
+    AtScreen,
+}
+
 /// A reported session ends the backoff after a failure, and the backoff starts over.
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn a_reported_session_ends_the_backoff_of_a_failure(#[from(paused_home)] home: Home) {
+async fn a_reported_session_ends_the_backoff_of_a_failure(
+    #[from(paused_home)] home: Home,
+    #[values(WatchKind::Hints, WatchKind::AtScreen)] kind: WatchKind,
+) {
+    let screen = Screen::at_screen();
+    let watch = match kind {
+        WatchKind::Hints => SessionStarts::default().watch(),
+        WatchKind::AtScreen => screen.watch(),
+    };
     // A missing helper fails without writing to the store, so the clock moves only with the
     // backoff.
     let failures = [Script::Missing; 4];
     let spawner = FakeSpawner::new(failures.into_iter().chain([Script::Serve]));
-    let capture = home.open(&home.settings(&["gedit"]), &spawner).await;
+    let capture = home.open_watched(&home.settings(&["gedit"]), &spawner, watch).await;
     until(|| spawner.spawns() == failures.len()).await;
     let _ = failure(&capture).await;
     let failed = Instant::now();
@@ -537,7 +554,7 @@ async fn a_start_ends_every_wait_for_a_helper(
     )]
     waiting: Waiting,
 ) {
-    let screen = Screen::new(false);
+    let screen = Screen::away();
     let watch = match waiting {
         Waiting::KnownDesktop => screen.watch(),
         _ => unwatched(),
@@ -687,7 +704,7 @@ async fn a_start_without_apps_starts_no_helper(#[from(paused_home)] home: Home) 
 async fn no_helper_starts_while_the_watch_sees_that_the_user_is_away(
     #[from(paused_home)] home: Home,
 ) {
-    let screen = Screen::new(false);
+    let screen = Screen::away();
     let spawner = FakeSpawner::new([Script::Serve]);
     let capture = home.open_watched(&home.settings(&["gedit"]), &spawner, screen.watch()).await;
     state_becomes(&capture, |state| *state == CaptureState::NoDesktop).await;
@@ -697,7 +714,7 @@ async fn no_helper_starts_while_the_watch_sees_that_the_user_is_away(
     tokio::time::sleep(Duration::from_hours(24)).await;
     assert_eq!(spawner.spawns(), 0);
     let back = Instant::now();
-    screen.set(true);
+    screen.arrive();
 
     state_becomes(&capture, |state| *state == CaptureState::Running).await;
     assert_eq!(spawner.spawns(), 1);
@@ -711,12 +728,11 @@ async fn no_helper_starts_while_the_watch_sees_that_the_user_is_away(
 async fn a_start_without_apps_starts_no_helper_later_while_the_user_is_away(
     #[from(paused_home)] home: Home,
 ) {
-    let screen = Screen::new(false);
+    let screen = Screen::away();
     let settings = home.settings(&[]);
     let spawner = FakeSpawner::new([Script::Serve]);
-    let held = HeldOpen::new(settings.desktop_capture_dir());
-    let capture =
-        DesktopCapture::open_with(&settings, HOST, Arc::clone(&spawner) as _, screen.watch()).await;
+    let held = HeldOpen::new();
+    let capture = home.open_held(&settings, &spawner, screen.watch(), &held).await;
     // The start comes while the store is opening.
     capture.start().await.expect("start");
     drop(held);
@@ -737,7 +753,7 @@ async fn a_start_without_apps_starts_no_helper_later_while_the_user_is_away(
 async fn a_watch_that_disagrees_with_the_helper_brings_the_backoff(
     #[from(paused_home)] home: Home,
 ) {
-    let screen = Screen::new(true);
+    let screen = Screen::at_screen();
     let spawner = FakeSpawner::new([Script::NoDesktop]);
     let capture = home.open_watched(&home.settings(&["gedit"]), &spawner, screen.watch()).await;
     state_becomes(&capture, |state| *state == CaptureState::NoDesktop).await;
@@ -864,7 +880,8 @@ async fn timing_reaches_the_helper(#[from(paused_home)] home: Home) {
 
     let mut settings = home.settings(&["gedit"]);
     settings.desktop_capture.poll_interval = None;
-    settings.desktop_capture.read_budget = Duration::from_millis(150);
+    settings.desktop_capture.read_budget =
+        NonZeroDuration::new(Duration::from_millis(150)).expect("non-zero");
     capture.apply_settings(&settings);
     until(|| spawner.configures().len() == 2).await;
 
@@ -954,7 +971,7 @@ async fn until_stored(store: &DesktopStore) {
 
 async fn segments_of(store: &DesktopStore, kind: SegmentKind) -> Vec<SegmentSummary> {
     let filter = SegmentFilter {
-        kinds: Kinds::Only(vec![kind]),
+        kinds: Kinds::only(kind),
         ..everything()
     };
     store.segments(filter).await.expect("segments")
@@ -1168,7 +1185,9 @@ async fn a_helper_that_stops_answering_is_replaced(#[from(paused_home)] home: Ho
 /// after a stop and a start gets a background segment of its own.
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn background_reads_after_a_restart_get_their_own_segment(#[from(paused_home)] home: Home) {
+async fn background_reads_after_a_stop_and_start_get_their_own_segment(
+    #[from(paused_home)] home: Home,
+) {
     let spawner = FakeSpawner::new([Script::Background]);
     let capture = home.open(&home.settings(&["kate"]), &spawner).await;
     let store = capture.store().expect("the store is open").clone();
@@ -1472,7 +1491,7 @@ async fn opening_does_not_wait_for_the_store(#[from(paused_home)] home: Home) {
     let spawner = FakeSpawner::new([Script::Serve]);
     let holder = DesktopStore::open(settings.desktop_capture_dir(), HOST).await.expect("open");
 
-    let capture = DesktopCapture::open_with(&settings, HOST, spawner as _, unwatched()).await;
+    let capture = home.open_unsettled(&settings, &spawner).await;
 
     assert_eq!(capture.state(), CaptureState::Starting);
     assert!(capture.store().is_none());
@@ -1489,8 +1508,8 @@ async fn opening_does_not_wait_for_the_store(#[from(paused_home)] home: Home) {
 async fn a_stop_and_a_shutdown_do_not_wait_for_the_store(#[from(paused_home)] home: Home) {
     let settings = home.settings(&["gedit"]);
     let spawner = FakeSpawner::new([Script::Serve]);
-    let held = HeldOpen::new(settings.desktop_capture_dir());
-    let capture = DesktopCapture::open_with(&settings, HOST, spawner as _, unwatched()).await;
+    let held = HeldOpen::new();
+    let capture = home.open_held(&settings, &spawner, unwatched(), &held).await;
 
     let stopped = timeout(PATIENCE, capture.stop()).await;
     stopped.expect("the stop doesn't wait for the store").expect("stop");
@@ -1511,8 +1530,8 @@ async fn a_stop_and_a_shutdown_do_not_wait_for_the_store(#[from(paused_home)] ho
 async fn a_deletion_during_the_open_runs_once_the_store_is_open(home: Home) {
     let settings = home.settings(&["gedit"]);
     let spawner = FakeSpawner::new([Script::Serve]);
-    let held = HeldOpen::new(settings.desktop_capture_dir());
-    let capture = DesktopCapture::open_with(&settings, HOST, spawner as _, unwatched()).await;
+    let held = HeldOpen::new();
+    let capture = home.open_held(&settings, &spawner, unwatched(), &held).await;
     let deletion = capture.delete(everything());
     tokio::pin!(deletion);
 
@@ -1595,7 +1614,7 @@ async fn a_hung_preparation_fails(#[from(paused_home)] home: Home) {
 
     assert_eq!(
         error,
-        format!("signing the helper took longer than {} s", PREPARE_TIMEOUT.as_secs())
+        format!("preparing the helper took longer than {} s", PREPARE_TIMEOUT.as_secs())
     );
     assert!(started.elapsed() >= PREPARE_TIMEOUT, "{:?}", started.elapsed());
     assert_eq!(spawner.dropped(), 1);
@@ -1664,6 +1683,7 @@ async fn a_store_that_opens_late_clears_its_failure(#[from(paused_home)] home: H
         HOST,
         Arc::<HangingSpawner>::clone(&spawner) as _,
         unwatched(),
+        home.storage_options(),
     )
     .await;
     store_opened(&capture, &settings).await;
@@ -1747,5 +1767,423 @@ async fn an_interruption_ends_the_background_segments(
     // moment, so the check waits for the stored end. A segment that stays open, or that ends at
     // its read two hours ago, never meets the condition.
     eventually(segments, |segments| segments[0].ended.is_some_and(|end| end >= interrupted)).await;
+    capture.shutdown().await;
+}
+
+/// A `stop` after a `start` during store opening clears `start_requested`, so no helper spawns
+/// while the session watch reports that the user is away.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn start_then_stop_during_open_does_not_spawn_while_away(#[from(paused_home)] home: Home) {
+    let screen = Screen::away();
+    let settings = home.settings(&["gedit"]);
+    let spawner = FakeSpawner::new([Script::Serve]);
+    let held = HeldOpen::new();
+    let capture = home.open_held(&settings, &spawner, screen.watch(), &held).await;
+
+    capture.start().await.expect("start");
+    capture.stop().await.expect("stop");
+    drop(held);
+    store_opened(&capture, &settings).await;
+    tokio::time::sleep(Duration::from_hours(1)).await;
+
+    assert_eq!(spawner.spawns(), 0);
+    assert_eq!(capture.state(), CaptureState::Stopped);
+    capture.shutdown().await;
+}
+
+/// Applying unchanged settings while a helper of the quick retries is running does not extend
+/// quick-retry patience indefinitely.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn unchanged_settings_during_quick_retries_do_not_reset_patience(
+    #[from(paused_home)] home: Home,
+) {
+    let settings = home.settings(&["gedit"]);
+    let spawner = FakeSpawner::new([Script::SlowNoDesktop]);
+    let capture = home.open(&settings, &spawner).await;
+    state_becomes(&capture, |state| *state == CaptureState::NoDesktop).await;
+
+    // Repeatedly send unchanged settings while slow retries are in flight.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        capture.apply_settings(&settings);
+    }
+
+    tokio::time::sleep(NO_DESKTOP_PATIENCE).await;
+    let settled = spawner.spawns();
+    tokio::time::sleep(Duration::from_hours(1)).await;
+    let extra = spawner.spawns() - settled;
+
+    assert!(extra <= 1, "unchanged settings extended quick retries: {extra} extra spawns");
+    assert_eq!(capture.state(), CaptureState::NoDesktop);
+    capture.shutdown().await;
+}
+
+/// Disabling and re-enabling capture after repeated failures clears both the stale failure phase
+/// and the grown backoff schedule.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn disable_and_reenable_after_backoff_resets_phase_and_delays(
+    #[from(paused_home)] home: Home,
+) {
+    let mut settings = home.settings(&["gedit"]);
+    let spawner = FakeSpawner::new([Script::Missing]);
+    let capture = home.open(&settings, &spawner).await;
+    until(|| spawner.spawns() == 5).await;
+    let _ = failure(&capture).await;
+
+    // First round: disable -> re-enable with `Missing` proves backoff reset from 16 s to ~1 s.
+    settings.desktop_capture.enabled = false;
+    capture.apply_settings(&settings);
+    state_becomes(&capture, |state| *state == CaptureState::Disabled).await;
+
+    settings.desktop_capture.enabled = true;
+    capture.apply_settings(&settings);
+    until(|| spawner.spawns() == 6).await;
+    let _ = failure(&capture).await;
+    let failed_at = Instant::now();
+    until(|| spawner.spawns() == 7).await;
+    assert!(failed_at.elapsed() <= Duration::from_millis(1100), "{:?}", failed_at.elapsed());
+
+    // Second round: disable while `Failed` -> re-enable with `SlowConnect` proves the stale
+    // `Failed` phase was reset to `Starting` while the new helper connects.
+    let _ = failure(&capture).await;
+    settings.desktop_capture.enabled = false;
+    capture.apply_settings(&settings);
+    state_becomes(&capture, |state| *state == CaptureState::Disabled).await;
+
+    spawner.script_next([Script::SlowConnect]);
+    settings.desktop_capture.enabled = true;
+    capture.apply_settings(&settings);
+    until(|| spawner.configures().len() == 1).await;
+    assert_eq!(capture.state(), CaptureState::Starting);
+    state_becomes(&capture, |state| *state == CaptureState::Running).await;
+    capture.shutdown().await;
+}
+
+/// The periodic retry after `NeedsPermission` keeps the published state at `NeedsPermission`
+/// without flickering to `Starting`.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn needs_permission_does_not_flicker_to_starting_on_timer_retry(
+    #[from(paused_home)] home: Home,
+) {
+    let spawner = FakeSpawner::new([Script::NoPermission]);
+    let capture = home.open(&home.settings(&["gedit"]), &spawner).await;
+    state_becomes(&capture, |state| *state == CaptureState::NeedsPermission).await;
+
+    let mut published = capture.watch();
+    published.mark_unchanged();
+    tokio::time::sleep(Duration::from_secs(65)).await;
+
+    assert_eq!(spawner.spawns(), 2);
+    assert_eq!(capture.state(), CaptureState::NeedsPermission);
+    assert!(!published.has_changed().expect("the supervisor is running"));
+    capture.shutdown().await;
+}
+
+/// Resuming after `ScreenLocked -> stop -> unlock -> start` transitions through `Starting` so
+/// `settled` waits for the helper's `ScreenUnlocked` and `Resumed` statuses.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn lock_stop_unlock_start_clears_stale_screen_locked(#[from(paused_home)] home: Home) {
+    let spawner = FakeSpawner::new([Script::UnlocksWhilePaused]);
+    let capture = home.open(&home.settings(&["gedit"]), &spawner).await;
+    state_becomes(&capture, |state| *state == CaptureState::ScreenLocked).await;
+
+    capture.stop().await.expect("stop");
+    assert_eq!(capture.state(), CaptureState::Stopped);
+    until(|| spawner.received().contains(&DaemonFrame::Pause)).await;
+
+    capture.start().await.expect("start");
+    assert_eq!(capture.state(), CaptureState::Starting);
+
+    capture.settled(Duration::from_secs(5)).await;
+    assert_eq!(capture.state(), CaptureState::Running);
+    assert_eq!(spawner.spawns(), 1);
+    capture.shutdown().await;
+}
+
+/// Resuming after `ScreenLocked -> stop -> still locked -> start` transitions through `Starting`
+/// and settles back to `ScreenLocked` without `Resumed` overwriting `ScreenLocked`.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn lock_stop_stays_locked_start_settles_screen_locked(#[from(paused_home)] home: Home) {
+    let spawner = FakeSpawner::new([Script::StaysScreenLocked]);
+    let capture = home.open(&home.settings(&["gedit"]), &spawner).await;
+    state_becomes(&capture, |state| *state == CaptureState::ScreenLocked).await;
+
+    capture.stop().await.expect("stop");
+    assert_eq!(capture.state(), CaptureState::Stopped);
+    until(|| spawner.received().contains(&DaemonFrame::Pause)).await;
+
+    capture.start().await.expect("start");
+    assert_eq!(capture.state(), CaptureState::Starting);
+
+    capture.settled(Duration::from_secs(5)).await;
+    assert_eq!(capture.state(), CaptureState::ScreenLocked);
+    // Let the following `Resumed` frame be handled too; it must not overwrite `ScreenLocked`.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(capture.state(), CaptureState::ScreenLocked);
+    assert_eq!(spawner.spawns(), 1);
+    capture.shutdown().await;
+}
+
+/// Resuming after `Unlocked -> stop -> lock -> start` transitions to `ScreenLocked` and stays
+/// `ScreenLocked` after the helper's `Resumed` frame arrives.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn unlocked_stop_lock_start_reports_screen_locked(#[from(paused_home)] home: Home) {
+    let spawner = FakeSpawner::new([Script::LocksWhilePaused]);
+    let capture = running_capture(&home, &spawner).await;
+
+    capture.stop().await.expect("stop");
+    assert_eq!(capture.state(), CaptureState::Stopped);
+    until(|| spawner.received().contains(&DaemonFrame::Pause)).await;
+
+    capture.start().await.expect("start");
+    state_becomes(&capture, |state| *state == CaptureState::ScreenLocked).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(capture.state(), CaptureState::ScreenLocked);
+    assert_eq!(spawner.spawns(), 1);
+    capture.shutdown().await;
+}
+
+/// Disabling capture while in failure backoff publishes `Disabled` directly and never flickers to
+/// `Starting`.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn disabling_from_backoff_never_publishes_starting(#[from(paused_home)] home: Home) {
+    let mut settings = home.settings(&["gedit"]);
+    let spawner = FakeSpawner::new([Script::Missing]);
+    let capture = home.open(&settings, &spawner).await;
+    until(|| spawner.spawns() == 3).await;
+    let _ = failure(&capture).await;
+
+    let mut published = capture.watch();
+    published.mark_unchanged();
+    let seen = tokio::spawn(async move {
+        let mut states = Vec::new();
+        while published.changed().await.is_ok() {
+            let state = published.borrow_and_update().state.clone();
+            let done = state == CaptureState::Disabled;
+            states.push(state);
+            if done {
+                break;
+            }
+        }
+        states
+    });
+
+    settings.desktop_capture.enabled = false;
+    capture.apply_settings(&settings);
+
+    let states = seen.await.expect("watcher task");
+    assert_eq!(states, [CaptureState::Disabled]);
+    capture.shutdown().await;
+}
+
+/// Changing `helper_path` while waiting in backoff or build mismatch clears `Failed` to `Starting`
+/// and resets the failure backoff schedule.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn changing_helper_path_during_failure_resets_backoff_and_phase(
+    #[from(paused_home)] home: Home,
+    #[values(Failing::Backoff, Failing::Mismatch)] failing: Failing,
+) {
+    let mut settings = home.settings(&["gedit"]);
+    let scripts = match failing {
+        Failing::Backoff => vec![Script::Missing; 5],
+        Failing::Mismatch => vec![Script::OtherBuild],
+    };
+    let failures = scripts.len();
+    let spawner = FakeSpawner::new(scripts);
+    let capture = home.open(&settings, &spawner).await;
+    until(|| spawner.spawns() == failures).await;
+    let _ = failure(&capture).await;
+
+    if matches!(failing, Failing::Backoff) {
+        // Changing `helper_path` during a grown backoff resets the delay from 16 s to ~1 s.
+        spawner.script_next([Script::Missing]);
+        settings.desktop_capture.helper_path = Some(home.dir.path().join("helper-v1b"));
+        let switched = Instant::now();
+        capture.apply_settings(&settings);
+        until(|| spawner.spawns() == failures + 1).await;
+        assert!(switched.elapsed() < Duration::from_millis(100), "{:?}", switched.elapsed());
+        let _ = failure(&capture).await;
+        let failed_at = Instant::now();
+        until(|| spawner.spawns() == failures + 2).await;
+        assert!(failed_at.elapsed() <= Duration::from_millis(1100), "{:?}", failed_at.elapsed());
+        let _ = failure(&capture).await;
+    }
+
+    // Switch `helper_path` while waiting in backoff or mismatch with `SlowConnect` to verify
+    // `Failed` clears to `Starting` right away.
+    let spawns_before = spawner.spawns();
+    spawner.script_next([Script::SlowConnect]);
+    settings.desktop_capture.helper_path = Some(home.dir.path().join("helper-v2"));
+    let switched = Instant::now();
+    capture.apply_settings(&settings);
+
+    state_becomes(&capture, |state| *state == CaptureState::Starting).await;
+    until(|| spawner.spawns() == spawns_before + 1).await;
+    assert!(switched.elapsed() < Duration::from_millis(100), "{:?}", switched.elapsed());
+    state_becomes(&capture, |state| *state == CaptureState::Running).await;
+    capture.shutdown().await;
+}
+
+/// Changing `helper_path` while an in-flight retry is running clears `Failed` to `Starting` and
+/// resets the grown backoff schedule.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn changing_helper_path_during_reconfigure_resets_backoff_and_phase(
+    #[from(paused_home)] home: Home,
+) {
+    let mut settings = home.settings(&["gedit"]);
+    let spawner = FakeSpawner::new([Script::Missing]);
+    let capture = home.open(&settings, &spawner).await;
+    until(|| spawner.spawns() == 5).await;
+    let _ = failure(&capture).await;
+
+    // Next retry spawns `SlowConnect`; while it waits to connect, state stays `Failed`.
+    spawner.script_next([Script::SlowConnect]);
+    until(|| spawner.configures().len() == 1).await;
+    assert!(matches!(capture.state(), CaptureState::Failed { .. }));
+
+    // Changing `helper_path` during `reconfigure` clears `Failed` to `Starting` immediately.
+    spawner.script_next([Script::SlowConnect]);
+    settings.desktop_capture.helper_path = Some(home.dir.path().join("helper-v2"));
+    capture.apply_settings(&settings);
+    state_becomes(&capture, |state| *state == CaptureState::Starting).await;
+    until(|| spawner.configures().len() == 2).await;
+    assert_eq!(capture.state(), CaptureState::Starting);
+
+    // Grow backoff again to 16 s, then spawn `SlowConnect` in flight so `apply_settings` hits
+    // `reconfigure` with a grown backoff, and verify switching to `Missing` resets delay to ~1 s.
+    spawner.script_next([Script::Missing]);
+    settings.desktop_capture.helper_path = Some(home.dir.path().join("helper-v3"));
+    capture.apply_settings(&settings);
+    let target = spawner.spawns() + 5;
+    until(|| spawner.spawns() == target).await;
+    let _ = failure(&capture).await;
+    let configures_before = spawner.configures().len();
+    spawner.script_next([Script::SlowConnect]);
+    until(|| spawner.configures().len() == configures_before + 1).await;
+    assert!(matches!(capture.state(), CaptureState::Failed { .. }));
+
+    let spawns_before = spawner.spawns();
+    spawner.script_next([Script::Missing]);
+    settings.desktop_capture.helper_path = Some(home.dir.path().join("helper-v4"));
+    capture.apply_settings(&settings);
+    until(|| spawner.spawns() == spawns_before + 1).await;
+    let _ = failure(&capture).await;
+    let failed_at = Instant::now();
+    until(|| spawner.spawns() == spawns_before + 2).await;
+    assert!(failed_at.elapsed() <= Duration::from_millis(1100), "{:?}", failed_at.elapsed());
+    capture.shutdown().await;
+}
+
+/// Non-spawning paths that still read a boot-window stop file.
+#[derive(Debug, Clone, Copy)]
+enum NonSpawningPath {
+    NoApps,
+    AwayAtScreen,
+}
+
+/// A stop file created while the store is opening is picked up even when capture doesn't launch a
+/// helper immediately.
+#[rstest]
+#[case::no_apps(NonSpawningPath::NoApps, CaptureState::NoApps)]
+#[case::away(NonSpawningPath::AwayAtScreen, CaptureState::Stopped)]
+#[tokio::test(start_paused = true)]
+async fn stop_file_created_during_store_open_sets_stopped_on_non_spawning_paths(
+    #[from(paused_home)] home: Home,
+    #[case] path: NonSpawningPath,
+    #[case] expected_state: CaptureState,
+) {
+    let screen = Screen::away();
+    let (settings, watch) = match path {
+        NonSpawningPath::NoApps => (home.settings(&[]), unwatched()),
+        NonSpawningPath::AwayAtScreen => (home.settings(&["gedit"]), screen.watch()),
+    };
+    let spawner = FakeSpawner::new([Script::Serve]);
+    let held = HeldOpen::new();
+    let capture = home.open_held(&settings, &spawner, watch, &held).await;
+
+    stop_file(&home).create().await.expect("create stop file on disk");
+    drop(held);
+    store_opened(&capture, &settings).await;
+
+    let mut published = capture.watch();
+    let _ = tokio::time::timeout(
+        PATIENCE,
+        published.wait_for(|p| p.requested == Requested::Stopped && p.state == expected_state),
+    )
+    .await
+    .expect("stop file reflected")
+    .expect("supervisor running");
+    assert!(capture.stopped());
+    assert_eq!(capture.state(), expected_state);
+    assert_eq!(spawner.spawns(), 0);
+    capture.shutdown().await;
+}
+
+/// Disabling capture while a helper is running closes already-open segments during shutdown drain
+/// and drops new segment starts, dialogs, and notifications that the exiting helper queued.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn disabling_while_running_drops_queued_new_records_during_drain(
+    #[from(paused_home)] home: Home,
+) {
+    let mut settings = home.settings(&["gedit"]);
+    let spawner = FakeSpawner::new([Script::BurstOnShutdown]);
+    let capture = home.open(&settings, &spawner).await;
+    let store = capture.store().expect("the store is open").clone();
+    eventually(
+        async || store.segments(everything()).await.expect("segments"),
+        |segments| segments.len() == 1,
+    )
+    .await;
+
+    settings.desktop_capture.enabled = false;
+    capture.apply_settings(&settings);
+    state_becomes(&capture, |state| *state == CaptureState::Disabled).await;
+    until(|| spawner.received().contains(&DaemonFrame::Shutdown)).await;
+    let segments = eventually(
+        async || store.segments(everything()).await.expect("segments"),
+        |segments| segments.len() == 1 && segments[0].ended.is_some(),
+    )
+    .await;
+
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].title, "open");
+    assert!(segments[0].ended.is_some());
+    capture.shutdown().await;
+}
+
+/// A stop file written before gRPC handles requests, while the store is still opening, is read
+/// before launching the first helper so the helper starts paused.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn stop_file_created_during_store_open_pauses_first_helper(#[from(paused_home)] home: Home) {
+    let settings = home.settings(&["gedit"]);
+    let spawner = FakeSpawner::new([Script::Segment]);
+    let held = HeldOpen::new();
+    let capture = home.open_held(&settings, &spawner, unwatched(), &held).await;
+
+    stop_file(&home).create().await.expect("create stop file on disk");
+    drop(held);
+    store_opened(&capture, &settings).await;
+
+    until(|| !spawner.received().is_empty()).await;
+    assert_eq!(capture.state(), CaptureState::Stopped);
+    assert!(matches!(spawner.received()[..], [
+        DaemonFrame::Configure {
+            mode: Mode::Paused,
+            ..
+        },
+        ..
+    ]));
     capture.shutdown().await;
 }

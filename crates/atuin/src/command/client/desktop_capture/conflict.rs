@@ -1,25 +1,26 @@
 //! Finds another `atuin` that takes the daemon from this one, and says how to stop it.
 //!
-//! A client of another build replaces the daemon with a daemon of its own build. Two atuins that
-//! a user runs in turn take the daemon from each other, and a build without desktop capture stops
-//! capture each time that it takes the daemon. A `brew services` job of Homebrew's `atuin` also
-//! takes the daemon, at each login and whenever the daemon stops.
+//! A client of another build replaces the daemon with a daemon of its own build. Two `atuin`
+//! binaries that a user runs in turn take the daemon from each other, and a build without desktop
+//! capture stops capture each time that it takes the daemon. A `brew services` job of Homebrew's
+//! `atuin` also takes the daemon, at each login and whenever the daemon stops.
 
 use std::path::{Path, PathBuf};
 
 use atuin_client::settings::Settings;
 use atuin_common::atuin_exe::{PathAtuin, path_atuin};
+use atuin_common::fs::same_file;
 use atuin_common::homebrew;
 use atuin_common::os::process::current_exe;
-use atuin_common::path::{AbsPathBuf, DisplayRichExt as _};
+use atuin_common::path::DisplayRichExt as _;
 use atuin_daemon::grpc::versioning::{VersionMatchError, has_desktop_capture};
+use atuin_daemon::service::RunMode;
 use atuin_daemon::service::pidfile::{Pidfile, PidfileInfo};
-use atuin_daemon::service::{ActiveService, RunMode};
 use serde::Serialize;
 
 use crate::i18n::fl;
 
-/// The Homebrew formula of atuin.
+/// The Homebrew formula of Atuin.
 const FORMULA: &str = "atuin";
 
 /// Everything that takes the daemon from this `atuin`.
@@ -37,11 +38,6 @@ pub struct Conflict {
 }
 
 impl Conflict {
-    /// Finds everything that takes the daemon from this `atuin`. Doesn't start or replace a daemon.
-    pub async fn find(settings: &Settings) -> Self {
-        Self::besides(OtherDaemon::find(settings).await).await
-    }
-
     /// Finds what will take the daemon from this `atuin` later: `PATH` and `brew services`.
     pub async fn later() -> Self {
         Self::besides(None).await
@@ -49,9 +45,14 @@ impl Conflict {
 
     /// Finds what takes the daemon from this `atuin`, besides `daemon`.
     pub async fn besides(daemon: Option<OtherDaemon>) -> Self {
+        Self::from_parts(daemon, PathCheck::run().await)
+    }
+
+    /// Assembles a conflict from an already-probed daemon and `PATH` check.
+    pub fn from_parts(other_daemon: Option<OtherDaemon>, path_atuin: Option<PathCheck>) -> Self {
         Self {
-            other_daemon: daemon,
-            path_atuin: PathCheck::run().await,
+            other_daemon,
+            path_atuin,
             brew_service: BrewService::find(),
         }
     }
@@ -72,7 +73,7 @@ impl Conflict {
             }
             PathAtuin::Other { .. } => path.explain(),
             // A daemon that is running an earlier build at this executable's path came from this
-            // atuin.
+            // `atuin`.
             PathAtuin::This(_) if service.is_none() && !daemon.runs_this_path() => daemon
                 .executable
                 .as_deref()
@@ -105,10 +106,8 @@ pub struct OtherDaemon {
 }
 
 impl OtherDaemon {
-    /// Finds the running daemon when it is another build. Doesn't start or replace a daemon.
-    pub async fn find(settings: &Settings) -> Option<Self> {
-        let service = ActiveService::find(settings).await.ok()??;
-        let mismatch = service.ensure_our_build().err()?;
+    /// Builds an [`OtherDaemon`] from a version mismatch returned by an already-probed daemon.
+    pub fn from_mismatch(settings: &Settings, mismatch: VersionMatchError) -> Option<Self> {
         let newer = mismatch.peer_is_newer();
         let VersionMatchError::Mismatched { theirs, .. } = mismatch else {
             return None;
@@ -139,21 +138,23 @@ impl OtherDaemon {
 
     /// The sentence that says which `atuin` started the daemon.
     fn sentence(&self) -> String {
-        let build = self.build.clone();
+        let build = self.build.as_str();
         let capture = if self.has_desktop_capture {
             "yes"
         } else {
             "no"
         };
-        match &self.executable {
-            Some(program) => fl!(
-                "desktop-capture-other-daemon",
-                program = shown(program),
-                build = build,
-                capture = capture
-            ),
-            None => fl!("desktop-capture-other-daemon-unnamed", build = build, capture = capture),
-        }
+        self.executable.as_deref().map_or_else(
+            || fl!("desktop-capture-other-daemon-unnamed", build = build, capture = capture),
+            |program| {
+                fl!(
+                    "desktop-capture-other-daemon",
+                    program = shown(program),
+                    build = build,
+                    capture = capture
+                )
+            },
+        )
     }
 
     /// Whether the daemon is running this executable's path, as an earlier build that was
@@ -162,8 +163,6 @@ impl OtherDaemon {
         let (Some(executable), Ok(ours)) = (&self.executable, current_exe()) else {
             return false;
         };
-        let executable = executable.to_string_lossy();
-        let executable = Path::new(executable.strip_suffix(" (deleted)").unwrap_or(&executable));
         same_file(executable, &ours)
     }
 
@@ -205,7 +204,7 @@ impl PathCheck {
             PathAtuin::Other {
                 later: Some(later), ..
             } => later.parent().map(Path::to_path_buf),
-            _ => current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)),
+            _ => current_exe().ok().and_then(|mut exe| exe.pop().then_some(exe)),
         };
         let brew_link = match &atuin {
             PathAtuin::Other { first, .. } => homebrew::linked_formula(first),
@@ -228,26 +227,30 @@ impl PathCheck {
 
     /// The sentences that say how to make `PATH` run this `atuin`, when `PATH` runs another one.
     fn fix(&self) -> Option<String> {
-        let other = self.other()?;
+        Some(self.fix_for(&shown(self.other()?)))
+    }
+
+    /// The sentences that say how to make `PATH` run this `atuin` instead of `other`.
+    fn fix_for(&self, other: &str) -> String {
         let dir =
             self.ours.as_deref().map_or_else(|| fl!("desktop-capture-path-fix-this-dir"), shown);
-        Some(match &self.brew_link {
+        match &self.brew_link {
             Some(formula) => fl!(
                 "desktop-capture-path-fix-brew",
-                path = shown(other),
+                path = other,
                 dir = dir,
                 formula = formula.as_str()
             ),
-            None => fl!("desktop-capture-path-fix", path = shown(other), dir = dir),
-        })
+            None => fl!("desktop-capture-path-fix", path = other, dir = dir),
+        }
     }
 
     /// Explains that `PATH` runs another `atuin`, which will stop desktop capture, and how to fix
     /// `PATH`. `None` when `PATH` runs this `atuin` or no `atuin`.
     fn explain(&self) -> Option<String> {
-        let other = self.other()?;
-        let runs = fl!("desktop-capture-path-runs-other", path = shown(other));
-        join([Some(runs), self.fix()])
+        let other = shown(self.other()?);
+        let runs = fl!("desktop-capture-path-runs-other", path = other.as_str());
+        join([Some(runs), Some(self.fix_for(&other))])
     }
 }
 
@@ -301,14 +304,6 @@ impl BrewService {
 pub fn replacing() -> String {
     let program = current_exe().map_or_else(|_| "atuin".to_owned(), |exe| shown(&exe));
     fl!("desktop-capture-replacing-daemon", program = program)
-}
-
-/// Whether `a` and `b` lead to the same file.
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (AbsPathBuf::canonicalize(a), AbsPathBuf::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
 }
 
 /// `path` as the user would type it, with `~` for the home directory.
@@ -367,7 +362,7 @@ mod tests {
         }
     }
 
-    /// `PATH` that runs Homebrew's link to its atuin first.
+    /// `PATH` that runs Homebrew's link to its `atuin` first.
     fn brew_path() -> PathCheck {
         PathCheck {
             brew_link: Some(FORMULA.to_owned()),
@@ -406,10 +401,10 @@ mod tests {
 
     const BREW_SERVICES: &str = "A `brew services` job runs Homebrew's `atuin` as the daemon. \
                                  launchd starts the job at each login and again whenever the \
-                                 job's daemon exits, so Homebrew's daemon takes over once the \
-                                 daemon of this `atuin` stops, and desktop capture will stop. To \
-                                 use desktop capture, stop the job with `brew services stop \
-                                 atuin`. The Homebrew package will stay installed.";
+                                 job's daemon exits. As a result, Homebrew's daemon takes over \
+                                 once the daemon of this `atuin` stops, and desktop capture will \
+                                 stop. To use desktop capture, stop the job with `brew services \
+                                 stop atuin`. The Homebrew package will stay installed.";
 
     /// Each situation gets the sentences that apply to it, in order.
     #[rstest]

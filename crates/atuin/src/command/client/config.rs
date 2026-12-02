@@ -54,18 +54,12 @@ pub enum Feature {
     OutputCapture,
     #[value(alias = "ai-sessions")]
     Threads,
-    #[cfg(feature = "desktop-capture")]
-    DesktopCapture,
 }
 
 impl Feature {
     /// The flags of `atuin setup` that turn it on, or off.
     const fn flags(self, on: bool) -> &'static str {
         match (self, on) {
-            #[cfg(feature = "desktop-capture")]
-            (Self::DesktopCapture, true) => "--desktop-capture --daemon",
-            #[cfg(feature = "desktop-capture")]
-            (Self::DesktopCapture, false) => "--no-desktop-capture",
             (Self::Daemon, true) => "--daemon",
             (Self::Daemon, false) => "--no-daemon",
             (Self::OutputCapture, true) => "--output-capture --daemon",

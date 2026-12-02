@@ -1,7 +1,9 @@
 pub mod lock;
+pub mod private;
 #[cfg(feature = "fs-watcher")]
 pub mod tree_watcher;
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -59,8 +61,11 @@ pub fn write_new(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     write_new_as(path, contents, NewFileMode::Private)
 }
 
-/// [`write_new`], giving the new file the permissions that the umask leaves for a new file, as
-/// a file that a shell or an editor creates gets: `0o666 & !umask` on Unix.
+/// [`write_new`], giving the new file the permissions that a shell or an editor would give it.
+///
+/// On Unix, the permissions are `0o666 & !umask`, where `umask` is the umask that the process
+/// started with. Atuin changes its own umask, so a file that it creates gets the user's usual
+/// permissions this way.
 pub fn write_new_with_umask(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     write_new_as(path, contents, NewFileMode::Umask)
 }
@@ -72,7 +77,33 @@ enum NewFileMode {
     Umask,
 }
 
+/// The process's original umask bits when `Umask::install` has recorded them.
+#[cfg(unix)]
+fn original_umask() -> Option<u32> {
+    #[cfg(feature = "os")]
+    {
+        crate::os::umask::Umask::original().map(crate::os::umask::Umask::bits)
+    }
+    #[cfg(not(feature = "os"))]
+    {
+        None
+    }
+}
+
 fn write_new_as(path: &Path, contents: &[u8], mode: NewFileMode) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let umask = original_umask();
+    #[cfg(not(unix))]
+    let umask = None;
+    write_new_as_with_umask(path, contents, mode, umask)
+}
+
+fn write_new_as_with_umask(
+    path: &Path,
+    contents: &[u8],
+    mode: NewFileMode,
+    original_umask: Option<u32>,
+) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Write as _};
 
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
@@ -86,19 +117,30 @@ fn write_new_as(path: &Path, contents: &[u8], mode: NewFileMode) -> std::io::Res
     prefix.push(".");
     let mut builder = tempfile::Builder::new();
     builder.prefix(&prefix).suffix(".tmp");
-    // The kernel applies the umask to the mode of a file that it creates.
     #[cfg(unix)]
-    if mode == NewFileMode::Umask {
-        use std::os::unix::fs::PermissionsExt as _;
+    let explicit_mode = match mode {
+        NewFileMode::Private => None,
+        NewFileMode::Umask => match original_umask {
+            Some(umask) => Some(0o666 & !umask),
+            None => {
+                use std::os::unix::fs::PermissionsExt as _;
 
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
+                // The kernel applies the process's current umask to the mode of a new file.
+                builder.permissions(std::fs::Permissions::from_mode(0o666));
+                None
+            }
+        },
+    };
     let mut tmp = builder.tempfile_in(dir)?;
     tmp.write_all(contents)?;
+    #[cfg(unix)]
+    if let Some(target) = explicit_mode {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(target))?;
+    }
     tmp.as_file().sync_all()?;
-    persist_new(tmp, path, contents)
+    persist_new(tmp, path, contents, mode, original_umask)
 }
 
 /// Creates `dir` and its missing parents with the permissions `mode`, regardless of the process's
@@ -107,15 +149,17 @@ fn write_new_as(path: &Path, contents: &[u8], mode: NewFileMode) -> std::io::Res
 /// A directory that appears meanwhile counts as one that existed.
 #[cfg(unix)]
 pub fn create_dir_all_with_mode(dir: &Path, mode: u32) -> std::io::Result<Vec<PathBuf>> {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
     // The missing directories are known only innermost first, and have to be created outermost
     // first.
     let missing: Vec<&Path> =
         dir.ancestors().take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists()).collect();
     let mut created = Vec::with_capacity(missing.len());
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(mode);
     for dir in missing.into_iter().rev() {
-        match std::fs::create_dir(dir) {
+        match builder.create(dir) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => continue,
             Err(err) => return Err(err),
@@ -201,13 +245,83 @@ pub fn replace(
     replace_syncing(path, contents, still, sync_dir)
 }
 
-/// Sync directory `dir`, so a rename in it survives a crash (on unix; nothing elsewhere).
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
+/// Syncs the entries of directory `dir` to disk so that renames and creations survive a crash.
+///
+/// Does nothing on platforms that cannot open a directory as a file.
+///
+/// # Errors
+///
+/// Fails when `dir` cannot be opened or synced.
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    if cfg!(unix) {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
+}
+
+/// Syncs every regular file and subdirectory under `dir`, and `dir` itself.
+///
+/// Symbolic links are not followed.
+///
+/// # Errors
+///
+/// Fails when a directory cannot be read, or when a file or directory cannot be opened or synced.
+pub fn sync_tree(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            sync_tree(&entry.path())?;
+        } else if file_type.is_file() && cfg!(unix) {
+            // TODO(windows): `FlushFileBuffers` rejects read-only handles on Windows.
+            std::fs::File::open(entry.path())?.sync_all()?;
+        }
+    }
+    sync_dir(dir)
+}
+
+/// Whether `a` and `b` refer to the same file.
+///
+/// Follows symbolic links and recognizes hard links on Unix. When either path cannot be inspected,
+/// falls back to comparing the paths directly.
+#[must_use]
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if let (Ok(meta_a), Ok(meta_b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        use crate::path::AbsPathBuf;
+
+        matches!(
+            (AbsPathBuf::canonicalize(a), AbsPathBuf::canonicalize(b)),
+            (Ok(canon_a), Ok(canon_b)) if canon_a == canon_b
+        )
+    }
+}
+
+/// The paths directly inside `dir` whose extension is `extension`, in no particular order.
+///
+/// Yields nothing when `dir` can't be read.
+pub fn files_with_extension<E: AsRef<OsStr>>(
+    dir: &Path,
+    extension: E,
+) -> impl Iterator<Item = PathBuf> + use<E> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(move |path| path.extension() == Some(extension.as_ref()))
 }
 
 /// [`replace`], syncing the directory with `sync`.
@@ -247,7 +361,13 @@ pub(crate) fn replace_syncing(
 }
 
 /// Move `tmp`, holding `contents`, to `path` if nothing is there; see [`write_new`].
-fn persist_new(tmp: tempfile::NamedTempFile, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+fn persist_new(
+    tmp: tempfile::NamedTempFile,
+    path: &Path,
+    contents: &[u8],
+    mode: NewFileMode,
+    original_umask: Option<u32>,
+) -> std::io::Result<()> {
     use std::io::ErrorKind;
 
     match tmp.persist_noclobber(path) {
@@ -257,17 +377,59 @@ fn persist_new(tmp: tempfile::NamedTempFile, path: &Path, contents: &[u8]) -> st
         }
         // Neither a no-replace rename nor a hard link here (the temporary file is removed as
         // `e` drops).
-        Err(_) => copy_new(path, contents),
+        Err(_) => copy_new(path, contents, mode, original_umask),
     }
 }
 
 /// Create `path`, which must not exist, and write `contents` to it; a file left half-written is
 /// removed again.
-fn copy_new(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+fn copy_new(
+    path: &Path,
+    contents: &[u8],
+    mode: NewFileMode,
+    original_umask: Option<u32>,
+) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    let explicit_mode = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        match mode {
+            NewFileMode::Private => {
+                options.mode(0o600);
+                None
+            }
+            NewFileMode::Umask => match original_umask {
+                Some(umask) => {
+                    let target = 0o666 & !umask;
+                    options.mode(target);
+                    Some(target)
+                }
+                None => {
+                    options.mode(0o666);
+                    None
+                }
+            },
+        }
+    };
+    #[cfg(not(unix))]
+    let _ = (mode, original_umask);
+
+    let mut file = options.open(path)?;
+    let written = (|| {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        if let Some(target) = explicit_mode {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            file.set_permissions(std::fs::Permissions::from_mode(target))?;
+        }
+        Ok(())
+    })();
     if written.is_err() {
         drop(file);
         let _ = std::fs::remove_file(path);
@@ -317,6 +479,24 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::path::PathBufExt as _;
+
+    #[rstest]
+    fn files_with_extension_finds_only_that_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.conf", "b.conf", "c.sh", "conf", "d.conf.bak"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+
+        let mut found: Vec<_> = files_with_extension(dir.path(), "conf")
+            .take(8)
+            .map(|path| path.file_name().unwrap().to_owned())
+            .collect();
+        found.sort();
+
+        assert_eq!(found, ["a.conf", "b.conf"]);
+        assert_eq!(files_with_extension(&dir.path().join("missing"), "conf").count(), 0);
+    }
 
     /// Every missing directory gets the mode, also one that the umask would narrow, and a
     /// directory that existed keeps its own.
@@ -342,7 +522,8 @@ mod tests {
     }
 
     /// A replace moves a new file into place (a new inode, so readers following the path see it
-    /// replaced), leaving no temporary file; one whose file changed since it was read leaves it.
+    /// replaced) without leaving a temporary file; a replace whose file changed since it was read
+    /// leaves the file alone.
     #[rstest]
     #[case::unchanged(true)]
     #[case::changed(false)]
@@ -424,18 +605,80 @@ mod tests {
         tmp.write_all(b"mine").unwrap();
         std::fs::write(&path, b"theirs").unwrap();
 
-        let err = persist_new(tmp, &path, b"mine").unwrap_err();
+        let err = persist_new(tmp, &path, b"mine", NewFileMode::Private, None).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
-        let err = copy_new(&path, b"mine").unwrap_err();
+        let err = copy_new(&path, b"mine", NewFileMode::Private, None).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
 
         let other = dir.path().join("b.jsonl");
-        copy_new(&other, b"mine").unwrap();
+        copy_new(&other, b"mine", NewFileMode::Private, None).unwrap();
         assert_eq!(std::fs::read(&other).unwrap(), b"mine");
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::private(NewFileMode::Private, Some(0o022), 0o600)]
+    #[case::umask_000(NewFileMode::Umask, Some(0o000), 0o666)]
+    #[case::umask_022(NewFileMode::Umask, Some(0o022), 0o644)]
+    #[case::umask_027(NewFileMode::Umask, Some(0o027), 0o640)]
+    fn write_new_and_copy_new_honor_mode_and_original_umask(
+        #[case] file_mode: NewFileMode,
+        #[case] recorded_umask: Option<u32>,
+        #[case] expected: u32,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let via_temp = dir.path().join("via-temp");
+        let via_copy = dir.path().join("via-copy");
+
+        write_new_as_with_umask(&via_temp, b"one", file_mode, recorded_umask).unwrap();
+        copy_new(&via_copy, b"one", file_mode, recorded_umask).unwrap();
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&via_temp), expected);
+        assert_eq!(mode(&via_copy), expected);
+    }
+
+    #[rstest]
+    fn sync_dir_and_sync_tree_succeed_on_nested_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("sub");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(dir.path().join("root.txt"), b"a").unwrap();
+        std::fs::write(nested.joined("leaf.txt"), b"b").unwrap();
+
+        sync_dir(dir.path()).unwrap();
+        sync_tree(dir.path()).unwrap();
+    }
+
+    #[rstest]
+    fn same_file_compares_files_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+
+        assert!(same_file(&a, &a));
+        assert!(!same_file(&a, &b));
+        assert!(same_file(&dir.path().join("missing"), &dir.path().join("missing")));
+        assert!(!same_file(&dir.path().join("missing-a"), &dir.path().join("missing-b")));
+
+        #[cfg(unix)]
+        {
+            let symlink = dir.path().join("sym");
+            let hardlink = dir.path().join("hard");
+            std::os::unix::fs::symlink(&a, &symlink).unwrap();
+            std::fs::hard_link(&a, &hardlink).unwrap();
+            assert!(same_file(&a, &symlink));
+            assert!(same_file(&a, &hardlink));
+            assert!(!same_file(&b, &symlink));
+        }
     }
 
     /// A new file gets the permissions that the umask leaves, unlike the private file of

@@ -33,11 +33,18 @@ impl Within {
         }
     }
 
+    /// Whether elements here lie inside a document.
+    #[must_use]
+    pub const fn in_document(self) -> bool {
+        matches!(self, Self::Document)
+    }
+
     /// Where the children of an element with `role` here lie.
+    #[must_use]
     pub fn inner(self, role: AtspiRole) -> Self {
         match self {
             Self::Window if role.is_button() => Self::Button,
-            Self::Window if role.role() == Role::Document => Self::Document,
+            Self::Window | Self::Menu if role.role() == Role::Document => Self::Document,
             Self::Button if role.is_menu() => Self::Menu,
             within => within,
         }
@@ -423,5 +430,51 @@ mod tests {
             in_menu == Role::Label && role != AtspiRole::LABEL
         );
         assert!(!role.is_option(Within::Window));
+    }
+
+    #[rstest]
+    #[case::window_button(Within::Window, AtspiRole::BUTTON, Within::Button)]
+    #[case::window_toggle_button(Within::Window, AtspiRole::TOGGLE_BUTTON, Within::Button)]
+    #[case::window_push_button_menu(Within::Window, AtspiRole::PUSH_BUTTON_MENU, Within::Button)]
+    #[case::window_document(Within::Window, AtspiRole::DOCUMENT_WEB, Within::Document)]
+    #[case::window_document_text(Within::Window, AtspiRole::DOCUMENT_TEXT, Within::Document)]
+    #[case::window_menu_stays_window(Within::Window, AtspiRole::MENU, Within::Window)]
+    #[case::window_section_stays_window(Within::Window, AtspiRole::SECTION, Within::Window)]
+    #[case::button_menu(Within::Button, AtspiRole::MENU, Within::Menu)]
+    #[case::button_popup_menu(Within::Button, AtspiRole::POPUP_MENU, Within::Menu)]
+    #[case::button_document_stays_button(Within::Button, AtspiRole::DOCUMENT_WEB, Within::Button)]
+    #[case::button_label_stays_button(Within::Button, AtspiRole::LABEL, Within::Button)]
+    #[case::menu_document(Within::Menu, AtspiRole::DOCUMENT_WEB, Within::Document)]
+    #[case::menu_button_stays_menu(Within::Menu, AtspiRole::BUTTON, Within::Menu)]
+    #[case::menu_submenu_stays_menu(Within::Menu, AtspiRole::POPUP_MENU, Within::Menu)]
+    #[case::document_button_stays_document(Within::Document, AtspiRole::BUTTON, Within::Document)]
+    #[case::document_menu_stays_document(Within::Document, AtspiRole::MENU, Within::Document)]
+    #[case::document_nested_doc_stays_document(
+        Within::Document,
+        AtspiRole::DOCUMENT_WEB,
+        Within::Document
+    )]
+    fn within_inner_transitions_across_contexts(
+        #[case] outer: Within,
+        #[case] role: AtspiRole,
+        #[case] expected: Within,
+    ) {
+        assert_eq!(outer.inner(role), expected);
+    }
+
+    #[rstest]
+    #[case::window_button_is_container(Within::Window, AtspiRole::BUTTON, Role::Container)]
+    #[case::document_button_is_controls(Within::Document, AtspiRole::BUTTON, Role::Controls)]
+    #[case::button_menu_is_container(Within::Button, AtspiRole::MENU, Role::Container)]
+    #[case::button_popup_is_container(Within::Button, AtspiRole::POPUP_MENU, Role::Container)]
+    #[case::button_label_is_controls(Within::Button, AtspiRole::LABEL, Role::Controls)]
+    #[case::menu_check_item_is_label(Within::Menu, AtspiRole::CHECK_MENU_ITEM, Role::Label)]
+    #[case::menu_command_is_controls(Within::Menu, AtspiRole::MENU_ITEM, Role::Controls)]
+    fn within_role_adjusts_roles_by_context(
+        #[case] within: Within,
+        #[case] role: AtspiRole,
+        #[case] expected: Role,
+    ) {
+        assert_eq!(within.role(role), expected);
     }
 }

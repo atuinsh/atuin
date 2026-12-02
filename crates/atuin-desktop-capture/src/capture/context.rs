@@ -2,6 +2,7 @@
 //! capture has handed out, and the records that wait to be handed out.
 
 use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use atuin_common::collections::ForgetfulMap;
@@ -14,13 +15,13 @@ use super::scrubber::Scrubber;
 use crate::backend::{Backend, Error, Limits, ProcessApp, Reading};
 
 /// How many windows capture remembers the ids of.
-pub const MAX_KNOWN_WINDOWS: usize = 4096;
+pub const MAX_KNOWN_WINDOWS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
 /// How many applications capture remembers the names of.
-const MAX_KNOWN_APPS: usize = 1024;
+const MAX_KNOWN_APPS: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
 /// How many processes that sent notifications capture remembers the applications of.
-const MAX_KNOWN_SENDERS: usize = 256;
+const MAX_KNOWN_SENDERS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 pub struct Context<B: Backend> {
     pub backend: B,
@@ -194,12 +195,8 @@ impl<B: Backend> Context<B> {
         window: &B::Window,
         limits: Limits,
     ) -> Timed<Result<Reading, Error>> {
-        let limits = Limits {
-            private_windows: self.config.private_windows,
-            ..limits
-        };
         let started = Instant::now();
-        let value = self.backend.read(window, limits).await;
+        let value = self.backend.read(window, limits, self.config.private_windows).await;
         Timed {
             value,
             elapsed: started.elapsed(),

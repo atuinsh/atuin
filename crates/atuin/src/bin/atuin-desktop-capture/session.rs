@@ -27,11 +27,21 @@ pub async fn wake_apps<B: Backend>(backend: &B, notice: &str) -> Woken {
     }
 }
 
+/// Writes `text` as a paragraph whose lines start with `indent` into `out`.
+pub fn write_paragraph(
+    out: &mut impl std::io::Write,
+    indent: &str,
+    text: &str,
+) -> std::io::Result<()> {
+    for line in wrap(text, COLUMNS.saturating_sub(indent.len())) {
+        writeln!(out, "{indent}{line}")?;
+    }
+    Ok(())
+}
+
 /// Prints `text` as a paragraph whose lines start with `indent`.
 pub fn print_paragraph(indent: &str, text: &str) {
-    for line in wrap(text, COLUMNS.saturating_sub(indent.len())) {
-        println!("{indent}{line}");
-    }
+    let _ = write_paragraph(&mut std::io::stdout(), indent, text);
 }
 
 /// Tells, for each variable of the session, whether the variable keeps applications from

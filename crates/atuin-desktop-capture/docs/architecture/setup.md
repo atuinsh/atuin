@@ -15,10 +15,10 @@ and keeps Atuin's other Claude Code hooks. `--no-desktop-capture` removes these
 files even when capture is already off. On macOS, turning capture off also
 removes the certificate, the keychain and its entry in the search list, the
 signed copy of the helper, and the leftovers of an interrupted creation or
-signing. The first signed helper that a process asks for also removes the
-temporary copies that the signings of ended processes left behind, such as a
-daemon that was killed during a copy. The helper's row in System Settings
-stays, so turning capture on again needs a new grant.
+signing. The first time a process asks for the signed helper, signing also
+removes temporary copies left behind by ended processes. For example, this
+cleans up copies left by a daemon that was killed mid-copy. The helper's row in
+System Settings stays, so turning capture on again needs a new grant.
 
 Neither turning capture on nor turning capture off removes the stop file of
 `atuin desktop-capture stop`, so a stop still holds after setup turns capture
@@ -30,12 +30,15 @@ the start. Setup asks a daemon that answers whether a stop holds, as
 answers. Setup doesn't start a daemon to ask.
 
 `atuin desktop-capture apps` writes its selection through a pipe. `find_apps`
-in `crates/atuin/src/command/client/desktop_capture/setup.rs` passes the helper
-the pipe and names its file descriptor in `ATUIN_DESKTOP_CAPTURE_APPS_FD`. The
-helper opens `/dev/fd/<n>` and writes one `AppsRecord` in JSON. `atuin` stops
-reading once the helper exits, and on macOS the pipe passes through the
-helper's disclaimed respawn. `atuin` then shows the list and the difference,
-asks, and writes through `update_config_file`. A list gets the union of its
+in `crates/atuin/src/command/client/desktop_capture/helper.rs` passes the write
+end of the pipe to the helper and names the file descriptor in
+`ATUIN_DESKTOP_CAPTURE_APPS_FD`. Before `take_responsibility` runs, the helper
+validates the inherited descriptor without setting close-on-exec, so macOS's
+disclaimed respawn inherits the pipe. Afterwards, the helper marks the
+descriptor close-on-exec, wraps it directly as a `File`, and writes one
+`AppsRecord` in JSON. `atuin` stops reading once the helper exits. `atuin` then
+shows the list and the difference, asks, and writes through
+`update_config_file`. A list gets the union of its
 names and the new ones. Names that differ only in case count as one, and the
 names that `exclude` names stay out. A running daemon applies the new list
 without a restart. The suggestion leaves out the applications that
@@ -85,12 +88,12 @@ the flag on depends on the version of at-spi2-core:
 
 An application that was already running joins the bus after the flag turns on.
 In tests, Kate and Firefox became fully readable within one second, and a read
-during that moment sees a partial tree. Before setup judges an application, the
-backend's `wake_apps` therefore waits 3 seconds when connecting turned the flag
-on, and at least a second when a window embeds a document whose page may still
-be building. Firefox acts on the change only when one of its windows takes the
-focus, so a Firefox behind other windows or behind the lock screen stays off
-the bus until the user switches to it.
+during that moment sees a partial tree. Before `apps` and `doctor` judge an
+application, the backend's `wake_apps` therefore waits 3 seconds when
+connecting turned the flag on, and at least a second when a window embeds a
+document whose page may still be building. Firefox acts on the change only when
+one of its windows takes the focus, so a Firefox behind other windows or behind
+the lock screen stays off the bus until the user switches to it.
 
 Chromium, Chrome, and every Electron application decide once, at their start,
 whether to join the accessibility bus. The first of `ACCESSIBILITY_ENABLED`,
@@ -111,9 +114,9 @@ what the user still has to do.
    command with "run `atuin setup`", because only `atuin setup` requests the
    permission.
 2. **Accessibility service.** The session bus must offer `org.a11y.Bus`. This
-   needs `at-spi2-core`, which desktop distributions install by default. If it
-   is missing, setup names the package and stops.
-3. **Session environment.** Setup reports whether this session runs with
+   needs `at-spi2-core`, which desktop distributions install by default. If the
+   service is missing, `apps` names the package and stops.
+3. **Session environment.** `apps` reports whether this session runs with
    `ACCESSIBILITY_ENABLED=1`. An application has the variable only when the
    session that starts the application passes the variable on. `atuin setup`
    puts the variable into every session, as the paragraphs below describe, so a
@@ -122,13 +125,13 @@ what the user still has to do.
    early in the session already makes every later application join. On 2.60 and
    earlier, the variable reaches Chromium and Electron only, and Qt and Firefox
    need `toolkit-accessibility`, which `atuin setup` sets.
-4. **Running applications.** Setup lists the browsers and Electron applications
-   that run but are not on the bus, and asks the user to restart each. Chromium
-   needs this when it started before any client. A Firefox that started before
-   any client joins only when one of its windows takes the focus, which looked
-   like a need to restart it. Setup stays connected from here on, so a client
-   is there when the application comes back.
-5. **Result.** Setup prints the report of `doctor`: each application on the bus
+4. **Running applications.** `apps` lists the browsers and Electron applications
+   that are running but not on the bus, and asks the user to restart each.
+   Chromium needs a restart when it started before any client. A Firefox that
+   started before any client joins only when one of its windows takes the
+   focus, which looked like a need to restart Firefox. `apps` stays connected
+   from here on, so a client is there when the application comes back.
+5. **Result.** `apps` prints the report of `doctor`: each application on the bus
    with the amount of readable content.
 6. **Applications to capture.** The helper writes the applications that exposed
    content to a pipe that `atuin` passes it, apart from the system prompt
@@ -158,10 +161,11 @@ each file:
   system. It reaches the Wayland sessions that GDM starts without a shell.
 - `~/.config/autostart/atuin-desktop-capture.desktop`, for the desktops that
   run XDG autostart entries. This entry and the files of fish and Nushell
-  follow the `XDG_CONFIG_HOME` of the session that runs setup. When that
-  variable names a directory other than `~/.config`, and no login file of the
-  user or the system seems to set it, setup notes the files that it wrote
-  there, because a login that doesn't set the variable looks in `~/.config`.
+  follow the `XDG_CONFIG_HOME` of the session that runs setup. When
+  `XDG_CONFIG_HOME` names a directory other than `~/.config` and no login file
+  of the user or the system sets that variable, setup notes the files that
+  setup wrote there. A login without `XDG_CONFIG_HOME` looks in `~/.config`
+  instead.
 
 Each line and the autostart entry run the hidden `atuin desktop-capture login`
 through the path that `launch_path` gives, with the variables that locate
@@ -174,11 +178,10 @@ daemon that is already running that a desktop session started, so that capture
 resumes at once when the daemon is waiting for one. The command doesn't do
 anything when capture is off. Applications that start while capture is
 connected see the accessibility flag on from their first moment, so capture
-starts with the session. Setup also sets `toolkit-accessibility` and records
-the old value, and it warns about variables that hide applications, such as
-`GTK_A11Y=none`. It lists all of its changes and asks once. After the helper's
-steps, it registers the Claude Code prompt hook when Atuin's Claude Code hooks
-are installed.
+starts with the session. Setup also sets `toolkit-accessibility`, records the
+old value, and warns about variables that hide applications, such as
+`GTK_A11Y=none`. Setup also registers the Claude Code prompt hook when Atuin's
+Claude Code hooks are installed.
 
 Setup appends its marked line to a file, after a blank line, so that `login`
 and the daemon that it starts see what the rest of the file sets, such as
@@ -193,7 +196,7 @@ example, a line before `then exec sway` joins the condition of the `if`, so the
 `exec` runs on every console, and a line before a `case` arm is a syntax error.
 The scan doubts when it ends with a compound command still open, when a keyword
 such as `then` or `done` doesn't fit the innermost compound command, or when it
-meets a compound command that it doesn't follow, such as zsh's `repeat`. The
+meets a compound command that it doesn't follow, such as Zsh's `repeat`. The
 scan also doubts when a quote, a bracket, or an arithmetic command doesn't end.
 The scan reads the patterns of a `case` as patterns, so reserved words such as
 `done|fi)` and `(esac)` don't make it doubt. It reads `[[ … ]]` as a compound
@@ -216,8 +219,8 @@ Setup edits the user's files as bytes, so a file in another encoding, such as a
 Latin-1 `~/.profile`, gets the line too. Each new content goes to a temporary
 file in the same directory, which then replaces the file at once and keeps its
 permissions. Setup writes through a symbolic link, so the link of a dotfile
-manager stays a link. A file that changed after setup read it, such as while
-setup waited for the answer, stays as it is, and setup reports it. A file that
+manager stays a link. If another process modifies a file after setup reads the
+file, setup leaves the file unchanged and reports the conflict. A file that
 setup cannot read or write leaves the other files to go on. A line after the
 marker that the user commented out belongs to the user, and setup adds its own
 block next to it. Each run of setup that leaves capture on does every step that
@@ -316,7 +319,7 @@ Verified with Chromium 156 and VS Code 1.145, both started without any switch:
 |---|---|
 | A client connected first | First read: the browser's own bars. Second read: the whole page. |
 | Capture running | One wait for the page, then a snapshot of the whole page. |
-| Started before any client | Never on the bus. Setup asks for a restart. |
+| Started before any client | Never on the bus. `apps` asks for a restart. |
 | Started before any client, with the session variable | On the bus, and readable. |
 
 The page of a tab that stays hidden for five minutes loses its tree, and gets
@@ -329,7 +332,7 @@ talk only to the names in its manifest. `org.a11y.Bus` is not among those
 names, so Obsidian cannot read `IsEnabled`. With `ACCESSIBILITY_ENABLED=1` in
 the environment of the program that started it, as a session has it after
 setup, `flatpak run` passed the variable on, Obsidian joined, and capture read
-its window. Setup finds such an application through `/proc`, where
+its window. `apps` finds such an application through `/proc`, where
 `/.flatpak-info` in the root of the process marks the sandbox, and asks for a
 restart once the session has the variable. Some of Flatpak's `bwrap` launchers
 run Chromium's helpers and carry their arguments, so an application is found
@@ -376,10 +379,9 @@ the runs on macOS 13 to 27 that checked these steps.
 
    A new certificate names the signed copy after the user, as in
    `atuin-desktop-capture (admin)`, so that the rows of different accounts in
-   the Accessibility pane can be told apart. The name is stored in
-   `signing.name`, and a certificate without that file keeps the plain name, so
-   that earlier grants still hold. The name stays when the user is renamed, and
-   the next certificate takes the new one.
+   the Accessibility pane can be told apart. Certificate creation stores that
+   name in `signing.name`. The name stays the same if the user is renamed, and
+   the next certificate takes the new user name.
 2. **Launch the helper so that the permission attaches to it.** macOS charges a
    permission to the process that launched the requester. A helper that the
    daemon spawns would be charged to the daemon, or to the terminal that

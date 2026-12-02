@@ -160,9 +160,9 @@ fn bash_runs_the_block_after_a_here_document_in_a_substitution(home: LoginHome) 
         version => {
             assert!(
                 version.is_some() || !cfg!(target_os = "linux"),
-                "bash must be installed to run the login tests on Linux"
+                "`bash` must be installed to run the login tests on Linux"
             );
-            eprintln!("skipped: the test needs bash 4 or later, and found {version:?}");
+            eprintln!("skipped: the test needs Bash 4 or later, and found {version:?}");
             return;
         }
     }

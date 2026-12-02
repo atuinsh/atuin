@@ -10,8 +10,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 pub struct Security {
     /// Regular expressions for credentials of your own, redacted wherever Atuin redacts: in
-    /// captured command output and in AI sessions. A pattern's `secret` group is what goes, where
-    /// it names one (`api-key: (?<secret>\w+)`), else all it matches.
+    /// captured command output, in AI sessions, and in desktop capture.
+    ///
+    /// When a pattern names a `secret` capture group, only that group is redacted; otherwise the
+    /// whole match is redacted. For example, `api-key: (?<secret>\w+)` redacts only the key
+    /// value.
     #[serde(with = "serde_regex", default, skip_serializing)]
     #[schemars(with = "Vec<String>")]
     pub redact_patterns: Vec<Regex>,

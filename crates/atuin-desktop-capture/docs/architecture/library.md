@@ -20,8 +20,8 @@ The interface to the desktop is three traits in `backend.rs`:
   `windows`, `active_window`, `active_window_of`, `hidden_documents`), tells
   what kind each window is (`window_class`), names the applications that
   capture leaves out (`is_left_out`), reads the content of a window as a tree
-  of normalized `Node`s (`read`), and reports window events (`next`,
-  `take_event_counts`).
+  of normalized `Node`s (`read`), and reports window events (`next`, controlled
+  by `pause` and `resume`).
 - `Inspect` adds what setup and `doctor` need: `unready_apps`,
   `shows_only_prompts`, `app_info`, and `outline`, which lists the raw element
   tree for diagnosis.
@@ -30,8 +30,9 @@ The interface to the desktop is three traits in `backend.rs`:
 and elsewhere the backend of `platform/unsupported.rs`, which fails to connect
 with `Error::Unsupported`. Callers therefore don't need conditional
 compilation. All platform code sits under the `platform` module, one submodule
-per platform. Everything else in the library, and the helper's and the CLI's
-`run`, `doctor`, and `setup`, is written against the traits alone.
+per platform. Everything else in the library, along with the helper's
+`capture`, `apps`, `access`, and `doctor` commands, is written against the
+traits alone.
 
 The platform-neutral modules never mention AT-SPI or AX:
 
@@ -52,8 +53,8 @@ The platform-neutral modules never mention AT-SPI or AX:
     document from those of another.
 
   The method `Capture::stop` ends the open segment and the sweep, and reads or
-  drops an edit that waits to settle, as its caller asks. `Capture::next` then
-  drains the remaining records.
+  drops an edit that is waiting to settle, as its caller asks. `Capture::next`
+  then drains the remaining records.
 - `render` turns a tree into Markdown-like text. It puts the cells of a table's
   row on one line, set apart by `|`, and keeps inline formatting such as a web
   page's `<b>` and `<sup>` on the line of the text around it. `content` decides
@@ -65,13 +66,16 @@ The platform-neutral modules never mention AT-SPI or AX:
   elements of a native window the way a person reads them, and tells whether
   two runs of text leave room for a blank between them.
 - `readiness` holds what setup needs to know: which running applications don't
-  expose anything until the user restarts them, which session file keeps
+  expose anything until the user restarts them, which session variables keep
   applications from needing that restart, and whether a granted permission
   survives a new build.
 - `private_windows` holds what each browser does to mark a private window, and
-  reads the translations of those marks from the browser's own files. Its `pak`
-  submodule reads Chromium's resource packs. See [Private browser
-  windows](privacy.md#private-browser-windows).
+  reads the translations of those marks from the browser's own files. Its
+  `chromium` submodule resolves Chromium-family private-window title formats
+  from language packs, and its `pak` submodule parses Chromium's resource pack
+  format. See [Private browser windows](privacy.md#private-browser-windows).
+- `urls` tells the pages that a person can visit from the pages that a browser
+  draws itself, such as `about:newtab`.
 - `outline` holds the types of `doctor --outline`.
 - `link`, behind the `link` feature, holds the messages between the helper and
   the daemon. Its `process` submodule holds the rest of the contract with the
@@ -80,35 +84,35 @@ The platform-neutral modules never mention AT-SPI or AX:
 - `testing`, behind the `test-support` feature, is a scripted backend for the
   tests of code that drives a `Capture`.
 
-Two more modules at the crate root don't call any platform API, but only the
-Linux backend uses them, so they are compiled only on Linux:
-
-- `flat` rebuilds a tree from a depth-first listing of its elements.
-- `urls` tells the pages that a person can visit from the pages that a browser
-  draws itself, such as `about:newtab`.
-
 The Linux backend, under `platform/linux/`:
 
 - `linux.rs` talks to AT-SPI over D-Bus with `zbus` and pipelines its calls.
-  `bus.rs` holds the calls, `events.rs` the signals that the backend listens
-  for and counts, `roles.rs` the roles by number, and `apps.rs` the kind and
-  the toolkit of the application that each bus name belongs to.
-- `read.rs` walks a window element by element, and `read/listing.rs` reads each
-  document that the walk reaches from one listing of the document's elements.
-  `read/budget.rs` holds the share of the node limit that the listings may
-  still take. The crate-level `flat` module rebuilds a tree from such a
-  listing, and `normalize.rs` brings AT-SPI's hypertext into the shape that
-  every backend hands out. See [Reading a document from a
+  `bus.rs` holds the calls, `events.rs` translates AT-SPI signals into backend
+  events using `events/signals.rs` for signal subscription and decoding,
+  `roles.rs` maps AT-SPI roles by number, and `apps.rs` tracks the kind and the
+  toolkit of the application that each bus name belongs to.
+- `read.rs` walks a window element by element, using `read/arena.rs` for the
+  walk arena and summary totals, `read/element.rs` for element classification
+  and state interpretation, and `read/fetch.rs` for concurrent fetch helpers.
+  `read/listing.rs` reads each document that the walk reaches from one listing
+  of the document's elements, `read/budget.rs` tracks the share of the node
+  limit that the listings may still take, and `read/flat.rs` rebuilds a tree
+  from a depth-first listing. `normalize.rs` brings AT-SPI's hypertext into the
+  shape that every backend hands out. See [Reading a document from a
   listing](backends.md#reading-a-document-from-a-listing).
 - `location.rs` finds the window and the document of the element that announced
   a change, so that capture follows only the changes of the window that it
-  reads. `pauses.rs` holds the pauses of the applications that answered too
-  slowly, for locations and for `apps.rs`.
-- `notices.rs` monitors the session bus for the calls that post notifications.
+  reads. `events.rs`, `location.rs`, and `apps.rs` use
+  `atuin_common::collections::Pauses` to pause applications that answer too
+  slowly.
+- `notices.rs` monitors the session bus for the calls that post notifications,
+  and `desktop_entries.rs` resolves desktop entry ids to application names and
+  their translations.
 - `outline.rs` lists the raw element tree of a window for `doctor --outline`.
-- `procs.rs` reads `/proc`. Setup uses it to find browsers and Electron
-  applications, and `private.rs` uses it to find the language packs beside a
-  browser's executable.
+- `procs.rs` reads `/proc`. `unready_apps` uses `procs.rs` to find browsers and
+  Electron applications, `identify_app_id` uses `procs.rs` to match Flatpak and
+  systemd app ids, and `private.rs` uses `procs.rs` to find language packs
+  beside a browser's executable, including inside Flatpak instances.
 - `private.rs` finds out whether a window belongs to a browser's private
   browsing mode. See [Private browser
   windows](privacy.md#private-browser-windows).
@@ -136,8 +140,10 @@ The macOS backend, under `platform/macos/`:
 - `desktop.rs` lists the applications and windows as the window server and the
   workspace list them. `dialogs.rs` holds the rules for which windows and
   groups are dialogs.
-- `reader.rs` reads a window into a tree, and into the outline that
-  `doctor --outline` prints. `banners.rs` reads the banners that Notification
-  Center draws for every application. `private.rs` tells whether a window
-  belongs to a browser's private browsing mode.
+- `roles.rs` maps AX roles, subroles, and control states to platform-neutral
+  `Role` and `Mark` values. `reader.rs` reads a window into a tree of `Node`s,
+  and `outline.rs` builds the structural `Outline` that `doctor --outline`
+  prints without fetching text values. `banners.rs` reads the banners that
+  Notification Center draws for every application. `private.rs` tells whether a
+  window belongs to a browser's private browsing mode.
 - `quirks.rs` holds the adjustments for single applications.

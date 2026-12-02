@@ -8,10 +8,6 @@ use atuin_desktop_capture::{ContentHash, Node, SegmentId, Trigger, render};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::keyspaces::Started;
-use super::query::MatchedRecord;
-use super::schema::SegmentStart;
-
 /// The id of a stored segment, which is the id of its first record.
 #[derive(
     Debug,
@@ -62,6 +58,90 @@ pub enum SegmentKind {
     Notification,
 }
 
+impl SegmentKind {
+    /// The bit that represents this kind inside [`Kinds`] and the search index.
+    #[must_use]
+    pub const fn bit(self) -> u8 {
+        match self {
+            Self::Active => 1 << 0,
+            Self::Dialog => 1 << 1,
+            Self::Background => 1 << 2,
+            Self::Notification => 1 << 3,
+        }
+    }
+}
+
+/// A set of [`SegmentKind`] values stored as a 4-bit mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Kinds(u8);
+
+impl Kinds {
+    /// Every segment kind.
+    pub const ALL: Self = Self(
+        SegmentKind::Active.bit()
+            | SegmentKind::Dialog.bit()
+            | SegmentKind::Background.bit()
+            | SegmentKind::Notification.bit(),
+    );
+
+    /// No segment kind.
+    pub const EMPTY: Self = Self(0);
+
+    /// A set containing only `kind`.
+    #[must_use]
+    pub const fn only(kind: SegmentKind) -> Self {
+        Self(kind.bit())
+    }
+
+    /// A set containing every kind in `kinds`.
+    #[must_use]
+    pub const fn from_slice(kinds: &[SegmentKind]) -> Self {
+        let mut bits = 0;
+        let mut index = 0;
+        while index < kinds.len() {
+            bits |= kinds[index].bit();
+            index += 1;
+        }
+        Self(bits)
+    }
+
+    /// Whether the set contains `kind`.
+    #[must_use]
+    pub const fn contains(self, kind: SegmentKind) -> bool {
+        (self.0 & kind.bit()) != 0
+    }
+
+    /// Whether the set contains every segment kind.
+    #[must_use]
+    pub const fn is_all(self) -> bool {
+        self.0 == Self::ALL.0
+    }
+
+    /// Whether the set is empty.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The bitmask of the selected kinds.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+impl From<SegmentKind> for Kinds {
+    fn from(kind: SegmentKind) -> Self {
+        Self::only(kind)
+    }
+}
+
+impl FromIterator<SegmentKind> for Kinds {
+    fn from_iter<I: IntoIterator<Item = SegmentKind>>(iter: I) -> Self {
+        iter.into_iter().fold(Self::EMPTY, |kinds, kind| Self(kinds.0 | kind.bit()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentFilter {
     pub from: SystemTime,
@@ -73,36 +153,34 @@ pub struct SegmentFilter {
 
 impl SegmentFilter {
     /// Whether `app` is the filter's application, or the filter doesn't name an application.
+    #[must_use]
     pub fn matches_app(&self, app: &str) -> bool {
         self.app.as_ref().is_none_or(|wanted| wanted.eq_ignoring_case(app))
     }
 
     /// Whether the filter selects segments of `kind`.
-    pub fn matches_kind(&self, kind: SegmentKind) -> bool {
-        match &self.kinds {
-            Kinds::All => true,
-            Kinds::Only(kinds) => kinds.contains(&kind),
-        }
+    #[must_use]
+    pub const fn matches_kind(&self, kind: SegmentKind) -> bool {
+        self.kinds.contains(kind)
     }
 
     /// Whether the filter selects the segments of every application and every kind.
-    pub fn selects_every_app_and_kind(&self) -> bool {
-        self.app.is_none() && self.kinds == Kinds::All
+    #[must_use]
+    pub const fn selects_every_app_and_kind(&self) -> bool {
+        self.app.is_none() && self.kinds.is_all()
     }
 
-    /// Whether the filter selects the segment that `started` starts, by its kind, its
-    /// application, and whether it started by the end of the filter's range.
-    pub fn admits(&self, started: &Started) -> bool {
-        self.matches_kind(started.start.kind)
-            && self.matches_app(&started.start.app)
-            && SystemTime::from(started.at) <= self.to
+    /// Whether the filter cannot match any segment because its time range is inverted or its kind
+    /// set is empty.
+    #[must_use]
+    pub fn matches_nothing(&self) -> bool {
+        self.from > self.to || self.kinds.is_empty()
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Kinds {
-    All,
-    Only(Vec<SegmentKind>),
+    /// Whether the filter admits a segment of `kind` and `app` that started at `started`.
+    pub(super) fn admits_start(&self, kind: SegmentKind, app: &str, started: SystemTime) -> bool {
+        self.matches_kind(kind) && self.matches_app(app) && started <= self.to
+    }
 }
 
 /// The snapshot of a segment that a read returns.
@@ -227,7 +305,7 @@ pub struct SnapshotSummary {
     /// The `Observed` record of the snapshot.
     pub record: Uuid,
     pub at: SystemTime,
-    /// What led capture to read the window. `None` for a dialog.
+    /// What led capture to read the window. `None` for a dialog or a notification.
     pub trigger: Option<Trigger>,
     /// How many elements the read stored.
     pub nodes: u64,
@@ -245,31 +323,21 @@ pub struct SegmentSnapshots {
 
 /// What a segment's start says about every content of the segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SegmentInfo {
-    pub kind: SegmentKind,
-    pub app: Arc<str>,
-    pub title: Arc<str>,
-    pub started: SystemTime,
+pub(super) struct SegmentInfo {
+    pub(super) kind: SegmentKind,
+    pub(super) app: Arc<str>,
+    pub(super) title: Arc<str>,
+    pub(super) started: SystemTime,
 }
 
 impl SegmentInfo {
-    /// What the start of a segment at `at` says about the segment's contents.
-    pub fn new(at: SystemTime, start: &SegmentStart) -> Self {
-        Self {
-            kind: start.kind,
-            app: Arc::from(start.app.as_str()),
-            title: Arc::from(start.title.as_str()),
-            started: at,
-        }
-    }
-
     /// The item of the search index for the content `key` of the segment, whose text is `text`.
-    pub fn item(&self, key: ContentKey, text: String) -> IndexItem {
+    pub(super) fn item(&self, key: ContentKey, text: String) -> IndexItem {
         self.clone().into_item(key, text)
     }
 
     /// Like [`Self::item`], for a caller that no longer needs the segment's info.
-    pub fn into_item(self, key: ContentKey, text: String) -> IndexItem {
+    pub(super) fn into_item(self, key: ContentKey, text: String) -> IndexItem {
         IndexItem {
             key,
             kind: self.kind,
@@ -281,21 +349,28 @@ impl SegmentInfo {
     }
 }
 
-impl From<Started> for SegmentInfo {
-    fn from(started: Started) -> Self {
-        Self {
-            kind: started.start.kind,
-            app: Arc::from(started.start.app),
-            title: Arc::from(started.start.title),
-            started: started.at.into(),
-        }
-    }
+/// The last record that observed a search hit's content, in a segment that the search admits.
+///
+/// [`DesktopStore::matched_content`](super::DesktopStore::matched_content) reads the content of
+/// the hit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedRecord {
+    pub(super) segment: SegmentInfo,
+    /// The last `Observed` record of the content.
+    pub(super) record: Uuid,
+    pub(super) at: SystemTime,
 }
 
-/// A content that a search matched, with the last record that observed it.
+/// A content that a search matched, with a snippet around the query and the last record that
+/// observed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchedContent {
-    pub item: IndexItem,
+    pub key: ContentKey,
+    pub kind: SegmentKind,
+    pub app: Arc<str>,
+    pub title: Arc<str>,
+    /// A short excerpt of the content around the earliest matching word of the query.
+    pub snippet: String,
     /// The last `Observed` record of the content.
     pub record: Uuid,
     pub at: SystemTime,
@@ -337,6 +412,7 @@ pub struct IndexItem {
 
 impl IndexItem {
     /// The text of a tree that the search index makes searchable.
+    #[must_use]
     pub fn text_of(root: &Node) -> String {
         render(root, usize::MAX).text
     }
@@ -435,7 +511,7 @@ pub enum StoreError {
     #[error("the desktop capture store is damaged: {0}")]
     Corrupt(&'static str),
     #[error(
-        "the desktop capture store holds data of format {found}, and this build of atuin reads \
+        "the desktop capture store holds data of format {found}, and this build of `atuin` reads \
          only format {}",
         super::format::FORMAT
     )]
@@ -469,6 +545,7 @@ pub enum StoreError {
 impl StoreError {
     /// Whether the error comes from a damaged stored value. The store's maintenance skips such
     /// values.
+    #[must_use]
     pub const fn is_damage(&self) -> bool {
         matches!(self, Self::Decode(_) | Self::Tree(_) | Self::Corrupt(_))
     }
@@ -495,9 +572,41 @@ mod tests {
             from: SystemTime::UNIX_EPOCH,
             to: SystemTime::UNIX_EPOCH,
             app: wanted.map(str::to_owned),
-            kinds: Kinds::All,
+            kinds: Kinds::ALL,
         };
 
         assert_eq!(filter.matches_app(app), expected);
+    }
+
+    #[rstest]
+    fn kinds_equality_is_canonical_and_detects_all_kinds() {
+        let all_listed: Kinds = [
+            SegmentKind::Notification,
+            SegmentKind::Active,
+            SegmentKind::Background,
+            SegmentKind::Dialog,
+            SegmentKind::Active,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(all_listed, Kinds::ALL);
+        assert!(all_listed.is_all());
+
+        let ab = Kinds::from_slice(&[SegmentKind::Active, SegmentKind::Dialog]);
+        let ba = Kinds::from_slice(&[SegmentKind::Dialog, SegmentKind::Active]);
+        assert_eq!(ab, ba);
+        assert!(ab.contains(SegmentKind::Active));
+        assert!(ab.contains(SegmentKind::Dialog));
+        assert!(!ab.contains(SegmentKind::Background));
+        assert!(!ab.is_all());
+        assert!(Kinds::EMPTY.is_empty());
+
+        let filter = SegmentFilter {
+            from: SystemTime::UNIX_EPOCH,
+            to: SystemTime::UNIX_EPOCH,
+            app: None,
+            kinds: all_listed,
+        };
+        assert!(filter.selects_every_app_and_kind());
     }
 }

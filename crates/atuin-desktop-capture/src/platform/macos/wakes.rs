@@ -9,6 +9,13 @@ use parking_lot::Mutex;
 use super::element::Pid;
 use super::quirks;
 
+/// Whether an application is due for its second wake request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondWake {
+    Due,
+    NotDue,
+}
+
 /// When each running application was asked to build its tree.
 #[derive(Default)]
 pub struct WakeLog(Mutex<HashMap<Pid, Wakes>>);
@@ -22,10 +29,18 @@ impl WakeLog {
         self.0.lock().entry(app).or_insert_with(|| Wakes::first(Instant::now()));
     }
 
-    /// Whether `app` is due to be asked once more, because [`quirks::WAKE_AGAIN`] has passed
-    /// since the first request. Notes the second request when it is due.
-    pub fn again_is_due(&self, app: Pid) -> bool {
-        self.0.lock().get_mut(&app).is_some_and(|wakes| wakes.again(Instant::now()))
+    /// Whether `app` has already received both requests to build its tree.
+    pub fn both_wakes_done(&self, app: Pid) -> bool {
+        self.0.lock().get(&app).is_some_and(Wakes::both_done)
+    }
+
+    /// Consumes the second wake request for `app` when [`quirks::WAKE_AGAIN`] has passed since
+    /// the first request.
+    pub fn take_second_wake(&self, app: Pid) -> SecondWake {
+        self.0
+            .lock()
+            .get_mut(&app)
+            .map_or(SecondWake::NotDue, |wakes| wakes.take_again(Instant::now()))
     }
 
     /// Whether `app` may still be building its tree, because it was last asked to build it
@@ -38,7 +53,7 @@ impl WakeLog {
     pub fn forget_exited(&self) {
         let now = Instant::now();
         // An entry past the wait only tells that the application built its tree, which matters
-        // only while its process runs.
+        // only when its process is running.
         self.0.lock().retain(|&pid, wakes| wakes.may_be_building(now) || process_runs(pid));
     }
 
@@ -64,14 +79,19 @@ impl Wakes {
         }
     }
 
-    /// Notes the second request, and returns whether it is due now: once
-    /// [`quirks::WAKE_AGAIN`] has passed since the first request, and only once.
-    fn again(&mut self, now: Instant) -> bool {
-        let due = self.again.is_none() && now.duration_since(self.first) >= quirks::WAKE_AGAIN;
-        if due {
+    const fn both_done(&self) -> bool {
+        self.again.is_some()
+    }
+
+    /// Notes the second request and returns [`SecondWake::Due`] once [`quirks::WAKE_AGAIN`] has
+    /// passed since the first request, and [`SecondWake::NotDue`] before then or afterward.
+    fn take_again(&mut self, now: Instant) -> SecondWake {
+        if self.again.is_none() && now.duration_since(self.first) >= quirks::WAKE_AGAIN {
             self.again = Some(now);
+            SecondWake::Due
+        } else {
+            SecondWake::NotDue
         }
-        due
     }
 
     /// Whether the last request came less than [`quirks::WAKE_TIME`] before `now`.
@@ -103,11 +123,13 @@ mod tests {
         let soon = start + quirks::WAKE_AGAIN / 2;
         let due = start + quirks::WAKE_AGAIN;
 
-        assert!(!wakes.again(soon));
+        assert!(!wakes.both_done());
+        assert_eq!(wakes.take_again(soon), SecondWake::NotDue);
         assert!(!wakes.may_be_building(due));
-        assert!(wakes.again(due));
+        assert_eq!(wakes.take_again(due), SecondWake::Due);
+        assert!(wakes.both_done());
         assert!(wakes.may_be_building(due + quirks::WAKE_TIME / 2));
-        assert!(!wakes.again(due + quirks::WAKE_AGAIN));
+        assert_eq!(wakes.take_again(due + quirks::WAKE_AGAIN), SecondWake::NotDue);
         assert!(!wakes.may_be_building(due + quirks::WAKE_TIME));
     }
 

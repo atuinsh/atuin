@@ -40,7 +40,9 @@ const CASE: &str =
 #[rstest]
 #[case::empty("", "")]
 #[case::ending_in_a_newline("export EDITOR=vi\n", "export EDITOR=vi\n\n")]
+#[case::ending_in_crlf("export EDITOR=vi\r\n", "export EDITOR=vi\r\n\n")]
 #[case::ending_in_a_blank_line("export EDITOR=vi\n\n", "export EDITOR=vi\n\n\n")]
+#[case::ending_in_a_crlf_blank_line("export EDITOR=vi\r\n\r\n", "export EDITOR=vi\r\n\r\n\n")]
 #[case::fedora(FEDORA_BASH_PROFILE, &format!("{FEDORA_BASH_PROFILE}\n"))]
 #[case::ubuntu(UBUNTU_PROFILE, &format!("{UBUNTU_PROFILE}\n"))]
 #[case::exec_in_a_comment(
@@ -145,6 +147,19 @@ fn replaces_earlier_blocks(#[case] existing: String, #[case] expected: String) {
     "export A=1\r\nexec sway\r\n"
 )]
 #[case::appended(format!("export EDITOR=vi\n\n{MARKER}\n{LINE}\n"), "export EDITOR=vi\n")]
+#[case::appended_crlf_crlf(
+    format!("export EDITOR=vi\r\n\r\n{MARKER}\r\n{LINE}\r\n"),
+    "export EDITOR=vi\r\n"
+)]
+#[case::appended_crlf_lf(
+    format!("export EDITOR=vi\r\n\n{MARKER}\n{LINE}\n"),
+    "export EDITOR=vi\r\n"
+)]
+#[case::appended_lf_crlf(
+    format!("export EDITOR=vi\n\r\n{MARKER}\r\n{LINE}\r\n"),
+    "export EDITOR=vi\n"
+)]
+#[case::only_leading_crlf(format!("\r\n{MARKER}\r\n{LINE}\r\n"), "")]
 #[case::in_the_middle(format!("a\n{MARKER}\n{LINE}\nb\n"), "a\nb\n")]
 #[case::only_the_block(block(), "")]
 #[case::none("a\n".to_owned(), "a\n")]
@@ -191,8 +206,7 @@ fn appends_the_block_after_an_exec_that_it_misreads(#[case] existing: &str) {
     assert_eq!(self::with(&with), with, "a second run changes nothing");
 }
 
-/// A block that the user moved above an `exec` that setup misreads stays where the user put
-/// it.
+/// A user-moved block stays in place when setup cannot parse the `exec` statement.
 #[rstest]
 #[case::moved_above_the_exec(
     format!("coproc true\n{MARKER}\n{LINE}\n[ \"$XDG_VTNR\" = 1 ] && exec sway\n"),

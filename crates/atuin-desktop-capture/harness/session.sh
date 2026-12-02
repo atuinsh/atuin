@@ -28,7 +28,7 @@ ATUIN=${ATUIN:-$REPO/target/release/atuin}
 }
 W=${HARNESS_WORK:-$REPO/target/harness-run}/$KIND
 rm -rf "$W"
-mkdir -p "$W/home" "$W/pages"
+mkdir -p "$W/home" "$W/pages" "$W/atuin-home"
 # A socket's path holds at most 107 bytes, so the sockets of sway, VS Code, and the daemon go into
 # a runtime directory with a short path, regardless of the path of the work directory.
 RUNTIME=$(mktemp -d /tmp/dch.XXXXXX)
@@ -40,12 +40,14 @@ export HARNESS_USER_HOME=$HOME
 # environment, so the private home has to be in place before the bus starts.
 # The cache outlives the session, because a program that rebuilds its font cache takes seconds
 # to show its first window.
-export HOME=$W/home XDG_RUNTIME_DIR=$RUNTIME XDG_CONFIG_HOME=$W/home/.config \
+export HOME=$W/home ATUIN_HOME=$W/atuin-home CLAUDE_CONFIG_DIR=$W/home/.claude \
+    XDG_RUNTIME_DIR=$RUNTIME XDG_CONFIG_HOME=$W/home/.config \
     XDG_DATA_HOME=$W/home/.local/share XDG_STATE_HOME=$W/home/.local/state \
     XDG_CACHE_HOME=${HARNESS_CACHE:-$REPO/target/harness-cache}
 mkdir -p "$XDG_CACHE_HOME"
 unset DISPLAY WAYLAND_DISPLAY SWAYSOCK DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS XDG_SESSION_TYPE \
-    XDG_CURRENT_DESKTOP SESSION_MANAGER
+    XDG_CURRENT_DESKTOP SESSION_MANAGER ATUIN_CONFIG_DIR ATUIN_DATA_DIR ATUIN_SESSION \
+    ATUIN_THEME_DIR NO_AT_BRIDGE
 # setsid gives the run a session of its own, whose id is the pid of the background job. Programs
 # of the run that outlive the scenario, such as the services that the buses started, stay in
 # that session, so the run ends by signalling the whole session, even when the run is

@@ -21,8 +21,21 @@ const TERMINAL: &str = "[terminal]";
 /// a log is usually the part that matters.
 #[must_use]
 pub fn render(root: &Node, max_bytes: usize) -> Rendered {
-    let mut writer = Writer::new(Markers::Write);
-    writer.node(root, Flow::Own);
+    render_with(root, max_bytes, Markers::Write)
+}
+
+/// Renders the content under `root` without Markdown markers for headings, list items, or
+/// options.
+///
+/// A text that is longer than `max_bytes` keeps its beginning and its end, as [`render`] does.
+#[must_use]
+pub fn render_plain(root: &Node, max_bytes: usize) -> Rendered {
+    render_with(root, max_bytes, Markers::Omit)
+}
+
+fn render_with(root: &Node, max_bytes: usize, markers: Markers) -> Rendered {
+    let mut writer = Writer::new(markers);
+    let _ = writer.node(root, Flow::Own);
     let mut text = writer.out;
     text.truncate(text.trim_end().len());
     let completeness = if text.len() > max_bytes {
@@ -42,16 +55,23 @@ pub fn render(root: &Node, max_bytes: usize) -> Rendered {
 /// This walks the tree without building any text.
 #[must_use]
 pub fn is_blank(root: &Node) -> bool {
+    is_blank_with(root, Markers::Write)
+}
+
+/// Whether `root` holds nothing that rendering with `markers` would write.
+fn is_blank_with(root: &Node, markers: Markers) -> bool {
     // The line that stands for a terminal shows where the terminal is.
     if root.role == Role::Terminal {
-        return root.visibility != Visibility::Showing;
+        return markers != Markers::Write || root.visibility != Visibility::Showing;
     }
     if !root.is_rendered() {
         return true;
     }
-    let own = root.text.as_deref().is_some_and(has_words)
-        || (uses_name(root.role) && has_words(&root.name));
-    !own && root.children.iter().all(is_blank)
+    // A row writes only its cells.
+    let own = root.role != Role::Row
+        && (root.text.as_deref().is_some_and(has_words)
+            || (uses_name(root.role) && has_words(&root.name)));
+    !own && root.children.iter().all(|child| is_blank_with(child, markers))
 }
 
 /// The first line of the text under `root`, cut to `max_chars` characters and an ellipsis.
@@ -64,7 +84,7 @@ pub fn first_line(root: &Node, max_chars: usize) -> String {
         until: Until::FirstBreak,
         ..Writer::new(Markers::Omit)
     };
-    writer.node(root, Flow::Own);
+    let _ = writer.node(root, Flow::Own);
     let mut line = writer.out;
     line.truncate(line.find('\n').unwrap_or(line.len()));
     line.truncate(line.trim_end().len());
@@ -90,10 +110,45 @@ enum Until {
     FirstBreak,
 }
 
+/// What the writer emitted most recently, for collapsing adjacent terminal placeholders without
+/// rescanning the output buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastWritten {
+    Nothing,
+    Text,
+    Terminal,
+}
+
+/// Whether a subtree carries visible content, and whether the subtree wrote anything new.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ContentPresence {
+    Blank,
+    /// The subtree carries content that collapsed into earlier output. For example, an adjacent
+    /// terminal placeholder collapses into the previous one.
+    Collapsed,
+    NonBlank,
+}
+
+/// A lossless rollback point for [`Writer`], preserving trailing spaces even if a later tentative
+/// block trims them while flushing a line break.
+#[derive(Clone, Copy)]
+struct Checkpoint {
+    len: usize,
+    trailing_spaces: usize,
+    prefix_end: usize,
+    last: LastWritten,
+    pending_break: bool,
+    done: bool,
+}
+
 struct Writer {
     out: String,
     /// Where the prefix of the current line ends, when the line holds nothing else yet.
     prefix_end: usize,
+    last: LastWritten,
+    /// Whether the next visible output must start on a new line. Kept deferred so empty blocks
+    /// never mutate bytes written before them.
+    pending_break: bool,
     markers: Markers,
     until: Until,
     /// Whether the writer reached the point where [`until`](Self::until) stops it.
@@ -122,6 +177,9 @@ enum Flow {
 enum Surroundings {
     /// A line of text, which an inline container continues.
     RunningText,
+    /// Already inside an inline-shaped container, so every descendant continues the line without
+    /// re-checking [`is_inline_shaped`].
+    InlineSubtree,
     Blocks,
 }
 
@@ -130,12 +188,10 @@ enum Surroundings {
 struct Opened {
     /// Whether the node is a block, which takes lines of its own.
     block: bool,
-    /// Where the node's marker starts.
-    start: usize,
-    /// The line start that the marker of the node around it marked.
-    outer_end: usize,
-    /// Where the node's content starts, after its marker.
-    content: usize,
+    /// Whether `open` emitted a Markdown prefix for this node.
+    has_prefix: bool,
+    /// Writer state immediately before the node opened.
+    before: Checkpoint,
 }
 
 impl Writer {
@@ -143,6 +199,8 @@ impl Writer {
         Self {
             out: String::new(),
             prefix_end: 0,
+            last: LastWritten::Nothing,
+            pending_break: false,
             markers,
             until: Until::End,
             done: false,
@@ -154,34 +212,61 @@ impl Writer {
     fn clear(&mut self) {
         self.out.clear();
         self.prefix_end = 0;
+        self.last = LastWritten::Nothing;
+        self.pending_break = false;
         self.done = false;
     }
 
-    fn node(&mut self, node: &Node, flow: Flow) {
+    fn checkpoint(&self) -> Checkpoint {
+        let trimmed = self.out.trim_end_matches(' ').len();
+        Checkpoint {
+            len: self.out.len(),
+            trailing_spaces: self.out.len() - trimmed,
+            prefix_end: self.prefix_end,
+            last: self.last,
+            pending_break: self.pending_break,
+            done: self.done,
+        }
+    }
+
+    fn restore(&mut self, cp: Checkpoint) {
+        let base = cp.len - cp.trailing_spaces;
+        self.out.truncate(base);
+        self.out.extend(std::iter::repeat_n(' ', cp.trailing_spaces));
+        self.prefix_end = cp.prefix_end;
+        self.last = cp.last;
+        self.pending_break = cp.pending_break;
+        self.done = cp.done;
+    }
+
+    fn node(&mut self, node: &Node, flow: Flow) -> ContentPresence {
         if self.done {
-            return;
+            return ContentPresence::Blank;
         }
         if node.role == Role::Terminal {
-            self.terminal(node);
-            return;
+            return self.terminal(node);
         }
         if !node.is_rendered() {
-            return;
+            return ContentPresence::Blank;
         }
         // Browsers expose inline formatting such as `<b>` or `<sup>` as a container. Inside
-        // running text, such a container continues the line.
-        let surroundings = if flow == Flow::Inline || holds_running_text(node.role) {
+        // running text, such a container continues the line, and every descendant of an
+        // inline-shaped container does too.
+        let surroundings = if flow == Flow::Inline {
+            Surroundings::InlineSubtree
+        } else if holds_running_text(node.role) {
             Surroundings::RunningText
         } else {
             Surroundings::Blocks
         };
         let opened = self.open(node, flow);
-        if node.role == Role::Row {
-            self.cells(&node.children);
+        let presence = if node.role == Role::Row {
+            self.cells(&node.children)
         } else {
-            self.content(node, &opened, surroundings);
-        }
-        self.close(opened);
+            self.content(node, &opened, surroundings)
+        };
+        self.close(opened, presence);
+        presence
     }
 
     /// Writes a line of its own that shows where the terminal `node` is. The line counts as
@@ -189,66 +274,75 @@ impl Writer {
     ///
     /// The parts of one terminal can stand side by side when a browser leaves the terminal
     /// element out of its tree, so a terminal right after another one doesn't add a line.
-    fn terminal(&mut self, node: &Node) {
+    fn terminal(&mut self, node: &Node) -> ContentPresence {
         if node.visibility != Visibility::Showing || self.markers != Markers::Write {
-            return;
+            return ContentPresence::Blank;
+        }
+        if self.last == LastWritten::Terminal {
+            return ContentPresence::Collapsed;
         }
         self.break_line();
-        if !self.out.trim_end().ends_with(TERMINAL) {
-            self.text(TERMINAL);
-            self.break_line();
-        }
+        self.text(TERMINAL);
+        self.break_line();
+        self.last = LastWritten::Terminal;
+        ContentPresence::NonBlank
     }
 
     /// Starts `node`: a block on a line of its own, and then the marker that starts the line of
     /// the node, if the node has one: the hashes of a heading, the dash of a list item, or the
     /// box of an option.
     fn open(&mut self, node: &Node, flow: Flow) -> Opened {
+        let before = self.checkpoint();
         let block = flow == Flow::Own && is_block(node.role);
         if block {
             self.break_line();
         }
-        let start = self.out.len();
-        let outer_end = self.prefix_end;
-        match node.role {
-            _ if self.markers == Markers::Omit => {}
-            Role::Heading => {
-                let level = usize::from(node.heading_level.unwrap_or(1).clamp(1, 6));
-                self.out.extend(std::iter::repeat_n('#', level));
-                self.out.push(' ');
+        let has_prefix = self.markers == Markers::Write
+            && (matches!(node.role, Role::Heading | Role::ListItem) || node.mark != Mark::None);
+        if has_prefix {
+            self.flush_break();
+            if !self.done {
+                match node.role {
+                    Role::Heading => {
+                        let level = usize::from(node.heading_level.unwrap_or(1).clamp(1, 6));
+                        self.out.extend(std::iter::repeat_n('#', level));
+                        self.out.push(' ');
+                    }
+                    Role::ListItem => self.out.push_str("- "),
+                    _ => {}
+                }
+                match node.mark {
+                    Mark::Checked => self.out.push_str("[x] "),
+                    Mark::Unchecked => self.out.push_str("[ ] "),
+                    Mark::None => {}
+                }
+                self.prefix_end = self.out.len();
             }
-            Role::ListItem => self.out.push_str("- "),
-            _ if node.mark == Mark::Checked => self.out.push_str("[x] "),
-            _ if node.mark == Mark::Unchecked => self.out.push_str("[ ] "),
-            _ => {}
-        }
-        if self.out.len() > start {
-            self.prefix_end = self.out.len();
         }
         Opened {
             block,
-            start,
-            outer_end,
-            content: self.out.len(),
+            has_prefix,
+            before,
         }
     }
 
     /// Ends a node that `open` started. A block or a prefix without content leaves nothing
     /// behind, and a block with content ends its line.
-    fn close(&mut self, opened: Opened) {
-        if self.out[opened.content..].trim().is_empty() {
-            if opened.block || opened.content > opened.start {
-                self.out.truncate(opened.start);
-                // The prefix is gone, and with it the line start that it marked.
-                self.prefix_end = opened.outer_end;
+    fn close(&mut self, opened: Opened, presence: ContentPresence) {
+        if presence != ContentPresence::NonBlank {
+            if opened.block || opened.has_prefix {
+                self.restore(opened.before);
             }
         } else if opened.block {
             self.break_line();
+            if self.until == Until::FirstBreak {
+                self.flush_break();
+            }
         }
     }
 
     /// Writes the cells of one row of a table on a line of their own, set apart by `|`.
-    fn cells(&mut self, cells: &[Node]) {
+    fn cells(&mut self, cells: &[Node]) -> ContentPresence {
         let mut buffers = self.rows.take().unwrap_or_else(|| {
             Box::new(RowBuffers {
                 cell: Self::new(self.markers),
@@ -258,9 +352,12 @@ impl Writer {
         let RowBuffers { cell: writer, line } = &mut *buffers;
         line.clear();
         let mut has_content = false;
-        // A hidden cell keeps its place in the row, and controls take none.
-        let readable = cells.iter().filter(|cell| cell.role.is_readable());
-        for (i, cell) in readable.enumerate() {
+        // A hidden cell keeps its place in the row, and unreadable controls take none.
+        let columns = cells.iter().filter(|cell| {
+            cell.role.is_readable()
+                || (cell.role == Role::Terminal && cell.visibility == Visibility::Showing)
+        });
+        for (i, cell) in columns.enumerate() {
             if i > 0 {
                 line.push_str(" | ");
             }
@@ -268,7 +365,7 @@ impl Writer {
                 continue;
             }
             writer.clear();
-            writer.node(cell, Flow::Own);
+            let _ = writer.node(cell, Flow::Own);
             let text = writer.out.trim_end();
             for (j, part) in text.lines().enumerate() {
                 if j > 0 {
@@ -284,51 +381,100 @@ impl Writer {
             self.break_line();
         }
         self.rows = Some(buffers);
+        if has_content {
+            ContentPresence::NonBlank
+        } else {
+            ContentPresence::Blank
+        }
     }
 
     /// Writes the text and the children of `node`, which `opened` started.
-    fn content(&mut self, node: &Node, opened: &Opened, surroundings: Surroundings) {
+    fn content(
+        &mut self,
+        node: &Node,
+        opened: &Opened,
+        surroundings: Surroundings,
+    ) -> ContentPresence {
         match node.text.as_deref() {
             // An element's own text shows in place of its children. A run of blanks between
-            // two inline elements is the space between them.
-            Some(text) if !text.trim().is_empty() || (!opened.block && !text.is_empty()) => {
+            // two inline elements is the space between them, provided the element has neither
+            // children nor a readable name of its own.
+            Some(text) if shows_own_text(node, text, opened) => {
+                let presence = if has_words(text) {
+                    ContentPresence::NonBlank
+                } else {
+                    ContentPresence::Blank
+                };
                 self.text(text);
+                presence
             }
             _ => {
-                // A name that toolkits build from an element's children repeats them, such
-                // as the cells of a GTK 4 list or the labels of GNOME Shell.
-                if uses_name(node.role) && node.children.iter().all(is_blank) {
-                    self.text(&node.name);
-                }
+                // Render children first in a single pass. A name that toolkits build from an
+                // element's children repeats them, so fall back to `node.name` only when every
+                // child was blank.
+                let before_children = self.checkpoint();
                 // Two links with nothing between them are separate items, such as the links
                 // of a navigation bar.
                 let mut after_link = false;
+                let mut presence = ContentPresence::Blank;
                 for child in &node.children {
+                    if self.done {
+                        if !is_blank_with(child, self.markers) {
+                            presence = ContentPresence::NonBlank;
+                            break;
+                        }
+                        continue;
+                    }
                     let link = child.role == Role::Link && child.visibility == Visibility::Showing;
                     if after_link && link && !self.at_line_start() {
                         self.out.push(' ');
                     }
-                    self.node(child, child_flow(child, surroundings));
+                    presence = presence.max(self.node(child, child_flow(child, surroundings)));
                     after_link = link;
                 }
+                if presence == ContentPresence::Blank
+                    && uses_name(node.role)
+                    && has_words(&node.name)
+                {
+                    self.restore(before_children);
+                    self.text(&node.name);
+                    presence = ContentPresence::NonBlank;
+                }
+                presence
             }
         }
     }
 
-    /// Whether the current line holds nothing except a Markdown prefix.
+    /// Whether the current line holds nothing except a Markdown prefix, or a line break is
+    /// already pending before the next visible output.
     fn at_line_start(&self) -> bool {
-        self.out.is_empty() || self.out.ends_with('\n') || self.out.len() == self.prefix_end
+        self.pending_break
+            || self.out.is_empty()
+            || self.out.ends_with('\n')
+            || self.out.len() == self.prefix_end
     }
 
+    /// Marks that the next visible output starts on a new line without mutating `self.out` yet.
     fn break_line(&mut self) {
-        if self.at_line_start() {
+        if !self.at_line_start() {
+            self.pending_break = true;
+        }
+    }
+
+    /// Commits a pending line break into `self.out`, trimming trailing spaces on the finished
+    /// line and stopping when [`Until::FirstBreak`] is active.
+    fn flush_break(&mut self) {
+        if !self.pending_break {
             return;
         }
+        self.pending_break = false;
         let trimmed = self.out.trim_end_matches(' ').len();
         self.out.truncate(trimmed);
         if !self.at_line_start() {
             self.out.push('\n');
-            self.done = self.until == Until::FirstBreak;
+            if self.until == Until::FirstBreak {
+                self.done = true;
+            }
         }
     }
 
@@ -336,21 +482,72 @@ impl Writer {
         if self.done {
             return;
         }
-        let written = self.out.len();
         let at_line_start = self.at_line_start();
-        if text.contains(is_icon) {
+        if !text.is_ascii() && text.contains(is_icon) {
             let mut chars = text.chars().filter(|&c| !is_icon(c)).peekable();
             if at_line_start {
                 while chars.next_if(|c| c.is_whitespace()).is_some() {}
             }
-            self.out.extend(chars);
-        } else if at_line_start {
-            self.out.push_str(text.trim_start());
+            if chars.peek().is_none() {
+                return;
+            }
+            self.flush_break();
+            if self.done {
+                return;
+            }
+            let written = self.out.len();
+            if self.until == Until::FirstBreak {
+                for c in chars {
+                    self.out.push(c);
+                    if c == '\n' {
+                        self.done = true;
+                        break;
+                    }
+                }
+            } else {
+                self.out.extend(chars);
+            }
+            if !self.out[written..].trim().is_empty() {
+                self.last = LastWritten::Text;
+            }
         } else {
-            self.out.push_str(text);
+            let text = if at_line_start {
+                text.trim_start()
+            } else {
+                text
+            };
+            if text.is_empty() {
+                return;
+            }
+            self.flush_break();
+            if self.done {
+                return;
+            }
+            let written = self.out.len();
+            if self.until == Until::FirstBreak
+                && let Some(line_end) = text.find('\n')
+            {
+                self.out.push_str(&text[..=line_end]);
+                self.done = true;
+            } else {
+                self.out.push_str(text);
+            }
+            if !self.out[written..].trim().is_empty() {
+                self.last = LastWritten::Text;
+            }
         }
-        self.done = self.until == Until::FirstBreak && self.out[written..].contains('\n');
     }
+}
+
+/// Whether `node` renders its own `text` in place of its name and children.
+fn shows_own_text(node: &Node, text: &str, opened: &Opened) -> bool {
+    if has_words(text) {
+        return true;
+    }
+    if opened.block || text.is_empty() || !node.children.is_empty() {
+        return false;
+    }
+    !(uses_name(node.role) && has_words(&node.name))
 }
 
 const fn is_block(role: Role) -> bool {
@@ -370,18 +567,18 @@ const fn holds_running_text(role: Role) -> bool {
 ///
 /// A container in running text continues the line when it holds nothing but text and links.
 fn child_flow(child: &Node, surroundings: Surroundings) -> Flow {
-    if surroundings == Surroundings::RunningText
-        && child.role == Role::Container
-        && is_inline_shaped(child)
-    {
-        Flow::Inline
-    } else {
-        Flow::Own
+    match surroundings {
+        Surroundings::InlineSubtree => Flow::Inline,
+        Surroundings::RunningText if child.role == Role::Container && is_inline_shaped(child) => {
+            Flow::Inline
+        }
+        Surroundings::RunningText | Surroundings::Blocks => Flow::Own,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use rstest::rstest;
 
     use super::*;
@@ -423,6 +620,10 @@ mod tests {
             named(Role::Label, "status: red"),
         ]);
         assert_eq!(rendered(&root), "## Build failed\none error\n- first\nstatus: red");
+        assert_eq!(
+            render_plain(&root, usize::MAX).text,
+            "Build failed\none error\nfirst\nstatus: red"
+        );
     }
 
     #[rstest]
@@ -439,10 +640,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::text("first point", "- first point")]
-    #[case::nothing("", "")]
-    fn list_items_get_a_marker(#[case] text: &str, #[case] expected: &str) {
-        assert_eq!(rendered(&node(Role::ListItem, text, vec![])), expected);
+    #[case::text("first point", Mark::None, "- first point")]
+    #[case::checked("done", Mark::Checked, "- [x] done")]
+    #[case::unchecked("todo", Mark::Unchecked, "- [ ] todo")]
+    #[case::nothing("", Mark::None, "")]
+    #[case::checked_nothing("", Mark::Checked, "")]
+    fn list_items_get_a_marker(#[case] text: &str, #[case] mark: Mark, #[case] expected: &str) {
+        let mut item = node(Role::ListItem, text, vec![]);
+        item.mark = mark;
+        assert_eq!(rendered(&item), expected);
     }
 
     #[rstest]
@@ -493,6 +699,180 @@ mod tests {
             node(Role::Label, "report.rs", vec![]),
         ]);
         assert_eq!(rendered(&root), "src\nreport.rs");
+    }
+
+    #[rstest]
+    #[case::label_falls_back_to_name(
+        Node {
+            role: Role::Label,
+            name: "Settings".to_owned(),
+            text: Some("\u{eaf0}".to_owned()),
+            ..Node::default()
+        },
+        "Settings"
+    )]
+    #[case::link_falls_back_to_name(
+        Node {
+            role: Role::Link,
+            name: "Home".to_owned(),
+            text: Some("\u{eaf0}".to_owned()),
+            ..Node::default()
+        },
+        "Home"
+    )]
+    #[case::container_falls_back_to_children(
+        Node {
+            role: Role::Container,
+            text: Some("\u{eaf0}".to_owned()),
+            children: vec![node(Role::Label, "Explorer", vec![])],
+            ..Node::default()
+        },
+        "Explorer"
+    )]
+    fn icon_only_text_does_not_hide_name_or_children(#[case] root: Node, #[case] expected: &str) {
+        assert_eq!(rendered(&root), expected);
+        assert_eq!(is_blank(&root), expected.is_empty());
+    }
+
+    #[rstest]
+    #[case::blank_newline_child_in_link(
+        node(Role::Paragraph, "", vec![
+            node(Role::InlineText, "Hello ", vec![]),
+            Node {
+                role: Role::Link,
+                name: "World".to_owned(),
+                children: vec![node(Role::InlineText, "\n", vec![])],
+                ..Node::default()
+            },
+        ]),
+        "Hello World"
+    )]
+    #[case::empty_block_child_in_link(
+        node(Role::Paragraph, "", vec![
+            node(Role::InlineText, "hello ", vec![]),
+            Node {
+                role: Role::Link,
+                name: "Docs".to_owned(),
+                children: vec![node(Role::Paragraph, "", vec![])],
+                ..Node::default()
+            },
+        ]),
+        "hello Docs"
+    )]
+    #[case::empty_list_item_child_in_link(
+        node(Role::Paragraph, "", vec![
+            node(Role::InlineText, "hello ", vec![]),
+            Node {
+                role: Role::Link,
+                name: "Docs".to_owned(),
+                children: vec![node(Role::ListItem, "", vec![])],
+                ..Node::default()
+            },
+        ]),
+        "hello Docs"
+    )]
+    fn blank_children_rollback_preserves_prior_spaces_and_first_line(
+        #[case] root: Node,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(rendered(&root), expected);
+        assert_eq!(render_plain(&root, usize::MAX).text, expected);
+        assert_eq!(first_line(&root, 100), expected);
+    }
+
+    #[rstest]
+    #[case::trailing_spaces_before_short_block(
+        node(Role::Paragraph, "", vec![
+            node(Role::InlineText, "hello    ", vec![]),
+            node(Role::Paragraph, "x", vec![]),
+        ]),
+        "hello\nx",
+        "hello"
+    )]
+    #[case::trailing_spaces_before_single_char_block(
+        node(Role::Paragraph, "", vec![
+            node(Role::InlineText, "hello  ", vec![]),
+            node(Role::Paragraph, "a", vec![]),
+        ]),
+        "hello\na",
+        "hello"
+    )]
+    #[case::trailing_spaces_before_multibyte_block(
+        node(Role::Paragraph, "", vec![
+            node(Role::InlineText, "hello  ", vec![]),
+            node(Role::Paragraph, "é", vec![]),
+        ]),
+        "hello\né",
+        "hello"
+    )]
+    #[case::block_between_inline_runs(
+        node(Role::Paragraph, "", vec![
+            node(Role::InlineText, "hello", vec![]),
+            node(Role::Paragraph, "world", vec![]),
+            node(Role::InlineText, "oops", vec![]),
+        ]),
+        "hello\nworld\noops",
+        "hello"
+    )]
+    #[case::link_with_newline_then_text(
+        node(Role::Paragraph, "", vec![
+            node(Role::InlineText, "Hello ", vec![]),
+            Node {
+                role: Role::Link,
+                name: "World".to_owned(),
+                children: vec![
+                    node(Role::InlineText, "\n", vec![]),
+                    node(Role::InlineText, "Real", vec![]),
+                ],
+                ..Node::default()
+            },
+        ]),
+        "Hello \nReal",
+        "Hello"
+    )]
+    #[case::inline_container_holding_space(
+        node(Role::Paragraph, "", vec![
+            node(Role::InlineText, "a", vec![]),
+            node(Role::Container, "", vec![node(Role::InlineText, " ", vec![])]),
+            node(Role::InlineText, "b", vec![]),
+        ]),
+        "a b",
+        "a b"
+    )]
+    fn trailing_spaces_and_breaks_agree_between_plain_and_first_line(
+        #[case] root: Node,
+        #[case] expected_plain: &str,
+        #[case] expected_first: &str,
+    ) {
+        assert_eq!(render_plain(&root, usize::MAX).text, expected_plain);
+        assert_eq!(first_line(&root, 100), expected_first);
+    }
+
+    #[rstest]
+    #[case::list_items(
+        node(Role::Document, "", vec![
+            node(Role::ListItem, "", vec![node(Role::Terminal, "", vec![])]),
+            node(Role::ListItem, "", vec![node(Role::Terminal, "", vec![])]),
+        ]),
+        "- [terminal]"
+    )]
+    #[case::named_link_after_terminal(
+        node(Role::Document, "", vec![
+            node(Role::Terminal, "", vec![]),
+            Node {
+                role: Role::Link,
+                name: "secret-cmd".to_owned(),
+                children: vec![node(Role::Terminal, "", vec![])],
+                ..Node::default()
+            },
+        ]),
+        "[terminal]"
+    )]
+    fn collapsed_adjacent_terminals_leave_no_prefix_or_fallback_name(
+        #[case] root: Node,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(rendered(&root), expected);
     }
 
     #[rstest]
@@ -564,6 +944,7 @@ mod tests {
 
     #[rstest]
     #[case::first_line("Authentication Required\nNeeded to run true", "Authentication Required")]
+    #[case::leading_newline("\nAuthentication Required\nDetails", "Authentication Required")]
     #[case::long(&"x".repeat(120), &format!("{}…", "x".repeat(100)))]
     #[case::a_hash_of_its_own("#4711 failed", "#4711 failed")]
     fn first_line_takes_the_text_up_to_the_first_break(#[case] text: &str, #[case] expected: &str) {
@@ -591,7 +972,10 @@ mod tests {
         vec![node(Role::Paragraph, "first", vec![]), node(Role::Paragraph, "second", vec![])],
         "first\n"
     )]
-    #[case::inside_a_text(vec![node(Role::Paragraph, "first\nsecond", vec![]), node(Role::Paragraph, "third", vec![])], "first\nsecond\n")]
+    #[case::inside_a_text(
+        vec![node(Role::Paragraph, "first\nsecond", vec![]), node(Role::Paragraph, "third", vec![])],
+        "first\n"
+    )]
     #[case::after_a_row(
         vec![node(Role::Row, "", vec![node(Role::Cell, "a", vec![]), node(Role::Cell, "b\nc", vec![])]), node(Role::Paragraph, "third", vec![])],
         "a | b c\n"
@@ -601,7 +985,7 @@ mod tests {
             until: Until::FirstBreak,
             ..Writer::new(Markers::Omit)
         };
-        writer.node(&node(Role::Container, "", children), Flow::Own);
+        let _ = writer.node(&node(Role::Container, "", children), Flow::Own);
         assert_eq!(writer.out, out);
     }
 
@@ -636,5 +1020,86 @@ mod tests {
             completeness,
         };
         assert_eq!(render(&root, max_bytes), expected);
+    }
+
+    fn arb_role() -> impl Strategy<Value = Role> {
+        prop_oneof![
+            Just(Role::Window),
+            Just(Role::Document),
+            Just(Role::Heading),
+            Just(Role::Paragraph),
+            Just(Role::ListItem),
+            Just(Role::Row),
+            Just(Role::ColumnHeader),
+            Just(Role::Cell),
+            Just(Role::Label),
+            Just(Role::InlineText),
+            Just(Role::Link),
+            Just(Role::Editable),
+            Just(Role::Secret),
+            Just(Role::Terminal),
+            Just(Role::Controls),
+            Just(Role::Container),
+        ]
+    }
+
+    fn arb_text() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just(String::new()),
+            Just(" ".to_owned()),
+            Just("\n".to_owned()),
+            Just("a  ".to_owned()),
+            Just("é".to_owned()),
+            Just("  \n\t ".to_owned()),
+            Just("\u{eaf0}".to_owned()),
+            Just("\u{eaf0} ".to_owned()),
+            Just("\u{eaf0} word".to_owned()),
+            "[a-z \n\u{eaf0}]{0,12}",
+        ]
+    }
+
+    fn arb_leaf() -> impl Strategy<Value = Node> {
+        (
+            arb_role(),
+            prop_oneof![Just(Visibility::Showing), Just(Visibility::Hidden)],
+            arb_text(),
+            prop::option::of(arb_text()),
+            prop::option::of(1u8..=6),
+            prop_oneof![Just(Mark::None), Just(Mark::Checked), Just(Mark::Unchecked)],
+        )
+            .prop_map(|(role, visibility, name, text, heading_level, mark)| Node {
+                role,
+                visibility,
+                name,
+                text,
+                heading_level,
+                mark,
+                ..Node::default()
+            })
+    }
+
+    fn arb_tree() -> impl Strategy<Value = Node> {
+        arb_leaf().prop_recursive(4, 32, 4, |inner| {
+            (arb_leaf(), prop::collection::vec(inner, 0..4))
+                .prop_map(|(node, children)| Node { children, ..node })
+        })
+    }
+
+    proptest! {
+        #[rstest]
+        fn is_blank_agrees_with_render(root in arb_tree()) {
+            prop_assert_eq!(is_blank(&root), render(&root, usize::MAX).text.is_empty());
+        }
+
+        #[rstest]
+        fn first_line_agrees_with_render_plain(root in arb_tree(), max_chars in 0usize..32) {
+            let plain = render_plain(&root, usize::MAX).text;
+            let first = plain.lines().next().unwrap_or("").trim_end();
+            let expected = match first.char_indices().nth(max_chars) {
+                Some((cut, _)) => format!("{}…", &first[..cut]),
+                None => first.to_owned(),
+            };
+            prop_assert_eq!(first_line(&root, max_chars), expected);
+        }
     }
 }

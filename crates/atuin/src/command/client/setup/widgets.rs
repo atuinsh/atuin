@@ -1,5 +1,7 @@
 //! The pieces that the pages of `atuin setup` draw with.
 
+use std::borrow::Cow;
+
 use atuin_common::string::wrap;
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -7,8 +9,29 @@ use ratatui::text::{Line, Span};
 pub(super) const ACCENT: Color = Color::LightGreen;
 pub(super) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+/// Spaces sliced for paragraph indentation without allocating per line.
+const SPACES: &str = "                                ";
+
+/// Whether the cursor is on a widget or part of a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Focus {
+    Focused,
+    Unfocused,
+}
+
+impl Focus {
+    /// Focused when `cursor` is on `item`.
+    pub(super) fn at<T: PartialEq + Copy>(cursor: T, item: T) -> Self {
+        if cursor == item {
+            Self::Focused
+        } else {
+            Self::Unfocused
+        }
+    }
+}
+
 /// "atuin setup", then `after` on the same line.
-pub(super) fn title(after: Vec<Span<'static>>) -> Vec<Line<'static>> {
+pub(super) fn title<'a>(after: impl IntoIterator<Item = Span<'a>>) -> Vec<Line<'a>> {
     let mut title = vec![Span::raw("  "), "atuin".fg(ACCENT).bold(), " setup".bold()];
     title.extend(after);
     vec![Line::default(), Line::from(title), Line::default()]
@@ -22,43 +45,47 @@ pub(super) enum Fold {
 }
 
 /// What's left of a row's checkbox: the margin and room for a list's arrow.
-pub(super) fn lead(at: bool, fold: Option<Fold>) -> [Span<'static>; 3] {
-    let [arrow, gap] = fold_arrow(at, fold);
+pub(super) fn lead(focus: Focus, fold: Option<Fold>) -> [Span<'static>; 3] {
+    let [arrow, gap] = fold_arrow(focus, fold);
     [Span::raw("    "), arrow, gap]
 }
 
-/// A list's arrow, or room for one, and the gap after it. When the cursor is `at` the arrow, the
-/// arrow is underlined to indicate that Enter acts on it.
-pub(super) fn fold_arrow(at: bool, fold: Option<Fold>) -> [Span<'static>; 2] {
+/// A list's arrow, or room for one, and the gap after it.
+///
+/// When `focus` is [`Focus::Focused`], the arrow is underlined to indicate that Enter acts on it.
+pub(super) fn fold_arrow(focus: Focus, fold: Option<Fold>) -> [Span<'static>; 2] {
     let arrow = match fold {
         Some(Fold::Open) => "▾",
         Some(Fold::Closed) => "▸",
         None => return [Span::raw(" "), Span::raw(" ")],
     };
-    target(at, Span::raw(arrow))
+    target(focus, Span::raw(arrow))
 }
 
-/// What Enter acts on, underlined when the cursor is `at` the item, and the gap after it.
-pub(super) fn target(at: bool, mark: Span<'static>) -> [Span<'static>; 2] {
-    let mark = if at {
-        mark.underlined()
-    } else {
-        mark
+/// What Enter acts on, underlined when `focus` is [`Focus::Focused`], and the gap after it.
+pub(super) fn target(focus: Focus, mark: Span<'_>) -> [Span<'_>; 2] {
+    let mark = match focus {
+        Focus::Focused => mark.underlined(),
+        Focus::Unfocused => mark,
     };
     [mark, Span::raw(" ")]
 }
 
 /// The button at the bottom of a screen, that does what it says.
-pub(super) fn button(at: bool, label: &'static str) -> Line<'static> {
-    let text = Span::raw(format!(" {label} "));
-    let text = if at {
-        text.fg(Color::Black).bg(ACCENT).bold()
-    } else {
-        text.fg(ACCENT)
+pub(super) fn button(focus: Focus, label: &'static str) -> Line<'static> {
+    let style = match focus {
+        Focus::Focused => Style::new().fg(Color::Black).bg(ACCENT).bold(),
+        Focus::Unfocused => Style::new().fg(ACCENT),
     };
-    let mut spans = lead(at, None).to_vec();
-    spans.push(text);
-    Line::from(spans)
+    let [margin, arrow, gap] = lead(focus, None);
+    Line::from(vec![
+        margin,
+        arrow,
+        gap,
+        Span::styled(" ", style),
+        Span::styled(label, style),
+        Span::styled(" ", style),
+    ])
 }
 
 /// The widest that wrapped text gets, so that the text fits in an 80-column terminal at the
@@ -69,29 +96,33 @@ pub(super) const WRAP_COLUMNS: usize = 62;
 /// `style`.
 ///
 /// The lines leave the screen's last column free for a scrollbar.
-pub(super) fn paragraph(text: &str, indent: usize, width: u16, style: Style) -> Vec<Line<'static>> {
+pub(super) fn paragraph(
+    text: &str,
+    indent: usize,
+    width: u16,
+    style: Style,
+) -> impl Iterator<Item = Line<'_>> {
+    debug_assert!(indent <= SPACES.len(), "paragraph indent {indent} exceeds SPACES buffer");
     let columns = usize::from(width).saturating_sub(indent + 1).clamp(1, WRAP_COLUMNS);
-    let indent = " ".repeat(indent);
-    wrap(text, columns)
-        .map(|line| {
-            Line::from(vec![Span::raw(indent.clone()), Span::styled(line.to_owned(), style)])
-        })
-        .collect()
+    let pad = &SPACES[..indent.min(SPACES.len())];
+    wrap(text, columns).map(move |line| Line::from(vec![Span::raw(pad), Span::styled(line, style)]))
 }
 
-pub(super) fn dim(text: impl Into<String>) -> Span<'static> {
-    Span::raw(text.into()).dim()
+pub(super) fn dim<'a>(text: impl Into<Cow<'a, str>>) -> Span<'a> {
+    Span::raw(text).dim()
 }
 
 /// "enter toggle · ↑↓ move", the keys bold.
 pub(super) fn hints(keys: &[(&'static str, &'static str)]) -> Line<'static> {
-    let mut spans = vec![Span::raw("  ")];
-    for (i, (key, what)) in keys.iter().enumerate() {
+    let mut spans = Vec::with_capacity(1 + keys.len() * 4);
+    spans.push(Span::raw("  "));
+    for (i, &(key, what)) in keys.iter().enumerate() {
         if i > 0 {
             spans.push(dim("   "));
         }
-        spans.push(Span::raw(*key).bold());
-        spans.push(dim(format!(" {what}")));
+        spans.push(Span::raw(key).bold());
+        spans.push(dim(" "));
+        spans.push(dim(what));
     }
     Line::from(spans)
 }

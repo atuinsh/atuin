@@ -1,7 +1,7 @@
 //! Reads the windows in the background: every window once when capture starts, and each one
 //! again when it changes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::hash::Hash;
 use std::time::{Duration, SystemTime};
 
@@ -42,6 +42,13 @@ impl Behind {
     }
 }
 
+/// A burst of background changes waiting to be read, with its precomputed due time.
+#[derive(Debug, Clone, Copy)]
+struct PendingChange {
+    burst: Burst,
+    due: Instant,
+}
+
 /// The progress of the sweep of every window.
 enum Sweep<W> {
     /// The sweep waits for the applications that are still joining.
@@ -64,9 +71,9 @@ pub struct BackgroundWindows<B: Backend> {
     /// Handles of closed windows are never reported as gone, so the windows are forgotten now
     /// and then to bound the memory.
     behind: ForgetfulMap<B::Window, Behind>,
-    /// The changes that wait to be read, by window. Each change leaves the map when capture
-    /// reads its window, so the map holds only the windows that capture schedules.
-    changes: HashMap<B::Window, Burst>,
+    /// The changes that wait to be read, by window. Bounded so a flood of transient window
+    /// handles can't grow memory without limit.
+    changes: ForgetfulMap<B::Window, PendingChange>,
     sweep: Sweep<B::Window>,
 }
 
@@ -75,7 +82,7 @@ impl<B: Backend> BackgroundWindows<B> {
         Self {
             reads,
             behind: ForgetfulMap::new(MAX_KNOWN_WINDOWS),
-            changes: HashMap::new(),
+            changes: ForgetfulMap::new(MAX_KNOWN_WINDOWS),
             sweep: Sweep::Done,
         }
     }
@@ -95,6 +102,12 @@ impl<B: Backend> BackgroundWindows<B> {
 
     pub fn stop_sweep(&mut self) {
         self.sweep = Sweep::Done;
+    }
+
+    /// Stops the sweep and drops pending background reads when capture pauses on a locked screen.
+    pub fn clear_pending(&mut self) {
+        self.sweep = Sweep::Done;
+        self.changes.clear();
     }
 
     /// When the sweep next lists or reads a window.
@@ -124,44 +137,41 @@ impl<B: Backend> BackgroundWindows<B> {
             return;
         }
         let now = Instant::now();
-        if let Some(burst) = self.changes.get_mut(&window) {
-            *burst = burst.with_change(now);
+        let rests_until = self.behind.get(&window).map(|behind| behind.rests_until);
+        if let Some(pending) = self.changes.get_mut(&window) {
+            pending.burst = pending.burst.with_change(now);
+            let settled = pending.burst.settled(&ctx.config.timing);
+            pending.due = rests_until.map_or(settled, |until| settled.max(until));
             return;
         }
-        if !self.behind.contains_key(&window) && !ctx.allows_app(&ctx.backend.app_of(&window)).await
-        {
+        if rests_until.is_none() && !ctx.allows_app(&ctx.backend.app_of(&window)).await {
             return;
         }
-        self.changes.insert(window, Burst::new(now, trigger));
+        let burst = Burst::new(now, trigger);
+        let settled = burst.settled(&ctx.config.timing);
+        let due = rests_until.map_or(settled, |until| settled.max(until));
+        self.changes.insert(window, PendingChange { burst, due });
     }
 
     /// When the changes of a window are due to be read first.
-    pub fn next_due(&self, timing: &Timing) -> Option<Instant> {
-        self.changes.iter().map(|(window, burst)| self.due(window, burst, timing)).min()
+    pub fn next_due(&self) -> Option<Instant> {
+        self.changes.iter().map(|(_, pending)| pending.due).min()
     }
 
     /// Reads the background window whose changes are due first.
     pub async fn read_changed(&mut self, ctx: &mut Context<B>, current: Option<&B::Window>) {
-        let timing = &ctx.config.timing;
         let Some(window) = self
             .changes
             .iter()
-            .min_by_key(|&(window, burst)| self.due(window, burst, timing))
+            .min_by_key(|(_, pending)| pending.due)
             .map(|(window, _)| window.clone())
         else {
             return;
         };
-        let Some(burst) = self.changes.remove(&window) else {
+        let Some(pending) = self.changes.remove(&window) else {
             return;
         };
-        self.read(ctx, window, burst.trigger(), current).await;
-    }
-
-    /// When the changes of `burst` in `window` are due to be read, once they have settled and
-    /// the window has rested.
-    fn due(&self, window: &B::Window, burst: &Burst, timing: &Timing) -> Instant {
-        let settled = burst.settled(timing);
-        self.behind.get(window).map_or(settled, |behind| settled.max(behind.rests_until))
+        self.read(ctx, window, pending.burst.trigger(), current).await;
     }
 
     /// Lists the windows to sweep, or reads the next one of them.
@@ -226,16 +236,26 @@ impl<B: Backend> BackgroundWindows<B> {
         let reading = match read.value {
             Ok(reading) => reading,
             Err(error) => {
-                self.retry_after_failure(window, trigger, rest, &error);
+                self.retry_after_failure(window, trigger, rest, &ctx.config.timing, &error);
                 return read.elapsed;
             }
         };
         let now = Instant::now();
-        let behind = self.behind.get_or_insert_with(window.clone(), || Behind::new(None));
-        behind.rests_until = now + rest;
+        let rests_until = now + rest;
+        let behind = self.behind.get_or_insert_with_cloned(&window, || Behind::new(None));
+        behind.rests_until = rests_until;
+        if let Some(pending) = self.changes.get_mut(&window) {
+            pending.due = pending.due.max(rests_until);
+        }
         if behind.slow.after(reading.stats.completeness) == Retry::Again {
             debug!(?app, "the read ran out of time, and the window is read again");
-            retry(&mut self.changes, window.clone(), Burst::new(now, Trigger::Retried));
+            schedule_retry_ref(
+                &mut self.changes,
+                &window,
+                Burst::new(now, Trigger::Retried),
+                rests_until,
+                &ctx.config.timing,
+            );
         }
         if !ctx.config.captures(reading.kind) || is_blank(&reading.root) {
             return read.elapsed;
@@ -274,14 +294,22 @@ impl<B: Backend> BackgroundWindows<B> {
         window: B::Window,
         trigger: Trigger,
         rest: Duration,
+        timing: &Timing,
         error: &Error,
     ) {
-        let behind = self.behind.get_or_insert_with(window.clone(), || Behind::new(None));
+        let now = Instant::now();
+        let rests_until = now + rest;
+        let behind = self.behind.get_or_insert_with_cloned(&window, || Behind::new(None));
+        behind.rests_until = rests_until;
         if behind.slow.try_again_or_start_over() == Retry::Again {
             debug!(%error, "reading a background window failed, and the window is read again");
-            let now = Instant::now();
-            behind.rests_until = now + rest;
-            retry(&mut self.changes, window, Burst::new(now, trigger));
+            if let Some(pending) = self.changes.get_mut(&window) {
+                pending.due = pending.due.max(rests_until);
+            } else {
+                let burst = Burst::new(now, trigger);
+                let due = burst.settled(timing).max(rests_until);
+                self.changes.insert(window, PendingChange { burst, due });
+            }
         } else {
             debug!(%error, "reading a background window failed");
             self.changes.remove(&window);
@@ -293,8 +321,18 @@ impl<B: Backend> BackgroundWindows<B> {
 ///
 /// A change that arrived during the read keeps its trigger and its time. The time of the retry
 /// would only postpone that change's read, because nothing changed at that time.
-fn retry<W: Eq + Hash>(changes: &mut HashMap<W, Burst>, window: W, retry: Burst) {
-    changes.entry(window).or_insert(retry);
+fn schedule_retry_ref<W: Clone + Eq + Hash>(
+    changes: &mut ForgetfulMap<W, PendingChange>,
+    window: &W,
+    burst: Burst,
+    rests_until: Instant,
+    timing: &Timing,
+) {
+    let pending = changes.get_or_insert_with_cloned(window, || PendingChange {
+        burst,
+        due: burst.settled(timing).max(rests_until),
+    });
+    pending.due = pending.due.max(rests_until);
 }
 
 /// Every window of every allowed application, with the background tabs of each after it.

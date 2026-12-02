@@ -157,18 +157,40 @@ pub fn name(pid: Pid) -> Option<OsString> {
     Some(system.process(pid)?.name().to_owned())
 }
 
-/// Get the path of the executable that a process runs.
+/// Get the path of the executable that a process is running.
 ///
-/// On Linux, the path of an executable that was deleted or replaced after the process started ends
-/// with ` (deleted)`.
+/// On Linux, the ` (deleted)` suffix that `/proc/<pid>/exe` appends for a deleted or replaced
+/// executable is stripped.
 #[must_use]
 pub fn exe(pid: Pid) -> Option<PathBuf> {
     let pid = u32::try_from(pid.as_raw_pid()).ok()?;
 
     if cfg!(target_os = "linux") {
-        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(strip_deleted_suffix)
     } else {
         exe_generic(pid)
+    }
+}
+
+/// Get the path of the executable that the parent of this process is running.
+#[must_use]
+pub fn parent_exe() -> Option<PathBuf> {
+    process::getppid().and_then(exe)
+}
+
+/// Strips the ` (deleted)` suffix that Linux's `/proc/<pid>/exe` appends when the executable was
+/// removed or replaced after the process started.
+fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+    const SUFFIX: &[u8] = b" (deleted)";
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.ends_with(SUFFIX) {
+        let mut bytes = path.into_os_string().into_vec();
+        bytes.truncate(bytes.len() - SUFFIX.len());
+        PathBuf::from(OsString::from_vec(bytes))
+    } else {
+        path
     }
 }
 
@@ -258,8 +280,8 @@ mod tests {
 
     #[rstest]
     fn the_generic_lookup_reads_the_working_directory_too() {
-        // Linux takes the /proc route, so without this the portable route would go untested
-        // until it reached a platform that has no choice but to use it.
+        // Linux takes the /proc route, so without this test the portable route would go untested
+        // until it reached a platform that must use it.
         let dir = tempfile::tempdir().unwrap();
         let expected = AbsPathBuf::canonicalize(dir.path()).unwrap();
         let (mut child, _) = sleeper(dir.path());
@@ -337,5 +359,27 @@ mod tests {
     #[case::minus_one_if_wrapped(u32::MAX, None)]
     fn test_pid_from_u32(#[case] pid: u32, #[case] expected: Option<i32>) {
         assert_eq!(pid_from_u32(pid).map(Pid::as_raw_pid), expected);
+    }
+
+    #[rstest]
+    #[case::plain(b"/usr/bin/atuin", b"/usr/bin/atuin")]
+    #[case::deleted(b"/usr/bin/atuin (deleted)", b"/usr/bin/atuin")]
+    #[case::non_utf8_deleted(b"/opt/\xff/atuin (deleted)", b"/opt/\xff/atuin")]
+    #[case::deleted_in_middle(b"/tmp/dir (deleted)/atuin", b"/tmp/dir (deleted)/atuin")]
+    fn strip_deleted_suffix_removes_only_the_proc_suffix(
+        #[case] input: &[u8],
+        #[case] expected: &[u8],
+    ) {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(input));
+        let expected = PathBuf::from(std::ffi::OsStr::from_bytes(expected));
+        assert_eq!(strip_deleted_suffix(path), expected);
+    }
+
+    #[rstest]
+    fn parent_exe_finds_the_parent_executable() {
+        let parent = parent_exe().expect("the test runner process has an executable");
+        assert!(!parent.as_os_str().is_empty());
     }
 }

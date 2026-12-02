@@ -28,22 +28,22 @@ Options such as check boxes are rendered with their state, and spin buttons
 with their value. In a settings dialog those are the content.
 
 A window gets a stored segment only after it stays active long enough to be
-snapshotted. Browsers show the URL as the title while a page loads, and this
-rule keeps those titles out of storage. A retitle to another document, or a new
-URL, starts a new segment. A title that only gains or loses a marker for
+snapshotted. Browsers show the URL as the title while a page is loading, and
+this rule keeps those titles out of storage. A retitle to another document, or
+a new URL, starts a new segment. A title that only gains or loses a marker for
 unsaved changes, such as TextEdit's "— Edited", keeps its segment. An edit that
-waits to be read is snapshotted before capture follows another window, and when
-the daemon pauses capture. On a pause, that read gets a budget of 500 ms, and
-capture gives it up after a second, because the daemon gives a stopping helper
-only a couple of seconds. A new configuration and a shutdown drop the edit,
-because the daemon sends them when the user excludes an application or turns
-capture off, and a read after that would store what the user no longer wants
-captured. Dialogs, notifications, and background reads are the exception to the
-rule: each is stored as soon as it is read.
+is waiting to be read is snapshotted before capture follows another window, and
+when the daemon pauses capture. On a pause, that read gets a budget of 500 ms,
+and capture gives it up after a second, because the daemon gives a stopping
+helper only a couple of seconds. A new configuration and a shutdown drop the
+edit, because the daemon sends them when the user excludes an application or
+turns capture off, and a read after that would store what the user no longer
+wants captured. Dialogs, notifications, and background reads are the exception
+to the rule: each is stored as soon as it is read.
 
-A file-backed editor is stored as a pointer to its file. Atuin can read the
-file when the content is needed, which avoids depending on each editor's
-accessibility mode.
+On macOS, a window's `AXDocument` attribute populates the segment's `url`
+alongside the captured tree when the attribute holds a visitable URL. For
+example, an editor can report the open file as a `file://` URL.
 
 ## Dialogs
 
@@ -99,7 +99,7 @@ a new window for the next one when the user dismisses the first. A page's alert
 is a dialog group inside the window in Safari and Firefox, which only a move of
 the focus announces. The watcher finds it from `AXFocusedUIElementChanged`
 through the enclosing dialog group. In Chrome, the alert is a window of its own
-that holds only the alert, which `quirks::holds_page_alert` recognizes.
+that holds only the alert, which `quirks::page_alert_in` recognizes.
 
 A dialog that is already open when capture starts is not recorded as a dialog
 on either platform. The sweep at the start reads it as a background window, and
@@ -369,8 +369,8 @@ Both backends follow the same rules:
   A hand-over to a popup waits 200 ms.
 - **Skip controls and secrets.** Menus, toolbars, buttons, password fields, and
   terminal widgets are not read. This also keeps the browser address bar out of
-  snapshots. On Linux, a menu that a button opened is read while it shows, with
-  its options and their check marks. Chromium's own windows, such as the
+  snapshots. On Linux, a menu that a button opened is read when it is showing,
+  with its options and their check marks. Chromium's own windows, such as the
   address bar's suggestions, are skipped.
 - **Bound every read.** Each call has a timeout of a second, and each read has
   an element limit and a time budget. A hung application must not block capture

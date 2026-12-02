@@ -2,6 +2,7 @@
 
 /// Whether a person can visit `url`, as opposed to a page that the browser draws itself, such
 /// as `about:newtab`.
+#[must_use]
 pub fn is_visitable(url: &str) -> bool {
     ["http://", "https://", "file://"].iter().any(|scheme| url.starts_with(scheme))
 }

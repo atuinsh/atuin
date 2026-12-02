@@ -8,13 +8,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use atuin_client::settings::{DesktopCapture, Settings};
+use atuin_daemon::Signing;
 use atuin_daemon::grpc::desktop_capture::pb::{State, StatusReply};
 use atuin_daemon::grpc::versioning::BUILD_STR;
-use atuin_daemon::{DesktopCaptureClient, Signing};
+use atuin_daemon::service::ActiveService;
 use serde::Serialize;
 
-use super::conflict::Conflict;
-use super::setup::{HelperAccess, Logins, helper_access_at, installed_helper};
+use super::conflict::{Conflict, OtherDaemon, PathCheck};
+use super::helper::{HelperAccess, InstalledHelper, helper_access_at, installed_helper};
+use super::setup::Logins;
 
 /// How long the report waits for the daemon's answer.
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(3);
@@ -86,25 +88,23 @@ struct HelperReport {
     path: PathBuf,
     exists: bool,
     /// Whether the helper has the Accessibility permission, on macOS.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
     permission: Option<Permission>,
-    /// Why the check of the permission failed, when [`Self::permission`] is
-    /// [`Permission::Unknown`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    permission_error: Option<String>,
     /// Whether the certificate that signs the helper exists, on macOS.
     #[serde(skip_serializing_if = "Option::is_none")]
     certificate: Option<bool>,
 }
 
 /// Whether the helper has the Accessibility permission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "permission", rename_all = "snake_case")]
 enum Permission {
     Granted,
     Denied,
     /// The check failed.
-    Unknown,
+    Unknown {
+        permission_error: String,
+    },
 }
 
 /// Describes desktop capture, or returns `None` on a platform where capture doesn't run.
@@ -120,13 +120,68 @@ pub async fn report(settings: &Settings) -> Option<Report<'_>> {
         });
         values.collect()
     });
+    let (
+        DaemonProbe {
+            report: daemon,
+            other: other_daemon,
+        },
+        path_atuin,
+        helper,
+    ) = tokio::join!(probe_daemon(settings), PathCheck::run(), HelperReport::find(settings));
     Some(Report {
         config: &settings.desktop_capture,
         build: BUILD_STR,
-        daemon: DaemonReport::ask(settings).await,
-        conflict: Conflict::find(settings).await,
-        helper: HelperReport::find(settings).await,
+        daemon,
+        conflict: Conflict::from_parts(other_daemon, path_atuin),
+        helper,
         session_variables,
+    })
+}
+
+/// What probing the running daemon produced.
+struct DaemonProbe {
+    report: DaemonReport,
+    other: Option<OtherDaemon>,
+}
+
+/// Probes the running daemon once under [`DAEMON_TIMEOUT`], returning its capture status and any
+/// version mismatch against this build.
+async fn probe_daemon(settings: &Settings) -> DaemonProbe {
+    let probe = async {
+        match ActiveService::find(settings).await {
+            Ok(Some(service)) => match service.ensure_our_build() {
+                Ok(()) => {
+                    let report = match service.desktop_capture_client().status().await {
+                        Ok(reply) => DaemonReport::from_reply(reply),
+                        Err(error) => DaemonReport::unreachable(format!("{error:#}")),
+                    };
+                    DaemonProbe {
+                        report,
+                        other: None,
+                    }
+                }
+                Err(mismatch) => {
+                    let report = DaemonReport::unreachable(format!("{mismatch:#}"));
+                    let other = OtherDaemon::from_mismatch(settings, mismatch);
+                    DaemonProbe { report, other }
+                }
+            },
+            Ok(None) => DaemonProbe {
+                report: DaemonReport::unreachable("no daemon is running".to_owned()),
+                other: None,
+            },
+            Err(error) => DaemonProbe {
+                report: DaemonReport::unreachable(format!("{error:#}")),
+                other: None,
+            },
+        }
+    };
+    tokio::time::timeout(DAEMON_TIMEOUT, probe).await.unwrap_or_else(|_| DaemonProbe {
+        report: DaemonReport::unreachable(format!(
+            "the daemon didn't answer within {} seconds",
+            DAEMON_TIMEOUT.as_secs()
+        )),
+        other: None,
     })
 }
 
@@ -142,22 +197,6 @@ impl Report<'_> {
 }
 
 impl DaemonReport {
-    /// Asks the daemon for the state of capture, without starting a daemon.
-    async fn ask(settings: &Settings) -> Self {
-        let status = async {
-            let mut client = DesktopCaptureClient::from_settings(settings).await?;
-            eyre::Ok(client.status().await?)
-        };
-        match tokio::time::timeout(DAEMON_TIMEOUT, status).await {
-            Ok(Ok(reply)) => Self::from_reply(reply),
-            Ok(Err(error)) => Self::unreachable(format!("{error:#}")),
-            Err(_) => Self::unreachable(format!(
-                "the daemon didn't answer within {} seconds",
-                DAEMON_TIMEOUT.as_secs()
-            )),
-        }
-    }
-
     fn from_reply(reply: StatusReply) -> Self {
         Self {
             state: reply.state().into(),
@@ -178,25 +217,23 @@ impl DaemonReport {
 impl HelperReport {
     async fn find(settings: &Settings) -> Self {
         let signing = Signing::for_platform();
-        let path = installed_helper(settings, signing.as_ref()).await;
+        let InstalledHelper { path, certificate } =
+            installed_helper(settings, signing.as_ref()).await;
         let exists = tokio::fs::try_exists(&path).await.unwrap_or(false);
-        let (permission, permission_error) = match &signing {
-            Some(_) if exists => match helper_access_at(&path).await {
-                Ok(HelperAccess::Granted) => (Some(Permission::Granted), None),
-                Ok(HelperAccess::Denied) => (Some(Permission::Denied), None),
-                Err(error) => (Some(Permission::Unknown), Some(format!("{error:#}"))),
-            },
-            _ => (None, None),
-        };
-        let certificate = match &signing {
-            Some(signing) => Some(signing.has_certificate().await),
-            None => None,
+        let permission = match &signing {
+            Some(_) if exists => Some(match helper_access_at(&path).await {
+                Ok(HelperAccess::Granted) => Permission::Granted,
+                Ok(HelperAccess::Denied) => Permission::Denied,
+                Err(error) => Permission::Unknown {
+                    permission_error: format!("{error:#}"),
+                },
+            }),
+            _ => None,
         };
         Self {
             path,
             exists,
             permission,
-            permission_error,
             certificate,
         }
     }
@@ -235,23 +272,23 @@ mod tests {
 
     /// `permission` is a string in every case, and a failed check adds its error beside it.
     #[rstest]
-    #[case::granted(Some(Permission::Granted), None, json!({"permission": "granted"}))]
+    #[case::granted(Some(Permission::Granted), json!({"permission": "granted"}))]
+    #[case::denied(Some(Permission::Denied), json!({"permission": "denied"}))]
     #[case::unknown(
-        Some(Permission::Unknown),
-        Some("no answer"),
+        Some(Permission::Unknown {
+            permission_error: "no answer".to_owned(),
+        }),
         json!({"permission": "unknown", "permission_error": "no answer"})
     )]
-    #[case::linux(None, None, json!({}))]
+    #[case::linux(None, json!({}))]
     fn the_permission_is_a_string(
         #[case] permission: Option<Permission>,
-        #[case] error: Option<&str>,
         #[case] mut expected: serde_json::Value,
     ) {
         let report = HelperReport {
             path: PathBuf::from("/helper"),
             exists: true,
             permission,
-            permission_error: error.map(str::to_owned),
             certificate: None,
         };
 

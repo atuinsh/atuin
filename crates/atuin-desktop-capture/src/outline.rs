@@ -60,7 +60,12 @@ impl fmt::Display for OutlineEntry {
             None => Ok(()),
             Some(Skip::Hidden) => f.write_str("  [skipped: not showing]"),
             Some(Skip::OutOfView) => f.write_str("  [skipped: out of view]"),
-            Some(Skip::Unreadable) => f.write_str("  [skipped: controls]"),
+            Some(Skip::Unreadable) => match self.role {
+                Role::Secret => f.write_str("  [skipped: secret]"),
+                Role::Terminal => f.write_str("  [skipped: terminal]"),
+                Role::Controls => f.write_str("  [skipped: controls]"),
+                _ => f.write_str("  [skipped: unreadable]"),
+            },
             Some(Skip::UnknownRole) => f.write_str("  [skipped: unknown role]"),
         }
     }
@@ -117,5 +122,23 @@ mod tests {
             "frame Window @10,20 300x200 children=2\n tool bar Controls text=0 children=0  \
              [skipped: controls]\n(stopped after 2 elements)\n"
         );
+    }
+
+    #[rstest]
+    #[case::secret(Role::Secret, "  [skipped: secret]")]
+    #[case::terminal(Role::Terminal, "  [skipped: terminal]")]
+    #[case::controls(Role::Controls, "  [skipped: controls]")]
+    #[case::other(Role::Cell, "  [skipped: unreadable]")]
+    fn skipped_unreadable_entries_name_their_kind(#[case] role: Role, #[case] suffix: &str) {
+        let entry = OutlineEntry {
+            depth: 0,
+            native_role: "item".to_owned(),
+            role,
+            characters: None,
+            frame: None,
+            children: 0,
+            skipped: Some(Skip::Unreadable),
+        };
+        assert!(entry.to_string().ends_with(suffix), "{entry}");
     }
 }

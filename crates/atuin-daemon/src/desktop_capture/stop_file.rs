@@ -117,11 +117,16 @@ mod tests {
         let file = StopFile::in_dir(dir.path().join("desktop-capture"));
         assert_eq!(file.requested().await, Requested::Running);
 
-        file.create().await.expect("create");
-        assert_eq!(file.requested().await, Requested::Stopped);
+        for _ in 0..2 {
+            file.set(Requested::Stopped).await.expect("stop");
+            assert_eq!(file.requested().await, Requested::Stopped);
+            file.set(Requested::Stopped).await.expect("stop idempotently");
+            assert_eq!(file.requested().await, Requested::Stopped);
 
-        file.remove().await.expect("remove");
-        assert_eq!(file.requested().await, Requested::Running);
-        file.remove().await.expect("remove a missing file");
+            file.set(Requested::Running).await.expect("start");
+            assert_eq!(file.requested().await, Requested::Running);
+            file.set(Requested::Running).await.expect("start idempotently");
+            assert_eq!(file.requested().await, Requested::Running);
+        }
     }
 }

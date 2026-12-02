@@ -25,18 +25,20 @@ platform.
 - A rewrite needs as much free disk space as the store takes, and the rewrite
   fails without that space.
 - A rewrite copies the whole store, and reads and writes of the store wait
-  while it runs. A release build rewrites a store of 10,000 dialogs in about
-  0.2 seconds, and a store of 70 MB in about 0.3 seconds, so a store of several
-  gigabytes takes several seconds. The scrub of the index merges the whole
+  until the rewrite finishes. A release build rewrites a store of 10,000
+  dialogs in about 0.2 seconds, and a store of 70 MB in about 0.3 seconds, so a
+  store of several gigabytes takes several seconds. The scrub of the index merges the whole
   index. A release build scrubs an index of 15,000 contents, 27 MB on disk, in
   about 0.2 seconds.
 
 ## Private windows
 
 - On Linux, dialogs of a private browser window are untested, and capture may
-  record them. Capture reads a dialog on its own, but the marks of a private
-  window are on the window. On macOS, a sheet or a dialog takes the privacy of
-  its window, as [Private browser
+  record a top-level dialog that sits outside the browser's main window,
+  because the marks of a private window are on the main window. On macOS, a
+  sheet or an in-window dialog takes the privacy of its window. A standalone
+  browser dialog without an identified owner counts as private whenever that
+  browser has an open private standard window, as [Private browser
   windows](architecture/privacy.md#private-browser-windows) describes.
 - A notification names only its application, so a notification from a private
   window is captured like any other.
@@ -49,12 +51,13 @@ platform.
   any toolbar can't be read, because the check takes it for a window whose
   toolbar is still to come. A window-modal dialog that hides the toolbars, such
   as the onboarding of a new Firefox profile on macOS, has the same effect
-  while it shows. On macOS, an application that `NSRunningApplication` doesn't
-  know can't be read either, because the check can't tell whether it is a
-  browser.
-- Chromium-based browsers in a Flatpak sandbox are untested. If capture can't
-  read their translations, it knows their private windows only by their English
-  titles.
+  while the dialog is showing. On macOS, an application that
+  `NSRunningApplication` doesn't know can't be read either, because the check
+  can't tell whether it is a browser.
+- Chromium-based browsers in a Flatpak sandbox are untested in live sandboxes.
+  Capture looks up the browser process in the same Flatpak instance to read its
+  language packs, and falls back to English private-window titles if those
+  translations can't be read.
 
 ## Linux
 
@@ -140,8 +143,10 @@ platform.
   screen. Such a window is read once it changes.
 - Chrome reports heading levels and the state of a page's check boxes only to a
   client that sets `AXEnhancedUserInterface`, which capture leaves off.
-- Numbers exposes the cells of a sheet only while `AXEnhancedUserInterface` is
-  set, so capture sets it on Numbers alone. Pages and Keynote were not checked.
+- Numbers exposes the cells of a sheet only when `AXEnhancedUserInterface` is
+  set, so capture sets that attribute on Numbers alone. In Numbers, stripping
+  header-cell suffixes and reference tabs through `quirks::cell_title`
+  recognizes English labels only. Pages and Keynote were not checked.
 
 ## Every platform
 
@@ -155,13 +160,14 @@ platform.
   xterm.js's classes.
 - The tab of a terminal panel stays readable. Its name can be a task's name or
   the running command.
-- VS Code exposes the text of its editor only with
-  `"editor.accessibilitySupport": "on"`, followed by a restart, because it
-  doesn't detect a screen reader on Linux or macOS. Without the setting,
-  capture reads VS Code's panels and tabs and none of the code. With the
-  setting, an editor exposes about 500 lines around the cursor. On macOS, the
-  first visit to a VS Code that has just launched doesn't store any editor text
-  without the setting.
+- On Linux, VS Code exposes the text of its editor only with
+  `"editor.accessibilitySupport": "on"`, followed by a restart, because VS Code
+  doesn't detect an accessibility client there. Without that setting on Linux,
+  capture reads VS Code's panels and tabs and none of the code. On macOS, the
+  default `"auto"` works because capture sets `AXManualAccessibility` and asks
+  again after 4 seconds through `quirks::WAKE_AGAIN`. Setting `"on"` on macOS
+  avoids that startup delay. On both platforms, an accessible editor exposes
+  about 500 lines around the cursor.
 - Firefox's PDF viewer exposes the text only of the pages that it has rendered,
   and it runs each page's lines together. Chromium's viewer exposes the whole
   document, one line per line.

@@ -39,9 +39,11 @@ pub(super) struct Asks {
     /// Whether `--no-desktop-capture` removes what setup wrote for desktop capture. The flag
     /// removes it even when capture is already off.
     pub(super) removes_desktop_capture: bool,
-    /// Whether desktop capture is off, and turning it on needs this user at the Mac's screen,
-    /// where the user isn't. Only the user at the screen can grant the Accessibility
-    /// permission, and only that user's daemon starts again at each login.
+    /// Whether desktop capture is off and turning it on requires running setup at the console
+    /// screen.
+    ///
+    /// On platforms that tie capture permissions to a graphical console login, only the user at
+    /// the screen can grant the permission and start a daemon that runs again at each login.
     pub(super) away_from_screen: bool,
 }
 
@@ -215,6 +217,25 @@ impl Flag for UploadThreads {
 
     fn flag(&self) -> String {
         format!("--upload-threads {}", self.0.as_str())
+    }
+}
+
+/// Whether `desktop_capture.apps` already lists at least one application.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ListedApps {
+    /// The config already lists at least one application.
+    Populated,
+    /// The config does not list specific applications.
+    #[default]
+    Empty,
+}
+
+impl ListedApps {
+    pub(super) fn found(config: &atuin_client::settings::DesktopCapture) -> Self {
+        match config.selection() {
+            AppSelection::Only(_) => Self::Populated,
+            AppSelection::All | AppSelection::None => Self::Empty,
+        }
     }
 }
 
@@ -421,7 +442,7 @@ const SYNCING: Needs = Needs {
 };
 
 const AT_SCREEN: Needs = Needs {
-    what: "you to run setup at this Mac's screen",
+    what: "you to run setup at this computer's screen",
     flags: "log in there, then run `atuin setup` in a terminal there",
 };
 
@@ -436,8 +457,16 @@ const CONNECTED_AGENT: Needs = Needs {
 };
 
 const SOMETHING_TO_SEARCH: Needs = Needs {
-    what: "history or threads to search",
-    flags: "`--shell-history`, `--agent-history` or `--threads`",
+    what: if DESKTOP_CAPTURE {
+        "history, threads, or desktop capture to search"
+    } else {
+        "history or threads to search"
+    },
+    flags: if DESKTOP_CAPTURE {
+        "`--shell-history`, `--agent-history`, `--threads`, or `--desktop-capture`"
+    } else {
+        "`--shell-history`, `--agent-history` or `--threads`"
+    },
 };
 
 const HUB_ON: Needs = Needs {
@@ -556,7 +585,8 @@ impl Choice<Plan> for Mcp {
 
     fn allowed(plan: &Plan) -> Result<(), Needs> {
         needs(!plan.agents.0.is_empty(), CONNECTED_AGENT)?;
-        let captures = plan.shell.0 || plan.agent_history.0 || plan.threads.0;
+        let captures =
+            plan.shell.0 || plan.agent_history.0 || plan.threads.0 || plan.desktop_capture.0;
         needs(captures || plan.asks.searchable, SOMETHING_TO_SEARCH)
     }
 }
@@ -745,6 +775,17 @@ impl Plan {
     /// would stop one going in the background, and its upload takes in only what's imported.
     pub(super) fn waits_for_imports(&self) -> bool {
         matches!(self.hub(), Some(Hub::On { .. }))
+    }
+
+    /// Whether the plan enables at least one feature or sync target.
+    pub(super) const fn has_any_enabled(&self) -> bool {
+        self.shell.0
+            || self.output.0
+            || self.desktop_capture.0
+            || self.threads.0
+            || self.agent_history.0
+            || self.mcp.0
+            || !matches!(self.sync, Sync::Off(_))
     }
 }
 

@@ -33,6 +33,7 @@ use std::ops::Range;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use itertools::Either;
 use regex::{Regex, RegexSet};
 
 #[cfg(test)]
@@ -638,14 +639,27 @@ fn is_multiline_opener(value: &str) -> bool {
 /// Redaction ran past its deadline (see [`Redactor::redact_within`]).
 struct TooSlow;
 
-/// A single pass over `s`, replacing every credential `redactor`'s patterns can locate with
-/// [`REDACTED`]; [`TooSlow`] once `deadline` passes, checked between patterns.
+/// A single pass over `s`, replacing every credential that `redactor`'s patterns can locate with
+/// [`REDACTED`]; returns [`TooSlow`] once `deadline` passes.
 fn redact_once<'a>(
     s: &'a str,
     redactor: &Redactor,
     deadline: Option<Instant>,
 ) -> Result<Cow<'a, str>, TooSlow> {
-    let late = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    // Reading the clock before every pattern costs more than most patterns on short lines, so
+    // the clock is read before every `DEADLINE_STRIDE`th pattern, starting with the first.
+    const DEADLINE_STRIDE: usize = 16;
+
+    let mut patterns_run = 0_usize;
+    let mut check_deadline = || {
+        let due = patterns_run.is_multiple_of(DEADLINE_STRIDE);
+        patterns_run += 1;
+        if due && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            Err(TooSlow)
+        } else {
+            Ok(())
+        }
+    };
     let mut spans: Vec<Range<usize>> = Vec::new();
     let tables: &[Table] = if redactor.builtin == BuiltinSecrets::On {
         &*REDACTION
@@ -653,14 +667,12 @@ fn redact_once<'a>(
         &[]
     };
     for table in tables {
-        let candidates: Vec<usize> = match &table.set {
-            Some(set) => set.matches(s).into_iter().collect(),
-            None => (0..table.regexes.len()).collect(),
+        let candidates = match &table.set {
+            Some(set) => Either::Left(set.matches(s).into_iter()),
+            None => Either::Right(0..table.regexes.len()),
         };
         for i in candidates {
-            if late() {
-                return Err(TooSlow);
-            }
+            check_deadline()?;
             // A YAML or shell block opener (`|`, `<<EOF`) is where a value starts, not the
             // value.
             spans.extend(table.spans(i, s).filter(|span| !is_multiline_opener(&s[span.clone()])));
@@ -668,9 +680,7 @@ fn redact_once<'a>(
     }
     // The user's own: the `secret` group where one names it, else the whole match.
     for regex in &redactor.extra {
-        if late() {
-            return Err(TooSlow);
-        }
+        check_deadline()?;
         spans.extend(
             regex.captures_iter(s).filter_map(|caps| {
                 caps.name(SECRET_GROUP).or_else(|| caps.get(0)).map(|m| m.range())
@@ -709,7 +719,7 @@ fn redact_once<'a>(
 /// Returns [`Cow::Borrowed`] if and only if nothing was replaced, so
 /// `matches!(redact(s), Cow::Owned(_))` is an exact test for "something was taken out". Note that
 /// this is a stronger condition than [`contains_secret`]: everything replaced was recognised, but
-/// a pattern can also match text that holds no value to remove, and the structural patterns
+/// a pattern can also match text that doesn't hold a value to remove, and the structural patterns
 /// replace what [`contains_secret`] doesn't recognise.
 ///
 /// Best-effort; in particular it cannot see through SGR escape sequences.
@@ -907,7 +917,7 @@ mod tests {
 
     /// The expressions `should_save` matched before this module existed, verbatim from
     /// `atuin-client/src/secrets.rs` at 7baae5c23. FROZEN. A pattern edit that makes
-    /// `contains_secret` disagree with this set changes which commands atuin drops from history,
+    /// `contains_secret` disagree with this set changes which commands Atuin drops from history,
     /// and needs its own review — it is not a redaction tweak.
     const OLD_PATTERNS: &[&str] = &[
         "A[KS]IA[0-9A-Z]{16}",
@@ -1163,7 +1173,7 @@ mod tests {
     }
 
     /// Borrowed means "nothing was taken out". Note this is weaker than [`contains_secret`] being
-    /// false: a pattern can match text that holds no value to remove.
+    /// false: a pattern can match text that doesn't hold a value to remove.
     #[rstest]
     #[case::ordinary_command("ls -la /tmp")]
     #[case::empty("")]
@@ -1541,8 +1551,8 @@ mod tests {
         assert!(matches!(redact(input), Cow::Owned(_)), "{input:?} should be redacted");
     }
 
-    /// A HashiCorp token has no format to recognise, so a command is kept out of history by where
-    /// the token sits, and only when a literal sits there: a reference holds no token.
+    /// A HashiCorp token lacks a format to recognise, so a command is kept out of history by where
+    /// the token sits, and only when a literal sits there: a reference doesn't hold a token.
     #[rstest]
     #[case::prefixed("CONSUL_HTTP_TOKEN=00000000-0000-0000-0000-000000000000 consul members", true)]
     #[case::spaced_out("$env:VAULT_TOKEN = \"s.Kq3vX9ZbT2mLwR8yNc4pHd7J\"", true)]
@@ -1710,6 +1720,26 @@ mod tests {
     fn redaction_past_its_budget_gives_up() {
         let line = "atuin login ".repeat(87_381);
         assert!(Redactor::default().redact_within(&line, std::time::Duration::ZERO).is_none());
+        assert!(
+            Redactor::default().redact_within("short text", std::time::Duration::ZERO).is_none()
+        );
+
+        let extra_only = Redactor::new(
+            vec![regex::Regex::new(r"ACME-[0-9]{6}").unwrap()],
+            super::BuiltinSecrets::Off,
+        );
+        assert!(extra_only.redact_within("ACME-123456", std::time::Duration::ZERO).is_none());
+        assert_eq!(
+            extra_only.redact_within("id ACME-123456", std::time::Duration::from_secs(5)),
+            Some(Cow::Owned("id ****".to_owned()))
+        );
+
+        let inactive = Redactor::new(Vec::new(), super::BuiltinSecrets::Off);
+        assert_eq!(
+            inactive.redact_within("anything", std::time::Duration::ZERO),
+            Some(Cow::Borrowed("anything"))
+        );
+
         let clean = "nothing to see";
         assert_eq!(
             Redactor::default().redact_within(clean, std::time::Duration::from_secs(5)),

@@ -1,84 +1,122 @@
-//! `atuin_desktop_search`: full-text search over captured window text.
+//! `atuin_desktop_search`: full-text search over captured windows, dialogs, and notifications.
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 use atuin_client::settings::{Settings, TimeRange, TimeRangeError};
 use atuin_common::range::Clamped;
 use atuin_common::string::{NonBlankString, OneLine};
 use atuin_common::time::UnixMillisDisplay;
-use atuin_daemon::grpc::desktop_capture::pb::{SearchHit, SearchRequest};
-use atuin_daemon::{DesktopCaptureClient, MAX_SNIPPET_CHARS};
+use atuin_daemon::grpc::desktop_capture::SNIPPET_CHARS;
+use atuin_daemon::grpc::desktop_capture::pb::{SearchHit, SegmentKind};
+use atuin_daemon::{DesktopCaptureClient, SearchQuery};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::{Kind, failed, rendered, tool_range, wire_kinds};
-use crate::tools::ToolOutcome;
+use super::{Kind, RpcError, rendered_with_capacity, segment_kinds, tool_range};
+
+/// Rough output size per search hit, used to pre-size the response buffer.
+const BYTES_PER_HIT: usize = 256;
 
 // Doc comments on the fields are the descriptions that the model reads in the tool schema; the
 // struct deliberately has none, as it would become the schema's top-level description.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct AtuinDesktopSearchToolCall {
+pub(super) struct AtuinDesktopSearchToolCall {
     /// What to look for. Every word must appear in the text, application, or title of a captured
-    /// window, ignoring case.
+    /// segment, ignoring case. Windows, dialogs, notifications, and background segments are all
+    /// searched.
     ///
-    /// Use two or three distinctive words that the window would hold. For example, "migration
-    /// deadline". Background windows are searched too.
-    pub query: NonBlankString,
-    /// Maximum number of windows to return, best match first. Each window appears once, with
-    /// its best snapshot.
+    /// Use two or three distinctive words that the segment would hold. For example, "migration
+    /// deadline".
+    query: NonBlankString,
+    /// Maximum number of segments to return, best match first. Each segment appears once, with
+    /// its best matching snapshot.
     #[serde(default)]
-    pub limit: Clamped<u32, 1, 100, 20>,
-    /// Only the windows that were still open at this time or later. Defaults to the oldest
-    /// capture.
+    limit: Clamped<u32, 1, 100, 20>,
+    /// Only the segments that ended at this time or later, or are still open. Defaults to the
+    /// oldest capture.
     ///
     /// The time is an RFC 3339 time, a duration back from now, or a day. For example, '2h',
     /// '1d 12h', 'today', 'yesterday', or '3 days ago'.
     #[serde(default)]
-    pub from: Option<String>,
-    /// Only the windows that opened at this time or earlier, in the same forms as from. A day,
+    from: Option<String>,
+    /// Only the segments that started at this time or earlier, in the same forms as from. A day,
     /// such as 'yesterday', reaches to the end of that day. Defaults to now.
     #[serde(default)]
-    pub to: Option<String>,
+    to: Option<String>,
     /// Only the segments of this application, as atuin_desktop_activity names it, ignoring case.
     #[serde(default)]
-    pub app: Option<String>,
+    app: Option<String>,
     /// Only the segments of these kinds. Defaults to every kind.
     #[serde(default)]
-    pub kinds: Vec<Kind>,
+    kinds: Vec<Kind>,
+}
+
+/// Validated parameters for an `atuin_desktop_search` daemon call.
+pub(super) struct PreparedSearch {
+    query: String,
+    limit: Option<NonZeroU32>,
+    app: Option<String>,
+    kinds: Vec<SegmentKind>,
+    from_ms: i64,
+    to_ms: Option<i64>,
 }
 
 impl AtuinDesktopSearchToolCall {
-    pub(crate) async fn execute(
+    /// Validates the time range and builds the daemon query parameters before any RPC runs.
+    pub(super) fn prepare(
         self,
-        mut client: DesktopCaptureClient,
+        tz: &TimeZone,
         settings: &Settings,
-    ) -> ToolOutcome {
-        let tz = settings.timezone.time_zone();
+    ) -> Result<PreparedSearch, String> {
         let now = Timestamp::now().to_zoned_datetime(tz.clone());
         let range = self.range(&now, settings).map_err(|e| format!("Invalid arguments: {e}"))?;
-        let reply = client
-            .search(SearchRequest {
-                query: self.query.into_inner(),
-                limit: self.limit.get(),
-                app: self.app,
-                kinds: wire_kinds(self.kinds),
-                from_ms: range.start_ms(),
-                to_ms: range.wire_to_ms(),
-            })
-            .await
-            .map_err(failed("Searching desktop capture"))?;
-        Ok(rendered(Hits {
-            hits: &reply.hits,
-            tz: &tz,
-        }))
+        Ok(PreparedSearch {
+            query: self.query.into_inner(),
+            limit: NonZeroU32::new(self.limit.get()),
+            app: self.app,
+            kinds: segment_kinds(self.kinds),
+            from_ms: range.start_ms(),
+            to_ms: range.to_ms(),
+        })
     }
 
     fn range(&self, now: &ZonedDateTime, settings: &Settings) -> Result<TimeRange, TimeRangeError> {
         let from = self.from.as_deref();
         tool_range(from, self.to.as_deref(), Timestamp::UNIX_EPOCH, now, settings)
+    }
+}
+
+impl PreparedSearch {
+    /// Runs the search. The query copies the arguments because a call that fails over a dropped
+    /// connection runs again over a new one.
+    pub(super) async fn execute(
+        &self,
+        mut client: DesktopCaptureClient,
+        tz: &TimeZone,
+    ) -> Result<String, RpcError> {
+        let query = SearchQuery {
+            query: self.query.clone(),
+            limit: self.limit,
+            app: self.app.clone(),
+            kinds: self.kinds.clone(),
+            from_ms: self.from_ms,
+            to_ms: self.to_ms,
+        };
+        let reply = client.search(query).await.map_err(|source| RpcError::Daemon {
+            action: "Searching desktop capture",
+            source,
+        })?;
+        Ok(rendered_with_capacity(
+            reply.hits.len().saturating_mul(BYTES_PER_HIT).saturating_add(128),
+            Hits {
+                hits: &reply.hits,
+                tz,
+            },
+        ))
     }
 }
 
@@ -98,7 +136,7 @@ impl fmt::Display for Hits<'_> {
             let at = UnixMillisDisplay::ymd_hm(hit.at_ms, self.tz);
             let snippet = OneLine {
                 text: &hit.snippet,
-                max_chars: MAX_SNIPPET_CHARS,
+                max_chars: SNIPPET_CHARS,
             };
             writeln!(
                 f,
@@ -152,11 +190,11 @@ mod tests {
 
     /// An absent `from` reaches back to the oldest capture, and an absent `to` is now.
     #[rstest]
-    #[case::open(None, None, Ok(Bounds { from_ms: 0, to_ms: 0 }))]
+    #[case::open(None, None, Ok(Bounds { from_ms: 0, to_ms: None }))]
     #[case::closed(
         Some("2026-11-14T09:30:00Z"),
         Some("2026-11-14T10:30:00Z"),
-        Ok(Bounds { from_ms: 1_794_648_600_000, to_ms: 1_794_652_200_000 })
+        Ok(Bounds { from_ms: 1_794_648_600_000, to_ms: Some(1_794_652_200_000) })
     )]
     #[case::backwards(Some("1h"), Some("2h"), Err(()))]
     #[case::bad_time(None, Some("soon"), Err(()))]
@@ -176,7 +214,7 @@ mod tests {
         let now = Timestamp::now().to_zoned_datetime(TimeZone::UTC);
         let range = call.range(&now, &Settings::utc()).map(|range| Bounds {
             from_ms: range.start_ms(),
-            to_ms: range.wire_to_ms(),
+            to_ms: range.to_ms(),
         });
         assert_eq!(range.map_err(|_| ()), expected);
     }
@@ -184,7 +222,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     struct Bounds {
         from_ms: i64,
-        to_ms: i64,
+        to_ms: Option<i64>,
     }
 
     #[rstest]

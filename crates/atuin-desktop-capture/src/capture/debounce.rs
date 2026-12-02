@@ -40,27 +40,32 @@ impl Debounce {
     }
 
     pub fn poke(&mut self, now: Instant, trigger: Trigger) {
+        let burst = match self.pending {
+            Some(p) if !rests(p.burst.trigger()) || rests(trigger) => p.burst.with_change(now),
+            _ => Burst::new(now, trigger),
+        };
         let edited = trigger == Trigger::Edited || self.pending.is_some_and(|p| p.edited);
-        let burst =
-            self.pending.map_or_else(|| Burst::new(now, trigger), |p| p.burst.with_change(now));
         let mut due = burst.settled(&self.timing);
         if rests(burst.trigger())
             && let Some(last) = self.last_snapshot
+            && let Some(earliest) = last.checked_add(self.interval)
         {
-            due = due.max(last + self.interval);
+            due = due.max(earliest);
         }
         self.pending = Some(Pending { burst, due, edited });
     }
 
     /// When the next snapshot is due: at the pending trigger, or else at the next poll.
     pub fn due(&self) -> Option<Instant> {
-        self.pending.map(|p| p.due).or_else(|| Some(self.last_snapshot? + self.poll?))
+        self.pending.map(|p| p.due).or_else(|| self.last_snapshot?.checked_add(self.poll?))
     }
 
     pub fn take(&mut self, now: Instant) -> Option<Trigger> {
         let trigger = match self.pending.take() {
             Some(pending) => pending.burst.trigger(),
-            None if now >= self.last_snapshot? + self.poll? => Trigger::Polled,
+            None if self.last_snapshot?.checked_add(self.poll?).is_some_and(|due| now >= due) => {
+                Trigger::Polled
+            }
             None => return None,
         };
         self.last_snapshot = Some(now);
@@ -83,10 +88,15 @@ impl Debounce {
         }
         self.poll = match change {
             Change::Changed => self.timing.poll_interval,
-            Change::Unchanged => {
-                self.poll.map(|poll| (poll * 2).min(self.timing.max_poll_interval))
-            }
+            Change::Unchanged => self
+                .poll
+                .map(|poll| poll.saturating_mul(2).min(self.timing.max_poll_interval.max(poll))),
         };
+    }
+
+    /// Resets the poll interval back to its initial configured value.
+    pub const fn reset_poll(&mut self) {
+        self.poll = self.timing.poll_interval;
     }
 
     /// Reschedules the snapshot that `take` just handed out, because the window of the snapshot
@@ -233,6 +243,8 @@ mod tests {
     #[case::alone(&[Trigger::Edited], true)]
     #[case::after_a_rearrangement(&[Trigger::Restructured, Trigger::Edited], true)]
     #[case::before_a_rearrangement(&[Trigger::Edited, Trigger::Restructured], true)]
+    #[case::before_a_title_change(&[Trigger::Edited, Trigger::TitleChanged], true)]
+    #[case::before_a_navigation(&[Trigger::Edited, Trigger::Loaded], true)]
     #[case::none(&[Trigger::Restructured, Trigger::Loaded], false)]
     fn an_edit_anywhere_in_the_burst_waits_to_be_read(
         timing: Timing,
@@ -258,5 +270,62 @@ mod tests {
 
         debounce.retry(start + 400 * MS);
         assert_eq!(debounce.due(), Some(start + 1900 * MS));
+    }
+
+    #[rstest]
+    #[case::title_changed(Trigger::TitleChanged)]
+    #[case::loaded(Trigger::Loaded)]
+    fn non_resting_trigger_replaces_pending_resting_trigger(
+        timing: Timing,
+        #[case] trigger: Trigger,
+    ) {
+        let start = Instant::now();
+        let mut debounce = Debounce::new(timing);
+        debounce.poke(start, Trigger::Activated);
+        debounce.take(start + 400 * MS);
+
+        // An edit rests until `last_snapshot + min_interval` (10_400 ms).
+        debounce.poke(start + 1000 * MS, Trigger::Edited);
+        assert_eq!(debounce.due(), Some(start + 10_400 * MS));
+
+        // A navigation or title change replaces the resting edit and settles quickly.
+        debounce.poke(start + 1500 * MS, trigger);
+        assert_eq!(debounce.due(), Some(start + 1900 * MS));
+        assert_eq!(debounce.take(start + 1900 * MS), Some(trigger));
+    }
+
+    #[rstest]
+    fn title_change_before_first_snapshot_preserves_activation(timing: Timing) {
+        let start = Instant::now();
+        let mut debounce = Debounce::new(timing);
+        debounce.poke(start, Trigger::Activated);
+        debounce.poke(start + 100 * MS, Trigger::TitleChanged);
+        assert_eq!(debounce.take(start + 500 * MS), Some(Trigger::Activated));
+    }
+
+    #[rstest]
+    fn poll_backoff_never_shrinks_or_overflows(timing: Timing) {
+        let start = Instant::now();
+        let long_poll = Duration::from_secs(600);
+        let mut debounce = Debounce::new(Timing {
+            poll_interval: Some(long_poll),
+            max_poll_interval: Duration::from_secs(300),
+            ..timing
+        });
+        debounce.poke(start, Trigger::Activated);
+        debounce.take(start + 400 * MS);
+        debounce.observed(Trigger::Polled, Change::Unchanged);
+        assert_eq!(debounce.due(), Some(start + 400 * MS + long_poll));
+
+        let mut extreme = Debounce::new(Timing {
+            poll_interval: Some(Duration::MAX),
+            max_poll_interval: Duration::MAX,
+            ..timing
+        });
+        extreme.poke(start, Trigger::Activated);
+        extreme.take(start + 400 * MS);
+        extreme.observed(Trigger::Polled, Change::Unchanged);
+        assert_eq!(extreme.due(), None);
+        assert_eq!(extreme.take(start + 1000 * MS), None);
     }
 }

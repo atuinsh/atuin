@@ -42,7 +42,8 @@ echo '$ atuin setup --only --desktop-capture --daemon   (fresh section)'
 FRESH=$(key); echo "after (fresh): $FRESH"
 "$ATUIN" daemon stop >/dev/null 2>&1; sleep 1
 echo
-check "the preset run writes the login files" '[ "$FILES" -eq 4 ]'
+EXPECTED_LOGIN_FILES=$(expected_login_files)
+check "the preset run writes the login files" '[ "$FILES" -eq "$EXPECTED_LOGIN_FILES" ]'
 check "the fresh run turns toolkit-accessibility on" '[ "$FRESH" = true ]'
 check "the preset run turns toolkit-accessibility on" '[ "$PRE" = true ]'
 check "a second preset run says nothing about desktop capture" \

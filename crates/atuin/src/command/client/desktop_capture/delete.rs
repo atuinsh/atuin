@@ -6,17 +6,15 @@ use std::io::{self, BufRead, IsTerminal as _, Write};
 use atuin_client::settings::Settings;
 use atuin_common::time::UnixMillisDisplay;
 use atuin_common::userio::confirm::{Answer, confirm};
-use atuin_daemon::grpc::desktop_capture::pb::{
-    DeleteFilter, DeleteReply, Segment, TallySegmentsReply,
-};
-use atuin_daemon::{DaemonStatusError, DesktopCaptureClient, Tallied};
+use atuin_daemon::grpc::desktop_capture::pb::{DeleteReply, Segment, TallySegmentsReply};
+use atuin_daemon::{DaemonStatusError, DeleteFilter, DesktopCaptureClient, TallyFilter};
 use clap::{ArgGroup, Args};
 use eyre::Result;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use uuid::Uuid;
 
-use super::render::KindNames;
+use super::render::kind_name;
 use super::{Daemon, flag_range};
 use crate::error::Refusal;
 use crate::i18n::fl;
@@ -91,9 +89,9 @@ impl Delete {
         // Without `--before`, the deletion reaches up to the moment of the deletion. The deletion
         // then includes what capture stores while the question waits for an answer.
         let app = self.app.take();
-        let tally = Tallied {
+        let tally = TallyFilter {
             from_ms: range.start_ms(),
-            to_ms: range.to.map(Timestamp::as_millisecond),
+            to_ms: range.to_ms(),
             app: app.clone(),
         };
         let deletion = if self.all {
@@ -101,8 +99,8 @@ impl Delete {
         } else {
             Deletion::Matching(DeleteFilter {
                 app,
-                from_ms: range.start_ms(),
-                to_ms: range.to.map(Timestamp::as_millisecond),
+                from_ms: self.after.is_some().then(|| range.start_ms()),
+                to_ms: range.to_ms(),
             })
         };
 
@@ -164,13 +162,12 @@ impl IdPreview {
     fn write(&self, out: &mut impl Write, tz: &TimeZone) -> io::Result<()> {
         let Self(segment) = self;
         let from = UnixMillisDisplay::ymd_hm(segment.started_ms, tz).to_string();
-        let kinds = KindNames::look_up();
-        let kind = kinds.get(segment.kind());
+        let kind = kind_name(segment.kind());
         let text = match segment.ended_ms {
             Some(ended_ms) => fl!(
                 "desktop-capture-delete-preview-segment",
                 id = segment.id.as_str(),
-                kind = kind,
+                kind = kind.as_str(),
                 app = segment.app.as_str(),
                 title = segment.title.as_str(),
                 from = from,
@@ -179,7 +176,7 @@ impl IdPreview {
             None => fl!(
                 "desktop-capture-delete-preview-open-segment",
                 id = segment.id.as_str(),
-                kind = kind,
+                kind = kind.as_str(),
                 app = segment.app.as_str(),
                 title = segment.title.as_str(),
                 from = from
@@ -247,9 +244,10 @@ impl Preview {
     }
 }
 
-/// Warns about the windows that are still open, and asks `question` on `input`. `None`
-/// for `input` means that there is no terminal to ask, which fails. An empty answer or an
-/// ended input declines.
+/// Warns about windows that are still open, and asks `question` on `input`.
+///
+/// Passing `None` for `input` means there isn't a terminal to ask, which fails. An empty answer
+/// or an ended input declines.
 fn confirm_deletion(
     input: Option<impl BufRead>,
     out: &mut impl Write,
@@ -393,7 +391,11 @@ mod tests {
         let text = written(|out| preview.write(out, &TimeZone::UTC));
 
         let kind_phrase = format!("the {kind_name} segment");
-        for expected in [kind_phrase.as_str(), "firefox", "Release notes", "2023-11-14 22:13"] {
+        let timing = match ended_ms {
+            Some(_) => "from 2023-11-14 22:13 to 2023-11-14 23:13",
+            None => "open since 2023-11-14 22:13",
+        };
+        for expected in [kind_phrase.as_str(), "firefox", "Release notes", timing] {
             assert!(text.contains(expected), "{text}");
         }
     }

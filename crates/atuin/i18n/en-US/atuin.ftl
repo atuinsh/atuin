@@ -432,10 +432,6 @@ daemon-restarted = Daemon restarted
 config-unknown-keys = { $file } contains unrecognized settings: { $keys }
 config-check-ok = { $file } has no unrecognized settings.
 config-managed-daemon-restart-failed = could not restart the Atuin daemon: { $error }
-config-enabled = Enabled.
-config-disabled = Disabled.
-config-reload-failed = could not read the new config to restart the Atuin daemon: { $error }; run `atuin daemon restart` manually
-config-daemon-restart-failed = could not restart the Atuin daemon: { $error }; run `atuin daemon restart` manually
 import-banner =
             Atuin         
     ======================
@@ -573,6 +569,8 @@ search-keymap-invalid-binding = invalid binding for { $key } in keymap config: {
 client-internal-decoy = this command is not meant to be accessed directly
 desktop-capture-session-no-executable = could not find the path of this `atuin` executable
 desktop-capture-session-path-not-utf8 = the path of this `atuin` executable, { $path }, is not valid UTF-8, so a login file cannot name it
+desktop-capture-session-multiline-atuin = the path of this `atuin` executable contains a line break, so a login file cannot name it
+desktop-capture-session-multiline-env = `{ $name }` contains a line break, so a login file cannot name it
 desktop-capture-session-no-home = could not find your home directory
 desktop-capture-session-read-failed = could not read { $path }
 desktop-capture-session-write-failed = could not write { $path }
@@ -592,6 +590,7 @@ desktop-capture-logins-stop-failed = could not stop capture at login: { $error }
 desktop-capture-logins-unknown-shell = setup doesn't know your login shell. If your login shell doesn't read any of the files that setup changed, add these two lines to its login file: `{ $marker }` and `{ $line }`
 desktop-capture-logins-zdotdir-unknown = Zsh didn't say where its `ZDOTDIR` is, so setup wrote { $path }. If your `.zshenv` sets `ZDOTDIR`, move the block that setup added to the `.zprofile` in that directory
 desktop-capture-logins-block-after-exec = setup couldn't tell where the `exec` statement of { $path } starts, so setup added its block at the end of the file. Sessions that the `exec` starts don't run the block. To capture in those sessions, move the line `{ $marker }` and the line after it above the `exec` statement
+desktop-capture-logins-foreign-autostart = setup didn't write { $path }, so setup left the file alone and didn't install its autostart entry. Capture may start late in desktop sessions, or not at all in a session that doesn't read your login files. To install the entry, move the file away and run `atuin setup` again
 desktop-capture-logins-config-home = this session sets `XDG_CONFIG_HOME` to { $path }, so setup wrote { $files } there. Your login files don't seem to set `XDG_CONFIG_HOME`, and a login that doesn't set it looks in `~/.config` instead. If your logins set it elsewhere, you can ignore this note
 desktop-capture-toolkit-turned-on = turned the toolkit-accessibility setting on
 desktop-capture-toolkit-turned-off = turned the toolkit-accessibility setting back off
@@ -620,7 +619,7 @@ desktop-capture-path-runs-this = PATH runs this `atuin`, so something other than
 desktop-capture-path-fix = To keep desktop capture running, rename { $path }, or put { $dir } first on PATH. Then open a new terminal, because a terminal that is already open keeps its old PATH.
 desktop-capture-path-fix-brew = To keep desktop capture running, run `brew unlink { $formula }`, or put { $dir } first on PATH. Then open a new terminal, because a terminal that is already open keeps its old PATH. `brew unlink` removes only the link { $path }, and Homebrew keeps the package installed.
 desktop-capture-path-fix-this-dir = the directory of this `atuin`
-desktop-capture-brew-service = A `brew services` job runs Homebrew's `atuin` as the daemon. launchd starts the job at each login and again whenever the job's daemon exits, so Homebrew's daemon takes over once the daemon of this `atuin` stops, and desktop capture will stop. To use desktop capture, stop the job with `brew services stop { $formula }`. The Homebrew package will stay installed.
+desktop-capture-brew-service = A `brew services` job runs Homebrew's `atuin` as the daemon. launchd starts the job at each login and again whenever the job's daemon exits. As a result, Homebrew's daemon takes over once the daemon of this `atuin` stops, and desktop capture will stop. To use desktop capture, stop the job with `brew services stop { $formula }`. The Homebrew package will stay installed.
 desktop-capture-replacing-daemon = Replacing the daemon with this `atuin`, { $program }.
 doctor-desktop-capture-conflict = [Desktop capture] { $explanation }
 desktop-capture-conflict = { $explanation }
@@ -639,8 +638,8 @@ cmd-desktop-capture-search = Search the text, applications, and titles of captur
 arg-desktop-capture-search-query = Words that every hit must contain, ignoring case
 arg-desktop-capture-search-app = Only the windows and notifications of this application, ignoring case
 arg-desktop-capture-search-kind = Only the segments of these kinds, separated by commas
-arg-desktop-capture-search-after = Only the windows and notifications that were open after this time: an RFC 3339 time, a duration back from now, or a day. For example, "2h", "1d 12h", "today", "yesterday", or "3 days ago". A day means the start of that day
-arg-desktop-capture-search-before = Only the windows and notifications that were open before this time, in the forms of `--after`. A day means the start of that day, so "today" leaves out today
+arg-desktop-capture-search-after = Only windows that were open after this time and notifications that arrived after this time: an RFC 3339 time, a duration back from now, or a day. For example, "2h", "1d 12h", "today", "yesterday", or "3 days ago". A day means the start of that day
+arg-desktop-capture-search-before = Only windows that were open before this time and notifications that arrived before this time, in the same forms as `--after`. A day means the start of that day, so "today" excludes today
 arg-desktop-capture-search-limit = The maximum number of windows and notifications to list, up to 100
 arg-desktop-capture-search-style = How to print the hits
 value-desktop-capture-search-style-json = A JSON array of the hits
@@ -653,7 +652,7 @@ arg-desktop-capture-delete-app = Delete only the windows and notifications of th
 arg-desktop-capture-delete-after = Delete only the windows that were open after this time, and the notifications that arrived after it: an RFC 3339 time, a duration back from now, or a day. For example, "2h", "1d 12h", "today", "yesterday", or "3 days ago". A day means the start of that day
 arg-desktop-capture-delete-before = Delete only the windows that were open before this time, and the notifications that arrived before it, in the forms of `--after`. A day means the start of that day, so "today" leaves out today
 arg-desktop-capture-delete-all = Delete everything that desktop capture stored
-arg-desktop-capture-delete-id = Delete only the segment with this id, as `log` and `search` list it
+arg-desktop-capture-delete-id = Delete the segment with this id, as `log` lists it, or the whole segment containing a snapshot id from `search` or `snapshots`
 arg-desktop-capture-delete-yes = Delete without asking
 desktop-capture-delete-nothing = No captured window or notification matches, so there is nothing to delete.
 desktop-capture-delete-preview =
@@ -671,10 +670,10 @@ desktop-capture-delete-preview-damaged =
     }, which the deletion also removes.
 desktop-capture-delete-preview-segment = Found the { $kind } segment { $id } of { $app }, titled "{ $title }", from { $from } to { $to }.
 desktop-capture-delete-preview-open-segment = Found the { $kind } segment { $id } of { $app }, titled "{ $title }", open since { $from }.
-desktop-capture-delete-open-windows = Capture will resume after the deletion and will read every open window again. Close the windows that still show what you want to delete, or run `atuin desktop-capture stop` first.
+desktop-capture-delete-open-windows = If desktop capture is running, it will read open windows again after the deletion. Close any window that still shows what you want to delete, or run `atuin desktop-capture stop` first.
 desktop-capture-delete-confirm = Delete them?
 desktop-capture-delete-confirm-one = Delete it?
-desktop-capture-delete-needs-terminal = the deletion needs confirmation, but there is no terminal to ask. Pass --yes to delete without asking
+desktop-capture-delete-needs-terminal = the deletion needs confirmation, but there isn't a terminal to ask. Pass `--yes` to delete without asking
 desktop-capture-delete-declined = Deleted nothing.
 desktop-capture-delete-done =
     Deleted { $segments ->
@@ -693,18 +692,18 @@ desktop-capture-delete-undecided =
     } in the store, because the damage hides whether they belong to the application. `atuin desktop-capture delete --all` removes them.
 desktop-capture-delete-notes =
     The files of the desktop capture store and of its search index no longer hold the deleted content.
-    A window that still shows deleted content will be captured again.
+    If desktop capture is running, a window that still shows deleted content will be captured again.
     Copies outside desktop capture stay where they are. For example, recorded terminal output and agent threads keep what they recorded.
 cmd-desktop-capture-show = Print the text of a snapshot, of a segment's latest snapshot, or of a notification
-arg-desktop-capture-show-id = The id of a snapshot, as `search` and `snapshots` list it, or of a segment, as `log` and `search` list it
-arg-desktop-capture-show-segment = The id of a segment, as `log` and `search` list it, or of one of its snapshots
+arg-desktop-capture-show-id = The id of a snapshot, as `search` and `snapshots` list it, or of a segment, as `log` lists it
+arg-desktop-capture-show-segment = The id of a segment, as `log` lists it, or of one of its snapshots, as `search` lists it
 arg-desktop-capture-show-first = Print the segment's first snapshot instead
 arg-desktop-capture-show-snapshot = Print this snapshot of the segment instead
 desktop-capture-show-snapshot = Snapshot { $record }
 cmd-desktop-capture-snapshots = List every snapshot of a segment, with the ids that `show` takes
 cmd-desktop-capture-stats = Show the store's totals, and each application's segments of the last 24 hours
 cmd-desktop-capture-apps = List the running applications that expose readable content, and add them to the apps setting
-arg-desktop-capture-apps-write = Add the applications to the configuration's list without asking. Refuses to replace `apps = "all"`
+arg-desktop-capture-apps-write = Add the applications to the configuration's list without asking. This flag refuses to replace `apps = "all"`
 desktop-capture-apps-write-refuses-all = `--write` only adds to a list, and `desktop_capture.apps` is "all", which captures every application already. Run `atuin desktop-capture apps` in a terminal to replace "all" with this list
 arg-desktop-capture-apps-no-write = Print the apps setting without writing it into the configuration
 desktop-capture-apps-pipe-failed = could not open a pipe for the desktop capture helper
@@ -718,6 +717,7 @@ desktop-capture-apps-confirm-narrow = Capture only these applications instead of
 desktop-capture-apps-written = Wrote the list into the configuration. A running daemon will apply the list by itself.
 desktop-capture-apps-declined = The configuration stays as it is.
 desktop-capture-apps-unwritten = To capture these applications, put this line into the [desktop_capture] section of the Atuin configuration, or run `atuin desktop-capture apps --write`.
+desktop-capture-apps-unwritten-narrow = To capture only these applications, put this line into the [desktop_capture] section of the Atuin configuration, or run `atuin desktop-capture apps` in a terminal.
 cmd-desktop-capture-doctor = List the running applications and what each one exposes
 arg-desktop-capture-doctor-outline = Print the role tree of this application's windows instead, without any text
 desktop-capture-bad-time = could not read { $flag } "{ $time }": { $error }
@@ -731,7 +731,7 @@ desktop-capture-access-request-failed = the request for the Accessibility permis
 desktop-capture-helper-failed = could not run the desktop capture helper at { $path }
 desktop-capture-stop-unreached = could not reach the daemon, so desktop capture will stop when the daemon next starts
 desktop-capture-start-disabled = Desktop capture can't start: it is off, because `enabled` in the [desktop_capture] section of the config isn't `true`. Set `enabled = true` there, or run `atuin setup --desktop-capture`.
-desktop-capture-start-no-apps = Desktop capture can't start: the `apps` setting in the [desktop_capture] section of the config doesn't select any application. Set `apps = "all"` there, or run `atuin setup` to choose the applications.
+desktop-capture-start-no-apps = Desktop capture can't start because the `apps` setting in `[desktop_capture]` doesn't select any application. Set `apps = "all"` in `[desktop_capture]`, or run `atuin setup` to choose the applications.
 desktop-capture-stopped = Desktop capture stopped. It will stay stopped across daemon restarts until `atuin desktop-capture start`.
 desktop-capture-state-unknown = Desktop capture: in a state that this client does not know
 desktop-capture-state-disabled = Desktop capture: off. Run `atuin setup --desktop-capture` to turn it on.

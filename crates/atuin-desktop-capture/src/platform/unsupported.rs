@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use crate::backend::{
-    AppInfo, Backend, Error, Event, EventCount, Inspect, Limits, Platform, Purpose, Reading,
+    AppInfo, Backend, Error, Event, Inspect, Limits, Platform, PrivateWindows, Purpose, Reading,
     WindowClass,
 };
 use crate::outline::Outline;
@@ -66,16 +66,12 @@ impl Backend for Unsupported {
         match self.0 {}
     }
 
-    async fn read(&self, _: &Infallible, _: Limits) -> Result<Reading, Error> {
+    async fn read(&self, _: &Infallible, _: Limits, _: PrivateWindows) -> Result<Reading, Error> {
         match self.0 {}
     }
 
     async fn next(&mut self) -> Option<Event<Self>> {
         match self.0 {}
-    }
-
-    fn take_event_counts(&mut self) -> impl Iterator<Item = EventCount<Infallible>> + use<> {
-        std::iter::empty()
     }
 }
 impl Platform for Unsupported {}

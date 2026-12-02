@@ -47,7 +47,8 @@ pub use ai::AiClient;
 mod desktop_capture;
 #[cfg(feature = "desktop-capture")]
 pub use desktop_capture::{
-    DesktopCaptureClient, MAX_SNIPPET_CHARS, SnapshotChoice, SnapshotsBudget, Tallied,
+    DeleteFilter, DesktopCaptureClient, RecentActivityQuery, SearchQuery, SegmentsFilter,
+    SnapshotChoice, SnapshotsBudget, TallyFilter,
 };
 #[cfg(feature = "ai")]
 mod threads;
@@ -118,7 +119,9 @@ pub fn classify_error(error: &eyre::Report) -> DaemonClientErrorKind {
 /// A request that the daemon refused or failed, shown as the daemon's message.
 ///
 /// A [`tonic::Status`] shows its code and its metadata as well, which a user doesn't need to see.
-#[derive(Debug, thiserror::Error)]
+// `derive_more::From` stands in for `thiserror`'s `#[from]`, which would make the wrapped status
+// appear a second time as an error source.
+#[derive(Debug, derive_more::From, thiserror::Error)]
 #[error("{}", status_message(.status))]
 pub struct DaemonStatusError {
     status: tonic::Status,
@@ -151,13 +154,22 @@ impl DaemonStatusError {
     pub fn is_refusal(&self) -> bool {
         matches!(self.status.code(), tonic::Code::NotFound | tonic::Code::InvalidArgument)
     }
-}
 
-// `#[from]` would make the status the error's source, so an error chain would show the status a
-// second time.
-impl From<tonic::Status> for DaemonStatusError {
-    fn from(status: tonic::Status) -> Self {
-        Self { status }
+    /// Whether the call failed because the connection to the daemon failed or dropped.
+    ///
+    /// A status that the daemon sent isn't a transport error, even when its code is
+    /// `Unavailable`, because the connection carried it.
+    #[must_use]
+    pub fn is_transport_error(&self) -> bool {
+        // A status that the daemon sent never has a source. The client builds a status with a
+        // source from the error of the channel or of the response body.
+        std::iter::successors(std::error::Error::source(&self.status), |err| err.source()).any(
+            |err| {
+                err.is::<tonic::transport::Error>()
+                    || err.is::<hyper::Error>()
+                    || err.is::<std::io::Error>()
+            },
+        )
     }
 }
 
@@ -629,18 +641,43 @@ mod tests {
     }
 
     #[rstest]
-    #[case::not_found(tonic::Status::not_found("no such segment"), true, true)]
-    #[case::invalid(tonic::Status::invalid_argument("not an id"), false, true)]
-    #[case::unavailable(tonic::Status::unavailable("the store isn't open"), false, false)]
-    #[case::internal(tonic::Status::internal("broken"), false, false)]
-    fn a_status_error_tells_refusals_apart(
+    #[case::not_found(tonic::Status::not_found("no such segment"), true, true, false)]
+    #[case::invalid(tonic::Status::invalid_argument("not an id"), false, true, false)]
+    #[case::unavailable(tonic::Status::unavailable("the store isn't open"), false, false, false)]
+    #[case::internal(tonic::Status::internal("broken"), false, false, false)]
+    #[case::failed_precondition(
+        tonic::Status::failed_precondition("build mismatch"),
+        false,
+        false,
+        false
+    )]
+    #[case::transport_source(
+        tonic::Status::from_error(Box::new(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "broken pipe",
+        ))),
+        false,
+        false,
+        true
+    )]
+    #[case::other_source(
+        tonic::Status::from_error("a client-side failure".into()),
+        false,
+        false,
+        false
+    )]
+    fn a_status_error_tells_refusals_and_transport_errors_apart(
         #[case] status: tonic::Status,
         #[case] not_found: bool,
         #[case] refusal: bool,
+        #[case] transport: bool,
     ) {
         let error = DaemonStatusError::from(status);
 
-        assert_eq!((error.is_not_found(), error.is_refusal()), (not_found, refusal));
+        assert_eq!(
+            (error.is_not_found(), error.is_refusal(), error.is_transport_error()),
+            (not_found, refusal, transport)
+        );
     }
 
     #[rstest]

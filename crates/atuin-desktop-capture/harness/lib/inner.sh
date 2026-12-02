@@ -24,7 +24,7 @@
 #   can_type                        whether this kind of session can type text
 set -u
 unset GTK_A11Y GNOME_ACCESSIBILITY QT_ACCESSIBILITY \
-    QT_LINUX_ACCESSIBILITY_ALWAYS_ON ACCESSIBILITY_ENABLED GDK_BACKEND QT_QPA_PLATFORM
+    QT_LINUX_ACCESSIBILITY_ALWAYS_ON ACCESSIBILITY_ENABLED NO_AT_BRIDGE GDK_BACKEND QT_QPA_PLATFORM
 PY=/usr/bin/python3
 T=$HARNESS/tools
 P=$W/pages
@@ -210,6 +210,17 @@ can_focus() { [ "$KIND" != mutter ]; }
 can_type() { case $KIND in kwin | kwin-xwayland) false ;; *) true ;; esac; }
 select_tab() { $PY "$T/select-tab.py" "$1" "$2"; }
 wait_window() { $PY "$T/wait-window.py" "$1" "${2:-10}"; }
+expected_login_files() {
+    local count=2
+    [ -d /etc/X11/Xsession.d ] && count=$((count + 1))
+    [ -d /run/systemd/system ] && count=$((count + 1))
+    echo "$count"
+}
 
 source "$SCENARIO" "$@" > "$W/result.txt" 2>&1
-pkill -P $$ 2> /dev/null
+rc=$?
+pkill -P $$ 2> /dev/null || true
+if [ "$rc" -ne 0 ] || grep -q '^FAIL  ' "$W/result.txt"; then
+    exit 1
+fi
+exit 0

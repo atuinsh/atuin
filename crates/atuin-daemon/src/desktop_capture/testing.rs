@@ -20,7 +20,8 @@ use uuid::Uuid;
 
 pub use self::fake_helper::{FakeSpawner, Script};
 use super::index::DesktopIndex;
-use super::session_watch::{Desktop, SessionWatch};
+use super::session_watch::{DesktopWait, HintPolicy, MarkAction, SessionWatch};
+use super::storage::{IndexMode, StorageOptions};
 use super::store::{ContentKey, DesktopStore};
 use super::{CaptureState, DesktopCapture, Spawn};
 
@@ -36,16 +37,18 @@ pub const PATIENCE: Duration = Duration::from_secs(30);
 /// crashes the worker.
 pub struct Home {
     pub dir: TempDir,
+    index: IndexMode,
 }
 
 #[fixture]
 pub fn home() -> Home {
     Home {
         dir: tempfile::tempdir().expect("tempdir"),
+        index: IndexMode::Enabled,
     }
 }
 
-/// A home for a test that pauses the clock. The captures in the home open without the search
+/// A home for a test that pauses the clock. Captures opened through this home skip the search
 /// index.
 ///
 /// SQLite runs the index's statements on threads of its own, which a paused clock doesn't wait
@@ -54,23 +57,10 @@ pub fn home() -> Home {
 /// threads, and the clock waits for those.
 #[fixture]
 pub fn paused_home() -> Home {
-    let home = home();
-    UNINDEXED.lock().push(home.dir.path().to_owned());
-    home
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        UNINDEXED.lock().retain(|dir| dir != self.dir.path());
+    Home {
+        dir: tempfile::tempdir().expect("tempdir"),
+        index: IndexMode::Disabled,
     }
-}
-
-/// The data directories whose captures open without the search index.
-static UNINDEXED: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
-
-/// Whether the captures with the data directory `data_dir` open the search index.
-pub fn opens_index(data_dir: &Path) -> bool {
-    !UNINDEXED.lock().iter().any(|dir| dir == data_dir)
 }
 
 impl Home {
@@ -84,6 +74,20 @@ impl Home {
                 ..DesktopCaptureSettings::default()
             },
             ..Settings::default()
+        }
+    }
+
+    pub fn storage_options(&self) -> StorageOptions {
+        StorageOptions {
+            index: self.index,
+            open_gate: None,
+        }
+    }
+
+    pub fn storage_options_held(&self, held: &HeldOpen) -> StorageOptions {
+        StorageOptions {
+            index: self.index,
+            open_gate: Some(held.gate()),
         }
     }
 
@@ -101,7 +105,8 @@ impl Home {
         watch: Box<dyn SessionWatch>,
     ) -> DesktopCapture {
         let spawner: Arc<dyn Spawn> = Arc::<FakeSpawner>::clone(spawner);
-        let capture = DesktopCapture::open_with(settings, HOST, spawner, watch).await;
+        let capture =
+            DesktopCapture::open_with(settings, HOST, spawner, watch, self.storage_options()).await;
         store_opened(&capture, settings).await;
         capture
     }
@@ -114,7 +119,21 @@ impl Home {
         spawner: &Arc<FakeSpawner>,
     ) -> DesktopCapture {
         let spawner: Arc<dyn Spawn> = Arc::<FakeSpawner>::clone(spawner);
-        DesktopCapture::open_with(settings, HOST, spawner, unwatched()).await
+        DesktopCapture::open_with(settings, HOST, spawner, unwatched(), self.storage_options())
+            .await
+    }
+
+    /// Opens a capture whose store opening waits until `held` drops, returning immediately.
+    pub async fn open_held(
+        &self,
+        settings: &Settings,
+        spawner: &Arc<FakeSpawner>,
+        watch: Box<dyn SessionWatch>,
+        held: &HeldOpen,
+    ) -> DesktopCapture {
+        let spawner: Arc<dyn Spawn> = Arc::<FakeSpawner>::clone(spawner);
+        DesktopCapture::open_with(settings, HOST, spawner, watch, self.storage_options_held(held))
+            .await
     }
 
     /// The path of a helper file in the home, for the tests that change the helper's file.
@@ -141,6 +160,7 @@ impl SessionStarts {
         Box::new(FakeSessionWatch {
             started: self.started.subscribe(),
             marked: 0,
+            policy: HintPolicy::default(),
         })
     }
 
@@ -149,77 +169,126 @@ impl SessionStarts {
     }
 }
 
-/// A watch that a [`SessionStarts`] drives.
+/// A watch that a [`SessionStarts`] drives, using the same [`HintPolicy`] as `DisplaySockets`.
 struct FakeSessionWatch {
     started: watch::Receiver<u64>,
     /// How many sessions had started at the last mark.
     marked: u64,
+    policy: HintPolicy,
 }
 
-impl SessionWatch for FakeSessionWatch {
-    fn desktop(&self) -> Desktop {
-        Desktop::Unknown
-    }
-
+impl FakeSessionWatch {
     fn mark(&mut self) {
         self.marked = *self.started.borrow();
     }
+}
+
+impl SessionWatch for FakeSessionWatch {
+    fn can_spawn_without_start(&self) -> bool {
+        true
+    }
+
+    fn on_no_desktop(&mut self) -> BoxFuture<'_, DesktopWait> {
+        let step = self.policy.on_no_desktop();
+        if step.mark == MarkAction::Mark {
+            self.mark();
+        }
+        Box::pin(future::ready(step.wait))
+    }
+
+    fn on_session_reported(&mut self) -> BoxFuture<'_, ()> {
+        if self.policy.on_autostart_report() == MarkAction::Mark {
+            self.mark();
+        }
+        Box::pin(future::ready(()))
+    }
+
+    fn on_session_connected(&mut self) {
+        self.policy.reset();
+    }
+
+    fn reset_patience(&mut self) {
+        self.policy.reset();
+    }
 
     /// Never resolves once the [`SessionStarts`] dropped.
-    fn started(&mut self) -> BoxFuture<'_, ()> {
+    fn wait_for_session(&mut self) -> BoxFuture<'_, ()> {
         let marked = self.marked;
         Box::pin(async move {
             if self.started.wait_for(|&started| started > marked).await.is_err() {
                 future::pending::<()>().await;
             }
+            self.mark();
+            self.policy.on_display_hint();
         })
     }
 }
 
-/// Puts the user at the screen or away, for the watches from [`Self::watch`], which know whether
-/// a helper finds a desktop, as the watch on macOS does.
+/// Whether the simulated user is at the screen or away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    AtScreen,
+    Away,
+}
+
+/// Puts the user at the screen or away, for watches that know definitively whether a helper finds
+/// a desktop, as the watch on macOS does.
 pub struct Screen {
-    at_screen: watch::Sender<bool>,
+    presence: watch::Sender<Presence>,
 }
 
 impl Screen {
-    pub fn new(at_screen: bool) -> Self {
+    pub fn at_screen() -> Self {
         Self {
-            at_screen: watch::Sender::new(at_screen),
+            presence: watch::Sender::new(Presence::AtScreen),
+        }
+    }
+
+    pub fn away() -> Self {
+        Self {
+            presence: watch::Sender::new(Presence::Away),
         }
     }
 
     pub fn watch(&self) -> Box<dyn SessionWatch> {
         Box::new(FakeScreenWatch {
-            at_screen: self.at_screen.subscribe(),
+            presence: self.presence.subscribe(),
         })
     }
 
-    pub fn set(&self, at_screen: bool) {
-        self.at_screen.send_replace(at_screen);
+    pub fn arrive(&self) {
+        self.presence.send_replace(Presence::AtScreen);
+    }
+
+    #[expect(dead_code, reason = "paired test helper with arrive")]
+    pub fn leave(&self) {
+        self.presence.send_replace(Presence::Away);
     }
 }
 
 /// A watch that a [`Screen`] drives.
 struct FakeScreenWatch {
-    at_screen: watch::Receiver<bool>,
+    presence: watch::Receiver<Presence>,
 }
 
 impl SessionWatch for FakeScreenWatch {
-    fn desktop(&self) -> Desktop {
-        if *self.at_screen.borrow() {
-            Desktop::Present
-        } else {
-            Desktop::Absent
-        }
+    fn can_spawn_without_start(&self) -> bool {
+        *self.presence.borrow() == Presence::AtScreen
     }
 
-    fn mark(&mut self) {}
+    fn on_no_desktop(&mut self) -> BoxFuture<'_, DesktopWait> {
+        let presence = *self.presence.borrow();
+        let wait = match presence {
+            Presence::AtScreen => DesktopWait::Backoff,
+            Presence::Away => DesktopWait::UntilSession,
+        };
+        Box::pin(future::ready(wait))
+    }
 
     /// Never resolves once the [`Screen`] dropped.
-    fn started(&mut self) -> BoxFuture<'_, ()> {
+    fn wait_for_session(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            if self.at_screen.wait_for(|&at_screen| at_screen).await.is_err() {
+            if self.presence.wait_for(|&presence| presence == Presence::AtScreen).await.is_err() {
                 future::pending::<()>().await;
             }
         })
@@ -246,37 +315,26 @@ pub async fn store_opened(capture: &DesktopCapture, settings: &Settings) {
     }
 }
 
-/// The store directories whose opens wait, each with the semaphore that the opens wait on.
-static HELD_OPENS: parking_lot::Mutex<Vec<(PathBuf, Arc<Semaphore>)>> =
-    parking_lot::Mutex::new(Vec::new());
-
-/// Keeps a capture from opening its store in a directory until the `HeldOpen` drops.
+/// Keeps a capture from opening its store until this guard drops.
 pub struct HeldOpen {
-    dir: PathBuf,
     gate: Arc<Semaphore>,
 }
 
 impl HeldOpen {
-    pub fn new(dir: PathBuf) -> Self {
-        let gate = Arc::new(Semaphore::new(0));
-        HELD_OPENS.lock().push((dir.clone(), Arc::clone(&gate)));
-        Self { dir, gate }
+    pub fn new() -> Self {
+        Self {
+            gate: Arc::new(Semaphore::new(0)),
+        }
+    }
+
+    pub fn gate(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.gate)
     }
 }
 
 impl Drop for HeldOpen {
     fn drop(&mut self) {
-        HELD_OPENS.lock().retain(|(dir, _)| *dir != self.dir);
         self.gate.close();
-    }
-}
-
-/// Waits while a [`HeldOpen`] holds the opens of the store in `dir`.
-pub async fn held_open(dir: &Path) {
-    let gate =
-        HELD_OPENS.lock().iter().find(|(held, _)| held == dir).map(|(_, gate)| Arc::clone(gate));
-    if let Some(gate) = gate {
-        let _ = gate.acquire().await;
     }
 }
 

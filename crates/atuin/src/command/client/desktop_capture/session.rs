@@ -7,24 +7,27 @@ mod exec;
 mod marked;
 mod syntax;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use atuin_common::atuin_exe::{LaunchPathError, launch_path, location_env};
 use atuin_common::dirs::{HomeError, try_home_dir};
-use atuin_common::fs::ReplaceError;
-use atuin_common::path::PathBufExt as _;
+use atuin_common::fs::{ReplaceError, follow_links, same_file};
+use atuin_common::path::{AbsPathBuf, NotAbsoluteError, PathBufExt as _};
+use atuin_common::quote::sh;
 #[cfg(all(unix, not(target_os = "macos")))]
 use atuin_common::shell::Shell;
 use atuin_desktop_capture::{Desktop, Platform as _};
 use thiserror::Error;
 
+use self::created_dirs::RecordCleanup;
 use self::marked::{Placement, Syntax};
-use self::syntax::ENVIRONMENT_CONTENT;
 #[cfg(test)]
 pub use self::syntax::IN_DESKTOP_SESSION_FLAG;
 pub use self::syntax::{Launch, MARKER};
+use self::syntax::{environment_content, is_setups_autostart_entry};
 use crate::i18n::fl;
 
 /// A variable that each session needs for capture, at the value that capture needs.
@@ -46,7 +49,10 @@ pub fn variables() -> impl Iterator<Item = Variable> {
 
 /// The user's `environment.d`, relative to the home directory. It is always under `~/.config`,
 /// because the service manager reads it before anything could set `XDG_CONFIG_HOME`.
-const ENVIRONMENT_DIR: &str = ".config/environment.d";
+pub const ENVIRONMENT_DIR: &str = ".config/environment.d";
+
+/// The system-wide `environment.d` directory.
+pub const SYSTEM_ENVIRONMENT_DIR: &str = "/etc/environment.d";
 
 /// The files that belong to setup alone, by their names.
 pub const ENVIRONMENT_FILE: &str = "60-atuin-desktop-capture.conf";
@@ -87,10 +93,14 @@ impl Edit {
             path: self.path.clone(),
             source,
         };
-        let target = atuin_common::fs::follow_links(self.path.clone()).map_err(write_failed)?;
+        let target = follow_links(self.path.clone()).map_err(write_failed)?;
         match (&self.before, &self.after) {
             (_, None) => {
-                if read(&target)? != self.before {
+                let current = read(&target).map_err(|source| SessionError::Read {
+                    path: self.path.clone(),
+                    source,
+                })?;
+                if current != self.before {
                     return Err(changed());
                 }
                 match std::fs::remove_file(&self.path) {
@@ -141,8 +151,8 @@ pub struct LoginFiles {
     /// The `.zprofile` in the home that setup writes to because Zsh didn't say its `ZDOTDIR`,
     /// when a file of Zsh may set `ZDOTDIR`.
     pub guessed_zprofile: Option<PathBuf>,
-    /// The files whose block comes after an `exec` that replaces the shell, because setup couldn't
-    /// tell where the statement of the `exec` starts.
+    /// Files where setup placed its block after a shell-replacing `exec` because setup couldn't
+    /// locate the start of that statement.
     ///
     /// The user has to move the block above the `exec`.
     pub blocks_after_exec: Vec<PathBuf>,
@@ -151,6 +161,10 @@ pub struct LoginFiles {
     ///
     /// A login that doesn't set the variable looks for setup's files in `~/.config`.
     pub config_home: Option<ConfigHome>,
+    /// A file that setup didn't write, at the path of setup's autostart entry.
+    ///
+    /// Setup leaves the file alone, so the desktop doesn't run setup's autostart entry.
+    pub foreign_autostart_entry: Option<PathBuf>,
     /// Whether applying the files also removes the directories that setup created and that end
     /// up empty.
     removes_created_dirs: bool,
@@ -172,6 +186,14 @@ pub enum SessionError {
     #[error("{}", fl!("desktop-capture-session-path-not-utf8", path = path.display().to_string()))]
     NotUtf8 {
         path: PathBuf,
+    },
+
+    #[error("{}", fl!("desktop-capture-session-multiline-atuin"))]
+    MultilineExecutablePath,
+
+    #[error("{}", fl!("desktop-capture-session-multiline-env", name = name.as_str()))]
+    MultilineEnv {
+        name: String,
     },
 
     #[error("{}", fl!("desktop-capture-session-no-home"))]
@@ -216,6 +238,20 @@ pub enum Autostart {
     KeepDesktopsChoice,
 }
 
+/// Rejects any line breaks in `atuin` or `env`, because login files embed them in single-line
+/// marked blocks and desktop entry fields.
+fn ensure_single_line(atuin: &str, env: &BTreeMap<String, String>) -> Result<(), SessionError> {
+    if atuin.contains(['\n', '\r']) {
+        return Err(SessionError::MultilineExecutablePath);
+    }
+    for (name, value) in env {
+        if name.contains(['\n', '\r']) || value.contains(['\n', '\r']) {
+            return Err(SessionError::MultilineEnv { name: name.clone() });
+        }
+    }
+    Ok(())
+}
+
 impl LoginFiles {
     /// The files that make every session of this user start capture at login, as this `atuin`
     /// would write them.
@@ -230,44 +266,60 @@ impl LoginFiles {
             });
         };
         let env = location_env(atuin_common::env::vars_utf8());
-        let launch = Launch { atuin, env: &env };
         let places = Places::find()?;
         let login_shell = LoginShellFile::find(&places).await;
+        Self::planned_with(atuin, &env, &places, login_shell, autostart)
+    }
 
+    fn planned_with(
+        atuin: &str,
+        env: &BTreeMap<String, String>,
+        places: &Places,
+        login_shell: LoginShellFile,
+        autostart: Autostart,
+    ) -> Result<Self, SessionError> {
+        ensure_single_line(atuin, env)?;
+        let launch = Launch { atuin, env };
         let sh = launch.sh_line();
-        let mut files = Self::default();
-        files.add_marked(places.profile(), &sh, Syntax::Sh);
+        let mut planner = Planner::default();
+        planner.add_marked(places.profile(), &sh, Syntax::Sh);
         let mut unknown = false;
         match login_shell {
             LoginShellFile::Profile => {}
-            LoginShellFile::Sh(path) => files.add_marked(path, &sh, Syntax::Sh),
-            LoginShellFile::Nu(path) => files.add_marked(path, &launch.nu_line(), Syntax::Nu),
+            LoginShellFile::Sh(path) => planner.add_marked(path, &sh, Syntax::Sh),
+            LoginShellFile::Nu(path) => planner.add_marked(path, &launch.nu_line(), Syntax::Nu),
             LoginShellFile::Fish(path) => {
-                files.add(own(path, |_| Some(launch.fish_file().into_bytes())));
+                planner.add_owned(path, |_| Some(launch.fish_file().into_bytes()));
             }
             LoginShellFile::ZshInHome(path) => {
                 if sets_zdotdir(&places.home) {
-                    files.guessed_zprofile = Some(path.clone());
+                    planner.files.guessed_zprofile = Some(path.clone());
                 }
-                files.add_marked(path, &sh, Syntax::Sh);
+                planner.add_marked(path, &sh, Syntax::Sh);
             }
             LoginShellFile::Unknown => unknown = true,
         }
         if Path::new("/etc/X11/Xsession.d").is_dir() {
-            files.add_marked(places.xsessionrc(), &sh, Syntax::Sh);
+            planner.add_marked(places.xsessionrc(), &sh, Syntax::Sh);
         }
         if is_systemd_init() {
-            files.add(own(places.environment_file(), |_| {
-                Some(ENVIRONMENT_CONTENT.as_bytes().to_vec())
-            }));
+            planner
+                .add_owned(places.environment_file(), |_| Some(environment_content().into_bytes()));
         }
-        files.add(own(places.autostart_entry(), |before| {
-            // The path belongs to setup, so a desktop that turned the entry off may have
-            // rewritten it without setup's marker.
-            let kept = before.filter(|_| autostart == Autostart::KeepDesktopsChoice);
-            Some(launch.autostart_entry(kept).into_bytes())
-        }));
+        let mut foreign_entry = false;
+        planner.add_owned(places.autostart_entry(), |before| match before {
+            Some(content) if !is_setups_autostart_entry(content) => {
+                foreign_entry = true;
+                Some(content.to_vec())
+            }
+            before => {
+                let kept = before.filter(|_| autostart == Autostart::KeepDesktopsChoice);
+                Some(launch.autostart_entry(kept).into_bytes())
+            }
+        });
+        let mut files = planner.files;
         files.unknown_shell = unknown.then_some(sh);
+        files.foreign_autostart_entry = foreign_entry.then(|| places.autostart_entry());
         files.config_home =
             places.config_home().filter(|_| !config_home::set_at_login(&places.home)).map(|dir| {
                 let files = files.edits.iter().filter(|edit| edit.path.starts_with(&dir));
@@ -280,11 +332,14 @@ impl LoginFiles {
     /// Removes what setup wrote to every file that setup may have written to.
     pub async fn removal() -> Result<Self, SessionError> {
         let places = Places::find()?;
-        let mut files = Self {
-            removes_created_dirs: true,
-            ..Self::default()
+        let mut planner = Planner {
+            files: Self {
+                removes_created_dirs: true,
+                ..Self::default()
+            },
+            targets: Vec::new(),
         };
-        files.add(shared_removal(places.profile(), Emptied::Remove));
+        planner.add_shared_removal(places.profile(), Emptied::Remove);
         for kind in ShellKind::ALL {
             match kind {
                 ShellKind::Posix => {}
@@ -293,7 +348,7 @@ impl LoginFiles {
                 ShellKind::Bash => {
                     for name in BASH_FILES {
                         let path = places.home.join(name);
-                        files.add(shared_removal(path, Emptied::Keep));
+                        planner.add_shared_removal(path, Emptied::Keep);
                     }
                 }
                 // Setup writes to the `.zprofile` in the home when Zsh doesn't say its `ZDOTDIR`
@@ -306,21 +361,21 @@ impl LoginFiles {
                         && let Some(dir) = zdotdir(&places.home).await
                         && dir != places.home
                     {
-                        files.add(shared_removal(dir.joined(".zprofile"), Emptied::Remove));
+                        planner.add_shared_removal(dir.joined(".zprofile"), Emptied::Remove);
                     }
-                    files.add(shared_removal(home_zprofile, Emptied::Remove));
+                    planner.add_shared_removal(home_zprofile, Emptied::Remove);
                 }
                 ShellKind::Nu => {
                     let path = places.nu_login();
-                    files.add(shared_removal(path, Emptied::Remove));
+                    planner.add_shared_removal(path, Emptied::Remove);
                 }
-                ShellKind::Fish => files.add_setups(places.fish_file()),
+                ShellKind::Fish => planner.add_setups_removal(places.fish_file(), is_setups_file),
             }
         }
-        files.add(shared_removal(places.xsessionrc(), Emptied::Remove));
-        files.add_setups(places.environment_file());
-        files.add_setups(places.autostart_entry());
-        Ok(files)
+        planner.add_shared_removal(places.xsessionrc(), Emptied::Remove);
+        planner.add_setups_removal(places.environment_file(), is_setups_file);
+        planner.add_setups_removal(places.autostart_entry(), is_setups_autostart_entry);
+        Ok(planner.files)
     }
 
     /// The edits that change a file.
@@ -345,64 +400,212 @@ impl LoginFiles {
                 Err(err) => applied.failures.push(err),
             }
         }
-        if self.removes_created_dirs
-            && let Err(err) = created_dirs::remove_empty()
-        {
-            applied.failures.push(err);
+        if self.removes_created_dirs {
+            let cleanup = if self.unreadable.is_empty() && applied.failures.is_empty() {
+                RecordCleanup::DeleteRecord
+            } else {
+                RecordCleanup::KeepRecord
+            };
+            if let Err(err) = created_dirs::remove_empty(cleanup) {
+                applied.failures.push(err);
+            }
         }
         applied
+    }
+}
+
+/// Builds a [`LoginFiles`] plan with one edit for each file, however many of the paths that
+/// setup writes to lead to the file through symbolic links.
+#[derive(Default)]
+struct Planner {
+    files: LoginFiles,
+    /// The [`target`] of each edit of `files.edits`, in the same order.
+    targets: Vec<PathBuf>,
+}
+
+impl Planner {
+    /// The [`target`] of `path`, and whether an edit of that file is planned already. Notes
+    /// `path` as unreadable when its links can't be followed.
+    fn target(&mut self, path: &Path) -> Target {
+        let target = match target(path.to_path_buf()) {
+            Ok(target) => target,
+            Err(source) => {
+                self.files.unreadable.push(SessionError::Read {
+                    path: path.to_path_buf(),
+                    source,
+                });
+                return Target::Unreadable;
+            }
+        };
+        let planned = self.targets.iter().position(|planned| same_file(planned, &target));
+        planned.map_or(Target::New(target), Target::Planned)
+    }
+
+    /// The content of `path`, or `None` when there is no file. Notes `path` as unreadable when
+    /// reading fails.
+    fn read(&mut self, path: &Path) -> Result<Option<Vec<u8>>, ()> {
+        read(path).map_err(|source| {
+            self.files.unreadable.push(SessionError::Read {
+                path: path.to_path_buf(),
+                source,
+            });
+        })
+    }
+
+    fn push(&mut self, edit: Edit, target: PathBuf) {
+        self.files.edits.push(edit);
+        self.targets.push(target);
     }
 
     /// Adds the edit that puts setup's block with `line` into `path`, a file of `syntax` that the
     /// user also writes.
     fn add_marked(&mut self, path: PathBuf, line: &str, syntax: Syntax) {
-        let mut placement = Placement::BeforeAnyExec;
-        let edit = shared(path, |text| {
-            let placed = marked::with_line(text, line, syntax);
-            placement = placed.placement;
-            placed.text
-        });
-        if let Ok(edit) = &edit
-            && placement == Placement::AfterExec
-        {
-            self.blocks_after_exec.push(edit.path.clone());
+        let Target::New(target) = self.target(&path) else {
+            return;
+        };
+        let Ok(before) = self.read(&path) else {
+            return;
+        };
+        let placed = marked::with_line(before.as_deref().unwrap_or_default(), line, syntax);
+        if placed.placement == Placement::AfterExec {
+            self.files.blocks_after_exec.push(path.clone());
         }
-        self.add(edit);
+        let after = Some(placed.text);
+        self.push(
+            Edit {
+                path,
+                before,
+                after,
+            },
+            target,
+        );
     }
 
-    fn add(&mut self, edit: Result<Edit, SessionError>) {
-        match edit {
-            Ok(edit) => self.edits.push(edit),
-            Err(err) => self.unreadable.push(err),
-        }
+    /// Adds an edit of a file that belongs to setup alone, which `after` makes from the file's
+    /// content.
+    fn add_owned(&mut self, path: PathBuf, after: impl FnOnce(Option<&[u8]>) -> Option<Vec<u8>>) {
+        let Target::New(target) = self.target(&path) else {
+            return;
+        };
+        let Ok(before) = self.read(&path) else {
+            return;
+        };
+        let after = after(before.as_deref());
+        self.push(
+            Edit {
+                path,
+                before,
+                after,
+            },
+            target,
+        );
     }
 
-    /// Adds the removal of `path`, a file that belongs to setup alone, when setup wrote it.
-    fn add_setups(&mut self, path: PathBuf) {
-        match own(path, |_| None) {
-            Ok(edit) if edit.before.as_deref().is_some_and(is_setups_file) => {
-                self.edits.push(edit);
+    /// Adds the removal of setup's blocks from a file that the user also writes.
+    ///
+    /// A missing file stays missing. A file that held only setup's blocks goes as `emptied` says,
+    /// and stays when it is a symbolic link, which a dotfile manager may keep. A file that more
+    /// than one path leads to stays when any of the paths keeps it.
+    fn add_shared_removal(&mut self, path: PathBuf, emptied: Emptied) {
+        let keeps = emptied == Emptied::Keep || path.is_symlink();
+        let target = match self.target(&path) {
+            Target::New(target) => target,
+            Target::Planned(index) => {
+                let edit = &mut self.files.edits[index];
+                if edit.after.is_none() && keeps {
+                    edit.after = Some(Vec::new());
+                }
+                return;
             }
-            Ok(_) => {}
-            Err(err) => self.unreadable.push(err),
+            Target::Unreadable => return,
+        };
+        let Ok(Some(text)) = self.read(&path) else {
+            return;
+        };
+        if marked::spans(&text).next().is_none() {
+            return;
+        }
+        let rest = marked::without_line(&text);
+        let after = (keeps || text.is_empty() || !rest.is_empty()).then_some(rest);
+        self.push(
+            Edit {
+                path,
+                before: Some(text),
+                after,
+            },
+            target,
+        );
+    }
+
+    /// Adds the removal of `path`, a file that belongs to setup alone, when `owned` identifies it
+    /// as setup's.
+    fn add_setups_removal(&mut self, path: PathBuf, owned: fn(&[u8]) -> bool) {
+        let Target::New(target) = self.target(&path) else {
+            return;
+        };
+        let Ok(before) = self.read(&path) else {
+            return;
+        };
+        if before.as_deref().is_some_and(owned) {
+            self.push(
+                Edit {
+                    path,
+                    before,
+                    after: None,
+                },
+                target,
+            );
         }
     }
+}
+
+/// What [`Planner::target`] found for a path.
+enum Target {
+    /// The file of the path, which no planned edit changes yet.
+    New(PathBuf),
+    /// The file of the path is the file of the planned edit at this index.
+    Planned(usize),
+    /// The links of the path can't be followed.
+    Unreadable,
+}
+
+/// The file that `path` leads to through symbolic links, in a form that every path to the file
+/// shares, also when the file doesn't exist yet.
+///
+/// The directory of the file is resolved when it exists, because a home directory may itself be
+/// reached through a link.
+fn target(path: PathBuf) -> io::Result<PathBuf> {
+    let file = follow_links(path)?;
+    if let Some(dir) = file.parent()
+        && let Some(name) = file.file_name()
+        && let Ok(dir) = AbsPathBuf::canonicalize(dir)
+    {
+        return Ok(dir.into_path_buf().joined(name));
+    }
+    Ok(AbsPathBuf::new(file).map_or_else(NotAbsoluteError::into_path_buf, |file| {
+        file.normalize_lexically().into_path_buf()
+    }))
 }
 
 /// Rewrites Atuin's file in `environment.d` when the file is setup's and differs from what this
 /// build would write.
 pub fn refresh_environment_file() -> Result<(), SessionError> {
     let path = try_home_dir()?.joined(ENVIRONMENT_DIR).joined(ENVIRONMENT_FILE);
-    let Some(existing) = read(&path)? else {
+    let Some(existing) = read(&path).map_err(|source| SessionError::Read {
+        path: path.clone(),
+        source,
+    })?
+    else {
         return Ok(());
     };
-    if existing == ENVIRONMENT_CONTENT.as_bytes() || !is_setups_file(&existing) {
+    let expected = environment_content();
+    if existing == expected.as_bytes() || !is_setups_file(&existing) {
         return Ok(());
     }
     Edit {
         path,
         before: Some(existing),
-        after: Some(ENVIRONMENT_CONTENT.as_bytes().to_vec()),
+        after: Some(expected.into_bytes()),
     }
     .apply()
 }
@@ -414,18 +617,6 @@ fn is_setups_file(content: &[u8]) -> bool {
     syntax::is_first_line_of_setups_file(first)
 }
 
-/// An edit of a file that the user also writes, which `edit` turns from its content into the new
-/// content. A missing file counts as empty.
-fn shared(path: PathBuf, edit: impl FnOnce(&[u8]) -> Vec<u8>) -> Result<Edit, SessionError> {
-    let before = read(&path)?;
-    let after = Some(edit(before.as_deref().unwrap_or_default()));
-    Ok(Edit {
-        path,
-        before,
-        after,
-    })
-}
-
 /// What the removal of setup's blocks does with a file that held nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Emptied {
@@ -435,46 +626,11 @@ enum Emptied {
     Keep,
 }
 
-/// The removal of setup's blocks from a file that the user also writes.
-///
-/// A missing file stays missing. A file that held only setup's blocks goes as `emptied` says,
-/// and stays when it is a symbolic link, which a dotfile manager may keep.
-fn shared_removal(path: PathBuf, emptied: Emptied) -> Result<Edit, SessionError> {
-    let before = read(&path)?;
-    let keeps = emptied == Emptied::Keep || path.is_symlink();
-    let after = before.as_deref().and_then(|text| {
-        let rest = marked::without_line(text);
-        (keeps || text.is_empty() || !rest.is_empty()).then_some(rest)
-    });
-    Ok(Edit {
-        path,
-        before,
-        after,
-    })
-}
-
-/// An edit of a file that belongs to setup alone, which `after` makes from the file's content.
-fn own(
-    path: PathBuf,
-    after: impl FnOnce(Option<&[u8]>) -> Option<Vec<u8>>,
-) -> Result<Edit, SessionError> {
-    let before = read(&path)?;
-    let after = after(before.as_deref());
-    Ok(Edit {
-        path,
-        before,
-        after,
-    })
-}
-
-fn read(path: &Path) -> Result<Option<Vec<u8>>, SessionError> {
+fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(content) => Ok(Some(content)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(SessionError::Read {
-            path: path.to_path_buf(),
-            source,
-        }),
+        Err(source) => Err(source),
     }
 }
 
@@ -665,12 +821,12 @@ pub fn write_variables(out: &mut impl io::Write, shell: LoginShell) -> io::Resul
     match shell {
         LoginShell::Sh => {
             for Variable { name, value } in variables() {
-                writeln!(out, "export {name}={value}")?;
+                writeln!(out, "export {name}={}", sh(value))?;
             }
         }
         LoginShell::Fish => {
             for Variable { name, value } in variables() {
-                writeln!(out, "set -gx {name} {value}")?;
+                writeln!(out, "set -gx {name} {}", sh(value))?;
             }
         }
         LoginShell::Nu => {
@@ -886,6 +1042,53 @@ mod tests {
         assert_eq!(home.read("dotfiles/profile").as_deref(), Some("export EDITOR=vi\n"));
     }
 
+    /// When `~/.bash_profile` is a symlink to `.profile`, setup deduplicates the shared target
+    /// across first setup, second setup, and removal, and removal preserves the emptied file so
+    /// Bash doesn't fall through.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::with_user_lines("export EDITOR=vi\n", "export EDITOR=vi\n")]
+    #[case::empty_profile("", "")]
+    fn symlinked_bash_profile_to_profile_deduplicates_setup_and_removal(
+        home: Home,
+        #[case] initial: &str,
+        #[case] expected_after_removal: &str,
+    ) {
+        home.write(".profile", initial);
+        std::os::unix::fs::symlink(".profile", home.path(".bash_profile")).unwrap();
+        let places = Places::find().unwrap();
+        let env = BTreeMap::new();
+
+        let first = LoginFiles::planned_with(
+            "/opt/atuin",
+            &env,
+            &places,
+            LoginShellFile::Sh(home.path(".bash_profile")),
+            Autostart::TurnBackOn,
+        )
+        .unwrap();
+        let applied = first.apply();
+        assert!(applied.failures.is_empty(), "{:?}", applied.failures);
+        assert!(home.read(".profile").unwrap().contains(MARKER));
+        assert!(home.path(".bash_profile").is_symlink());
+
+        let second = LoginFiles::planned_with(
+            "/opt/atuin",
+            &env,
+            &places,
+            LoginShellFile::Sh(home.path(".bash_profile")),
+            Autostart::TurnBackOn,
+        )
+        .unwrap();
+        assert_eq!(second.changes().count(), 0);
+
+        let removal = block_on(LoginFiles::removal()).unwrap();
+        let removed = removal.apply();
+        assert!(removed.failures.is_empty(), "{:?}", removed.failures);
+        assert!(home.path(".bash_profile").is_symlink());
+        assert_eq!(home.read(".profile").as_deref(), Some(expected_after_removal));
+    }
+
     /// Removal takes out what setup wrote, and leaves the user's own lines and files.
     #[rstest]
     #[tokio::test]
@@ -898,7 +1101,7 @@ mod tests {
             ".config/autostart/atuin-desktop-capture.desktop",
             format!("{}\n[Desktop Entry]\n", syntax::MARKER),
         );
-        home.write(".config/environment.d/60-atuin-desktop-capture.conf", ENVIRONMENT_CONTENT);
+        home.write(".config/environment.d/60-atuin-desktop-capture.conf", environment_content());
 
         let removal = LoginFiles::removal().await.unwrap();
         let applied = removal.apply();
@@ -933,6 +1136,35 @@ mod tests {
 
         assert!(applied.failures.is_empty(), "{:?}", applied.failures);
         assert!(!home.path(".config").exists());
+    }
+
+    /// When a file removal fails, the directory-tracking record stays so a subsequent removal can
+    /// finish removing the directories that setup created.
+    #[cfg(unix)]
+    #[rstest]
+    #[tokio::test]
+    #[expect(clippy::future_not_send, reason = "the mock environment belongs to this thread")]
+    async fn failed_removal_keeps_created_dirs_record_for_retry(home: Home) {
+        let applied = LoginFiles::planned(Autostart::TurnBackOn).await.unwrap().apply();
+        assert!(applied.failures.is_empty(), "{:?}", applied.failures);
+        let entry = ".config/autostart/atuin-desktop-capture.desktop";
+        let record = home.path(".atuin/desktop-capture/login-directories");
+        assert!(record.exists());
+
+        // Plan removal, then mutate the autostart file so removing it fails with Changed.
+        let first_removal = LoginFiles::removal().await.unwrap();
+        let original = home.read(entry).unwrap();
+        home.write(entry, format!("{original}\n"));
+        let failed = first_removal.apply();
+        assert!(!failed.failures.is_empty());
+        assert!(record.exists(), "record must stay when removal had failures");
+        assert!(home.path(".config/autostart").exists());
+
+        // Retrying removal succeeds and cleans up both the directory and the record.
+        let retry = LoginFiles::removal().await.unwrap().apply();
+        assert!(retry.failures.is_empty(), "{:?}", retry.failures);
+        assert!(!home.path(".config/autostart").exists());
+        assert!(!record.exists());
     }
 
     /// Removal keeps the directories that existed before setup, including an empty one, and a
@@ -987,7 +1219,8 @@ mod tests {
         assert_eq!(home.read(environment), None);
     }
 
-    /// A file at an owned path whose first line only mentions setup stays untouched.
+    /// A file at an owned path whose first line only mentions setup stays untouched by removal.
+    /// Setup also leaves such a file untouched at the autostart entry path.
     #[rstest]
     fn a_file_that_only_mentions_setup_is_not_setups(
         home: Home,
@@ -1002,6 +1235,11 @@ mod tests {
         home.write(path, content);
 
         refresh_environment_file().unwrap();
+        if path.ends_with(".desktop") {
+            let plan = block_on(LoginFiles::planned(Autostart::TurnBackOn)).unwrap();
+            assert!(plan.changes().all(|edit| !edit.path.ends_with(path)));
+            assert!(plan.apply().failures.is_empty());
+        }
         let removal = block_on(LoginFiles::removal()).unwrap();
         assert!(removal.changes().all(|edit| !edit.path.ends_with(path)));
         assert!(removal.apply().failures.is_empty());
@@ -1035,7 +1273,7 @@ mod tests {
 
     #[rstest]
     fn the_environment_content_starts_with_its_header() {
-        assert!(ENVIRONMENT_CONTENT.starts_with(syntax::ENVIRONMENT_HEADER));
+        assert!(environment_content().starts_with(syntax::ENVIRONMENT_HEADER));
     }
 
     /// A file of Bash that held only setup's block stays, empty, because its presence keeps Bash
@@ -1096,28 +1334,200 @@ mod tests {
         assert!(!entry.contains("Hidden=true"), "{entry}");
     }
 
+    /// Setup leaves alone a file that it didn't write at the path of its autostart entry, and
+    /// says so.
+    #[rstest]
+    fn setup_leaves_a_foreign_autostart_entry_alone(home: Home) {
+        let entry = ".config/autostart/atuin-desktop-capture.desktop";
+        let foreign = "[Desktop Entry]\nExec=/usr/bin/something-else\n";
+        home.write(entry, foreign);
+
+        let files = block_on(LoginFiles::planned(Autostart::TurnBackOn)).unwrap();
+        let applied = files.apply();
+
+        assert!(applied.failures.is_empty(), "{:?}", applied.failures);
+        assert_eq!(home.read(entry).as_deref(), Some(foreign));
+        assert_eq!(files.foreign_autostart_entry, Some(home.path(entry)));
+    }
+
     /// A plan that keeps capture on keeps the autostart entry off when the desktop turned it off,
-    /// even when the desktop rewrote the entry without setup's marker.
+    /// even when the desktop rewrote the entry without setup's marker, and removal also removes
+    /// such a desktop-rewritten entry.
     #[rstest]
     #[case::with_the_marker(format!("{}\n", syntax::MARKER))]
     #[case::without_the_marker(String::new())]
-    fn keeping_capture_on_keeps_the_autostart_entry_off(
+    fn keeping_capture_on_keeps_the_autostart_entry_off_and_removal_removes_it(
         home: Home,
         #[case] leading_comment: String,
     ) {
         let entry = ".config/autostart/atuin-desktop-capture.desktop";
-        home.write(
-            entry,
-            format!("{leading_comment}[Desktop Entry]\nExec=/opt/atuin\nHidden=true\n"),
+        let desktop_rewritten = format!(
+            "{leading_comment}[Desktop Entry]\nExec=/opt/atuin desktop-capture login \
+             --in-desktop-session\nHidden=true\n"
         );
+        home.write(entry, &desktop_rewritten);
 
         let files = block_on(LoginFiles::planned(Autostart::KeepDesktopsChoice)).unwrap();
         let applied = files.apply();
 
         assert!(applied.failures.is_empty(), "{:?}", applied.failures);
-        let entry = home.read(entry).unwrap();
-        assert!(!entry.contains("/opt/atuin"), "{entry}");
-        assert!(entry.ends_with("\nHidden=true\n"), "{entry}");
+        let written = home.read(entry).unwrap();
+        assert!(!written.contains("/opt/atuin"), "{written}");
+        assert!(written.ends_with("\nHidden=true\n"), "{written}");
+
+        let second = block_on(LoginFiles::planned(Autostart::KeepDesktopsChoice)).unwrap();
+        assert_eq!(second.changes().count(), 0);
+        assert_eq!(home.read(entry).as_deref(), Some(written.as_str()));
+
+        // Restore the desktop-rewritten version and verify removal recognizes and deletes it too.
+        home.write(entry, &desktop_rewritten);
+        let removed = block_on(LoginFiles::removal()).unwrap().apply();
+        assert!(removed.failures.is_empty(), "{:?}", removed.failures);
+        assert_eq!(home.read(entry), None);
+    }
+
+    /// When `~/.zprofile` is a symlink to `.profile`, both paths use `Emptied::Remove`. Repeated
+    /// `setup -> removal -> setup -> removal` cycles deduplicate writes and preserve the symlink
+    /// without leaving it dangling.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::absent_profile(None, "")]
+    #[case::empty_profile(Some(""), "")]
+    #[case::with_user_lines(Some("export EDITOR=vi\n"), "export EDITOR=vi\n")]
+    fn symlinked_zprofile_to_profile_survives_repeated_setup_and_removal(
+        home: Home,
+        #[case] initial: Option<&str>,
+        #[case] expected_after_removal: &str,
+    ) {
+        if let Some(content) = initial {
+            home.write(".profile", content);
+        }
+        std::os::unix::fs::symlink(".profile", home.path(".zprofile")).unwrap();
+        let places = Places::find().unwrap();
+        let env = BTreeMap::new();
+
+        for _ in 0..2 {
+            let setup = LoginFiles::planned_with(
+                "/opt/atuin",
+                &env,
+                &places,
+                LoginShellFile::Sh(home.path(".zprofile")),
+                Autostart::TurnBackOn,
+            )
+            .unwrap();
+            let applied = setup.apply();
+            assert!(applied.failures.is_empty(), "{:?}", applied.failures);
+            assert!(home.path(".zprofile").is_symlink());
+            assert!(home.read(".profile").unwrap().contains(MARKER));
+
+            let idempotent = LoginFiles::planned_with(
+                "/opt/atuin",
+                &env,
+                &places,
+                LoginShellFile::Sh(home.path(".zprofile")),
+                Autostart::TurnBackOn,
+            )
+            .unwrap();
+            assert_eq!(idempotent.changes().count(), 0);
+
+            let removed = block_on(LoginFiles::removal()).unwrap().apply();
+            assert!(removed.failures.is_empty(), "{:?}", removed.failures);
+            assert!(home.path(".zprofile").is_symlink());
+            assert_eq!(home.read(".profile").as_deref(), Some(expected_after_removal));
+        }
+    }
+
+    /// How a dangling symlink reaches `.profile` in [`dangling_symlink_deduplicates_before_target_exists`].
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    enum DanglingLinkKind {
+        DirectorySymlink,
+        ParentDir,
+    }
+
+    /// Dangling symlinks targeting `.profile` through a directory symlink or `..` deduplicate
+    /// against `~/.profile` before `.profile` exists.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::directory_symlink(DanglingLinkKind::DirectorySymlink)]
+    #[case::parent_dir(DanglingLinkKind::ParentDir)]
+    fn dangling_symlink_deduplicates_before_target_exists(#[case] kind: DanglingLinkKind) {
+        let root = tempfile::tempdir().unwrap();
+        let real_home = root.path().join("var/home/user");
+        let home_link = root.path().join("home/user");
+        std::fs::create_dir_all(real_home.join("sub")).unwrap();
+        std::fs::create_dir_all(home_link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real_home, &home_link).unwrap();
+        let link_target = match kind {
+            DanglingLinkKind::DirectorySymlink => real_home.join(".profile"),
+            DanglingLinkKind::ParentDir => PathBuf::from("sub/../.profile"),
+        };
+        std::os::unix::fs::symlink(&link_target, real_home.join(".zprofile")).unwrap();
+
+        let env = MockEnv::install();
+        env.set("HOME", &home_link);
+        let places = Places::find().unwrap();
+        let location = BTreeMap::new();
+
+        let first = LoginFiles::planned_with(
+            "/opt/atuin",
+            &location,
+            &places,
+            LoginShellFile::Sh(home_link.join(".zprofile")),
+            Autostart::TurnBackOn,
+        )
+        .unwrap();
+        let applied = first.apply();
+        assert!(applied.failures.is_empty(), "{:?}", applied.failures);
+        assert!(real_home.join(".zprofile").is_symlink());
+        assert!(std::fs::read_to_string(real_home.join(".profile")).unwrap().contains(MARKER));
+
+        let second = LoginFiles::planned_with(
+            "/opt/atuin",
+            &location,
+            &places,
+            LoginShellFile::Sh(home_link.join(".zprofile")),
+            Autostart::TurnBackOn,
+        )
+        .unwrap();
+        assert_eq!(second.changes().count(), 0);
+    }
+
+    /// Line breaks in `atuin`'s path or in location environment variables are rejected so login
+    /// files never emit malformed multi-line blocks.
+    #[rstest]
+    #[case::newline_in_path("/opt/at\nuin", None)]
+    #[case::cr_in_path("/opt/at\ruin", None)]
+    #[case::newline_in_env("/opt/atuin", Some(("ATUIN_HOME", "/tmp/a\nb")))]
+    #[case::cr_in_env("/opt/atuin", Some(("ATUIN_CONFIG_DIR", "/tmp/a\rb")))]
+    fn planned_rejects_multiline_paths_and_env(
+        home: Home,
+        #[case] atuin: &str,
+        #[case] var: Option<(&str, &str)>,
+    ) {
+        let places = Places::find().unwrap();
+        let mut env = BTreeMap::new();
+        if let Some((k, v)) = var {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+
+        let err = LoginFiles::planned_with(
+            atuin,
+            &env,
+            &places,
+            LoginShellFile::Profile,
+            Autostart::TurnBackOn,
+        )
+        .unwrap_err();
+        drop(home);
+        match var {
+            None => assert!(matches!(err, SessionError::MultilineExecutablePath), "{err:?}"),
+            Some((expected_name, _)) => assert!(
+                matches!(&err, SessionError::MultilineEnv { name } if name == expected_name),
+                "{err:?}"
+            ),
+        }
+        assert!(err.to_string().contains("line break"), "{err}");
     }
 
     /// A symbolic link to a file that doesn't exist yet, such as a dotfile manager's, gets the
@@ -1210,16 +1620,19 @@ mod tests {
     /// they are.
     #[rstest]
     #[case::differs(
-        Some("# Written by atuin setup. Some other content.\nACCESSIBILITY_ENABLED=1\n"),
-        Some(ENVIRONMENT_CONTENT)
+        Some("# Written by atuin setup. Some other content.\nACCESSIBILITY_ENABLED=1\n".to_owned()),
+        Some(environment_content())
     )]
-    #[case::current(Some(ENVIRONMENT_CONTENT), Some(ENVIRONMENT_CONTENT))]
-    #[case::someone_elses(Some("ACCESSIBILITY_ENABLED=1\n"), Some("ACCESSIBILITY_ENABLED=1\n"))]
+    #[case::current(Some(environment_content()), Some(environment_content()))]
+    #[case::someone_elses(
+        Some("ACCESSIBILITY_ENABLED=1\n".to_owned()),
+        Some("ACCESSIBILITY_ENABLED=1\n".to_owned())
+    )]
     #[case::missing(None, None)]
     fn refreshes_the_environment_file_when_it_differs(
         home: Home,
-        #[case] before: Option<&str>,
-        #[case] after: Option<&str>,
+        #[case] before: Option<String>,
+        #[case] after: Option<String>,
     ) {
         let path = ".config/environment.d/60-atuin-desktop-capture.conf";
         if let Some(before) = before {
@@ -1228,7 +1641,7 @@ mod tests {
 
         refresh_environment_file().unwrap();
 
-        assert_eq!(home.read(path).as_deref(), after);
+        assert_eq!(home.read(path), after);
     }
 
     #[rstest]

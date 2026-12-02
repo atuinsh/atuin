@@ -148,6 +148,17 @@ impl From<Kind> for SegmentKind {
     }
 }
 
+/// The localized name of one segment kind.
+pub fn kind_name(kind: SegmentKind) -> String {
+    match kind {
+        SegmentKind::Unspecified => fl!("desktop-capture-kind-unknown"),
+        SegmentKind::Active => fl!("desktop-capture-kind-active"),
+        SegmentKind::Dialog => fl!("desktop-capture-kind-dialog"),
+        SegmentKind::Background => fl!("desktop-capture-kind-background"),
+        SegmentKind::Notification => fl!("desktop-capture-kind-notification"),
+    }
+}
+
 /// The localized names of the segment kinds, looked up once for a listing.
 pub struct KindNames {
     unknown: String,
@@ -160,11 +171,11 @@ pub struct KindNames {
 impl KindNames {
     pub fn look_up() -> Self {
         Self {
-            unknown: fl!("desktop-capture-kind-unknown"),
-            active: fl!("desktop-capture-kind-active"),
-            dialog: fl!("desktop-capture-kind-dialog"),
-            background: fl!("desktop-capture-kind-background"),
-            notification: fl!("desktop-capture-kind-notification"),
+            unknown: kind_name(SegmentKind::Unspecified),
+            active: kind_name(SegmentKind::Active),
+            dialog: kind_name(SegmentKind::Dialog),
+            background: kind_name(SegmentKind::Background),
+            notification: kind_name(SegmentKind::Notification),
         }
     }
 

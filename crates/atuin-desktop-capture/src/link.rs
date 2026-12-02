@@ -368,10 +368,6 @@ mod tests {
         ]
     }
 
-    fn block_on<T>(future: impl Future<Output = T>) -> T {
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
-    }
-
     async fn round_trip<F>(frame: &F) -> F
     where
         F: Serialize + DeserializeOwned,
@@ -386,15 +382,16 @@ mod tests {
 
     #[rstest]
     fn frames_round_trip() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         TestRunner::default()
             .run(&daemon_frame(), |frame| {
-                prop_assert_eq!(block_on(round_trip(&frame)), frame);
+                prop_assert_eq!(runtime.block_on(round_trip(&frame)), frame);
                 Ok(())
             })
             .unwrap();
         TestRunner::default()
             .run(&helper_frame(), |frame| {
-                let back = block_on(round_trip(&frame));
+                let back = runtime.block_on(round_trip(&frame));
                 if let HelperFrame::Record(Record::Snapshot(Snapshot {
                     content: SnapshotContent::Changed(content),
                     ..

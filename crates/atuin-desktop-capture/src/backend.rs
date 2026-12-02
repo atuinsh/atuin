@@ -137,7 +137,6 @@ pub struct ReadStats {
     pub completeness: Completeness,
     /// Elements that did not tell their role, which the read leaves out with everything below
     /// them.
-    #[cfg_attr(feature = "link", serde(default))]
     pub unknown_roles: usize,
 }
 
@@ -253,8 +252,6 @@ pub struct Limits {
     /// The read stops after this much time and reports [`Completeness::OutOfTime`].
     pub budget: Duration,
     pub extent: Extent,
-    /// Capture sets this field for each read from its setting of private windows.
-    pub private_windows: PrivateWindows,
 }
 
 impl Default for Limits {
@@ -263,7 +260,6 @@ impl Default for Limits {
             max_nodes: 20_000,
             budget: Duration::from_millis(1500),
             extent: Extent::default(),
-            private_windows: PrivateWindows::default(),
         }
     }
 }
@@ -287,12 +283,12 @@ pub struct Notice {
     /// The name in `app` is the one that the sender chose. The process can tell which
     /// application sent the notification when that name is not the application's own.
     pub pid: Option<u32>,
-    /// The id of the application's desktop entry, such as `org.gnome.Fractal`, when the
-    /// notification names one besides `app`. Empty otherwise.
+    /// The platform identifier of the application that sent the notification, such as a desktop
+    /// entry id or a bundle id, when the platform provides one besides `app`.
     ///
-    /// The sender chooses this id too. Capture checks the filter against the names that the
-    /// id stands for.
-    pub app_id: String,
+    /// The sender chooses this id too. Capture resolves it through [`Backend::identify_app_id`]
+    /// and checks the filter against both the id and the names that it stands for.
+    pub app_id: Option<String>,
     pub title: String,
     /// The text below the title, without markup.
     pub body: String,
@@ -352,20 +348,6 @@ pub enum Screen {
     Unlocked,
 }
 
-/// How often one kind of platform event arrived from one application.
-///
-/// The counts include the events that [`Backend::next`] filtered out, so they show how noisy
-/// an application is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EventCount<A> {
-    pub app: A,
-    /// The platform's event, such as `object:state-changed`.
-    pub event: &'static str,
-    /// The platform's qualifier of the event, such as `focused`. Empty when there is none.
-    pub detail: String,
-    pub count: u64,
-}
-
 /// What a lookup of the application behind a process found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessApp<A> {
@@ -378,12 +360,11 @@ pub enum ProcessApp<A> {
     Unknown,
 }
 
-/// What the platform knows about the application of an app id, such as the id of a Flatpak
-/// application or of a desktop entry.
+/// What the platform knows about the application of an app id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppIdentity<A> {
-    /// The names in the application's desktop entry: its name, and then its translations.
-    pub entry_names: Vec<String>,
+    /// The display names associated with the id, such as a localized application name.
+    pub names: Vec<String>,
     /// The running applications that belong to the id.
     pub apps: Vec<A>,
 }
@@ -391,7 +372,7 @@ pub struct AppIdentity<A> {
 impl<A> Default for AppIdentity<A> {
     fn default() -> Self {
         Self {
-            entry_names: Vec::new(),
+            names: Vec::new(),
             apps: Vec::new(),
         }
     }
@@ -618,10 +599,24 @@ pub trait Backend: Platform + Sized + Send + Sync {
 
     fn active_window(&self) -> impl Future<Output = Option<Self::Window>> + Send;
 
+    /// Returns the currently active window of `app`, or `None` when `app` doesn't have an active
+    /// window.
+    ///
+    /// The returned handle should refer to a top-level window of `app`, though capture also
+    /// normalizes it with [`top_level`](Self::top_level) before comparing it with the followed
+    /// window.
     fn active_window_of(
         &self,
         app: &Self::App,
     ) -> impl Future<Output = Option<Self::Window>> + Send;
+
+    /// Reports whether the screen is currently locked.
+    ///
+    /// Capture checks this when it starts so it skips reading windows while the screen is locked.
+    /// Backends that don't track the screen state report [`Screen::Unlocked`].
+    fn screen(&self) -> Screen {
+        Screen::Unlocked
+    }
 
     /// Returns the top-level window that an activation of `window` refers to.
     ///
@@ -652,11 +647,13 @@ pub trait Backend: Platform + Sized + Send + Sync {
         async { Vec::new() }
     }
 
-    /// Reads the content of `window` within `limits`.
+    /// Reads the content of `window` within `limits`, handling private browser windows according
+    /// to `private_windows`.
     fn read(
         &self,
         window: &Self::Window,
         limits: Limits,
+        private_windows: PrivateWindows,
     ) -> impl Future<Output = Result<Reading, Error>> + Send;
 
     /// Waits for the next event that matters to capture. Cancelling the wait doesn't lose
@@ -672,9 +669,6 @@ pub trait Backend: Platform + Sized + Send + Sync {
 
     /// Starts the reading that the backend does on its own, which capture needs while it runs.
     fn resume(&self) {}
-
-    /// Takes the counts of every platform event received since the last call.
-    fn take_event_counts(&mut self) -> impl Iterator<Item = EventCount<Self::App>> + use<Self>;
 }
 
 /// The diagnostics that tell why an application exposes little or nothing.

@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use atuin_common::harnesstools::AnyHarness;
 use atuin_common::string::NonNulStr;
 use jiff::Timestamp;
 use serde_json::error::Category;
@@ -79,21 +80,12 @@ pub enum HookEvent {
     },
 }
 
-/// The harness whose prompts the hook adds context to (see `prompt_context::write_context`).
-const CLAUDE_CODE: &str = "claude-code";
-
-/// The harness whose bare `tool_response` ends in the exit code.
-const KIRO: &str = "kiro";
-
-/// The harness whose events come in a shape of their own, [`WireHermesEvent`].
-const HERMES: &str = "hermes";
-
 impl HookEvent {
-    /// Reduce a decoded wire event from `harness` (the name `atuin hook` was given) to a
-    /// [`HookEvent`], or `None` when we don't care about the given event.
+    /// Reduce a decoded wire event from `harness` to a [`HookEvent`], or `None` when we don't care
+    /// about the given event.
     ///
     /// We **don't** care about:
-    ///   - Prompts in a harness other than Claude Code, or without a session.
+    ///   - Prompts without a session.
     ///   - A session's start that names no session or directory.
     ///   - Non-shell tool invocations.
     ///   - Tool invocations which are missing a `tool_use_id`, unless the session and the
@@ -101,10 +93,9 @@ impl HookEvent {
     ///   - Commands started in the background (Copilot's `mode: async`, Kiro's
     ///     `run_in_background`): their end says only that they started, so recording one would
     ///     give it the wrong exit and duration.
-    fn reduce(wire: WireHookEvent, harness: &str) -> Option<Self> {
+    fn reduce(wire: WireHookEvent, harness: AnyHarness) -> Option<Self> {
         if wire.hook_event_name == HookEventName::UserPromptSubmit {
-            let session_id =
-                wire.session_id.filter(|id| !id.is_empty() && harness == CLAUDE_CODE)?;
+            let session_id = wire.session_id.filter(|id| !id.is_empty())?;
             return Some(HookEvent::PromptSubmitted { session_id });
         }
         if wire.hook_event_name == HookEventName::SessionStart {
@@ -147,7 +138,7 @@ impl HookEvent {
                 // with the exit in its transcript, so a line the command printed is never read
                 // as one.
                 let exit = wire.tool_response.and_then(|response| match harness {
-                    KIRO => response.kiro_exit_code(),
+                    AnyHarness::Kiro(_) => response.kiro_exit_code(),
                     _ => response.exit_code(),
                 });
                 Some(HookEvent::End {
@@ -235,17 +226,19 @@ fn failure_exit_code(error: &str) -> Option<i64> {
 
 impl HookEvent {
     /// Parse a raw hook payload (the JSON `harness` writes to stdin) into a [`HookEvent`], or
-    /// `None` when there is nothing to record. The harness name decides only what a bare
-    /// `tool_response` says (see [`Self::reduce`]).
+    /// `None` when there is nothing to record. `harness` selects the Hermes wire schema and
+    /// decides what a bare `tool_response` says (see [`Self::reduce`]).
     ///
     /// Well-formed JSON that doesn't fit the hook-event schema yields `Ok(None)`.
     ///
     /// Only *malformed* JSON (a syntax error or truncated input) is surfaced as a
     /// [`ParseError`]: an agent could never send that legitimately, so it signals
     /// a real fault worth seeing.
-    pub fn from_json_str(input: &str, harness: &str) -> Result<Option<Self>, ParseError> {
+    pub fn from_json_str(input: &str, harness: AnyHarness) -> Result<Option<Self>, ParseError> {
         let parsed = match harness {
-            HERMES => serde_json::from_str::<WireHermesEvent>(input).map(Self::reduce_hermes),
+            AnyHarness::Hermes(_) => {
+                serde_json::from_str::<WireHermesEvent>(input).map(Self::reduce_hermes)
+            }
             _ => {
                 serde_json::from_str::<WireHookEvent>(input).map(|wire| Self::reduce(wire, harness))
             }
@@ -264,11 +257,20 @@ impl HookEvent {
 
 #[cfg(test)]
 mod tests {
+    use atuin_common::harnesstools::ccode::Ccode;
+    use atuin_common::harnesstools::codex::Codex;
+    use atuin_common::harnesstools::hermes::Hermes;
+    use atuin_common::harnesstools::kiro::Kiro;
     use proptest::prelude::*;
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
+
+    const CLAUDE: AnyHarness = AnyHarness::ClaudeCode(Ccode);
+    const CODEX: AnyHarness = AnyHarness::Codex(Codex);
+    const HERMES: AnyHarness = AnyHarness::Hermes(Hermes);
+    const KIRO: AnyHarness = AnyHarness::Kiro(Kiro);
 
     fn non_nul(s: &str) -> NonNulStr {
         NonNulStr::new(s.to_owned()).unwrap()
@@ -619,9 +621,9 @@ mod tests {
         }),
         None
     )]
-    /// The harness name only decides what a bare `tool_response` says, which none of these have.
+    /// The harness only decides what a bare `tool_response` says, which none of these have.
     fn parses_agent_event(#[case] input: serde_json::Value, #[case] expected: Option<HookEvent>) {
-        assert_eq!(HookEvent::from_json_str(&input.to_string(), "claude-code").unwrap(), expected);
+        assert_eq!(HookEvent::from_json_str(&input.to_string(), CLAUDE).unwrap(), expected);
     }
 
     #[rstest]
@@ -742,14 +744,16 @@ mod tests {
             cwd: PathBuf::from("/tmp/kiro-play"),
         })
     )]
-    #[case::kiro_user_prompt_submit_skipped(
+    #[case::kiro_user_prompt_submit(
         json!({
             "session_id": "sess_0550199b-937b-4dd4-94e0-6901bd990fb0",
             "hook_event_name": "UserPromptSubmit",
             "cwd": "/tmp/kiro-play",
             "prompt": "I need the current unix time in nanoseconds from this machine: run the shell command 'date +%s%N' with your shell tool and report the exact number it prints."
         }),
-        None
+        Some(HookEvent::PromptSubmitted {
+            session_id: "sess_0550199b-937b-4dd4-94e0-6901bd990fb0".to_owned(),
+        })
     )]
     #[case::kiro_stop_skipped(
         json!({
@@ -760,7 +764,7 @@ mod tests {
         None
     )]
     fn parses_kiro_event(#[case] input: serde_json::Value, #[case] expected: Option<HookEvent>) {
-        assert_eq!(HookEvent::from_json_str(&input.to_string(), "kiro").unwrap(), expected);
+        assert_eq!(HookEvent::from_json_str(&input.to_string(), KIRO).unwrap(), expected);
     }
 
     /// The session the Hermes cases below ran in, a gateway-made id (Hermes v0.23.0).
@@ -973,7 +977,7 @@ mod tests {
         None
     )]
     fn parses_hermes_event(#[case] input: serde_json::Value, #[case] expected: Option<HookEvent>) {
-        assert_eq!(HookEvent::from_json_str(&input.to_string(), "hermes").unwrap(), expected);
+        assert_eq!(HookEvent::from_json_str(&input.to_string(), HERMES).unwrap(), expected);
     }
 
     /// Codex serializes `tool_response` as a bare string, unlike the object
@@ -985,22 +989,22 @@ mod tests {
     /// `Exit Code: 7` itself is not read as exit 7. Only Kiro's bare response ends that way.
     #[rstest]
     #[case::codex_string_tool_response(
-        "codex",
+        CODEX,
         r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"example-call","session_id":"example-session","cwd":"/tmp","tool_input":{"command":"printf probe"},"tool_response":"probe"}"#,
         Some(HookEvent::End { tool_use_id: "example-call".into(), exit: None, transcript: None, duration: None })
     )]
     #[case::codex_output_that_prints_an_exit_code(
-        "codex",
+        CODEX,
         r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"example-call","session_id":"example-session","cwd":"/tmp","tool_input":{"command":"echo 'Exit Code: 7'"},"tool_response":"Exit Code: 7\n"}"#,
         Some(HookEvent::End { tool_use_id: "example-call".into(), exit: None, transcript: None, duration: None })
     )]
     #[case::kiro_output_ending_in_its_exit_code(
-        "kiro",
+        KIRO,
         r#"{"hook_event_name":"PostToolUse","tool_name":"execute_bash","session_id":"example-session","cwd":"/tmp","tool_input":{"command":"exit 7"},"tool_response":"Output:\n\n\n\nExit Code: 7"}"#,
         Some(HookEvent::End { tool_use_id: correlation_key("example-session", "exit 7"), exit: Some(7), transcript: None, duration: None })
     )]
     fn a_bare_tool_response_says_the_exit_for_kiro_alone(
-        #[case] harness: &str,
+        #[case] harness: AnyHarness,
         #[case] input: &str,
         #[case] expected: Option<HookEvent>,
     ) {
@@ -1016,7 +1020,7 @@ mod tests {
         r#"{"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": 5, "tool_input": {"command": "ls"}}"#
     )]
     fn well_formed_non_events_are_skipped(#[case] input: &str) {
-        assert_eq!(HookEvent::from_json_str(input, "claude-code").unwrap(), None);
+        assert_eq!(HookEvent::from_json_str(input, CLAUDE).unwrap(), None);
     }
 
     /// Malformed JSON is a genuine fault an agent could never send by design,
@@ -1025,7 +1029,7 @@ mod tests {
     #[case::not_json("not json")]
     #[case::truncated(r#"{"tool_name":"#)]
     fn malformed_json_is_an_error(#[case] input: &str) {
-        let err = HookEvent::from_json_str(input, "claude-code").unwrap_err();
+        let err = HookEvent::from_json_str(input, CLAUDE).unwrap_err();
         let ParseError::MalformedJson { line, column, .. } = err;
 
         assert!(line >= 1 && column >= 1, "position should be 1-based, got {line}:{column}");
@@ -1039,7 +1043,7 @@ mod tests {
         /// Any Bash `PreToolUse` with a non-empty command becomes a `Start`
         /// carrying that command, the tool id, and the optional description as
         /// intent — regardless of the surrounding fields.
-        #[test]
+        #[rstest]
         fn bash_pre_tool_use_yields_start(
             command in r"[^\p{Cc}]+",
             tool_use_id in r"[^\p{Cc}]+",
@@ -1058,7 +1062,7 @@ mod tests {
             });
 
             prop_assert_eq!(
-                HookEvent::from_json_str(&input.to_string(), "claude-code").unwrap(),
+                HookEvent::from_json_str(&input.to_string(), CLAUDE).unwrap(),
                 Some(HookEvent::Start {
                     command: NonNulStr::new(command).unwrap(),
                     intent: description,
@@ -1070,7 +1074,7 @@ mod tests {
         }
 
         /// Any Bash `PostToolUse` reports the exit code verbatim, for every i64.
-        #[test]
+        #[rstest]
         fn bash_post_tool_use_reports_exit_code(
             exit in any::<i64>(),
             tool_use_id in r"[^\p{Cc}]+",
@@ -1083,14 +1087,14 @@ mod tests {
             });
 
             prop_assert_eq!(
-                HookEvent::from_json_str(&input.to_string(), "claude-code").unwrap(),
+                HookEvent::from_json_str(&input.to_string(), CLAUDE).unwrap(),
                 Some(HookEvent::End { tool_use_id, exit: Some(exit), transcript: None, duration: None })
             );
         }
 
         /// `PostToolUseFailure` records exit 1, whatever the response claims,
         /// unless its error says the exit code.
-        #[test]
+        #[rstest]
         fn failure_without_an_exit_code_in_its_error_exits_one(
             reported_exit in any::<i64>(),
             tool_use_id in r"[^\p{Cc}]+",
@@ -1103,13 +1107,13 @@ mod tests {
             });
 
             prop_assert_eq!(
-                HookEvent::from_json_str(&input.to_string(), "claude-code").unwrap(),
+                HookEvent::from_json_str(&input.to_string(), CLAUDE).unwrap(),
                 Some(HookEvent::End { tool_use_id, exit: Some(1), transcript: None, duration: None })
             );
         }
 
         /// Any tool other than a shell is skipped, whatever the event or fields.
-        #[test]
+        #[rstest]
         fn non_shell_tool_is_always_skipped(
             tool_name in r"[^\p{Cc}]+".prop_filter(
                 "must not be a shell tool",
@@ -1131,7 +1135,7 @@ mod tests {
                 "tool_use_id": tool_use_id,
             });
 
-            prop_assert_eq!(HookEvent::from_json_str(&input.to_string(), "claude-code").unwrap(), None);
+            prop_assert_eq!(HookEvent::from_json_str(&input.to_string(), CLAUDE).unwrap(), None);
         }
     }
 }

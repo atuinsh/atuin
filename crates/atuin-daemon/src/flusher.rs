@@ -38,7 +38,7 @@ impl DirtyFlag {
         if !self.0.swap(false, Ordering::Acquire) {
             return Ok(());
         }
-        persist().inspect_err(|_| self.0.store(true, Ordering::Relaxed))
+        persist().inspect_err(|_| self.0.store(true, Ordering::Release))
     }
 }
 
@@ -56,7 +56,7 @@ pub trait Persist: Send + Sync + 'static {
 pub struct Flusher {
     task: JoinHandle<()>,
     #[cfg_attr(
-        not(feature = "desktop-capture"),
+        all(not(feature = "desktop-capture"), not(test)),
         expect(dead_code, reason = "only desktop capture stops its flusher")
     )]
     stop: Arc<Notify>,
@@ -79,8 +79,9 @@ impl Flusher {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
-                    _ = interval.tick() => {}
+                    biased;
                     () = stopped.notified() => return,
+                    _ = interval.tick() => {}
                 }
                 let Some(store) = store.upgrade() else {
                     return;
@@ -103,7 +104,7 @@ impl Flusher {
 
     /// Ends the task after its current persist, if any, and waits for it to end.
     #[cfg_attr(
-        not(feature = "desktop-capture"),
+        all(not(feature = "desktop-capture"), not(test)),
         expect(dead_code, reason = "only desktop capture stops its flusher")
     )]
     pub async fn stop(mut self) {
@@ -122,9 +123,60 @@ impl Drop for Flusher {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use parking_lot::Mutex;
     use rstest::rstest;
 
     use super::*;
+
+    struct FakeStore {
+        dirty: DirtyFlag,
+        persists: AtomicUsize,
+        fail: AtomicBool,
+        persisted: Notify,
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        entered: Notify,
+    }
+
+    impl FakeStore {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                dirty: DirtyFlag::default(),
+                persists: AtomicUsize::new(0),
+                fail: AtomicBool::new(false),
+                persisted: Notify::new(),
+                gate: Mutex::new(None),
+                entered: Notify::new(),
+            })
+        }
+
+        fn persists(&self) -> usize {
+            self.persists.load(Ordering::Acquire)
+        }
+    }
+
+    impl Persist for FakeStore {
+        fn dirty(&self) -> &DirtyFlag {
+            &self.dirty
+        }
+
+        fn persist(&self) -> fjall::Result<()> {
+            self.entered.notify_one();
+            let gate = self.gate.lock().take();
+            if let Some(rx) = gate {
+                let _ = rx.recv();
+            }
+            self.persists.fetch_add(1, Ordering::AcqRel);
+            let result = if self.fail.load(Ordering::Acquire) {
+                Err(fjall::Error::Poisoned)
+            } else {
+                Ok(())
+            };
+            self.persisted.notify_one();
+            result
+        }
+    }
 
     #[rstest]
     fn a_failed_persist_leaves_the_flag_marked() {
@@ -149,5 +201,74 @@ mod tests {
         .expect("persisted");
         assert_eq!(persists, 1);
         assert!(!flag.is_marked());
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn flusher_persists_marked_writes_and_retries_after_failure() {
+        let store = FakeStore::new();
+        let flusher = Flusher::spawn(Arc::downgrade(&store), "test");
+
+        // Clean initial tick skips persist.
+        tokio::task::yield_now().await;
+        assert_eq!(store.persists(), 0);
+
+        // Round 1: mark with failure -> flusher leaves flag marked and retries on the next tick.
+        store.fail.store(true, Ordering::Release);
+        store.dirty.mark();
+        tokio::time::advance(Flusher::SYNC_INTERVAL).await;
+        store.persisted.notified().await;
+        assert_eq!(store.persists(), 1);
+        assert!(store.dirty.is_marked());
+
+        // Retry succeeds and clears the flag.
+        store.fail.store(false, Ordering::Release);
+        tokio::time::advance(Flusher::SYNC_INTERVAL).await;
+        store.persisted.notified().await;
+        assert_eq!(store.persists(), 2);
+        assert!(!store.dirty.is_marked());
+
+        // Round 2: clean tick skips, then a second mark persists cleanly.
+        tokio::time::advance(Flusher::SYNC_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(store.persists(), 2);
+
+        store.dirty.mark();
+        tokio::time::advance(Flusher::SYNC_INTERVAL).await;
+        store.persisted.notified().await;
+        assert_eq!(store.persists(), 3);
+        assert!(!store.dirty.is_marked());
+
+        flusher.stop().await;
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn flusher_stop_waits_for_an_in_flight_persist() {
+        let store = FakeStore::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        *store.gate.lock() = Some(rx);
+        store.dirty.mark();
+        let flusher = Flusher::spawn(Arc::downgrade(&store), "test");
+
+        store.entered.notified().await;
+        let stop = tokio::spawn(flusher.stop());
+        tokio::task::yield_now().await;
+        assert!(!stop.is_finished(), "stop waits until the persist completes");
+
+        tx.send(()).expect("unblock persist");
+        stop.await.expect("stop finished");
+        assert_eq!(store.persists(), 1);
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn flusher_exits_when_store_is_dropped() {
+        let store = FakeStore::new();
+        let mut flusher = Flusher::spawn(Arc::downgrade(&store), "test");
+        drop(store);
+
+        tokio::time::advance(Flusher::SYNC_INTERVAL).await;
+        (&mut flusher.task).await.expect("flusher exited cleanly");
     }
 }

@@ -17,9 +17,11 @@ use core_foundation::runloop::{
     CFRunLoopTimerSetNextFireDate, kCFRunLoopDefaultMode,
 };
 use core_foundation::string::CFString;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSString};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString,
+};
 
 use super::element::{Element, Pid};
 use super::ffi;
@@ -88,10 +90,6 @@ impl Delivery {
     pub const unsafe fn new(callback: ffi::AXObserverCallback, context: *mut c_void) -> Self {
         Self { callback, context }
     }
-
-    pub const fn context(&self) -> *mut c_void {
-        self.context
-    }
 }
 
 /// An `AXObserver` on the run loop of this thread, which leaves the run loop when dropped.
@@ -103,8 +101,10 @@ impl Drop for AxObserver {
         let source = unsafe { ffi::AXObserverGetRunLoopSource(self.0.as_CFTypeRef()) };
         // SAFETY: every thread has a run loop.
         let run_loop = unsafe { CFRunLoopGetCurrent() };
-        // SAFETY: the run loop and the source are live, and the mode is a valid constant.
-        unsafe { CFRunLoopRemoveSource(run_loop, source, kCFRunLoopDefaultMode) };
+        // SAFETY: `kCFRunLoopDefaultMode` is a constant symbol for the lifetime of the process.
+        let mode = unsafe { kCFRunLoopDefaultMode };
+        // SAFETY: the run loop and the source are live, and `mode` is a valid run-loop mode.
+        unsafe { CFRunLoopRemoveSource(run_loop, source, mode) };
     }
 }
 
@@ -156,8 +156,10 @@ pub fn observe(
     let source = unsafe { ffi::AXObserverGetRunLoopSource(observer.as_CFTypeRef()) };
     // SAFETY: every thread has a run loop.
     let run_loop = unsafe { CFRunLoopGetCurrent() };
-    // SAFETY: the run loop and the source are live, and the mode is a valid constant.
-    unsafe { CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode) };
+    // SAFETY: `kCFRunLoopDefaultMode` is a constant symbol for the lifetime of the process.
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    // SAFETY: the run loop and the source are live, and `mode` is a valid run-loop mode.
+    unsafe { CFRunLoopAddSource(run_loop, source, mode) };
     Some(AxObserver(observer))
 }
 
@@ -200,25 +202,41 @@ impl ObserveRetry {
         self.0.contains_key(&app)
     }
 
-    /// Runs `attempt` to observe `app`, and spaces the next attempts by [`OBSERVE_RETRY`] for as
-    /// long as `app` keeps refusing.
+    /// Runs `attempt` to observe `app`, and spaces the next attempts by [`OBSERVE_RETRY`] from
+    /// when `attempt` finishes for as long as `app` keeps refusing.
     pub fn attempt(
         &mut self,
         app: Pid,
-        now: Instant,
         attempt: impl FnOnce() -> Option<AxObserver>,
     ) -> Option<AxObserver> {
+        self.attempt_with_clock(app, attempt, Instant::now)
+    }
+
+    /// Runs `attempt` and schedules the next retry relative to the timestamp returned by `after`
+    /// once `attempt` completes.
+    fn attempt_with_clock<T>(
+        &mut self,
+        app: Pid,
+        attempt: impl FnOnce() -> Option<T>,
+        after: impl FnOnce() -> Instant,
+    ) -> Option<T> {
         let observer = attempt();
         if observer.is_some() {
             self.0.remove(&app);
         } else {
+            let finished = after();
             let refused = self.0.entry(app).or_insert_with(|| Refused {
-                retry_at: now,
+                retry_at: finished,
                 delays: OBSERVE_RETRY.delays(),
             });
-            refused.retry_at = now + refused.delays.next_delay();
+            refused.retry_at = finished + refused.delays.next_delay();
         }
         observer
+    }
+
+    /// Forgets `app`, such as when its process exits.
+    pub fn forget(&mut self, app: Pid) {
+        self.0.remove(&app);
     }
 
     /// Forgets the applications that `kept` rejects.
@@ -227,27 +245,42 @@ impl ObserveRetry {
     }
 }
 
-/// An observer that a notification center calls, removed when dropped.
+/// An observer that a notification center calls on the main operation queue, removed when
+/// dropped.
 pub struct Subscription {
     center: Retained<NSNotificationCenter>,
     token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
 
 impl Subscription {
-    /// Calls `block` on the posting thread whenever `center` posts `name`.
+    /// Calls `callback` on the main operation queue inside an autorelease pool whenever `center`
+    /// posts `name`.
     ///
-    /// # Safety
-    ///
-    /// `block` may run on every thread where `center` posts `name`, for as long as the
-    /// subscription lives.
-    pub unsafe fn new(
+    /// A notification that was already dispatched to the main operation queue before this
+    /// subscription drops can still invoke `callback`.
+    pub fn new(
         center: &Retained<NSNotificationCenter>,
         name: &NSString,
-        block: &RcBlock<dyn Fn(NonNull<NSNotification>)>,
+        callback: impl Fn(&NSNotification) + Send + Sync + 'static,
     ) -> Self {
-        // SAFETY: the block is called on the posting thread, where the caller allows it to run.
+        let queue = NSOperationQueue::mainQueue();
+        let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
+            autoreleasepool(|_| {
+                // SAFETY: `NSNotificationCenter` passes a live notification pointer for the
+                // duration of the block invocation.
+                let notification = unsafe { notification.as_ref() };
+                callback(notification);
+            });
+        });
+        // SAFETY: `obj` is `None`, `queue` is `NSOperationQueue::mainQueue()`, and `block`
+        // captures only `Send + Sync + 'static` state.
         let token = unsafe {
-            center.addObserverForName_object_queue_usingBlock(Some(name), None, None, block)
+            center.addObserverForName_object_queue_usingBlock(
+                Some(name),
+                None,
+                Some(&queue),
+                &block,
+            )
         };
         Self {
             center: center.clone(),
@@ -285,18 +318,13 @@ impl ScanTimer {
             copyDescription: None,
         };
         let interval = interval.as_secs_f64();
+        // SAFETY: the function has no preconditions.
+        let now = unsafe { CFAbsoluteTimeGetCurrent() };
         // The timer copies the context.
-        let timer = CFRunLoopTimer::new(
-            // SAFETY: the function has no preconditions.
-            unsafe { CFAbsoluteTimeGetCurrent() } + interval,
-            interval,
-            0,
-            0,
-            callback,
-            &raw mut context,
-        );
-        // SAFETY: the mode is a valid constant.
-        CFRunLoop::get_current().add_timer(&timer, unsafe { kCFRunLoopDefaultMode });
+        let timer = CFRunLoopTimer::new(now + interval, interval, 0, 0, callback, &raw mut context);
+        // SAFETY: `kCFRunLoopDefaultMode` is a constant symbol for the lifetime of the process.
+        let mode = unsafe { kCFRunLoopDefaultMode };
+        CFRunLoop::get_current().add_timer(&timer, mode);
         Self(timer)
     }
 
@@ -346,15 +374,50 @@ mod tests {
         let start = Instant::now();
         let mut retry = ObserveRetry::default();
 
-        assert!(retry.attempt(app, start, || None).is_none());
+        assert!(retry.attempt_with_clock(app, || None::<()>, || start).is_none());
         assert!(retry.refused(app));
         assert!(retry.backs_off(app, start + Duration::from_millis(850)));
         assert!(!retry.backs_off(app, start + Duration::from_millis(1150)));
 
         let again = start + Duration::from_millis(1150);
-        assert!(retry.attempt(app, again, || None).is_none());
+        assert!(retry.attempt_with_clock(app, || None::<()>, || again).is_none());
         assert!(retry.backs_off(app, again + Duration::from_millis(1700)));
         assert!(!retry.backs_off(app, again + Duration::from_millis(2300)));
+    }
+
+    /// Backoff starts when a slow attempt finishes so an AX timeout still gets a full wait.
+    #[rstest]
+    fn a_slow_refusal_backs_off_from_completion_time() {
+        let app = Pid::new(9);
+        let started = Instant::now();
+        let finished = started + Duration::from_secs(1);
+        let mut retry = ObserveRetry::default();
+
+        assert!(retry.attempt_with_clock(app, || None::<()>, || finished).is_none());
+        assert!(retry.backs_off(app, finished + Duration::from_millis(850)));
+        assert!(!retry.backs_off(app, finished + Duration::from_millis(1150)));
+    }
+
+    /// A successful attempt forgets the refusal and resets the backoff schedule for future errors.
+    #[rstest]
+    fn a_successful_attempt_resets_backoff() {
+        let app = Pid::new(11);
+        let start = Instant::now();
+        let mut retry = ObserveRetry::default();
+
+        assert!(retry.attempt_with_clock(app, || None::<()>, || start).is_none());
+        let second = start + Duration::from_secs(2);
+        assert!(retry.attempt_with_clock(app, || None::<()>, || second).is_none());
+        assert!(retry.backs_off(app, second + Duration::from_millis(1700)));
+
+        let recovered = second + Duration::from_secs(3);
+        assert_eq!(retry.attempt_with_clock(app, || Some(()), || recovered), Some(()));
+        assert!(!retry.refused(app));
+        assert!(!retry.backs_off(app, recovered));
+
+        let later = recovered + Duration::from_secs(1);
+        assert!(retry.attempt_with_clock(app, || None::<()>, || later).is_none());
+        assert!(!retry.backs_off(app, later + Duration::from_millis(1150)));
     }
 
     #[rstest]
@@ -362,7 +425,7 @@ mod tests {
         let app = Pid::new(7);
         let now = Instant::now();
         let mut retry = ObserveRetry::default();
-        let _ = retry.attempt(app, now, || None);
+        let _ = retry.attempt_with_clock(app, || None::<()>, || now);
 
         retry.retain(|&pid| pid != app);
 

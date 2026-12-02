@@ -4,6 +4,7 @@
 //! can't finish fails with an error, so that the read fails and capture doesn't store any of
 //! the window.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
@@ -16,20 +17,18 @@ use parking_lot::Mutex;
 use tokio::time::Instant;
 use tracing::debug;
 
+use super::ancestors::Climb;
 use super::bus::{App, Bus, IN_FLIGHT, Object, Toolkit};
 use super::roles::AtspiRole;
 use super::{procs, quirks};
-use crate::backend::{Error, Role};
+use crate::backend::Error;
 use crate::private_windows::{
     self, FIREFOX_MARKER_ID, Marker, PrivateTitles, Translations, chromium_titles,
 };
 
 /// How many applications, windows, and documents the caches hold. A full cache is emptied,
 /// and fills again as windows are read.
-const MAX_ENTRIES: usize = 1_000;
-
-/// How far above a document its window may be. The check of a deeper document fails.
-const MAX_DEPTH: usize = 64;
+const MAX_ENTRIES: NonZeroUsize = NonZeroUsize::new(1_000).unwrap();
 
 /// How long a browser whose translations can't be read keeps its English titles before a read
 /// tries the translations again.
@@ -68,21 +67,23 @@ impl PrivateMarking {
 /// What a read starts from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Subject {
+    /// A top-level browser frame whose own title and toolbars carry its private-window mark.
     Window,
-    /// A document, such as a tab in the background, whose window is found above it.
-    Document,
+    /// Any other element, such as a background tab, a dialog, or an inner container, whose
+    /// enclosing top-level window is found above it.
+    Descendant,
 }
 
 impl Subject {
     /// The subject of a read that starts from an element with `role`.
     ///
-    /// An element of an unknown role is checked as a document. That check walks up to the
-    /// element's window, which is the element itself when it is a window, so a background tab
-    /// whose role didn't arrive is still checked against its window.
-    pub fn of(role: Option<AtspiRole>) -> Self {
-        match role.map(AtspiRole::role) {
-            Some(Role::Document) | None => Self::Document,
-            Some(_) => Self::Window,
+    /// Only a top-level frame is checked directly. Every other role walks up to its enclosing
+    /// top-level window so that inner elements and dialogs inside a private window are still
+    /// checked against that window.
+    pub const fn of(role: AtspiRole) -> Self {
+        match role {
+            AtspiRole::FRAME => Self::Window,
+            _ => Self::Descendant,
         }
     }
 }
@@ -102,8 +103,8 @@ struct KnownTitles {
 }
 
 /// Remembers what each browser's private windows look like, which windows carry a marker,
-/// and which window holds each document.
-pub struct PrivateWindows {
+/// and which window holds each descendant element.
+pub struct PrivateWindowChecker {
     /// The titles of the private windows of each application.
     titles: Mutex<ForgetfulMap<App, KnownTitles>>,
     /// The windows that carry Firefox's marker.
@@ -111,13 +112,13 @@ pub struct PrivateWindows {
     /// A window stays private for as long as it is open. A window without the marker is searched
     /// again on each read, because Firefox can expose the window before its toolbar.
     marked: Mutex<ForgetfulMap<Object, ()>>,
-    /// The window of each document that was read on its own.
+    /// The window of each descendant that was read on its own.
     windows: Mutex<ForgetfulMap<Object, Object>>,
     /// The titles of a browser whose translations can't be read.
     english: Arc<PrivateTitles>,
 }
 
-impl Default for PrivateWindows {
+impl Default for PrivateWindowChecker {
     fn default() -> Self {
         Self {
             titles: Mutex::new(ForgetfulMap::new(MAX_ENTRIES)),
@@ -128,7 +129,7 @@ impl Default for PrivateWindows {
     }
 }
 
-impl PrivateWindows {
+impl PrivateWindowChecker {
     /// Whether `object`, which a read starts from, is part of a private window.
     ///
     /// `object` belongs to a browser, and `marking` says how the browser marks its private
@@ -147,7 +148,7 @@ impl PrivateWindows {
     ) -> Result<bool, Error> {
         match subject {
             Subject::Window => self.is_private_window(bus, object, None, marking).await,
-            Subject::Document => {
+            Subject::Descendant => {
                 let titled = self.window_of(bus, object).await?;
                 self.is_private_window(bus, &titled.window, Some(titled.title), marking).await
             }
@@ -183,24 +184,24 @@ impl PrivateWindows {
         private_windows::is_private(marker, title.as_deref(), &titles)
     }
 
-    /// The window that holds `document`, with the window's title. The window is the element
+    /// The window that holds `descendant`, with the window's title. The window is the element
     /// right below the application's root.
     ///
     /// A tab that moves to another window keeps its cached window. That window is private
     /// exactly when the new window is, because browsers keep private tabs apart from normal
-    /// ones. A cached window whose title can't be read has closed, so the document's window is
+    /// ones. A cached window whose title can't be read has closed, so the descendant's window is
     /// looked up again.
-    async fn window_of(&self, bus: &Bus, document: &Object) -> Result<Titled, Error> {
-        let cached = self.windows.lock().get(document).cloned();
+    async fn window_of(&self, bus: &Bus, descendant: &Object) -> Result<Titled, Error> {
+        let cached = self.windows.lock().get(descendant).cloned();
         if let Some(window) = cached {
             if let Ok(title) = bus.name(&window).await {
                 return Ok(Titled { window, title });
             }
-            self.windows.lock().remove(document);
+            self.windows.lock().remove(descendant);
         }
-        let window = top_window(bus, document).await?;
+        let window = top_window(bus, descendant).await?;
         let title = bus.name(&window).await?;
-        self.windows.lock().insert(document.clone(), window.clone());
+        self.windows.lock().insert(descendant.clone(), window.clone());
         Ok(Titled { window, title })
     }
 
@@ -319,25 +320,43 @@ async fn has_marker(bus: &Bus, window: &Object) -> Result<bool, Error> {
 }
 
 /// The element right below the application's root that holds `object`.
+///
+/// Fails like a [`Climb`] when the parent chain is too long or forms a cycle.
 async fn top_window(bus: &Bus, object: &Object) -> Result<Object, Error> {
-    let mut current = object.clone();
-    for _ in 0..MAX_DEPTH {
-        let parent = bus.parent(&current).await?;
+    let mut climb = Climb::new(object.clone());
+    loop {
+        let parent = bus.parent(climb.current()).await?;
         if parent.is_above_windows() {
-            return Ok(current);
+            return Ok(climb.into_current());
         }
-        current = parent;
+        climb.up(parent)?;
     }
-    Err(Error::Platform("the window of a document is too far above the document".into()))
 }
 
 /// The titles of private windows that the packs beside the executable of the process `pid`
 /// translate.
 ///
-/// The packs are looked for first through the process's own view of the file system. That view
-/// differs from the helper's view when the browser runs in a sandbox. For example, a Flatpak
-/// browser keeps its packs inside its sandbox.
+/// For a Flatpak application, `pid` belongs to `xdg-dbus-proxy`, which runs in the same Flatpak
+/// instance as the browser or Electron main process. When packs aren't beside `pid`'s own
+/// executable and `pid` belongs to a Flatpak instance, this locates the browser or Electron
+/// main process in that instance and reads packs from its `/proc/<browser_pid>/root`.
 fn titles_of_process(pid: u32) -> Option<Translations> {
+    if let Some(titles) = titles_beside_exe(pid) {
+        return Some(titles);
+    }
+    let instance = procs::flatpak_instance_of(pid)?;
+    let processes: Vec<_> = procs::own_processes().collect();
+    procs::find_browsers(&processes)
+        .into_iter()
+        .filter(|browser| {
+            browser.pid != pid && procs::flatpak_instance_of(browser.pid) == Some(instance)
+        })
+        .find_map(|browser| titles_beside_exe(browser.pid))
+}
+
+/// Reads the language packs beside `pid`'s executable, checking the process's own filesystem
+/// view first so sandboxed browsers resolve inside `/proc/<pid>/root`.
+fn titles_beside_exe(pid: u32) -> Option<Translations> {
     let packs = procs::beside_exe(pid, PACKS)?;
     titles_in_packs(packs.own_view).or_else(|| titles_in_packs(packs.host_view))
 }
@@ -365,6 +384,20 @@ mod tests {
 
     use super::*;
     use crate::private_windows::pak_tests::{Built, Resource, build, dir, write};
+
+    #[rstest]
+    #[case::frame(AtspiRole::FRAME, Subject::Window)]
+    #[case::document(AtspiRole::DOCUMENT_WEB, Subject::Descendant)]
+    #[case::dialog(AtspiRole::DIALOG, Subject::Descendant)]
+    #[case::alert(AtspiRole::ALERT, Subject::Descendant)]
+    #[case::section(AtspiRole::SECTION, Subject::Descendant)]
+    #[case::window(AtspiRole::WINDOW, Subject::Descendant)]
+    fn only_a_frame_is_checked_directly_as_a_window(
+        #[case] role: AtspiRole,
+        #[case] expected: Subject,
+    ) {
+        assert_eq!(Subject::of(role), expected);
+    }
 
     #[rstest]
     fn the_packs_of_a_directory_give_every_language(dir: TempDir) {

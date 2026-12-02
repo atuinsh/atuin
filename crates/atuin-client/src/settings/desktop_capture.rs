@@ -136,6 +136,7 @@ pub enum AppSelection<'a> {
     Only(&'a [String]),
 }
 
+/// Settings in `[desktop_capture]` for capturing what applications show on the desktop.
 #[serde_as]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
 #[serde(default)]
@@ -156,19 +157,27 @@ pub struct DesktopCapture {
     /// The capture helper's executable, for development.
     pub helper_path: Option<PathBuf>,
 
-    /// How many minutes of desktop activity the Claude Code prompt hook adds to each prompt.
-    /// Setup installs the hook if desktop capture is on.
+    /// The maximum number of minutes of desktop activity that the Claude Code prompt hook adds to
+    /// a prompt.
+    ///
+    /// Each prompt includes only activity since the previous prompt in that session, up to this
+    /// many minutes. Setup installs the hook when desktop capture is on and Atuin's Claude Code
+    /// hooks are installed.
     pub hook_minutes: u32,
 
-    /// The most disk space that captured windows may use: an absolute size (`10GB`), a share of
-    /// the disk that holds the data directory (`10%`), or `unlimited`. Past the limit, the
-    /// daemon deletes the oldest windows and notifications first.
+    /// The most disk space that captured windows may use: an absolute size, a share of the disk
+    /// that holds the data directory, or `unlimited`.
+    ///
+    /// For example, `10GB` sets an absolute limit, and `10%` sets a share of the disk. Past the
+    /// limit, the daemon deletes the oldest windows and notifications first.
     pub max_disk_usage: DiskUsageLimit,
 
-    /// How long the active window may go without a snapshot before capture reads it anyway.
-    /// The wait doubles, up to five minutes, while the reads find nothing new. `"0s"` turns
-    /// these reads off, so that capture reads a window only when the application reports a
-    /// change.
+    /// How long the active window may go without a snapshot before capture reads the window
+    /// anyway.
+    ///
+    /// The wait doubles, up to five minutes, when consecutive reads don't find anything new.
+    /// `"0s"` turns these reads off, so that capture reads a window only when the application
+    /// reports a change.
     #[serde_as(as = "AsUnitsDuration")]
     #[schemars(with = "DisableableUnitsDurationSchema")]
     pub poll_interval: Option<NonZeroDuration>,
@@ -177,7 +186,7 @@ pub struct DesktopCapture {
     /// far, and capture reads the window again later.
     #[serde_as(as = "AsUnitsDuration")]
     #[schemars(with = "AsUnitsDuration")]
-    pub read_budget: Duration,
+    pub read_budget: NonZeroDuration,
 }
 
 impl Default for DesktopCapture {
@@ -191,7 +200,8 @@ impl Default for DesktopCapture {
             hook_minutes: 10,
             max_disk_usage: DiskUsageLimit::Percent(Percent::new(10.0)),
             poll_interval: NonZeroDuration::new(Duration::from_secs(30)),
-            read_budget: Duration::from_millis(1500),
+            read_budget: NonZeroDuration::new(Duration::from_millis(1500))
+                .expect("1500ms is non-zero"),
         }
     }
 }
@@ -210,6 +220,7 @@ impl DesktopCapture {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use rstest::rstest;
 
     use super::*;
@@ -241,6 +252,21 @@ mod tests {
     #[rstest]
     fn rejects_unknown_private_windows() {
         assert!(toml::from_str::<DesktopCapture>("private_windows = \"include\"").is_err());
+    }
+
+    #[rstest]
+    #[case::absent("", Some(1500))]
+    #[case::valid("read_budget = \"250ms\"", Some(250))]
+    #[case::zero_seconds("read_budget = \"0s\"", None)]
+    #[case::zero_millis("read_budget = \"0ms\"", None)]
+    fn read_budget_requires_non_zero_duration(
+        #[case] toml: &str,
+        #[case] expected_ms: Option<u64>,
+    ) {
+        let parsed = toml::from_str::<DesktopCapture>(toml)
+            .ok()
+            .map(|config| u64::try_from(config.read_budget.get().as_millis()).unwrap());
+        assert_eq!(parsed, expected_ms);
     }
 
     fn listed(names: &[&str]) -> Apps {
@@ -292,5 +318,23 @@ mod tests {
         let wrapper = Wrapper { apps };
         assert_eq!(toml::to_string(&wrapper).expect("serializes"), text);
         assert_eq!(toml::from_str::<Wrapper>(text).expect("parses"), wrapper);
+    }
+
+    #[rstest]
+    fn listed_apps_round_trip_through_toml() {
+        #[derive(Debug, Deserialize, Serialize, PartialEq)]
+        struct Wrapper {
+            apps: Apps,
+        }
+        let name = any::<String>().prop_filter("wildcard is rejected", |name| name != "*");
+        let names = prop::collection::vec(name, 0..16);
+        proptest!(|(names in names)| {
+            let expected = Wrapper {
+                apps: Apps::Listed(names),
+            };
+            let encoded = toml::to_string(&expected).expect("serializes");
+            let decoded: Wrapper = toml::from_str(&encoded).expect("parses");
+            prop_assert_eq!(decoded, expected);
+        });
     }
 }

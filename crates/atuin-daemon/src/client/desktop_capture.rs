@@ -1,6 +1,6 @@
 //! The client of the daemon's `desktop_capture.DesktopCapture` service.
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use atuin_client::settings::Settings;
@@ -65,17 +65,36 @@ impl DesktopCaptureClient {
         Ok(())
     }
 
+    /// Lists active segments, dialogs, and notifications since `query.since_ms`.
     pub async fn recent_activity(
         &mut self,
-        request: desktop_capture::RecentActivityRequest,
+        query: RecentActivityQuery,
     ) -> Result<desktop_capture::RecentActivityReply, DaemonStatusError> {
+        let request = desktop_capture::RecentActivityRequest {
+            since_ms: query.since_ms,
+        };
         Ok(self.client.recent_activity(request).await?.into_inner())
     }
 
+    /// Lists the segments that `filter` selects, oldest first.
     pub async fn list_segments(
         &mut self,
-        request: desktop_capture::ListSegmentsRequest,
+        filter: SegmentsFilter,
     ) -> Result<desktop_capture::ListSegmentsReply, DaemonStatusError> {
+        let SegmentsFilter {
+            from_ms,
+            to_ms,
+            app,
+            kinds,
+            limit,
+        } = filter;
+        let request = desktop_capture::ListSegmentsRequest {
+            from_ms,
+            to_ms,
+            app,
+            kinds: kinds.into_iter().map(Into::into).collect(),
+            limit,
+        };
         Ok(self.client.list_segments(request).await?.into_inner())
     }
 
@@ -90,8 +109,18 @@ impl DesktopCaptureClient {
     /// Deletes the segments that `filter` selects.
     pub async fn delete_matching(
         &mut self,
-        filter: desktop_capture::DeleteFilter,
+        filter: DeleteFilter,
     ) -> Result<desktop_capture::DeleteReply, DaemonStatusError> {
+        let DeleteFilter {
+            app,
+            from_ms,
+            to_ms,
+        } = filter;
+        let filter = desktop_capture::DeleteFilter {
+            app,
+            from_ms,
+            to_ms,
+        };
         self.delete(desktop_capture::delete_request::Selection::Filter(filter)).await
     }
 
@@ -198,42 +227,103 @@ impl DesktopCaptureClient {
         Ok(self.client.list_snapshots(request).await?.into_inner())
     }
 
-    /// Counts the segments that `tallied` selects, per application.
+    /// Counts the segments that `filter` selects, per application.
     pub async fn tally_segments(
         &mut self,
-        tallied: Tallied,
+        filter: TallyFilter,
     ) -> Result<desktop_capture::TallySegmentsReply, DaemonStatusError> {
-        let Tallied {
+        let TallyFilter {
             from_ms,
             to_ms,
             app,
-        } = tallied;
+        } = filter;
         let request = desktop_capture::TallySegmentsRequest {
             from_ms,
-            to_ms: to_ms.unwrap_or(0),
+            to_ms,
             app,
         };
         Ok(self.client.tally_segments(request).await?.into_inner())
     }
 
+    /// Runs a full-text search over the segments that `query` selects.
     pub async fn search(
         &mut self,
-        request: desktop_capture::SearchRequest,
+        query: SearchQuery,
     ) -> Result<desktop_capture::SearchReply, DaemonStatusError> {
+        let SearchQuery {
+            query,
+            limit,
+            app,
+            kinds,
+            from_ms,
+            to_ms,
+        } = query;
+        let request = desktop_capture::SearchRequest {
+            query,
+            limit: limit.map_or(0, NonZeroU32::get),
+            app,
+            kinds: kinds.into_iter().map(Into::into).collect(),
+            from_ms,
+            to_ms,
+        };
         Ok(self.client.search(request).await?.into_inner())
     }
 }
 
-/// The longest snippet of a search hit that a client shows, in characters.
-///
-/// The daemon cuts snippets to 200 characters. This cap is higher, so it shortens only the
-/// snippets of a daemon that cuts them at a longer length.
-pub const MAX_SNIPPET_CHARS: usize = 300;
+/// Parameters for [`DesktopCaptureClient::recent_activity`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecentActivityQuery {
+    /// Start of the window to include, in milliseconds since the Unix epoch.
+    pub since_ms: i64,
+}
+
+/// The segments that [`DesktopCaptureClient::list_segments`] lists: those that overlap the range
+/// from `from_ms` to `to_ms`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SegmentsFilter {
+    pub from_ms: i64,
+    /// `None` reaches to now.
+    pub to_ms: Option<i64>,
+    /// Only the segments of this application, compared without regard to case.
+    pub app: Option<String>,
+    /// Only the segments of these kinds. Empty selects every kind.
+    pub kinds: Vec<desktop_capture::SegmentKind>,
+    /// Only the newest segments, by their start, up to this many.
+    pub limit: Option<u32>,
+}
+
+/// A full-text search that [`DesktopCaptureClient::search`] runs over captured segments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchQuery {
+    /// Every word must appear in a snapshot's text, application, or title.
+    pub query: String,
+    /// The most hits to return. `None` uses the daemon's default.
+    pub limit: Option<NonZeroU32>,
+    /// Only the segments of this application, compared without regard to case.
+    pub app: Option<String>,
+    /// Only the segments of these kinds. Empty selects every kind.
+    pub kinds: Vec<desktop_capture::SegmentKind>,
+    pub from_ms: i64,
+    /// `None` reaches to now.
+    pub to_ms: Option<i64>,
+}
+
+/// The segments that [`DesktopCaptureClient::delete_matching`] removes: those that overlap the
+/// range from `from_ms` to `to_ms`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteFilter {
+    /// Only the segments of this application, compared without regard to case.
+    pub app: Option<String>,
+    /// `None` reaches back to the start of time.
+    pub from_ms: Option<i64>,
+    /// `None` reaches to the moment of the deletion.
+    pub to_ms: Option<i64>,
+}
 
 /// The segments that [`DesktopCaptureClient::tally_segments`] counts: those that overlap the
 /// range from `from_ms` to `to_ms`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Tallied {
+pub struct TallyFilter {
     pub from_ms: i64,
     /// `None` reaches to now.
     pub to_ms: Option<i64>,
