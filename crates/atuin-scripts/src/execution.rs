@@ -5,6 +5,8 @@ use std::process::Stdio;
 use atuin_common::os::umask::Umask;
 use atuin_common::userio;
 use eyre::Result;
+use minijinja::syntax::SyntaxConfig;
+use minijinja::value::Serde;
 use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -48,7 +50,7 @@ impl ScriptSession {
 
 fn setup_template(script: &Script) -> Result<minijinja::Environment<'_>> {
     let mut env = minijinja::Environment::new();
-    env.set_trim_blocks(true);
+    env.set_syntax(SyntaxConfig::builder().trim_blocks(true).build()?);
     env.add_template("script", script.script.as_str())?;
 
     Ok(env)
@@ -61,7 +63,7 @@ pub fn template_script(
 ) -> Result<String> {
     let env = setup_template(script)?;
     let template = env.get_template("script")?;
-    let rendered = template.render(context)?;
+    let rendered = template.render(Serde(context))?;
 
     Ok(rendered)
 }
@@ -317,9 +319,16 @@ async fn execute_script_with_umask(
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
+    use std::collections::{HashMap, HashSet};
 
-    use super::{Umask, build_executable_script, execute_script_with_umask};
+    use rstest::rstest;
+    use serde_json::json;
+
+    use super::{
+        Umask, build_executable_script, execute_script_with_umask, template_script,
+        template_variables,
+    };
+    use crate::store::script::Script;
 
     #[rstest]
     #[case::default_bash("", "#!/usr/bin/env bash")]
@@ -333,6 +342,36 @@ mod tests {
         assert_eq!(
             build_executable_script(script, shebang),
             format!("{expected_shebang}\n{script}")
+        );
+    }
+
+    #[rstest]
+    #[case::trims_newline_after_block("{% if x %}\nyes\n{% endif %}\n", json!(true), "yes\n")]
+    #[case::string("echo {{ x }}", json!("hi"), "echo hi")]
+    #[case::integer("exit {{ x }}", json!(3), "exit 3")]
+    #[case::list("{% for i in x %}{{ i }} {% endfor %}", json!(["a", "b"]), "a b ")]
+    #[case::object_field("cd {{ x.dir }}", json!({ "dir": "/tmp" }), "cd /tmp")]
+    fn templates_script(
+        #[case] source: &str,
+        #[case] value: serde_json::Value,
+        #[case] expected: &str,
+    ) {
+        let script = Script::builder().name("t".to_owned()).script(source.to_owned()).build();
+        let context = HashMap::from([("x".to_owned(), value)]);
+
+        assert_eq!(template_script(&script, &context).unwrap(), expected);
+    }
+
+    #[rstest]
+    fn lists_template_variables() {
+        let script = Script::builder()
+            .name("t".to_owned())
+            .script("{% if a %}{{ b.c }}{% endif %}{% set d = 1 %}{{ d }}".to_owned())
+            .build();
+
+        assert_eq!(
+            template_variables(&script).unwrap(),
+            HashSet::from(["a".to_owned(), "b.c".to_owned()])
         );
     }
 
