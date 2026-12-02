@@ -751,6 +751,7 @@ async fn only_other_installed_harnesses_are_offered(dirs: Dirs) {
         HarnessKind::Copilot,
         HarnessKind::Grok,
         HarnessKind::Hermes,
+        HarnessKind::Antigravity,
         HarnessKind::Kiro,
         HarnessKind::Pi,
         HarnessKind::Omp,

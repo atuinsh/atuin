@@ -81,6 +81,26 @@ caches:
     target_paths:
       - ~/.cache/apt-debs
 
+  # What fetch_verified downloads from GitHub releases, by checksum (lib.sh), so
+  # a GitHub rate limit can't fail the build. Keyed on the scripts that pin the
+  # versions: after a bump, the step restores its previous entry and downloads
+  # only the new version.
+  - name: downloads
+    cache_key:
+      - downloads
+      - v1
+      - agent: step
+      - agent: os
+      - agent: arch
+        fallback_limit: true
+      - checksum:
+          - .buildkite/scripts/lib.sh
+          - .buildkite/scripts/toolchain.sh
+          - .buildkite/scripts/install-blesh.sh
+          - .buildkite/scripts/illumos.sh
+    target_paths:
+      - ~/.cache/downloads
+
   # The OmniOS VM image anyvm downloads for the illumos step. Keyed on the
   # script, which pins the anyvm, OmniOS and builder versions.
   - name: anyvm

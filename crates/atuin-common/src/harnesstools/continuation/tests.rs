@@ -6,6 +6,8 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::harnesstools::antigravity::Antigravity;
+use crate::harnesstools::antigravity::session::AntigravitySession;
 use crate::harnesstools::ccode::Ccode;
 use crate::harnesstools::ccode::session::{CcodeMessage, CcodeSession};
 use crate::harnesstools::codex::Codex;
@@ -25,10 +27,13 @@ use crate::harnesstools::rehydrate::testing;
 use crate::harnesstools::session::{Session, SessionId, ToolCallId, ToolResult, ToolUse};
 use crate::harnesstools::vibe::Vibe;
 use crate::harnesstools::vibe::session::VibeSession;
-use crate::harnesstools::{ccode, codex, copilot, grok, hermes, kiro, opencode, pi, vibe};
+use crate::harnesstools::{
+    antigravity, ccode, codex, copilot, grok, hermes, kiro, opencode, pi, vibe,
+};
 use crate::path::PathBufExt as _;
 use crate::sync::BlockingPool;
 
+pub const ANTIGRAVITY: AnyHarness = AnyHarness::Antigravity(Antigravity);
 pub const CLAUDE: AnyHarness = AnyHarness::ClaudeCode(Ccode);
 pub const CODEX: AnyHarness = AnyHarness::Codex(Codex);
 pub const COPILOT: AnyHarness = AnyHarness::Copilot(Copilot);
@@ -96,6 +101,21 @@ pub async fn recorded(source: AnyHarness) -> RehydrateSession {
 async fn read(source: AnyHarness) -> RehydrateSession {
     match source {
         AnyHarness::Amp(_) => unreachable!("Amp keeps no transcript to read"),
+        AnyHarness::Antigravity(_) => {
+            let id = "c5efc5c4-6406-4ebd-9d32-2f4e90314063";
+            let lines: Vec<_> = AntigravitySession::open(
+                SessionId::from(id.to_owned()),
+                fixture(&format!(
+                    "antigravity/brain/{id}/.system_generated/logs/transcript_full.jsonl"
+                )),
+                pool(),
+            )
+            .read()
+            .try_collect()
+            .await
+            .unwrap();
+            session_of(id, rows_of(&lines))
+        }
         AnyHarness::Vibe(_) => {
             let root = vibe::session::tests::fixture_root();
             let dir = root.join("unified").joined(vibe::session::tests::FIXTURE_ID);
@@ -241,7 +261,10 @@ fn assert_ids(target: AnyHarness, session: &RehydrateSession) {
             );
         }
         AnyHarness::Kiro(_) => assert!(uuid(id.strip_prefix("sess_").unwrap_or(id)), "{id}"),
-        AnyHarness::ClaudeCode(_) | AnyHarness::Copilot(_) | AnyHarness::Vibe(_) => {
+        AnyHarness::Antigravity(_)
+        | AnyHarness::ClaudeCode(_)
+        | AnyHarness::Copilot(_)
+        | AnyHarness::Vibe(_) => {
             assert!(uuid(id), "{id}");
         }
         AnyHarness::Codex(_) | AnyHarness::Grok(_) => {
@@ -264,7 +287,8 @@ fn assert_ids(target: AnyHarness, session: &RehydrateSession) {
             AnyHarness::Hermes(_) => {
                 assert!(id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
             }
-            AnyHarness::ClaudeCode(_)
+            AnyHarness::Antigravity(_)
+            | AnyHarness::ClaudeCode(_)
             | AnyHarness::Copilot(_)
             | AnyHarness::Grok(_)
             | AnyHarness::Kiro(_)
@@ -385,7 +409,8 @@ fn assert_shape(target: AnyHarness, source: AnyHarness, original: &str, s: &Rehy
             // A message of calls, then one of their results.
             AnyHarness::ClaudeCode(_) => ids(&rows[n + 1], true),
             // A message of calls, then a result each.
-            AnyHarness::Grok(_)
+            AnyHarness::Antigravity(_)
+            | AnyHarness::Grok(_)
             | AnyHarness::Hermes(_)
             | AnyHarness::Pi(_)
             | AnyHarness::Copilot(_)
@@ -423,8 +448,10 @@ fn assert_shape(target: AnyHarness, source: AnyHarness, original: &str, s: &Rehy
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_pair_continues_in_the_targets_shape(
-    #[values(CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)] source: AnyHarness,
-    #[values(CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)] target: AnyHarness,
+    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
+    source: AnyHarness,
+    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
+    target: AnyHarness,
 ) {
     if source.name() == target.name() {
         return;
@@ -489,6 +516,14 @@ async fn written(target: AnyHarness, session: &RehydrateSession) -> Vec<Rehydrat
     let id = SessionId::from(session.id.clone());
     match target {
         AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+        AnyHarness::Antigravity(_) => {
+            let lines = antigravity::rehydrate::tests::written(root, session).await;
+            // The title row is the session's, no row of the continuation.
+            rows_of(&lines)
+                .into_iter()
+                .filter(|r| r.role != Role::Other("atuin-title".into()))
+                .collect()
+        }
         // Vibe imports the folder atuin writes, and the reader takes the rows atuin wrote to it
         // for the imported session's (see `vibe::rehydrate`).
         AnyHarness::Vibe(_) => {
@@ -632,8 +667,10 @@ fn conversation(rows: &[RehydrateMessage]) -> Vec<(Role, String)> {
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_target_reads_back_the_conversation_and_its_parent(
-    #[values(CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)] source: AnyHarness,
-    #[values(CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)] target: AnyHarness,
+    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
+    source: AnyHarness,
+    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
+    target: AnyHarness,
 ) {
     if source.name() == target.name() {
         return;
@@ -958,7 +995,7 @@ fn a_pasted_marker_is_no_link(#[case] paste: fn(&str) -> String) {
 /// merely quotes a marker keeps it.
 #[rstest]
 fn a_continuations_marker_is_not_carried_on(
-    #[values(CLAUDE, CODEX, COPILOT, GROK, HERMES, OPENCODE, PI)] target: AnyHarness,
+    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, OPENCODE, PI)] target: AnyHarness,
 ) {
     let old = marker_text(CLAUDE, "4bd6b5bd-7d34-4a39-a2d6-2e6f6a6c0b1d", Some(ATUIN_ID));
     let original = session_of("orig", vec![
@@ -993,7 +1030,7 @@ fn a_continuations_marker_is_not_carried_on(
 #[case::only_blank(vec![msg(Role::User, vec![text("  ")], 1)])]
 fn an_empty_session_is_not_continued(
     #[case] messages: Vec<RehydrateMessage>,
-    #[values(CLAUDE, CODEX, COPILOT, GROK, HERMES, OPENCODE, PI)] target: AnyHarness,
+    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, OPENCODE, PI)] target: AnyHarness,
 ) {
     let original = session_of("orig", messages);
     let err = continue_in(CODEX, &original, Some(ATUIN_ID), target).unwrap_err();
@@ -1012,6 +1049,7 @@ fn a_conversation_opening_with_a_reply_gets_a_user_turn_first() {
 /// Where the target keeps a tree, each row hangs from the one before; opencode finds a reply's
 /// question itself.
 #[rstest]
+#[case(ANTIGRAVITY, true)]
 #[case(CLAUDE, true)]
 #[case(PI, true)]
 #[case(CODEX, false)]

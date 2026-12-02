@@ -93,6 +93,7 @@ pub struct AiSessionResume {
     /// The command that resumes a Hermes thread.
     pub hermes: Option<String>,
     pub vibe: Option<String>,
+    pub antigravity: Option<String>,
 }
 
 impl AiSessionResume {
@@ -112,6 +113,7 @@ impl AiSessionResume {
             HarnessKind::Kiro => self.kiro.as_deref(),
             HarnessKind::Hermes => self.hermes.as_deref(),
             HarnessKind::Vibe => self.vibe.as_deref(),
+            HarnessKind::Antigravity => self.antigravity.as_deref(),
             HarnessKind::Unknown => None,
         }
     }

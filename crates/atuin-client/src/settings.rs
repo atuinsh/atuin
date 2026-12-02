@@ -49,6 +49,7 @@ pub mod output;
 mod scripts;
 pub mod security;
 pub mod shells;
+pub mod sync;
 pub mod threads;
 mod time_range;
 mod unknown_keys;
@@ -63,6 +64,7 @@ use output::OutputCaptureConfig;
 pub use output::{CaptureLimits, CommandFilter, OutputCapture};
 pub use security::Security;
 pub use shells::Shells;
+pub use sync::SyncMode;
 pub use threads::{AiSessionFilterMode, AiSessionResume, Threads};
 pub use time_range::{GivenEnd, ParseRangeEndError, RangeEnd, TimeRange, TimeRangeError, UpperEnd};
 
@@ -1239,6 +1241,10 @@ pub struct Settings {
     /// The background daemon, which can record history and sync in place of each shell.
     pub daemon: Daemon,
 
+    /// How this machine syncs encrypted records with the sync server.
+    #[serde(default)]
+    pub sync: sync::Settings,
+
     /// `atuin pty-proxy`, which wraps your shell so Atuin can capture command output.
     #[serde(default)]
     pub pty_proxy: PtyProxy,
@@ -1419,7 +1425,10 @@ impl Settings {
     }
 
     pub async fn should_sync(&self) -> Result<bool> {
-        if !self.auto_sync || !self.meta_store().await?.logged_in().await? {
+        if !self.auto_sync
+            || self.sync.mode == SyncMode::Off
+            || !self.meta_store().await?.logged_in().await?
+        {
             return Ok(false);
         }
 
@@ -1744,6 +1753,7 @@ impl Settings {
             .set_default("update_channel", "stable")?
             .set_default("sync_address", DEFAULT_SYNC_URL.as_str())?
             .set_default("sync_frequency", "5m")?
+            .set_default("sync.mode", "full")?
             .set_default("search_mode", "fuzzy")?
             .set_default("filter_mode", None::<String>)?
             .set_default("style", "compact")?
@@ -2266,7 +2276,7 @@ mod tests {
     use super::unknown_keys::{Checked, UnknownKeys};
     use super::{
         ConfigFile, DbLocation, Dialect, DiskUsageLimit, FileFormat, FilterMode,
-        RequestedSearchMode, SearchMode, Settings, TimeZoneSpec,
+        RequestedSearchMode, SearchMode, Settings, SyncMode, TimeZoneSpec,
     };
 
     #[rstest]
@@ -3422,8 +3432,20 @@ secret_token = \"SENTINEL_SECRET_VALUE\"
 
     #[rstest]
     fn quoted_dotted_root_key_warns() {
-        // config-rs expands the quoted key into a `sync` table, so that is the key reported.
-        assert_unknown(&load_file(r#""sync.url" = "https://example.test""#).unknown, &["sync"]);
+        // config-rs expands the quoted key into a `sync` table, so the unknown leaf is reported.
+        assert_unknown(&load_file(r#""sync.url" = "https://example.test""#).unknown, &["sync.url"]);
+    }
+
+    #[rstest]
+    #[case::default("", SyncMode::Full)]
+    #[case::full("[sync]\nmode = \"full\"\n", SyncMode::Full)]
+    #[case::upload("[sync]\nmode = \"upload\"\n", SyncMode::Upload)]
+    #[case::download("[sync]\nmode = \"download\"\n", SyncMode::Download)]
+    #[case::off("[sync]\nmode = \"off\"\n", SyncMode::Off)]
+    fn sync_mode_parses(#[case] toml: &str, #[case] expected: SyncMode) {
+        let Checked { value, unknown } = load_file(toml);
+        assert_unknown(&unknown, &[]);
+        assert_eq!(value.sync.mode, expected);
     }
 
     #[rstest]

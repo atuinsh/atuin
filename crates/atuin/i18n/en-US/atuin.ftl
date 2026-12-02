@@ -91,6 +91,7 @@ sync-complete = Sync complete! { $count } items in history database, force: { $f
 sync-status-not-logged-in = You are not logged in to a sync server - cannot show sync status
 sync-status-version = Atuin v{ $version } - Build rev { $sha }
 sync-status-local = [Local]
+sync-status-mode = Sync mode: { $mode }
 sync-status-frequency = Sync frequency: { $frequency }
 sync-status-last-sync = Last sync: { $time }
 sync-status-remote = [Remote]

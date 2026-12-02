@@ -2196,6 +2196,7 @@ mod tests {
             signed_in: false,
             sync_choice: atuin_client::meta::SyncChoice::Enabled,
             server: None,
+            sync_mode: atuin_client::settings::SyncMode::Full,
             upload_threads: ThreadUploads::All,
             connections: Vec::new(),
             hub: false,
@@ -2337,6 +2338,7 @@ mod tests {
             } else {
                 Sync::Off(OffBecause::Chosen)
             },
+            sync_mode: super::super::plan::SyncModeChoice(atuin_client::settings::SyncMode::Full),
             atuin_hub: AtuinHub(false),
             upload_threads: UploadThreads(ThreadUploads::All),
             backfill: Backfill(false),

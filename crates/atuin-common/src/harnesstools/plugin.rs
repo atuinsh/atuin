@@ -189,6 +189,7 @@ impl AnyHarness {
                 Flavour::Omp => None,
             },
             Self::Amp(_)
+            | Self::Antigravity(_)
             | Self::Copilot(_)
             | Self::Grok(_)
             | Self::Hermes(_)

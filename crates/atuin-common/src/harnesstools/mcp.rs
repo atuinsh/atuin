@@ -9,6 +9,7 @@ use toml_edit::{DocumentMut, Item};
 
 use super::Harness;
 use super::amp::{self, Amp};
+use super::antigravity::Antigravity;
 use super::ccode::Ccode;
 use super::cli::{self, CliError};
 use super::codex::{self, Codex};
@@ -166,6 +167,27 @@ impl InstallMcp for Amp {
         }
         run(self.program(), &["mcp", "remove", "atuin"]).await?;
         Ok(true)
+    }
+}
+
+impl InstallMcp for Antigravity {
+    /// agy keeps its MCP servers in `~/.gemini/config/mcp_config.json`, beside its app data.
+    fn mcp_config_path(&self) -> PathBuf {
+        home_dir().joined(".gemini").joined("config").joined("mcp_config.json")
+    }
+
+    /// `agy mcp add` replaces a server already there.
+    async fn install_mcp(&self) -> Result<(), InstallMcpError> {
+        let atuin = executable().await?;
+        run(self.program(), &["mcp", "add", "atuin", atuin, "mcp"]).await
+    }
+
+    async fn has_mcp(&self) -> Result<bool, InstallMcpError> {
+        json_has_server(&self.mcp_config_path(), "mcpServers").await
+    }
+
+    async fn uninstall_mcp(&self) -> Result<bool, InstallMcpError> {
+        remove_from_config(&self.mcp_config_path(), "mcpServers").await
     }
 }
 
@@ -646,6 +668,7 @@ mod tests {
     #[case("copilot", ".copilot/mcp-config.json", "mcpServers")]
     #[case("pi", ".pi/agent/mcp.json", "mcpServers")]
     #[case("kiro", ".kiro/settings/mcp.json", "mcpServers")]
+    #[case("antigravity", ".gemini/config/mcp_config.json", "mcpServers")]
     #[case("opencode", ".config/opencode/opencode.json", "mcp")]
     #[tokio::test]
     async fn unregistering_keeps_the_other_servers(
@@ -718,6 +741,7 @@ mod tests {
 
     #[rstest]
     #[case("amp", ".config/amp/settings.json")]
+    #[case("antigravity", ".gemini/config/mcp_config.json")]
     #[case("claude-code", ".claude.json")]
     #[case("codex", ".codex/config.toml")]
     #[case("copilot", ".copilot/mcp-config.json")]
