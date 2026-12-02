@@ -28,6 +28,7 @@ pub use capture::CommandCapture;
 /// [`AuthorPattern::AllUser`].
 pub const KNOWN_AGENTS: &[&str] = &[
     "amp",
+    "antigravity",
     "claude-code",
     "codex",
     "copilot",

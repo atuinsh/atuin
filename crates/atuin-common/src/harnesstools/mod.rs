@@ -6,6 +6,7 @@ use enum_dispatch::enum_dispatch;
 
 pub mod access;
 pub mod amp;
+pub mod antigravity;
 pub mod ccode;
 pub mod cli;
 pub mod codex;
@@ -28,6 +29,7 @@ pub mod sync;
 pub mod vibe;
 
 use amp::Amp;
+use antigravity::Antigravity;
 use ccode::Ccode;
 use codex::Codex;
 use copilot::Copilot;
@@ -88,6 +90,11 @@ pub trait Harness: std::fmt::Debug {
     /// atuin finds them. A daemon that launchd starts gets them from the shell that installed its
     /// agent; without them it would read the harness's default home.
     fn home_vars(&self) -> &'static [&'static str];
+
+    /// Whether this harness offers hooks for atuin to record the commands it runs.
+    fn supports_hooks(&self) -> bool {
+        true
+    }
 
     /// Install this harness's hooks on the current user's machine, returning the path written.
     #[allow(async_fn_in_trait)]
@@ -160,6 +167,7 @@ pub enum AnyHarness {
     Copilot(Copilot),
     Grok(Grok),
     Hermes(Hermes),
+    Antigravity(Antigravity),
     Kiro(Kiro),
     Opencode(Opencode),
     Pi(Pi),
@@ -273,6 +281,7 @@ impl AnyHarness {
             Self::Copilot(Copilot),
             Self::Grok(Grok),
             Self::Hermes(Hermes),
+            Self::Antigravity(Antigravity),
             Self::Kiro(Kiro),
             Self::Opencode(Opencode),
             Self::Pi(Pi::PI),

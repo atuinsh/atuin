@@ -43,12 +43,12 @@ common:
         limit: 1
       - signal_reason: cancel
         limit: 1
-  - &restore ".buildkite/scripts/cache-restore.sh --name cargo_registry --name target --name rustup --name apt_debs"
+  - &restore ".buildkite/scripts/cache-restore.sh --name cargo_registry --name target --name rustup --name apt_debs --name downloads"
   # No rustup cache on macOS: the image ships several toolchains, so the
   # entry is 1.7 GB (20s to restore) against ~4s to install 1.98.0.
-  - &restore-macos ".buildkite/scripts/cache-restore.sh --name cargo_registry --name target"
+  - &restore-macos ".buildkite/scripts/cache-restore.sh --name cargo_registry --name target --name downloads"
   - &toolchain source .buildkite/scripts/toolchain.sh
-  - &save-toolchain .buildkite/scripts/cache-save.sh --name rustup --name apt_debs
+  - &save-toolchain .buildkite/scripts/cache-save.sh --name rustup --name apt_debs --name downloads
   - &prune 'section ":broom: Prune target/" .buildkite/scripts/prune-target.sh'
   - &save-target .buildkite/scripts/cache-save.sh --name target
   - &linux-large
@@ -107,7 +107,7 @@ steps:
       <<: *test-engine
       RUST_TOOLCHAIN: none
       CARGO_TOOLS: nextest bktec
-      APT_PACKAGES: "zsh fish xz-utils"
+      APT_PACKAGES: "zsh fish xz-utils xvfb xclip"
       ATUIN_DB_URI: postgres://atuin:pass@127.0.0.1:5432/atuin
       ATUIN_E2E_REQUIRE_SHELLS: "1"
       # Test databases live in tempdirs; tmpfs keeps concurrent SQLite WAL
@@ -115,10 +115,11 @@ steps:
       TEST_TMPDIR: /dev/shm
     command:
       - .buildkite/scripts/start-postgres.sh
-      - .buildkite/scripts/cache-restore.sh --name apt_debs
+      - .buildkite/scripts/cache-restore.sh --name apt_debs --name downloads
       - *toolchain
       - .buildkite/scripts/cache-save.sh --name apt_debs
       - 'section ":shell: Install ble.sh" .buildkite/scripts/install-blesh.sh'
+      - .buildkite/scripts/cache-save.sh --name downloads
       - .buildkite/scripts/run-tests.sh linux
 
   # The README demos (demos/*.tape), rendered by betamax with the atuin in
@@ -203,6 +204,7 @@ steps:
       # ($$ escapes pipeline-upload interpolation.)
       - export ATUIN_E2E_BASH="$$(brew --prefix bash)/bin/bash"
       - 'section ":shell: Install ble.sh" .buildkite/scripts/install-blesh.sh'
+      - .buildkite/scripts/cache-save.sh --name downloads
       - .buildkite/scripts/run-tests.sh macos
 
   # Unit tests only, as the GitHub Actions job ran. Windows steps run one
@@ -250,7 +252,7 @@ steps:
       - *toolchain
       - 'section ":package: cargo fetch" cargo fetch --locked'
       # The registry key includes the OS, so macOS saves its own.
-      - .buildkite/scripts/cache-save.sh --name cargo_registry
+      - .buildkite/scripts/cache-save.sh --name cargo_registry --name downloads
       # No system libssl on macOS: --all-features builds vendored OpenSSL,
       # as the old GitHub Actions job did.
       - 'section ":mag: check (all features)" cargo check --all-features --workspace'
@@ -332,9 +334,9 @@ steps:
       RUST_TOOLCHAIN: nightly-2026-10-09
       RUST_COMPONENTS: rustfmt
     command:
-      - .buildkite/scripts/cache-restore.sh --name apt_debs
+      - .buildkite/scripts/cache-restore.sh --name apt_debs --name downloads
       - *toolchain
-      - .buildkite/scripts/cache-save.sh --name apt_debs
+      - .buildkite/scripts/cache-save.sh --name apt_debs --name downloads
       - 'section ":art: cargo fmt --check" cargo fmt -- --check'
 
   - label: ":no_entry: cargo-deny"
@@ -344,7 +346,7 @@ steps:
     env:
       CARGO_TOOLS: deny
     command:
-      - .buildkite/scripts/cache-restore.sh --name cargo_registry --name rustup --name apt_debs
+      - .buildkite/scripts/cache-restore.sh --name cargo_registry --name rustup --name apt_debs --name downloads
       - *toolchain
       - *save-toolchain
       # Same arguments cargo-deny-action passes by default.
@@ -386,9 +388,9 @@ steps:
     agents: *linux-large
     timeout_in_minutes: 45
     command:
-      - .buildkite/scripts/cache-restore.sh --name anyvm --name apt_debs
+      - .buildkite/scripts/cache-restore.sh --name anyvm --name apt_debs --name downloads
       - .buildkite/scripts/illumos.sh
-      - .buildkite/scripts/cache-save.sh --name anyvm --name apt_debs
+      - .buildkite/scripts/cache-save.sh --name anyvm --name apt_debs --name downloads
 
   - label: ":moon: Nightly tests"
     key: nightly
@@ -421,7 +423,9 @@ steps:
     retry: *infra-retry
     command:
       - source .buildkite/scripts/lib.sh
+      - .buildkite/scripts/cache-restore.sh --name downloads
       - 'section ":nix: Install Nix" install_nix'
+      - .buildkite/scripts/cache-save.sh --name downloads
       - 'section ":nix: nix flake check" nix flake check --print-build-logs'
 
   # One build per system that atuin.cachix.org serves.
@@ -438,7 +442,9 @@ steps:
       CACHIX_AUTH_TOKEN: CACHIX_AUTH_TOKEN
     command:
       - source .buildkite/scripts/lib.sh
+      - .buildkite/scripts/cache-restore.sh --name downloads
       - 'section ":nix: Install Nix" install_nix'
+      - .buildkite/scripts/cache-save.sh --name downloads
       - 'section ":nix: nix build" nix run --inputs-from . nixpkgs#cachix -- watch-exec atuin -- nix build --print-build-logs'
       - 'section ":nix: Run the built binary" env -u CACHIX_AUTH_TOKEN ./result/bin/atuin --version'
 
@@ -460,7 +466,9 @@ steps:
     timeout_in_minutes: 45
     command:
       - source .buildkite/scripts/lib.sh
+      - .buildkite/scripts/cache-restore.sh --name downloads
       - 'section ":nix: Install Nix" install_nix'
+      - .buildkite/scripts/cache-save.sh --name downloads
       - 'section ":nix: nix build" nix build --print-build-logs'
       - 'section ":nix: Run the built binary" ./result/bin/atuin --version'
 
@@ -480,7 +488,9 @@ steps:
     retry: *infra-retry
     command:
       - source .buildkite/scripts/lib.sh
+      - .buildkite/scripts/cache-restore.sh --name downloads
       - 'section ":nix: Install Nix" install_nix'
+      - .buildkite/scripts/cache-save.sh --name downloads
       # treefmt starts from the git root, which in mono is the whole monorepo;
       # mono checks its own .nix files in ci/pipelines/pipeline.yml.
       - 'section ":nix: nix fmt --ci" nix fmt -- --ci --tree-root .'
@@ -502,7 +512,9 @@ steps:
       SHELLCHECK_OPTS: "-e SC2148"
     command:
       - source .buildkite/scripts/lib.sh
+      - .buildkite/scripts/cache-restore.sh --name downloads
       - 'section ":shell: Install ShellCheck" install_shellcheck'
+      - .buildkite/scripts/cache-save.sh --name downloads
       - 'section ":shell: shellcheck" .buildkite/scripts/shellcheck.sh'
 
   # vale.yml ran only on pull requests touching the docs or the Vale config.
@@ -517,7 +529,9 @@ steps:
     retry: *infra-retry
     command:
       - source .buildkite/scripts/lib.sh
+      - .buildkite/scripts/cache-restore.sh --name downloads
       - 'section ":memo: Install Vale" install_vale'
+      - .buildkite/scripts/cache-save.sh --name downloads
       - 'section ":memo: vale" .buildkite/scripts/vale.sh'
 
   # installer.yml: the published installer (setup.atuin.sh, served from

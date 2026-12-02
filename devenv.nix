@@ -182,6 +182,11 @@ in
     pkgs.zsh
     pkgs.fish
     pkgs.blesh
+  ]
+  # The X server and clipboard tool that the clipboard e2e tests drive.
+  ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+    pkgs.xvfb
+    pkgs.xclip
   ];
 
   env = {

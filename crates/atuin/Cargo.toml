@@ -102,7 +102,7 @@ atuin-ai = { workspace = true, optional = true }
 # Keep inline tables on one line: i18n-embed-fl's `fl!` parses this manifest
 # with a TOML 1.0 parser (find-crate -> toml 0.5).
 atuin-client = { path = "../atuin-client", version = "18.25.1", optional = true, default-features = false }
-atuin-common = { workspace = true, features = ["cli-reference", "db", "os", "unicode"] }
+atuin-common = { workspace = true, features = ["cli-reference", "clipboard", "db", "os", "unicode"] }
 atuin-daemon = { workspace = true, optional = true }
 atuin-domain = { workspace = true }
 atuin-dotfiles = { workspace = true }
@@ -168,12 +168,6 @@ url = { workspace = true }
 uuid = { workspace = true }
 xxhash-rust = { workspace = true }
 
-[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-arboard = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-arboard = { workspace = true, features = ["wayland-data-control"] }
-
 # Enable tree-sitter shell parsing on platforms where tree-sitter's bundled C
 # compiles cleanly. tree-sitter 0.26's portable/endian.h fails on illumos,
 # Windows cross-compiles, and potentially other exotic targets.
@@ -190,6 +184,8 @@ windows-sys = { workspace = true }
 atuin-common = { workspace = true, features = ["test-utils"] }
 # An in-process sync server for the AI session e2e tests (tests/e2e_ai_sessions.rs).
 atuin-server = { workspace = true }
+# The PTY e2e tests decode what programs copy with OSC 52.
+base64 = { workspace = true }
 parking_lot = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }

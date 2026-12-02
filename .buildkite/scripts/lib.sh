@@ -23,9 +23,21 @@ verify_sha256() { # <sha256> <file>
   fi
 }
 
+# What fetch_verified downloaded, by checksum. The `downloads` cache keeps it
+# between builds, so GitHub's rate limits only bite when a pinned version
+# changes, and then only until main has cached the new one.
+DOWNLOADS_DIR="$HOME/.cache/downloads"
+mkdir -p "$DOWNLOADS_DIR"
+
 fetch_verified() { # <url> <sha256> <file>
-  curl -fsSL --retry 3 --retry-all-errors -o "$3" "$1"
-  verify_sha256 "$2" "$3"
+  if [ -f "$DOWNLOADS_DIR/$2" ] && verify_sha256 "$2" "$DOWNLOADS_DIR/$2" >/dev/null 2>&1; then
+    cp "$DOWNLOADS_DIR/$2" "$3"
+    return
+  fi
+  # Explicit returns: `section` runs this on the left of &&, where set -e is off.
+  curl -fsSL --retry 5 --retry-all-errors -o "$3" "$1" || return
+  verify_sha256 "$2" "$3" || return
+  cp "$3" "$DOWNLOADS_DIR/$2"
 }
 
 # Downloaded .debs, kept by the `apt_debs` cache so later jobs can install
@@ -59,15 +71,21 @@ apt_install() {
     echo "Cached .debs lack$still_missing; installing with apt"
   fi
   # Download into APT_DEBS_DIR (not /var/cache/apt/archives, which images
-  # often clean after every install) so they can be cached. -f repairs
-  # anything a failed dpkg fast path left half-configured. The download runs
+  # often clean after every install) so they can be cached. The download runs
   # as root (Sandbox::User): APT_DEBS_DIR is under root's home, which the
   # _apt user can't write, and apt warns before falling back to root anyway.
+  local apt_get="$sudo env DEBIAN_FRONTEND=noninteractive apt-get -y -qq --no-install-recommends"
+  apt_get="$apt_get -o Dir::Cache::archives=$APT_DEBS_DIR -o APT::Keep-Downloaded-Packages=true"
+  apt_get="$apt_get -o APT::Sandbox::User=root"
   $sudo apt-get update -qq
+  # Repair what a failed dpkg fast path left half-configured. For example, a
+  # cached libssl-dev depends on exactly the libssl3t64 that was current when
+  # it was cached, and a newer image has a newer libssl3t64. apt refuses to
+  # install more packages until the half-configured ones are repaired, and it
+  # repairs them only when -f comes without a package list.
+  $apt_get install -f
   # shellcheck disable=SC2086 # word-split the package list
-  $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -f --no-install-recommends \
-    -o Dir::Cache::archives="$APT_DEBS_DIR" -o APT::Keep-Downloaded-Packages=true \
-    -o APT::Sandbox::User=root $missing
+  $apt_get install $missing
 }
 
 # bktec uploads test results to Test Engine, for splitting later builds'

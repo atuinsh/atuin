@@ -122,6 +122,7 @@ impl Canonical {
                 | "execute_bash"
                 | "execute_pwsh"
                 | "terminal"
+                | "run_command"
                 | "read"
                 | "read_file"
                 | "view"
@@ -129,6 +130,7 @@ impl Canonical {
                 | "create"
                 | "fs_write"
                 | "edit"
+                | "edit_file"
                 | "search_replace"
                 | "str_replace"
                 | "grep"
@@ -146,7 +148,8 @@ impl Canonical {
             return None;
         }
         let input = object(input)?;
-        let path = || string(&input, &["file_path", "filePath", "target_file", "path"]);
+        // Antigravity's tools capitalise their keys.
+        let path = || string(&input, &["file_path", "filePath", "target_file", "path", "Path"]);
         Some(match kind.as_str() {
             "bash"
             | "shell"
@@ -156,14 +159,13 @@ impl Canonical {
             | "run_terminal_command"
             | "execute_bash"
             | "execute_pwsh"
-            | "terminal" => {
+            | "terminal"
+            | "run_command" => {
                 let (command, workdir) = if name == "local_shell" {
                     (command(input.get("command")), string(&input, &["working_directory"]))
                 } else {
-                    (
-                        command(input.get("command").or_else(|| input.get("cmd"))),
-                        string(&input, &["workdir"]),
-                    )
+                    let line = ["command", "cmd", "CommandLine"].iter().find_map(|k| input.get(*k));
+                    (command(line), string(&input, &["workdir", "Cwd"]))
                 };
                 let mut command = command?;
                 let dir = workdir.and_then(|dir| match Path::new(&dir).strip_prefix(ran_in) {
@@ -203,7 +205,14 @@ impl Canonical {
             }
             "write" | "create" | "fs_write" | "write_file" => Self::Write {
                 path: path()?,
-                content: string(&input, &["content", "file_text", "text"])?,
+                content: string(&input, &["content", "file_text", "text", "Content"])?,
+            },
+            // Antigravity's `edit_file` replaces every occurrence of its target.
+            "edit_file" => Self::Edit {
+                path: path()?,
+                old: string(&input, &["Target"])?,
+                new: string(&input, &["Replacement"])?,
+                all: true,
             },
             // Hermes's `patch` replaces as an edit does, unless given a patch's text instead.
             "edit" | "search_replace" | "str_replace" | "patch" | "multiedit" => {
@@ -281,7 +290,9 @@ impl Canonical {
 
     /// This call as `target`'s own tool, when it has one that does the same: its name and input.
     fn render(&self, target: AnyHarness, cwd: &Path) -> Option<(&'static str, Value)> {
-        use AnyHarness::{ClaudeCode, Codex, Copilot, Grok, Hermes, Kiro, Opencode, Pi, Vibe};
+        use AnyHarness::{
+            Antigravity, ClaudeCode, Codex, Copilot, Grok, Hermes, Kiro, Opencode, Pi, Vibe,
+        };
 
         let mut input = Map::new();
         let mut put = |key: &str, value: Option<Value>| {
@@ -290,6 +301,37 @@ impl Canonical {
             }
         };
         let name = match (self, target) {
+            (Self::Shell { command }, Antigravity(_)) => {
+                put("CommandLine", Some(json!(command)));
+                "run_command"
+            }
+            // agy's `read_file` takes no range.
+            (
+                Self::Read {
+                    path,
+                    offset: None,
+                    limit: None,
+                },
+                Antigravity(_),
+            ) => {
+                put("Path", Some(json!(path)));
+                "read_file"
+            }
+            (Self::Write { path, content }, Antigravity(_)) => {
+                put("Path", Some(json!(path)));
+                put("Content", Some(json!(content)));
+                put("Overwrite", Some(json!(true)));
+                "write_file"
+            }
+            // agy's `edit_file` replaces every occurrence, as a one-occurrence edit's unique
+            // target is replaced too.
+            (Self::Edit { path, old, new, .. }, Antigravity(_)) => {
+                put("Path", Some(json!(path)));
+                put("Target", Some(json!(old)));
+                put("Replacement", Some(json!(new)));
+                "edit_file"
+            }
+            (_, Antigravity(_)) => return None,
             (Self::Shell { command }, Codex(_)) => {
                 put("cmd", Some(json!(command)));
                 put("workdir", Some(json!(cwd)));
@@ -545,6 +587,7 @@ const fn path_key(target: AnyHarness) -> &'static str {
         AnyHarness::ClaudeCode(_) | AnyHarness::Grok(_) => "file_path",
         AnyHarness::Opencode(_) => "filePath",
         AnyHarness::Amp(_)
+        | AnyHarness::Antigravity(_)
         | AnyHarness::Codex(_)
         | AnyHarness::Copilot(_)
         | AnyHarness::Hermes(_)
@@ -738,6 +781,27 @@ fn native(target: AnyHarness, name: &str) -> bool {
             "sql",
             "store_memory",
             "vote_memory",
+        ],
+        // What agy 1.5.13 offers the model, its browser and agent-management tools aside.
+        AnyHarness::Antigravity(_) => &[
+            "run_command",
+            "command_status",
+            "send_command_input",
+            "read_file",
+            "view_file",
+            "write_file",
+            "write_to_file",
+            "edit_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "sed_file",
+            "list_dir",
+            "find_by_name",
+            "grep_search",
+            "read_url_content",
+            "search_web",
+            "call_mcp_tool",
+            "invoke_subagent",
         ],
         // Kiro CLI 2.36.0's built-in tool ids (`execute_pwsh` is the shell on Windows).
         AnyHarness::Kiro(_) => &[
@@ -1007,6 +1071,10 @@ mod tests {
     #[case::patch_freeform("apply_patch", json!("*** Begin Patch\n*** End Patch"), CLAUDE, "apply_patch", json!({"input": "*** Begin Patch\n*** End Patch"}))]
     #[case::odd_name("atuin.history:search", json!({}), CLAUDE, "atuin_history_search", json!({}))]
     #[case::claude_to_copilot("Bash", json!({"command": "ls"}), COPILOT, "bash", json!({"command": "ls"}))]
+    #[case::antigravity_command("run_command", json!({"CommandLine": "ls", "Cwd": "/work/src", "WaitMsBeforeAsync": 5000}), CLAUDE, "Bash", json!({"command": "cd src && ls"}))]
+    #[case::antigravity_read("read_file", json!({"Path": "/a.rs"}), CLAUDE, "Read", json!({"file_path": "/a.rs"}))]
+    #[case::antigravity_write("write_file", json!({"Path": "/a.rs", "Content": "x", "Overwrite": true}), CLAUDE, "Write", json!({"file_path": "/a.rs", "content": "x"}))]
+    #[case::antigravity_edit("edit_file", json!({"Path": "/a.rs", "Target": "a", "Replacement": "b"}), OPENCODE, "edit", json!({"filePath": "/a.rs", "oldString": "a", "newString": "b", "replaceAll": true}))]
     #[case::read_to_copilot("Read", json!({"file_path": "/a.rs", "offset": 10, "limit": 5}), COPILOT, "view", json!({"path": "/a.rs", "view_range": [10, 14]}))]
     #[case::whole_read_to_copilot("Read", json!({"file_path": "/a.rs"}), COPILOT, "view", json!({"path": "/a.rs"}))]
     #[case::read_from_an_offset_kept_foreign_by_copilot("Read", json!({"file_path": "/a.rs", "offset": 10}), COPILOT, "Read", json!({"file_path": "/a.rs", "offset": 10}))]

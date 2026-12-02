@@ -6,6 +6,8 @@ pub mod ansi;
 pub mod atuin_exe;
 #[cfg(feature = "cli-reference")]
 pub mod cli_reference;
+#[cfg(feature = "clipboard")]
+pub mod clipboard;
 #[cfg(feature = "config")]
 pub mod config;
 #[cfg(feature = "db")]

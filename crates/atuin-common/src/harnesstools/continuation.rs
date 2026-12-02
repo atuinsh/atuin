@@ -358,9 +358,15 @@ fn continue_at(
         rows.push(at, Role::Assistant, vec![note], Some(StopReason::EndTurn));
     }
     let mut rows = rows.rows;
-    // Only Claude Code, Grok Build and Pi keep a tree; opencode reads a row's parent as the
-    // message it answers, which it finds on its own.
-    if !matches!(target, AnyHarness::ClaudeCode(_) | AnyHarness::Grok(_) | AnyHarness::Pi(_)) {
+    // Antigravity, Claude Code, Grok Build and Pi keep a tree; opencode reads a row's parent as
+    // the message it answers, which it finds on its own.
+    if !matches!(
+        target,
+        AnyHarness::Antigravity(_)
+            | AnyHarness::ClaudeCode(_)
+            | AnyHarness::Grok(_)
+            | AnyHarness::Pi(_)
+    ) {
         for message in &mut rows {
             message.parent_source_id = None;
         }
@@ -480,6 +486,7 @@ impl Rows<'_> {
         match self.target {
             // Copilot and Hermes answer each call with a result row of its own, as pi does.
             AnyHarness::Amp(_)
+            | AnyHarness::Antigravity(_)
             | AnyHarness::ClaudeCode(_)
             | AnyHarness::Pi(_)
             | AnyHarness::Copilot(_)
@@ -828,6 +835,7 @@ impl Ids {
                 format!("{stamp}_{}", &Uuid::new_v4().as_simple().to_string()[..6])
             }
             AnyHarness::Amp(_)
+            | AnyHarness::Antigravity(_)
             | AnyHarness::ClaudeCode(_)
             | AnyHarness::Copilot(_)
             | AnyHarness::Vibe(_) => Uuid::new_v4().to_string(),
@@ -852,6 +860,7 @@ impl Ids {
             let id = match self.target {
                 AnyHarness::Hermes(_) => Uuid::new_v4().as_simple().to_string(),
                 AnyHarness::Amp(_)
+                | AnyHarness::Antigravity(_)
                 | AnyHarness::ClaudeCode(_)
                 | AnyHarness::Copilot(_)
                 | AnyHarness::Grok(_)

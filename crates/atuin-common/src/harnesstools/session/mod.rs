@@ -557,6 +557,7 @@ mod tests {
 
 pub mod any;
 
+use crate::harnesstools::antigravity::session::AntigravityMessage;
 use crate::harnesstools::ccode::session::CcodeMessage;
 use crate::harnesstools::codex::session::CodexMessage;
 use crate::harnesstools::copilot::session::CopilotMessage;
@@ -576,6 +577,7 @@ pub enum AnyMessage {
     Copilot(CopilotMessage),
     Grok(GrokMessage),
     Hermes(HermesMessage),
+    Antigravity(AntigravityMessage),
     Kiro(KiroMessage),
     Opencode(OpencodeMessage),
     Pi(PiMessage),

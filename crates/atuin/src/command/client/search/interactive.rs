@@ -2339,7 +2339,7 @@ pub async fn history(
                 None
             };
             if let Some(cmd) = cmd
-                && let Err(e) = set_clipboard(cmd)
+                && let Err(e) = atuin_common::clipboard::copy(&cmd)
             {
                 tracing::warn!(?e, "failed to copy to clipboard");
             }
@@ -2432,21 +2432,6 @@ fn cd_command(cwd: &str, shell: &Shell) -> Option<String> {
 /// Single-quote `s` for fish and Python: doubling every `\` and escaping `'` is enough in both.
 fn backslash_quote(s: &str) -> String {
     format!("'{}'", s.replace('\\', r"\\").replace('\'', r"\'"))
-}
-
-// arboard is a dependency only on these targets.
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-fn set_clipboard(s: String) -> Result<(), arboard::Error> {
-    let mut ctx = arboard::Clipboard::new()?;
-    ctx.set_text(s)?;
-    // Use the clipboard context to make sure it is saved
-    ctx.get_text()?;
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn set_clipboard(_s: String) -> Result<(), std::convert::Infallible> {
-    Ok(())
 }
 
 #[cfg(test)]

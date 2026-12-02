@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 use atuin_client::database::Sqlite;
 use atuin_client::meta::SyncChoice;
 use atuin_client::record::sqlite_store::SqliteStore;
-use atuin_client::settings::{RequestedSearchMode, Settings};
+use atuin_client::settings::{RequestedSearchMode, Settings, SyncMode};
 use atuin_common::encryption::paseto_v4;
 use atuin_common::env::var_nonempty;
 use atuin_common::executable::is_executable_with_path_search;
@@ -64,7 +64,7 @@ use form::{Flag, Form as _};
 use plan::{AgentHistory, Mcp};
 use plan::{
     AiResume, Asks, AtuinHub, Choices, CtrlR, Daemon, OutputCapture, Plan, ShellHistory,
-    ThreadUploads, Threads, UpArrow,
+    SyncModeChoice, ThreadUploads, Threads, UpArrow,
 };
 use shell_init::{
     RcDirs, Stripped, Unhooked, install_shell_init, remove_shell_init, shell_inits, shells_here,
@@ -282,6 +282,8 @@ pub struct Found {
     sync_choice: SyncChoice,
     /// A sync server that isn't Atuin Cloud, already configured.
     server: Option<String>,
+    /// How this machine syncs encrypted records, as configured now.
+    sync_mode: SyncMode,
     /// Which agent threads Atuin Hub uploads while it's on, as configured now.
     upload_threads: ThreadUploads,
     /// The agents Atuin is in, and how.
@@ -377,6 +379,7 @@ impl Found {
             signed_in: signed_in(settings).await,
             sync_choice: sync_choice(settings).await,
             server: (!settings.is_hub_sync()).then(|| settings.sync_address.to_string()),
+            sync_mode: settings.sync.mode,
             upload_threads,
             connections: connections().await,
             hub,
@@ -633,19 +636,21 @@ async fn apply(
         SignedIn::NeedsKey(key) => {
             let stored = use_account_key(&settings, store, &key, tx).await;
             if stored {
-                sync_soon(&settings, plan.daemon.0, tx).await;
+                sync_soon(&settings, plan.daemon.0, plan.sync_mode.0, tx).await;
             } else {
                 sign_out().await;
             }
             stored
         }
         SignedIn::Yes => {
-            sync_soon(&settings, plan.daemon.0, tx).await;
+            sync_soon(&settings, plan.daemon.0, plan.sync_mode.0, tx).await;
             true
         }
         SignedIn::No => found.syncing().as_ref() == Some(&plan.sync),
     };
-    let account = if signed_in {
+    let account = if !plan.sync_mode.0.downloads() {
+        Account::None
+    } else if signed_in {
         account(&settings, store).await
     } else if matches!(plan.sync, Sync::Server(_)) {
         Account::Unknown
@@ -956,21 +961,31 @@ async fn sync_choice(settings: &Settings) -> SyncChoice {
     }
 }
 
+const fn signed_in_message(mode: SyncMode) -> &'static str {
+    match mode {
+        SyncMode::Full => "Signed in, syncing in the background",
+        SyncMode::Upload => "Signed in, uploading in the background",
+        SyncMode::Download => "Signed in, downloading in the background",
+        SyncMode::Off => "Signed in, encrypted record sync is off",
+    }
+}
+
 /// Start the daemon, if it isn't running, to sync, and tell it of the sign-in as `atuin login`
 /// does. Without the `daemon`, the shell syncs on its next command.
 #[cfg(feature = "daemon")]
-async fn sync_soon(settings: &Settings, daemon: bool, tx: &Updates) {
+async fn sync_soon(settings: &Settings, daemon: bool, mode: SyncMode, tx: &Updates) {
     use atuin_daemon::service::ActiveService;
 
+    let done = signed_in_message(mode);
     if !daemon {
-        send(tx, Step::Sync, Status::Done("Signed in, syncing in the background".into()));
+        send(tx, Step::Sync, Status::Done(done.into()));
         return;
     }
     let status = match ActiveService::find_or_spawn(settings).await {
         Ok(_) => {
             #[cfg(feature = "sync")]
             super::account::login::tell_daemon_logged_in(settings).await;
-            Status::Done("Signed in, syncing in the background".into())
+            Status::Done(done.into())
         }
         Err(e) => Status::Failed(format!(
             "Signed in, but the daemon didn't start ({e:#}). Run `atuin sync` to sync now"
@@ -981,8 +996,8 @@ async fn sync_soon(settings: &Settings, daemon: bool, tx: &Updates) {
 
 /// The shell syncs on its next command.
 #[cfg(not(feature = "daemon"))]
-async fn sync_soon(_: &Settings, _: bool, tx: &Updates) {
-    send(tx, Step::Sync, Status::Done("Signed in, syncing in the background".into()));
+async fn sync_soon(_: &Settings, _: bool, mode: SyncMode, tx: &Updates) {
+    send(tx, Step::Sync, Status::Done(signed_in_message(mode).into()));
 }
 
 /// Write what `plan` sets in the config, as far as `scope` covers. Returns the keys it changed.
@@ -1057,6 +1072,9 @@ fn config_changes(
             }
             Sync::Cloud | Sync::Off(_) => {}
         }
+    }
+    if scope.covers::<SyncModeChoice>() && plan.sync_mode.0 != settings.sync.mode {
+        changes.push(("sync.mode", Value::from(plan.sync_mode.0.as_str())));
     }
     changes
 }
@@ -1207,7 +1225,8 @@ fn agent_changes(plan: &Plan, found: &Found, scope: Scope<'_>) -> AgentChanges {
     let alone = named.is_some() && !hooks && !mcp;
     let hooks = (hooks || alone).then(|| {
         let (on, had) = (plan.agent_history.0, found.hooked_agents());
-        changes::<_, AgentHistory>(scope, on, agents, &had, named, same)
+        let hookable: Vec<_> = agents.iter().copied().filter(Harness::supports_hooks).collect();
+        changes::<_, AgentHistory>(scope, on, &hookable, &had, named, same)
     });
     let plugins = {
         let had = found.hooked_agents();
@@ -2709,6 +2728,7 @@ mod tests {
             signed_in: false,
             sync_choice: SyncChoice::Enabled,
             server: None,
+            sync_mode: SyncMode::Full,
             upload_threads: ThreadUploads::All,
             connections: Vec::new(),
             hub: false,
@@ -2822,6 +2842,7 @@ mod tests {
             mcp: Mcp(false),
             daemon: Daemon(true),
             sync: Sync::Off(OffBecause::Chosen),
+            sync_mode: SyncModeChoice(SyncMode::Full),
             atuin_hub: AtuinHub(false),
             upload_threads: plan::UploadThreads(ThreadUploads::All),
             backfill: plan::Backfill(false),
@@ -3223,6 +3244,28 @@ mod tests {
         assert_eq!(names(changes.mcp), mcp.map(as_vecs));
     }
 
+    /// Agents without command-recording hooks are left out of the hook step, while still getting
+    /// MCP.
+    #[cfg(feature = "ai")]
+    #[rstest]
+    fn hookless_agents_are_left_out_of_hook_changes(mut found: Found) {
+        use atuin_common::harnesstools::antigravity::Antigravity;
+
+        found.connections = vec![(AnyHarness::Antigravity(Antigravity), Connection {
+            hooks: false,
+            mcp: false,
+            plugin: false,
+        })];
+        let cmd = setup(&["--only", "--agent-history", "--mcp"]);
+        let plan = cmd.plan(&found, true).unwrap().effective();
+        let changes = agent_changes(&plan, &found, cmd.scope());
+        let names = |c: Option<Changes<AnyHarness>>| {
+            c.map(|c| c.add.iter().map(Harness::name).collect::<Vec<_>>())
+        };
+        assert_eq!(names(changes.hooks), Some(vec![]));
+        assert_eq!(names(changes.mcp), Some(vec!["antigravity"]));
+    }
+
     /// Only turning Atuin Hub on gives an agent Atuin's plugin, and only one with Atuin's hooks.
     /// It goes with the hooks, and with Atuin Hub. Here Claude Code has both, Codex the hooks
     /// alone, and Pi a plugin that outlived its hooks when its removal failed. `waiting` are the
@@ -3422,5 +3465,31 @@ mod tests {
         let plan = setup(&["--agents", "codex", "--agent-history"]).plan(&found, false).unwrap();
         let names: Vec<_> = plan.agents.0.iter().map(Harness::name).collect();
         assert_eq!((names, plan.agent_history), (vec!["codex"], AgentHistory(true)));
+    }
+
+    #[cfg(feature = "sync")]
+    #[rstest]
+    #[case::full(&["--sync-mode", "full"], SyncMode::Full)]
+    #[case::upload(&["--sync-mode", "upload"], SyncMode::Upload)]
+    #[case::download(&["--sync-mode", "download"], SyncMode::Download)]
+    #[case::off(&["--sync-mode", "off"], SyncMode::Off)]
+    #[case::only_upload(&["--only", "--sync-mode", "upload"], SyncMode::Upload)]
+    #[case::yes_upload(&["--yes", "--sync-mode", "upload"], SyncMode::Upload)]
+    fn sync_mode_flag_sets_mode(found: Found, #[case] args: &[&str], #[case] expected: SyncMode) {
+        let cmd = setup(args);
+        let plan = cmd.plan(&found, cmd.yes || cmd.only).unwrap().effective();
+        assert_eq!(plan.sync_mode, SyncModeChoice(expected));
+    }
+
+    #[cfg(feature = "sync")]
+    #[rstest]
+    fn config_changes_writes_sync_mode_when_changed(found: Found) {
+        let cmd = setup(&["--only", "--sync-mode", "upload"]);
+        let plan = cmd.plan(&found, true).unwrap().effective();
+        let settings = Settings::utc();
+        let changes = config_changes(&plan, &found, cmd.scope(), &settings);
+        let rendered: Vec<_> =
+            changes.iter().map(|(k, v)| (*k, v.as_str().map(str::to_owned))).collect();
+        assert_eq!(rendered, vec![("sync.mode", Some("upload".into()))]);
     }
 }
