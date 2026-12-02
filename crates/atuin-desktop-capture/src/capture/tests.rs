@@ -10,7 +10,7 @@ use crate::backend::{
     AppIdentity, Cause, Event, Extent, Limits, Node, Notice, PrivateWindows, Screen, WindowClass,
     WindowKind,
 };
-use crate::testing::{AppName, Page, Script, at};
+use crate::testing::{AppName, At, Page, Script, at};
 
 pub const MS: Duration = Duration::from_millis(1);
 
@@ -260,6 +260,194 @@ async fn an_edit_is_read_before_capture_leaves_the_window(timing: Timing) {
     });
     let triggers = snapshot_triggers(drain(&mut capture).await);
     assert_eq!(triggers, [Trigger::Activated, Trigger::Edited, Trigger::Activated]);
+}
+
+/// A snapshot that changed the content of its segment.
+#[derive(Debug)]
+struct ChangedSnapshot {
+    segment: SegmentId,
+    trigger: Trigger,
+    text: String,
+}
+
+impl ChangedSnapshot {
+    fn of(record: &Record) -> Option<Self> {
+        match record {
+            Record::Snapshot(Snapshot {
+                segment,
+                trigger,
+                content: SnapshotContent::Changed(content),
+                ..
+            }) => Some(Self {
+                segment: *segment,
+                trigger: *trigger,
+                text: rendered(content, usize::MAX),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// A page that arrives a moment before the user leaves its window is read before capture
+/// leaves the window, also when the page still reports that it is loading. Otherwise the
+/// window would leave without a segment of the page.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_new_page_is_read_before_capture_leaves_the_window(
+    without_secrets: Config,
+    #[values(Arrival::AfterSettling, Arrival::WithActivation)] arrival: Arrival,
+    #[values(0, u32::MAX)] loading_reads: u32,
+    #[values(LeaveBy::Activation, LeaveBy::Deactivation, LeaveBy::UnreadApp)] leave: LeaveBy,
+) {
+    const TITLE: &str = "squid ink - Search";
+    let script = Script {
+        later_pages: vec![at(
+            arrival.ms(),
+            Page::new("browser/1", "search results").with_title(TITLE),
+        )],
+        loading_reads: AtomicU32::new(loading_reads),
+        active_windows: HashMap::from([("browser", "browser/2")]),
+        ..Script::new(
+            [
+                at(0, activated("browser/1")),
+                at(arrival.ms(), Event::TitleChanged {
+                    window: "browser/1",
+                    title: TITLE.into(),
+                }),
+                leave.at(arrival.left_ms()),
+                at(20_000, deactivated("browser/2")),
+            ],
+            [Page::new("browser/1", "a start page"), Page::new("browser/2", "notes")],
+        )
+    };
+    let mut capture = Capture::new(script, Config {
+        background: BackgroundReads::Off,
+        ..without_secrets
+    });
+    let records = drain(&mut capture).await;
+    let segment = records
+        .iter()
+        .find_map(|record| match record {
+            Record::SegmentStarted(segment) if segment.title == TITLE => Some(segment.id),
+            _ => None,
+        })
+        .expect("the new page gets a segment");
+    let texts: Vec<String> = records
+        .iter()
+        .filter_map(ChangedSnapshot::of)
+        .filter(|snapshot| snapshot.segment == segment)
+        .map(|snapshot| snapshot.text)
+        .collect();
+    assert_eq!(texts, ["search results"]);
+}
+
+/// When a new page arrives in the window that capture follows.
+#[derive(Debug, Clone, Copy)]
+enum Arrival {
+    /// Long after the window became active and got a segment.
+    AfterSettling,
+    /// Before the window settles after its activation, so the page's change joins the burst
+    /// of the activation.
+    WithActivation,
+}
+
+impl Arrival {
+    const fn ms(self) -> u64 {
+        match self {
+            Self::AfterSettling => 8_000,
+            Self::WithActivation => 100,
+        }
+    }
+
+    /// When the user leaves the window: before the new page settles, but after a first read
+    /// of a window that is still loading.
+    const fn left_ms(self) -> u64 {
+        match self {
+            Self::AfterSettling => 8_200,
+            Self::WithActivation => 1_000,
+        }
+    }
+}
+
+/// How the user leaves the window that capture follows.
+#[derive(Debug, Clone, Copy)]
+enum LeaveBy {
+    /// Another window becomes active.
+    Activation,
+    /// The window stops being active, and its application reports another window as active.
+    Deactivation,
+    /// The focus moves to an application that capture leaves out.
+    UnreadApp,
+}
+
+impl LeaveBy {
+    fn at(self, ms: u64) -> At<Event<Script>> {
+        match self {
+            Self::Activation => at(ms, activated("browser/2")),
+            Self::Deactivation => at(ms, deactivated("browser/1")),
+            Self::UnreadApp => at(ms, Event::FocusMoved { app: "secrets" }),
+        }
+    }
+}
+
+/// Capture leaves a window without reading it again when nothing that it would lose waits:
+/// after an activation that only rearranges the window, and after a rearrangement of a window
+/// whose segment holds the window's earlier content.
+#[rstest]
+#[case::passing_through(Visit::PassingThrough, &[])]
+#[case::rearranged(Visit::Rearranged, &[Trigger::Activated])]
+#[tokio::test(start_paused = true)]
+async fn capture_leaves_a_window_without_a_read_when_nothing_would_be_lost(
+    timing: Timing,
+    #[case] visit: Visit,
+    #[case] browser_triggers: &[Trigger],
+) {
+    let script = Script::new(visit.events(), [
+        Page::new("browser/1", "a page"),
+        Page::new("editor/1", "notes"),
+    ]);
+    let mut capture = Capture::new(script, Config {
+        timing,
+        background: BackgroundReads::Off,
+        ..Config::default()
+    });
+    let browser: Vec<Trigger> = drain(&mut capture)
+        .await
+        .iter()
+        .filter_map(ChangedSnapshot::of)
+        .filter(|snapshot| snapshot.text == "a page")
+        .map(|snapshot| snapshot.trigger)
+        .collect();
+    assert_eq!(browser, browser_triggers);
+}
+
+/// How the user visits a window before leaving the window for another one.
+#[derive(Debug, Clone, Copy)]
+enum Visit {
+    /// The window rearranges as it becomes active, and the user leaves before the window
+    /// settles.
+    PassingThrough,
+    /// The window's content rearranges a moment before the user leaves.
+    Rearranged,
+}
+
+impl Visit {
+    fn events(self) -> [At<Event<Script>>; 4] {
+        let (rearranged, left) = match self {
+            Self::PassingThrough => (100, 200),
+            Self::Rearranged => (3_000, 3_200),
+        };
+        [
+            at(0, activated("browser/1")),
+            at(rearranged, Event::ContentChanged {
+                app: "browser",
+                window: Some("browser/1"),
+                cause: Cause::Restructured,
+            }),
+            at(left, activated("editor/1")),
+            at(20_000, deactivated("editor/1")),
+        ]
+    }
 }
 
 #[rstest]

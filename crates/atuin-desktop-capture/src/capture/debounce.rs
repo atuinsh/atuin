@@ -12,8 +12,36 @@ use super::record::{Change, Trigger};
 struct Pending {
     burst: Burst,
     due: Instant,
-    /// Whether any change of the burst was an edit.
-    edited: bool,
+    /// The strongest change among the changes of the burst.
+    held: Held,
+}
+
+/// What the changes of a pending burst hold, from the weakest to the strongest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Held {
+    /// Activations, rearrangements, polls, sweeps, and the retries after a slow read. Windows
+    /// rearrange as they become active, so a rearrangement doesn't show that a window holds a
+    /// new document.
+    Nothing,
+    /// A new document, such as a new title or a page that loaded, or the content that a window
+    /// which read blank is about to show.
+    Change,
+    /// An edit, which the window can take with it when the window closes.
+    Edit,
+}
+
+impl Held {
+    const fn of(trigger: Trigger) -> Self {
+        match trigger {
+            Trigger::Edited => Self::Edit,
+            Trigger::TitleChanged | Trigger::Loaded => Self::Change,
+            Trigger::Activated
+            | Trigger::Restructured
+            | Trigger::Polled
+            | Trigger::Swept
+            | Trigger::Retried => Self::Nothing,
+        }
+    }
 }
 
 /// Decides when the next snapshot is due.
@@ -21,6 +49,9 @@ struct Pending {
 pub struct Debounce {
     timing: Timing,
     pending: Option<Pending>,
+    /// What the burst that [`take`](Self::take) last handed out held, so that
+    /// [`defer`](Self::defer) keeps it.
+    taken: Held,
     last_snapshot: Option<Instant>,
     /// The current shortest time between two content snapshots.
     interval: Duration,
@@ -33,6 +64,7 @@ impl Debounce {
         Self {
             timing,
             pending: None,
+            taken: Held::Nothing,
             last_snapshot: None,
             interval: timing.min_interval,
             poll: timing.poll_interval,
@@ -44,7 +76,7 @@ impl Debounce {
             Some(p) if !rests(p.burst.trigger()) || rests(trigger) => p.burst.with_change(now),
             _ => Burst::new(now, trigger),
         };
-        let edited = trigger == Trigger::Edited || self.pending.is_some_and(|p| p.edited);
+        let held = self.pending.map_or(Held::Nothing, |p| p.held).max(Held::of(trigger));
         let mut due = burst.settled(&self.timing);
         if rests(burst.trigger())
             && let Some(last) = self.last_snapshot
@@ -52,7 +84,7 @@ impl Debounce {
         {
             due = due.max(earliest);
         }
-        self.pending = Some(Pending { burst, due, edited });
+        self.pending = Some(Pending { burst, due, held });
     }
 
     /// When the next snapshot is due: at the pending trigger, or else at the next poll.
@@ -61,8 +93,12 @@ impl Debounce {
     }
 
     pub fn take(&mut self, now: Instant) -> Option<Trigger> {
+        self.taken = Held::Nothing;
         let trigger = match self.pending.take() {
-            Some(pending) => pending.burst.trigger(),
+            Some(pending) => {
+                self.taken = pending.held;
+                pending.burst.trigger()
+            }
             None if self.last_snapshot?.checked_add(self.poll?).is_some_and(|due| now >= due) => {
                 Trigger::Polled
             }
@@ -104,6 +140,9 @@ impl Debounce {
     pub fn defer(&mut self, now: Instant, trigger: Trigger) {
         self.last_snapshot = None;
         self.poke(now, trigger);
+        if let Some(pending) = &mut self.pending {
+            pending.held = pending.held.max(self.taken);
+        }
     }
 
     /// Schedules another snapshot soon, because the last one found nothing to read.
@@ -112,7 +151,7 @@ impl Debounce {
         self.pending = Some(Pending {
             burst: Burst::new(now, Trigger::Restructured),
             due: now + self.timing.content_settle,
-            edited: false,
+            held: Held::Change,
         });
     }
 
@@ -127,14 +166,21 @@ impl Debounce {
         self.timing.max_wait
     }
 
-    /// Whether an edit waits to be read, whichever change of its burst came first.
+    /// Whether an edit scheduled the waiting snapshot, whichever change of its burst came first.
     pub fn has_pending_edit(&self) -> bool {
-        self.pending.is_some_and(|pending| pending.edited)
+        self.pending.is_some_and(|pending| pending.held == Held::Edit)
+    }
+
+    /// Whether a change inside the window scheduled the waiting snapshot, whichever change of its
+    /// burst came first. An edit is a change too.
+    pub fn has_pending_change(&self) -> bool {
+        self.pending.is_some_and(|pending| pending.held >= Held::Change)
     }
 
     /// Forgets the pending snapshot and the snapshot history of the previous window.
     pub const fn reset(&mut self) {
         self.pending = None;
+        self.taken = Held::Nothing;
         self.last_snapshot = None;
         self.interval = self.timing.min_interval;
         self.poll = self.timing.poll_interval;
@@ -246,7 +292,7 @@ mod tests {
     #[case::before_a_title_change(&[Trigger::Edited, Trigger::TitleChanged], true)]
     #[case::before_a_navigation(&[Trigger::Edited, Trigger::Loaded], true)]
     #[case::none(&[Trigger::Restructured, Trigger::Loaded], false)]
-    fn an_edit_anywhere_in_the_burst_waits_to_be_read(
+    fn an_edit_anywhere_in_the_burst_schedules_the_snapshot(
         timing: Timing,
         #[case] pokes: &[Trigger],
         #[case] pending_edit: bool,
@@ -258,6 +304,55 @@ mod tests {
         }
         assert_eq!(debounce.has_pending_edit(), pending_edit);
         debounce.take(start + 10_000 * MS);
+        assert!(!debounce.has_pending_edit());
+    }
+
+    #[rstest]
+    #[case::an_activation(&[Trigger::Activated], false)]
+    #[case::a_retry(&[Trigger::Retried], false)]
+    #[case::a_new_title(&[Trigger::TitleChanged], true)]
+    #[case::a_navigation(&[Trigger::Loaded], true)]
+    #[case::a_rearrangement(&[Trigger::Activated, Trigger::Restructured], false)]
+    #[case::a_new_title_after_an_activation(&[Trigger::Activated, Trigger::TitleChanged], true)]
+    #[case::an_edit(&[Trigger::Edited], true)]
+    fn a_change_anywhere_in_the_burst_schedules_the_snapshot(
+        timing: Timing,
+        #[case] pokes: &[Trigger],
+        #[case] pending_change: bool,
+    ) {
+        let start = Instant::now();
+        let mut debounce = Debounce::new(timing);
+        for (i, &trigger) in (0_u32..).zip(pokes) {
+            debounce.poke(start + i * 100 * MS, trigger);
+        }
+        assert_eq!(debounce.has_pending_change(), pending_change);
+        debounce.take(start + 10_000 * MS);
+        assert!(!debounce.has_pending_change());
+    }
+
+    /// A snapshot that waits for its window keeps what its burst held, also when the burst
+    /// started with an activation.
+    #[rstest]
+    fn a_deferred_snapshot_keeps_its_change(timing: Timing) {
+        let start = Instant::now();
+        let mut debounce = Debounce::new(timing);
+        debounce.poke(start, Trigger::Activated);
+        debounce.poke(start + 100 * MS, Trigger::Edited);
+        let trigger = debounce.take(start + 500 * MS).expect("the snapshot is due");
+        debounce.defer(start + 500 * MS, trigger);
+        assert!(debounce.has_pending_edit());
+        debounce.take(start + 10_000 * MS);
+        debounce.poke(start + 10_000 * MS, Trigger::Activated);
+        assert!(!debounce.has_pending_change(), "a later burst starts empty");
+    }
+
+    /// A retry after a read that found nothing readable stands for content on its way, which
+    /// would be lost if the window left before the retry.
+    #[rstest]
+    fn a_retry_after_a_blank_read_counts_as_a_change(timing: Timing) {
+        let mut debounce = Debounce::new(timing);
+        debounce.retry(Instant::now());
+        assert!(debounce.has_pending_change());
         assert!(!debounce.has_pending_edit());
     }
 

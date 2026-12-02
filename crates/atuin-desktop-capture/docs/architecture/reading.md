@@ -31,15 +31,30 @@ A window gets a stored segment only after it stays active long enough to be
 snapshotted. Browsers show the URL as the title while a page is loading, and
 this rule keeps those titles out of storage. A retitle to another document, or
 a new URL, starts a new segment. A title that only gains or loses a marker for
-unsaved changes, such as TextEdit's "— Edited", keeps its segment. An edit that
-is waiting to be read is snapshotted before capture follows another window, and
-when the daemon pauses capture. On a pause, that read gets a budget of 500 ms,
-and capture gives it up after a second, because the daemon gives a stopping
-helper only a couple of seconds. A new configuration and a shutdown drop the
-edit, because the daemon sends them when the user excludes an application or
-turns capture off, and a read after that would store what the user no longer
-wants captured. Dialogs, notifications, and background reads are the exception
-to the rule: each is stored as soon as it is read.
+unsaved changes, such as TextEdit's "— Edited", keeps its segment. Dialogs,
+notifications, and background reads are the exception to the rule: each is
+stored as soon as it is read.
+
+Before capture follows another window, capture takes the waiting snapshot of the
+window if a change that capture would otherwise lose scheduled that snapshot:
+
+- **An edit**, because the window may close and take the typed text with it.
+- **A new title or a loaded page in a window without a segment**, such as a
+  page of search results that the user leaves a moment after it arrived.
+  Without that snapshot, the window would leave without any segment of the
+  page. A window that only becomes active and rearranges, as a window does
+  when the user passes through it, leaves without a segment.
+
+These snapshots don't wait for a page that is still loading, because capture
+can't come back to it. A page that the user leaves while it loads can keep a
+title that is still the URL, and its snapshot can hold the previous page.
+
+When the daemon pauses capture, capture also takes a waiting snapshot that an
+edit scheduled. That read gets a budget of 500 ms, and capture gives it up after a
+second, because the daemon gives a stopping helper only a couple of seconds. A
+new configuration and a shutdown drop the edit, because the daemon sends them
+when the user excludes an application or turns capture off, and a read after
+that would store what the user no longer wants captured.
 
 On macOS, a window's `AXDocument` attribute populates the segment's `url`
 alongside the captured tree when the attribute holds a visitable URL. For

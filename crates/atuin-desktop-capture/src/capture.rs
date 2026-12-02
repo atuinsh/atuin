@@ -33,7 +33,7 @@ mod tests;
 
 use std::time::Duration;
 
-use active::{Active, Decline, Followed};
+use active::{Active, Decline, Followed, Occasion};
 use background::{BackgroundWindows, Left};
 pub use config::{AppFilter, BackgroundReads, Config, Scope, Timing};
 use context::Context;
@@ -326,7 +326,7 @@ impl<B: Backend> Capture<B> {
                 budget: self.ctx.config.limits.budget.min(STOP_READ_BUDGET),
                 ..self.ctx.config.limits
             };
-            let read = self.active.snapshot(&mut self.ctx, limits);
+            let read = self.active.snapshot(&mut self.ctx, limits, Occasion::Leaving);
             match tokio::time::timeout(STOP_READ_TIME, read).await {
                 Ok(left) => self.keep_reading(left),
                 Err(_) => debug!("reading the waiting edit took too long"),
@@ -470,7 +470,7 @@ impl<B: Backend> Capture<B> {
             self.leave_for_unread_app().await;
             return;
         };
-        self.read_pending_edit().await;
+        self.read_change_to_keep().await;
         // `Dialogs` hands out a notification window through the `expect_window` call above, so
         // capture doesn't follow the window. A window whose class is unknown may be a
         // notification window too.
@@ -559,30 +559,36 @@ impl<B: Backend> Capture<B> {
             (None, _) => true,
         };
         if ended {
-            if active.is_some() && self.active.has_pending_edit() {
-                self.snapshot().await;
+            // When the application reports no active window, the window may have closed, so
+            // capture doesn't read the window.
+            if active.is_some() {
+                self.read_change_to_keep().await;
             }
             self.end_segment();
         }
     }
 
     async fn snapshot(&mut self) {
+        self.snapshot_on(Occasion::Due).await;
+    }
+
+    async fn snapshot_on(&mut self, occasion: Occasion) {
         let limits = self.ctx.config.limits;
-        let left = self.active.snapshot(&mut self.ctx, limits).await;
+        let left = self.active.snapshot(&mut self.ctx, limits, occasion).await;
         self.keep_reading(left);
     }
 
     /// Ends the segment because focus moved to an application that capture doesn't read.
     async fn leave_for_unread_app(&mut self) {
-        self.read_pending_edit().await;
+        self.read_change_to_keep().await;
         self.end_segment();
     }
 
-    /// Reads an edit that waits before the segment ends, because the window may close and take
-    /// the typed text with it.
-    async fn read_pending_edit(&mut self) {
-        if self.active.has_pending_edit() {
-            self.snapshot().await;
+    /// Before the current window stops being active, takes the waiting snapshot if that snapshot
+    /// would keep a change that capture would otherwise lose.
+    async fn read_change_to_keep(&mut self) {
+        if self.active.has_change_to_keep() {
+            self.snapshot_on(Occasion::Leaving).await;
         }
     }
 

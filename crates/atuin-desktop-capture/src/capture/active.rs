@@ -68,6 +68,16 @@ pub enum Decline {
     Rest,
 }
 
+/// When capture takes a snapshot of the active window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Occasion {
+    /// The snapshot is due, and the window stays active.
+    Due,
+    /// The window is about to stop being active, so capture can't come back for a document
+    /// that is still loading.
+    Leaving,
+}
+
 /// Whether a snapshot should wait while the window's document is still loading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoadingWait {
@@ -338,9 +348,20 @@ impl<B: Backend> Active<B> {
         self.handover
     }
 
-    /// Whether an edit waits to be read.
+    /// Whether an edit scheduled the waiting snapshot.
     pub fn has_pending_edit(&self) -> bool {
         self.debounce.has_pending_edit()
+    }
+
+    /// Whether the waiting snapshot would keep a change that capture would lose if the current
+    /// window stopped being active now.
+    ///
+    /// An edit would be lost because the window can close and take the typed text with it. A
+    /// new document in a window without a segment would be lost because the window would leave
+    /// without a segment. For example, the user can leave a page a moment after it arrived.
+    pub fn has_change_to_keep(&self) -> bool {
+        let unsegmented = self.current.as_ref().is_some_and(|current| current.segment.is_none());
+        self.debounce.has_pending_edit() || (unsegmented && self.debounce.has_pending_change())
     }
 
     /// Notes a change of the kind of `trigger` in the current window.
@@ -405,10 +426,11 @@ impl<B: Backend> Active<B> {
         &mut self,
         ctx: &mut Context<B>,
         limits: Limits,
+        occasion: Occasion,
     ) -> Option<Left<B::Window>> {
         let trigger = self.debounce.take(Instant::now())?;
         let window = self.current.as_ref()?.window.clone();
-        let read = match self.read_when_ready(ctx, &window, trigger, limits).await {
+        let read = match self.read_when_ready(ctx, &window, trigger, limits, occasion).await {
             Ready::Read(read) => read,
             Ready::Wait => return None,
             Ready::Leave { read_time } => {
@@ -438,6 +460,7 @@ impl<B: Backend> Active<B> {
         window: &B::Window,
         trigger: Trigger,
         limits: Limits,
+        occasion: Occasion,
     ) -> Ready {
         let started = Instant::now();
         let read = ctx.read_within(window, limits).await;
@@ -459,6 +482,7 @@ impl<B: Backend> Active<B> {
             };
         }
         if reading.loading == Loading::InProgress
+            && occasion == Occasion::Due
             && self.defer_while_loading(started, trigger) == LoadingWait::Wait
         {
             return Ready::Wait;
