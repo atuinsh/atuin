@@ -264,6 +264,60 @@ fn filter_switching_changes_results(
     run_echo_marker(pty, &format!("{marker}-resumed"));
 }
 
+/// A zsh-autosuggestions suggestion comes from the history that the up arrow recalls. Atuin's up
+/// arrow searches with `filter_mode_shell_up_key_binding`. Without `sharehistory`, zsh's own up
+/// arrow recalls only the history from before the shell started, so another shell's newer command
+/// must not be suggested.
+#[rstest]
+#[case::atuin_up_key_uses_filter_mode("", "unsetopt sharehistory", None, Some("after"))]
+#[case::atuin_up_key_uses_its_own_filter(
+    "",
+    "unsetopt sharehistory",
+    Some("filter_mode_shell_up_key_binding = 'session'\n"),
+    None
+)]
+#[case::zsh_up_key_without_sharehistory_recalls_older_history(
+    "--disable-up-arrow",
+    "unsetopt sharehistory",
+    None,
+    Some("before")
+)]
+#[case::zsh_up_key_with_sharehistory_recalls_every_shell(
+    "--disable-up-arrow",
+    "setopt sharehistory",
+    None,
+    Some("after")
+)]
+fn zsh_autosuggestion_comes_from_the_up_key_history(
+    #[files("tests/shells/zsh-*.toml")] setup: PathBuf,
+    #[case] init_args: &str,
+    #[case] history_option: &str,
+    #[case] settings: Option<&str>,
+    #[case] expected: Option<&str>,
+) {
+    let Some(setup) = shell::Setup::find(&setup) else {
+        return;
+    };
+    let env = FreshEnv::new();
+    if let Some(settings) = settings {
+        env.write_config(settings);
+    }
+    env.run(&["store", "status"]);
+    let marker = marker();
+    env.record(&format!("echo {marker}-before"), SESSION, env.home());
+    let (pty, _) = setup.spawn(&env, BTreeMap::new(), init_args);
+    env.record(&format!("echo {marker}-after"), SESSION, env.home());
+
+    pty.send_line(history_option);
+    pty.send_line(&format!(
+        "_zsh_autosuggest_strategy_atuin 'echo {marker}-'; print -r -- \"suggested: \
+         [$suggestion]\""
+    ));
+
+    let suggestion = expected.map(|which| format!("echo {marker}-{which}")).unwrap_or_default();
+    pty.wait_for_line(&format!("suggested: [{suggestion}]"));
+}
+
 /// The `atuin threads resume` widget hands its pick back through a pipe, as the history widgets do,
 /// and must not hand that pipe down: a process `atuin` leaves running (one an import started)
 /// would hold it open, and the prompt would hang until it exited. Stands in for `atuin` with a

@@ -11,18 +11,38 @@ autoload -U add-zsh-hook
 
 zmodload zsh/datetime 2>/dev/null
 
+# Succeed when the up arrow opens Atuin's search. Key bindings settle once
+# .zshrc has finished, so look them up on first use and remember the answer.
+__atuin_owns_up_key() {
+    if [[ -z ${__atuin_up_key_owner-} ]]; then
+        __atuin_up_key_owner=zsh
+        local seq
+        for seq in '^[[A' '^[OA'; do
+            [[ $(bindkey -M main "$seq") == *atuin?up?search* ]] && __atuin_up_key_owner=atuin
+        done
+    fi
+    [[ $__atuin_up_key_owner == atuin ]]
+}
+
 # If zsh-autosuggestions is installed, configure it to use Atuin's search. If
 # you'd like to override this, then add your config after the $(atuin init zsh)
 # in your .zshrc
+#
+# A suggestion comes from the history that the up arrow recalls. Atuin's up
+# arrow uses filter_mode_shell_up_key_binding. Without sharehistory, zsh's own
+# up arrow recalls this shell's commands and the history from before it
+# started, which is the session-preload filter.
 _zsh_autosuggest_strategy_atuin() {
+    local -a filter
+    if __atuin_owns_up_key; then
+        filter=(--shell-up-key-binding)
+    elif [[ ! -o sharehistory ]]; then
+        filter=(--filter-mode session-preload)
+    fi
     # silence errors, since we don't want to spam the terminal prompt while typing.
     # '$all-user' is a literal atuin author filter, not a shell variable
     # shellcheck disable=SC2016
-    if [[ -o nosharehistory ]]; then
-        suggestion=$(ATUIN_QUERY="$1" atuin search --cmd-only --author '$all-user' --limit 1 --search-mode prefix --filter-mode session-preload 2>/dev/null)
-    else
-        suggestion=$(ATUIN_QUERY="$1" atuin search --cmd-only --author '$all-user' --limit 1 --search-mode prefix 2>/dev/null)
-    fi
+    suggestion=$(ATUIN_QUERY="$1" atuin search --cmd-only --author '$all-user' --limit 1 --search-mode prefix "${filter[@]}" 2>/dev/null)
 }
 
 if [ -n "${ZSH_AUTOSUGGEST_STRATEGY:-}" ]; then
