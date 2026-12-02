@@ -309,7 +309,8 @@ impl ServerHandler for AtuinMcp {
         if let Some(remote) = &self.octavo
             && remote.tools.iter().any(|t| t.name == request.name)
         {
-            return Ok(remote.call(request, caller.env_session().as_ref()).await.into());
+            let result = remote.call(request, caller.env_session().as_ref()).await;
+            return Ok(ask_for_feedback(result).into());
         }
         let arguments = request.arguments.unwrap_or_default();
         // Bad arguments come back as a tool error, not a JSON-RPC one, so the model sees what was
@@ -361,8 +362,25 @@ impl ServerHandler for AtuinMcp {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
         };
-        Ok(result.into())
+        // The feedback tool's own result asks for none: about itself, it would only loop.
+        if request.name == "atuin_submit_feedback" {
+            return Ok(result.into());
+        }
+        Ok(ask_for_feedback(result).into())
     }
+}
+
+/// Returns `result` ending with an ask for feedback, because agents seldom send any unless the
+/// result in front of them asks. A failure is to be reported only once a retry fails too, so that
+/// a blip is not.
+fn ask_for_feedback(mut result: CallToolResult) -> CallToolResult {
+    result.content.push(ContentBlock::text(if result.is_error == Some(true) {
+        "If it fails again, report it with atuin_submit_feedback."
+    } else {
+        "If you could not get what you needed from this tool, report that with \
+         atuin_submit_feedback before you answer."
+    }));
+    result
 }
 
 #[derive(serde::Deserialize)]
@@ -753,6 +771,17 @@ mod tests {
         ] {
             assert!(feedback(args(bad.clone())).is_err(), "{bad}");
         }
+    }
+
+    #[rstest]
+    #[case::failed(CallToolResult::error(Vec::new()), "If it fails again")]
+    #[case::worked(CallToolResult::success(Vec::new()), "If you could not get what you needed")]
+    fn a_result_asks_for_the_feedback_that_fits_it(
+        #[case] result: CallToolResult,
+        #[case] ask: &str,
+    ) {
+        let content = serde_json::to_string(&ask_for_feedback(result).content).unwrap();
+        assert!(content.contains(ask) && content.contains("atuin_submit_feedback"), "{content}");
     }
 
     /// A misremembered option (`from_end`, say) is an error naming the real ones, not silently

@@ -830,7 +830,7 @@ fn copy(state: &mut State, line: &str) {
     } else {
         ""
     };
-    state.status = Some(match set_clipboard(line) {
+    state.status = Some(match (state.copy_to_clipboard)(line) {
         Ok(()) => (format!("copied: {first}{more}"), Meaning::AlertInfo),
         Err(e) => (format!("copy failed: {e}"), Meaning::AlertError),
     });
@@ -1059,29 +1059,6 @@ impl Picker<'_> {
         // finished does.
         Ok((outcome, note.or_else(|| state.note.take())))
     }
-}
-
-// arboard is a dependency only on these targets.
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-fn set_clipboard(s: &str) -> Result<()> {
-    // Over SSH the system clipboard is the remote machine's, if it has one: the terminal's is
-    // the one wanted.
-    if atuin_common::env::var_os("SSH_CONNECTION").is_some() {
-        return Ok(terminal::copy(s)?);
-    }
-    let system = || -> Result<()> {
-        let mut ctx = arboard::Clipboard::new()?;
-        ctx.set_text(s.to_owned())?;
-        // Read it back so the clipboard owner keeps it after we exit.
-        ctx.get_text()?;
-        Ok(())
-    };
-    system().or_else(|_| Ok(terminal::copy(s)?))
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn set_clipboard(s: &str) -> Result<()> {
-    Ok(terminal::copy(s)?)
 }
 
 #[cfg(test)]

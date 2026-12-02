@@ -343,6 +343,8 @@ pub struct State {
     /// status row while it has nothing else to say.
     pub rebuilding: Option<Rebuilding>,
     pub now: Box<dyn Fn() -> Timestamp + Send>,
+    /// Puts text on the clipboard.
+    pub copy_to_clipboard: fn(&str) -> Result<(), atuin_common::clipboard::CopyError>,
 }
 
 /// Drawn bottom-up (index 0 at the bottom), each root's forks go before it, last first, so they
@@ -423,6 +425,7 @@ impl State {
             } else {
                 Box::new(Timestamp::now)
             },
+            copy_to_clipboard: atuin_common::clipboard::copy,
         };
         state.set_initial_mode(sessions.filter_mode);
         state

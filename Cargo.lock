@@ -266,7 +266,6 @@ name = "atuin"
 version = "18.25.1"
 dependencies = [
  "ansi-to-tui",
- "arboard",
  "async-stream",
  "async-trait",
  "atuin-ai",
@@ -284,6 +283,7 @@ dependencies = [
  "atuin-server",
  "atuin-vt100",
  "axoupdater",
+ "base64 0.22.1",
  "clap",
  "clap-couture",
  "clap_complete",
@@ -355,14 +355,12 @@ dependencies = [
 name = "atuin-ai"
 version = "18.25.1"
 dependencies = [
- "arboard",
  "async-stream",
  "async-trait",
  "atuin-client",
  "atuin-common",
  "atuin-daemon",
  "atuin-domain",
- "base64 0.22.1",
  "clap",
  "crossterm",
  "derive_more",
@@ -479,6 +477,7 @@ dependencies = [
 name = "atuin-common"
 version = "18.25.1"
 dependencies = [
+ "arboard",
  "async-stream",
  "atuin-vt100",
  "base64 0.22.1",

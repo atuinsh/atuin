@@ -74,7 +74,11 @@ caches:
       - apt-debs
       # v2: the image moved from Ubuntu 22.04 to 24.04, where 22.04's libssl3
       # .deb breaks the installed libssl3t64 and leaves apt unable to install.
-      - v2
+      # v3: the image's libssl3t64 moved past the cached libssl-dev's, which
+      # depends on exactly the libssl3t64 that it was built with. apt_install
+      # repairs that, but every job paid for the failed dpkg run and the
+      # repair.
+      - v3
       - agent: step
       - agent: os
       - agent: arch
