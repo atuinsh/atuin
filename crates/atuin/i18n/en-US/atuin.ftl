@@ -605,7 +605,7 @@ desktop-capture-hiding-file = { $path } sets { $assignment }, which keeps applic
 desktop-capture-hiding-session-overridden = this session sets { $assignment }. From the next login on, the files that start capture override it
 desktop-capture-hiding-file-overridden = { $path } sets { $assignment }, and the files that start capture override it
 desktop-capture-signing-copy-failed = could not sign a copy of the desktop capture helper
-desktop-capture-status-unsigned = The helper doesn't have a certificate of its own, so each update needs a new grant. Run `atuin setup` to create one.
+desktop-capture-status-unsigned = Desktop capture doesn't start without a certificate of its own. Run `atuin setup` to create one.
 desktop-capture-other-daemon = The daemon was started by { $program } (Atuin { $build }), { $capture ->
         [yes] another build with desktop capture.
        *[no] which doesn't have desktop capture.
@@ -725,6 +725,7 @@ desktop-capture-bad-time = could not read { $flag } "{ $time }": { $error }
 desktop-capture-backwards-range = `--after` is later than `--before`
 desktop-capture-before-default-start = `--before` is earlier than { $start }, which is where the range starts if `--after` isn't given
 desktop-capture-daemon-failed = the daemon could not answer the desktop capture request
+desktop-capture-certificate-missing = the desktop capture helper runs only as a copy that a certificate of its own signs, and that certificate is missing: run `atuin setup` to create it
 desktop-capture-helper-missing = the desktop capture helper is missing: there is no file at { $path }. Build Atuin with `--features desktop-capture`, or set `helper_path` in the [desktop_capture] section of the config to the helper's path
 desktop-capture-access-check-failed = the desktop capture helper could not check the Accessibility permission: { $status }
 desktop-capture-access-request-wait = could not wait for the desktop capture helper

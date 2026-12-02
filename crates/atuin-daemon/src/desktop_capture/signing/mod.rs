@@ -128,9 +128,9 @@ struct Certificate {
 #[derive(Debug, Clone)]
 pub struct Signing {
     dir: PathBuf,
-    /// The hash of the shipped helper that [`helper`](Self::helper) last read.
+    /// The hash of the shipped helper that [`signed_copy`](Self::signed_copy) last read.
     shipped: Arc<Mutex<Option<ShippedHash>>>,
-    /// Whether [`helper`](Self::helper) has removed the temporary files that ended processes
+    /// Whether [`signed_copy`](Self::signed_copy) has removed the temporary files that ended processes
     /// left behind.
     swept: Arc<AtomicBool>,
 }

@@ -38,47 +38,42 @@ enum CopyState {
 }
 
 impl Signing {
-    /// Returns the helper to run in place of `shipped`.
+    /// Returns the signed copy of `shipped`, or `None` when no certificate exists.
     ///
-    /// Without a certificate, that is `shipped` itself. With a certificate, it is the signed
-    /// copy. The call first signs the copy again when `shipped` or the certificate has changed
-    /// since the last signing.
+    /// The call first signs the copy again when `shipped` or the certificate has changed since
+    /// the last signing.
     ///
     /// # Errors
     ///
     /// Fails when `shipped` cannot be read, or when signing fails.
-    pub async fn helper<P>(&self, shipped: P) -> Result<PathBuf, SigningError>
-    where
-        P: AsRef<Path> + Into<PathBuf>,
-    {
+    pub async fn signed_copy(&self, shipped: &Path) -> Result<Option<PathBuf>, SigningError> {
         let Some(certificate) = self.certificate().await? else {
-            return Ok(shipped.into());
+            return Ok(None);
         };
         if !self.swept.swap(true, Ordering::Relaxed) {
             TempFile::remove_abandoned(&self.dir).await;
         }
         let mut shipped_hash = None;
         if let CopyState::Current =
-            self.check_current_copy(shipped.as_ref(), &certificate, &mut shipped_hash).await?
+            self.check_current_copy(shipped, &certificate, &mut shipped_hash).await?
         {
-            return Ok(certificate.copy);
+            return Ok(Some(certificate.copy));
         }
         // A missing lock file means that a removal ran, which leaves the directory without a
         // certificate unless someone removed only the lock file.
         let _lock = match self.lock_existing().await? {
             Some(lock) => lock,
-            None if self.certificate().await?.is_none() => return Ok(shipped.into()),
+            None if self.certificate().await?.is_none() => return Ok(None),
             None => self.lock().await?,
         };
         let Some(certificate) = self.certificate().await? else {
-            return Ok(shipped.into());
+            return Ok(None);
         };
         if let CopyState::Current =
-            self.check_current_copy(shipped.as_ref(), &certificate, &mut shipped_hash).await?
+            self.check_current_copy(shipped, &certificate, &mut shipped_hash).await?
         {
-            return Ok(certificate.copy);
+            return Ok(Some(certificate.copy));
         }
-        let shipped = shipped.as_ref();
         let stamp = Stamp {
             source: self
                 .sign_copy(shipped.to_owned(), &certificate.copy, &certificate.fingerprint)
@@ -91,7 +86,7 @@ impl Signing {
             to = %certificate.copy.display(),
             "signed a new copy of the helper"
         );
-        Ok(certificate.copy)
+        Ok(Some(certificate.copy))
     }
 
     /// Checks whether the signed copy exists and matches `certificate` and `shipped`.
@@ -539,7 +534,7 @@ mod tests {
             std::fs::write(temp, "copy").unwrap();
         }
 
-        signing.helper(signed_setup.shipped.as_path()).await.unwrap();
+        signing.signed_copy(&signed_setup.shipped).await.unwrap();
 
         assert!(!abandoned.exists());
         assert!(own.exists());
@@ -638,16 +633,15 @@ mod tests {
         assert!(!copy.exists());
     }
 
-    /// Without a certificate, the helper runs from where it was shipped, and the helper isn't
-    /// copied.
+    /// Without a certificate, there is no signed copy, and the helper isn't copied.
     #[rstest]
     #[tokio::test]
-    async fn runs_the_shipped_helper_without_a_certificate() {
+    async fn has_no_signed_copy_without_a_certificate() {
         let dir = tempfile::tempdir().unwrap();
         let signing = Signing::in_dir(dir.path().join("signing"));
         let shipped = dir.path().join("helper");
 
-        assert_eq!(signing.helper(shipped.as_path()).await.unwrap(), shipped);
+        assert_eq!(signing.signed_copy(&shipped).await.unwrap(), None);
         assert!(!signing.has_certificate().await);
         assert!(signing.signed_helper().await.is_err());
     }
@@ -703,7 +697,7 @@ mod tests {
         }
 
         // Signing fails on the missing password file without ever populating `self.shipped`.
-        let err = signed_setup.signing.helper(signed_setup.shipped).await.unwrap_err();
+        let err = signed_setup.signing.signed_copy(&signed_setup.shipped).await.unwrap_err();
         assert!(
             matches!(err, SigningError::Io {
                 action: IoAction::Read,
@@ -714,34 +708,34 @@ mod tests {
         assert!(signed_setup.signing.shipped.lock().is_none());
     }
 
-    /// A certificate without `signing.name` is incomplete, so the shipped helper runs until setup
-    /// creates the certificate again.
+    /// A certificate without `signing.name` is incomplete, so there is no signed copy until
+    /// setup creates the certificate again.
     #[rstest]
     #[tokio::test]
-    async fn runs_the_shipped_helper_without_the_name_of_the_copy(signed_setup: SignedSetup) {
+    async fn has_no_signed_copy_without_the_name_of_the_copy(signed_setup: SignedSetup) {
         std::fs::remove_file(signed_setup.signing.dir.join(NAME)).unwrap();
 
-        let helper = signed_setup.signing.helper(signed_setup.shipped.as_path()).await;
+        let copy = signed_setup.signing.signed_copy(&signed_setup.shipped).await;
 
-        assert_eq!(helper.unwrap(), signed_setup.shipped);
+        assert_eq!(copy.unwrap(), None);
     }
 
-    /// A `helper()` that waits for the lock of a removal runs the shipped helper afterwards, and
-    /// leaves the emptied directory without a lock file, so a later removal finds nothing.
+    /// A `signed_copy()` that waits for the lock of a removal finds no signed copy afterwards,
+    /// and leaves the emptied directory without a lock file, so a later removal finds nothing.
     #[rstest]
     #[tokio::test]
     async fn helper_waiting_on_a_removal_leaves_the_directory_empty(signed_setup: SignedSetup) {
         let signing = signed_setup.signing;
         let shipped = signed_setup.shipped;
-        // An outdated copy sends `helper()` to the lock.
+        // An outdated copy sends `signed_copy()` to the lock.
         std::fs::remove_file(signing.dir.join(TEST_COPY_NAME)).unwrap();
         let held = signing.lock().await.expect("hold signing lock");
 
         let signing_task = signing.clone();
         let shipped_task = shipped.clone();
-        let handle = tokio::spawn(async move { signing_task.helper(shipped_task).await });
+        let handle = tokio::spawn(async move { signing_task.signed_copy(&shipped_task).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!handle.is_finished(), "helper must wait for the signing lock");
+        assert!(!handle.is_finished(), "signed_copy must wait for the signing lock");
 
         // Stage what `remove()` does under the lock, which unlinks the lock file last.
         for entry in std::fs::read_dir(&signing.dir).unwrap() {
@@ -751,42 +745,40 @@ mod tests {
 
         let resolved = tokio::time::timeout(Duration::from_secs(2), handle)
             .await
-            .expect("helper should finish once lock drops")
+            .expect("signed_copy should finish once lock drops")
             .expect("join")
-            .expect("helper should fall back to shipped path");
-        assert_eq!(resolved, shipped);
+            .expect("signed_copy should succeed without a certificate");
+        assert_eq!(resolved, None);
         assert_eq!(std::fs::read_dir(&signing.dir).unwrap().count(), 0);
         assert_eq!(signing.remove().await.unwrap(), SigningFiles::Absent);
     }
 
-    /// Running `helper()` concurrently with `remove()` always returns either the signed copy or
-    /// the shipped binary without failing on `NotFound`.
+    /// Running `signed_copy()` concurrently with `remove()` returns either the signed copy or
+    /// `None` without failing on `NotFound`.
     #[rstest]
     #[tokio::test]
     async fn concurrent_helper_and_remove_never_fail_with_not_found() {
         for _ in 0..8 {
             let setup = signed_setup();
             let expected_copy = setup.signing.dir.join(TEST_COPY_NAME);
-            let expected_shipped = setup.shipped.clone();
             let helper_signing = setup.signing.clone();
             let remove_signing = setup.signing.clone();
 
             let (helper_result, remove_result) = tokio::join!(
-                tokio::spawn(async move { helper_signing.helper(setup.shipped).await }),
+                tokio::spawn(async move { helper_signing.signed_copy(&setup.shipped).await }),
                 tokio::spawn(async move { remove_signing.remove().await }),
             );
             remove_result.expect("remove join").expect("remove succeeds");
             let chosen = helper_result.expect("helper join").expect("helper must not fail");
             assert!(
-                chosen == expected_copy || chosen == expected_shipped,
-                "unexpected helper path: {}",
-                chosen.display()
+                chosen.as_ref().is_none_or(|chosen| *chosen == expected_copy),
+                "unexpected helper path: {chosen:?}"
             );
         }
     }
 
     /// When a first signer brings the copy up to date while holding the lock, a second waiting
-    /// `helper()` sees `CopyState::Current` after acquiring the lock and skips signing.
+    /// `signed_copy()` sees `CopyState::Current` after acquiring the lock and skips signing.
     #[rstest]
     #[tokio::test]
     async fn second_helper_sees_current_copy_after_waiting_on_lock(signed_setup: SignedSetup) {
@@ -800,7 +792,7 @@ mod tests {
 
         let waiter_signing = signing.clone();
         let waiter_shipped = shipped.clone();
-        let waiter = tokio::spawn(async move { waiter_signing.helper(waiter_shipped).await });
+        let waiter = tokio::spawn(async move { waiter_signing.signed_copy(&waiter_shipped).await });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiter.is_finished(), "second helper must wait for the signing lock");
@@ -814,7 +806,7 @@ mod tests {
             .expect("second helper should finish after lock release")
             .expect("join")
             .expect("second helper should see current copy without re-signing");
-        assert_eq!(resolved, copy_path);
+        assert_eq!(resolved, Some(copy_path));
     }
 
     /// The shipped helper is hashed again only when its length or its modification time changes.
@@ -831,21 +823,21 @@ mod tests {
         };
 
         assert_eq!(
-            signing.helper(shipped.as_path()).await.unwrap(),
-            signing.signed_helper().await.unwrap()
+            signing.signed_copy(shipped).await.unwrap(),
+            Some(signing.signed_helper().await.unwrap())
         );
 
         let modified = std::fs::metadata(shipped).unwrap().modified().unwrap();
         std::fs::write(shipped, "two").unwrap();
         set_modified(modified);
         assert_eq!(
-            signing.helper(shipped.as_path()).await.unwrap(),
-            signing.signed_helper().await.unwrap()
+            signing.signed_copy(shipped).await.unwrap(),
+            Some(signing.signed_helper().await.unwrap())
         );
 
         set_modified(modified + Duration::from_secs(1));
         // Signing first unlocks the keychain, whose password file this test leaves out.
-        let failed = signing.helper(shipped.as_path()).await;
+        let failed = signing.signed_copy(shipped).await;
         assert!(
             matches!(
                 failed,

@@ -22,8 +22,9 @@ const USER_COMMAND: &str = "atuin desktop-capture";
 
 /// Finds the helper to run.
 ///
-/// With `signing`, this is the signed copy of the helper once a certificate exists, because the
-/// Accessibility permission belongs to that copy.
+/// With `signing`, this is the signed copy of the helper, because the Accessibility permission
+/// belongs to that copy. Without a certificate, this fails, because a run of the shipped helper
+/// would add a row of its own to System Settings' list of programs that ask for the permission.
 async fn helper_program(settings: &Settings, signing: Option<&Signing>) -> Result<PathBuf> {
     let path = helper_path(settings);
     let Some(signing) = signing else {
@@ -32,7 +33,9 @@ async fn helper_program(settings: &Settings, signing: Option<&Signing>) -> Resul
     if !path.exists() {
         return Err(helper_missing(&path));
     }
-    signing.helper(path).await.wrap_err(fl!("desktop-capture-signing-copy-failed"))
+    let copy =
+        signing.signed_copy(&path).await.wrap_err(fl!("desktop-capture-signing-copy-failed"))?;
+    copy.ok_or_else(|| Refusal(fl!("desktop-capture-certificate-missing")).into())
 }
 
 fn helper_missing(path: &Path) -> eyre::Report {
@@ -172,6 +175,9 @@ impl HelperAccess {
 pub struct InstalledHelper {
     pub path: PathBuf,
     pub certificate: Option<bool>,
+    /// Whether `path` is the signed copy, which is the only helper whose permission matters on
+    /// platforms that sign the helper.
+    pub signed_copy: bool,
 }
 
 /// Finds the helper that capture runs now without creating or re-signing a copy.
@@ -180,20 +186,24 @@ pub async fn installed_helper(settings: &Settings, signing: Option<&Signing>) ->
         return InstalledHelper {
             path: helper_path(settings),
             certificate: None,
+            signed_copy: false,
         };
     };
     let has_certificate = signing.has_certificate().await;
-    let path = if has_certificate
+    if has_certificate
         && let Ok(copy) = signing.signed_helper().await
         && tokio::fs::try_exists(&copy).await.unwrap_or(false)
     {
-        copy
-    } else {
-        helper_path(settings)
-    };
+        return InstalledHelper {
+            path: copy,
+            certificate: Some(true),
+            signed_copy: true,
+        };
+    }
     InstalledHelper {
-        path,
+        path: helper_path(settings),
         certificate: Some(has_certificate),
+        signed_copy: false,
     }
 }
 
@@ -305,9 +315,69 @@ pub async fn request_access(settings: &Settings, signing: &Signing) -> Result<Ac
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
+    use rstest::{fixture, rstest};
+    use tempfile::TempDir;
 
     use super::*;
+
+    /// A shipped helper in a temporary directory, settings that point at the helper, and signing
+    /// files in the same directory without a certificate.
+    struct Unsigned {
+        dir: TempDir,
+        settings: Settings,
+        signing: Signing,
+    }
+
+    impl Unsigned {
+        fn shipped(&self) -> PathBuf {
+            self.dir.path().join(HELPER_NAME)
+        }
+    }
+
+    #[fixture]
+    fn unsigned() -> Unsigned {
+        let dir = tempfile::tempdir().unwrap();
+        let shipped = dir.path().join(HELPER_NAME);
+        std::fs::write(&shipped, "helper").unwrap();
+        let mut settings = Settings::utc();
+        settings.desktop_capture.helper_path = Some(shipped);
+        let signing = Signing::in_dir(dir.path().join("signing"));
+        Unsigned {
+            dir,
+            settings,
+            signing,
+        }
+    }
+
+    /// With signing and without a certificate, the client refuses to run the shipped helper.
+    #[rstest]
+    #[tokio::test]
+    async fn signing_without_a_certificate_refuses_the_shipped_helper(unsigned: Unsigned) {
+        let err = helper_program(&unsigned.settings, Some(&unsigned.signing)).await.unwrap_err();
+
+        assert!(err.downcast_ref::<Refusal>().is_some(), "{err:?}");
+        assert!(err.to_string().contains("atuin setup"), "{err}");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn without_signing_the_shipped_helper_runs(unsigned: Unsigned) {
+        let program = helper_program(&unsigned.settings, None).await.unwrap();
+
+        assert_eq!(program, unsigned.shipped());
+    }
+
+    /// Without a certificate, the installed helper is the shipped helper, which isn't the signed
+    /// copy whose permission matters.
+    #[rstest]
+    #[tokio::test]
+    async fn without_a_certificate_the_installed_helper_is_not_the_signed_copy(unsigned: Unsigned) {
+        let installed = installed_helper(&unsigned.settings, Some(&unsigned.signing)).await;
+
+        assert_eq!(installed.path, unsigned.shipped());
+        assert_eq!(installed.certificate, Some(false));
+        assert!(!installed.signed_copy);
+    }
 
     #[rstest]
     #[case::granted(Some(0), Some(HelperAccess::Granted))]

@@ -217,11 +217,16 @@ impl DaemonReport {
 impl HelperReport {
     async fn find(settings: &Settings) -> Self {
         let signing = Signing::for_platform();
-        let InstalledHelper { path, certificate } =
-            installed_helper(settings, signing.as_ref()).await;
+        let InstalledHelper {
+            path,
+            certificate,
+            signed_copy,
+        } = installed_helper(settings, signing.as_ref()).await;
         let exists = tokio::fs::try_exists(&path).await.unwrap_or(false);
+        // A check of the shipped helper would add the shipped helper to System Settings' list
+        // of programs that ask for the permission, so only the signed copy is checked.
         let permission = match &signing {
-            Some(_) if exists => Some(match helper_access_at(&path).await {
+            Some(_) if exists && signed_copy => Some(match helper_access_at(&path).await {
                 Ok(HelperAccess::Granted) => Permission::Granted,
                 Ok(HelperAccess::Denied) => Permission::Denied,
                 Err(error) => Permission::Unknown {

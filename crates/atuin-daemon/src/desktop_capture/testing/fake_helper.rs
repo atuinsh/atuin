@@ -40,6 +40,8 @@ pub enum Script {
     Missing,
     /// Fails before the start, as when the signing of the helper fails.
     SigningFails,
+    /// Fails before the start, as when `atuin setup` hasn't created the signing certificate.
+    NoCertificate,
     /// Exits with the status of `CaptureExit::NoDesktop` before its hello, as when no
     /// desktop session is running.
     NoDesktop,
@@ -152,19 +154,20 @@ impl FakeSpawner {
 }
 
 impl Spawn for FakeSpawner {
-    /// Fails for [`Script::SigningFails`], which then gives way to the next script.
+    /// Fails for [`Script::SigningFails`] and [`Script::NoCertificate`], each of which then gives
+    /// way to the next script.
     fn prepare(&self, program: PathBuf) -> BoxFuture<'_, Result<PathBuf, PrepareError>> {
         let mut scripts = self.scripts.lock();
-        let fails = matches!(scripts.front(), Some(Script::SigningFails));
-        if fails && scripts.len() > 1 {
+        let failure = match scripts.front() {
+            Some(Script::SigningFails) => Some(PrepareError::Signing(SigningError::NoFingerprint)),
+            Some(Script::NoCertificate) => Some(PrepareError::NoCertificate),
+            _ => None,
+        };
+        if failure.is_some() && scripts.len() > 1 {
             scripts.pop_front();
         }
         drop(scripts);
-        let prepared = if fails {
-            Err(PrepareError::Signing(SigningError::NoFingerprint))
-        } else {
-            Ok(program)
-        };
+        let prepared = failure.map_or(Ok(program), Err);
         Box::pin(future::ready(prepared))
     }
 
@@ -180,7 +183,9 @@ impl Spawn for FakeSpawner {
         };
         match script {
             Script::Missing => return Err(ErrorKind::NotFound.into()),
-            Script::SigningFails => unreachable!("`prepare` fails before the spawn"),
+            Script::SigningFails | Script::NoCertificate => {
+                unreachable!("`prepare` fails before the spawn")
+            }
             _ => {}
         }
         let (stdin, input) = tokio::io::duplex(script.input_bytes());

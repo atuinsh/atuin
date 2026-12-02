@@ -165,6 +165,26 @@ async fn signing_failure_fails_and_retries(#[from(paused_home)] home: Home) {
     assert_eq!(spawner.spawns(), 1);
 }
 
+/// Without a signing certificate, the helper doesn't start, and capture waits for the
+/// permission. The next attempt follows the permission's retry.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn missing_certificate_waits_for_permission_without_a_helper(
+    #[from(paused_home)] home: Home,
+) {
+    let spawner = FakeSpawner::new([Script::NoCertificate, Script::Serve]);
+    let capture = home.open(&home.settings(&["gedit"]), &spawner).await;
+    let first = Instant::now();
+
+    state_becomes(&capture, |state| *state == CaptureState::NeedsPermission).await;
+    assert_eq!(spawner.spawns(), 0);
+    tokio::time::sleep_until(first + Duration::from_secs(59)).await;
+    assert_eq!(spawner.spawns(), 0);
+    state_becomes(&capture, |state| *state == CaptureState::Running).await;
+
+    assert_eq!(spawner.spawns(), 1);
+}
+
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn needs_permission_retries_every_minute(#[from(paused_home)] home: Home) {

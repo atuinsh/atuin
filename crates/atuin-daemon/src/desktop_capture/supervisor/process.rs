@@ -18,6 +18,10 @@ const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
 pub enum PrepareError {
     #[error("could not sign the helper: {0}")]
     Signing(#[from] SigningError),
+    /// The platform ties the Accessibility permission to a signed copy of the helper, and
+    /// `atuin setup` hasn't created the certificate that signs the copy yet.
+    #[error("`atuin setup` hasn't created the certificate that signs the helper")]
+    NoCertificate,
 }
 
 /// Starts the helper's process.
@@ -52,6 +56,10 @@ impl HelperCommand {
     }
 
     /// Starts the helper through the signed copy that `signing` keeps, when `signing` is given.
+    ///
+    /// With `signing`, the helper starts only once a certificate exists. The shipped helper
+    /// would add a row of its own to the system's list of programs that ask for the
+    /// Accessibility permission, even though only the signed copy gets the permission.
     #[must_use]
     pub const fn new(signing: Option<Signing>) -> Self {
         Self { signing }
@@ -61,7 +69,9 @@ impl HelperCommand {
 impl Spawn for HelperCommand {
     fn prepare(&self, program: PathBuf) -> BoxFuture<'_, Result<PathBuf, PrepareError>> {
         match &self.signing {
-            Some(signing) => Box::pin(async move { Ok(signing.helper(program).await?) }),
+            Some(signing) => Box::pin(async move {
+                signing.signed_copy(&program).await?.ok_or(PrepareError::NoCertificate)
+            }),
             None => Box::pin(future::ready(Ok(program))),
         }
     }
@@ -127,6 +137,29 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    /// With signing and without a certificate, the preparation refuses to start the helper.
+    #[rstest]
+    #[tokio::test]
+    async fn prepare_needs_a_certificate_with_signing() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = HelperCommand::new(Some(Signing::in_dir(dir.path().join("signing"))));
+
+        let prepared = command.prepare(dir.path().join("helper")).await;
+
+        assert!(matches!(prepared, Err(PrepareError::NoCertificate)), "{prepared:?}");
+    }
+
+    /// Without signing, the preparation starts the shipped helper.
+    #[rstest]
+    #[tokio::test]
+    async fn prepare_without_signing_keeps_the_shipped_helper() {
+        let shipped = PathBuf::from("/opt/atuin/helper");
+
+        let prepared = HelperCommand::new(None).prepare(shipped.clone()).await.unwrap();
+
+        assert_eq!(prepared, shipped);
+    }
 
     #[rstest]
     #[tokio::test]

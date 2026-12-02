@@ -11,12 +11,12 @@ use atuin_desktop_capture::link::{HelperFrame, LinkConfig};
 use futures::future;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::DeleteError;
 use super::helper::{Helper, HelperEnd, Received};
 use super::helper_file::HelperFile;
-use super::process::Spawn;
+use super::process::{PrepareError, Spawn};
 use super::records::WritePolicy;
 use super::settings::{Change, HelperSettings};
 use crate::desktop_capture::session_watch::{DesktopWait, SessionWatch};
@@ -681,6 +681,13 @@ impl Task {
                 prepared = &mut prepared => {
                     return match prepared {
                         Ok(Ok(program)) => Ok(program),
+                        // `atuin setup` asks for the permission after it creates the
+                        // certificate, so the helper waits as a helper that lacks the
+                        // permission does.
+                        Ok(Err(PrepareError::NoCertificate)) => {
+                            debug!("waiting for `atuin setup` to create the signing certificate");
+                            Err(HelperEnd::NeedsPermission.into())
+                        }
                         Ok(Err(err)) => Err(HelperEnd::Failed(err.to_string()).into()),
                         Err(_) => Err(HelperEnd::Failed(format!(
                             "preparing the helper took longer than {} s",
