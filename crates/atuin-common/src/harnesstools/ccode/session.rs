@@ -2,10 +2,9 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use futures::{Stream, StreamExt};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use tokio::sync::watch;
 use typed_builder::TypedBuilder;
 
@@ -65,6 +64,10 @@ pub(crate) fn locate(root: &Path, id: &str) -> Option<PathBuf> {
 
 impl Sessions for CcodeSessions {
     type Listener = CcodeListener;
+
+    fn last_active(&self) -> Option<std::time::SystemTime> {
+        crate::fs::newest_modified(self.resolve_root())
+    }
 
     fn listener(&self) -> Result<CcodeListener, RuntimeError> {
         let root = self.resolve_root();
@@ -1042,8 +1045,8 @@ impl Message for CcodeMessage {
         }
     }
 
-    fn timestamp(&self) -> Option<OffsetDateTime> {
-        self.timestamp.as_deref().and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+    fn timestamp(&self) -> Option<Timestamp> {
+        self.timestamp.as_deref().and_then(|s| s.parse::<Timestamp>().ok())
     }
 
     fn content(&self) -> Vec<Content> {

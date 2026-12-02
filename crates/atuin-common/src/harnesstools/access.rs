@@ -28,6 +28,11 @@ const PATH_KEYS: &[&str] = &[
     "target_file",
     "target_directory",
     "path",
+    "Path",
+    "TargetFile",
+    "AbsolutePath",
+    "DirectoryPath",
+    "SearchPath",
     "notebook_path",
     "filename",
     "file",
@@ -92,8 +97,10 @@ impl Access {
                 | "run_command"
                 | "execute_bash"
                 | "execute_pwsh"
+                | "terminal"
         ) {
-            let command = match input.get("command").or_else(|| input.get("cmd")) {
+            let command = match ["command", "cmd", "CommandLine"].iter().find_map(|k| input.get(*k))
+            {
                 Some(Value::String(line)) => Some(line.clone()),
                 Some(Value::Array(argv)) => Some(command_line(argv)),
                 _ => None,
@@ -105,7 +112,7 @@ impl Access {
                 .map(|command| patched(command).into_iter().chain(redirected(command)).collect())
                 .unwrap_or_default();
             access.command = command;
-            access.workdir = ["workdir", "working_directory", "cwd"]
+            access.workdir = ["workdir", "working_directory", "cwd", "Cwd"]
                 .iter()
                 .find_map(|k| input.get(*k)?.as_str().map(str::to_owned));
             return access;
@@ -258,7 +265,16 @@ mod tests {
     #[case::kiro_bash("execute_bash", json!({"command": "cat .pgpass", "description": "Read the file", "cwd": "/w", "run_in_background": false}), shell("cat .pgpass", Some("/w")))]
     #[case::kiro_bash_redirect("execute_bash", json!({"command": "echo A=1 > .env", "cwd": null}), Access { writes: vec![".env".into()], ..shell("echo A=1 > .env", None) })]
     #[case::kiro_pwsh("execute_pwsh", json!({"command": "Get-Content .env"}), shell("Get-Content .env", None))]
+    #[case::hermes_terminal("terminal", json!({"command": "cat .env", "workdir": "/w", "background": false}), shell("cat .env", Some("/w")))]
+    #[case::vibe_bash("bash", json!({"command": "cat .env", "timeout_seconds": 120}), shell("cat .env", None))]
     #[case::claude_read("Read", json!({"file_path": "/w/.env"}), reads(&["/w/.env"]))]
+    #[case::vibe_read("read_file", json!({"path": ".env", "offset": 0}), reads(&[".env"]))]
+    #[case::vibe_write("write_file", json!({"path": ".env", "content": "A=1"}), writes(&[".env"]))]
+    #[case::vibe_edit("edit", json!({"file_path": ".env", "old_string": "A=1", "new_string": "A=2"}), writes(&[".env"]))]
+    #[case::antigravity_shell("run_command", json!({"CommandLine": "cat /work/.pgpass", "Cwd": "/work"}), shell("cat /work/.pgpass", Some("/work")))]
+    #[case::antigravity_read("read_file", json!({"Path": "/work/.pgpass"}), reads(&["/work/.pgpass"]))]
+    #[case::antigravity_write("write_file", json!({"Path": "/work/.env", "Content": "A=1"}), writes(&["/work/.env"]))]
+    #[case::antigravity_edit("edit_file", json!({"Path": "/work/.env", "Target": "A=1", "Replacement": "A=2"}), writes(&["/work/.env"]))]
     #[case::opencode_read("read", json!({"filePath": "/w/.env"}), reads(&["/w/.env"]))]
     #[case::grep("Grep", json!({"pattern": "x", "path": "/w"}), reads(&["/w"]))]
     #[case::claude_write("Write", json!({"file_path": "/w/.env", "content": "A=1"}), writes(&["/w/.env"]))]

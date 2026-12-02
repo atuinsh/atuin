@@ -25,9 +25,11 @@ use super::hooks::WarmStep;
 use super::message_enricher::{MessageEnricher, SYNTHETIC};
 use super::{AppendError, CaptureLocks, Sink, StoreState};
 
-/// Backoff bounds for retrying a harness listener whose session directory does not exist yet.
+/// Backoff bounds for retrying a harness listener. One whose session directory does not exist yet
+/// is looked for again at least every [`LISTENER_NOT_FOUND_MAX`].
 const LISTENER_RETRY_START: Duration = Duration::from_secs(2);
 const LISTENER_RETRY_MAX: Duration = Duration::from_secs(60);
+const LISTENER_NOT_FOUND_MAX: Duration = Duration::from_secs(10);
 
 /// How long a live session with rows waiting for a timestamp may stay quiet before they are
 /// stored with capture time: a transcript of untimed lines alone (Claude Code title lines)
@@ -53,6 +55,9 @@ impl SessionCaptureEngine {
     /// it changes after, then whole. The rest, sessions nobody touches since, are history, which
     /// is `atuin threads import`'s to bring in.
     pub fn spawn(sink: &Arc<Sink>, pool: &BlockingPool, since: SystemTime) -> Self {
+        // Before any listener reads, so no row it catches up on is taken for one written since.
+        #[cfg(feature = "octavo")]
+        sink.capturing_since(since);
         let mut listeners = Vec::new();
 
         for harness in AnyHarness::all() {
@@ -73,7 +78,8 @@ impl SessionCaptureEngine {
 /// growing from `retry` (capped at [`LISTENER_RETRY_MAX`]), whenever it ends, fails or panics.
 ///
 /// A harness whose session directory does not exist yet (not installed, or never run) is
-/// listened to once it appears, so capture starts without a restart. One whose listener ended
+/// listened to within [`LISTENER_NOT_FOUND_MAX`] of it appearing, so capture starts without a
+/// restart. One whose listener ended
 /// (its source gone, or no longer readable) or panicked would otherwise stop capturing until the
 /// daemon restarts, and nothing would say so but a log line.
 async fn supervise<F, L>(kind: HarnessKind, mut listen: F, retry: Duration)
@@ -85,7 +91,7 @@ where
     loop {
         let started = Instant::now();
         match AssertUnwindSafe(listen()).catch_unwind().await {
-            Ok(Err(RuntimeError::NotFound(_))) => {}
+            Ok(Err(RuntimeError::NotFound(_))) => delay = delay.min(LISTENER_NOT_FOUND_MAX),
             Ok(Err(e)) => {
                 tracing::warn!(?e, ?kind, ?delay, "ai-session listener failed; retrying");
             }
@@ -404,9 +410,10 @@ impl Start {
 /// The checkpoint handed to each session `events()` has (re)opened and not yielded from since.
 type Opened = Arc<Mutex<HashMap<SessionId, Option<Checkpoint>>>>;
 
-/// Set a session's bookkeeping up for a fresh read of its transcript: empty for one read from
-/// the beginning, whose every line replays; warmed from the sidecar for one resumed past its
-/// start, which replays none of the lines before it.
+/// Set a session's bookkeeping up for a fresh read of its transcript from what the sidecar holds
+/// of it: for one read from the beginning, whose every line replays, only its stored parent
+/// ([`MessageEnricher::begin`]); for one resumed past its start, which replays none of the lines
+/// before it, everything they set up ([`MessageEnricher::resume`]).
 ///
 /// The sidecar is read as capture's dedup gate reads it: with the store ready, under capture's
 /// locks (see [`Sink::lock_ready`]), waiting out a rebuild or a forget of this host's rows, and
@@ -433,10 +440,6 @@ pub(super) async fn warm(
     start: Start,
 ) {
     enricher.restart(session);
-    if start == Start::Beginning {
-        return;
-    }
-    let handle = enricher.handle(session);
     let backoff = sink.warm_backoff();
     let mut state = sink.state.clone();
     let mut failures = 0;
@@ -449,17 +452,8 @@ pub(super) async fn warm(
             }
             continue;
         };
-        match read_warm(sink, &handle, locks).await {
-            Ok(warmed) => {
-                let Warmed {
-                    row,
-                    titles,
-                    last,
-                    synthetic,
-                } = warmed;
-                enricher.resume(session, row.as_ref(), &titles, last.as_ref(), &synthetic);
-                return;
-            }
+        match warm_once(sink, enricher, session, start, locks).await {
+            Ok(()) => return,
             Err(e) => {
                 failures += 1;
                 let delay = backoff.delay(failures);
@@ -467,12 +461,38 @@ pub(super) async fn warm(
                     ?e,
                     %session,
                     ?delay,
-                    "failed to warm a resumed ai-session up from the sidecar; retrying"
+                    "failed to warm an ai-session up from the sidecar; retrying"
                 );
                 tokio::time::sleep(delay).await;
             }
         }
     }
+}
+
+/// One try of [`warm`], holding capture's `locks`: `session`'s bookkeeping set up in `enricher`
+/// for a read starting at `start`, or the error that kept it from being read. An import reads each
+/// session from its start this way too, so its rows name the parent capture's would.
+pub(super) async fn warm_once(
+    sink: &Sink,
+    enricher: &mut MessageEnricher,
+    session: &SessionId,
+    start: Start,
+    locks: CaptureLocks,
+) -> Result<(), WarmError> {
+    let handle = enricher.handle(session);
+    let Warmed {
+        row,
+        titles,
+        last,
+        synthetic,
+    } = read_warm(sink, &handle, locks, start).await?;
+    match start {
+        Start::Beginning => enricher.begin(session, row.as_ref()),
+        Start::Resumed => {
+            enricher.resume(session, row.as_ref(), &titles, last.as_ref(), &synthetic);
+        }
+    }
+    Ok(())
 }
 
 /// What a resumed session's warm-up reads from the sidecar.
@@ -494,12 +514,14 @@ pub(super) enum WarmError {
     Injected,
 }
 
-/// Read what [`warm`] needs from the sidecar, holding capture's `locks` (released on return,
-/// whether the reads failed or not).
+/// Read what [`warm`] needs from the sidecar for a read starting at `start`, holding capture's
+/// `locks` (released on return, whether the reads failed or not): for one from the beginning, the
+/// session's row alone.
 pub(super) async fn read_warm(
     sink: &Sink,
     handle: &HarnessSession,
     (mut pending, local): CaptureLocks,
+    start: Start,
 ) -> Result<Warmed, WarmError> {
     // A row capture pushed but did not project is one of the session's the reads must see.
     #[cfg(test)]
@@ -508,6 +530,14 @@ pub(super) async fn read_warm(
     #[cfg(test)]
     inject(sink, WarmStep::Session).await?;
     let row = sink.sidecar.get_session(handle).await?;
+    if start == Start::Beginning {
+        return Ok(Warmed {
+            row,
+            titles: Vec::new(),
+            last: None,
+            synthetic: Vec::new(),
+        });
+    }
     #[cfg(test)]
     inject(sink, WarmStep::Last).await?;
     let last = sink.sidecar.last_message(handle).await?;

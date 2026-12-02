@@ -21,6 +21,8 @@
 # Compile-bound jobs use linux-large (8 vCPU) and macOS jobs macos-large
 # (12 vCPU), both default queues in every Buildkite cluster. Windows jobs
 # use windows-large (8 vCPU), a hosted Windows queue made for this pipeline.
+# The aarch64-linux Nix builds use linux-arm64-large (8 vCPU), a hosted arm64
+# Linux queue also made for this pipeline.
 #
 # Scheduled builds (the nightly schedule, set in the pipeline settings) run
 # everything plus the nightly tests, which also keeps main's cache entries
@@ -41,16 +43,18 @@ common:
         limit: 1
       - signal_reason: cancel
         limit: 1
-  - &restore ".buildkite/scripts/cache-restore.sh --name cargo_registry --name target --name rustup --name apt_debs"
+  - &restore ".buildkite/scripts/cache-restore.sh --name cargo_registry --name target --name rustup --name apt_debs --name downloads"
   # No rustup cache on macOS: the image ships several toolchains, so the
   # entry is 1.7 GB (20s to restore) against ~4s to install 1.98.0.
-  - &restore-macos ".buildkite/scripts/cache-restore.sh --name cargo_registry --name target"
+  - &restore-macos ".buildkite/scripts/cache-restore.sh --name cargo_registry --name target --name downloads"
   - &toolchain source .buildkite/scripts/toolchain.sh
-  - &save-toolchain .buildkite/scripts/cache-save.sh --name rustup --name apt_debs
+  - &save-toolchain .buildkite/scripts/cache-save.sh --name rustup --name apt_debs --name downloads
   - &prune 'section ":broom: Prune target/" .buildkite/scripts/prune-target.sh'
   - &save-target .buildkite/scripts/cache-save.sh --name target
   - &linux-large
     queue: linux-large
+  - &linux-arm64-large
+    queue: linux-arm64-large
   # Test Engine's client (bktec), for the steps that run tests. It
   # authenticates with the job's Buildkite OIDC token, which the suite's OIDC
   # policy accepts from this pipeline, so there's no token to keep secret.
@@ -103,7 +107,7 @@ steps:
       <<: *test-engine
       RUST_TOOLCHAIN: none
       CARGO_TOOLS: nextest bktec
-      APT_PACKAGES: "zsh fish xz-utils"
+      APT_PACKAGES: "zsh fish xz-utils xvfb xclip"
       ATUIN_DB_URI: postgres://atuin:pass@127.0.0.1:5432/atuin
       ATUIN_E2E_REQUIRE_SHELLS: "1"
       # Test databases live in tempdirs; tmpfs keeps concurrent SQLite WAL
@@ -111,11 +115,70 @@ steps:
       TEST_TMPDIR: /dev/shm
     command:
       - .buildkite/scripts/start-postgres.sh
-      - .buildkite/scripts/cache-restore.sh --name apt_debs
+      - .buildkite/scripts/cache-restore.sh --name apt_debs --name downloads
       - *toolchain
       - .buildkite/scripts/cache-save.sh --name apt_debs
       - 'section ":shell: Install ble.sh" .buildkite/scripts/install-blesh.sh'
+      - .buildkite/scripts/cache-save.sh --name downloads
       - .buildkite/scripts/run-tests.sh linux
+
+  # The README demos (demos/*.tape), rendered by betamax with the atuin in
+  # the Linux test archive (demos.sh). Runs in mono's CI image, since betamax
+  # needs a newer glibc than the hosted image has. A Wait that times out
+  # fails the step, so the tapes double as smoke tests of the search UI.
+  # Renders the README demos (demos/) only for a release, as the agent demos
+  # spend API tokens: on mono's main, when the commit is the release PR
+  # (chore(release): prepare for release ...). A build started with
+  # RENDER_DEMOS=1 renders them on any branch, for trying a demo change.
+  - label: ":movie_camera: Demos"
+    key: demos
+    if: |
+      pipeline.slug == "mono" && (
+        (build.branch == pipeline.default_branch &&
+          build.message =~ /^chore\(release\): prepare for release/) ||
+        build.env("RENDER_DEMOS") == "1"
+      )
+    depends_on: build-tests
+    timeout_in_minutes: 20
+    retry: *infra-retry
+    # The agent demos' keys. The secrets' policy keeps them to mono.
+    secrets:
+      ANTHROPIC_API_KEY: ANTHROPIC_CI_KEY
+      OPENAI_API_KEY: OPENAI_CI_KEY
+    command: .buildkite/scripts/demos.sh
+    plugins:
+      # Not mono's CI image: betamax's Linux binaries need glibc 2.43, which
+      # Ubuntu 26.04 has. demos.sh installs the rest.
+      - docker#v5.12.0:
+          image: "ubuntu:26.04@sha256:065aa8626841f16057b78b027b464cd59c4fac36c204c72dcbf48d66f5fa8a96"
+          mount-buildkite-agent: true
+          environment:
+            - ANTHROPIC_API_KEY
+            - OPENAI_API_KEY
+
+  # Publishes a release's demos to the atuin-demos Cloudflare Pages project
+  # (atuin-demos.pages.dev), which the README links. Never from a branch, even
+  # one started with RENDER_DEMOS=1.
+  - label: ":cloudflare: Publish demos"
+    key: demos-publish
+    if: |
+      pipeline.slug == "mono" && build.branch == pipeline.default_branch &&
+        build.message =~ /^chore\(release\): prepare for release/
+    depends_on: demos
+    image: "ghcr.io/atuinsh/ci:main"
+    concurrency: 1
+    concurrency_group: atuin/demos-publish
+    timeout_in_minutes: 10
+    retry: *infra-retry
+    secrets:
+      CLOUDFLARE_API_TOKEN: CLOUDFLARE_BK_CI_PAGES_TOKEN
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ccd497d5b2f0e6dbcbf964415bd0daf6
+      WRANGLER_SEND_METRICS: "false"
+      # The image's mise has no Node pinned outside web/, so wrangler's
+      # `node` needs one named.
+      MISE_NODE_VERSION: "26.12.1"
+    command: .buildkite/scripts/demos-publish.sh
 
   # Unit and e2e tests; the integration tests need Postgres, which only the
   # Linux agents run.
@@ -141,6 +204,7 @@ steps:
       # ($$ escapes pipeline-upload interpolation.)
       - export ATUIN_E2E_BASH="$$(brew --prefix bash)/bin/bash"
       - 'section ":shell: Install ble.sh" .buildkite/scripts/install-blesh.sh'
+      - .buildkite/scripts/cache-save.sh --name downloads
       - .buildkite/scripts/run-tests.sh macos
 
   # Unit tests only, as the GitHub Actions job ran. Windows steps run one
@@ -169,6 +233,9 @@ steps:
       - 'section ":mag: check (sync)" cargo check --no-default-features --features sync --workspace'
       - 'section ":mag: check (server)" cargo check -p atuin-server'
       - 'section ":mag: check (client only)" cargo check --no-default-features --features client --workspace'
+      # The README's `cargo install` for a binary without the AI features, so
+      # keep the two feature lists in sync.
+      - 'section ":mag: check (without ai)" cargo check -p atuin --locked --no-default-features --features client,sync,check-update,daemon,pty-proxy'
       - 'section ":mag: check (release profile)" cargo check --workspace --locked --release'
       - *prune
       - *save-target
@@ -177,12 +244,15 @@ steps:
     key: check-macos
     agents: *macos-large
     timeout_in_minutes: 45
+    env:
+      # --all-features builds atuin's agent plugin, which takes pnpm.
+      CARGO_TOOLS: pnpm
     command:
       - *restore-macos
       - *toolchain
       - 'section ":package: cargo fetch" cargo fetch --locked'
       # The registry key includes the OS, so macOS saves its own.
-      - .buildkite/scripts/cache-save.sh --name cargo_registry
+      - .buildkite/scripts/cache-save.sh --name cargo_registry --name downloads
       # No system libssl on macOS: --all-features builds vendored OpenSSL,
       # as the old GitHub Actions job did.
       - 'section ":mag: check (all features)" cargo check --all-features --workspace'
@@ -190,6 +260,9 @@ steps:
       - 'section ":mag: check (sync)" cargo check --no-default-features --features sync --workspace'
       - 'section ":mag: check (server)" cargo check -p atuin-server'
       - 'section ":mag: check (client only)" cargo check --no-default-features --features client --workspace'
+      # The README's `cargo install` for a binary without the AI features, so
+      # keep the two feature lists in sync.
+      - 'section ":mag: check (without ai)" cargo check -p atuin --locked --no-default-features --features client,sync,check-update,daemon,pty-proxy'
       - 'section ":mag: check (release profile)" cargo check --workspace --locked --release'
       - *prune
       - *save-target
@@ -198,6 +271,9 @@ steps:
     key: check-windows
     agents: *windows-large
     timeout_in_minutes: 45
+    env:
+      # --all-features builds atuin's agent plugin, which takes pnpm.
+      CARGO_TOOLS: pnpm
     command: bash .buildkite/scripts/windows.sh check
 
   - label: ":crab: MSRV (1.95.0)"
@@ -206,6 +282,8 @@ steps:
     env:
       # rust-toolchain.toml pins the dev toolchain; override it explicitly.
       RUST_TOOLCHAIN: "1.95.0"
+      # --all-features builds atuin's agent plugin, which takes pnpm.
+      CARGO_TOOLS: pnpm
     command:
       - *restore
       - *toolchain
@@ -219,6 +297,8 @@ steps:
     timeout_in_minutes: 45
     env:
       RUST_COMPONENTS: clippy
+      # --all-features builds atuin's agent plugin, which takes pnpm.
+      CARGO_TOOLS: pnpm
       # --all-features enables vendored-tls, which compiles OpenSSL from
       # source; linting can use the system libssl instead.
       OPENSSL_NO_VENDOR: "1"
@@ -254,7 +334,9 @@ steps:
       RUST_TOOLCHAIN: nightly-2026-10-09
       RUST_COMPONENTS: rustfmt
     command:
+      - .buildkite/scripts/cache-restore.sh --name apt_debs --name downloads
       - *toolchain
+      - .buildkite/scripts/cache-save.sh --name apt_debs --name downloads
       - 'section ":art: cargo fmt --check" cargo fmt -- --check'
 
   - label: ":no_entry: cargo-deny"
@@ -264,7 +346,7 @@ steps:
     env:
       CARGO_TOOLS: deny
     command:
-      - .buildkite/scripts/cache-restore.sh --name cargo_registry --name rustup --name apt_debs
+      - .buildkite/scripts/cache-restore.sh --name cargo_registry --name rustup --name apt_debs --name downloads
       - *toolchain
       - *save-toolchain
       # Same arguments cargo-deny-action passes by default.
@@ -306,9 +388,9 @@ steps:
     agents: *linux-large
     timeout_in_minutes: 45
     command:
-      - .buildkite/scripts/cache-restore.sh --name anyvm --name apt_debs
+      - .buildkite/scripts/cache-restore.sh --name anyvm --name apt_debs --name downloads
       - .buildkite/scripts/illumos.sh
-      - .buildkite/scripts/cache-save.sh --name anyvm --name apt_debs
+      - .buildkite/scripts/cache-save.sh --name anyvm --name apt_debs --name downloads
 
   - label: ":moon: Nightly tests"
     key: nightly
@@ -341,10 +423,14 @@ steps:
     retry: *infra-retry
     command:
       - source .buildkite/scripts/lib.sh
+      - .buildkite/scripts/cache-restore.sh --name downloads
       - 'section ":nix: Install Nix" install_nix'
+      - .buildkite/scripts/cache-save.sh --name downloads
       - 'section ":nix: nix flake check" nix flake check --print-build-logs'
 
-  - label: ":nix: Nix build"
+  # One build per system that atuin.cachix.org serves.
+  - &nix-build
+    label: ":nix: Nix build (x86_64-linux)"
     key: nix-build
     # main only, so the cache only ever holds main's builds. Pushes everything
     # it builds to atuin.cachix.org, including crane's dependency-only
@@ -356,20 +442,45 @@ steps:
       CACHIX_AUTH_TOKEN: CACHIX_AUTH_TOKEN
     command:
       - source .buildkite/scripts/lib.sh
+      - .buildkite/scripts/cache-restore.sh --name downloads
       - 'section ":nix: Install Nix" install_nix'
+      - .buildkite/scripts/cache-save.sh --name downloads
       - 'section ":nix: nix build" nix run --inputs-from . nixpkgs#cachix -- watch-exec atuin -- nix build --print-build-logs'
       - 'section ":nix: Run the built binary" env -u CACHIX_AUTH_TOKEN ./result/bin/atuin --version'
 
-  - label: ":nix: Nix build"
+  - <<: *nix-build
+    label: ":nix: Nix build (aarch64-linux)"
+    key: nix-build-aarch64-linux
+    agents: *linux-arm64-large
+
+  - <<: *nix-build
+    label: ":nix: Nix build (aarch64-darwin)"
+    key: nix-build-aarch64-darwin
+    agents: *macos-large
+
+  - &nix-build-no-push
+    label: ":nix: Nix build (x86_64-linux)"
     key: nix-build-no-push
     if: build.pull_request.id == null && build.branch != pipeline.default_branch && build.branch !~ /^land\//
     agents: *linux-large
     timeout_in_minutes: 45
     command:
       - source .buildkite/scripts/lib.sh
+      - .buildkite/scripts/cache-restore.sh --name downloads
       - 'section ":nix: Install Nix" install_nix'
+      - .buildkite/scripts/cache-save.sh --name downloads
       - 'section ":nix: nix build" nix build --print-build-logs'
       - 'section ":nix: Run the built binary" ./result/bin/atuin --version'
+
+  - <<: *nix-build-no-push
+    label: ":nix: Nix build (aarch64-linux)"
+    key: nix-build-no-push-aarch64-linux
+    agents: *linux-arm64-large
+
+  - <<: *nix-build-no-push
+    label: ":nix: Nix build (aarch64-darwin)"
+    key: nix-build-no-push-aarch64-darwin
+    agents: *macos-large
 
   - label: ":nix: nixfmt"
     key: nixfmt
@@ -377,7 +488,9 @@ steps:
     retry: *infra-retry
     command:
       - source .buildkite/scripts/lib.sh
+      - .buildkite/scripts/cache-restore.sh --name downloads
       - 'section ":nix: Install Nix" install_nix'
+      - .buildkite/scripts/cache-save.sh --name downloads
       # treefmt starts from the git root, which in mono is the whole monorepo;
       # mono checks its own .nix files in ci/pipelines/pipeline.yml.
       - 'section ":nix: nix fmt --ci" nix fmt -- --ci --tree-root .'
@@ -399,7 +512,9 @@ steps:
       SHELLCHECK_OPTS: "-e SC2148"
     command:
       - source .buildkite/scripts/lib.sh
+      - .buildkite/scripts/cache-restore.sh --name downloads
       - 'section ":shell: Install ShellCheck" install_shellcheck'
+      - .buildkite/scripts/cache-save.sh --name downloads
       - 'section ":shell: shellcheck" .buildkite/scripts/shellcheck.sh'
 
   # vale.yml ran only on pull requests touching the docs or the Vale config.
@@ -414,7 +529,9 @@ steps:
     retry: *infra-retry
     command:
       - source .buildkite/scripts/lib.sh
+      - .buildkite/scripts/cache-restore.sh --name downloads
       - 'section ":memo: Install Vale" install_vale'
+      - .buildkite/scripts/cache-save.sh --name downloads
       - 'section ":memo: vale" .buildkite/scripts/vale.sh'
 
   # installer.yml: the published installer (setup.atuin.sh, served from

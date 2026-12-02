@@ -7,6 +7,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::pin::Pin;
 
 use atuin_client::ai_session::{
@@ -17,19 +19,23 @@ use atuin_client::settings::Settings;
 use atuin_common::harnesstools::session::model::reasoning_label;
 use atuin_common::harnesstools::session::pushed::PushedMessage;
 use atuin_common::harnesstools::session::{Content, ParentKind, Role, StopReason, Usage};
+use atuin_common::path::AbsPathBuf;
 use atuin_common::string::highlighted::HighlightedString;
+use atuin_common::time::{DurationExt as _, TimestampExt as _};
 use atuin_common::userio;
 use atuin_daemon::AiClient;
 use atuin_daemon::grpc::ai::session::pb::{
     ImportSessionsEvent, import_sessions_event, tail_sessions_event,
 };
-use chrono::{DateTime, Utc};
-use chrono_humanize::HumanTime;
+use atuin_daemon::session_capture::Origin;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, eyre};
 use futures::{Stream, StreamExt, TryStreamExt};
+use jiff::Timestamp;
+use jiff::tz::{Offset, TimeZone};
 use serde::Serialize;
-use time::OffsetDateTime;
+
+pub(super) mod octavo;
 
 /// How a subcommand's output is rendered.
 #[derive(Args, Debug)]
@@ -39,11 +45,38 @@ pub struct Output {
     style: Style,
 }
 
+impl Output {
+    pub(super) fn style(&self) -> Style {
+        self.style.resolve()
+    }
+}
+
 /// `atuin threads`.
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
     /// List captured threads, newest first.
     List {
+        /// Only threads whose working directory is at or under this one.
+        #[arg(long, value_name = "DIR")]
+        workspace: Option<PathBuf>,
+
+        /// Only threads active at or after this time, as RFC 3339 (`2026-11-27T18:00:00Z`).
+        #[arg(long, value_name = "TIME")]
+        since: Option<Timestamp>,
+
+        /// At most this many threads, the most recently active.
+        #[arg(long, value_name = "N")]
+        limit: Option<NonZeroUsize>,
+
+        /// Leave out the threads of subagents.
+        #[arg(long)]
+        exclude_subagents: bool,
+
+        /// Only threads captured on this machine, with those from before atuin recorded where
+        /// each was, which can only be this machine's.
+        #[arg(long)]
+        this_host: bool,
+
         #[command(flatten)]
         output: Output,
     },
@@ -52,6 +85,15 @@ pub enum Cmd {
     Show {
         /// Id (its last 8 digits, as `list` shows them, are enough) or harness id (a unique prefix
         /// is enough), or `latest` for the most recently active thread.
+        #[arg(value_name = "ID|latest")]
+        thread: String,
+
+        #[command(flatten)]
+        output: Output,
+    },
+
+    /// Show whether a thread is captured, and who can open it on Atuin Hub.
+    Status {
         #[arg(value_name = "ID|latest")]
         thread: String,
 
@@ -116,7 +158,9 @@ pub enum Cmd {
     /// Pick a captured thread and resume it.
     Resume(super::resume::Cmd),
 
-    /// Turn thread capture on (short for `atuin config enable threads`).
+    /// What `atuin threads enable` did before `atuin setup` did it, kept so that the scripts still
+    /// running it say what to run instead.
+    #[command(hide = true)]
     Enable,
 }
 
@@ -139,6 +183,9 @@ pub enum HarnessArg {
     #[value(alias = "grok-build")]
     #[serde(alias = "grok-build")]
     Grok,
+    #[value(alias = "hermes-agent")]
+    #[serde(alias = "hermes-agent")]
+    Hermes,
     #[value(alias = "kiro-cli")]
     #[serde(alias = "kiro-cli")]
     Kiro,
@@ -146,6 +193,12 @@ pub enum HarnessArg {
     Pi,
     Omp,
     Amp,
+    #[value(alias = "mistral-vibe")]
+    #[serde(alias = "mistral-vibe")]
+    Vibe,
+    #[value(alias = "agy")]
+    #[serde(alias = "agy")]
+    Antigravity,
 }
 
 impl From<HarnessArg> for HarnessKind {
@@ -155,17 +208,20 @@ impl From<HarnessArg> for HarnessKind {
             HarnessArg::Codex => Self::Codex,
             HarnessArg::Copilot => Self::Copilot,
             HarnessArg::Grok => Self::Grok,
+            HarnessArg::Hermes => Self::Hermes,
             HarnessArg::Kiro => Self::Kiro,
             HarnessArg::Opencode => Self::Opencode,
             HarnessArg::Pi => Self::Pi,
             HarnessArg::Omp => Self::Omp,
             HarnessArg::Amp => Self::Amp,
+            HarnessArg::Vibe => Self::Vibe,
+            HarnessArg::Antigravity => Self::Antigravity,
         }
     }
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
-enum Style {
+pub(super) enum Style {
     /// Pretty when writing to a terminal, plain otherwise.
     Auto,
     Plain,
@@ -194,20 +250,28 @@ impl Style {
 pub async fn run(cmd: Cmd, settings: Settings) -> Result<()> {
     let style = match cmd {
         Cmd::Resume(cmd) => return super::resume::run(cmd, settings).await,
-        // The atuin binary runs it as `atuin config enable threads`, which needs the daemon.
-        Cmd::Enable => return Err(eyre!("threads need the daemon, which this build leaves out")),
-        Cmd::List { ref output }
+        Cmd::Enable => {
+            return Err(eyre!(
+                "`atuin threads enable` is now part of `atuin setup`: run `atuin setup --only \
+                 --threads --daemon`"
+            ));
+        }
+        Cmd::List { ref output, .. }
         | Cmd::Show { ref output, .. }
+        | Cmd::Status { ref output, .. }
         | Cmd::Search { ref output, .. }
         | Cmd::Tail { ref output }
         | Cmd::Import { ref output, .. } => output.style.resolve(),
-        Cmd::Push { .. } if !settings.threads.capture => {
-            return Err(eyre!("thread capture is off; `atuin config enable threads` turns it on"));
+        Cmd::Push { .. } if !settings.threads.enabled => {
+            return Err(eyre!(
+                "thread capture is off; `atuin setup --only --threads --daemon` turns it on"
+            ));
         }
         Cmd::Push { .. } => Style::Plain,
     };
 
-    if !settings.threads.capture {
+    // `status` reports capture itself.
+    if !settings.threads.enabled && !matches!(cmd, Cmd::Status { .. }) {
         userio::log::warn!("threads-capture-off");
     }
 
@@ -217,28 +281,42 @@ pub async fn run(cmd: Cmd, settings: Settings) -> Result<()> {
     // sessions and refuses reads until done, rather than answer from a partial set. Tail only
     // streams what happens from now on.
     if !matches!(cmd, Cmd::Tail { .. }) {
-        let mut reported = None;
-        client
-            .wait_for_sessions(|progress| {
-                if reported.is_none() {
-                    userio::log::info!("threads-rebuilding");
-                }
-                let (replayed, pending) = progress;
-                if reported != Some(progress) && pending > 0 {
-                    userio::log::info!(
-                        "threads-rebuild-progress",
-                        replayed = replayed,
-                        pending = pending
-                    );
-                }
-                reported = Some(progress);
-            })
-            .await?;
+        wait_for_sessions(&mut client).await?;
     }
 
     let result = match cmd {
-        Cmd::List { .. } => list(&mut client, style).await,
+        Cmd::List {
+            workspace,
+            since,
+            limit,
+            exclude_subagents,
+            this_host,
+            ..
+        } => {
+            let host = if this_host {
+                Some(settings.host_id().await?)
+            } else {
+                None
+            };
+            let filter = SessionFilter {
+                // The daemon compares it with the absolute directories threads ran in, as the
+                // shell names them: `..` folded, symlinks kept.
+                workspace: workspace
+                    .map(|dir| {
+                        AbsPathBuf::from_current_dir(dir)
+                            .map(|dir| dir.normalize_lexically().into_path_buf())
+                    })
+                    .transpose()?,
+                host,
+                or_unrecorded: this_host,
+                updated_since: since,
+                exclude_subagents,
+                ..SessionFilter::default()
+            };
+            list(&mut client, &filter, limit, style).await
+        }
         Cmd::Show { thread, .. } => show(&mut client, &thread, style).await,
+        Cmd::Status { thread, .. } => octavo::status(&settings, &mut client, &thread, style).await,
         Cmd::Search {
             query,
             harness,
@@ -267,6 +345,27 @@ pub async fn run(cmd: Cmd, settings: Settings) -> Result<()> {
 
 /// True when `err`'s cause chain is a broken-pipe I/O error, whether raised directly by a
 /// `write!`/`writeln!` or wrapped inside a `serde_json::to_writer` failure.
+/// Wait for the daemon to finish rebuilding its AI sessions, reporting progress to the user.
+pub(super) async fn wait_for_sessions(client: &mut AiClient) -> Result<()> {
+    let mut reported = None;
+    client
+        .wait_for_sessions(|progress| {
+            if reported.is_none() {
+                userio::log::info!("threads-rebuilding");
+            }
+            let (replayed, pending) = progress;
+            if reported != Some(progress) && pending > 0 {
+                userio::log::info!(
+                    "threads-rebuild-progress",
+                    replayed = replayed,
+                    pending = pending
+                );
+            }
+            reported = Some(progress);
+        })
+        .await
+}
+
 fn is_broken_pipe(err: &eyre::Report) -> bool {
     err.chain().any(|cause| {
         if let Some(io) = cause.downcast_ref::<io::Error>() {
@@ -281,9 +380,24 @@ fn is_broken_pipe(err: &eyre::Report) -> bool {
 
 // --- subcommands --------------------------------------------------------------------------------
 
-async fn list(client: &mut AiClient, style: Style) -> Result<()> {
-    let sessions =
-        crate::tools::session::list_sessions(client, None, None).await.map_err(|e| eyre!(e))?;
+/// Print the threads `filter` passes, newest first, at most `limit` of them.
+async fn list(
+    client: &mut AiClient,
+    filter: &SessionFilter,
+    limit: Option<NonZeroUsize>,
+    style: Style,
+) -> Result<()> {
+    let sessions: Vec<Session> = client
+        .list_sessions(filter)
+        .await
+        .map_err(|e| eyre!("{e}"))?
+        .take(limit.map_or(usize::MAX, NonZeroUsize::get))
+        .map(|session| {
+            let session = session.map_err(|e| eyre!("{}", e.message()))?;
+            Session::try_from(session).map_err(|e| eyre!("{e}"))
+        })
+        .try_collect()
+        .await?;
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -603,7 +717,7 @@ fn import_amp(client: &mut AiClient) -> impl Stream<Item = Result<ImportSessions
                     harness: HarnessKind::Amp,
                     session: id.clone().into(),
                 };
-                client.push_messages(handle, batches(lines)).await
+                client.push_messages(handle, batches(lines), Origin::Import).await
             }
             .await;
             let reply = match pushed {
@@ -747,7 +861,7 @@ async fn print_import(
 
 /// Turn a `latest`/id selector into a full session handle by matching it against the session list
 /// (the harness is only known from the listing, so an id alone cannot address a session).
-async fn resolve(client: &mut AiClient, selector: &str) -> Result<HarnessSession> {
+pub(super) async fn resolve(client: &mut AiClient, selector: &str) -> Result<HarnessSession> {
     let mut stream = client
         .list_sessions(&SessionFilter::default())
         .await?
@@ -764,6 +878,22 @@ async fn resolve(client: &mut AiClient, selector: &str) -> Result<HarnessSession
         SelectError::NotFound(_) => eyre!("{e}. Run `atuin threads list`."),
         e => eyre!(e),
     })
+}
+
+/// Find the session matching `selector`, or [`None`] if no captured session matches.
+pub(super) async fn find(client: &mut AiClient, selector: &str) -> Result<Option<Session>> {
+    let sessions: Vec<Session> = client
+        .list_sessions(&SessionFilter::default())
+        .await?
+        .map(|session| Ok::<_, eyre::Report>(Session::try_from(session?)?))
+        .try_collect()
+        .await?;
+    let handle = match select_session(sessions.clone(), selector) {
+        Ok(handle) => handle,
+        Err(SelectError::NoSessions | SelectError::NotFound(_)) => return Ok(None),
+        Err(err) => return Err(eyre!(err)),
+    };
+    Ok(sessions.into_iter().find(|session| session.handle == handle))
 }
 
 /// Why a selector matched no single session. Callers word the next step themselves: the CLI
@@ -874,8 +1004,9 @@ fn write_message_text(out: &mut dyn Write, m: &Message) -> io::Result<()> {
     for block in &m.content {
         match block {
             Content::Text(t) => writeln!(out, "{}", sanitize(t))?,
-            // Capture never stores reasoning text or raw blocks.
-            Content::Reasoning(_) | Content::Other(_) => {}
+            // Capture never stores reasoning text or raw blocks. A block of a kind that this build
+            // doesn't know has nothing to show.
+            Content::Reasoning(_) | Content::Other(_) | Content::Unknown(_) => {}
             Content::ReasoningSummary { tokens } => {
                 let tokens = tokens.or(m.usage.and_then(|u| u.reasoning));
                 writeln!(out, "[thinking] {}", reasoning_label(tokens))?;
@@ -986,8 +1117,9 @@ fn message_summary(m: &Message) -> Option<Summary> {
                     return Some(Summary::Text(line));
                 }
             }
-            // Capture never stores reasoning text or raw blocks.
-            Content::Reasoning(_) | Content::Other(_) => {}
+            // Capture never stores reasoning text or raw blocks. A block of a kind that this build
+            // doesn't know has nothing to show.
+            Content::Reasoning(_) | Content::Other(_) | Content::Unknown(_) => {}
             Content::ReasoningSummary { tokens } => {
                 let tokens = tokens.or(m.usage.and_then(|u| u.reasoning));
                 return Some(Summary::Thinking(reasoning_label(tokens)));
@@ -1056,10 +1188,8 @@ fn tail_header(handle: &HarnessSession, session: Option<&Session>, color: bool) 
 }
 
 /// Local wall-clock `HH:MM:SS`, for live `tail` lines.
-fn clock(ts: OffsetDateTime) -> String {
-    to_datetime(ts)
-        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
-        .unwrap_or_else(|| "--:--:--".to_owned())
+fn clock(ts: Timestamp) -> String {
+    TimeZone::system().to_datetime(ts).strftime("%H:%M:%S").to_string()
 }
 
 // --- color --------------------------------------------------------------------------------------
@@ -1180,7 +1310,7 @@ async fn push(client: &mut AiClient, harness: HarnessKind, session: String) -> R
         harness,
         session: session.into(),
     };
-    let reply = client.push_messages(handle, batches(lines)).await?;
+    let reply = client.push_messages(handle, batches(lines), Origin::Live).await?;
     let (pushed, duplicates) = (reply.pushed, reply.duplicates);
     println!("pushed {pushed}, already had {duplicates}");
     Ok(())
@@ -1192,6 +1322,9 @@ fn harness_color(harness: HarnessKind) -> Ansi {
         HarnessKind::Codex => Ansi::Green,
         HarnessKind::Copilot | HarnessKind::Grok => Ansi::Blue,
         HarnessKind::Kiro => Ansi::White,
+        HarnessKind::Hermes => Ansi::Yellow,
+        HarnessKind::Vibe => Ansi::Red,
+        HarnessKind::Antigravity => Ansi::Blue,
         HarnessKind::Opencode => Ansi::Cyan,
         HarnessKind::Pi => Ansi::Yellow,
         HarnessKind::Omp => Ansi::Red,
@@ -1244,17 +1377,14 @@ fn sanitize(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// A humanized age (e.g. "2 hours ago"), or "-" when chrono cannot represent it.
-fn age(ts: OffsetDateTime) -> String {
-    to_datetime(ts).map_or_else(|| "-".to_owned(), |dt| HumanTime::from(dt).to_string())
+/// A humanized age, such as `2 hours ago`.
+fn age(ts: Timestamp) -> String {
+    Timestamp::now().saturating_duration_since(ts).display().ago().to_string()
 }
 
-fn to_datetime(ts: OffsetDateTime) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp(ts.unix_timestamp(), ts.nanosecond())
-}
-
-fn rfc3339(ts: OffsetDateTime) -> Option<String> {
-    to_datetime(ts).map(|dt| dt.to_rfc3339())
+/// `ts` in RFC 3339, in UTC: `2024-01-22T14:35:07+00:00`.
+fn rfc3339(ts: Timestamp) -> String {
+    ts.display_with_offset(Offset::UTC).to_string()
 }
 
 /// The kebab display label for a harness. Kept exhaustive over every `HarnessKind` (including ones
@@ -1267,6 +1397,9 @@ pub fn harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Copilot => "copilot",
         HarnessKind::Grok => "grok",
         HarnessKind::Kiro => "kiro",
+        HarnessKind::Hermes => "hermes",
+        HarnessKind::Vibe => "vibe",
+        HarnessKind::Antigravity => "antigravity",
         HarnessKind::Opencode => "opencode",
         HarnessKind::Pi => "pi",
         HarnessKind::Omp => "omp",
@@ -1334,10 +1467,8 @@ struct SessionJson {
     git_branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    started_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    updated_at: Option<String>,
+    started_at: String,
+    updated_at: String,
     message_count: u64,
     tokens: Usage,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1395,8 +1526,7 @@ struct FilePatchJson {
 struct MessageJson {
     id: String,
     role: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    timestamp: Option<String>,
+    timestamp: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1522,11 +1652,12 @@ fn session_json(s: &Session) -> SessionJson {
 }
 
 /// `reasoning` is the message's reasoning token count, for a summary block that lacks its own.
-/// `None` for what capture never stores (reasoning text, raw blocks).
+/// `None` for what capture never stores (reasoning text, raw blocks). Also `None` for a block of
+/// a kind that this build doesn't know.
 fn content_json(block: &Content, reasoning: Option<u64>) -> Option<ContentJson> {
     Some(match block {
         Content::Text(t) => ContentJson::Text { text: t.clone() },
-        Content::Reasoning(_) | Content::Other(_) => return None,
+        Content::Reasoning(_) | Content::Other(_) | Content::Unknown(_) => return None,
         Content::ReasoningSummary { tokens } => ContentJson::Thinking {
             text: reasoning_label(tokens.or(reasoning)),
         },
@@ -1622,8 +1753,8 @@ mod tests {
             .atuin_id(AtuinSessionId::from(uuid::Uuid::from_u128(xxhash_rust::xxh3::xxh3_128(
                 format!("{harness:?}:{id}").as_bytes(),
             ))))
-            .started_at(OffsetDateTime::UNIX_EPOCH)
-            .updated_at(OffsetDateTime::UNIX_EPOCH)
+            .started_at(Timestamp::UNIX_EPOCH)
+            .updated_at(Timestamp::UNIX_EPOCH)
             .usage(Usage::default())
             .build()
     }
@@ -1912,7 +2043,7 @@ mod tests {
             .id(RecordId(atuin_common::utils::uuid_v7()))
             .session(handle(HarnessKind::ClaudeCode, "s"))
             .source_id(SourceId::from("m".to_owned()))
-            .timestamp(OffsetDateTime::UNIX_EPOCH)
+            .timestamp(Timestamp::UNIX_EPOCH)
             .role(role)
             .content(content)
             .build()

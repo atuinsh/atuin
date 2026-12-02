@@ -4,9 +4,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use futures::{Stream, StreamExt};
+use jiff::Timestamp;
 use serde::Deserialize;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use tokio::sync::watch;
 use typed_builder::TypedBuilder;
 
@@ -77,6 +76,13 @@ pub(super) fn archive_of(root: &Path) -> Option<PathBuf> {
 
 impl Sessions for CodexSessions {
     type Listener = CodexListener;
+
+    /// The newest rollout under `sessions/` or `archived_sessions/`.
+    fn last_active(&self) -> Option<std::time::SystemTime> {
+        let root = self.resolve_root();
+        let archived = archive_of(&root).and_then(crate::fs::newest_modified);
+        crate::fs::newest_modified(root).max(archived)
+    }
 
     fn listener(&self) -> Result<CodexListener, RuntimeError> {
         let root = self.resolve_root();
@@ -1152,10 +1158,11 @@ impl CodexMessage {
     /// (`response_item`, or before 0.32.0 a bare item), a compaction, or a message between agents.
     /// Everything else (session, turn and world state, usage, events) names no item.
     fn is_item(&self) -> bool {
-        // Of a voice conversation's items (codex-rs `RealtimeItemContent`), what was said; the
-        // rest mark where it started, ended, or showed an agent's item.
+        // Of a voice conversation's items (codex-rs `RealtimeItemContent`), what was said (a
+        // `frame` from 0.171.0, a `transcript_segment` before); the rest mark where it started,
+        // ended, or showed an agent's item.
         if self.kind == "realtime_item" {
-            return self.payload_type() == Some("transcript_segment");
+            return matches!(self.payload_type(), Some("frame" | "transcript_segment"));
         }
         !matches!(
             self.kind.as_str(),
@@ -1379,7 +1386,12 @@ impl Message for CodexMessage {
             Some("function_call_output" | "custom_tool_call_output" | "tool_search_output") => {
                 Role::Tool
             }
-            _ => match payload.and_then(|p| p["role"].as_str()).unwrap_or(self.kind.as_str()) {
+            _ => match payload
+                .and_then(|p| {
+                    p["role"].as_str().or(p["channels"]["voice_transcript"]["role"].as_str())
+                })
+                .unwrap_or(self.kind.as_str())
+            {
                 "user" if self.is_contextual() => Role::System,
                 "user" => Role::User,
                 "assistant" => Role::Assistant,
@@ -1390,8 +1402,8 @@ impl Message for CodexMessage {
         }
     }
 
-    fn timestamp(&self) -> Option<OffsetDateTime> {
-        self.timestamp.as_deref().and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+    fn timestamp(&self) -> Option<Timestamp> {
+        self.timestamp.as_deref().and_then(|s| s.parse::<Timestamp>().ok())
     }
 
     fn content(&self) -> Vec<Content> {
@@ -1467,6 +1479,12 @@ impl Message for CodexMessage {
             Some("transcript_segment") => {
                 vec![Content::Text(payload["text"].as_str().unwrap_or_default().to_owned())]
             }
+            Some("frame") => vec![Content::Text(
+                payload["channels"]["voice_transcript"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )],
             Some("tool_search_call") => tool_use(
                 call_id(if payload["call_id"].is_string() {
                     "call_id"
@@ -1904,6 +1922,35 @@ mod tests {
             .unwrap();
         found.sort();
         assert_eq!(found, [(live.to_owned(), true), (archived.to_owned(), false)]);
+    }
+
+    /// The last use of Codex counts archived threads. A thread that was used recently and then
+    /// archived is newer than any live rollout here.
+    #[rstest]
+    #[case::archived_is_newest(1_000, 2_000)]
+    #[case::live_is_newest(2_000, 1_000)]
+    fn last_active_counts_archived_threads(#[case] live_secs: u64, #[case] archived_secs: u64) {
+        let home = tempfile::tempdir().unwrap();
+        let day = home.path().join("sessions/2026/09/19");
+        let archive = home.path().join("archived_sessions");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        let at = |secs| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        for (path, secs) in
+            [(day.join("a.jsonl"), live_secs), (archive.join("b.jsonl"), archived_secs)]
+        {
+            std::fs::write(&path, "").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(at(secs))
+                .unwrap();
+        }
+
+        let sessions =
+            CodexSessions::builder().root(home.path().join("sessions")).pool(pool()).build();
+        assert_eq!(sessions.last_active(), Some(at(live_secs.max(archived_secs))));
     }
 
     /// A rollout Codex compressed (codex-rs `compress_rollout_if_cold_blocking`: zstd level 3,
@@ -3202,11 +3249,24 @@ mod tests {
     #[rstest]
     #[case::user("user", Role::User)]
     #[case::assistant("assistant", Role::Assistant)]
-    fn a_voice_transcript_segment_is_conversation(#[case] role: &str, #[case] expected: Role) {
+    fn a_voice_transcript_segment_is_conversation(
+        #[case] role: &str,
+        #[case] expected: Role,
+        #[values(false, true)] frame: bool,
+    ) {
         let id = "01a14000-0000-7000-8000-000000000001";
+        let said = serde_json::json!({"role": role, "text": "what's failing in CI?"});
+        let mut payload = serde_json::json!({"id": id, "realtime_session_id": "rs_1"});
+        if frame {
+            payload["type"] = "frame".into();
+            payload["channels"] = serde_json::json!({"voice_transcript": said});
+        } else {
+            payload["type"] = "transcript_segment".into();
+            payload["role"] = said["role"].clone();
+            payload["text"] = said["text"].clone();
+        }
         let m = line(&serde_json::json!({"timestamp": "2026-10-20T10:00:00.000Z", "ordinal": 7,
-            "type": "realtime_item", "payload": {"id": id, "realtime_session_id": "rs_1",
-                "type": "transcript_segment", "role": role, "text": "what's failing in CI?"}}));
+            "type": "realtime_item", "payload": payload}));
         assert_eq!(m.id(), Some(MessageId::from(id.to_owned())));
         assert_eq!(m.role(), expected);
         assert_eq!(m.content(), vec![Content::Text("what's failing in CI?".to_owned())]);

@@ -2,13 +2,15 @@ use std::fmt;
 use std::ops::RangeInclusive;
 
 use atuin_client::ai_session::{
-    AtuinSessionId, HarnessSession as DomainHarnessSession, MAX_ROW_TOKENS, Message,
+    AtuinSessionId, HarnessKind, HarnessSession as DomainHarnessSession, MAX_ROW_TOKENS, Message,
+    NativeSessionId,
 };
-use atuin_common::harnesstools::Harness as _;
 use atuin_common::harnesstools::session::{
     Change, Content, FilePatch, Hunk, ParentKind, Patch, Role, StopReason, ToolResult, ToolUse,
 };
+use atuin_common::harnesstools::{AnyHarness, Harness as _};
 use atuin_common::string::{Bounded, NonNulStr, TooLong};
+use atuin_common::time::TimestampExt as _;
 use atuin_domain::record::RecordId;
 use prost::Message as _;
 use serde_json::Value;
@@ -109,7 +111,7 @@ impl fmt::Display for Field {
 /// Why a key can't go to Octavo.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum KeyError {
-    #[error("{field} is {len} bytes, over the {MAX_ID_BYTES} Octavo takes")]
+    #[error("{field} is {len} bytes, over the {MAX_ID_BYTES} Atuin Hub takes")]
     TooLong {
         field: Field,
         len: usize,
@@ -123,7 +125,7 @@ pub enum KeyError {
 /// Why a [`Message`] can't be sent to Octavo.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ThreadMessageConversionError {
-    #[error("record id {0} is not a UUIDv7, so Octavo can't store it")]
+    #[error("record id {0} is not a UUIDv7, so Atuin Hub can't store it")]
     RecordId(RecordId),
     #[error("message {0} names no atuin session id")]
     NoAtuinId(RecordId),
@@ -138,7 +140,7 @@ pub enum ThreadMessageConversionError {
         id: RecordId,
         source: KeyError,
     },
-    #[error("message {id} is {len} bytes encoded, over the {MAX_MESSAGE_BYTES} Octavo takes")]
+    #[error("message {id} is {len} bytes encoded, over the {MAX_MESSAGE_BYTES} Atuin Hub takes")]
     TooLarge {
         id: RecordId,
         len: usize,
@@ -232,11 +234,13 @@ impl TryFrom<Message> for CapturedThreadMessage {
                     .transpose()
                     .map_err(at)?
                     .map(Into::into),
-                timestamp: Some(prost_types::Timestamp {
-                    seconds: timestamp
-                        .unix_timestamp()
-                        .clamp(*TIMESTAMP_SECONDS.start(), *TIMESTAMP_SECONDS.end()),
-                    nanos: timestamp.nanosecond().cast_signed(),
+                timestamp: Some({
+                    let (seconds, nanos) = timestamp.to_timespec();
+                    prost_types::Timestamp {
+                        seconds: seconds
+                            .clamp(*TIMESTAMP_SECONDS.start(), *TIMESTAMP_SECONDS.end()),
+                        nanos,
+                    }
                 }),
                 role: role.into(),
                 role_label: role_label.map(Into::into),
@@ -272,6 +276,34 @@ impl TryFrom<Message> for CapturedThreadMessage {
 }
 
 impl HarnessSession {
+    /// `session` as Octavo names its thread, or `None` for one it never stores: of no known harness,
+    /// or with a session id it refuses.
+    #[must_use]
+    pub fn of_thread(session: DomainHarnessSession) -> Option<Self> {
+        Self::from_captured(Field::ThreadSessionId, session).ok().flatten()
+    }
+
+    /// The thread Octavo names so, as [`Self::of_thread`] names it: `None` for a harness this
+    /// build doesn't know.
+    #[must_use]
+    pub fn thread(&self) -> Option<DomainHarnessSession> {
+        let harness = AnyHarness::from_name(&self.harness).ok()?;
+        Some(DomainHarnessSession {
+            harness: HarnessKind::from(&harness),
+            session: NativeSessionId::from(self.session_id.clone()),
+        })
+    }
+
+    /// The thread whose share holds `message`: its parent for a subagent's, else its own.
+    #[must_use]
+    pub fn sharing(message: &Message) -> Option<Self> {
+        let thread = match (&message.parent, message.parent_kind) {
+            (Some(parent), Some(ParentKind::Subagent)) => parent.clone(),
+            _ => message.session.clone(),
+        };
+        Self::of_thread(thread)
+    }
+
     /// `session`, the key of `field`, as Octavo names a thread, or `None` for a session of no known
     /// harness.
     fn from_captured(
@@ -363,6 +395,8 @@ impl ContentBlock {
                 Block::ReasoningSummary(content_block::ReasoningSummary { tokens: None })
             }
             Content::Other(_) => return Ok(None),
+            // The store holds back a message with an unknown block until a build knows its kind.
+            Content::Unknown(_) => return Ok(None),
             Content::ReasoningSummary { tokens } => {
                 Block::ReasoningSummary(content_block::ReasoningSummary { tokens })
             }
@@ -481,17 +515,41 @@ impl From<Payload> for String {
 mod tests {
     use std::path::PathBuf;
 
-    use atuin_client::ai_session::{HarnessKind, NativeSessionId, SourceId};
+    use atuin_client::ai_session::SourceId;
     use atuin_common::harnesstools::session::{ToolCallId, Usage};
     use atuin_domain::record::HostId as DomainHostId;
     use prost_types::{FileDescriptorProto, FileDescriptorSet, Timestamp};
     use rstest::{fixture, rstest};
     use serde_json::json;
-    use time::macros::datetime;
     use uuid::Builder;
 
     use super::*;
     use crate::pb::{HostId, InsertThreadMessagesRequest, ThreadBatch};
+
+    /// A thread Octavo names comes back as the thread it was.
+    #[rstest]
+    fn a_thread_comes_back_from_its_name(
+        #[values(
+            HarnessKind::Amp,
+            HarnessKind::ClaudeCode,
+            HarnessKind::Codex,
+            HarnessKind::Copilot,
+            HarnessKind::Grok,
+            HarnessKind::Hermes,
+            HarnessKind::Kiro,
+            HarnessKind::Opencode,
+            HarnessKind::Pi,
+            HarnessKind::Omp
+        )]
+        harness: HarnessKind,
+    ) {
+        let thread = DomainHarnessSession {
+            harness,
+            session: NativeSessionId::from("a-session".to_owned()),
+        };
+        let named = HarnessSession::of_thread(thread.clone()).expect("a thread Octavo names");
+        assert_eq!(named.thread(), Some(thread));
+    }
 
     /// A UUIDv7 told apart from others by `n`.
     fn v7(n: u8) -> Uuid {
@@ -521,7 +579,7 @@ mod tests {
             .id(RecordId(v7(1)))
             .session(handle(HarnessKind::ClaudeCode, "session"))
             .source_id(SourceId::from("line".to_owned()))
-            .timestamp(datetime!(2026-10-29 12:00:00.5 UTC))
+            .timestamp("2026-10-29T12:00:00.5Z".parse::<jiff::Timestamp>().unwrap())
             .role(Role::User)
             .content(vec![Content::Text("hi".to_owned())])
             .atuin_id(Some(AtuinSessionId::from(v7(2))))
@@ -666,10 +724,11 @@ mod tests {
             line(s).timestamp = Some(Timestamp { seconds: *TIMESTAMP_SECONDS.start(), nanos: 0 });
         },
     )]
-    #[case::past_year_9999_clamped(
-        |m: &mut Message| m.timestamp = datetime!(9999-12-31 23:59:59 -23:59),
+    // The latest instant jiff names is still inside protobuf's range, so nothing clamps it.
+    #[case::latest_fits(
+        |m: &mut Message| m.timestamp = jiff::Timestamp::MAX,
         |s: &mut CapturedThreadMessage| {
-            line(s).timestamp = Some(Timestamp { seconds: *TIMESTAMP_SECONDS.end(), nanos: 0 });
+            line(s).timestamp = Some(Timestamp { seconds: 253_402_207_200, nanos: 999_999_999 });
         },
     )]
     fn sends_what_octavo_takes_of_a_message(

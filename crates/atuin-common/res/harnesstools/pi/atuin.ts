@@ -4,14 +4,18 @@
  * Tracks bash commands executed by pi in Atuin history with author `pi`.
  *
  * Install with:
- *   atuin hook install pi
+ *   atuin setup --only --agent-history
  *
  * Then restart pi or run /reload.
  */
 
+import { spawn } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 
 const ATUIN_AUTHOR = "pi";
+// Replaced with atuin's absolute path at install: a harness started outside a shell doesn't have
+// the shell's PATH.
+const ATUIN = "atuin";
 const ATUIN_TIMEOUT_MS = 10_000;
 
 async function startHistory(
@@ -21,7 +25,7 @@ async function startHistory(
 ): Promise<string | undefined> {
 	try {
 		const result = await pi.exec(
-			"atuin",
+			ATUIN,
 			[
 				"history",
 				"start",
@@ -52,13 +56,42 @@ async function endHistory(
 ): Promise<void> {
 	try {
 		await pi.exec(
-			"atuin",
+			ATUIN,
 			["history", "end", historyId, "--exit", String(exitCode)],
 			{ cwd, timeout: ATUIN_TIMEOUT_MS },
 		);
 	} catch {
 		// Ignore Atuin failures so command execution is never blocked.
 	}
+}
+
+// Tells Atuin the session started in `cwd`, so who its thread will be shared
+// with on Atuin Hub can be told before its first message. `atuin hook` reads
+// the event on stdin, which `pi.exec` can't write. Resolves once Atuin has
+// heard it, so a status asked for next sees it, and never rejects.
+function sessionStarted(sessionId: string, cwd: string): Promise<void> {
+	return new Promise((resolve) => {
+		try {
+			const child = spawn(ATUIN, ["hook", ATUIN_AUTHOR], {
+				cwd,
+				stdio: ["pipe", "ignore", "ignore"],
+			});
+			const timer = setTimeout(() => child.kill("SIGKILL"), ATUIN_TIMEOUT_MS);
+			const settle = () => {
+				clearTimeout(timer);
+				resolve();
+			};
+			child.on("error", settle);
+			child.on("close", settle);
+			child.stdin?.on("error", () => {});
+			child.stdin?.end(
+				JSON.stringify({ hook_event_name: "SessionStart", session_id: sessionId, cwd }),
+			);
+		} catch {
+			// Ignore Atuin failures so the session is never blocked.
+			resolve();
+		}
+	});
 }
 
 // pi's bash tool reports failures by appending a status line to the result
@@ -92,6 +125,10 @@ function exitCodeFromResult(result: unknown, isError: boolean): number {
 export default function atuinPiExtension(pi: ExtensionAPI) {
 	// Atuin history IDs for in-flight bash tool calls, keyed by tool call ID.
 	const pending = new Map<string, string>();
+
+	pi.on("session_start", async (_event, ctx: ExtensionContext) => {
+		await sessionStarted(ctx.sessionManager.getSessionId(), ctx.cwd);
+	});
 
 	// Observe bash executions through events instead of registering a bash
 	// tool: registering one conflicts with other extensions that provide

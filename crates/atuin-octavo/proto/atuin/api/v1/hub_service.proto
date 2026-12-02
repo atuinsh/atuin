@@ -3,7 +3,6 @@ syntax = "proto3";
 package atuin.api.v1;
 
 import "atuin/api/v1/common.proto";
-import "atuin/api/v1/history.proto";
 import "atuin/api/v1/share.proto";
 import "atuin/api/v1/threads.proto";
 import "buf/validate/validate.proto";
@@ -11,54 +10,6 @@ import "google/protobuf/timestamp.proto";
 
 // The hub's user-facing API.
 service HubService {
-  // Store the calling user's finished commands that their history doesn't hold yet.
-  //
-  // The history keeps one entry per id, the first stored, so a client can repeat a request or send
-  // entries another install already sent. Entries the user deleted are accepted and dropped. Fails
-  // with `INVALID_ARGUMENT` (`INVALID_HISTORY`), naming the first field at fault and storing none
-  // of the request, and with `RESOURCE_EXHAUSTED` when the request body, gRPC framing included, is
-  // over 10 MiB.
-  rpc InsertHistory(InsertHistoryRequest) returns (InsertHistoryResponse);
-
-  // Return one page of the calling user's history entries that match the filter, newest first by
-  // start time, then by id.
-  //
-  // Pass `next_page_token` back as `page_token`, with the same filter and within a day, for the
-  // next page; any other token fails with `INVALID_ARGUMENT` (`INVALID_PAGE_TOKEN`). An empty
-  // `next_page_token` means there are no more pages.
-  rpc SearchHistory(SearchHistoryRequest) returns (SearchHistoryResponse);
-
-  // Count the calling user's history entries that match the filter, and their most common hosts,
-  // authors and working directories.
-  //
-  // Each list holds the top five values, most common first, ties broken by value, and ignores the
-  // filter's own field for it: under `host: "devbox"`, `hosts` still names the other hosts.
-  rpc TallyHistory(TallyHistoryRequest) returns (TallyHistoryResponse);
-
-  // Stream the calling user's entries that match the filter as they are stored.
-  //
-  // Sends a heartbeat once subscribed and after every 25 seconds without a message. Entries
-  // stored before the call are not sent.
-  rpc WatchHistory(WatchHistoryRequest) returns (stream WatchHistoryResponse);
-
-  // Delete the calling user's history entry with this id, and keep it from being stored again.
-  //
-  // An id that names no stored entry is still remembered as deleted, so a client can repeat a
-  // deletion, or send it before the upload it races.
-  rpc DeleteHistory(DeleteHistoryRequest) returns (DeleteHistoryResponse);
-
-  // Store the output of the calling user's history entry with this id, if it has none yet.
-  //
-  // Fails with `NOT_FOUND` (`HISTORY_NOT_FOUND`) until the entry is stored, and with
-  // `ALREADY_EXISTS` (`HISTORY_OUTPUT_ALREADY_EXISTS`) once it has output, keeping what was
-  // stored. Output for an entry the user deleted is accepted and dropped.
-  rpc InsertHistoryOutput(InsertHistoryOutputRequest) returns (InsertHistoryOutputResponse);
-
-  // The output of the calling user's history entry with this id.
-  //
-  // Fails with `NOT_FOUND` (`HISTORY_OUTPUT_NOT_FOUND`) when none is stored.
-  rpc GetHistoryOutput(GetHistoryOutputRequest) returns (GetHistoryOutputResponse);
-
   // Store the calling user's thread messages that their threads don't hold yet, with the threads
   // they name.
   //
@@ -243,6 +194,23 @@ service HubService {
   // audience's slugs.
   rpc SetShareAudience(SetShareAudienceRequest) returns (SetShareAudienceResponse);
 
+  // Open the calling user's thread with this harness session to each of the request's organizations
+  // they belong to, beside whoever its newest share opens to. A thread without a share gets one,
+  // without a link. It opens a thread to an organization once, so a repeat of a request changes
+  // nothing, even once the user has closed the thread to one: a retry can't undo that.
+  //
+  // Answers with the slugs it left out. Fails with `NOT_FOUND` (`THREAD_NOT_FOUND`) when the user
+  // has no such thread, as until the thread's first message is stored.
+  rpc ShareThreadWithOrgs(ShareThreadWithOrgsRequest) returns (ShareThreadWithOrgsResponse);
+
+  // Close the calling user's thread with this harness session, in each of its shares, to the
+  // request's organizations `ShareThreadWithOrgs` opened it to, as the thread went where their
+  // members mustn't follow. It closes a thread to an organization once, and `ShareThreadWithOrgs`
+  // never opens it to one after, so neither a repeat nor a late request to open it changes it.
+  //
+  // Fails with `NOT_FOUND` (`THREAD_NOT_FOUND`) when the user has no such thread.
+  rpc CloseThreadToOrgs(CloseThreadToOrgsRequest) returns (CloseThreadToOrgsResponse);
+
   // Delete one of the calling user's shares. Its link stops opening it.
   //
   // Fails with `NOT_FOUND` (`SHARE_NOT_FOUND`) when the user has no share with this id.
@@ -251,12 +219,12 @@ service HubService {
   // Count what the members of the organization with this slug did over the request's days, as
   // `TallyThreadActivity` counts a user's, together and by member.
   //
-  // Counts every thread of every member, shared or not, and names none: no titles, directories,
-  // branches or text, only the names of the harnesses, models and tools they used. Fails with
-  // `NOT_FOUND` (`ORG_NOT_FOUND`) unless the calling user belongs to the organization, with
-  // `FAILED_PRECONDITION` (`ORG_OCTAVO_NOT_ENABLED`) while Octavo is off for it, with
-  // `INVALID_ARGUMENT` (`UNKNOWN_TIME_ZONE`) for a time zone it doesn't know, or
-  // (`INVALID_ORG_ACTIVITY_REQUEST`) for a request out of the bounds below, and with
+  // Counts only the threads members shared with the organization, and the subagents those spawned,
+  // and names none: no titles, directories, branches or text, only the names of the harnesses,
+  // models and tools they used. Fails with `NOT_FOUND` (`ORG_NOT_FOUND`) unless the calling user
+  // belongs to the organization, with `FAILED_PRECONDITION` (`ORG_OCTAVO_NOT_ENABLED`) while Octavo
+  // is off for it, with `INVALID_ARGUMENT` (`UNKNOWN_TIME_ZONE`) for a time zone it doesn't know,
+  // or (`INVALID_ORG_ACTIVITY_REQUEST`) for a request out of the bounds below, and with
   // `DEADLINE_EXCEEDED` (`ORG_ACTIVITY_TIMEOUT`) when counting runs past its bound.
   rpc TallyOrgActivity(TallyOrgActivityRequest) returns (TallyOrgActivityResponse);
 
@@ -272,6 +240,15 @@ service HubService {
   // is off for it, and with `INVALID_ARGUMENT` for a request out of the bounds below:
   // `INVALID_ORG_THREADS_REQUEST` for its slug, `INVALID_PAGE_SIZE` for its page size.
   rpc ListOrgThreads(ListOrgThreadsRequest) returns (ListOrgThreadsResponse);
+
+  // Return the latest share that opens the thread with this id to the members of the organization
+  // with this slug, for a caller who belongs to it. Its owner belongs to the organization too, and
+  // has Octavo. Like `GetShare`, it needs Octavo on neither the caller nor the organization.
+  //
+  // Fails with `NOT_FOUND` (`THREAD_NOT_FOUND`) when the caller belongs to no organization with this
+  // slug, or no share opens such a thread to it, and with `INVALID_ARGUMENT` for a request out of
+  // the bounds below: `INVALID_ORG_THREADS_REQUEST` for its slug, `INVALID_THREAD_ID` for its id.
+  rpc GetOrgThreadShare(GetOrgThreadShareRequest) returns (GetOrgThreadShareResponse);
 
   // Stream the threads that members have shared with the organization with this slug. The stream
   // sends the most recently active threads first, and then each change.
@@ -319,106 +296,6 @@ service HubService {
   // Count the threads that `SearchOrgThreads` finds, and their most common values. The count works
   // as `TallyThreads` does for the calling user's threads. Fails as `SearchOrgThreads` does.
   rpc TallyOrgThreads(TallyOrgThreadsRequest) returns (TallyOrgThreadsResponse);
-}
-
-message InsertHistoryRequest {
-  // At most 500. An empty request stores nothing.
-  repeated History entries = 1 [(buf.validate.field).repeated.max_items = 500];
-}
-
-message InsertHistoryResponse {}
-
-message SearchHistoryRequest {
-  // Which entries to return.
-  HistoryFilter filter = 1;
-  // The most entries to return in one page. At most 200; larger values are rejected. 0 means 50.
-  uint32 page_size = 2 [(buf.validate.field).uint32.lte = 200];
-  // Opaque. Copy the `next_page_token` of the previous page, or leave empty for the first page.
-  string page_token = 3;
-}
-
-message SearchHistoryResponse {
-  // The entries on this page.
-  repeated History entries = 1;
-  // Opaque. Empty on the last page.
-  string next_page_token = 2;
-}
-
-message TallyHistoryRequest {
-  // Which entries to count.
-  HistoryFilter filter = 1;
-}
-
-message TallyHistoryResponse {
-  // How many entries match the filter.
-  uint64 total = 1;
-  // How many matching entries did not exit with status 0.
-  uint64 failed = 2;
-  // How many matching entries were decided by an agent.
-  uint64 by_agents = 3;
-  // The top five hosts among the entries the filter matches without its `host`, most common
-  // first, ties broken by value.
-  repeated HistoryTally hosts = 4;
-  // The top five authors among the entries the filter matches without its `author`, most common
-  // first, ties broken by value.
-  repeated HistoryTally authors = 5;
-  // The top five working directories among the entries the filter matches without its `cwd`,
-  // most common first, ties broken by value.
-  repeated HistoryTally cwds = 6;
-}
-
-// One value and how many matching entries have it.
-message HistoryTally {
-  // The value, such as a host name or a directory.
-  string value = 1;
-  // How many matching entries have this value.
-  uint64 count = 2;
-}
-
-message WatchHistoryRequest {
-  // Which entries to stream.
-  HistoryFilter filter = 1;
-}
-
-// One message on a `WatchHistory` stream.
-message WatchHistoryResponse {
-  oneof event {
-    option (buf.validate.oneof).required = true;
-
-    // An entry the user stored that matches the filter.
-    History history = 1;
-    // Shows the stream is still open.
-    WatchHistoryHeartbeat heartbeat = 2;
-  }
-}
-
-// Sent to show the stream is still open.
-message WatchHistoryHeartbeat {}
-
-message DeleteHistoryRequest {
-  // The id of the entry to delete, as `History.id` gave it.
-  UuidV7 id = 1 [(buf.validate.field).required = true];
-}
-
-message DeleteHistoryResponse {}
-
-message InsertHistoryOutputRequest {
-  // The entry the output is of, as `History.id` gave it.
-  UuidV7 id = 1 [(buf.validate.field).required = true];
-  // Logically required.
-  HistoryOutput output = 2 [(buf.validate.field).required = true];
-}
-
-message InsertHistoryOutputResponse {}
-
-message GetHistoryOutputRequest {
-  // The entry whose output to get, as `History.id` gave it.
-  UuidV7 id = 1 [(buf.validate.field).required = true];
-}
-
-message GetHistoryOutputResponse {
-  // Logically required.
-  HistoryOutput output = 1 [(buf.validate.field).required = true];
 }
 
 message InsertThreadMessagesRequest {
@@ -541,6 +418,8 @@ message TallyThreadActivityResponse {
   repeated ThreadActivityGroup models = 11;
   // The ten tools called most over the counted days, ties broken by name.
   repeated ThreadActivityTool tools = 12;
+  // Each counted time bucket, oldest first, when the request counts by hours rather than days.
+  repeated ThreadActivityBucket buckets = 13;
 }
 
 // What some of a user's threads did over some time. A line copied from another thread, as a fork
@@ -585,6 +464,13 @@ message ThreadActivityCounts {
 message ThreadActivityDay {
   // The day in the request's time zone, as `YYYY-MM-DD`.
   string date = 1;
+  ThreadActivityCounts counts = 2;
+}
+
+// One time bucket of agent activity, used when counting by hours rather than calendar days.
+message ThreadActivityBucket {
+  // When the bucket starts.
+  google.protobuf.Timestamp start = 1;
   ThreadActivityCounts counts = 2;
 }
 
@@ -878,6 +764,45 @@ message SetShareAudienceResponse {
   Share share = 1 [(buf.validate.field).required = true];
 }
 
+message ShareThreadWithOrgsRequest {
+  // Logically required.
+  HarnessSession thread = 1 [(buf.validate.field).required = true];
+  // The organizations, by slug, matched without regard to case.
+  repeated string org_slugs = 2 [(buf.validate.field).repeated = {
+    max_items: 100
+    unique: true
+    items: {
+      string: {
+        min_len: 1
+        not_contains: "\x00"
+      }
+    }
+  }];
+}
+
+message ShareThreadWithOrgsResponse {
+  // Those of the request's `org_slugs` the user belongs to no organization with.
+  repeated string skipped_org_slugs = 1;
+}
+
+message CloseThreadToOrgsRequest {
+  // Logically required.
+  HarnessSession thread = 1 [(buf.validate.field).required = true];
+  // The organizations, by slug, matched without regard to case.
+  repeated string org_slugs = 2 [(buf.validate.field).repeated = {
+    max_items: 100
+    unique: true
+    items: {
+      string: {
+        min_len: 1
+        not_contains: "\x00"
+      }
+    }
+  }];
+}
+
+message CloseThreadToOrgsResponse {}
+
 message DeleteShareRequest {
   // The share, as `Share.id` gives it.
   UuidV7 id = 1 [(buf.validate.field).required = true];
@@ -902,6 +827,21 @@ message ListOrgThreadsResponse {
   repeated OrgThread threads = 1;
   // Opaque. Empty on the last page.
   string next_page_token = 2;
+}
+
+message GetOrgThreadShareRequest {
+  // The organization's slug, matched without regard to case.
+  string org_slug = 1 [(buf.validate.field).string = {
+    min_len: 1
+    not_contains: "\x00"
+  }];
+  // The thread's `Thread.id`.
+  UuidV7 thread_id = 2 [(buf.validate.field).required = true];
+}
+
+message GetOrgThreadShareResponse {
+  // Logically required.
+  Share share = 1 [(buf.validate.field).required = true];
 }
 
 message WatchOrgThreadsRequest {
@@ -984,16 +924,19 @@ message OrgThread {
 }
 
 message TallyOrgActivityRequest {
+  option (buf.validate.message).cel = {
+    id: "tally_org_activity_request.days_or_hours"
+    message: "sets days (1 to 90) or hours (1 to 24), not both"
+    expression: "(this.days >= 1u && this.hours == 0u) || (this.hours >= 1u && this.days == 0u)"
+  };
+
   // The organization's slug, matched without regard to case.
   string org_slug = 1 [(buf.validate.field).string = {
     min_len: 1
     not_contains: "\x00"
   }];
-  // How many days to count, ending with today.
-  uint32 days = 2 [(buf.validate.field).uint32 = {
-    gte: 1
-    lte: 90
-  }];
+  // How many days to count, ending with today. Leave unset when `hours` is set.
+  uint32 days = 2 [(buf.validate.field).uint32.lte = 90];
   // The IANA time zone whose calendar days the counts fall into, such as `Europe/Berlin`. Today is
   // the day it is there now.
   string time_zone = 3 [(buf.validate.field).string = {
@@ -1001,6 +944,8 @@ message TallyOrgActivityRequest {
     max_bytes: 64
     not_contains: "\x00"
   }];
+  // How many hours to count, ending now. Leave unset when `days` is set; at most 24.
+  uint32 hours = 4 [(buf.validate.field).uint32.lte = 24];
 }
 
 message TallyOrgActivityResponse {
@@ -1009,19 +954,24 @@ message TallyOrgActivityResponse {
   TallyThreadActivityResponse activity = 1;
   // How many members had a message on each of `activity.days`, in the same order.
   repeated uint32 daily_active_members = 2;
-  // How many members had a message over the counted days.
+  // How many members had a message over the counted period.
   uint32 active_members = 3;
   // Every member of the organization, most messages first, ties broken by username.
   repeated OrgMemberActivity members = 4;
+  // How many members had a message in each of `activity.buckets`, in the same order.
+  repeated uint32 bucket_active_members = 5;
 }
 
-// One member's activity over the counted days.
+// One member's activity over the counted period.
 message OrgMemberActivity {
   string username = 1;
-  // The counted days together.
+  // The counted period together.
   ThreadActivityCounts counts = 2;
   // Their messages on each of `TallyOrgActivityResponse.activity.days`, in the same order.
   repeated uint64 daily_messages = 3;
-  // When their newest message was written, on any day; unset when they have none.
+  // When the newest message of their shared threads was written, on any day; unset when they have
+  // none.
   google.protobuf.Timestamp last_active_at = 4;
+  // Their messages in each of `TallyOrgActivityResponse.activity.buckets`, in the same order.
+  repeated uint64 bucket_messages = 5;
 }
