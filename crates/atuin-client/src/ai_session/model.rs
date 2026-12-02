@@ -575,7 +575,8 @@ pub struct SessionFilter {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SearchTerms {
     /// Every term, each as whole words (`app` finds `app`, not `apple`). A term of several words
-    /// is a phrase: they must appear together, in that order.
+    /// is a phrase: they must appear together, in that order. A trailing `*` on the final term
+    /// makes its last word a prefix (`app*` finds `apple`).
     All(Vec<String>),
     /// A line being typed (search as you type): [`Self::All`] over its whitespace-separated
     /// words, the last also matching as a prefix unless the line ends in whitespace (see
