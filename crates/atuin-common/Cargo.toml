@@ -18,6 +18,8 @@ ai = ["fs-watcher", "jsonl", "dep:flate2", "dep:imara-diff", "dep:prost", "dep:s
 ansi = ["dep:atuin-vt100"]
 # Enables `atuin_common::cli_reference`.
 cli-reference = ["dep:clap"]
+# Enables `atuin_common::clipboard`.
+clipboard = ["os", "dep:arboard"]
 # Enables `atuin_common::config`.
 config = ["dep:config"]
 # Enables `atuin_common::db` (but not `db::sqlite`).
@@ -118,6 +120,12 @@ zstd = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 # Not optional: `PathExt::is_writable` asks access(2) through it, and tempfile builds it anyway.
 rustix = { workspace = true }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+arboard = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { workspace = true, optional = true, features = ["wayland-data-control"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true, optional = true }

@@ -21,6 +21,9 @@ macOS, with Homebrew Bash on macOS.
   restored, caught up, forked, switched, or continued in another agent.
 - `e2e_ai_resume_picker`: `atuin threads resume`'s picker and chooser on a PTY, and
   through each shell's widget.
+- `e2e_clipboard`: on Linux, the helper that keeps copied text on the clipboard after
+  `atuin` exits. It needs Xvfb and xclip. Without them, its cases skip, unless
+  `ATUIN_E2E_REQUIRE_SHELLS=1` is set.
 
 The AI session tests write transcripts the way Claude Code, Codex, opencode and
 Pi do (`common/agents.rs`), and put stand-ins for those agents on `PATH` that

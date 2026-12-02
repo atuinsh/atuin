@@ -107,7 +107,7 @@ steps:
       <<: *test-engine
       RUST_TOOLCHAIN: none
       CARGO_TOOLS: nextest bktec
-      APT_PACKAGES: "zsh fish xz-utils"
+      APT_PACKAGES: "zsh fish xz-utils xvfb xclip"
       ATUIN_DB_URI: postgres://atuin:pass@127.0.0.1:5432/atuin
       ATUIN_E2E_REQUIRE_SHELLS: "1"
       # Test databases live in tempdirs; tmpfs keeps concurrent SQLite WAL
