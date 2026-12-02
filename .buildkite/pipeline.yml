@@ -339,8 +339,20 @@ steps:
       - .buildkite/scripts/cache-save.sh --name apt_debs --name downloads
       - 'section ":art: cargo fmt --check" cargo fmt -- --check'
 
+  # Only when a manifest, the lockfile or deny's own setup changes. New
+  # advisories need none of these, so scheduled builds, which ignore
+  # if_changed, catch those.
   - label: ":no_entry: cargo-deny"
     key: deny
+    if_changed:
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "crates/*/Cargo.toml"
+      - "vendor/*/Cargo.toml"
+      - "deny.toml"
+      - "crates/*/deny.toml"
+      - ".buildkite/pipeline.yml"
+      - ".buildkite/scripts/toolchain.sh"
     timeout_in_minutes: 15
     retry: *infra-retry
     env:
