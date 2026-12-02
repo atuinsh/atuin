@@ -265,6 +265,17 @@ mod tests {
     }
 
     #[rstest]
+    #[case::single_prefix(&["refac*"], Some(r#""refac"*"#))]
+    #[case::phrase_prefix_last(&["cargo", "test suite*"], Some(r#""cargo" "test suite"*"#))]
+    #[case::earlier_star_stays_literal(&["refac*", "parser"], Some(r#""refac*" "parser""#))]
+    fn match_expression_prefixes_only_the_final_term(
+        #[case] terms: &[&str],
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(match_expression_with_prefix_last(terms).as_deref(), expected);
+    }
+
+    #[rstest]
     #[case::single_term(&["error"], Some("\"error\""))]
     #[case::terms_are_anded(&["build", "failed"], Some("\"build\" \"failed\""))]
     #[case::words_of_a_term_are_a_phrase(&["build failed", "now"], Some(r#""build failed" "now""#))]
