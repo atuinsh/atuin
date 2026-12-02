@@ -956,7 +956,7 @@ message TallyOrgActivityResponse {
   repeated uint32 daily_active_members = 2;
   // How many members had a message over the counted period.
   uint32 active_members = 3;
-  // Every member of the organization, most messages first, ties broken by username.
+  // Every member of the organization, most tokens first, ties broken by username.
   repeated OrgMemberActivity members = 4;
   // How many members had a message in each of `activity.buckets`, in the same order.
   repeated uint32 bucket_active_members = 5;
