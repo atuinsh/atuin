@@ -31,6 +31,7 @@ Atuin runs on a range of operating systems and CPU architectures. The matrix bel
 | `macOS`   | `arm64`   | ✓          | tested   | Replaying a result with `alt`+`#` isn't available. |       |
 | `x86_64`  | ✓         | build-only |          |                                                    |       |
 | `Windows` | `x86_64`  | ✓          | tested   | No syntax highlighting or `pty-proxy`.             |       |
+| `arm64`   | ✓         | build-only |          |                                                    |       |
 | `WSL-2`   | `x86_64`  | ✓          | tested   |                                                    |       |
 | **2**     | `Illumos` | `x86_64`   | ✗        | build-only                                         |       |
 | *Other*   | —         | ✗          | ✗        | Build from source.                                 |       |
