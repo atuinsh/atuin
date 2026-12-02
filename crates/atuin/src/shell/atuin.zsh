@@ -19,7 +19,7 @@ _zsh_autosuggest_strategy_atuin() {
     # '$all-user' is a literal atuin author filter, not a shell variable
     # shellcheck disable=SC2016
     if [[ -o nosharehistory ]]; then
-        suggestion=$(ATUIN_QUERY="$1" atuin search --cmd-only --author '$all-user' --limit 1 --search-mode prefix --filter-mode session 2>/dev/null)
+        suggestion=$(ATUIN_QUERY="$1" atuin search --cmd-only --author '$all-user' --limit 1 --search-mode prefix --filter-mode session-preload 2>/dev/null)
     else
         suggestion=$(ATUIN_QUERY="$1" atuin search --cmd-only --author '$all-user' --limit 1 --search-mode prefix 2>/dev/null)
     fi
