@@ -48,8 +48,8 @@ including how to use your own server.
 
 ### On Windows
 
-The recommended approach on Windows is to use WinGet to install Atuin. Then, in a new shell, run
-`atuin setup`, and restart your shell once setup finishes.
+The recommended approach on Windows is to use WinGet to install Atuin. Then, in
+a new shell, run `atuin setup`, and restart your shell once setup finishes.
 
 ```shell
 winget install -e Atuinsh.Atuin

@@ -53,7 +53,7 @@ and how far continuous integration (CI) exercises it.
   </thead>
   <tbody>
     <tr>
-      <td rowspan="6" class="tier"><strong>1</strong></td>
+      <td rowspan="7" class="tier"><strong>1</strong></td>
       <td rowspan="2"><code>Linux</code></td>
       <td><code>x86_64</code></td><td class="support-yes">✓</td><td>tested</td><td></td>
     </tr>
@@ -65,9 +65,11 @@ and how far continuous integration (CI) exercises it.
     </tr>
     <tr><td><code>x86_64</code></td><td class="support-yes">✓</td><td>build-only</td></tr>
     <tr>
-      <td><code>Windows</code></td><td><code>x86_64</code></td><td class="support-yes">✓</td><td>tested</td>
-      <td>No syntax highlighting or <code>pty-proxy</code>.</td>
+      <td rowspan="2"><code>Windows</code></td>
+      <td><code>x86_64</code></td><td class="support-yes">✓</td><td>tested</td>
+      <td rowspan="2">No syntax highlighting or <code>pty-proxy</code>.</td>
     </tr>
+    <tr><td><code>arm64</code></td><td class="support-yes">✓</td><td>build-only</td></tr>
     <tr><td><code>WSL-2</code></td><td><code>x86_64</code></td><td class="support-yes">✓</td><td>tested</td><td></td></tr>
     <tr>
       <td rowspan="2" class="tier"><strong>2</strong></td>
