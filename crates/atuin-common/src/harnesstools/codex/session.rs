@@ -206,7 +206,44 @@ impl CodexListener {
         if !is_file {
             return None;
         }
-        Some(CodexSession::open(Self::session_id(path)?, path.to_path_buf(), pool.clone()))
+        let id = Self::session_id(path)?;
+        if is_guardian_rollout(path, &id) {
+            return None;
+        }
+        Some(CodexSession::open(id, path.to_path_buf(), pool.clone()))
+    }
+
+    /// The session of rollout `id` at `path`, once its first line is written: `None` if that
+    /// line marks a guardian review, or if the file goes away before the line is complete.
+    async fn unless_guardian(
+        id: SessionId,
+        path: PathBuf,
+        mut stat: watch::Receiver<FileStat>,
+        pool: BlockingPool,
+    ) -> Option<CodexSession> {
+        loop {
+            let (first_path, first_id) = (path.clone(), id.clone());
+            let decided = pool
+                .run(move || {
+                    first_line_written(&first_path)
+                        .then(|| is_guardian_rollout(&first_path, &first_id))
+                })
+                .await
+                .ok()?;
+            match decided {
+                Some(true) => return None,
+                Some(false) => {
+                    return Some(CodexSession {
+                        id,
+                        path,
+                        changes: Some(stat),
+                        pool,
+                    });
+                }
+                // Read again on the next write; a closed stat means the file is gone.
+                None => stat.changed().await.ok()?,
+            }
+        }
     }
 }
 
@@ -227,15 +264,37 @@ impl Listener for CodexListener {
                     return;
                 }
             };
-            for await file in files {
-                let (path, stat) = file.into_parts();
-                let Some(id) = Self::session_id(&path) else { continue };
-                yield Ok(CodexSession {
-                    id,
-                    path: path.to_path_buf(),
-                    changes: Some(stat),
-                    pool: pool.clone(),
-                });
+            // A rollout is told apart from a guardian review by its first line, which may not be
+            // written yet when the file is found. Each is decided on its own, so one waiting for
+            // that line does not hold up the others.
+            let mut undecided = futures::stream::FuturesUnordered::new();
+            futures::pin_mut!(files);
+            let mut files_done = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    file = files.next(), if !files_done => match file {
+                        Some(file) => {
+                            let (path, stat) = file.into_parts();
+                            let Some(id) = Self::session_id(&path) else { continue };
+                            undecided.push(Self::unless_guardian(
+                                id,
+                                path.to_path_buf(),
+                                stat,
+                                pool.clone(),
+                            ));
+                        }
+                        None => files_done = true,
+                    },
+                    Some(session) = undecided.next(), if !undecided.is_empty() => {
+                        if let Some(session) = session {
+                            yield Ok(session);
+                        }
+                    },
+                }
+                if files_done && undecided.is_empty() {
+                    break;
+                }
             }
         }
     }
@@ -745,6 +804,33 @@ fn rfind(file: &mut File, end: u64, needle: &[u8], limit: u64) -> io::Result<Opt
 /// The own `session_meta` payload of the rollout of session `id` at `path`.
 pub(crate) fn own_meta_at(path: &Path, id: &str) -> Option<serde_json::Value> {
     first_own_meta(path, &SessionId::from(id.to_owned()))
+}
+
+/// Whether `meta`, the payload of a rollout's own `session_meta`, belongs to one of Codex's
+/// internal approval reviews. Codex calls the reviewer the "guardian" and sets `thread_source` to
+/// `guardian_review` on its rollouts. Older Codex versions set `source.subagent.other` to
+/// `guardian` instead. A review is a safety evaluation of an action that the user's thread was
+/// about to take. It is not a conversation to search or resume.
+fn is_guardian_review(meta: &serde_json::Value) -> bool {
+    meta["thread_source"] == "guardian_review" || meta["source"]["subagent"]["other"] == "guardian"
+}
+
+/// Whether the rollout of session `id` at `path` is an approval review, judged by its first
+/// line. A rollout whose first line can't be read yet is not one.
+fn is_guardian_rollout(path: &Path, id: &SessionId) -> bool {
+    first_own_meta(path, id).is_some_and(|meta| is_guardian_review(&meta))
+}
+
+/// Whether the first line of the rollout at `path` is written in full. Codex writes each line
+/// whole, but a watcher can find the file between its creation and that first write.
+fn first_line_written(path: &Path) -> bool {
+    let mut first = String::new();
+    open_rollout(path)
+        .and_then(|file| {
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(file), &mut first)
+        })
+        .is_ok()
+        && serde_json::from_str::<serde_json::Value>(&first).is_ok()
 }
 
 /// The own `session_meta` payload of the rollout at `path`, which is its first line.
@@ -1863,6 +1949,151 @@ mod tests {
         let roles: Vec<Role> =
             session.messages().take(2).map_ok(|m| m.role()).try_collect().await.unwrap();
         assert_eq!(roles.last(), Some(&Role::User));
+    }
+
+    /// Codex's approval reviews are internal. Codex marks them with `thread_source:
+    /// guardian_review`, and older versions marked them with `source.subagent.other: guardian`.
+    /// Neither `existing()` nor `watch()` yields such a rollout, whether it is plain, compressed or
+    /// archived. Both still yield the user's own session and a task subagent's session.
+    #[rstest]
+    #[tokio::test]
+    async fn guardian_review_rollouts_are_not_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let live = home.path().join("sessions").joined("2026").joined("09").joined("19");
+        let archive = home.path().join("archived_sessions");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+
+        let ids = [
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002",
+            "00000000-0000-4000-8000-000000000003",
+            "00000000-0000-4000-8000-000000000004",
+            "00000000-0000-4000-8000-000000000005",
+            "00000000-0000-4000-8000-000000000006",
+        ];
+        let line = |id: &str, extra: serde_json::Value| {
+            let mut payload = serde_json::json!({"id": id});
+            payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::json!({"type": "session_meta", "payload": payload}).to_string() + "\n"
+        };
+        let name = |id: &str| format!("rollout-2026-09-19T00-00-00-{id}.jsonl");
+        // Rollout 1 is the user's session, and rollout 2 is a task subagent's session. Rollout 3
+        // is a guardian review, and rollout 4 is one that has only the legacy marker. Rollout 5 is
+        // a review that Codex compressed, and rollout 6 is an archived review.
+        std::fs::write(live.join(name(ids[0])), line(ids[0], serde_json::json!({}))).unwrap();
+        std::fs::write(
+            live.join(name(ids[1])),
+            line(
+                ids[1],
+                serde_json::json!({
+                    "source": {"subagent": {
+                        "thread_spawn": {"parent_thread_id": ids[0], "depth": 1},
+                    }},
+                    "parent_thread_id": ids[0],
+                }),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            live.join(name(ids[2])),
+            line(
+                ids[2],
+                serde_json::json!({
+                    "source": {"subagent": {"other": "guardian"}},
+                    "thread_source": "guardian_review",
+                    "parent_thread_id": ids[0],
+                }),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            live.join(name(ids[3])),
+            line(ids[3], serde_json::json!({"source": {"subagent": {"other": "guardian"}}})),
+        )
+        .unwrap();
+        let review = line(ids[4], serde_json::json!({"thread_source": "guardian_review"}));
+        std::fs::write(
+            live.join(format!("{}.zst", name(ids[4]))),
+            zstd::encode_all(review.as_bytes(), 3).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            archive.join(name(ids[5])),
+            line(ids[5], serde_json::json!({"thread_source": "guardian_review"})),
+        )
+        .unwrap();
+
+        let sessions =
+            CodexSessions::builder().root(home.path().join("sessions")).pool(pool()).build();
+        let found: Vec<CodexSession> = sessions.existing().unwrap().try_collect().await.unwrap();
+        let mut found: Vec<String> = found.iter().map(|s| s.id().as_ref().to_owned()).collect();
+        found.sort();
+        assert_eq!(found, vec![ids[0].to_owned(), ids[1].to_owned()]);
+
+        let watched: Vec<SessionId> = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sessions.listener().unwrap().watch().take(2).map_ok(|s| s.id()).try_collect(),
+        )
+        .await
+        .expect("watch() did not emit the two user sessions within 10s")
+        .unwrap();
+        let mut watched: Vec<String> = watched.iter().map(|s| s.as_ref().to_owned()).collect();
+        watched.sort();
+        assert_eq!(watched, vec![ids[0].to_owned(), ids[1].to_owned()]);
+    }
+
+    /// `watch()` can find a rollout before Codex has written its first line. A guardian review
+    /// found that early is still not yielded once the line arrives, and the user's session found
+    /// the same way is.
+    #[rstest]
+    #[tokio::test]
+    async fn watch_decides_guardian_reviews_after_their_first_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("2026").joined("09").joined("19");
+        std::fs::create_dir_all(&day).unwrap();
+        let (review, user) =
+            ("00000000-0000-4000-8000-000000000011", "00000000-0000-4000-8000-000000000012");
+        let path = |id: &str| day.join(format!("rollout-2026-09-19T00-00-00-{id}.jsonl"));
+        let meta = |id: &str, extra: serde_json::Value| {
+            let mut payload = serde_json::json!({"id": id});
+            payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::json!({"type": "session_meta", "payload": payload}).to_string() + "\n"
+        };
+
+        let listener = CodexSessions::builder()
+            .root(dir.path().to_path_buf())
+            .pool(pool())
+            .build()
+            .listener()
+            .unwrap();
+        let mut sessions = std::pin::pin!(listener.watch());
+        // Both files exist, empty, before the watch first looks; their first lines come later.
+        std::fs::write(path(review), "").unwrap();
+        std::fs::write(path(user), "").unwrap();
+        let writes = [
+            (path(review), meta(review, serde_json::json!({"thread_source": "guardian_review"}))),
+            (path(user), meta(user, serde_json::json!({}))),
+        ];
+        let first = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            for (path, line) in writes {
+                std::fs::write(path, line).unwrap();
+            }
+        });
+
+        let session = tokio::time::timeout(std::time::Duration::from_secs(10), sessions.next())
+            .await
+            .expect("watch() did not emit the user's session within 10s")
+            .unwrap()
+            .unwrap();
+        first.await.unwrap();
+        assert_eq!(session.id(), SessionId::from(user.to_owned()));
+        // Nothing else comes: the review was decided on its first line and dropped.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), sessions.next()).await.is_err(),
+            "watch() yielded the guardian review"
+        );
     }
 
     #[rstest]
