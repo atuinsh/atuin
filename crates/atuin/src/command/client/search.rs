@@ -169,38 +169,22 @@ impl Cmd {
     #[allow(clippy::too_many_lines)]
     #[instrument(level = "trace", skip_all, err)]
     pub async fn run(
-        self,
+        mut self,
         db: Sqlite,
         mut settings: Settings,
         store: SqliteStore,
         theme: &Theme,
         held: &Held,
     ) -> Result<()> {
-        let action = Action::try_from(&self)?;
-
         let query = if self.query.is_empty() {
             atuin_common::env::var("ATUIN_QUERY").map_or_else(
                 |_| vec![],
                 |query| query.split(' ').map(std::string::ToString::to_string).collect(),
             )
         } else {
-            self.query
+            std::mem::take(&mut self.query)
         };
-
-        if self.delete && query.is_empty() && self.limit.is_none() {
-            eprintln!(
-                "Please specify a query to match the items you wish to delete. If you wish to \
-                 delete all history, pass --delete-it-all"
-            );
-            return Ok(());
-        }
-
-        if self.delete_it_all && !query.is_empty() {
-            eprintln!(
-                "--delete-it-all will delete ALL of your history! It does not require a query."
-            );
-            return Ok(());
-        }
+        let action = Action::from_args(&self, &query)?;
 
         if let Some(search_mode) = self.search_mode {
             settings.requested_search_mode = search_mode;
@@ -317,29 +301,41 @@ enum Action {
     DeleteWindow,
 }
 
-/// `--delete` with `--limit` or `--offset` but without `--include-duplicates`.
+/// Errors returned by [`Action::from_args`].
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{}", fl!("search-delete-window-needs-duplicates"))]
-struct WindowWithoutDuplicates;
+enum DeleteArgsError {
+    #[error("{}", fl!("search-delete-needs-query"))]
+    NoQuery,
+    #[error("{}", fl!("search-delete-it-all-with-query"))]
+    DeleteItAllWithQuery,
+    #[error("{}", fl!("search-delete-window-needs-duplicates"))]
+    WindowWithoutDuplicates,
+}
 
-impl TryFrom<&Cmd> for Action {
-    type Error = WindowWithoutDuplicates;
-
-    fn try_from(cmd: &Cmd) -> Result<Self, Self::Error> {
+impl Action {
+    /// Read the action from the flags of `cmd`.
+    ///
+    /// `query` is the query from the arguments, or from `ATUIN_QUERY` when they hold none.
+    fn from_args(cmd: &Cmd, query: &[String]) -> Result<Self, DeleteArgsError> {
         if !(cmd.delete || cmd.delete_it_all) {
             return Ok(Self::List);
+        }
+        // A `--limit` window bounds what `--delete` removes, so it may stand in for a query.
+        if cmd.delete && query.is_empty() && cmd.limit.is_none() {
+            return Err(DeleteArgsError::NoQuery);
+        }
+        if cmd.delete_it_all && !query.is_empty() {
+            return Err(DeleteArgsError::DeleteItAllWithQuery);
         }
         if cmd.limit.is_none() && cmd.offset.is_none() {
             return Ok(Self::DeleteMatches);
         }
         if !cmd.include_duplicates {
-            return Err(WindowWithoutDuplicates);
+            return Err(DeleteArgsError::WindowWithoutDuplicates);
         }
         Ok(Self::DeleteWindow)
     }
-}
 
-impl Action {
     const fn deletes(self) -> bool {
         match self {
             Self::List => false,
@@ -417,7 +413,7 @@ mod tests {
     use clap::Parser;
     use rstest::rstest;
 
-    use super::{Action, AuthorPattern, Cmd, WindowWithoutDuplicates};
+    use super::{Action, AuthorPattern, Cmd, DeleteArgsError};
 
     #[rstest]
     #[case::default(vec![], vec![], vec![])]
@@ -454,24 +450,28 @@ mod tests {
         assert!(Cmd::try_parse_from(["search", flag, value]).is_err());
     }
 
-    /// `--delete` counts a `--limit`/`--offset` window in history entries, so the window needs
+    /// `--delete` needs a query, or a `--limit` window, and `--delete-it-all` takes no query.
+    /// `--delete` counts a window in history entries, so the window needs
     /// `--include-duplicates`. A search that only lists entries takes a window without it.
     #[rstest]
     #[case::list(&[], Ok(Action::List))]
     #[case::list_window(&["--limit", "1"], Ok(Action::List))]
-    #[case::delete(&["--delete"], Ok(Action::DeleteMatches))]
+    #[case::delete(&["--delete", "foo"], Ok(Action::DeleteMatches))]
     #[case::delete_it_all(&["--delete-it-all"], Ok(Action::DeleteMatches))]
     #[case::limit(&["--delete", "--limit", "1", "--include-duplicates"], Ok(Action::DeleteWindow))]
-    #[case::offset(&["--delete", "--offset", "1", "--include-duplicates"], Ok(Action::DeleteWindow))]
-    #[case::limit_alone(&["--delete", "--limit", "1"], Err(WindowWithoutDuplicates))]
-    #[case::offset_alone(&["--delete", "--offset", "1"], Err(WindowWithoutDuplicates))]
-    fn a_delete_window_needs_include_duplicates(
+    #[case::offset(&["--delete", "--offset", "1", "--include-duplicates", "foo"], Ok(Action::DeleteWindow))]
+    #[case::no_query(&["--delete"], Err(DeleteArgsError::NoQuery))]
+    #[case::offset_without_a_query(&["--delete", "--offset", "1", "--include-duplicates"], Err(DeleteArgsError::NoQuery))]
+    #[case::delete_it_all_with_a_query(&["--delete-it-all", "foo"], Err(DeleteArgsError::DeleteItAllWithQuery))]
+    #[case::limit_alone(&["--delete", "--limit", "1"], Err(DeleteArgsError::WindowWithoutDuplicates))]
+    #[case::offset_alone(&["--delete", "--offset", "1", "foo"], Err(DeleteArgsError::WindowWithoutDuplicates))]
+    fn delete_flags_parse_into_an_action(
         #[case] args: &[&str],
-        #[case] expected: Result<Action, WindowWithoutDuplicates>,
+        #[case] expected: Result<Action, DeleteArgsError>,
     ) {
         let cmd =
             Cmd::try_parse_from(std::iter::once("search").chain(args.iter().copied())).unwrap();
-        assert_eq!(Action::try_from(&cmd), expected);
+        assert_eq!(Action::from_args(&cmd, &cmd.query), expected);
     }
 
     #[rstest]

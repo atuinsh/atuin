@@ -580,5 +580,7 @@ setup-settings-updated = Settings updated successfully
 setup-no-changes = No settings changed
 search-keymap-invalid-key = invalid key in keymap config: { $key }: { $error }
 search-keymap-invalid-binding = invalid binding for { $key } in keymap config: { $error }
+search-delete-needs-query = --delete needs a query to match the entries that it deletes, or --limit to delete only the newest entries. To delete all of your history, pass --delete-it-all.
+search-delete-it-all-with-query = --delete-it-all deletes all of your history, so it doesn't take a query. To delete only the entries that match a query, pass --delete.
 search-delete-window-needs-duplicates = --delete with --limit or --offset counts every history entry, including repeated runs of a command, so it requires --include-duplicates. Run the same search with --include-duplicates and without --delete to list the entries that it deletes.
 client-internal-decoy = this command is not meant to be accessed directly

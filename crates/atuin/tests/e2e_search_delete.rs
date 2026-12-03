@@ -90,13 +90,16 @@ fn a_window_leaves_out_the_running_command(seeded: Seeded) {
 }
 
 #[rstest]
+#[case::no_query(&["--delete"])]
+#[case::offset_without_a_query(&["--delete", "--include-duplicates", "--offset", "1"])]
+#[case::delete_it_all_with_a_query(&["--delete-it-all", "foo"])]
 #[case::negative_limit(&["--delete", "--include-duplicates", "--limit=-1"])]
 #[case::zero_limit(&["--delete", "--include-duplicates", "--limit", "0"])]
 #[case::limit_without_duplicates(&["--delete", "--limit", "1", "foo"])]
 #[case::offset_without_duplicates(&["--delete", "--offset", "1", "foo"])]
 #[case::delete_it_all_with_limit(&["--delete-it-all", "--include-duplicates", "--limit", "1"])]
 #[case::delete_it_all_with_offset(&["--delete-it-all", "--include-duplicates", "--offset", "1"])]
-fn delete_refuses_a_window_it_cannot_honour(seeded: Seeded, #[case] args: &[&str]) {
+fn delete_refuses_arguments_it_cannot_honour(seeded: Seeded, #[case] args: &[&str]) {
     let out = Process::spawn(seeded.search(args)).wait();
 
     assert!(!out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
