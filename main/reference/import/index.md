@@ -32,6 +32,23 @@ fish supports multiple history sessions, so the importer will default to the `fi
 
 Not all of the data in the fish history is preserved, some data about filenames used for each command aren't used by Atuin, so it's discarded.
 
+## `mcfly`
+
+The [McFly](https://github.com/cantino/mcfly) importer reads McFly's SQLite database, `history.db`. It looks for the file in the same places as McFly, in this order:
+
+- `$HOME/.mcfly/history.db`
+- On Linux and other Unix systems, `$XDG_DATA_HOME/mcfly/history.db` or `$HOME/.local/share/mcfly/history.db`
+- On macOS, `$HOME/Library/Application Support/McFly/history.db`
+- On Windows, `$APPDATA\McFly\data\history.db`, then `$LOCALAPPDATA\McFly\data\history.db`
+
+For McFly users, `$HISTFILE` names the shell's own history file, so this importer doesn't read it. To import a database from another location, pass its path with `--file`:
+
+```
+atuin import mcfly --file /path/to/history.db
+```
+
+On its first run, McFly copies the shell's history file into its database without the directory or exit code of each command. Atuin imports those commands with an unknown directory and exit code.
+
 ## nu
 
 This importer reads from Nushell's text history format, which is stored in `$XDG_CONFIG_HOME/nushell/history.txt` or `$HOME/.config/nushell/history.txt`. The filename can't be set otherwise.
