@@ -67,6 +67,8 @@ atuin-server-sqlite    SQLite implementation (sqlx)
 - **Server**: Postgres (primary) or SQLite. Auto-detected from URI prefix.
 - Migrations live alongside each crate. Never modify existing migrations, only add new ones.
   - Exception: the AI session sidecar's migrations (`atuin-client/src/ai_session/migrations`) were squashed into one `0001_init.sql` before release, and the sidecar file was renamed (`ai_harness_sessions.db` → `ai_session_sidecar.db`) so no old sidecar meets the new history. It is now `threads.db`; the daemon renames `ai_session_sidecar.db` on start. Don't add back compatibility with the old migrations; from here on, add new ones as usual.
+  - Exception: the sidecar's `0008_reproject_for_antigravity.sql` was rewritten before release. It used to empty the whole projection, and now marks only the affected records in `reload_records`. A dev `threads.db` that ran an earlier 0008 will fail its checksum. Delete that file, and the daemon will rebuild it from the record store.
+  - When a new harness needs the rows that older builds read as unknown to be projected again, add a migration that inserts the ids of those rows' records into `reload_records`, as 0008 does. Emptying the projection would replay every record on the next start.
 
 ## Hot paths
 

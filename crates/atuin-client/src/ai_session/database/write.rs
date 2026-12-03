@@ -1108,14 +1108,6 @@ impl AiSessionDatabase {
         .bind(&host)
         .fetch_one(&tx)?;
 
-        let mut turns: BTreeSet<(i64, String)> = query_as(
-            "SELECT DISTINCT m.harness, m.turn_id FROM messages m WHERE m.session IN (SELECT \
-             value FROM json_each(?)) AND m.turn_id IS NOT NULL AND m.usage_present = 1",
-        )
-        .bind(&going)
-        .fetch_all(&tx)?
-        .into_iter()
-        .collect();
         // Every other host with a row in the sessions going: NULL for a row of unknown host.
         let contributors: Vec<Option<String>> = query_scalar(
             "SELECT DISTINCT (SELECT value FROM interned WHERE id = m.host) FROM messages m WHERE \
@@ -1133,43 +1125,7 @@ impl AiSessionDatabase {
             return Ok(None);
         }
 
-        // The sessions left below those going lose part of their ancestry.
-        Self::mark_descendants(&tx, &going)?;
-        for sql in [
-            "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE session IN \
-             (SELECT value FROM json_each(?)))",
-            "DELETE FROM messages WHERE session IN (SELECT value FROM json_each(?))",
-            "DELETE FROM calls WHERE (harness, session_id) IN (SELECT harness, session_id FROM \
-             sessions WHERE id IN (SELECT value FROM json_each(?)))",
-            "DELETE FROM sessions WHERE id IN (SELECT value FROM json_each(?))",
-        ] {
-            query(sql).bind(&going).execute(&tx)?;
-        }
-        // Sessions left grouped under a root that went.
-        let orphaned: i64 = query_scalar(
-            "SELECT count(*) FROM sessions c WHERE NOT EXISTS (SELECT 1 FROM sessions r WHERE \
-             r.harness = c.root_harness AND r.session_id = c.root_session_id)",
-        )
-        .fetch_one(&tx)?;
-
-        // Copies of a session that went link to the lowest-ranked original left, if any.
-        let stranded: Vec<(i64, String)> = query_as(
-            "SELECT harness, session_id FROM sessions s WHERE copy_of_session_id IS NOT NULL AND \
-             NOT EXISTS (SELECT 1 FROM sessions o WHERE o.harness = s.harness AND o.session_id = \
-             s.copy_of_session_id)",
-        )
-        .fetch_all(&tx)?;
-        let mut relinked = false;
-        for (harness, session_id) in &stranded {
-            relinked |= Self::relink(&tx, *harness, session_id)?;
-        }
-        if orphaned > 0 || relinked {
-            Self::regroup_all(&tx)?;
-        }
-        turns.extend(Self::take_regrouped_calls(&tx)?);
-        for (harness, turn) in &turns {
-            Self::attribute_call(&tx, *harness, turn)?;
-        }
+        Self::forget_sessions_in(&tx, &going)?;
 
         if contributors.iter().any(Option::is_none) {
             query("DELETE FROM reproject_watermark WHERE tag = ?").bind(tag).execute(&tx)?;
@@ -1181,9 +1137,87 @@ impl AiSessionDatabase {
                     .execute(&tx)?;
             }
         }
-        query(BUMP_GENERATION).execute(&tx)?;
 
         tx.commit()?;
         Ok(Some(!contributors.is_empty()))
+    }
+
+    /// Delete the sessions in `going` whole, with their rows, their search index entries and the
+    /// model calls that they claimed.
+    ///
+    /// `going` is a JSON array of the sessions' row ids. The calls are attributed afresh among the
+    /// claimants that are left, and the groups that the sessions headed are regrouped. The forget
+    /// is an invalidation, and bumps the generation. The caller must run this in a transaction.
+    fn forget_sessions_in(conn: &Connection, going: &str) -> Result<(), DbError> {
+        let mut turns: BTreeSet<(i64, String)> = query_as(
+            "SELECT DISTINCT m.harness, m.turn_id FROM messages m WHERE m.session IN (SELECT \
+             value FROM json_each(?)) AND m.turn_id IS NOT NULL AND m.usage_present = 1",
+        )
+        .bind(going)
+        .fetch_all(conn)?
+        .into_iter()
+        .collect();
+
+        // The sessions left below those going lose part of their ancestry.
+        Self::mark_descendants(conn, going)?;
+        for sql in [
+            "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE session IN \
+             (SELECT value FROM json_each(?)))",
+            "DELETE FROM messages WHERE session IN (SELECT value FROM json_each(?))",
+            "DELETE FROM calls WHERE (harness, session_id) IN (SELECT harness, session_id FROM \
+             sessions WHERE id IN (SELECT value FROM json_each(?)))",
+            "DELETE FROM sessions WHERE id IN (SELECT value FROM json_each(?))",
+        ] {
+            query(sql).bind(going).execute(conn)?;
+        }
+        // Sessions left grouped under a root that went.
+        let orphaned: i64 = query_scalar(
+            "SELECT count(*) FROM sessions c WHERE NOT EXISTS (SELECT 1 FROM sessions r WHERE \
+             r.harness = c.root_harness AND r.session_id = c.root_session_id)",
+        )
+        .fetch_one(conn)?;
+
+        // Copies of a session that went link to the lowest-ranked original left, if any.
+        let stranded: Vec<(i64, String)> = query_as(
+            "SELECT harness, session_id FROM sessions s WHERE copy_of_session_id IS NOT NULL AND \
+             NOT EXISTS (SELECT 1 FROM sessions o WHERE o.harness = s.harness AND o.session_id = \
+             s.copy_of_session_id)",
+        )
+        .fetch_all(conn)?;
+        let mut relinked = false;
+        for (harness, session_id) in &stranded {
+            relinked |= Self::relink(conn, *harness, session_id)?;
+        }
+        if orphaned > 0 || relinked {
+            Self::regroup_all(conn)?;
+        }
+        turns.extend(Self::take_regrouped_calls(conn)?);
+        for (harness, turn) in &turns {
+            Self::attribute_call(conn, *harness, turn)?;
+        }
+        query(BUMP_GENERATION).execute(conn)?;
+        Ok(())
+    }
+
+    /// [`AiSessionDatabase::forget_reloading`], on the writer.
+    pub(super) fn forget_reloading_in(conn: &mut Connection) -> Result<(), DbError> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let going: String = query_scalar(
+            "SELECT json_group_array(DISTINCT session) FROM messages WHERE id IN (SELECT id FROM \
+             reload_records)",
+        )
+        .fetch_one(&tx)?;
+        // A session can hold rows that a sync added after the migration marked the session. The
+        // forget deletes those rows with the session, and their series' watermarks are already
+        // past them. Mark those rows too, so that the reload replays them.
+        query(
+            "INSERT OR IGNORE INTO reload_records (id) SELECT id FROM messages WHERE session IN \
+             (SELECT value FROM json_each(?))",
+        )
+        .bind(&going)
+        .execute(&tx)?;
+        Self::forget_sessions_in(&tx, &going)?;
+        tx.commit()?;
+        Ok(())
     }
 }

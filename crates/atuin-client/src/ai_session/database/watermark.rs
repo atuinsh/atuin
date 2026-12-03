@@ -228,10 +228,10 @@ impl AiSessionDatabase {
     }
 
     /// Delete everything projected into the sidecar from the record store (sessions, messages,
-    /// their search index, model call attribution and groups) and every watermark, so the next
-    /// reprojection rebuilds it from the records alone. For the maintenance commands that delete
-    /// records (`atuin store purge`, `atuin store pull --force`) or ask for a rebuild (`atuin store
-    /// rebuild ai-session`), which have the daemon do it (see its `rebuild`):
+    /// their search index, model call attribution and groups), every watermark and every mark to
+    /// reload, so the next reprojection rebuilds it from the records alone. For the maintenance
+    /// commands that delete records (`atuin store purge`, `atuin store pull --force`) or ask for a
+    /// rebuild (`atuin store rebuild ai-session`), which have the daemon do it (see its `rebuild`):
     /// [`Self::invalidate_projection`] only replays, and a replay only adds, so what the deleted
     /// records projected would stay.
     ///
@@ -251,6 +251,9 @@ impl AiSessionDatabase {
             "DELETE FROM calls",
             "DELETE FROM sessions",
             "DELETE FROM reproject_watermark",
+            // The full replay after the reset will project every record again, so every mark can
+            // go.
+            "DELETE FROM reload_records",
         ] {
             db::query(sql).execute(&mut *tx).await?;
         }

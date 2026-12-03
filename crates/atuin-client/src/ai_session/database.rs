@@ -29,6 +29,7 @@ use super::{
 };
 
 mod heads;
+mod reload;
 mod watermark;
 
 pub use heads::{Analysis, FastForward, Head};
@@ -581,6 +582,12 @@ impl AiSessionDatabase {
             Self::append_page(conn, interned, msgs, generation)
         })
         .await
+    }
+
+    /// The pool, so that tests can recreate the rows of an older build.
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &sqlx::SqlitePool {
+        self.db.pool()
     }
 
     /// Whether the database holds any session.
@@ -2974,25 +2981,25 @@ mod tests {
         assert_eq!(count("SELECT generation FROM projection_state"), generation + 1);
     }
 
-    /// Migrations 6, 7 and 8 empty the projection again, for the rows earlier builds read as an
-    /// unknown harness before they knew Hermes, Vibe and Antigravity.
+    const MIGRATIONS: [&str; 8] = [
+        include_str!("migrations/0001_init.sql"),
+        include_str!("migrations/0002_message_blocks.sql"),
+        include_str!("migrations/0003_message_provider.sql"),
+        include_str!("migrations/0004_drop_api_request_blobs.sql"),
+        include_str!("migrations/0005_reproject_for_kiro.sql"),
+        include_str!("migrations/0006_reproject_for_hermes.sql"),
+        include_str!("migrations/0007_reproject_for_vibe.sql"),
+        include_str!("migrations/0008_reproject_for_antigravity.sql"),
+    ];
+
+    /// Migrations 6 and 7 empty the projection again, for the rows that earlier builds read as an
+    /// unknown harness before they knew Hermes and Vibe.
     #[rstest]
     #[case::hermes(5)]
     #[case::vibe(6)]
-    #[case::antigravity(7)]
     fn a_harness_migration_empties_the_projection_for_a_rebuild(#[case] before: usize) {
-        let migrations = [
-            include_str!("migrations/0001_init.sql"),
-            include_str!("migrations/0002_message_blocks.sql"),
-            include_str!("migrations/0003_message_provider.sql"),
-            include_str!("migrations/0004_drop_api_request_blobs.sql"),
-            include_str!("migrations/0005_reproject_for_kiro.sql"),
-            include_str!("migrations/0006_reproject_for_hermes.sql"),
-            include_str!("migrations/0007_reproject_for_vibe.sql"),
-            include_str!("migrations/0008_reproject_for_antigravity.sql"),
-        ];
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        for migration in &migrations[..before] {
+        for migration in &MIGRATIONS[..before] {
             conn.execute_batch(migration).unwrap();
         }
         conn.execute_batch(
@@ -3006,12 +3013,49 @@ mod tests {
         let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
         let generation = count("SELECT generation FROM projection_state");
 
-        conn.execute_batch(migrations[before]).unwrap();
+        conn.execute_batch(MIGRATIONS[before]).unwrap();
 
         assert_eq!(count("SELECT count(*) FROM sessions"), 0);
         assert_eq!(count("SELECT count(*) FROM messages"), 0);
         assert_eq!(count("SELECT count(*) FROM reproject_watermark"), 0);
         assert_eq!(count("SELECT generation FROM projection_state"), generation + 1);
+    }
+
+    /// Migration 8 marks the records of every session that names an unknown harness.
+    ///
+    /// A session can name the unknown harness in its own rows or as its parent's harness. The
+    /// projection and the watermarks stay as they were.
+    #[rstest]
+    fn migration_8_marks_only_the_records_of_unknown_harness_sessions() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for migration in &MIGRATIONS[..7] {
+            conn.execute_batch(migration).unwrap();
+        }
+        // Session 1 is of an unknown harness, session 3 has a parent of an unknown harness, and
+        // session 4 has a row whose parent harness is unknown.
+        conn.execute_batch(
+            "INSERT INTO sessions (id, harness, session_id, atuin_id, started_at, updated_at,
+                 parent_harness, parent_session_id)
+                 VALUES (1, 0, 'ag', x'00', 0, 0, NULL, NULL), (2, 1, 'cc', x'00', 0, 0, NULL, NULL),
+                 (3, 1, 'sub', x'00', 0, 0, 0, 'ag'), (4, 1, 'mixed', x'00', 0, 0, NULL, NULL);
+             INSERT INTO messages (id, harness, session, source_id, timestamp, role, content,
+                 parent_harness)
+                 VALUES (x'01', 0, 1, 'a', 0, 1, '[]', NULL), (x'02', 1, 2, 'b', 0, 1, '[]', NULL),
+                 (x'03', 1, 3, 'c', 0, 1, '[]', NULL), (x'04', 1, 4, 'd', 0, 1, '[]', 0),
+                 (x'05', 1, 4, 'e', 0, 1, '[]', NULL), (x'06', 1, 2, 'f', 0, 1, '[]', NULL);
+             INSERT INTO reproject_watermark (host, tag, idx, record_id) VALUES ('h', 't', 3, 'r');",
+        )
+        .unwrap();
+
+        conn.execute_batch(MIGRATIONS[7]).unwrap();
+
+        let mut marked = conn.prepare("SELECT id FROM reload_records ORDER BY id").unwrap();
+        let marked: Vec<Vec<u8>> =
+            marked.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(marked, [[1], [3], [4], [5]]);
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT count(*) FROM messages"), 6);
+        assert_eq!(count("SELECT count(*) FROM reproject_watermark"), 1);
     }
 
     fn reply_in(session: &HarnessSession, index: i64, text: &str) -> Message {

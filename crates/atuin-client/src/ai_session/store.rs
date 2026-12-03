@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +11,7 @@ use atuin_domain::record::{
     RecordVersion,
 };
 use itertools::Itertools as _;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use typed_builder::TypedBuilder;
 
 use crate::ai_session::database::{
@@ -498,6 +498,9 @@ impl AiSessionStore {
     /// dedups against: so this is for while capture is held off (startup recovery, a rebuild).
     /// Beside capture, see [`Self::reproject_beside_capture`].
     ///
+    /// Before the replay, the records that a migration marked to reload are replayed. See
+    /// [`AiSessionDatabase::records_to_reload`].
+    ///
     /// An invalidation landing meanwhile is noticed, and the reprojection starts over, up to
     /// `REPROJECT_PASSES` times, then fails with [`BuildError::Incomplete`]. Continues past a
     /// failed series, but reports it so callers do not enable capture against a projection
@@ -527,6 +530,9 @@ impl AiSessionStore {
     /// series are projected this fails with [`BuildError::ForgetHeldOff`] naming its host (the
     /// first, if several).
     ///
+    /// The records that a migration marked to reload are left for the next reprojection with
+    /// capture held off, because reloading them forgets their sessions.
+    ///
     /// Each page's rows not projected before are handed to `appended` once committed, until
     /// something invalidates the projection or forgets a series: what is replayed after that was
     /// projected before.
@@ -553,6 +559,9 @@ impl AiSessionStore {
         }
 
         let mut stats = Reprojected::default();
+        if forgetting == Forgetting::HeldOff {
+            self.reload_marked(db, &mut stats, progress).await?;
+        }
         let mut result = None;
         let mut appended = Some(appended);
         for _ in 0..REPROJECT_PASSES {
@@ -583,6 +592,94 @@ impl AiSessionStore {
                 Err(BuildError::Incomplete)
             }
         }
+    }
+
+    /// Replay the records that a migration marked to reload, because an older build projected
+    /// them under an unknown harness.
+    ///
+    /// A replay never rewrites a row that it already has, so the sessions that hold the marked
+    /// records are forgotten first. Call this only when capture is held off, because the forget
+    /// can delete rows of this host that capture dedups against.
+    ///
+    /// An invalidation during the reload will start the reload over, up to `REPROJECT_PASSES`
+    /// times. After that, the reload will fail with [`BuildError::Incomplete`]. The marked records
+    /// are past their watermarks, so the main replay would skip them.
+    async fn reload_marked(
+        &self,
+        db: &AiSessionDatabase,
+        stats: &mut Reprojected,
+        progress: &ReprojectProgress,
+    ) -> Result<(), BuildError> {
+        for _ in 0..REPROJECT_PASSES {
+            if self.reload_marked_once(db, stats, progress).await? == Pass::Done {
+                return Ok(());
+            }
+            warn!("ai-session sidecar invalidated while reloading marked records, starting over");
+        }
+        Err(BuildError::Incomplete)
+    }
+
+    /// One attempt of [`Self::reload_marked`].
+    ///
+    /// Returns [`Pass::Invalidated`] if an invalidation stopped the attempt, and leaves the marks
+    /// for the next attempt.
+    async fn reload_marked_once(
+        &self,
+        db: &AiSessionDatabase,
+        stats: &mut Reprojected,
+        progress: &ReprojectProgress,
+    ) -> Result<Pass, BuildError> {
+        if !db.has_records_to_reload().await? {
+            return Ok(Pass::Done);
+        }
+        let _local = db.lock_local_projection().await;
+        db.forget_reloading().await?;
+        // Read the marks and the generation after the forget. The forget marks every row that it
+        // deletes, and the forget is itself an invalidation.
+        let ids = db.records_to_reload().await?;
+        let generation = db.projection_generation().await?;
+        info!(records = ids.len(), "replaying the ai-session records that a migration marked");
+        progress.start(ids.len() as u64);
+
+        let mut held = BTreeSet::new();
+        for chunk in ids.chunks(usize::try_from(REPROJECT_PAGE).unwrap_or(usize::MAX)) {
+            let mut records = self.store.get_many(chunk).await?;
+            let read = records.len() as u64;
+            // Append in the order that a replay of each record's series would, so that each
+            // session is started and updated as a full replay would start and update it.
+            records.sort_by_key(|record| (record.series_key(), record.idx));
+            let key = self.key.clone();
+            let projected = decode_parallel(records, move |record| {
+                (record.series_key(), Self::project(&key, &record))
+            })
+            .await;
+            let mut msgs = Vec::with_capacity(projected.len());
+            for (series, projected) in projected {
+                match projected? {
+                    Projected::Append(msg) => msgs.push(*msg),
+                    Projected::Held => {
+                        held.insert(series);
+                    }
+                    Projected::Skipped => {}
+                }
+            }
+            if db.append_all(msgs, generation).await?.is_none() {
+                return Ok(Pass::Invalidated);
+            }
+            stats.replayed += read;
+            progress.replayed.fetch_add(read, Ordering::Relaxed);
+        }
+
+        // The watermark of a held record's series is already past that record. Forget the
+        // watermark, so that the main replay will replay the series from its start. That replay
+        // will hold the watermark below the held record until a build that can read the record
+        // runs. Forget the watermarks before the marks are cleared, so that a crash in between
+        // only replays the records again.
+        for series in held {
+            db.forget_reproject_watermark(&series).await?;
+        }
+        db.reloaded(&ids).await?;
+        Ok(Pass::Done)
     }
 
     async fn reproject_pass<F: Future<Output = ()>>(
@@ -1795,6 +1892,181 @@ mod tests {
         assert_eq!(search("bravo").await, 0, "b's row left the index");
         assert_eq!(search("alpha").await, 1);
         assert_eq!(mark(&db, &a).await.map(|m| m.idx), Some(1));
+    }
+
+    /// What a reload test does before the reprojection.
+    #[derive(Clone, Copy)]
+    enum BeforeReload {
+        Nothing,
+        /// Forgets the marked sessions, as a reload does before a crash cuts it short.
+        Forget,
+    }
+
+    /// Which of the unknown harness's rows a reload test marks.
+    #[derive(Clone, Copy)]
+    enum Marked {
+        /// Every row, as migration 8 marks them.
+        EveryRow,
+        /// The first row only, as if the other rows had been added after the migration ran.
+        FirstRowOnly,
+    }
+
+    impl Marked {
+        const fn sql(self) -> &'static str {
+            match self {
+                Self::EveryRow => {
+                    "INSERT INTO reload_records (id) SELECT id FROM messages WHERE harness = 0"
+                }
+                Self::FirstRowOnly => {
+                    "INSERT INTO reload_records (id) SELECT id FROM messages WHERE harness = 0 \
+                     ORDER BY seq LIMIT 1"
+                }
+            }
+        }
+    }
+
+    /// Turn the Antigravity rows into what an older build made of their records.
+    async fn as_an_older_build_projected(db: &AiSessionDatabase) {
+        for sql in [
+            "UPDATE sessions SET harness = 0 WHERE harness = 12",
+            "UPDATE sessions SET root_harness = 0 WHERE root_harness = 12",
+            "UPDATE messages SET harness = 0 WHERE harness = 12",
+        ] {
+            atuin_common::db::query(sql).execute(db.pool()).await.unwrap();
+        }
+    }
+
+    /// The Antigravity session named `ag`, and the same session as an older build read it.
+    fn antigravity_and_unknown() -> (HarnessSession, HarnessSession) {
+        let named = |harness| HarnessSession {
+            harness,
+            session: NativeSessionId::from("ag".to_owned()),
+        };
+        (named(HarnessKind::Antigravity), named(HarnessKind::Unknown))
+    }
+
+    /// A session that an older build projected under an unknown harness is projected again from
+    /// its own records alone.
+    ///
+    /// Every other row and watermark stays as it was. A reload that was cut short after the
+    /// forget will be done again. A row that the session gained after the migration marked the
+    /// session is replayed with the session.
+    #[rstest]
+    #[tokio::test]
+    async fn a_marked_session_is_replayed_from_its_records_alone(
+        #[values(BeforeReload::Nothing, BeforeReload::Forget)] before_reload: BeforeReload,
+        #[values(Marked::EveryRow, Marked::FirstRowOnly)] marked: Marked,
+    ) {
+        let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
+        let [s] = <[_; 1]>::try_from(writers(&store, 1)).ok().unwrap();
+        let (antigravity, unknown) = antigravity_and_unknown();
+        let other = session_named("other");
+        push_range(&s, &antigravity, 0..3).await;
+        push_range(&s, &other, 0..5).await;
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        s.reproject(&db).await.unwrap();
+        let before = mark(&db, &s).await;
+
+        as_an_older_build_projected(&db).await;
+        atuin_common::db::query(marked.sql()).execute(db.pool()).await.unwrap();
+        assert_eq!(count(&db, &unknown).await, Some(3));
+        if let BeforeReload::Forget = before_reload {
+            db.forget_reloading().await.unwrap();
+            assert_eq!(count(&db, &unknown).await, None);
+        }
+
+        assert_eq!(
+            s.reproject(&db).await.unwrap().replayed,
+            3,
+            "only the marked sessions' records"
+        );
+        assert_eq!(count(&db, &antigravity).await, Some(3));
+        assert_eq!(count(&db, &unknown).await, None);
+        assert_eq!(count(&db, &other).await, Some(5));
+        assert_eq!(mark(&db, &s).await, before);
+        // The marks have been cleared, so a second reprojection replays nothing.
+        assert_eq!(s.reproject(&db).await.unwrap().replayed, 0);
+    }
+
+    /// A marked record that this build can't read has its series replayed from the start, so
+    /// that the watermark is held below the record.
+    #[rstest]
+    #[tokio::test]
+    async fn a_marked_record_that_cannot_be_read_is_retried() {
+        let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
+        let [s] = <[_; 1]>::try_from(writers(&store, 1)).ok().unwrap();
+        let handle = sample_handle();
+        push_range(&s, &handle, 0..3).await;
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        s.reproject(&db).await.unwrap();
+        assert_eq!(mark(&db, &s).await.map(|m| m.idx), Some(2));
+
+        // A record of a kind that this build can't project, below the watermark, and marked.
+        let id = RecordId(atuin_common::utils::uuid_v7());
+        let record = Record::builder()
+            .id(id)
+            .host(Host::new(s.host_id))
+            .version(AiSessionRecord::VERSION)
+            .tag(RecordTag::AiSession)
+            .idx(3)
+            .data(DecryptedData(vec![99]))
+            .build();
+        store.push(&record.encrypt(&key())).await.unwrap();
+        atuin_common::db::query("UPDATE reproject_watermark SET idx = 3, record_id = ?")
+            .bind(id.0.to_string())
+            .execute(db.pool())
+            .await
+            .unwrap();
+        atuin_common::db::query("INSERT INTO reload_records (id) VALUES (?)")
+            .bind(id.0.as_bytes().as_slice())
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        // The marked record, then the whole series again.
+        assert_eq!(s.reproject(&db).await.unwrap().replayed, 1 + 4);
+        assert_eq!(mark(&db, &s).await.map(|m| m.idx), Some(2));
+        assert_eq!(count(&db, &handle).await, Some(3));
+    }
+
+    /// A reload that is invalidated on every attempt fails with [`BuildError::Incomplete`], and
+    /// keeps its marks for the next reprojection.
+    #[rstest]
+    #[tokio::test]
+    async fn a_reload_invalidated_every_attempt_is_incomplete() {
+        let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
+        let [s] = <[_; 1]>::try_from(writers(&store, 1)).ok().unwrap();
+        let (antigravity, unknown) = antigravity_and_unknown();
+        // More than a page, so that the reload appends twice.
+        let records = super::REPROJECT_PAGE.cast_signed() + 1;
+        push_range(&s, &antigravity, 0..records).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        s.reproject(&db).await.unwrap();
+        as_an_older_build_projected(&db).await;
+        atuin_common::db::query("INSERT INTO reload_records (id) SELECT id FROM messages")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        // Each append invalidates the projection, so the second append of each attempt fails.
+        let raw = atuin_common::db::sqlite::Sqlite::builder(path.as_os_str()).open().await.unwrap();
+        atuin_common::db::query(
+            "CREATE TRIGGER invalidate AFTER INSERT ON messages BEGIN UPDATE projection_state SET \
+             generation = generation + 1; END",
+        )
+        .execute(raw.pool())
+        .await
+        .unwrap();
+        assert!(matches!(s.reproject(&db).await, Err(BuildError::Incomplete)));
+        assert!(db.has_records_to_reload().await.unwrap());
+
+        atuin_common::db::query("DROP TRIGGER invalidate").execute(raw.pool()).await.unwrap();
+        s.reproject(&db).await.unwrap();
+        assert_eq!(count(&db, &antigravity).await, Some(records.cast_unsigned()));
+        assert_eq!(count(&db, &unknown).await, None);
+        assert!(!db.has_records_to_reload().await.unwrap());
     }
 
     #[rstest]
