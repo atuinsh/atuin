@@ -14,7 +14,7 @@ stored. [Known gaps](known-gaps.md) lists what capture is known to miss.
 
 1. Install the build with capture. You need Rust from
    [rustup](https://rustup.rs), and on macOS the Xcode command line tools. From
-   a checkout of the branch, run:
+   a clone of the Atuin repository, run:
 
    ```sh
    cargo install --path crates/atuin --locked --features desktop-capture
@@ -71,7 +71,7 @@ hook, and the settings.
 
 Mainline `atuin` is any `atuin` binary without desktop capture. For example, it
 can be an `atuin` from the install script, from Homebrew, or from your own
-build of `main`.
+build without the `desktop-capture` feature.
 
 1. Run `atuin setup --only --no-desktop-capture` with the `atuin` that has
    capture. The command removes what setup wrote for capture, including the
@@ -109,7 +109,7 @@ executable, so keep the two binaries together. The command may print `default
 toolchain implicitly overridden` and `patch axoasset … was not used`, which are
 both harmless.
 
-To update, pull the branch and run the same `cargo install` again. The next
+To update, pull `main` and run the same `cargo install` again. The next
 `atuin` command replaces the daemon of the old build. On macOS, the new helper
 keeps the Accessibility permission.
 
@@ -232,7 +232,7 @@ Capture leaves these out:
 Everything stays in `~/.atuin/data/`, and Atuin sync never uploads it. The
 store uses at most 10% of the disk by default, and it deletes the oldest
 records past that limit. `max_disk_usage` in the
-[configuration](../../../docs/docs/configuration/config.md#desktop-capture)
+[configuration](configuration.md)
 changes the limit.
 
 What capture stored can leave your machine through an agent:
@@ -425,7 +425,7 @@ agents gets context whenever its plugin is installed and capture is on.
 
 The `[desktop_capture]` section of Atuin's config file holds the settings,
 which [the configuration
-reference](../../../docs/docs/configuration/config.md#desktop-capture)
+reference](configuration.md)
 describes one by one. Capture doesn't run when `apps` is empty, even if
 `enabled` is true.
 

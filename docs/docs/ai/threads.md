@@ -157,9 +157,7 @@ messages from your other machines. After that, Atuin can't catch up the
 session or switch its branch, so it forks instead.
 
 Vibe has had hooks since 3.1.1. Atuin doesn't use them to record the commands
-that Vibe runs, but its threads are captured all the same. Atuin uses a hook to
-add recent desktop activity to each prompt. Setup writes that hook to
-`hooks.toml` in Vibe's home.
+that Vibe runs, but its threads are captured all the same.
 
 ### Antigravity
 

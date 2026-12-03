@@ -175,7 +175,8 @@ stored.
 The steps fall into three groups. The first group is the work that has to land
 before the first release. The second group is testing in real use, which looks
 for bugs and gaps. The third group can follow the release. The early preview
-runs from the feature branch, as [the guide](guide.md) describes.
+runs from a build with the `desktop-capture` feature, as [the guide](guide.md)
+describes.
 
 ### Before the first release
 
