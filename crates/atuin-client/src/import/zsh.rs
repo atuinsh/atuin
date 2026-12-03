@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use eyre::{Result, eyre};
-use time::{Duration, OffsetDateTime};
+use jiff::{SignedDuration, Timestamp};
 
 use super::{Importer, Loader, get_histfile_path, unix_byte_lines};
 use crate::history::History;
@@ -25,34 +25,35 @@ impl Zsh {
 }
 
 fn default_histpath() -> Result<PathBuf> {
-    // oh-my-zsh sets HISTFILE=~/.zhistory
-    // zsh has no default value for this var, but uses ~/.zhistory.
-    // zsh-newuser-install propose as default .histfile https://github.com/zsh-users/zsh/blob/master/Functions/Newuser/zsh-newuser-install#L794
-    // we could maybe be smarter about this in the future :)
-    let home_dir = dirs::home_dir().ok_or_else(|| eyre!("could not find home directory"))?;
+    // oh-my-zsh sets HISTFILE=~/.zhistory.
+    // zsh has no default value for HISTFILE, and zsh-newuser-install proposes
+    // $ZDOTDIR/.histfile or ~/.histfile when ZDOTDIR is unset:
+    // https://github.com/zsh-users/zsh/blob/master/Functions/Newuser/zsh-newuser-install#L794
+    const CANDIDATES: [&str; 3] = [".zhistory", ".zsh_history", ".histfile"];
 
-    let mut candidates = [".zhistory", ".zsh_history", ".histfile"].iter();
-    loop {
-        match candidates.next() {
-            Some(candidate) => {
-                let histpath = home_dir.join(candidate);
-                if histpath.exists() {
-                    break Ok(histpath);
-                }
-            }
-            None => {
-                break Err(eyre!(
-                    "Could not find history file. Try setting and exporting $HISTFILE"
-                ));
+    let zdotdir = atuin_common::env::var_nonempty("ZDOTDIR").map(PathBuf::from);
+    let home_dir = atuin_common::dirs::try_home_dir().ok();
+
+    if zdotdir.is_none() && home_dir.is_none() {
+        return Err(eyre!("could not find home directory"));
+    }
+
+    for dir in zdotdir.into_iter().chain(home_dir) {
+        for candidate in CANDIDATES {
+            let histpath = dir.join(candidate);
+            if histpath.is_file() {
+                return Ok(histpath);
             }
         }
     }
+
+    Err(eyre!("Could not find history file. Try setting and exporting $HISTFILE"))
 }
 
 /// Represents a line of zsh history.
 struct Entry {
     pub command: String,
-    pub timestamp: Option<OffsetDateTime>,
+    pub timestamp: Option<Timestamp>,
     /// Nanoseconds
     pub duration: Option<i64>,
 }
@@ -74,8 +75,7 @@ impl Entry {
             };
         };
 
-        let time =
-            time.parse::<i64>().ok().and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok());
+        let time = time.parse::<i64>().ok().and_then(|t| Timestamp::from_second(t).ok());
 
         // use nanos, because why the hell not? we won't display them.
         // saturate rather than overflow on an implausible duration
@@ -127,11 +127,11 @@ impl Importer for Zsh {
             .iter()
             .enumerate()
             .find_map(|(i, entry)| entry.timestamp.map(|t| (i + 1, t)))
-            .unwrap_or_else(|| (entries.len(), OffsetDateTime::now_utc()));
+            .unwrap_or_else(|| (entries.len(), Timestamp::now()));
 
-        let timestamp_increment = Duration::milliseconds(1);
+        let timestamp_increment = SignedDuration::from_millis(1);
         let backfill =
-            u32::try_from(commands_until_timestamp).unwrap_or(u32::MAX) * timestamp_increment;
+            timestamp_increment * i32::try_from(commands_until_timestamp).unwrap_or(i32::MAX);
         // a timestamp near the start of the representable range would underflow
         let mut timestamp = first_timestamp.checked_sub(backfill).unwrap_or(first_timestamp);
 
@@ -177,6 +177,7 @@ fn unmetafy(line: &[u8]) -> Option<Cow<'_, str>> {
 
 #[cfg(test)]
 mod test {
+    use atuin_common::env::MockEnv;
     use itertools::assert_equal;
     use rstest::rstest;
 
@@ -218,7 +219,7 @@ mod test {
 
         assert_eq!(parsed.command, command);
         assert_eq!(parsed.duration, duration);
-        assert_eq!(parsed.timestamp.map(|t| t.unix_timestamp()), timestamp);
+        assert_eq!(parsed.timestamp.map(|t| t.as_second()), timestamp);
     }
 
     /// Lines that are not valid extended history must not panic. Anything that
@@ -243,10 +244,11 @@ mod test {
         let parsed = Entry::parse(line);
 
         assert_eq!(parsed.command, command);
-        assert_eq!(parsed.timestamp.map(OffsetDateTime::unix_timestamp), timestamp);
+        assert_eq!(parsed.timestamp.map(Timestamp::as_second), timestamp);
         assert_eq!(parsed.duration, duration);
     }
 
+    #[rstest]
     #[tokio::test]
     async fn test_parse_file() {
         let bytes = r": 1613322469:0;cargo install atuin
@@ -270,11 +272,12 @@ cargo update
         ]);
     }
 
+    #[rstest]
     #[tokio::test]
     async fn timestamp_near_range_start_does_not_panic_on_backfill() {
         // first timestamp is near the minimum representable instant, preceded by an
         // untimestamped command; backfilling before it must not underflow
-        let bytes = b"cargo install atuin\n: -377705116800:0;cargo update\n".to_vec();
+        let bytes = b"cargo install atuin\n: -377705023201:0;cargo update\n".to_vec();
 
         let mut zsh = Zsh { bytes };
         assert_eq!(zsh.entries().await.unwrap(), 2);
@@ -288,14 +291,15 @@ cargo update
         ]);
     }
 
+    #[rstest]
     #[tokio::test]
     async fn timestamp_near_range_end_does_not_panic_on_increment() {
-        // first timestamp is the maximum representable instant (253402300799 is the
-        // last second `OffsetDateTime` can represent, i.e. 9999-12-31 23:59:59 UTC).
+        // first timestamp is the maximum representable instant (253402207200 is the
+        // last second `Timestamp` can represent, i.e. 9999-12-31 23:59:59 UTC).
         // 1000 untimestamped commands walk the 1ms increment past .999 and off the
         // end of the representable range.
         let commands: Vec<String> = (0..1_000).map(|i| format!("cmd-{i}")).collect();
-        let bytes = format!(": 253402300799:0;first\n{}\n", commands.join("\n")).into_bytes();
+        let bytes = format!(": 253402207200:0;first\n{}\n", commands.join("\n")).into_bytes();
 
         let mut zsh = Zsh { bytes };
         assert_eq!(zsh.entries().await.unwrap(), commands.len() + 1);
@@ -313,12 +317,13 @@ cargo update
         // the first entry's timestamp must actually resolve; without this, every
         // entry would silently fall back to untimestamped and the overflow this
         // test targets would never be exercised
-        assert_eq!(loader.buf[0].timestamp.unix_timestamp(), 253_402_300_799);
+        assert_eq!(loader.buf[0].timestamp.as_second(), 253_402_207_200);
         // the increment saturates at the maximum representable instant rather than
         // wrapping or resetting to the epoch
-        assert_eq!(loader.buf.last().unwrap().timestamp.unix_timestamp(), 253_402_300_799);
+        assert_eq!(loader.buf.last().unwrap().timestamp.as_second(), 253_402_207_200);
     }
 
+    #[rstest]
     #[tokio::test]
     async fn test_parse_metafied() {
         let bytes =
@@ -331,5 +336,112 @@ cargo update
         zsh.load(&mut loader).await.unwrap();
 
         assert_equal(loader.buf.iter().map(|h| h.command.as_str()), ["echo 你好", "ls ~/音乐"]);
+    }
+
+    #[rstest]
+    #[case::zhistory(".zhistory")]
+    #[case::zsh_history(".zsh_history")]
+    #[case::histfile(".histfile")]
+    fn default_histpath_finds_candidates_in_zdotdir(#[case] filename: &str) {
+        let home = tempfile::tempdir().unwrap();
+        let zdotdir = tempfile::tempdir().unwrap();
+        let expected = zdotdir.path().join(filename);
+        std::fs::write(&expected, b"echo hello\n").unwrap();
+
+        let env = MockEnv::install();
+        env.set("HOME", home.path());
+        env.set("ZDOTDIR", zdotdir.path());
+
+        assert_eq!(default_histpath().unwrap(), expected);
+    }
+
+    #[rstest]
+    fn default_histpath_prefers_zdotdir_over_home() {
+        let home = tempfile::tempdir().unwrap();
+        let zdotdir = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".zhistory"), b"echo home\n").unwrap();
+        let expected = zdotdir.path().join(".zsh_history");
+        std::fs::write(&expected, b"echo zdotdir\n").unwrap();
+
+        let env = MockEnv::install();
+        env.set("HOME", home.path());
+        env.set("ZDOTDIR", zdotdir.path());
+
+        assert_eq!(default_histpath().unwrap(), expected);
+    }
+
+    #[rstest]
+    fn default_histpath_falls_back_to_home_when_zdotdir_has_no_history() {
+        let home = tempfile::tempdir().unwrap();
+        let zdotdir = tempfile::tempdir().unwrap();
+        let expected = home.path().join(".zsh_history");
+        std::fs::write(&expected, b"echo home\n").unwrap();
+
+        let env = MockEnv::install();
+        env.set("HOME", home.path());
+        env.set("ZDOTDIR", zdotdir.path());
+
+        assert_eq!(default_histpath().unwrap(), expected);
+    }
+
+    #[rstest]
+    fn default_histpath_ignores_empty_zdotdir() {
+        let home = tempfile::tempdir().unwrap();
+        let expected = home.path().join(".zhistory");
+        std::fs::write(&expected, b"echo home\n").unwrap();
+
+        let env = MockEnv::install();
+        env.set("HOME", home.path());
+        env.set("ZDOTDIR", "");
+
+        assert_eq!(default_histpath().unwrap(), expected);
+    }
+
+    #[rstest]
+    fn default_histpath_works_with_zdotdir_and_no_home() {
+        let zdotdir = tempfile::tempdir().unwrap();
+        let expected = zdotdir.path().join(".histfile");
+        std::fs::write(&expected, b"echo zdotdir\n").unwrap();
+
+        let env = MockEnv::install();
+        env.set("ZDOTDIR", zdotdir.path());
+
+        assert_eq!(default_histpath().unwrap(), expected);
+    }
+
+    #[rstest]
+    fn default_histpath_errors_when_no_directories_set() {
+        let _env = MockEnv::install();
+
+        assert!(default_histpath().is_err());
+    }
+
+    #[rstest]
+    fn default_histpath_errors_when_no_history_file_exists() {
+        let home = tempfile::tempdir().unwrap();
+        let zdotdir = tempfile::tempdir().unwrap();
+
+        let env = MockEnv::install();
+        env.set("HOME", home.path());
+        env.set("ZDOTDIR", zdotdir.path());
+
+        assert!(default_histpath().is_err());
+    }
+
+    #[rstest]
+    fn histfile_takes_precedence_over_zdotdir() {
+        let home = tempfile::tempdir().unwrap();
+        let zdotdir = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        std::fs::write(zdotdir.path().join(".zsh_history"), b"echo zdotdir\n").unwrap();
+        let expected = custom.path().join("custom_history");
+        std::fs::write(&expected, b"echo custom\n").unwrap();
+
+        let env = MockEnv::install();
+        env.set("HOME", home.path());
+        env.set("ZDOTDIR", zdotdir.path());
+        env.set("HISTFILE", &expected);
+
+        assert_eq!(get_histfile_path(default_histpath).unwrap(), expected);
     }
 }

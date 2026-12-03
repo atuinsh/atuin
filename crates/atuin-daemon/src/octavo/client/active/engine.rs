@@ -1,34 +1,34 @@
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use atuin_client::ai_session::{AiSessionStore, Loaded, Message};
-use atuin_client::history::HistoryId;
 use atuin_client::record::decode::map_parallel;
-use atuin_client::settings::Settings;
-use atuin_common::futures::{Backoff, Debounce};
+use atuin_common::futures::{Backoff, Debounce, Delays};
 use atuin_domain::record::{HostId, RecordId, RecordIdx, RecordSeriesKey, RecordTag};
 use atuin_octavo::hub::{HubCallError, HubClient, HubLogin};
 use atuin_octavo::pb;
 use atuin_octavo::queue::{
-    PendingHistoryUpload, PendingOutputUpload, PendingThreadMessageUpload, ThreadBackfill,
-    UploadQueue,
+    NotSent, PendingOpen, PendingThreadMessageUpload, QueueError, ThreadBackfill, UploadQueue,
 };
 use futures::StreamExt;
 use tokio::sync::Notify;
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tonic::Code;
 use uuid::Uuid;
 
-use super::{clear_off, forget_output, is_off, mark_off};
+use super::gate::{Cleared, CloseHalt, Closes, Opening, Revokes, Rows};
+use super::starts::{Goes, Sorted, Starts};
+use super::{clear_off, is_off, mark_off};
 use crate::daemon::DaemonHandle;
 use crate::events::DaemonEvent;
-use crate::output_capture::OutputStore;
+use crate::octavo::threads_on;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const BACKOFF: Backoff = Backoff::Exponential {
@@ -37,14 +37,13 @@ const BACKOFF: Backoff = Backoff::Exponential {
     factor: NonZeroU32::new(2).unwrap(),
 };
 
-/// How long a queued output, or a queued thread message, waits to reach Octavo before it's
+/// How long a queued thread message or a queued thread share waits to reach Octavo before it's
 /// dropped.
 ///
-/// An output waits while its entry is unfinished on this machine or missing from Octavo. The
-/// entry is then in flight on the direct path, which gives up after `network_timeout` (30s by
-/// default), or never coming: refused, stored under another login, or never uploaded. An output
-/// that cannot be read from local storage waits out the same hour. A thread message waits while
-/// its record isn't stored: capture queues it just before the push, which may fail.
+/// A thread message waits while its record isn't stored: capture queues it just before the push,
+/// which may fail. A thread share waits while its thread isn't stored, whose messages normally go
+/// ahead of it, so that thread's were refused or dropped, or the user deleted it; its next message
+/// queues the share afresh.
 const ORPHAN_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// How a woken pass waits for the wakes to stop. Capture stores a Claude Code reply as a row per
@@ -58,6 +57,14 @@ const DEBOUNCE: Debounce = Debounce {
 /// The most records one pass reads of a backfill: as many as one `InsertThreadMessages` takes.
 const BACKFILL_PAGE: u64 = pb::ThreadBatch::MAX_ITEMS.get() as u64;
 
+/// How long one pass can spend on thread messages or thread shares, each, so neither holds up the
+/// rest for long.
+pub(super) const PASS_BUDGET: Duration = Duration::from_secs(5);
+
+/// How long the engine waits before a pass that only searches on for a private thread: 2s walks a
+/// long list of threads steadily, 150 pages a minute, instead of as back-to-back calls.
+const SEARCH_PAUSE: Duration = Duration::from_secs(2);
+
 #[derive(Debug)]
 pub struct UploadEngine {
     task: JoinHandle<()>,
@@ -68,19 +75,20 @@ impl UploadEngine {
         queue: UploadQueue,
         hub: HubClient,
         handle: DaemonHandle,
-        outputs: Arc<OutputStore>,
         records: AiSessionStore,
         wake: Arc<Notify>,
+        starts: Starts,
     ) -> Self {
         let events = handle.subscribe();
         let inner = EngineInner {
             queue,
             hub,
             handle,
-            outputs,
             records,
             wake,
             logins: Notify::new(),
+            logins_heard: AtomicU64::new(0),
+            starts,
         };
 
         Self {
@@ -132,23 +140,113 @@ impl From<RetryLater> for Halt {
 }
 
 /// When the run loop starts its next pass.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum NextPass {
-    /// Once something wakes the engine, at a login, or at the poll interval.
+    /// Once something wakes the engine, at a login, at the poll interval, or once background work
+    /// is through a backoff.
     Waiting,
-    /// At once: a backfill has more to go.
+    /// After [`SEARCH_PAUSE`], or at a wake: a private thread is still searched for.
+    Soon,
+    /// At once: more backfill exists, or threads were left to look up.
     Now,
+}
+
+impl NextPass {
+    /// When the next pass goes after work that asked for `self`, then work that asked for `after`:
+    /// at once if either has more.
+    const fn and(self, after: Self) -> Self {
+        match (self, after) {
+            (Self::Waiting, Self::Waiting) => Self::Waiting,
+            (Self::Now, _) | (_, Self::Now) => Self::Now,
+            (Self::Soon, Self::Soon | Self::Waiting) | (Self::Waiting, Self::Soon) => Self::Soon,
+        }
+    }
+}
+
+/// The threads of a login that are queued to be opened and haven't been sent yet.
+#[derive(Debug)]
+struct HeldShares {
+    /// Those that the config files keep here, or that wait for a lookup.
+    held: HashSet<pb::HarnessSession>,
+    /// Threads that another host captured. Their shares are given up, because only that host can
+    /// read the config files that decide them.
+    elsewhere: HashSet<pb::HarnessSession>,
+    /// When the next pass goes: at once if a lookup was cut off.
+    next: NextPass,
+}
+
+/// What a pass that sent its live work hands on to background work.
+struct Sending {
+    login: HubLogin,
+    /// When the next pass goes for the live work: at once if it left threads to look up.
+    live: NextPass,
+}
+
+/// Whether background work goes in a pass: it does unless it's waiting out a [`BACKOFF`] of its
+/// own, after a failure that may pass. A login cuts that short, as a new session may let it
+/// through.
+#[derive(Debug, Default)]
+struct Background {
+    backing_off: Option<BackingOff>,
+}
+
+#[derive(Debug)]
+struct BackingOff {
+    until: Instant,
+    /// The delays of the failures after.
+    delays: Delays,
+    /// [`EngineInner::logins_heard`] as the work that failed went.
+    logins_heard: u64,
+}
+
+impl Background {
+    fn is_due(&self, now: Instant, logins_heard: u64) -> bool {
+        self.backing_off
+            .as_ref()
+            .is_none_or(|off| now >= off.until || off.logins_heard != logins_heard)
+    }
+
+    /// Waits out the backoff, or forever once it's over: a pass that sends no background work,
+    /// such as one with no login, leaves it in place.
+    async fn backed_off(&self) {
+        match &self.backing_off {
+            Some(off) if off.until > Instant::now() => tokio::time::sleep_until(off.until).await,
+            Some(_) | None => std::future::pending().await,
+        }
+    }
+
+    fn went(&mut self) {
+        self.backing_off = None;
+    }
+
+    /// Backs off after a failure of work that went at `now`, with `logins_heard` then. The
+    /// delays start over after a login.
+    fn failed(&mut self, now: Instant, logins_heard: u64) {
+        let mut delays = match self.backing_off.take() {
+            Some(off) if off.logins_heard == logins_heard => off.delays,
+            Some(_) | None => BACKOFF.delays(),
+        };
+        self.backing_off = Some(BackingOff {
+            until: now + delays.next_delay(),
+            delays,
+            logins_heard,
+        });
+    }
 }
 
 struct EngineInner {
     queue: UploadQueue,
     hub: HubClient,
     handle: DaemonHandle,
-    outputs: Arc<OutputStore>,
     /// Where queued thread messages are read from.
     records: AiSessionStore,
     wake: Arc<Notify>,
     /// Notified at each `atuin login`, which sends a pass that failed, or one waiting, at once.
     logins: Notify,
+    /// How many logins the engine has heard of, so background work backing off can tell one came.
+    logins_heard: AtomicU64,
+    /// Who threads are shared with, and which threads go up.
+    starts: Starts,
 }
 
 impl EngineInner {
@@ -164,38 +262,83 @@ impl EngineInner {
         }
 
         let mut woken = false;
+        let mut background = Background::default();
         loop {
             // Only a woken pass waits for quiet; a retry waits out its backoff instead.
             if woken {
                 DEBOUNCE.settle(|| self.wake.notified()).await;
             }
-            // Only a login cuts the backoff short, as a new session may let the failed pass
-            // through; what a wake brings waits for the next attempt. The pass after a login
-            // probes a paused queue, as one the poll starts does. Atomic only so this future
-            // stays `Send`: both closures run on this task.
-            let retry_woken = AtomicBool::new(woken);
-            let next = BACKOFF
-                .retry_forever_or_sooner(
-                    || async {
-                        self.send_pending(retry_woken.load(Ordering::Relaxed))
-                            .await
-                            .map_or(ControlFlow::Continue(()), ControlFlow::Break)
-                    },
-                    || async {
-                        self.logins.notified().await;
-                        retry_woken.store(false, Ordering::Relaxed);
-                    },
-                )
-                .await;
+            let next = match self.send_live(woken).await {
+                Some(sending) => {
+                    let next = self.send_background(&sending, &mut background).await;
+                    sending.live.and(next)
+                }
+                None => NextPass::Waiting,
+            };
 
             woken = match next {
                 NextPass::Now => false,
+                NextPass::Soon => tokio::select! {
+                    () = self.wake.notified() => true,
+                    () = self.logins.notified() => false,
+                    () = tokio::time::sleep(SEARCH_PAUSE) => false,
+                },
                 NextPass::Waiting => tokio::select! {
                     () = self.wake.notified() => true,
                     () = self.logins.notified() => false,
                     () = tokio::time::sleep(POLL_INTERVAL) => false,
+                    () = background.backed_off() => false,
                 },
             };
+        }
+    }
+
+    /// Sends the live work [`Self::send_pending`] sends, retrying with [`BACKOFF`] until it goes,
+    /// and returns what background work goes on with, if any.
+    async fn send_live(&self, woken: bool) -> Option<Sending> {
+        // Only a login cuts the backoff short, as a new session may let the failed pass through;
+        // what a wake brings waits for the next attempt. The pass after a login probes a paused
+        // queue, as one the poll starts does. Atomic only so this future stays `Send`: both
+        // closures run on this task.
+        let retry_woken = AtomicBool::new(woken);
+        BACKOFF
+            .retry_forever_or_sooner(
+                || async {
+                    self.send_pending(retry_woken.load(Ordering::Relaxed))
+                        .await
+                        .map_or(ControlFlow::Continue(()), ControlFlow::Break)
+                },
+                || async {
+                    self.logins.notified().await;
+                    retry_woken.store(false, Ordering::Relaxed);
+                },
+            )
+            .await
+    }
+
+    /// Sends `sending`'s background work unless it's waiting out a backoff, which a failure that
+    /// may pass starts. A wake doesn't cut that backoff short, so the next passes send their live
+    /// work while it lasts.
+    async fn send_background(&self, sending: &Sending, background: &mut Background) -> NextPass {
+        // Read before the work, so a login while it fails sends it again at once.
+        let logins = self.logins_heard.load(Ordering::Relaxed);
+        if !background.is_due(Instant::now(), logins) {
+            return NextPass::Waiting;
+        }
+
+        match self.backfill(&sending.login).await {
+            Ok(next) => {
+                background.went();
+                next
+            }
+            Err(Halt::Off) => {
+                background.went();
+                NextPass::Waiting
+            }
+            Err(Halt::RetryLater) => {
+                background.failed(Instant::now(), logins);
+                NextPass::Waiting
+            }
         }
     }
 
@@ -205,8 +348,11 @@ impl EngineInner {
         loop {
             match events.recv().await {
                 // The events a lag dropped may have held one.
-                Ok(DaemonEvent::LoggedIn) | Err(RecvError::Lagged(_)) => self.logins.notify_one(),
-                // `config enable octavo` clears the off mark before it writes the config.
+                Ok(DaemonEvent::LoggedIn) | Err(RecvError::Lagged(_)) => {
+                    self.logins_heard.fetch_add(1, Ordering::Relaxed);
+                    self.logins.notify_one();
+                }
+                // `atuin setup --hub` clears the off mark before it writes the config.
                 Ok(DaemonEvent::SettingsReloaded) => self.wake.notify_one(),
                 Ok(DaemonEvent::ShutdownRequested) => {}
                 Err(RecvError::Closed) => return,
@@ -214,27 +360,30 @@ impl EngineInner {
         }
     }
 
-    /// Sends the logged-in user's queued deletions, then, while Octavo is on here, their queued
-    /// uploads, outputs (while output uploads are on) and thread messages. What other users queued
+    /// Sends the logged-in user's queued thread messages and thread shares while Octavo is on
+    /// here, returning what [`Self::backfill`] goes on with, if it may. What other users queued
     /// waits for them to log in again.
     ///
     /// While the account is marked off, a woken pass sends none of the uploads, and any other is a
     /// probe: it goes on past the first upload Octavo answers only if the answer finds Octavo on.
-    async fn send_pending(&self, woken: bool) -> Result<NextPass, RetryLater> {
+    async fn send_pending(&self, woken: bool) -> Result<Option<Sending>, RetryLater> {
+        if !threads_on(self.starts.configs()).await {
+            return Ok(None);
+        }
+
         let settings = self.handle.settings().await.clone();
         let login = match self.hub.login(&settings).await {
             Ok(login) => login,
-            Err(HubCallError::NotLoggedIn) => return Ok(NextPass::Waiting),
+            Err(HubCallError::NotLoggedIn) => return Ok(None),
             Err(err) => {
                 tracing::warn!(?err, "failed to log in to octavo; retrying later");
                 return Err(RetryLater);
             }
         };
 
-        self.delete_pending(&login).await?;
-        if !settings.octavo.enabled {
-            return Ok(NextPass::Waiting);
-        }
+        // Before the bounds are fixed, so that only this host's backfill gets a bound and counts in
+        // setup's gauge.
+        self.drop_other_hosts_backfills(&login).await?;
         // Fixed even while the account is marked off: what capture lets by then goes up direct or
         // not at all, and a bound fixed once the mark clears would take it.
         self.fix_backfill_bounds(&login).await?;
@@ -242,139 +391,38 @@ impl EngineInner {
         // `POLL_INTERVAL` after the last wake: a stale mark lasts that long, for one refused round
         // trip a poll while the account is off.
         if woken && is_off(&self.queue, login.user_id()).await {
-            return Ok(NextPass::Waiting);
+            return Ok(None);
         }
 
-        match self.send_uploads(&login, &settings).await {
-            Ok(next) => Ok(next),
-            Err(Halt::Off) => Ok(NextPass::Waiting),
+        match self.send_live_uploads(&login).await {
+            Ok(live) => Ok(Some(Sending { login, live })),
+            Err(Halt::Off) => Ok(None),
             Err(Halt::RetryLater) => Err(RetryLater),
         }
     }
 
-    /// Sends `login`'s queued uploads, outputs (while output uploads are on) and thread messages,
-    /// then a page of their first backfill not done, up to the first [`Halt::Off`].
-    async fn send_uploads(&self, login: &HubLogin, settings: &Settings) -> Result<NextPass, Halt> {
-        let mut pending = self.queue.pending_history(login.user_id());
-        while let Some(page) = pending.next().await {
-            let page = page.into_iter().collect::<Result<Vec<_>, _>>().map_err(|err| {
-                tracing::warn!(?err, "failed to read the octavo upload queue; retrying later");
-                RetryLater
-            })?;
-            self.send_history_page(login, page).await?;
-        }
-
-        self.send_outputs(login, settings).await?;
-        self.send_threads(login).await
-    }
-
-    async fn send_history_page(
-        &self,
-        login: &HubLogin,
-        page: Vec<PendingHistoryUpload>,
-    ) -> Result<(), Halt> {
-        let user = login.user_id();
-        let records: HashMap<_, _> =
-            page.iter().map(|upload| (upload.history_id, upload.record_id)).collect();
-        let loaded = self.handle.history_db().load_active(records.keys().copied()).await;
-        let loaded = loaded.map_err(|err| {
-            tracing::warn!(?err, "failed to load queued history entries; retrying later");
-            RetryLater
-        })?;
-
-        let mut refused = Vec::new();
-        let mut entries = Vec::with_capacity(loaded.len());
-        for history in loaded {
-            let id = history.id;
-            let record_id = records.get(&id).copied().flatten();
-            match pb::History::with_record(history, record_id) {
-                Ok(entry) => entries.push(entry),
-                Err(err) => {
-                    tracing::warn!(
-                        ?err,
-                        %id,
-                        "octavo will never accept this history entry; dropping it"
-                    );
-                    refused.push(id);
-                }
-            }
-        }
-
-        let sent = upload(
-            entries,
-            "history entries",
-            |batch| login.upload_history(batch),
-            |entry, err| {
-                let id = history_id(entry);
-                tracing::warn!(
-                    ?err,
-                    ?id,
-                    "octavo will never accept this history entry; dropping it"
-                );
-                refused.extend(id);
-            },
-        )
-        .await;
-        let sent = match sent {
-            Ok(sent) => sent,
-            Err(UploadRetryLater { stored }) => {
-                if stored {
-                    clear_off(&self.queue, user).await;
-                }
-                return Err(Halt::RetryLater);
-            }
+    /// Sends `login`'s queued thread messages, then their queued thread shares, for up to
+    /// [`PASS_BUDGET`], all up to the first [`Halt::Off`], saying whether threads were left to
+    /// look up.
+    async fn send_live_uploads(&self, login: &HubLogin) -> Result<NextPass, Halt> {
+        let threads = self.send_threads(login).await?;
+        // Last, as a share waits for its thread's messages. One that may go later waits for the
+        // next pass rather than backing off: a wake can't cut a backoff short, so the thread
+        // messages it brings would wait it out too.
+        let shares = match self.send_thread_shares(login).await {
+            Ok(next) => next,
+            Err(Halt::Off) => return Err(Halt::Off),
+            Err(Halt::RetryLater) => NextPass::Waiting,
         };
-        match sent {
-            Uploaded::Stored => {
-                clear_off(&self.queue, user).await;
-            }
-            Uploaded::NoneStored | Uploaded::Nothing => {}
-            Uploaded::Off => {
-                tracing::debug!(
-                    "octavo is off for the account; leaving its history entries queued"
-                );
-                mark_off(&self.queue, user).await;
-                return Err(Halt::Off);
-            }
-        }
-
-        for id in refused {
-            forget_output(&self.queue, user, id).await;
-        }
-        self.queue.remove_history(user, records.into_keys()).await.map_err(|err| {
-            tracing::warn!(
-                ?err,
-                "failed to remove history entries from the octavo upload queue; retrying later"
-            );
-            RetryLater
-        })?;
-
-        if sent == Uploaded::NoneStored {
-            return self.halt_if_off(login).await;
-        }
-        Ok(())
+        Ok(threads.and(shares))
     }
 
-    async fn send_outputs(&self, login: &HubLogin, settings: &Settings) -> Result<(), Halt> {
-        if !settings.octavo.upload_output {
-            return Ok(());
-        }
-
-        let mut pending = self.queue.pending_outputs(login.user_id()).items();
-        while let Some(output) = pending.next().await {
-            let PendingOutputUpload { history_id } = output.map_err(|err| {
-                tracing::warn!(?err, "failed to read the octavo output queue; retrying later");
-                RetryLater
-            })?;
-            self.upload_output(login, history_id).await?;
-        }
-
-        Ok(())
-    }
-
-    /// Sends the queued thread messages of `login`'s user, then a page of their first backfill
-    /// not done.
+    /// Sends the queued thread messages of `login`'s user, as the config files say which go up.
+    /// Those of threads not looked up within [`PASS_BUDGET`] stay queued, for the next pass to go
+    /// at once.
     async fn send_threads(&self, login: &HubLogin) -> Result<NextPass, Halt> {
+        let until = Instant::now() + PASS_BUDGET;
+        let mut next = NextPass::Waiting;
         let mut pending = self.queue.pending_thread_messages(login.user_id());
         while let Some(page) = pending.next().await {
             let ids = page
@@ -385,16 +433,22 @@ impl EngineInner {
                     tracing::warn!(?err, "failed to read the octavo thread queue; retrying later");
                     RetryLater
                 })?;
-            self.send_thread_page(login, &ids).await?;
+            next = next.and(self.send_thread_page(login, &ids, until).await?);
         }
-
-        self.backfill(login).await
+        Ok(next)
     }
 
     /// Uploads the queued thread messages `ids`, and settles each: dequeued once uploaded or
-    /// refused, held while this build can't read its record, and expired while its record isn't
-    /// stored. Those to upload stay queued while Octavo refuses them as off for the account.
-    async fn send_thread_page(&self, login: &HubLogin, ids: &[RecordId]) -> Result<(), Halt> {
+    /// refused, or once the config files keep its thread here, held while this build can't read its
+    /// record, and expired while its record isn't stored. Those to upload stay queued while
+    /// Octavo refuses them as off for the account, as do those of threads not looked up by
+    /// `until`, for the next pass to go at once.
+    async fn send_thread_page(
+        &self,
+        login: &HubLogin,
+        ids: &[RecordId],
+        until: Instant,
+    ) -> Result<NextPass, Halt> {
         let user = login.user_id();
         let loaded = self.records.load(ids).await.map_err(|err| {
             tracing::warn!(?err, "failed to load queued thread messages; retrying later");
@@ -416,6 +470,21 @@ impl EngineInner {
                 Loaded::Missing => missing.push(id),
             }
         }
+        // Queued under another config, those that the config files keep here now stay here.
+        let Sorted {
+            going,
+            waiting: unsure,
+            overdue,
+        } = self.starts.uploads_stored(messages, until).await;
+        let next = if overdue {
+            NextPass::Now
+        } else {
+            NextPass::Waiting
+        };
+        // Those that must wait stay queued for the next pass.
+        let Cleared { ready, waiting } = self.clear(login, going).await?;
+        let waiting: HashSet<_> = waiting.into_iter().chain(unsure).collect();
+        settled.retain(|id| !waiting.contains(id));
 
         self.queue.hold_thread_messages(user, held).await.map_err(|err| {
             tracing::warn!(?err, "failed to hold unreadable thread messages; retrying later");
@@ -433,7 +502,7 @@ impl EngineInner {
             }
         }
 
-        let sent = upload_thread_messages(login, converted(messages).await).await?;
+        let sent = upload_thread_messages(&self.queue, login, converted(ready).await).await?;
         match sent {
             Uploaded::Stored => {
                 clear_off(&self.queue, user).await;
@@ -457,9 +526,158 @@ impl EngineInner {
         })?;
 
         if sent == Uploaded::NoneStored {
-            return self.halt_if_off(login).await;
+            self.halt_if_off(login).await?;
         }
-        Ok(())
+        Ok(next)
+    }
+
+    /// Sends `login`'s queued thread shares for up to [`PASS_BUDGET`], up to the first that fails
+    /// for a reason that may pass, as one the budget cuts short does. A share of a thread that
+    /// the config files keep here stays queued. A share of a thread that another host captured is
+    /// given up.
+    ///
+    /// A share cut short goes again, which Octavo takes as a repeat even if it stored the first.
+    /// Says whether threads were left to look up.
+    async fn send_thread_shares(&self, login: &HubLogin) -> Result<NextPass, Halt> {
+        // Before the budget starts, as each thread's config files may take a lookup of their own,
+        // with a budget of its own.
+        let shares = self.held_shares(login, Instant::now() + PASS_BUDGET).await?;
+        let opening = Opening::of(&self.queue, login).await?.without(&shares.elsewhere);
+        let narrowed = opening.look_again(self.starts.configs()).await?.narrow().await?;
+        // First, so no share opens to an organization one of its thread's directories keeps out.
+        let deadline = Instant::now() + PASS_BUDGET;
+        let sent = Closes::of(&self.queue, login).send(deadline).await?;
+        // Whether or not a private thread's closes went: a close that keeps failing must not keep
+        // its links open, and the hub takes a close of a thread with no share left.
+        let searching = Revokes::of(&self.queue, login).send(deadline).await?;
+        for open in narrowed.pending(sent, shares.held).await? {
+            if shares.elsewhere.contains(open.thread()) {
+                open.give_up().await?;
+                continue;
+            }
+            let sent = tokio::time::timeout_at(deadline, self.send_thread_share(login, open)).await;
+            sent.unwrap_or(Err(Halt::RetryLater))?;
+        }
+        let revokes = if searching {
+            NextPass::Soon
+        } else {
+            NextPass::Waiting
+        };
+        Ok(shares.next.and(revokes))
+    }
+
+    /// The threads of `login` that are queued to be opened, split into those whose shares wait
+    /// and those whose shares are given up.
+    ///
+    /// A thread waits when its config files keep it here, or when its lookup didn't finish by
+    /// `until`. In that case the next pass goes at once.
+    async fn held_shares(&self, login: &HubLogin, until: Instant) -> Result<HeldShares, Halt> {
+        let mut shares = HeldShares {
+            held: HashSet::new(),
+            elsewhere: HashSet::new(),
+            next: NextPass::Waiting,
+        };
+        for thread in self.queue.opening_threads(login.user_id()).await? {
+            match self.starts.shares(&thread, until).await {
+                Goes::Up => {}
+                Goes::Overdue => {
+                    shares.held.insert(thread);
+                    shares.next = NextPass::Now;
+                }
+                Goes::Here | Goes::Later => {
+                    shares.held.insert(thread);
+                }
+                Goes::CapturedElsewhere => {
+                    shares.elsewhere.insert(thread);
+                }
+            }
+        }
+        Ok(shares)
+    }
+
+    async fn send_thread_share(&self, login: &HubLogin, open: PendingOpen<'_>) -> Result<(), Halt> {
+        let sent = match open.send().await {
+            Ok(sent) => sent,
+            Err(refused) => return self.unshared(login, *refused).await,
+        };
+        clear_off(&self.queue, login.user_id()).await;
+        for org_slug in sent.skipped() {
+            self.warn_once_of_skipped_org(login, org_slug).await;
+        }
+        Ok(sent.settle().await?)
+    }
+
+    /// Settles an open Octavo didn't take as its answer says.
+    async fn unshared(
+        &self,
+        login: &HubLogin,
+        NotSent { pending, error }: NotSent<PendingOpen<'_>>,
+    ) -> Result<(), Halt> {
+        let user = login.user_id();
+        match error {
+            HubCallError::ThreadNotStored(_) => {
+                // Octavo refuses an account with it off before it looks for the thread, so this
+                // answer finds Octavo on, as a stored share does.
+                clear_off(&self.queue, user).await;
+                pending.expire(ORPHAN_AFTER).await?;
+                Ok(())
+            }
+            HubCallError::OctavoOff(_) => {
+                tracing::debug!("octavo is off for the account; leaving its thread shares queued");
+                mark_off(&self.queue, user).await;
+                Err(Halt::Off)
+            }
+            error if error.is_permanent() => {
+                let orgs = pending.orgs();
+                tracing::warn!(?error, ?orgs, "octavo refused to share a thread; dropping it");
+                Ok(pending.give_up().await?)
+            }
+            error => {
+                tracing::warn!(?error, "failed to share a thread on octavo; retrying later");
+                Err(Halt::RetryLater)
+            }
+        }
+    }
+
+    /// Splits `messages` into those that may go up now and the ids of those that must wait (see
+    /// [`gate`](super::gate)).
+    async fn clear(&self, login: &HubLogin, messages: Vec<Message>) -> Result<Cleared, Halt> {
+        let rows = Rows::new(&self.queue, login.user_id(), messages);
+        let closing = rows.record_dirs(self.starts.configs()).await?.narrow().await?;
+        let sent = Closes::of(&self.queue, login).send(Instant::now() + PASS_BUDGET).await?;
+        Ok(closing.clear(sent).await?)
+    }
+
+    async fn warn_once_of_skipped_org(&self, login: &HubLogin, org_slug: &str) {
+        let news = self.queue.note_skipped_org(login.user_id(), org_slug).await;
+        // Unable to tell, it warns: a repeat beats never saying so.
+        if news.unwrap_or_else(|err| {
+            tracing::warn!(?err, "failed to note a skipped organization");
+            true
+        }) {
+            tracing::warn!(
+                org = org_slug,
+                "a config file's orgs names an organization this account isn't a member of; not \
+                 sharing threads with it"
+            );
+        }
+    }
+
+    /// Drops the backfills of other hosts' series from `login`'s queue.
+    ///
+    /// Each machine uploads only the threads that it captured, because uploading another
+    /// machine's backfill would judge its threads by this machine's config files.
+    async fn drop_other_hosts_backfills(&self, login: &HubLogin) -> Result<(), RetryLater> {
+        self.queue
+            .drop_other_hosts_thread_backfills(login.user_id(), self.records.host_id())
+            .await
+            .map_err(|err| {
+                tracing::warn!(
+                    ?err,
+                    "failed to drop the octavo thread backfills of other hosts; retrying later"
+                );
+                RetryLater
+            })
     }
 
     /// Fixes the bound of each of `login`'s backfills that has none just past its series' tail.
@@ -479,15 +697,10 @@ impl EngineInner {
         for ThreadBackfill { host_id, .. } in
             backfills.into_iter().filter(|backfill| backfill.until_idx.is_none())
         {
-            let series = RecordSeriesKey::new(host_id, RecordTag::AiSession);
-            let tail = self.handle.store().last(&series).await.map_err(|err| {
-                tracing::warn!(?err, "failed to read a thread series' tail; retrying later");
-                RetryLater
-            })?;
             // A series gone since the backfill was asked for stays unfixed, and unwalked, until
             // it is back.
-            if let Some(tail) = tail {
-                tails.push((host_id, tail.idx));
+            if let Some(tail) = self.thread_tail(host_id).await? {
+                tails.push((host_id, tail));
             }
         }
 
@@ -514,6 +727,10 @@ impl EngineInner {
             let Some(until_idx) = until_idx.filter(|&until| next_idx < until) else {
                 continue;
             };
+            // Read before the page. Sync only appends past the tail, so a gap below a tail read
+            // first never fills. A tail read after the page could take in records sync stored in
+            // between.
+            let tail = self.thread_tail(host_id).await?;
             let series = RecordSeriesKey::new(host_id, RecordTag::AiSession);
             let read = self.records.page(&series, next_idx..until_idx, BACKFILL_PAGE);
             let page = read.await.map_err(|err| {
@@ -521,9 +738,12 @@ impl EngineInner {
                 RetryLater
             })?;
 
-            // Nothing is stored in what is left of it.
+            // Nothing is stored in what is left of it. Places past the tail wait for sync, which
+            // downloads a series in order. A gap below the tail is done.
             let Some(&(last, _, _)) = page.last() else {
-                self.advance_backfill(login, host_id, until_idx).await?;
+                if tail.is_some_and(|tail| tail >= until_idx) {
+                    self.advance_backfill(login, host_id, until_idx).await?;
+                }
                 continue;
             };
             let sent = self.send_backfill_page(login, page).await?;
@@ -549,8 +769,8 @@ impl EngineInner {
         Ok(NextPass::Waiting)
     }
 
-    /// Uploads `page` of a backfill, and queues its records this build can't read, held, for a
-    /// restarted daemon to upload.
+    /// Uploads `page` of a backfill but for the threads the config files keep here, and queues its
+    /// records this build can't read, held, for a restarted daemon to upload.
     async fn send_backfill_page(
         &self,
         login: &HubLogin,
@@ -566,8 +786,22 @@ impl EngineInner {
                 Loaded::Missing | Loaded::Skipped => {}
             }
         }
+        // Each page goes in a pass of its own, so those a lookup's deadline cuts off are queued
+        // like the rest that wait.
+        let Sorted {
+            going,
+            waiting: unsure,
+            ..
+        } = self.starts.uploads_stored(messages, Instant::now() + PASS_BUDGET).await;
+        // Those that must wait go to the queue, which looks at them again, so the backfill moves on.
+        let Cleared { ready, waiting } = match self.clear(login, going).await {
+            Ok(cleared) => cleared,
+            Err(Halt::Off) => return Ok(Uploaded::Off),
+            Err(Halt::RetryLater) => return Err(UploadRetryLater { stored: false }),
+        };
 
         let queued = async {
+            self.queue.push_thread_messages(user, waiting.into_iter().chain(unsure)).await?;
             self.queue.push_thread_messages(user, held.iter().copied()).await?;
             self.queue.hold_thread_messages(user, held).await
         };
@@ -576,7 +810,17 @@ impl EngineInner {
             UploadRetryLater { stored: false }
         })?;
 
-        upload_thread_messages(login, converted(messages).await).await
+        upload_thread_messages(&self.queue, login, converted(ready).await).await
+    }
+
+    /// The idx of the last record stored of `host`'s thread series, if it has one.
+    async fn thread_tail(&self, host: HostId) -> Result<Option<RecordIdx>, RetryLater> {
+        let series = RecordSeriesKey::new(host, RecordTag::AiSession);
+        let tail = self.handle.store().last(&series).await.map_err(|err| {
+            tracing::warn!(?err, "failed to read a thread series' tail; retrying later");
+            RetryLater
+        })?;
+        Ok(tail.map(|tail| tail.idx))
     }
 
     async fn advance_backfill(
@@ -592,132 +836,6 @@ impl EngineInner {
         })
     }
 
-    async fn delete_pending(&self, login: &HubLogin) -> Result<(), RetryLater> {
-        loop {
-            let ids = self.queue.pending_deletions(login.user_id()).await.map_err(|err| {
-                tracing::warn!(?err, "failed to read the octavo deletion queue; retrying later");
-                RetryLater
-            })?;
-            if ids.is_empty() {
-                return Ok(());
-            }
-
-            for id in ids {
-                self.delete(login, id).await?;
-            }
-        }
-    }
-
-    async fn delete(&self, login: &HubLogin, id: HistoryId) -> Result<(), RetryLater> {
-        match login.delete(id).await {
-            Ok(()) => {}
-            Err(err) if err.is_permanent() => {
-                tracing::warn!(
-                    ?err,
-                    %id,
-                    "octavo refused to delete this history entry; dropping the deletion"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    ?err,
-                    %id,
-                    "failed to delete a history entry from octavo; retrying later"
-                );
-                return Err(RetryLater);
-            }
-        }
-
-        self.queue.remove_deletion(login.user_id(), id).await.map_err(|err| {
-            tracing::warn!(
-                ?err,
-                %id,
-                "failed to remove a deletion from the octavo queue; retrying later"
-            );
-            RetryLater
-        })
-    }
-
-    async fn upload_output(&self, login: &HubLogin, id: HistoryId) -> Result<(), Halt> {
-        // Octavo can't have an entry `history end` hasn't stored here; its upload wakes the engine.
-        if !matches!(self.handle.history_db().load(id).await, Ok(Some(_))) {
-            return Ok(self.expire_output(login, id).await?);
-        }
-
-        let capture = match self.outputs.get(id).await {
-            Ok(capture) => capture,
-            Err(err) => {
-                tracing::warn!(?err, %id, "failed to read a queued output; skipping it");
-                return Ok(self.expire_output(login, id).await?);
-            }
-        };
-        // Deleted or collected locally, or not stored yet. A late output whose insert lands
-        // between `outputs.get` and `remove_output` is lost: two local statements wide, and only
-        // on the re-enable path.
-        let Some(capture) = capture else {
-            return Ok(self.dequeue_output(login, id).await?);
-        };
-
-        match login.upload_output(id, capture).await {
-            Ok(()) => {
-                clear_off(&self.queue, login.user_id()).await;
-            }
-            Err(HubCallError::HistoryNotStored(_)) => {
-                // Octavo refuses an account with it off before it looks for the entry, so this
-                // answer finds Octavo on, as a stored output does.
-                clear_off(&self.queue, login.user_id()).await;
-                tracing::debug!(%id, "octavo has not stored this output's entry yet");
-                return Ok(self.expire_output(login, id).await?);
-            }
-            Err(HubCallError::OctavoOff(_)) => {
-                tracing::debug!(%id, "octavo is off for the account; leaving this output queued");
-                mark_off(&self.queue, login.user_id()).await;
-                return Err(Halt::Off);
-            }
-            Err(err) if err.is_permanent() => {
-                tracing::warn!(?err, %id, "octavo will never accept this output; dropping it");
-                self.dequeue_output(login, id).await?;
-                return self.halt_if_off(login).await;
-            }
-            Err(err) => {
-                tracing::warn!(?err, %id, "failed to upload an output to octavo; retrying later");
-                return Err(Halt::RetryLater);
-            }
-        }
-
-        Ok(self.dequeue_output(login, id).await?)
-    }
-
-    /// Leaves the output of `id` queued to wait for its entry, unless it has waited
-    /// [`ORPHAN_AFTER`].
-    async fn expire_output(&self, login: &HubLogin, id: HistoryId) -> Result<(), RetryLater> {
-        match self.queue.expire_output(login.user_id(), id, ORPHAN_AFTER).await {
-            Ok(true) => {
-                tracing::warn!(
-                    %id,
-                    "dropping an output that waited an hour without reaching octavo"
-                );
-                Ok(())
-            }
-            Ok(false) => Ok(()),
-            Err(err) => {
-                tracing::warn!(?err, %id, "failed to expire a queued output; retrying later");
-                Err(RetryLater)
-            }
-        }
-    }
-
-    async fn dequeue_output(&self, login: &HubLogin, id: HistoryId) -> Result<(), RetryLater> {
-        self.queue.remove_output(login.user_id(), id).await.map_err(|err| {
-            tracing::warn!(
-                ?err,
-                %id,
-                "failed to remove an output from the octavo upload queue; retrying later"
-            );
-            RetryLater
-        })
-    }
-
     /// Ends the pass, as [`Halt::Off`], while `login`'s account is marked off: Octavo answered an
     /// upload without storing it, which doesn't say whether the account has Octavo again.
     async fn halt_if_off(&self, login: &HubLogin) -> Result<(), Halt> {
@@ -729,6 +847,22 @@ impl EngineInner {
 }
 
 /// `messages` as Octavo takes them, less those it never will, which are dropped with a warning.
+impl From<QueueError> for Halt {
+    fn from(err: QueueError) -> Self {
+        tracing::warn!(?err, "failed to read or write the octavo upload queue; retrying later");
+        Self::RetryLater
+    }
+}
+
+impl From<CloseHalt> for Halt {
+    fn from(halt: CloseHalt) -> Self {
+        match halt {
+            CloseHalt::Off => Self::Off,
+            CloseHalt::Queue(err) => err.into(),
+        }
+    }
+}
+
 pub(super) async fn converted(messages: Vec<Message>) -> Vec<pb::CapturedThreadMessage> {
     let converted = map_parallel(messages, |message| {
         let id = message.id;
@@ -770,9 +904,19 @@ pub(super) enum Uploaded {
 
 /// Uploads `messages`, dropping with a warning each one Octavo refuses.
 pub(super) async fn upload_thread_messages(
+    queue: &UploadQueue,
     login: &HubLogin,
     messages: Vec<pb::CapturedThreadMessage>,
 ) -> Result<Uploaded, UploadRetryLater> {
+    // Before they go, so a search for a private thread never ends between its move and the note
+    // of it.
+    let threads: HashSet<&pb::HarnessSession> =
+        messages.iter().filter_map(|message| message.thread.as_ref()).collect();
+    if let Err(err) = queue.mark_threads_moved(login.user_id(), threads).await {
+        tracing::warn!(?err, "failed to note which threads move on octavo; retrying later");
+        return Err(UploadRetryLater { stored: false });
+    }
+
     upload(
         messages,
         "thread messages",
@@ -887,13 +1031,106 @@ impl UploadFailure {
     }
 }
 
-fn history_id(entry: &pb::History) -> Option<HistoryId> {
-    let id = entry.id.as_ref()?;
-    Uuid::from_slice(&id.value).ok().map(HistoryId::new)
-}
-
 /// The id of the record `message` was converted from.
 fn record_id(message: &pb::CapturedThreadMessage) -> Option<Uuid> {
     let id = message.message.as_ref()?.id.as_ref()?;
     Uuid::from_slice(&id.value).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// Live work that left threads to look up has the next pass go at once, however the
+    /// background work after it went.
+    #[rstest]
+    #[case::neither_has_more(NextPass::Waiting, NextPass::Waiting, NextPass::Waiting)]
+    #[case::the_live_work_has_more(NextPass::Now, NextPass::Waiting, NextPass::Now)]
+    #[case::the_background_has_more(NextPass::Waiting, NextPass::Now, NextPass::Now)]
+    fn the_next_pass_goes_as_soon_as_any_work_asks(
+        #[case] live: NextPass,
+        #[case] background: NextPass,
+        #[case] expected: NextPass,
+    ) {
+        assert_eq!(live.and(background), expected);
+    }
+
+    /// The first delay of [`BACKOFF`], and the factor of each after, before jitter.
+    fn backoff() -> (Duration, u32) {
+        let Backoff::Exponential {
+            initial, factor, ..
+        } = BACKOFF
+        else {
+            unreachable!("BACKOFF is exponential");
+        };
+        (initial, factor.get())
+    }
+
+    /// `delay` less, then more, than its jitter.
+    fn around(delay: Duration) -> [Duration; 2] {
+        [delay * 8 / 10, delay * 12 / 10]
+    }
+
+    #[rstest]
+    fn background_backs_off_further_at_each_failure() {
+        let (initial, factor) = backoff();
+        let start = Instant::now();
+        let mut background = Background::default();
+        assert!(background.is_due(start, 0));
+
+        background.failed(start, 0);
+        let [early, late] = around(initial);
+        assert!(!background.is_due(start + early, 0));
+        assert!(background.is_due(start + late, 0));
+
+        let retried = start + late;
+        background.failed(retried, 0);
+        let [early, late] = around(initial * factor);
+        assert!(!background.is_due(retried + early, 0));
+        assert!(background.is_due(retried + late, 0));
+    }
+
+    #[rstest]
+    fn a_login_ends_the_backoff_and_starts_its_delays_over() {
+        let (initial, _) = backoff();
+        let start = Instant::now();
+        let mut background = Background::default();
+        background.failed(start, 0);
+        background.failed(start, 0);
+        assert!(background.is_due(start, 1));
+
+        background.failed(start, 1);
+        let [early, late] = around(initial);
+        assert!(!background.is_due(start + early, 1));
+        assert!(background.is_due(start + late, 1));
+    }
+
+    #[rstest]
+    fn going_ends_the_backoff_and_starts_its_delays_over() {
+        let (initial, _) = backoff();
+        let start = Instant::now();
+        let mut background = Background::default();
+        background.failed(start, 0);
+        background.failed(start, 0);
+        background.went();
+        assert!(background.is_due(start, 0));
+
+        background.failed(start, 0);
+        assert!(background.is_due(start + around(initial)[1], 0));
+    }
+
+    /// Once over, a backoff no pass took up must not end every wait after it, or a run loop with
+    /// no login spins.
+    #[tokio::test(start_paused = true)]
+    async fn a_backoff_ends_one_wait() {
+        let mut background = Background::default();
+        background.failed(Instant::now(), 0);
+
+        let first = tokio::time::timeout(POLL_INTERVAL, background.backed_off()).await;
+        assert!(first.is_ok(), "the backoff never ran out");
+        let second = tokio::time::timeout(POLL_INTERVAL, background.backed_off()).await;
+        assert!(second.is_err(), "the backoff ended a second wait");
+    }
 }

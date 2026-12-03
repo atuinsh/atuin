@@ -18,7 +18,7 @@ use clap::Parser;
 use eyre::{Context as _, Result};
 use tracing::instrument;
 
-use super::history::ListMode;
+use super::history::{JsonStyle, ListMode};
 
 mod engines;
 mod history_list;
@@ -26,8 +26,9 @@ mod inspector;
 mod interactive;
 pub mod keybindings;
 mod syntax;
+mod whats_new;
 
-use atuin_common::time::UtcOffsetSpec;
+use atuin_common::time::TimeZoneSpec;
 
 use crate::i18n::fl;
 
@@ -114,7 +115,7 @@ pub struct Cmd {
     // `Option<Option<T>>` field type), so let's keep supporting it to avoid breaking existing
     // scripts.
     #[arg(allow_hyphen_values = true, num_args = 0..=1)]
-    timezone: Option<UtcOffsetSpec>,
+    timezone: Option<TimeZoneSpec>,
 
     #[arg(
         long,
@@ -123,6 +124,17 @@ pub struct Cmd {
         long_help = fl!("arg-search-format", "long")
     )]
     format: Option<String>,
+
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = [
+            "interactive", "human", "cmd_only", "format", "print0", "delete", "delete_it_all"
+        ],
+        help = fl!("arg-history-style"),
+        long_help = fl!("arg-history-style", "long")
+    )]
+    style: Option<JsonStyle>,
 
     #[arg(long, help = fl!("arg-search-inline-height"))]
     inline_height: Option<u16>,
@@ -243,7 +255,7 @@ impl Cmd {
             // An empty `--author` / `--shell` list means no filtering on that field.
             let authors = OrFilter::from_list(self.author).unwrap_or_default();
             let shells = OrFilter::from_list(self.shell).unwrap_or_default();
-            let tz = self.timezone.unwrap_or(settings.timezone);
+            let tz = self.timezone.unwrap_or_else(|| settings.timezone.clone());
 
             let opt_filter = OptFilters {
                 exit: &self.exit,
@@ -259,15 +271,13 @@ impl Cmd {
                 include_duplicates: self.include_duplicates,
                 authors: authors.as_slice_filter(),
                 shells: shells.as_slice_filter(),
-                timezone: tz,
+                timezone: tz.clone(),
                 dialect: settings.dialect,
             };
 
-            let mut entries = run_non_interactive(&settings, opt_filter, &query, &db).await?;
-
-            if entries.is_empty() {
-                std::process::exit(1)
-            }
+            let mut entries =
+                run_non_interactive(&settings, opt_filter.clone(), &query, &db).await?;
+            let matched = !entries.is_empty();
 
             // if we aren't deleting, print it all
             if self.delete || self.delete_it_all {
@@ -282,19 +292,25 @@ impl Cmd {
                     super::history::delete_history_entries(&settings, &history_store, &db, entries)
                         .await?;
 
-                    entries = run_non_interactive(&settings, opt_filter, &query, &db).await?;
+                    entries =
+                        run_non_interactive(&settings, opt_filter.clone(), &query, &db).await?;
                 }
             } else {
                 let format = self.format.as_deref().unwrap_or(settings.history_format.as_str());
 
                 super::history::print_list(
                     &entries,
-                    ListMode::from_flags(self.human, self.cmd_only),
+                    ListMode::from_flags(self.human, self.cmd_only, self.style),
                     Some(format),
                     self.print0,
                     true,
-                    tz,
+                    &tz,
                 );
+            }
+
+            // Print before exiting so that `--style json` still writes `[]` when nothing matches.
+            if !matched {
+                std::process::exit(1)
             }
         }
         Ok(())
@@ -327,7 +343,7 @@ async fn run_non_interactive(
         ..filter_options
     };
 
-    let filter_mode = settings.default_filter_mode(context.git_root.is_some());
+    let filter_mode = settings.default_filter_mode(context.vcs_root.is_some());
 
     let results = db
         .search(

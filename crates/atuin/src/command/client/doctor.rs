@@ -3,7 +3,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use atuin_client::database::Sqlite;
-use atuin_client::settings::{DbLocation, Settings};
+use atuin_client::settings::{DbLocation, Settings, SyncMode};
 use atuin_common::path::{AbsPathBuf, PathExt};
 use atuin_common::shell::{Shell, shell_name};
 use atuin_common::string::NonEmptyOrExt as _;
@@ -246,6 +246,7 @@ impl SystemInfo {
 struct SyncInfo {
     pub auth_state: String,
     pub auto_sync: bool,
+    pub mode: SyncMode,
 
     pub last_sync: String,
 }
@@ -283,6 +284,7 @@ impl SyncInfo {
         Self {
             auth_state,
             auto_sync: settings.auto_sync,
+            mode: settings.sync.mode,
             last_sync: settings
                 .last_sync()
                 .await
@@ -329,10 +331,23 @@ impl SettingPaths {
     }
 }
 
+/// The Cargo features that this build of Atuin was compiled with, such as `ai` or `sync`.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+struct BuildFeatures(Vec<&'static str>);
+
+impl BuildFeatures {
+    /// The features in manifest order, without `default`.
+    fn enabled() -> Self {
+        Self(env!("ATUIN_FEATURES").split(',').filter(|name| !name.is_empty()).collect())
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct AtuinInfo {
     pub version: String,
     pub commit: String,
+    pub features: BuildFeatures,
 
     /// Whether the main Atuin sync server is in use
     /// I'm just calling it Atuin Cloud for lack of a better name atm
@@ -366,6 +381,7 @@ impl AtuinInfo {
         Self {
             version: crate::VERSION.to_string(),
             commit: crate::SHA.to_string(),
+            features: BuildFeatures::enabled(),
             sync,
             sqlite_version,
             setting_paths: SettingPaths::new(settings),
@@ -404,6 +420,7 @@ fn checks(info: &DoctorDump, settings: &Settings) {
     }
 
     info.atuin.setting_paths.verify();
+    super::config::warn_about_unknown_keys();
 
     if let Some(legacy) = atuin_common::dirs::shadowed_legacy_config() {
         let active = atuin_common::dirs::config_path("config.toml");
@@ -453,4 +470,21 @@ pub async fn run(settings: &Settings) -> Result<()> {
     println!("{dump}");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::BuildFeatures;
+
+    #[rstest]
+    #[case::plain_name("client", cfg!(feature = "client"))]
+    #[case::dashed_name("pty-proxy", cfg!(feature = "pty-proxy"))]
+    #[case::off_by_default("vendored-tls", cfg!(feature = "vendored-tls"))]
+    #[case::not_a_feature("default", false)]
+    #[case::optional_dependency("atuin-client", false)]
+    fn lists_a_feature_when_this_build_has_it(#[case] name: &str, #[case] expected: bool) {
+        assert_eq!(BuildFeatures::enabled().0.contains(&name), expected);
+    }
 }

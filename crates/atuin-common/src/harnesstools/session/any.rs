@@ -5,10 +5,14 @@ use enum_dispatch::enum_dispatch;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 
+use crate::harnesstools::antigravity::session::{
+    AntigravityListener, AntigravitySession, AntigravitySessions,
+};
 use crate::harnesstools::ccode::session::{CcodeListener, CcodeSession, CcodeSessions};
 use crate::harnesstools::codex::session::{CodexListener, CodexSession, CodexSessions};
 use crate::harnesstools::copilot::session::{CopilotListener, CopilotSession, CopilotSessions};
 use crate::harnesstools::grok::session::{GrokListener, GrokSession, GrokSessions};
+use crate::harnesstools::hermes::session::{HermesListener, HermesSession, HermesSessions};
 use crate::harnesstools::kiro::session::{KiroListener, KiroSession, KiroSessions};
 use crate::harnesstools::opencode::session::{OpencodeListener, OpencodeSession, OpencodeSessions};
 use crate::harnesstools::pi::session::{PiListener, PiSession, PiSessions};
@@ -16,6 +20,7 @@ use crate::harnesstools::session::{
     AnyMessage, CaptureError, Checkpoint, Listener, MessageError, Observable, RuntimeError,
     Session, SessionEvent, SessionId, Sessions, WatchError,
 };
+use crate::harnesstools::vibe::session::{VibeListener, VibeSession, VibeSessions};
 use crate::sync::BlockingPool;
 
 /// Runtime-polymorphic version of [`Observable`]: returns "Any" types instead of concrete
@@ -47,6 +52,9 @@ pub trait SessionsExt {
     fn existing(
         &self,
     ) -> Result<BoxStream<'static, Result<AnySession, RuntimeError>>, RuntimeError>;
+
+    /// Forwards to [`Sessions::last_active`].
+    fn last_active(&self) -> Option<SystemTime>;
 }
 
 impl<S> SessionsExt for S
@@ -64,6 +72,10 @@ where
     ) -> Result<BoxStream<'static, Result<AnySession, RuntimeError>>, RuntimeError> {
         Ok(Sessions::existing(self)?.map_ok(Into::into).boxed())
     }
+
+    fn last_active(&self) -> Option<SystemTime> {
+        Sessions::last_active(self)
+    }
 }
 
 #[enum_dispatch(SessionsExt)]
@@ -73,9 +85,12 @@ pub enum AnySessions {
     Codex(CodexSessions),
     Copilot(CopilotSessions),
     Grok(GrokSessions),
+    Hermes(HermesSessions),
+    Antigravity(AntigravitySessions),
     Kiro(KiroSessions),
     Opencode(OpencodeSessions),
     Pi(PiSessions),
+    Vibe(VibeSessions),
 }
 
 /// Runtime-polymorphic version of [`Listener`]: returns "Any" types instead of concrete
@@ -124,9 +139,12 @@ pub enum AnyListener {
     Codex(CodexListener),
     Copilot(CopilotListener),
     Grok(GrokListener),
+    Hermes(HermesListener),
+    Antigravity(AntigravityListener),
     Kiro(KiroListener),
     Opencode(OpencodeListener),
     Pi(PiListener),
+    Vibe(VibeListener),
 }
 
 /// Runtime-polymorphic version of [`Session`]: returns "Any" types instead of concrete
@@ -168,9 +186,12 @@ pub enum AnySession {
     Codex(CodexSession),
     Copilot(CopilotSession),
     Grok(GrokSession),
+    Hermes(HermesSession),
+    Antigravity(AntigravitySession),
     Kiro(KiroSession),
     Opencode(OpencodeSession),
     Pi(PiSession),
+    Vibe(VibeSession),
 }
 
 #[cfg(test)]

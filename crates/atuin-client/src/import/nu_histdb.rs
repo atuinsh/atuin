@@ -6,12 +6,12 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use atuin_common::db;
 use atuin_common::path::PathBufExt as _;
-use atuin_common::time::OffsetDateTimeExt;
+use atuin_common::time::TimestampExt;
 use atuin_domain::record::{CmdHost, CmdOrigin, CmdUser};
 use eyre::{Result, eyre};
+use jiff::Timestamp;
 use sqlx::Pool;
 use sqlx::sqlite::SqlitePool;
-use time::OffsetDateTime;
 
 use super::Importer;
 use crate::history::History;
@@ -36,8 +36,8 @@ impl From<HistDbEntry> for History {
         let ts_ns = (histdb_item.start_timestamp % 1000) * 1_000_000;
         // a corrupt row must not take down the whole import. the epoch sorts to the
         // bottom of history and is obviously not a real time
-        let timestamp = OffsetDateTime::from_timespec(i128::from(ts_secs), i128::from(ts_ns))
-            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        let timestamp = Timestamp::from_timespec(i128::from(ts_secs), i128::from(ts_ns))
+            .unwrap_or(Timestamp::UNIX_EPOCH);
 
         let imported = Self::import()
             .shell("nu")
@@ -46,7 +46,11 @@ impl From<HistDbEntry> for History {
             .command(String::from_utf8_lossy(&histdb_item.command_line).into_owned())
             .cwd(String::from_utf8_lossy(&histdb_item.cwd).into_owned())
             .exit(histdb_item.exit_status)
-            .duration(histdb_item.duration_ms)
+            .duration(if histdb_item.duration_ms < 0 {
+                histdb_item.duration_ms
+            } else {
+                histdb_item.duration_ms.saturating_mul(1_000_000)
+            })
             .session(format!("{:x}", histdb_item.session_id))
             .cmd_origin(CmdOrigin::new(
                 &CmdHost::from(String::from_utf8_lossy(&histdb_item.hostname).into_owned()),
@@ -146,6 +150,20 @@ mod test {
         }
     }
 
+    #[rstest]
+    #[case::zero(0, 0)]
+    #[case::milliseconds(100, 100_000_000)]
+    #[case::seconds(2000, 2_000_000_000)]
+    #[case::unknown(-1, -1)]
+    #[case::overflow(i64::MAX, i64::MAX)]
+    fn imported_duration_is_nanoseconds(#[case] milliseconds: i64, #[case] nanoseconds: i64) {
+        let mut row = entry(0, b"sleep 2".to_vec());
+        row.duration_ms = milliseconds;
+        let history: History = row.into();
+
+        assert_eq!(history.duration, nanoseconds);
+    }
+
     /// A corrupt row must degrade to something representable rather than
     /// panicking; the command is what matters and must always survive.
     #[rstest]
@@ -156,13 +174,13 @@ mod test {
         #[case] start_timestamp: i64,
         #[case] command_line: &[u8],
         #[case] seconds: i64,
-        #[case] nanoseconds: u32,
+        #[case] nanoseconds: i32,
         #[case] command: &str,
     ) {
         let h: History = entry(start_timestamp, command_line.to_vec()).into();
 
-        assert_eq!(h.timestamp.unix_timestamp(), seconds);
-        assert_eq!(h.timestamp.nanosecond(), nanoseconds);
+        assert_eq!(h.timestamp.as_second(), seconds);
+        assert_eq!(h.timestamp.subsec_nanosecond(), nanoseconds);
         assert_eq!(h.command, command);
     }
 }

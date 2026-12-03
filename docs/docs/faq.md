@@ -25,25 +25,15 @@ See [Keeping Secrets Out of Atuin](guide/excluding-commands.md) for more options
 
 ## How do I remove the default up arrow binding?
 
-Open your shell config file, find the line containing `atuin init`.
-
-Add `--disable-up-arrow`, e.g.:
+Run:
 
 ```shell
-eval "$(atuin init zsh --disable-up-arrow)"
+atuin setup --only --no-up-arrow
 ```
+
+Setup writes `bind_up_arrow = false` to your config, and new shells pick it up.
 
 See [key binding](configuration/key-binding.md) for more
-
-## How do I remove the default question mark binding for Atuin AI?
-
-Open your shell config file, find the line containing `atuin init`.
-
-Add `--disable-ai`, e.g.:
-
-```shell
-eval "$(atuin init zsh --disable-ai)"
-```
 
 ## How do I edit a command instead of running it immediately?
 
@@ -85,7 +75,7 @@ If you'd rather the code wasn't in the binary at all, build from source without
 the default features:
 
 ```shell
-cargo build --release --no-default-features --features client,daemon,clipboard
+cargo build --release --no-default-features --features client,daemon
 ```
 
 This compiles out the update checker, the sync commands, and AI.
@@ -93,10 +83,10 @@ This compiles out the update checker, the sync commands, and AI.
 ## I didn't set up sync, and now I have to reinstall my system!
 
 If you have a backup of your data directory (`~/.atuin/data`, or `~/.local/share/atuin` for older installs), you can import it by:
-1. disabling Atuin by commenting out the shell integration; for example, for bash it's `eval "$(atuin init bash)"`
+1. disabling Atuin with `atuin setup --only --no-shell-history`
 2. copying the backup to `~/.atuin/data`
-3. reenabling Atuin
-4. setting up sync!
+3. reenabling Atuin with `atuin setup --only --shell-history`
+4. setting up sync with `atuin setup --sync cloud`!
 
 ## Alternative projects
 

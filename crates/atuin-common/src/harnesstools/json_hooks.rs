@@ -9,8 +9,38 @@ use serde_json::{Map, Value, json};
 
 use super::InstallHookError;
 
-/// Hook lifecycle events atuin registers itself for.
+/// The tool events atuin records a shell command's start and end from, each under the matcher of
+/// the harness's shell tool.
 const HOOK_EVENT_TYPES: &[&str] = &["PreToolUse", "PostToolUse", "PostToolUseFailure"];
+
+/// The event a harness runs as a session starts, before its first message, which atuin hears to
+/// tell who the session's thread will be shared with before then.
+const SESSION_START: &str = "SessionStart";
+
+/// What atuin's `SessionStart` hook matches: each way a session starts (`startup`, `resume`,
+/// `clear`, `compact`), as a regex both Claude Code and Codex take. A matcher at all, rather than
+/// none, as Codex hashes the hooks it trusts with their matcher.
+const EVERY_START: &str = ".*";
+
+/// Whether atuin hears of a harness's sessions starting, as well as of its shell commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStarts {
+    Heard,
+    /// The harness has no `SessionStart` event in this shape, or atuin hasn't checked it has.
+    Unheard,
+}
+
+/// The events atuin hooks, each with the matcher its entry runs under.
+fn hooked_events(matcher: &str, starts: SessionStarts) -> Vec<(&'static str, &str)> {
+    let tools = HOOK_EVENT_TYPES.iter().map(|event| (*event, matcher));
+    let start = (starts == SessionStarts::Heard).then_some((SESSION_START, EVERY_START));
+    tools.chain(start).collect()
+}
+
+/// Every event an atuin hook can sit in, which taking atuin's hooks out looks through.
+fn every_event() -> impl Iterator<Item = &'static str> {
+    HOOK_EVENT_TYPES.iter().copied().chain([SESSION_START])
+}
 
 /// How a hook entry tells the harness to run atuin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,14 +55,17 @@ pub enum HookStyle {
 /// Merge atuin's command hooks into a Claude-Code-style JSON hook config at `config_path`, leaving
 /// the user's existing keys, values, and ordering intact.
 ///
-/// The hooks invoke the running executable by absolute path, since harnesses do not necessarily
-/// run them with the user's shell `PATH`.
+/// The hooks run atuin by absolute path, since harnesses do not necessarily run them with the
+/// user's shell `PATH`. The path is the one that [`launch_path`](crate::atuin_exe::launch_path)
+/// gives, which outlasts a package manager's upgrade.
 pub async fn install(
     config_path: &Path,
     matcher: &str,
     harness: &str,
+    starts: SessionStarts,
 ) -> Result<(), InstallHookError> {
-    install_in(config_path, matcher, harness, HookStyle::Shell, Value::Object(Map::new())).await
+    let skeleton = Value::Object(Map::new());
+    install_in(config_path, matcher, harness, starts, HookStyle::Shell, skeleton).await
 }
 
 /// [`install`], into `skeleton` when there is no config at `config_path` yet: what the harness
@@ -41,10 +74,11 @@ pub async fn install_in(
     config_path: &Path,
     matcher: &str,
     harness: &str,
+    starts: SessionStarts,
     style: HookStyle,
     skeleton: Value,
 ) -> Result<(), InstallHookError> {
-    let hook = hook_entry(&std::env::current_exe()?, harness, style)?;
+    let hook = hook_entry(crate::atuin_exe::launch_path().await?, harness, style)?;
 
     if let Some(parent) = config_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -64,7 +98,7 @@ pub async fn install_in(
         .as_object_mut()
         .ok_or(InstallHookError::Malformed("`hooks` is not an object"))?;
 
-    if !add_hook_entries(hooks, matcher, harness, &hook)? {
+    if !add_hook_entries(hooks, &hooked_events(matcher, starts), harness, &hook)? {
         return Err(InstallHookError::AlreadyInstalled);
     }
 
@@ -73,8 +107,8 @@ pub async fn install_in(
     Ok(())
 }
 
-/// Replace every event's atuin hooks with one `hook` entry, returning whether `hooks`
-/// changed.
+/// Replace the atuin hooks of each of `events` with one `hook` entry under the event's matcher,
+/// returning whether `hooks` changed.
 ///
 /// Atuin hooks are removed wherever they sit, so reinstalling after an upgrade or a moved binary
 /// never leaves a stale or duplicate hook behind. An entry already as it would be added stays
@@ -82,12 +116,12 @@ pub async fn install_in(
 /// it and leave them untrusted.
 fn add_hook_entries(
     hooks: &mut Map<String, Value>,
-    matcher: &str,
+    events: &[(&str, &str)],
     harness: &str,
     hook: &Value,
 ) -> Result<bool, InstallHookError> {
     let before = hooks.clone();
-    for event_type in HOOK_EVENT_TYPES {
+    for (event_type, matcher) in events {
         let entries = hooks
             .entry(*event_type)
             .or_insert_with(|| Value::Array(Vec::new()))
@@ -160,9 +194,122 @@ pub(super) fn hook_command(executable: &Path, harness: &str) -> Result<String, I
     Ok(command)
 }
 
-/// Whether `config_path` already registers `atuin hook <harness>` across every hook lifecycle
-/// stage, so an inherited hook from another harness can defer to it without losing events when
-/// the native hook has not been installed.
+/// Whether the JSON hook config at `config_path` runs `atuin hook <harness>` at any stage.
+pub async fn has(config_path: &Path, harness: &str) -> Result<bool, InstallHookError> {
+    let Some(root) = read(config_path).await? else {
+        return Ok(false);
+    };
+    let Some(hooks) = root.get("hooks").and_then(Value::as_object) else {
+        return Ok(false);
+    };
+    let ours = this_atuins(harness);
+    let runs_atuin = |entry: &Value| {
+        let hooks = entry.get("hooks").and_then(Value::as_array);
+        hooks.is_some_and(|hooks| hooks.iter().any(|hook| is_atuins(hook, harness, &ours)))
+    };
+    Ok(every_event().any(|stage| {
+        let entries = hooks.get(stage).and_then(Value::as_array);
+        entries.is_some_and(|entries| entries.iter().any(runs_atuin))
+    }))
+}
+
+/// Take every hook running `atuin hook <harness>` out of the JSON hook config at `config_path`,
+/// with the entries and stages that leaves empty, keeping the rest of it as it is. `false` when
+/// there were none.
+pub async fn uninstall(config_path: &Path, harness: &str) -> Result<bool, InstallHookError> {
+    let Some(mut root) = read(config_path).await? else {
+        return Ok(false);
+    };
+    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return Ok(false);
+    };
+    if !remove_hook_entries(hooks, harness) {
+        return Ok(false);
+    }
+    tokio::fs::write(config_path, serde_json::to_string_pretty(&root)?).await?;
+    Ok(true)
+}
+
+/// [`uninstall`] for a config atuin made from `skeleton`, which goes once only that's left of it.
+/// What another tool merged into it keeps it, and stays.
+pub async fn uninstall_own(
+    config_path: &Path,
+    harness: &str,
+    skeleton: &Value,
+) -> Result<bool, InstallHookError> {
+    if !uninstall(config_path, harness).await? {
+        return Ok(false);
+    }
+    let Some(mut left) = read(config_path).await? else {
+        return Ok(true);
+    };
+    if let Some(root) = left.as_object_mut()
+        && root.get("hooks").and_then(Value::as_object).is_some_and(Map::is_empty)
+    {
+        root.remove("hooks");
+    }
+    if left == *skeleton {
+        super::remove_own_file(config_path).await?;
+    }
+    Ok(true)
+}
+
+/// The JSON at `path`, `None` when there's no file.
+async fn read(path: &Path) -> Result<Option<Value>, InstallHookError> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(content) => Ok(Some(serde_json::from_str(&content)?)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Take atuin's hooks out of each stage of `hooks`, then the entries and stages that leaves
+/// empty, returning whether that changed it.
+fn remove_hook_entries(hooks: &mut Map<String, Value>, harness: &str) -> bool {
+    let before = hooks.clone();
+    let ours = this_atuins(harness);
+    for stage in every_event() {
+        let Some(entries) = hooks.get_mut(stage).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let had_some = !entries.is_empty();
+        for entry in entries.iter_mut() {
+            if let Some(entry_hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+                entry_hooks.retain(|hook| !is_atuins(hook, harness, &ours));
+            }
+        }
+        entries.retain(|entry| {
+            entry.get("hooks").and_then(Value::as_array).is_none_or(|hooks| !hooks.is_empty())
+        });
+        if had_some && entries.is_empty() {
+            hooks.remove(stage);
+        }
+    }
+    *hooks != before
+}
+
+/// The hook entries this atuin writes for `harness`, in each style.
+///
+/// Install writes [`crate::atuin_exe::launch_path`], which is either the running executable or an
+/// `atuin` on `PATH`. [`is_atuins`] already matches an executable named `atuin`, so the running
+/// executable is the only one to list. Using it also saves `launch_path`'s probes.
+fn this_atuins(harness: &str) -> Vec<Value> {
+    let Ok(exe) = crate::os::process::current_exe() else {
+        return Vec::new();
+    };
+    let styles = [HookStyle::Shell, HookStyle::Exec];
+    styles.into_iter().filter_map(|style| hook_entry(&exe, harness, style).ok()).collect()
+}
+
+/// Whether `hook` runs `atuin hook <harness>`: an executable named atuin, or this one, whatever
+/// it's called, as one of `ours`.
+fn is_atuins(hook: &Value, harness: &str, ours: &[Value]) -> bool {
+    hook_invokes_atuin(hook, harness) || ours.contains(hook)
+}
+
+/// Whether `config_path` already registers `atuin hook <harness>` across every tool event, so an
+/// inherited hook from another harness can defer to it without losing commands when the native
+/// hook has not been installed.
 #[must_use]
 pub fn has_installed(config_path: &Path, harness: &str) -> bool {
     let Ok(content) = std::fs::read_to_string(config_path) else {
@@ -237,6 +384,99 @@ mod tests {
 
     use super::*;
 
+    /// A config atuin made goes with its hooks, unless something else was put in it, which stays.
+    #[rstest]
+    #[case::alone(json!({}), None)]
+    #[case::beside_theirs(
+        json!({"hooks": {"preToolUse": [{"matcher": "x", "hooks": [{"type": "command", "command": "printf keep-me"}]}]}}),
+        Some(json!({"version": 1, "hooks": {"preToolUse": [{"matcher": "x", "hooks": [{"type": "command", "command": "printf keep-me"}]}]}})),
+    )]
+    #[case::beside_a_setting(
+        json!({"disableAllHooks": false}),
+        Some(json!({"version": 1, "disableAllHooks": false, "hooks": {}})),
+    )]
+    #[tokio::test]
+    async fn own_config_goes_only_with_nothing_else_in_it(
+        #[case] theirs: Value,
+        #[case] left: Option<Value>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("atuin.json");
+        let skeleton = json!({"version": 1});
+        let mut config = skeleton.clone();
+        config.as_object_mut().unwrap().extend(theirs.as_object().unwrap().clone());
+        std::fs::write(&path, config.to_string()).unwrap();
+        install_in(
+            &path,
+            "^Bash$",
+            "copilot",
+            SessionStarts::Unheard,
+            HookStyle::Exec,
+            skeleton.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert!(uninstall_own(&path, "copilot", &skeleton).await.unwrap());
+        let read = std::fs::read_to_string(&path).ok();
+        assert_eq!(read.map(|read| serde_json::from_str::<Value>(&read).unwrap()), left);
+        assert!(!uninstall_own(&path, "copilot", &skeleton).await.unwrap());
+    }
+
+    /// Taken out, atuin's hooks leave the user's behind, and drop the stages they were alone in.
+    #[rstest]
+    #[tokio::test]
+    async fn uninstall_leaves_the_users_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let atuin = json!({"type": "command", "command": "/opt/atuin/bin/atuin hook claude-code"});
+        let theirs = json!({"type": "command", "command": "printf keep-me"});
+        let config = json!({
+            "model": "opus",
+            "hooks": {
+                "PreToolUse": [{"matcher": "Bash", "hooks": [atuin, theirs]}],
+                "PostToolUse": [{"matcher": "^Bash$", "hooks": [atuin]}],
+            },
+        });
+        std::fs::write(&path, config.to_string()).unwrap();
+
+        assert!(has(&path, "claude-code").await.unwrap());
+        assert!(!has(&path, "codex").await.unwrap());
+        assert!(uninstall(&path, "claude-code").await.unwrap());
+
+        let left: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let theirs_alone = json!([{"matcher": "Bash", "hooks": [theirs]}]);
+        assert_eq!(left, json!({"model": "opus", "hooks": {"PreToolUse": theirs_alone}}));
+        assert!(!has(&path, "claude-code").await.unwrap());
+        assert!(!uninstall(&path, "claude-code").await.unwrap());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn no_config_has_no_hooks_to_take_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert!(!has(&path, "claude-code").await.unwrap());
+        assert!(!uninstall(&path, "claude-code").await.unwrap());
+    }
+
+    /// What this atuin installs is found and taken out, whatever its executable is called.
+    #[rstest]
+    #[tokio::test]
+    async fn the_hooks_this_atuin_installs_come_out(
+        #[values(HookStyle::Shell, HookStyle::Exec)] style: HookStyle,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hooks.json");
+        install_in(&path, "^Bash$", "grok", SessionStarts::Unheard, style, json!({}))
+            .await
+            .unwrap();
+
+        assert!(has(&path, "grok").await.unwrap());
+        assert!(uninstall(&path, "grok").await.unwrap());
+        assert!(!has(&path, "grok").await.unwrap());
+    }
+
     #[rstest]
     fn add_hook_entries_replaces_legacy_commands_without_duplicates() {
         let command = "/opt/atuin/bin/atuin hook claude-code";
@@ -258,8 +498,24 @@ mod tests {
         });
         let hooks_map = hooks.as_object_mut().unwrap();
 
-        assert!(add_hook_entries(hooks_map, "^Bash$", "claude-code", &hook).unwrap());
-        assert!(!add_hook_entries(hooks_map, "^Bash$", "claude-code", &hook).unwrap());
+        assert!(
+            add_hook_entries(
+                hooks_map,
+                &hooked_events("^Bash$", SessionStarts::Unheard),
+                "claude-code",
+                &hook
+            )
+            .unwrap()
+        );
+        assert!(
+            !add_hook_entries(
+                hooks_map,
+                &hooked_events("^Bash$", SessionStarts::Unheard),
+                "claude-code",
+                &hook
+            )
+            .unwrap()
+        );
 
         let installed = json!({
             "matcher": "^Bash$",
@@ -281,6 +537,29 @@ mod tests {
         );
     }
 
+    /// A harness that hears sessions start gets atuin's hook for each way one starts, beside its
+    /// tool hooks, and loses it with them.
+    #[rstest]
+    #[tokio::test]
+    async fn session_starts_are_hooked_where_heard_and_taken_out_with_the_rest() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("settings.json");
+        let hook = json!({"type": "command", "command": "/opt/atuin/bin/atuin hook claude-code"});
+        let mut hooks = Map::new();
+        let events = hooked_events("^Bash$", SessionStarts::Heard);
+        assert!(add_hook_entries(&mut hooks, &events, "claude-code", &hook).unwrap());
+
+        let start = json!({"matcher": ".*", "hooks": [hook]});
+        assert_eq!(hooks.get("SessionStart"), Some(&json!([start])));
+
+        tokio::fs::write(&path, json!({"hooks": hooks}).to_string()).await.unwrap();
+        assert!(has(&path, "claude-code").await.unwrap());
+        assert!(uninstall(&path, "claude-code").await.unwrap());
+        let left: Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&path).await.unwrap()).unwrap();
+        assert_eq!(left, json!({"hooks": {}}));
+    }
+
     /// Installed again, atuin's entry stays where it is, ahead of the user's added since.
     #[rstest]
     fn add_hook_entries_keeps_an_installed_entry_in_place() {
@@ -299,7 +578,13 @@ mod tests {
         });
 
         assert!(
-            add_hook_entries(hooks.as_object_mut().unwrap(), "^Bash$", "codex", &hook).unwrap()
+            add_hook_entries(
+                hooks.as_object_mut().unwrap(),
+                &hooked_events("^Bash$", SessionStarts::Unheard),
+                "codex",
+                &hook
+            )
+            .unwrap()
         );
         assert_eq!(
             hooks,
@@ -324,8 +609,24 @@ mod tests {
         let mut hooks = json!({"PreToolUse": [stale]});
         let hooks_map = hooks.as_object_mut().unwrap();
 
-        assert!(add_hook_entries(hooks_map, "^Bash$", "copilot", &hook).unwrap());
-        assert!(!add_hook_entries(hooks_map, "^Bash$", "copilot", &hook).unwrap());
+        assert!(
+            add_hook_entries(
+                hooks_map,
+                &hooked_events("^Bash$", SessionStarts::Unheard),
+                "copilot",
+                &hook
+            )
+            .unwrap()
+        );
+        assert!(
+            !add_hook_entries(
+                hooks_map,
+                &hooked_events("^Bash$", SessionStarts::Unheard),
+                "copilot",
+                &hook
+            )
+            .unwrap()
+        );
 
         assert_eq!(hooks["PreToolUse"], json!([installed]));
     }

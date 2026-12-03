@@ -28,6 +28,6 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/docs-setup
-      - uses: ./.github/actions/docs-deploy-main
-      - uses: ./.github/actions/docs-root-files
+      - uses: $/.github/actions/docs-setup
+      - uses: $/.github/actions/docs-deploy-main
+      - uses: $/.github/actions/docs-root-files

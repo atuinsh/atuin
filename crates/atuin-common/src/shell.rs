@@ -1,4 +1,4 @@
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "os", test)))]
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -142,6 +142,20 @@ impl Shell {
     pub fn is_posixish(&self) -> bool {
         matches!(self, Self::Bash | Self::Fish | Self::Zsh)
     }
+
+    /// The value of `ATUIN_SHELL` that this shell's hooks use, if Atuin has hooks for this shell.
+    #[must_use]
+    pub const fn hook_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Bash => Some("bash"),
+            Self::Fish => Some("fish"),
+            Self::Zsh => Some("zsh"),
+            Self::Xonsh => Some("xonsh"),
+            Self::Nu => Some("nu"),
+            Self::Powershell => Some("powershell"),
+            Self::Sh | Self::Unknown => None,
+        }
+    }
 }
 
 #[must_use]
@@ -169,7 +183,7 @@ pub fn shell_name(parent: Option<&Process>) -> String {
 ///
 /// `parse` is fed the full output of the command and should return just the portion that
 /// represents the path to the shell.
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "os", test)))]
 fn shell_from_command<F>(
     command: &OsStr,
     args: &[&OsStr],
@@ -213,7 +227,7 @@ where
 }
 
 /// Extract the shell from the output of `dscl localhost -read <user> shell`.
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "os", test)))]
 fn parse_dscl(output: &[u8]) -> Option<&[u8]> {
     // Extract the second field.
     output
@@ -225,7 +239,7 @@ fn parse_dscl(output: &[u8]) -> Option<&[u8]> {
 }
 
 /// Extract the login shell from the output of `getent passwd <uid>`.
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "os", test)))]
 fn parse_getent(output: &[u8]) -> Option<&[u8]> {
     // Extract the 7th colon-separated field.
     output
@@ -327,5 +341,22 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ShellLookupError::RunCommand { .. }), "{err:?}");
         assert!(err.to_string().contains("\"atuin-definitely-not-a-real-command arg\""), "{err}");
+    }
+
+    #[rstest]
+    #[case::bash(Shell::Bash, Some("bash"))]
+    #[case::fish(Shell::Fish, Some("fish"))]
+    #[case::zsh(Shell::Zsh, Some("zsh"))]
+    #[case::xonsh(Shell::Xonsh, Some("xonsh"))]
+    #[case::nu(Shell::Nu, Some("nu"))]
+    #[case::powershell(Shell::Powershell, Some("powershell"))]
+    #[case::sh(Shell::Sh, None)]
+    #[case::unknown(Shell::Unknown, None)]
+    fn hook_name(#[case] shell: Shell, #[case] expected: Option<&str>) {
+        assert_eq!(shell.hook_name(), expected);
+        if let Some(name) = expected {
+            assert_eq!(shell.to_string(), name);
+            assert_eq!(Shell::from_string(name), shell);
+        }
     }
 }

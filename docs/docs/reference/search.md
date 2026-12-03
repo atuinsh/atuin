@@ -21,8 +21,19 @@ appended with a wildcard).
 | `--delete-it-all`    | Delete all shell history                                                      |
 | `--reverse`          | Reverse order of search results, oldest first                                 |
 | `--format`/`-f`      | Available variables: {command}, {directory}, {duration}, {user}, {host}, {time}, {exit} and {relativetime}. Example: --format "{time} - [{duration}] - {directory}$\t{command}" |
+| `--style`            | Print each match as JSON: `json` for one array, `ndjson` for one per line. See [history list](list.md#json) for the fields |
 | `--inline-height`    | Set the maximum number of lines Atuin's interface should take up              |
 | `--help`/`-h`        | Print help                                                                    |
+
+## Dates for `--before` and `--after`
+
+Both accept absolute dates (`2021-04-01`, `2021-04-01T15:00:00`) and relative
+ones (`yesterday 3pm`, `2 hours ago`).
+
+Slash-separated dates are read **day first**, so `01/04/2021` means 1 April
+2021, not 4 January. This isn't configurable: the
+[`dialect`](../configuration/config.md#dialect) setting applies to the
+[`stats`](stats.md) command only. Prefer the unambiguous `YYYY-MM-DD` form.
 
 ## `atuin search -i`
 
@@ -53,7 +64,7 @@ atuin search --exit 1 --exit 2
 atuin search --exclude-exit 0 --exclude-exit 130
 
 # Search for all commands, that failed, from the current dir, and were ran before April 1st 2021
-atuin search --exclude-exit 0 --before 01/04/2021 --cwd .
+atuin search --exclude-exit 0 --before 2021-04-01 --cwd .
 
 # Search for all commands, beginning with cargo, that exited successfully, and were ran after yesterday at 3pm
 atuin search --exit 0 --after "yesterday 3pm" cargo

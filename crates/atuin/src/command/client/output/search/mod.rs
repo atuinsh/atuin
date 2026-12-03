@@ -10,11 +10,12 @@ use atuin_client::database::Sqlite;
 use atuin_client::settings::Settings;
 use atuin_client::theme::Theme;
 use atuin_common::env;
+use atuin_common::json::JsonFraming;
 use atuin_daemon::client::SearchClient;
 use clap::{Parser, ValueEnum};
 use futures_util::{StreamExt, TryStreamExt};
+use jiff::Timestamp;
 use thiserror::Error;
-use time::OffsetDateTime;
 use tracing::debug;
 
 mod writers;
@@ -134,11 +135,11 @@ fn writer_for(style: Style) -> Writer {
         }
         Style::Json => {
             colored::control::set_override(false);
-            Writer::Json(JsonWriter { array: true })
+            Writer::Json(JsonWriter(JsonFraming::Array))
         }
         Style::Ndjson => {
             colored::control::set_override(false);
-            Writer::Json(JsonWriter { array: false })
+            Writer::Json(JsonWriter(JsonFraming::Lines))
         }
     }
 }
@@ -184,7 +185,7 @@ impl Cmd {
 
         let writer = writer_for(self.style);
         let ctx = RenderCtx {
-            now: OffsetDateTime::now_utc(),
+            now: Timestamp::now(),
             width: crossterm::terminal::size().map_or(80, |(cols, _)| cols as usize),
             theme,
         };

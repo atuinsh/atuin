@@ -4,18 +4,19 @@ A thread is an AI coding agent's session as Atuin captured it. To turn capture
 on, run:
 
 ```shell
-atuin threads enable
+atuin setup --only --threads --daemon
 ```
 
-That's short for `atuin config enable threads`. It sets `capture = true` under `[threads]`, turns on the daemon if it
-isn't already, and offers to import the sessions your agents already have.
-`atuin resume` offers the same each time it runs while capture is off, and
-`atuin config disable threads` turns it off again.
+That sets `enabled = true` under `[threads]`, and turns on the daemon that
+capture needs if it isn't on already. `atuin setup` without `--only` offers
+the same, and then offers to import the sessions your agents already have.
+`atuin resume` offers to turn capture on each time it runs while capture is
+off, and `atuin setup --only --no-threads` turns it off again.
 
-With `capture = true` under `[threads]`, the Atuin daemon records the
+With `enabled = true` under `[threads]`, the Atuin daemon records the
 sessions of your AI coding agents (Claude Code, Codex, Copilot, Grok Build,
-Kiro, opencode, Pi and Amp) as threads into the encrypted record store, and
-syncs them like your history.
+Hermes Agent, Kiro, Mistral Vibe, opencode, Pi, Amp and Antigravity) as threads into the encrypted record
+store, and syncs them like your history.
 `atuin threads` lists, shows, searches and follows them.
 
 The daemon keeps a local search index of these threads beside the record
@@ -39,9 +40,12 @@ Amp keeps its threads on its servers, not on disk, so a plugin hands them to
 Atuin instead:
 
 ```shell
-atuin hook install amp
+atuin setup --only --agent-history
 ```
 
+That installs the hooks of every agent that setup finds, Amp's among them. For
+Amp, it writes Atuin's plugin to `~/.config/amp/plugins/atuin.ts`, or to
+`$XDG_CONFIG_HOME/amp/plugins/atuin.ts` if you have set `XDG_CONFIG_HOME`.
 Then restart Amp. At the end of each turn, the plugin pushes the turn's
 messages with `atuin threads push`. Only turns taken with the plugin installed,
 while the daemon is running, are captured. To bring in the rest (threads from
@@ -65,6 +69,122 @@ fetches it from Amp's servers. An Amp thread can be continued in another
 agent, but Atuin can't write Amp threads, so it can't fork one or continue
 another agent's session in Amp.
 
+### Hermes Agent
+
+Hermes keeps every session in one database, `state.db` in its home
+(`$HERMES_HOME`, else `~/.hermes`), and one more for each profile
+(`profiles/<name>/state.db`). Atuin reads them all, but only coding work
+becomes a thread: sessions from the `hermes` command line, its TUI, Desktop,
+ACP and one-shot (`-q`) runs, and the subagents those sessions delegate to
+(`delegate_task`), each a child of the session it works for. Atuin leaves out
+gateway chats (Telegram and the rest), scheduled jobs, and their subagents. It
+opens the database only for each read and closes it again, so it never stops
+Hermes's own maintenance.
+
+When you `/undo`, `/retry` or edit a turn, the turn it drops stays in the
+thread, as a branch the conversation left. A compaction keeps each message
+once. Atuin reads stores from Hermes v0.23.0 and later in full, and an older
+store as far as its columns allow.
+
+`atuin resume` reopens a session with `hermes -p <profile> --resume <id>`, the
+profile whose store holds it (`default` for the home's own, since a bare
+`hermes` follows `hermes profile use`), from any directory: Hermes goes back to
+the session's own.
+
+Atuin writes Hermes sessions through its Hermes plugin, so restoring a session
+recorded on another machine, forking one, or continuing another agent's
+session in Hermes needs it installed, as Amp's capture does:
+
+```shell
+atuin setup --only --agent-history
+```
+
+That installs it into the profile a bare `hermes` uses, which is where Atuin
+writes. Only Hermes's gateway writes its database, so the plugin adds a
+`hermes atuin import` command that hands the gateway one new session. Hermes
+takes only new sessions that way, so Atuin never catches up or switches a
+Hermes copy: it forks instead. Titles are unique in a Hermes store, so a fork,
+or a restore whose title is taken, gets the next of its line, as `/branch`
+names one. For example, a fork of `Fix the flaky test` is
+`Fix the flaky test #2`.
+
+A restored or forked session holds the branch Hermes resumes, so a turn
+undone with `/undo` stays out of it. Atuin can tell a turn was undone only
+once a turn came after it. A restored fork names the session it was forked
+from, as the fork itself does, so it stays grouped under it as a fork.
+
+A restored or forked session keeps the model it ran on, and its provider, only
+when the profile's own provider is the same one. That's `model.provider` in
+the profile's `config.yaml`. A provider the profile isn't set up for would have
+no credentials there. Otherwise, as for a session continued from another
+agent, it runs on the profile's default model.
+
+Hermes takes at most 10,000 messages and 5 MiB in one session. A session over
+5 MiB has its oldest tool output cut, one result at a time, until it fits,
+and Atuin says how many it cut. A shell command's result keeps its exit code.
+Atuin still holds the whole session. A session over 10,000 messages, or still over
+5 MiB with every tool output cut, isn't written, and Atuin says which limit
+it's over.
+
+### Mistral Vibe
+
+Every Vibe surface that runs on your machine keeps its sessions in one store:
+the `vibe` terminal UI, `vibe -p`, the editors that run `vibe-acp` (the VS Code
+extension, Zed, JetBrains IDEs and Xcode), and Vibe Desktop's local sessions.
+The store is `logs/session/unified/` in Vibe's home (`$VIBE_HOME`, else
+`~/.vibe`). Atuin captures a turn as it runs: each tool call once it has
+settled, with its output, and an edit or a file write with its diff. Vibe keeps
+token usage only for its latest turns, so a session Atuin captures long after
+it ran has no usage for its older turns. A
+subagent is a thread of its own, a child of the session that spawned it. Vibe
+Code Web's sessions live on Mistral's servers, so Atuin can't capture them.
+Atuin reads stores from Vibe 3.1.3. Vibe doesn't document its store, so a
+newer Vibe may change what Atuin can read.
+
+`atuin resume` reopens a session with `vibe --resume <id>`, in the directory the
+session worked in.
+
+Vibe's store is private to Vibe, so Atuin never writes it. To restore a
+session, fork one, or continue another agent's session in Vibe, Atuin writes
+it out as one of the session folders Vibe 2 kept, beside the store. Vibe
+imports such a folder into its store when the session is resumed, and resumes
+that import whenever the session is resumed again. Atuin reads the import as
+the session it wrote. A system message, such as a compaction summary, goes in
+as a user message, since Vibe's import drops system messages. Vibe needs a
+result for every tool call, so a call that has none is answered with a note
+that says so. Until Vibe has imported the folder, Atuin can catch it up with
+messages from your other machines. After that, Atuin can't catch up the
+session or switch its branch, so it forks instead.
+
+Vibe has no hooks that record the commands it runs, but its threads are
+captured all the same.
+
+### Antigravity
+
+Atuin reads the conversations of Antigravity's CLI, `agy`, from
+`~/.gemini/antigravity-cli`: each one's transcript in
+`brain/<id>/.system_generated/logs/`, and its title, directory and the
+conversation that started it (for a subagent) from agy's
+`conversation_summaries.db`. A `/fork` is a child of the conversation it was
+forked from, and a turn `/rewind` dropped stays in the thread as a branch the
+conversation left. The Antigravity editor and desktop app aren't read.
+
+`atuin resume` reopens a conversation with `agy --conversation <id>`, from the
+directory it worked in. Atuin writes a conversation into agy's own store
+(`conversations/<id>.db`) to restore one recorded on another machine, fork
+one, or continue another agent's session in agy, with the other agent's shell,
+read, write and edit calls as agy's `run_command`, `read_file`, `write_file`
+and `edit_file`. agy keeps a conversation as one line of steps, so what Atuin
+writes is the branch agy resumes: a turn undone with `/rewind` stays out of it.
+Beside it, `brain/<id>/atuin.json` holds the messages Atuin wrote, which agy
+doesn't put in its own transcript. agy takes no messages added to a
+conversation it has, so Atuin never catches up or switches an agy copy: a copy
+behind, or gone another way, forks.
+
+agy's store isn't documented, and Atuin writes it as agy 1.5 does. If a later
+agy can't open a conversation Atuin wrote, `agy --conversation` starts a new
+one instead, and the thread is still in Atuin.
+
 ## What's captured
 
 Capture keeps the conversation (what you and the agent said) and its tool
@@ -75,10 +195,11 @@ in another agent (see [Resuming](#resuming)). Reasoning is kept only as a marker
 that the model reasoned.
 
 When an agent edits a file, capture also keeps the diff the agent recorded for
-the edit (Claude Code, Codex, Copilot, opencode and pi each keep one; for Grok
-Build, Atuin works it out from the file as the turn found it), so a resumed
-session shows its edits as the agent showed them, and `atuin threads show`
-prints them. A diff names its file and the lines changed, with a few lines
+the edit (Claude Code, Codex, Copilot, Mistral Vibe, opencode and pi each keep
+one; for Grok Build, Atuin works it out from the file as the turn found it), so
+a resumed session shows its edits as the agent showed them, and `atuin threads
+show` prints them. A session continued in another agent keeps its diffs too,
+except in Hermes Agent and Kiro, which have nowhere to keep them. A diff names its file and the lines changed, with a few lines
 around them, not the whole file. Search covers the names of the files a session
 changed.
 
@@ -124,7 +245,7 @@ only the name of each tool called (and whether the call failed), and no diffs, s
 
 ```toml
 [threads]
-capture = true
+enabled = true
 capture_tools = false
 ```
 
@@ -149,38 +270,39 @@ atuin threads search "flaky test"
 
 ## Resuming
 
-`atuin resume` (or a key you bind to it, see
-[Binding `atuin resume`](../reference/init.md#binding-atuin-resume)) opens a picker over
-your threads. It works like the history search: type to search, ++ctrl+o++
-inspects the selected thread, and ++esc++ leaves. `atuin threads resume` is the
-same command, under its longer name.
+`atuin resume` (or [a key bound to it](../configuration/key-binding.md#thread-resume-key))
+opens a picker over your threads. It works like the history search: type to
+search, ++ctrl+o++ inspects the selected thread, and ++esc++ leaves. `atuin
+threads resume` is the same command, under its longer name.
 
-No key opens it by default. To open it with ++ctrl+bracket-right++ (which
-replaces the shell's own character search on that key), pass `--bind-ai-resume`
-to `atuin init`; or bind the widget to a key of your choice after the
-`atuin init` line:
+++ctrl+t++ opens `atuin resume` when `threads.enabled` is true. This key might replace
+your shell's built-in `transpose-chars` binding in emacs mode. To disable the keybinding,
+set `bind_ai_resume = false` in your config, or run `atuin setup --only --no-ai-resume`.
+
+To bind the `resume` widget yourself, add these lines after the `atuin init`
+line:
 
 === "zsh"
 
     ```shell
-    bindkey -M emacs '^]' atuin-ai-resume
-    bindkey -M viins '^]' atuin-ai-resume-viins
-    bindkey -M vicmd '^]' atuin-ai-resume-vicmd
+    bindkey -M emacs '^T' atuin-ai-resume
+    bindkey -M viins '^T' atuin-ai-resume-viins
+    bindkey -M vicmd '^T' atuin-ai-resume-vicmd
     ```
 
 === "bash"
 
     ```shell
-    atuin-bind -m emacs      '\C-]' atuin-ai-resume-emacs
-    atuin-bind -m vi-insert  '\C-]' atuin-ai-resume-viins
-    atuin-bind -m vi-command '\C-]' atuin-ai-resume-vicmd
+    atuin-bind -m emacs      '\C-t' atuin-ai-resume-emacs
+    atuin-bind -m vi-insert  '\C-t' atuin-ai-resume-viins
+    atuin-bind -m vi-command '\C-t' atuin-ai-resume-vicmd
     ```
 
 === "fish"
 
     ```fish
-    bind ctrl-] _atuin_ai_resume
-    bind -M insert ctrl-] _atuin_ai_resume
+    bind ctrl-t _atuin_ai_resume
+    bind -M insert ctrl-t _atuin_ai_resume
     ```
 
 Through the widget, the command it picks lands in your shell, as with the
@@ -292,11 +414,13 @@ back.
   agent, with the same history, tool calls and all, and resumes that. The
   original is left as it is. The fork is linked to it the way the agent links
   its own forks (Claude Code's `forkedFrom`, Codex's `forked_from_id`, Grok
-  Build's `parent_session_id`, Kiro's `parentSessionId`, Pi's `parentSession`;
+  Build's `parent_session_id`, Hermes Agent's `_branched_from`, Kiro's
+  `parentSessionId`, Pi's `parentSession`, Antigravity's parent reference;
   Copilot's start event gets a note it keeps; opencode gets a line it keeps
   from the model), so it's
   grouped under the original, with an Atuin id of its own. It keeps the
-  original's title. Pi names the original by its file, so a Pi session that
+  original's title. In Hermes Agent, it gets the next of its line, `#2`. Pi names the
+  original by its file, so a Pi session that
   isn't on this machine is written out first. Forking is selected instead of
   the original when the original can't resume here, or its agent has it open
   on this machine. Sessions with no messages can't be forked.
@@ -310,13 +434,13 @@ back.
   got a result, and web searches the model's provider ran itself become notes
   in the text, and reasoning is dropped. The new session
   opens with a note to the agent naming the session it continues, by its own
-  agent's id and its Atuin id (in Pi, the note opens the first prompt, so you
-  see it too). Agents that aren't installed aren't listed, and with nothing
+  agent's id and its Atuin id. In Pi and Hermes Agent, the note opens the
+  first prompt, so you see it too. Agents that aren't installed aren't listed, and with nothing
   else to offer (no other agent installed, and a session that can't be
   forked) ++enter++ resumes straight away.
 - If the session's own agent can't resume it here (an agent that isn't
-  installed, or a session whose transcript is here but whose directory is
-  gone, for an agent that needs it),
+  installed, or a session whose transcript is here but whose directory is gone,
+  for an agent that needs it),
   its line is dimmed with the reason, and the next one is selected instead.
 
 A session keeps one id on every machine. When you resume one in its own agent
@@ -357,11 +481,15 @@ synced messages:
   reverted, so its history spans several files, or that Codex wrote in its
   older format; a Pi session file
   Pi hasn't opened since version 2 of its format; and opencode sessions, which
-  live in a database.
+  live in a database. Hermes Agent and Antigravity sessions are neither caught
+  up nor switched, since they take only new sessions from Atuin: a copy behind,
+  or gone another way, forks.
 
 Atuin never merges branches, and never writes to a session its agent has open.
 Claude Code, Copilot, and Codex where it keeps session locks, say which session
-they have open. Kiro says while a turn runs (its header's status). Grok Build,
+they have open. Kiro says while a turn runs (its header's status), and so
+does Hermes Agent (a turn's lease in its database). Antigravity holds a lock on
+`presence/<id>.lock` while a conversation is open. Grok Build,
 opencode, Pi, Kiro between turns and other Codex installs don't, so Atuin treats a
 session as possibly open, and doesn't catch it up, while one of that agent's
 processes works in the session's directory or below it: the directory this
@@ -399,9 +527,9 @@ The chooser still opens for a session its own agent can't resume.
 From the command line, `atuin resume <id>` resumes a session in its own
 agent directly (an id prefix works too), writing it out from sync first when it
 isn't on this machine, and `atuin resume <id> --in codex` continues it in
-another (`claude-code`, `codex`, `copilot`, `grok`, `kiro`, `opencode`, `pi` or
-`omp`; `claude` is short for `claude-code` wherever Atuin takes an agent's name,
-and `kiro-cli` for `kiro`). `atuin resume
+another (`claude-code`, `codex`, `copilot`, `grok`, `hermes`, `kiro`,
+`opencode`, `pi`, `omp` or `vibe`; `claude` is short for `claude-code` wherever Atuin
+takes an agent's name, and `kiro-cli` for `kiro`). `atuin resume
 <id> --fork` forks it. It catches the session up with sync as the picker does, and fails
 when that needs a choice, saying which: `--as-is` resumes this copy unchanged,
 `--switch` switches it to another branch, and `--fork` forks it from its newest
@@ -447,7 +575,8 @@ mouse = true
 
 To resume an agent's sessions with a command of your own in place of the
 built-in one, give a template per agent under `[threads.resume]` (`claude`,
-`codex`, `copilot`, `grok`, `kiro`, `opencode`, `pi`, `omp` or `amp`). It runs after `cd -- <cwd> &&`, with these
+`codex`, `copilot`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp`, `amp` or
+`antigravity`). It runs after `cd -- <cwd> &&`, with these
 substituted:
 
 - `{id}`: the agent's own id for the session;
