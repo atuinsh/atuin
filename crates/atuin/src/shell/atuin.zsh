@@ -11,14 +11,17 @@ autoload -U add-zsh-hook
 
 zmodload zsh/datetime 2>/dev/null
 
-# Succeed when the up arrow opens Atuin's search. Key bindings settle once
-# .zshrc has finished, so look them up on first use and remember the answer.
+# Succeed when the up arrow opens Atuin's search. The terminal's cursor key
+# mode picks which of the two sequences the up arrow sends, and zsh can't query
+# that mode, so Atuin owns the up arrow only while it holds both sequences. Key
+# bindings settle once .zshrc has finished, so look them up on first use and
+# remember the answer.
 __atuin_owns_up_key() {
     if [[ -z ${__atuin_up_key_owner-} ]]; then
-        __atuin_up_key_owner=zsh
+        __atuin_up_key_owner=atuin
         local seq
         for seq in '^[[A' '^[OA'; do
-            [[ $(bindkey -M main "$seq") == *atuin?up?search* ]] && __atuin_up_key_owner=atuin
+            [[ $(bindkey -M main "$seq") == *atuin?up?search* ]] || __atuin_up_key_owner=zsh
         done
     fi
     [[ $__atuin_up_key_owner == atuin ]]

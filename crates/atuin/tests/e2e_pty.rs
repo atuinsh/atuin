@@ -276,6 +276,12 @@ fn filter_switching_changes_results(
     Some("filter_mode_shell_up_key_binding = 'session'\n"),
     None
 )]
+#[case::atuin_up_key_rebound_to_zsh_history(
+    "",
+    "unsetopt sharehistory; bindkey '^[[A' up-line-or-history",
+    None,
+    Some("before")
+)]
 #[case::zsh_up_key_without_sharehistory_recalls_older_history(
     "--disable-up-arrow",
     "unsetopt sharehistory",
@@ -297,7 +303,7 @@ fn filter_switching_changes_results(
 fn zsh_autosuggestion_comes_from_the_up_key_history(
     #[files("tests/shells/zsh-*.toml")] setup: PathBuf,
     #[case] init_args: &str,
-    #[case] history_option: &str,
+    #[case] shell_setup: &str,
     #[case] settings: Option<&str>,
     #[case] expected: Option<&str>,
 ) {
@@ -314,7 +320,7 @@ fn zsh_autosuggestion_comes_from_the_up_key_history(
     let (pty, _) = setup.spawn(&env, BTreeMap::new(), init_args);
     env.record(&format!("echo {marker}-after"), SESSION, env.home());
 
-    pty.send_line(history_option);
+    pty.send_line(shell_setup);
     pty.send_line(&format!(
         "_zsh_autosuggest_strategy_atuin 'echo {marker}-'; print -r -- \"suggested: \
          [$suggestion]\""
