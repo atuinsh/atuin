@@ -1998,10 +1998,7 @@ pub async fn history(
 
     let initial_context = current_context(settings).await?;
     let search_mode_state = SearchModeState::new(settings);
-    let default_filter_mode = settings
-        .filter_mode_shell_up_key_binding
-        .filter(|_| settings.shell_up_key_binding)
-        .unwrap_or_else(|| settings.default_filter_mode(initial_context.vcs_root.is_some()));
+    let default_filter_mode = settings.active_filter_mode(initial_context.vcs_root.is_some());
 
     let mut app = State {
         history_count: None,

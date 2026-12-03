@@ -6,6 +6,12 @@ This page covers integrations with shell plugins and tools. For information abou
 
 Atuin automatically adds itself as an [autosuggest strategy](https://github.com/zsh-users/zsh-autosuggestions#suggestion-strategy).
 
+A suggestion comes from the history that the up arrow recalls:
+
+- While Atuin binds the up arrow, suggestions use [`filter_mode_shell_up_key_binding`](configuration/config.md#filter_mode_shell_up_key_binding).
+- When the up arrow is zsh's own and `SHARE_HISTORY` is off, suggestions use the `session-preload` filter. It holds the current shell's commands and the history from before the shell started, as zsh's own history does.
+- When the up arrow is zsh's own and `SHARE_HISTORY` is on, suggestions use `filter_mode`.
+
 If you'd like to override this, add your own config after `"$(atuin init zsh)"` in your `.zshrc`.
 
 ## zsh-vi-mode

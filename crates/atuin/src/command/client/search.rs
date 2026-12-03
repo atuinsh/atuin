@@ -265,7 +265,8 @@ impl Cmd {
             };
 
             let mut entries =
-                run_non_interactive(&settings, opt_filter.clone(), &query, &db).await?;
+                run_non_interactive(&settings, self.filter_mode, opt_filter.clone(), &query, &db)
+                    .await?;
 
             if entries.is_empty() {
                 std::process::exit(1)
@@ -284,8 +285,14 @@ impl Cmd {
                     super::history::delete_history_entries(&settings, &history_store, &db, entries)
                         .await?;
 
-                    entries =
-                        run_non_interactive(&settings, opt_filter.clone(), &query, &db).await?;
+                    entries = run_non_interactive(
+                        &settings,
+                        self.filter_mode,
+                        opt_filter.clone(),
+                        &query,
+                        &db,
+                    )
+                    .await?;
                 }
             } else {
                 let format = self.format.as_deref().unwrap_or(settings.history_format.as_str());
@@ -308,6 +315,7 @@ impl Cmd {
 // it is going to have a lot of args
 async fn run_non_interactive(
     settings: &Settings,
+    requested_filter: Option<FilterMode>,
     filter_options: OptFilters<'_>,
     query: &[String],
     db: &Sqlite,
@@ -330,7 +338,10 @@ async fn run_non_interactive(
         ..filter_options
     };
 
-    let filter_mode = settings.default_filter_mode(context.vcs_root.is_some());
+    // A filter named with --filter-mode applies as is, because `search.filters` only lists the
+    // filters that interactive search cycles through.
+    let filter_mode =
+        requested_filter.unwrap_or_else(|| settings.active_filter_mode(context.vcs_root.is_some()));
 
     let results = db
         .search(

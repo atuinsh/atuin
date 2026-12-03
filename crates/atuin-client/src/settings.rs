@@ -1619,6 +1619,17 @@ impl Settings {
             .unwrap_or(FilterMode::Global)
     }
 
+    /// Return the filter that search starts in.
+    ///
+    /// When the up arrow opened search, [`Self::filter_mode_shell_up_key_binding`] wins if it is
+    /// set. Otherwise this is [`Self::default_filter_mode`].
+    #[must_use]
+    pub fn active_filter_mode(&self, has_vcs_root: bool) -> FilterMode {
+        self.filter_mode_shell_up_key_binding
+            .filter(|_| self.shell_up_key_binding)
+            .unwrap_or_else(|| self.default_filter_mode(has_vcs_root))
+    }
+
     #[cfg(not(feature = "check-update"))]
     #[allow(
         clippy::unused_async,
@@ -2352,6 +2363,28 @@ mod tests {
         settings.workspaces = workspaces;
 
         assert_eq!(settings.default_filter_mode(has_vcs_root), expected);
+    }
+
+    #[rstest]
+    #[case::up_key_uses_its_own_filter(true, Some(FilterMode::Session), FilterMode::Session)]
+    #[case::up_key_without_its_own_filter_uses_filter_mode(true, None, FilterMode::Directory)]
+    #[case::other_searches_ignore_the_up_key_filter(
+        false,
+        Some(FilterMode::Session),
+        FilterMode::Directory
+    )]
+    fn active_filter_mode_prefers_the_up_key_filter_only_for_the_up_key(
+        #[case] shell_up_key_binding: bool,
+        #[case] filter_mode_shell_up_key_binding: Option<FilterMode>,
+        #[case] expected: FilterMode,
+    ) {
+        let mut settings = super::Settings::default();
+        settings.search.filters = vec![FilterMode::Global, FilterMode::Directory];
+        settings.filter_mode = Some(FilterMode::Directory);
+        settings.shell_up_key_binding = shell_up_key_binding;
+        settings.filter_mode_shell_up_key_binding = filter_mode_shell_up_key_binding;
+
+        assert_eq!(settings.active_filter_mode(false), expected);
     }
 
     /// The example config writes out the headers of tables whose keys are all commented out, so

@@ -287,6 +287,8 @@ filter_mode_shell_up_key_binding = "session"
 
 Defaults to the value specified for `filter_mode`.
 
+While Atuin binds the up arrow, the [zsh-autosuggestions integration](../integrations.md#zsh-autosuggestions) also suggests from this filter.
+
 ### `inline_height_shell_up_key_binding`
 
 The maximum number of lines the interface should take up when `atuin` is invoked from a shell up-key binding.
