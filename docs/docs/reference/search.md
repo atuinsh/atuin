@@ -17,7 +17,7 @@ appended with a wildcard).
 | `--human`            | Use human-readable formatting for the timestamp and duration (default: false) |
 | `--limit`            | Limit the number of results (default: none)                                   |
 | `--offset`           | Offset from the start of the results (default: none)                          |
-| `--delete`           | Delete history matching this query                                            |
+| `--delete`           | Delete history matching this query. With `--limit` or `--offset`, it needs `--include-duplicates` |
 | `--delete-it-all`    | Delete all shell history                                                      |
 | `--reverse`          | Reverse order of search results, oldest first                                 |
 | `--format`/`-f`      | Available variables: {command}, {directory}, {duration}, {user}, {host}, {time}, {exit} and {relativetime}. Example: --format "{time} - [{duration}] - {directory}$\t{command}" |
@@ -71,6 +71,9 @@ atuin search --exit 0 --after "yesterday 3pm" cargo
 
 # Delete all commands, beginning with cargo, that exited successfully, and were ran after yesterday at 3pm
 atuin search --delete --exit 0 --after "yesterday 3pm" cargo
+
+# Delete the 3 most recent history entries
+atuin search --delete --limit 3 --include-duplicates
 
 # Search for a command beginning with cargo, return exactly one result.
 atuin search --limit 1 cargo

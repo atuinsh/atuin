@@ -58,6 +58,20 @@ atuin search --delete --exit 0 --after "yesterday 3pm" cargo
 !!! warning
     `--delete` requires a query or filter. It won't run without one. This is intentional to prevent accidental bulk deletion.
 
+### Deleting the most recent entries
+
+Pass `--limit` to delete only the newest matches. Pass `--offset` to keep the newest matches and delete the ones before them. These windows count every history entry, so they require `--include-duplicates`. A search with `--include-duplicates` then lists the same entries that `--delete` removes.
+
+```shell
+# Step 1: preview - list the 3 most recent entries
+atuin search --limit 3 --include-duplicates
+
+# Step 2: delete them
+atuin search --delete --limit 3 --include-duplicates
+```
+
+With `--limit`, `--delete` doesn't need a query. The window leaves out the `atuin search --delete` command itself. Commands that you run between the preview and the delete take places in the window, and the preview command can be one of them.
+
 ## Deleting all history
 
 If you want to wipe your entire local history:
@@ -67,7 +81,7 @@ atuin search --delete-it-all
 ```
 
 !!! danger
-    This deletes every entry in your local history database. It can't be combined with a query or filters. This action is irreversible.
+    This deletes every entry in your local history database. It can't be combined with a query, `--limit` or `--offset`. This action is irreversible.
 
 ### Starting fresh with sync
 
