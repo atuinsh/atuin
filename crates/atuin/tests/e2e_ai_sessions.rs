@@ -24,8 +24,8 @@ use std::process::Stdio;
 
 use agents::{Agent, Transcript, Turn, said, whole, word};
 use ai::{Machine, SyncServer, shared_dir, succeeded};
-use atuin_common::harnesstools::resume::quote;
 use atuin_common::path::PathBufExt as _;
+use atuin_common::quote;
 use atuin_common::secrets::REDACTED;
 use regex::Regex;
 use rstest::{fixture, rstest};
@@ -345,10 +345,10 @@ fn resume_line(transcript: &Transcript, cwd: &Path) -> String {
         Agent::Pi => vec!["--session", transcript.path.to_str().unwrap()],
     };
     let mut line =
-        format!("cd -- {} && {}", quote(cwd.to_str().unwrap()), transcript.agent.program());
+        format!("cd -- {} && {}", quote::sh(cwd.to_str().unwrap()), transcript.agent.program());
     for arg in args {
         line.push(' ');
-        line.push_str(&quote(arg));
+        line.push_str(&quote::sh(arg));
     }
     line
 }

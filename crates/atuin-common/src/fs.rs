@@ -128,6 +128,35 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether `a` and `b` name the same file, after following symbolic links.
+///
+/// On Unix, two hard links to one file also name the same file. A path that can't be inspected,
+/// such as one that doesn't exist, names the same file only as an identical path.
+#[must_use]
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        matches!(
+            (std::fs::metadata(a), std::fs::metadata(b)),
+            (Ok(meta_a), Ok(meta_b)) if meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        use crate::path::AbsPathBuf;
+
+        matches!(
+            (AbsPathBuf::canonicalize(a), AbsPathBuf::canonicalize(b)),
+            (Ok(canon_a), Ok(canon_b)) if canon_a == canon_b
+        )
+    }
+}
+
 /// [`replace`], syncing the directory with `sync`.
 pub(crate) fn replace_syncing(
     path: &Path,
@@ -237,7 +266,8 @@ mod tests {
     use super::*;
 
     /// A replace moves a new file into place (a new inode, so readers following the path see it
-    /// replaced), leaving no temporary file; one whose file changed since it was read leaves it.
+    /// replaced) without leaving a temporary file; a replace whose file changed since it was read
+    /// leaves the file alone.
     #[rstest]
     #[case::unchanged(true)]
     #[case::changed(false)]
@@ -331,6 +361,31 @@ mod tests {
         let other = dir.path().join("b.jsonl");
         copy_new(&other, b"mine").unwrap();
         assert_eq!(std::fs::read(&other).unwrap(), b"mine");
+    }
+
+    #[rstest]
+    fn same_file_compares_files_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+
+        assert!(same_file(&a, &a));
+        assert!(!same_file(&a, &b));
+        assert!(same_file(&dir.path().join("missing"), &dir.path().join("missing")));
+        assert!(!same_file(&dir.path().join("missing-a"), &dir.path().join("missing-b")));
+
+        #[cfg(unix)]
+        {
+            let symlink = dir.path().join("sym");
+            let hardlink = dir.path().join("hard");
+            std::os::unix::fs::symlink(&a, &symlink).unwrap();
+            std::fs::hard_link(&a, &hardlink).unwrap();
+            assert!(same_file(&a, &symlink));
+            assert!(same_file(&a, &hardlink));
+            assert!(!same_file(&b, &symlink));
+        }
     }
 
     #[rstest]

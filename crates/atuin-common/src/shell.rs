@@ -287,7 +287,7 @@ mod tests {
     }
 
     proptest! {
-        #[test]
+        #[rstest]
         fn getent_passwd_returns_seventh_field(
             fields in proptest::array::uniform6("[^:\n]*"),
             shell in "/[^:\n\\s]+",

@@ -40,6 +40,7 @@ use atuin_client::ai_session::{HarnessKind, HarnessSession};
 use atuin_client::settings::Settings;
 use atuin_client::theme::{Meaning, Theme};
 use atuin_common::path::PathBufExt as _;
+use atuin_common::quote;
 use eyre::Result;
 use ratatui::backend::CrosstermBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -637,7 +638,7 @@ fn start_fork(
 ) {
     if action == Pending::Copy {
         let id = row.atuin_id;
-        let pick = branch.map(|b| format!(" --branch {}", resumer::quote(&b.selector)));
+        let pick = branch.map(|b| format!(" --branch {}", quote::sh(&b.selector)));
         copy(state, &format!("atuin resume {id} --fork{}", pick.unwrap_or_default()));
         return;
     }
@@ -693,7 +694,7 @@ fn start_switch(
 ) {
     if action == Pending::Copy {
         let id = row.atuin_id;
-        let pick = resumer::quote(&branch.selector);
+        let pick = quote::sh(&branch.selector);
         copy(state, &format!("atuin resume {id} --switch --branch {pick}"));
         return;
     }

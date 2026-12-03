@@ -218,8 +218,8 @@ mod tests {
 
     #[rstest]
     fn the_generic_lookup_reads_the_working_directory_too() {
-        // Linux takes the /proc route, so without this the portable route would go untested
-        // until it reached a platform that has no choice but to use it.
+        // Linux takes the /proc route, so without this test the portable route would go untested
+        // until it reached a platform that must use it.
         let dir = tempfile::tempdir().unwrap();
         let expected = AbsPathBuf::canonicalize(dir.path()).unwrap();
         let (mut child, _) = sleeper(dir.path());

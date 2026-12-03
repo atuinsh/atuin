@@ -230,6 +230,7 @@ mod tests {
     /// A failed attempt must wait a full backoff before the next one: only the eager first call is
     /// un-delayed. Guards against the retry loop firing a second attempt back-to-back with the
     /// first at the start of an episode.
+    #[rstest]
     #[tokio::test(start_paused = true)]
     async fn second_attempt_waits_for_the_backoff() {
         let initial = Duration::from_secs(10);

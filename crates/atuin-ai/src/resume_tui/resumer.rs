@@ -26,7 +26,7 @@ use atuin_common::harnesstools::continuation::{self, Flattened};
 use atuin_common::harnesstools::rehydrate::{
     ForkOf, RehydrateError, RehydrateMessage, RehydrateSession, Rehydrated,
 };
-pub use atuin_common::harnesstools::resume::{ResumeError, ResumePlan, ResumeTarget, quote};
+pub use atuin_common::harnesstools::resume::{ResumeError, ResumePlan, ResumeTarget};
 use atuin_common::harnesstools::sync::{
     AppendOptions, AppendOutcome, Liveness, LocalTip, ReplaceOutcome, SessionSync as _, SyncError,
 };

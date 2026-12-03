@@ -326,7 +326,7 @@ mod tests {
     }
 
     proptest! {
-        #[test]
+        #[rstest]
         fn strip_dotted_prefix_returns_the_segments_after_the_prefix(
             prefix in "[a-z_]{1,8}(\\.[a-z_]{1,8}){0,3}",
             rest in "[a-z_]{1,8}(\\.[a-z_]{1,8}){0,3}",
@@ -354,7 +354,7 @@ mod tests {
 
     proptest! {
         /// The lines are those of [`str::lines`], each at the index it starts at.
-        #[test]
+        #[rstest]
         fn line_indices_are_the_lines_and_where_they_start(input in "[a\r\n é]{0,20}") {
             // A string has at most one line per byte; the bound stops a
             // non-terminating iterator from exhausting memory.
@@ -373,7 +373,7 @@ mod tests {
     #[case::empty("", "")]
     #[case::ascii_unchanged("hello world", "hello world")]
     #[case::accented("café", "cafe")]
-    #[case::keeps_unmappable("naïve Æ", "naive Æ")] // ï -> i, but Æ has no single-ASCII mapping
+    #[case::keeps_unmappable("naïve Æ", "naive Æ")] // ï -> i, but Æ lacks a single-ASCII mapping
     #[case::position_preserved("élève", "eleve")]
     fn normalizes_diacritics(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(input.normalize_diacritics(), expected);

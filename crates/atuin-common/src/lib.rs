@@ -31,7 +31,9 @@ pub mod logs;
 pub mod num;
 #[cfg(feature = "os")]
 pub mod os;
+pub mod panic;
 pub mod path;
+pub mod quote;
 pub mod range;
 pub mod rmp;
 pub mod secrets;

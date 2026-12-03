@@ -1,5 +1,7 @@
-//! Provides the path to the `atuin` binary.
+//! Provides the path to the `atuin` binary and the variables that tell it where Atuin's
+//! configuration and data are.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -33,7 +35,7 @@ const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The most that a probe reads of an answer. An answer is a pid and a path, so a longer answer
-/// comes from something other than atuin.
+/// comes from something other than Atuin.
 const MAX_ANSWER: u64 = 64 * 1024;
 
 /// The path to `atuin` that tools should be configured to use.
@@ -52,7 +54,7 @@ pub async fn launch_path() -> Result<&'static Path, LaunchPathError> {
         .map_err(LaunchPathError)
 }
 
-/// Error returned when [`launch_path`] can't find atuin's executable.
+/// Error returned when [`launch_path`] can't find Atuin's executable.
 #[derive(Debug, thiserror::Error)]
 #[error("could not determine the path to `atuin`")]
 pub struct LaunchPathError(#[source] std::io::Error);
@@ -82,8 +84,8 @@ pub struct LaunchPathError(#[source] std::io::Error);
 /// determining if a candidate path is a link or shim, instead of checking it against `exe`, we
 /// probe the first `atuin` in `$PATH` to tell what binary it actually runs, and check the candidate
 /// paths against that instead. This has essentially the same result as if we were to run
-/// [`calculate_launch_path`] in the first `atuin` itself. If that probe gets no answer and `exe`
-/// doesn't exist, the result is an error, since a path that doesn't exist can't be run.
+/// [`calculate_launch_path`] in the first `atuin` itself. If that probe doesn't get an answer and
+/// `exe` doesn't exist, the result is an error, since a path that doesn't exist can't be run.
 ///
 /// If this function needs to probe[^2] a candidate executable, `timeout` controls how long the
 /// probe can take before giving up.
@@ -211,7 +213,8 @@ fn atuins_in(paths: &OsStr) -> impl Iterator<Item = PathBuf> {
 /// Probe the given `atuin` executable: ask it to print its own path by passing `__internal
 /// print-exe`.
 ///
-/// The answer's [`Answer::launch`] says whether a shim replaced itself with the atuin that it runs.
+/// The answer's [`Answer::launch`] says whether a shim replaced itself with the `atuin` that it
+/// runs.
 async fn probe_exe(atuin: &Path, timeout: Duration) -> Option<Answer> {
     let home = crate::dirs::try_home_dir().ok()?;
     let mut command = tokio::process::Command::new(atuin);
@@ -309,6 +312,50 @@ enum Launch {
     Child,
 }
 
+/// The variables of `environment` that tell Atuin where its configuration and data are: the
+/// `ATUIN_` variables whose names end in `_HOME`, `_DIR`, or `_PATH`, such as `ATUIN_HOME`,
+/// `ATUIN_CONFIG_DIR`, or `ATUIN_DB_PATH`.
+///
+/// A program that runs `atuin` without the variables of the user's shell needs these variables to
+/// read the same configuration and data. For example, Hermes's gateway runs `atuin` without them,
+/// so installers write these variables next to [`launch_path`]. The list holds only locations,
+/// because people share those files, and an `ATUIN_` variable can hold a secret, such as
+/// `ATUIN_AI__API_TOKEN`. Atuin reads a setting that the list leaves out from its configuration.
+///
+/// A relative `ATUIN_CONFIG_DIR` becomes absolute against this process's directory, because
+/// `dirs::config_path` reads it from there, and the program that runs `atuin` has a directory of
+/// its own. The other relative values stay as they are, because Atuin reads them the same way
+/// anywhere: `ATUIN_HOME` must be absolute or Atuin ignores it, and a setting's path is relative
+/// to the configuration directory.
+pub fn location_env(
+    environment: impl IntoIterator<Item = (String, String)>,
+) -> BTreeMap<String, String> {
+    environment
+        .into_iter()
+        .filter(|(name, _)| {
+            name.starts_with("ATUIN_")
+                && ["_HOME", "_DIR", "_PATH"].iter().any(|suffix| name.ends_with(suffix))
+        })
+        .map(|(name, value)| {
+            let value = if name == "ATUIN_CONFIG_DIR" {
+                absolute(value)
+            } else {
+                value
+            };
+            (name, value)
+        })
+        .collect()
+}
+
+/// `path` made absolute against this process's directory, or `path` itself when the directory is
+/// gone or is not Unicode.
+fn absolute(path: String) -> String {
+    AbsPathBuf::from_current_dir(&path)
+        .ok()
+        .and_then(|absolute| PathBuf::from(absolute).into_os_string().into_string().ok())
+        .unwrap_or(path)
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::{fixture, rstest};
@@ -316,6 +363,40 @@ mod tests {
     use super::*;
     use crate::env::MockEnv;
     use crate::path::PathBufExt as _;
+
+    /// The list holds only where Atuin's configuration and data are, and never a secret, shell
+    /// state, or anything else.
+    #[rstest]
+    #[case::home("ATUIN_HOME", true)]
+    #[case::config_dir("ATUIN_CONFIG_DIR", true)]
+    #[case::db_path("ATUIN_DB_PATH", true)]
+    #[case::nested_path("ATUIN_DAEMON__SOCKET_PATH", true)]
+    #[case::key_path("ATUIN_KEY_PATH", true)]
+    #[case::ai_token("ATUIN_AI__API_TOKEN", false)]
+    #[case::extra_header("ATUIN_EXTRA_HEADERS__CF_ACCESS_CLIENT_SECRET", false)]
+    #[case::password("ATUIN_PASSWORD", false)]
+    #[case::session("ATUIN_SESSION", false)]
+    #[case::other_setting("ATUIN_SEARCH_MODE", false)]
+    #[case::not_atuin("HISTDIR", false)]
+    fn location_env_holds_only_locations(#[case] name: &str, #[case] kept: bool) {
+        let env = location_env([(name.to_owned(), "x".to_owned())]);
+        assert_eq!(env.contains_key(name), kept);
+    }
+
+    /// A relative `ATUIN_CONFIG_DIR` names the directory where it was set. A relative setting's
+    /// path is relative to the configuration directory wherever `atuin` runs, so it stays.
+    #[rstest]
+    fn a_relative_config_dir_is_made_absolute() {
+        let env = location_env([
+            ("ATUIN_CONFIG_DIR".to_owned(), "config".to_owned()),
+            ("ATUIN_DB_PATH".to_owned(), "history.db".to_owned()),
+            ("ATUIN_HOME".to_owned(), "/srv/atuin".to_owned()),
+        ]);
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(env["ATUIN_CONFIG_DIR"], here.join("config").to_str().unwrap());
+        assert_eq!(env["ATUIN_DB_PATH"], "history.db");
+        assert_eq!(env["ATUIN_HOME"], "/srv/atuin");
+    }
 
     /// A temporary home that holds `bin/`, the `PATH`, and `real/atuin`, which stands for the
     /// running executable.
@@ -365,15 +446,15 @@ mod tests {
     }
 
     /// A shell command that answers the probe for `exe` as `atuin __internal print-exe` would, from
-    /// a shim that has replaced itself with atuin: the shim's own pid, which `exec` keeps, a NUL
+    /// a shim that has replaced itself with `atuin`: the shim's own pid, which `exec` keeps, a NUL
     /// byte, and the path.
     #[cfg(unix)]
     fn answer(exe: impl std::fmt::Display) -> String {
         format!(r#"printf '%s\0%s' "$$" '{exe}'"#)
     }
 
-    /// A shim that runs atuin as its child doesn't count, since it would sit between atuin and
-    /// whatever runs atuin. A shim that replaces itself with atuin does count.
+    /// A shim that runs `atuin` as its child doesn't count, since it would sit between `atuin` and
+    /// whatever runs `atuin`. A shim that replaces itself with `atuin` does count.
     #[cfg(unix)]
     #[rstest]
     // `sh -c` runs the answer in a new process, which has a pid of its own. `exec sh -c` replaces
@@ -446,7 +527,7 @@ mod tests {
         assert_eq!(calculate(in_path.real.clone()).await, in_path.real);
     }
 
-    /// A mise- or asdf-style shim: a script that runs some atuin, which says what it is.
+    /// A mise- or asdf-style shim: a script that runs some `atuin`, which says what it is.
     #[cfg(unix)]
     #[rstest]
     #[case::runs_this_executable(Some("real/atuin"), "bin/atuin")]
@@ -633,7 +714,7 @@ mod tests {
         }
     }
 
-    /// A shim whose own path is UTF-8 can run an atuin whose path isn't, since the stored path is
+    /// A shim whose own path is UTF-8 can run an `atuin` whose path isn't, since the stored path is
     /// the shim's. APFS rejects names that aren't UTF-8, so this can't run on macOS.
     #[cfg(all(unix, not(target_os = "macos")))]
     #[rstest]
