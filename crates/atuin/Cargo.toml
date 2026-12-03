@@ -27,6 +27,11 @@ required-features = ["desktop-capture"]
 # the helper's directory.
 doc = false
 
+# dist packages every binary of the package and ignores `required-features`, so it would expect the
+# `atuin-desktop-capture` helper in builds that don't make it.
+[package.metadata.dist]
+binaries = { "*" = ["atuin"] }
+
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.gz"
 bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
