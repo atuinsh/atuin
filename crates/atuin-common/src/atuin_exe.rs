@@ -1,4 +1,5 @@
-//! Provides the path to the `atuin` binary.
+//! Provides the path to the `atuin` binary and the variables that tell it where Atuin's
+//! configuration and data are.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;

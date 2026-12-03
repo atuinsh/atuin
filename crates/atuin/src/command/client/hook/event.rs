@@ -1106,6 +1106,63 @@ mod tests {
         assert_eq!(HookEvent::from_json_str(input, harness).unwrap(), expected);
     }
 
+    /// What [`every_harness_name_parses_with_its_harness_rules`] expects of a harness.
+    enum Outcome {
+        /// An end that reads exit 7 from the bare `tool_response`.
+        ExitSeven,
+        /// An end without an exit.
+        NoExit,
+        /// Nothing, because the event doesn't fit the harness's schema.
+        Skipped,
+    }
+
+    /// Every name and alias that `atuin hook` accepts parses with the rules of the harness that it
+    /// names.
+    ///
+    /// Kiro's names read the exit from a bare `tool_response`. Hermes's names use the Hermes
+    /// schema, which skips this Kiro-shaped event. The other names read no exit from it.
+    #[rstest]
+    #[case::kiro("kiro", Outcome::ExitSeven)]
+    #[case::kiro_cli("kiro-cli", Outcome::ExitSeven)]
+    #[case::hermes("hermes", Outcome::Skipped)]
+    #[case::hermes_agent("hermes-agent", Outcome::Skipped)]
+    #[case::amp("amp", Outcome::NoExit)]
+    #[case::antigravity("antigravity", Outcome::NoExit)]
+    #[case::agy("agy", Outcome::NoExit)]
+    #[case::claude_code("claude-code", Outcome::NoExit)]
+    #[case::claude("claude", Outcome::NoExit)]
+    #[case::codex("codex", Outcome::NoExit)]
+    #[case::copilot("copilot", Outcome::NoExit)]
+    #[case::github_copilot("github-copilot", Outcome::NoExit)]
+    #[case::copilot_cli("copilot-cli", Outcome::NoExit)]
+    #[case::grok("grok", Outcome::NoExit)]
+    #[case::grok_build("grok-build", Outcome::NoExit)]
+    #[case::opencode("opencode", Outcome::NoExit)]
+    #[case::pi("pi", Outcome::NoExit)]
+    #[case::omp("omp", Outcome::NoExit)]
+    #[case::vibe("vibe", Outcome::NoExit)]
+    #[case::mistral_vibe("mistral-vibe", Outcome::NoExit)]
+    fn every_harness_name_parses_with_its_harness_rules(
+        #[case] name: &str,
+        #[case] outcome: Outcome,
+    ) {
+        let input = r#"{"hook_event_name":"PostToolUse","tool_name":"execute_bash","session_id":"example-session","cwd":"/tmp","tool_input":{"command":"exit 7"},"tool_response":"Output:\n\n\n\nExit Code: 7"}"#;
+        let harness = AnyHarness::from_name(name).unwrap();
+
+        let end = |exit| HookEvent::End {
+            tool_use_id: correlation_key("example-session", "exit 7"),
+            exit,
+            transcript: None,
+            duration: None,
+        };
+        let expected = match outcome {
+            Outcome::ExitSeven => Some(end(Some(7))),
+            Outcome::NoExit => Some(end(None)),
+            Outcome::Skipped => None,
+        };
+        assert_eq!(HookEvent::from_json_str(input, harness).unwrap(), expected);
+    }
+
     /// Well-formed JSON that isn't a hook event we model is skipped, not an
     /// error — it decodes cleanly as JSON but doesn't fit the schema.
     #[rstest]

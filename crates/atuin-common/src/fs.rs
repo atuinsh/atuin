@@ -280,10 +280,10 @@ pub fn sync_tree(dir: &Path) -> std::io::Result<()> {
     sync_dir(dir)
 }
 
-/// Whether `a` and `b` refer to the same file.
+/// Whether `a` and `b` name the same file, after following symbolic links.
 ///
-/// Follows symbolic links and recognizes hard links on Unix. When either path cannot be inspected,
-/// falls back to comparing the paths directly.
+/// On Unix, two hard links to one file also name the same file. A path that can't be inspected,
+/// such as one that doesn't exist, names the same file only as an identical path.
 #[must_use]
 pub fn same_file(a: &Path, b: &Path) -> bool {
     if a == b {
@@ -293,10 +293,10 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     {
         use std::os::unix::fs::MetadataExt as _;
 
-        if let (Ok(meta_a), Ok(meta_b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
-            return meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino();
-        }
-        false
+        matches!(
+            (std::fs::metadata(a), std::fs::metadata(b)),
+            (Ok(meta_a), Ok(meta_b)) if meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino()
+        )
     }
     #[cfg(not(unix))]
     {

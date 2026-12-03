@@ -9,6 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::quote;
+
 /// A session to resume, as the harness recorded it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeTarget {
@@ -91,10 +93,10 @@ impl ResumePlan {
     /// The program and its arguments, quoted for the shell, without the `cd`.
     #[must_use]
     pub fn command(&self) -> String {
-        let mut out = String::from(quote(&self.program));
+        let mut out = String::from(quote::sh(&self.program));
         for arg in &self.args {
             out.push(' ');
-            out.push_str(&quote(arg));
+            out.push_str(&quote::sh(arg));
         }
         out
     }
@@ -106,7 +108,7 @@ impl ResumePlan {
         match &self.cwd {
             Some(cwd) => {
                 let cwd = cwd.to_str().ok_or_else(|| ResumeError::NonUtf8Path(cwd.clone()))?;
-                Ok(format!("cd -- {} && {command}", quote(cwd)))
+                Ok(format!("cd -- {} && {command}", quote::sh(cwd)))
             }
             None => Ok(command),
         }
@@ -185,8 +187,6 @@ pub enum ResumeError {
     #[error("the resume command template uses {{{0}}}, which this session does not have")]
     TemplateValueMissing(&'static str),
 }
-
-pub use crate::quote::sh as quote;
 
 /// A plan to run `program` with `args` for `target`, which needs its directory as `cwd`
 /// describes.
@@ -303,7 +303,7 @@ mod tests {
     #[cfg(unix)]
     /// `shell` reads each of `words`, quoted, back as that same word.
     fn assert_reads_back(shell: &str, words: &[&str]) {
-        let quoted: Vec<_> = words.iter().map(|word| quote(word)).collect();
+        let quoted: Vec<_> = words.iter().map(|word| quote::sh(word)).collect();
         let script = format!("printf '<%s>' {}", quoted.join(" "));
         let expected: String = words.iter().map(|word| format!("<{word}>")).collect();
         if let Some(got) = run_in(shell, &script) {

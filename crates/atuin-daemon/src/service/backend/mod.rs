@@ -27,7 +27,8 @@ impl BackendError {
         Self(Box::new(err))
     }
 
-    /// The refusal to replace a daemon that another program runs, when that is this error.
+    /// This error as the refusal to replace a daemon that another program runs, if it is that
+    /// refusal.
     #[must_use]
     pub fn other_program(&self) -> Option<&ExternalRestartError> {
         self.0.downcast_ref().filter(|err| matches!(err, ExternalRestartError::OtherProgram { .. }))
@@ -138,7 +139,8 @@ mod tests {
         ReadyError::Find(ServiceFindError::Replace(err))
     }
 
-    /// Only a daemon that another program runs is a refusal that the user can act on.
+    /// Only the refusal to replace a daemon that another program runs counts, whether stopping or
+    /// spawning met it.
     #[rstest]
     #[case::stopping(replace(ReplaceError::Stop(StopError::Backend(other_program()))), true)]
     #[case::spawning(replace(ReplaceError::Spawn(SpawnError::Backend(other_program()))), true)]

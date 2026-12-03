@@ -17,7 +17,8 @@ use super::{
 pub(super) enum Confirm {
     /// The first screen shows the plan, and the user confirms it there.
     Ask,
-    /// Setup sets the plan up without asking, as `--yes` and `--only` do.
+    /// Setup sets the plan up without asking, as with `--yes`, with `--only`, or when there isn't
+    /// a terminal to ask on.
     Yes,
 }
 
@@ -851,7 +852,9 @@ impl Plan {
         matches!(self.hub(), Some(Hub::On { .. }))
     }
 
-    /// Whether the plan enables at least one feature or sync target.
+    /// Whether the plan turns on any capture, agent connection, or sync.
+    ///
+    /// The plan's other choices, such as the keys and Atuin's mod, each need one of these.
     pub(super) const fn has_any_enabled(&self) -> bool {
         self.shell.0
             || self.output.0

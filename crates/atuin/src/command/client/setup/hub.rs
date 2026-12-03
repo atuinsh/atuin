@@ -320,6 +320,11 @@ async fn restart_daemon(settings: &Settings) -> Result<(), String> {
 /// `err`, from restarting the daemon `manager` runs, followed by the manager's instruction for
 /// restarting it.
 fn with_instruction(err: &RestartError, manager: &ExternalManager) -> String {
+    // The refusal to restart a `brew services` daemon ends with the `brew services stop` command,
+    // which the instruction also gives, next to the restart that reloads the config.
+    if err.other_program().is_some() && manager.brew_formula().is_some() {
+        return manager.to_string();
+    }
     let (err, instruction) = (err.to_string(), manager.to_string());
     // A daemon that recorded no program to run again is refused with the instruction alone.
     // The comparison relies on the error wrappers being `#[error(transparent)]`; a

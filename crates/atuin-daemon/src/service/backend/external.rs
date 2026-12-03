@@ -25,7 +25,7 @@ pub struct External {
 #[derive(Debug, thiserror::Error)]
 pub enum ExternalRestartError {
     #[error(
-        "what runs the daemon starts {}, not this atuin at {}, so restarting it wouldn't bring up \
+        "what runs the daemon starts {}, not this `atuin` at {}, so restarting it wouldn't bring up \
          this build{}",
         .program.display(),
         .ours.display(),
@@ -54,12 +54,16 @@ pub enum ExternalRestartError {
     },
 }
 
-/// The end of [`ExternalRestartError::OtherProgram`], which says how to stop `manager` when the
-/// user can stop it with a command, so that this `atuin` can run the daemon.
+/// The end of the message of [`ExternalRestartError::OtherProgram`].
+///
+/// For a `brew services` job, it says how to stop the job so that this `atuin` can run the daemon.
 fn stop_advice(manager: &ExternalManager) -> impl fmt::Display {
     fmt::from_fn(move |f| match manager.brew_formula() {
         Some(formula) => {
-            write!(f, ". Run `brew services stop {formula}` to let this atuin run the daemon")
+            write!(
+                f,
+                ". Run `brew services stop {formula}` so that this `atuin` can run the daemon"
+            )
         }
         None => Ok(()),
     })
@@ -256,18 +260,18 @@ mod tests {
         assert_eq!(restart.is_ok(), restarts);
     }
 
-    /// A daemon that `brew services` runs from another atuin stays until the user stops the
+    /// A daemon that `brew services` runs from another `atuin` stays until the user stops the
     /// service, so the error says how.
     #[rstest]
     #[case::brew_services(
         "sh.brew.atuin",
-        "what runs the daemon starts /opt/homebrew/opt/atuin/bin/atuin, not this atuin at \
+        "what runs the daemon starts /opt/homebrew/opt/atuin/bin/atuin, not this `atuin` at \
          /opt/preview/atuin, so restarting it wouldn't bring up this build. Run `brew services \
-         stop atuin` to let this atuin run the daemon"
+         stop atuin` so that this `atuin` can run the daemon"
     )]
     #[case::other_job(
         "org.nix-community.home.atuin-daemon",
-        "what runs the daemon starts /opt/homebrew/opt/atuin/bin/atuin, not this atuin at \
+        "what runs the daemon starts /opt/homebrew/opt/atuin/bin/atuin, not this `atuin` at \
          /opt/preview/atuin, so restarting it wouldn't bring up this build"
     )]
     fn other_program_says_how_to_stop_brew_services(#[case] label: &str, #[case] expected: &str) {

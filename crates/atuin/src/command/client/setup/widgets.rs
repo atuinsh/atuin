@@ -126,3 +126,32 @@ pub(super) fn hints(keys: &[(&'static str, &'static str)]) -> Line<'static> {
     }
     Line::from(spans)
 }
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    const TEXT: &str = "Atuin Hub allows you to share your threads, visualize stats, read your \
+                        threads in the browser, and avoid storing your data on your computer.";
+
+    /// A paragraph keeps the screen's last column free for the scrollbar, and wraps no wider than
+    /// [`WRAP_COLUMNS`] on a wide screen.
+    #[rstest]
+    #[case::narrow(50, 10, 39)]
+    #[case::standard(80, 10, WRAP_COLUMNS)]
+    #[case::wide(200, 6, WRAP_COLUMNS)]
+    fn a_paragraph_fits_the_screen(
+        #[case] width: u16,
+        #[case] indent: usize,
+        #[case] columns: usize,
+    ) {
+        let lines: Vec<_> = paragraph(TEXT, indent, width, Style::new()).collect();
+        for line in &lines {
+            assert!(line.width() <= indent + columns, "{lines:#?}");
+        }
+        let words = lines.iter().flat_map(|line| line.spans[1].content.split_whitespace());
+        assert!(words.eq(TEXT.split_whitespace()), "{lines:#?}");
+    }
+}

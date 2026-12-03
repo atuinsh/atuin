@@ -209,26 +209,26 @@ mod tests {
         let store = FakeStore::new();
         let flusher = Flusher::spawn(Arc::downgrade(&store), "test");
 
-        // Clean initial tick skips persist.
+        // The first tick finds the flag clear, so it doesn't persist.
         tokio::task::yield_now().await;
         assert_eq!(store.persists(), 0);
 
-        // Round 1: mark with failure -> flusher leaves flag marked and retries on the next tick.
+        // A failed persist leaves the flag marked, so the next tick persists again. The test
+        // checks the flag only after the retry because `persisted` fires inside `persist`, before
+        // the flusher marks the flag again.
         store.fail.store(true, Ordering::Release);
         store.dirty.mark();
         tokio::time::advance(Flusher::SYNC_INTERVAL).await;
         store.persisted.notified().await;
         assert_eq!(store.persists(), 1);
-        assert!(store.dirty.is_marked());
 
-        // Retry succeeds and clears the flag.
         store.fail.store(false, Ordering::Release);
         tokio::time::advance(Flusher::SYNC_INTERVAL).await;
         store.persisted.notified().await;
         assert_eq!(store.persists(), 2);
         assert!(!store.dirty.is_marked());
 
-        // Round 2: clean tick skips, then a second mark persists cleanly.
+        // A tick with a clear flag doesn't persist, and the next mark gets persisted.
         tokio::time::advance(Flusher::SYNC_INTERVAL).await;
         tokio::task::yield_now().await;
         assert_eq!(store.persists(), 2);

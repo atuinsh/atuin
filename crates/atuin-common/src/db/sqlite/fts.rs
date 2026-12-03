@@ -74,7 +74,56 @@ impl<O> FtsQueryExt for QueryScalar<'_, Sqlite, O, <Sqlite as Database>::Argumen
     }
 }
 
-/// Appends `term` as a quoted FTS5 term to `out`, doubling any embedded `"`.
+/// Escape `terms` into an FTS5 `MATCH` expression in which every term must match. A term of
+/// several words is a phrase, which matches only where they appear together and in that order:
+/// `["T", "K L"]` is translated to `"T" AND "K L"`, effectively.
+///
+/// A NUL byte separates terms, because FTS5 reads a `MATCH` expression only up to its first NUL.
+/// Returns `None` when no term has anything to search.
+#[must_use]
+pub fn match_expression<I>(terms: I) -> Option<String>
+where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+{
+    join_quoted(terms, " ", "")
+}
+
+/// A looser [`match_expression`]: any term may match, and each as a prefix (`"deploy"*` also
+/// matches `deployment`; in a phrase, its last word is the prefix). For a fallback when no single
+/// row contains every term.
+///
+/// A NUL byte separates terms, as in [`match_expression`].
+#[must_use]
+pub fn match_any_expression<I>(terms: I) -> Option<String>
+where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+{
+    join_quoted(terms, " OR ", "*")
+}
+
+/// Quotes each NUL-separated, non-blank part of `terms` and joins the parts with `separator`,
+/// appending `suffix` to each part. Returns `None` when no part is left.
+fn join_quoted<I>(terms: I, separator: &str, suffix: &str) -> Option<String>
+where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+{
+    let mut out = String::new();
+    for term in terms {
+        for part in term.as_ref().split('\0').map(str::trim).filter(|part| !part.is_empty()) {
+            if !out.is_empty() {
+                out.push_str(separator);
+            }
+            push_quoted(&mut out, part);
+            out.push_str(suffix);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Appends `term` to `out` as a quoted FTS5 string, doubling any embedded `"`.
 fn push_quoted(out: &mut String, term: &str) {
     out.push('"');
     for (index, part) in term.split('"').enumerate() {
@@ -84,55 +133,6 @@ fn push_quoted(out: &mut String, term: &str) {
         out.push_str(part);
     }
     out.push('"');
-}
-
-/// Escape `terms` into an FTS5 `MATCH` expression in which every term must match. A term of
-/// several words is a phrase, which matches only where they appear together and in that order:
-/// `["T", "K L"]` is translated to `"T" AND "K L"`, effectively.
-///
-/// Embedded NUL bytes are treated as term separators so SQLite's C-string parser never sees an
-/// unterminated quoted string. Returns `None` when no term contains anything to search.
-#[must_use]
-pub fn match_expression<I>(terms: I) -> Option<String>
-where
-    I: IntoIterator,
-    I::Item: AsRef<str>,
-{
-    let mut out = String::new();
-    for term in terms {
-        for part in term.as_ref().split('\0').map(str::trim).filter(|part| !part.is_empty()) {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            push_quoted(&mut out, part);
-        }
-    }
-    (!out.is_empty()).then_some(out)
-}
-
-/// A looser [`match_expression`]: any term may match, and each as a prefix (`"deploy"*` also
-/// matches `deployment`; in a phrase, its last word is the prefix). For a fallback when no single
-/// row contains every term.
-///
-/// Embedded NUL bytes are treated as term separators so SQLite's C-string parser never sees an
-/// unterminated quoted string.
-#[must_use]
-pub fn match_any_expression<I>(terms: I) -> Option<String>
-where
-    I: IntoIterator,
-    I::Item: AsRef<str>,
-{
-    let mut out = String::new();
-    for term in terms {
-        for part in term.as_ref().split('\0').map(str::trim).filter(|part| !part.is_empty()) {
-            if !out.is_empty() {
-                out.push_str(" OR ");
-            }
-            push_quoted(&mut out, part);
-            out.push('*');
-        }
-    }
-    (!out.is_empty()).then_some(out)
 }
 
 /// [`match_expression`] over the words of `input`, for search as you type: the last word also
@@ -159,6 +159,7 @@ mod tests {
     use std::ops::Range;
 
     use pretty_assertions::assert_eq;
+    use proptest::prelude::*;
     use rstest::rstest;
     use sqlx::Row;
 
@@ -271,6 +272,21 @@ mod tests {
         assert!(matches!(h.sanitize(&marked), Cow::Borrowed(_)));
     }
 
+    proptest! {
+        #[rstest]
+        fn expressions_never_contain_nul(terms in proptest::collection::vec(".*", 0..4)) {
+            prop_assert!(!match_expression(&terms).is_some_and(|expr| expr.contains('\0')));
+            prop_assert!(!match_any_expression(&terms).is_some_and(|expr| expr.contains('\0')));
+        }
+
+        #[rstest]
+        fn a_nul_separates_terms(terms in proptest::collection::vec("[^\\x00]*", 0..4)) {
+            let joined = terms.join("\0");
+            prop_assert_eq!(match_expression([&joined]), match_expression(&terms));
+            prop_assert_eq!(match_any_expression([&joined]), match_any_expression(&terms));
+        }
+    }
+
     #[rstest]
     #[case::single_term(&["error"], Some("\"error\""))]
     #[case::terms_are_anded(&["build", "failed"], Some("\"build\" \"failed\""))]
@@ -295,6 +311,7 @@ mod tests {
     #[case::only_the_last_term("cargo tes", Some("\"cargo\" \"tes\"*"))]
     #[case::trailing_whitespace_finishes_the_term("cargo ", Some("\"cargo\""))]
     #[case::embedded_quote_is_doubled("a\"b", Some("\"a\"\"b\"*"))]
+    #[case::embedded_nul_splits_terms("foo\0ba", Some("\"foo\" \"ba\"*"))]
     #[case::empty_is_none("", None)]
     #[case::whitespace_only_is_none("  \t ", None)]
     fn prefix_match_expression_prefixes_the_last_term(

@@ -40,8 +40,8 @@ impl From<UpperEnd> for RangeEnd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ParseRangeEndError {
     #[error(
-        "give an RFC 3339 time (2026-11-14T09:30:00+01:00), how long ago (2h, 1d 12h), or a date \
-         such as 'yesterday' or '3 days ago'"
+        "give an RFC 3339 time such as '2026-11-14T09:30:00+01:00', a duration to count back from \
+         now such as '2h' or '1d 12h', or a date such as 'yesterday' or '3 days ago'"
     )]
     Unrecognized,
     #[error("the time is out of range")]
@@ -64,10 +64,9 @@ impl Dialect {
         end: RangeEnd,
     ) -> Result<Timestamp, ParseRangeEndError> {
         let text = text.trim();
-        let ago = || humantime::parse_duration(text).ok();
         let at = if let Ok(at) = text.parse::<Timestamp>() {
             at
-        } else if let Some(ago) = ago() {
+        } else if let Ok(ago) = humantime::parse_duration(text) {
             now.timestamp().checked_sub(ago).map_err(|_| ParseRangeEndError::OutOfRange)?
         } else {
             self.parse_day_or_date(text, now, end)?
@@ -85,7 +84,6 @@ impl Dialect {
         now: &ZonedDateTime,
         end: RangeEnd,
     ) -> Result<Timestamp, ParseRangeEndError> {
-        let text = text.trim();
         if text.eq_ignore_ascii_case("today") {
             return day_boundary(now, end);
         }
@@ -118,10 +116,12 @@ impl Dialect {
         if at.start_of_day().ok().as_ref() != Some(at) {
             return false;
         }
-        let at_clock = |clock: &str| {
-            let mut timed = String::with_capacity(text.len() + clock.len() + 1);
-            timed.push_str(text);
-            timed.push(' ');
+        let mut timed = String::with_capacity(text.len() + " 01:00".len());
+        timed.push_str(text);
+        timed.push(' ');
+        let day_len = timed.len();
+        let mut at_clock = |clock: &str| {
+            timed.truncate(day_len);
             timed.push_str(clock);
             self.parse_at(&timed, now.timestamp(), now.offset().seconds()).ok()
         };

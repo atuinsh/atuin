@@ -207,7 +207,7 @@ mod tests {
         }
         gc.stop().await;
 
-        assert_eq!(store.evictions(), Vec::<u64>::new());
+        assert!(store.evictions().is_empty());
     }
 
     #[rstest]
@@ -217,24 +217,24 @@ mod tests {
         store.fail.store(true, Ordering::Relaxed);
         let gc = Gc::spawn(Arc::clone(&store), ByteSize::b(1_000));
 
-        // Round 1: initial tick fails to evict, so usage stays above trigger.
+        // The first tick fails to evict, so the usage stays above the trigger.
         store.evicted.notified().await;
         assert_eq!(store.evictions(), [80]);
         assert_eq!(store.estimated_disk_space(), 980);
 
-        // Round 2: next tick retries and trims usage down to target (900).
+        // The next tick tries again and trims the usage down to the target of 900.
         store.fail.store(false, Ordering::Relaxed);
         tokio::time::advance(Gc::INTERVAL).await;
         store.evicted.notified().await;
         assert_eq!(store.evictions(), [80, 80]);
         assert_eq!(store.estimated_disk_space(), 900);
 
-        // Quiet tick while under trigger does not call evict.
+        // A tick doesn't evict when the usage is under the trigger.
         tokio::time::advance(Gc::INTERVAL).await;
         tokio::task::yield_now().await;
         assert_eq!(store.evictions(), [80, 80]);
 
-        // Round 3: growth past trigger evicts again.
+        // Growth past the trigger makes the next tick evict again.
         store.usage.add(60);
         tokio::time::advance(Gc::INTERVAL).await;
         store.evicted.notified().await;

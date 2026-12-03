@@ -397,6 +397,27 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn evict_removes_the_oldest_output_from_the_store_and_search() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = temp_backend(dir.path()).await;
+        for n in 1..=3u128 {
+            backend.capture(hid(n), cap(&format!("evictable out{n}"))).await.expect("capture");
+        }
+        let before = backend.estimated_disk_space();
+
+        backend.evict(1).await.expect("evict");
+
+        assert!(backend.get(hid(1)).await.expect("get").is_none());
+        assert!(backend.get(hid(2)).await.expect("get").is_some());
+        let hits = search_hits(&backend, ["evictable"], 10).await;
+        let mut ids: Vec<_> = hits.iter().map(|hit| hit.history_id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [hid(2), hid(3)]);
+        assert!(backend.estimated_disk_space() < before);
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn search_hides_index_entries_whose_capture_is_gone() {
         let dir = tempfile::tempdir().expect("tempdir");
         let backend = temp_backend(dir.path()).await;

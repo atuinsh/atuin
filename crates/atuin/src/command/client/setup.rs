@@ -523,6 +523,17 @@ impl Found {
         }
     }
 
+    /// Whether `agent`'s configuration held Atuin's MCP server when setup started.
+    #[cfg(feature = "ai")]
+    fn mcp_entry(&self, agent: AnyHarness) -> McpEntry {
+        let has = self.connections.iter().any(|(a, how)| how.mcp && a.name() == agent.name());
+        if has {
+            McpEntry::Present
+        } else {
+            McpEntry::Absent
+        }
+    }
+
     fn mcp_agents(&self) -> Vec<AnyHarness> {
         self.connections.iter().filter(|(_, how)| how.mcp).map(|&(agent, _)| agent).collect()
     }
@@ -538,7 +549,7 @@ impl Found {
 
     /// Whether Atuin is already set up on this machine, so turning everything off still removes
     /// existing setup.
-    pub(super) fn is_set_up(&self) -> bool {
+    fn is_set_up(&self) -> bool {
         self.hooked
             || !self.inits.is_empty()
             || !self.connections.is_empty()
@@ -681,11 +692,11 @@ fn send_also(tx: &Updates, step: Step, status: Status) {
 }
 
 /// What [`apply`] produced for the steps that follow it.
-pub(super) struct Applied {
+struct Applied {
     /// What setup offers to import, once sign-in has said what the account holds.
-    pub(super) offer: Offer,
+    offer: Offer,
     /// Settings reloaded after writing the config.
-    pub(super) settings: Arc<Settings>,
+    settings: Arc<Settings>,
 }
 
 /// Do what `plan` says, telling the screen as it goes, up to the imports and Atuin Hub.
@@ -1331,7 +1342,7 @@ async fn connect(plan: &Plan, found: &Found, scope: Scope<'_>, tx: &Updates) -> 
         change_mods(&mods, tx).await;
     }
     if let Some(mcp) = mcp {
-        connect_agents(&mcp, tx).await;
+        connect_agents(&mcp, found, tx).await;
     }
     touched
 }
@@ -1682,7 +1693,7 @@ async fn start_daemon(settings: &Settings, tx: &Updates) {
     drop(quiet);
     let status = match started {
         Ok(_) => Status::Done("Started the daemon".into()),
-        // A refusal already says how to let this `atuin` run the daemon.
+        // `atuin daemon start` would meet the same refusal.
         Err(e) => Status::Failed(e.other_program().map_or_else(
             || format!("Couldn't start the daemon ({e:#}): run `atuin daemon start`"),
             |refusal| format!("Couldn't start the daemon: {refusal}"),
@@ -1727,18 +1738,18 @@ async fn stop_daemon(_: &Settings, tx: &Updates) {
 
 /// Connect the agents `changes` adds to Atuin's MCP server, and disconnect those it removes.
 #[cfg(feature = "ai")]
-async fn connect_agents(changes: &Changes<AnyHarness>, tx: &Updates) {
+async fn connect_agents(changes: &Changes<AnyHarness>, found: &Found, tx: &Updates) {
     let now = SystemTime::now();
     let pool = BlockingPool::new(NonZeroUsize::MIN);
     let mut connected = Vec::new();
     let mut failed = Vec::new();
     let mut connect = Vec::new();
     for &agent in &changes.add {
-        match McpAction::for_agent(agent, now, &pool).await {
+        match McpAction::for_agent(agent, found.mcp_entry(agent), now, &pool).await {
             McpAction::Connect => connect.push(agent),
             McpAction::ReportStale { command } => failed.push(format!(
-                "{} (`{command}` isn't on your PATH, so setup couldn't point its Atuin MCP server \
-                 at this `atuin`: run setup again where `{command}` is on your PATH)",
+                "{} (`{command}` isn't on your PATH, so its Atuin MCP server may still run \
+                 another `atuin`: run setup again where `{command}` is on your PATH)",
                 agent.display_name(),
             )),
             McpAction::ReportMissing { command, ago } => failed.push(format!(
@@ -1836,26 +1847,31 @@ enum McpEntry {
 
 #[cfg(feature = "ai")]
 impl McpAction {
-    async fn for_agent(agent: AnyHarness, now: SystemTime, pool: &BlockingPool) -> Self {
+    /// The action for `agent`, whose configuration holds Atuin's MCP server as `entry` says.
+    async fn for_agent(
+        agent: AnyHarness,
+        entry: McpEntry,
+        now: SystemTime,
+        pool: &BlockingPool,
+    ) -> Self {
         let Some(command) = agent.mcp_program() else {
             return Self::Connect;
         };
         if is_executable_with_path_search(command) {
             return Self::Connect;
         }
-        let entry = match agent.has_mcp().await {
-            Ok(true) => return Self::without_command(command, McpEntry::Present, None),
-            Ok(false) | Err(_) => McpEntry::Absent,
+        let ago = match entry {
+            // Setup reports the entry regardless of when the agent was used.
+            McpEntry::Present => None,
+            McpEntry::Absent => {
+                let sessions = agent.sessions(pool);
+                let last_active = tokio::task::spawn_blocking(move || sessions?.last_active());
+                let last_active = last_active.await.ok().flatten();
+                // A session with a timestamp in the future counts as brand new.
+                last_active.map(|at| now.duration_since(at).unwrap_or_default())
+            }
         };
-        let sessions = agent.sessions(pool);
-        let last_active = tokio::task::spawn_blocking(move || sessions?.last_active());
-        let last_active = last_active.await.ok().flatten();
-        // A session with a timestamp in the future counts as brand new.
-        Self::without_command(
-            command,
-            entry,
-            last_active.map(|at| now.duration_since(at).unwrap_or_default()),
-        )
+        Self::without_command(command, entry, ago)
     }
 
     /// The action for an agent whose `command` isn't on `PATH`, and whose configuration holds
@@ -4037,17 +4053,12 @@ mod tests {
     #[case::yes_upload(&["--yes", "--sync-mode", "upload"], SyncMode::Upload)]
     fn sync_mode_flag_sets_mode(found: Found, #[case] args: &[&str], #[case] expected: SyncMode) {
         let cmd = setup(args);
-        let plan = cmd
-            .plan(
-                &found,
-                if cmd.yes || cmd.only {
-                    Confirm::Yes
-                } else {
-                    Confirm::Ask
-                },
-            )
-            .unwrap()
-            .effective();
+        let confirm = if cmd.yes || cmd.only {
+            Confirm::Yes
+        } else {
+            Confirm::Ask
+        };
+        let plan = cmd.plan(&found, confirm).unwrap().effective();
         assert_eq!(plan.sync_mode, SyncModeChoice(expected));
     }
 

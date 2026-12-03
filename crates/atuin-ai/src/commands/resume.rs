@@ -52,6 +52,7 @@ use std::sync::Arc;
 use atuin_client::ai_session::{Analysis, AtuinSessionId, HarnessKind, HarnessSession, SourceId};
 use atuin_client::settings::{AiSessionFilterMode, Settings};
 use atuin_client::theme::ThemeManager;
+use atuin_common::quote;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
 use atuin_common::time::DateTimeExt as _;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
@@ -62,7 +63,7 @@ use jiff::tz::TimeZone;
 use super::session::{HarnessArg, one_line};
 use crate::resume_tui::catchup::{self, CatchUp, Held};
 use crate::resume_tui::rebuild::{DaemonProbe, RebuildProbe};
-use crate::resume_tui::resumer::{HarnessResumer, NotResumable, Resume, quote, shell_line};
+use crate::resume_tui::resumer::{HarnessResumer, NotResumable, Resume, shell_line};
 use crate::resume_tui::sidecar::SidecarSource;
 use crate::resume_tui::source::{Relation, harness_arg, harness_label};
 use crate::resume_tui::{
@@ -603,7 +604,7 @@ async fn pick_head(
 /// What to say when catching `row` up needs a choice: why, and the flags that make it. Ids are
 /// agent-supplied: shown without their control characters.
 fn choice_note(row: &SessionRow, held: &Held, here: &str) -> String {
-    let id = quote(row.handle.session.as_ref());
+    let id = quote::sh(row.handle.session.as_ref());
     let id = id.escape_non_printable();
     let status = held.status();
     let mut note =
@@ -612,7 +613,7 @@ fn choice_note(row: &SessionRow, held: &Held, here: &str) -> String {
         let pick = if held.chosen == 0 {
             String::new()
         } else {
-            format!(" --branch {}", quote(&branch.selector).escape_non_printable())
+            format!(" --branch {}", quote::sh(&branch.selector).escape_non_printable())
         };
         note.push_str(&format!(
             ", `atuin threads resume {id} --fork{pick}` forks it from {}'s branch",
@@ -627,7 +628,7 @@ fn choice_note(row: &SessionRow, held: &Held, here: &str) -> String {
         let pick = if named.is_none() && held.switches().count() == 1 {
             String::new()
         } else {
-            format!(" --branch {}", quote(&branch.selector).escape_non_printable())
+            format!(" --branch {}", quote::sh(&branch.selector).escape_non_printable())
         };
         note.push_str(&format!(
             ", `atuin threads resume {id} --switch{pick}` switches this copy to {}'s branch",
@@ -1113,7 +1114,7 @@ mod tests {
         match printable_line(&plan) {
             Ok(line) => {
                 assert!(printable, "{line:?}");
-                let id = atuin_common::harnesstools::resume::quote(id);
+                let id = quote::sh(id);
                 assert_eq!(line, format!("claude --resume {id}"));
             }
             Err(err) => {

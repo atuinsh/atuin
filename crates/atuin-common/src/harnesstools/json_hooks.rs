@@ -124,6 +124,8 @@ pub async fn install_prompt_hook_in(
 
 /// Applies `edit` to the `hooks` object of the JSON config at `config_path`, or of `skeleton`
 /// when there is no config yet, and writes the config back when `edit` says that it changed.
+///
+/// Returns [`InstallHookError::AlreadyInstalled`] when `edit` says that nothing changed.
 async fn edit_hooks(
     config_path: &Path,
     skeleton: Value,

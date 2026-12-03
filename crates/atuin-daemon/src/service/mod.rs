@@ -109,15 +109,35 @@ impl ReadyError {
     /// The refusal to replace a daemon that another program runs, when that refusal is why the
     /// daemon isn't ready.
     ///
-    /// The refusal's message says how the user can let this `atuin` run the daemon.
+    /// The refusal's message names the program, and for `brew services` it says how to stop the
+    /// service so that this `atuin` can run the daemon.
     #[must_use]
     pub fn other_program(&self) -> Option<&ExternalRestartError> {
-        let Self::Find(ServiceFindError::Replace(replace)) = self else {
-            return None;
-        };
-        match replace {
-            ReplaceError::Stop(StopError::Backend(err))
-            | ReplaceError::Spawn(SpawnError::Backend(err)) => err.other_program(),
+        match self {
+            Self::Find(ServiceFindError::Replace(replace)) => replace.other_program(),
+            _ => None,
+        }
+    }
+}
+
+impl RestartError {
+    /// The refusal to replace a daemon that another program runs, when that refusal is why the
+    /// restart failed.
+    #[must_use]
+    pub fn other_program(&self) -> Option<&ExternalRestartError> {
+        match self {
+            Self::Replace(replace) => replace.other_program(),
+            Self::StartupLock(_) => None,
+        }
+    }
+}
+
+impl ReplaceError {
+    fn other_program(&self) -> Option<&ExternalRestartError> {
+        match self {
+            Self::Stop(StopError::Backend(err)) | Self::Spawn(SpawnError::Backend(err)) => {
+                err.other_program()
+            }
             _ => None,
         }
     }

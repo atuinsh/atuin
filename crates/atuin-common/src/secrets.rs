@@ -639,6 +639,38 @@ fn is_multiline_opener(value: &str) -> bool {
 /// Redaction ran past its deadline (see [`Redactor::redact_within`]).
 struct TooSlow;
 
+/// How many patterns [`redact_once`] runs per read of the clock. Reading the clock costs more
+/// than running most patterns on a short line.
+const DEADLINE_STRIDE: usize = 16;
+
+/// The deadline of one [`redact_once`] pass, which reads the clock before every
+/// [`DEADLINE_STRIDE`]th pattern, starting with the first.
+struct Deadline {
+    at: Option<Instant>,
+    patterns_run: usize,
+}
+
+impl Deadline {
+    const fn new(at: Option<Instant>) -> Self {
+        Self {
+            at,
+            patterns_run: 0,
+        }
+    }
+
+    /// Counts a pattern that is about to run, and returns [`TooSlow`] if the clock is due to be
+    /// read and the deadline has passed.
+    fn check(&mut self) -> Result<(), TooSlow> {
+        let due = self.patterns_run.is_multiple_of(DEADLINE_STRIDE);
+        self.patterns_run += 1;
+        if due && self.at.is_some_and(|at| Instant::now() >= at) {
+            Err(TooSlow)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// A single pass over `s`, replacing every credential that `redactor`'s patterns can locate with
 /// [`REDACTED`]; returns [`TooSlow`] once `deadline` passes.
 fn redact_once<'a>(
@@ -646,22 +678,9 @@ fn redact_once<'a>(
     redactor: &Redactor,
     deadline: Option<Instant>,
 ) -> Result<Cow<'a, str>, TooSlow> {
-    // Reading the clock before every pattern costs more than most patterns on short lines, so
-    // the clock is read before every `DEADLINE_STRIDE`th pattern, starting with the first.
-    const DEADLINE_STRIDE: usize = 16;
-
-    let mut patterns_run = 0_usize;
-    let mut check_deadline = || {
-        let due = patterns_run.is_multiple_of(DEADLINE_STRIDE);
-        patterns_run += 1;
-        if due && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            Err(TooSlow)
-        } else {
-            Ok(())
-        }
-    };
+    let mut deadline = Deadline::new(deadline);
     let mut spans: Vec<Range<usize>> = Vec::new();
-    let tables: &[Table] = if redactor.builtin == BuiltinSecrets::On {
+    let tables: &[Table] = if matches!(redactor.builtin, BuiltinSecrets::On) {
         &*REDACTION
     } else {
         &[]
@@ -672,7 +691,7 @@ fn redact_once<'a>(
             None => Either::Right(0..table.regexes.len()),
         };
         for i in candidates {
-            check_deadline()?;
+            deadline.check()?;
             // A YAML or shell block opener (`|`, `<<EOF`) is where a value starts, not the
             // value.
             spans.extend(table.spans(i, s).filter(|span| !is_multiline_opener(&s[span.clone()])));
@@ -680,7 +699,7 @@ fn redact_once<'a>(
     }
     // The user's own: the `secret` group where one names it, else the whole match.
     for regex in &redactor.extra {
-        check_deadline()?;
+        deadline.check()?;
         spans.extend(
             regex.captures_iter(s).filter_map(|caps| {
                 caps.name(SECRET_GROUP).or_else(|| caps.get(0)).map(|m| m.range())
@@ -738,8 +757,7 @@ pub const REDACT_BUDGET: Duration = if cfg!(debug_assertions) {
     Duration::from_millis(250)
 };
 
-/// Whether a [`Redactor`] removes the secrets that Atuin recognizes by default, which the
-/// `secrets_filter` setting turns on and off.
+/// Whether a [`Redactor`] also removes the secrets that Atuin recognizes by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BuiltinSecrets {
     On,
@@ -783,7 +801,8 @@ impl Redactor {
 
     /// [`Self::redact`], or `None` once it has taken `budget`: text that can't be redacted
     /// quickly (a hostile line, a pathological pattern of the user's) is better not kept than
-    /// kept slowly. Checked between patterns, so it can overrun by one pattern's scan.
+    /// kept slowly. Checked between patterns, so it can overrun by the scans of up to 16
+    /// patterns.
     #[must_use]
     pub fn redact_within<'a>(&self, s: &'a str, budget: Duration) -> Option<Cow<'a, str>> {
         self.redact_by(s, Some(Instant::now() + budget)).ok()
@@ -830,14 +849,16 @@ impl Redactor {
 mod tests {
     use std::borrow::Cow;
     use std::sync::LazyLock;
+    use std::time::{Duration, Instant};
 
     use proptest::prelude::*;
     use regex::RegexSet;
     use rstest::rstest;
 
     use super::{
-        REDACTED, REDACTION, Redactor, SECRET_GROUP, VENDOR_REGEXES, contains_secret,
-        history_patterns, output_unsafe, redact, redaction_patterns, vendors,
+        BuiltinSecrets, DEADLINE_STRIDE, Deadline, REDACTED, REDACTION, Redactor, SECRET_GROUP,
+        TooSlow, VENDOR_REGEXES, contains_secret, history_patterns, output_unsafe, redact,
+        redaction_patterns, vendors,
     };
 
     pub(super) struct Test {
@@ -1748,40 +1769,63 @@ mod tests {
         #[case] input: &str,
         #[case] expected: &str,
     ) {
-        let redactor =
-            Redactor::new(vec![regex::Regex::new(pattern).unwrap()], super::BuiltinSecrets::On);
+        let redactor = Redactor::new(vec![regex::Regex::new(pattern).unwrap()], BuiltinSecrets::On);
         assert_eq!(redactor.redact(input), expected);
     }
 
+    fn users_patterns_only() -> Redactor {
+        Redactor::new(vec![regex::Regex::new(r"ACME-[0-9]{6}").unwrap()], BuiltinSecrets::Off)
+    }
+
+    /// A zero budget gives up before the first pattern runs, on short text as on long text.
     #[rstest]
-    fn redaction_past_its_budget_gives_up() {
-        let line = "atuin login ".repeat(87_381);
-        assert!(Redactor::default().redact_within(&line, std::time::Duration::ZERO).is_none());
-        assert!(
-            Redactor::default().redact_within("short text", std::time::Duration::ZERO).is_none()
-        );
+    #[case::long_line(Redactor::default(), "atuin login ".repeat(87_381))]
+    #[case::short_text(Redactor::default(), "short text".to_owned())]
+    #[case::users_patterns_only(users_patterns_only(), "ACME-123456".to_owned())]
+    fn redaction_past_its_budget_gives_up(#[case] redactor: Redactor, #[case] text: String) {
+        assert!(redactor.redact_within(&text, Duration::ZERO).is_none());
+    }
 
-        let extra_only = Redactor::new(
-            vec![regex::Regex::new(r"ACME-[0-9]{6}").unwrap()],
-            super::BuiltinSecrets::Off,
-        );
-        assert!(extra_only.redact_within("ACME-123456", std::time::Duration::ZERO).is_none());
-        assert_eq!(
-            extra_only.redact_within("id ACME-123456", std::time::Duration::from_secs(5)),
-            Some(Cow::Owned("id ****".to_owned()))
-        );
+    /// Redaction that finishes within its budget returns the redacted text. A redactor without
+    /// patterns never reads the clock, so it finishes even with a zero budget.
+    #[rstest]
+    #[case::users_patterns_only(
+        users_patterns_only(),
+        "id ACME-123456",
+        Duration::from_secs(5),
+        Cow::Owned("id ****".to_owned())
+    )]
+    #[case::clean(
+        Redactor::default(),
+        "nothing to see",
+        Duration::from_secs(5),
+        Cow::Borrowed("nothing to see")
+    )]
+    #[case::without_patterns(
+        Redactor::new(Vec::new(), BuiltinSecrets::Off),
+        "anything",
+        Duration::ZERO,
+        Cow::Borrowed("anything")
+    )]
+    fn redaction_within_its_budget_finishes(
+        #[case] redactor: Redactor,
+        #[case] text: &str,
+        #[case] budget: Duration,
+        #[case] expected: Cow<'_, str>,
+    ) {
+        assert_eq!(redactor.redact_within(text, budget), Some(expected));
+    }
 
-        let inactive = Redactor::new(Vec::new(), super::BuiltinSecrets::Off);
-        assert_eq!(
-            inactive.redact_within("anything", std::time::Duration::ZERO),
-            Some(Cow::Borrowed("anything"))
-        );
-
-        let clean = "nothing to see";
-        assert_eq!(
-            Redactor::default().redact_within(clean, std::time::Duration::from_secs(5)),
-            Some(Cow::Borrowed(clean))
-        );
+    /// The clock is read before every `DEADLINE_STRIDE`th pattern, starting with the first, so a
+    /// deadline that has passed stops the pass at the first pattern or at the next stride.
+    #[rstest]
+    fn the_deadline_is_checked_once_per_stride() {
+        let mut deadline = Deadline::new(Some(Instant::now()));
+        assert!(matches!(deadline.check(), Err(TooSlow)));
+        for _ in 1..DEADLINE_STRIDE {
+            assert!(deadline.check().is_ok());
+        }
+        assert!(matches!(deadline.check(), Err(TooSlow)));
     }
 
     /// What a structural pattern finds that is plainly not a credential stays.
