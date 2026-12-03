@@ -164,7 +164,7 @@ mod tests {
     use super::*;
 
     fn page() -> Permission {
-        Permission::new("atuin-desktop-capture (dev1)")
+        Permission::new("atuin-desktop-capture (alice)")
     }
 
     fn press(page: &mut Permission, keys: &[KeyEvent]) -> Option<PageAction> {
@@ -209,8 +209,8 @@ mod tests {
         for expected in [
             "Desktop capture needs a permission",
             "System Settings → Privacy & Security → Accessibility, turn on atuin-desktop-capture \
-             (dev1).",
-            "If macOS asks whether atuin-desktop-capture (dev1) may control this computer",
+             (alice).",
+            "If macOS asks whether atuin-desktop-capture (alice) may control this computer",
             "Waiting for the permission…",
             "Open System Settings again",
             "Turn off desktop capture",

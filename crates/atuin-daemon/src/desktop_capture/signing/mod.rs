@@ -493,7 +493,7 @@ mod tests {
     #[tokio::test]
     async fn removal_leaves_only_the_files_of_others(signing_dir: SigningDir) {
         let root = signing_dir.dir.path();
-        std::fs::write(root.join(NAME), "atuin-desktop-capture (dev1)").expect("write");
+        std::fs::write(root.join(NAME), "atuin-desktop-capture (alice)").expect("write");
         for name in [FINGERPRINT, PASSWORD, STAMP, LOCK, "stopped"] {
             std::fs::write(root.join(name), b"x").expect("write");
         }
@@ -556,7 +556,7 @@ mod tests {
     /// `helper_name` requires `signing.name` to exist and hold exactly one non-hidden file name.
     #[rstest]
     #[case::absent(None, Err(()))]
-    #[case::stored(Some("atuin-desktop-capture (dev1)\n"), Ok("atuin-desktop-capture (dev1)"))]
+    #[case::stored(Some("atuin-desktop-capture (alice)\n"), Ok("atuin-desktop-capture (alice)"))]
     #[case::dotted(Some("atuin-desktop-capture (j.doe)"), Ok("atuin-desktop-capture (j.doe)"))]
     #[case::path(Some("../atuin-desktop-capture"), Err(()))]
     #[case::hidden(Some(".atuin-desktop-capture"), Err(()))]
@@ -632,8 +632,8 @@ mod tests {
     #[tokio::test]
     async fn removal_takes_the_named_copy(signing_dir: SigningDir) {
         let root = signing_dir.dir.path();
-        std::fs::write(root.join(NAME), "atuin-desktop-capture (dev1)").expect("write");
-        std::fs::write(root.join("atuin-desktop-capture (dev1)"), b"copy").expect("write");
+        std::fs::write(root.join(NAME), "atuin-desktop-capture (alice)").expect("write");
+        std::fs::write(root.join("atuin-desktop-capture (alice)"), b"copy").expect("write");
 
         let removed = signing_dir.signing.remove().await.expect("removal");
 

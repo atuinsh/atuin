@@ -344,7 +344,7 @@ async fn generate_pkcs12(scratch: &Path, password: &str) -> Result<PathBuf, Sign
 }
 
 /// The name of the signed copy for the user of this process, such as
-/// `atuin-desktop-capture (dev1)`.
+/// `atuin-desktop-capture (alice)`.
 ///
 /// System Settings lists one copy for each account that turned capture on, and the name shows each
 /// user which copy belongs to that user. When `$USER` is absent or unusable as part of a file
@@ -410,7 +410,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::user("dev1", "atuin-desktop-capture (dev1)")]
+    #[case::user("alice", "atuin-desktop-capture (alice)")]
     #[case::dotted("j.doe", "atuin-desktop-capture (j.doe)")]
     #[case::slash("a/b", "atuin-desktop-capture")]
     #[case::empty("", "atuin-desktop-capture")]

@@ -468,7 +468,7 @@ mod tests {
 
     const TEST_CERT: &str = "73C51BC4BE620CC33DEBD9BF506E79D4DEF22DBE";
     const OTHER_CERT: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
-    const TEST_COPY_NAME: &str = "atuin-desktop-capture (dev1)";
+    const TEST_COPY_NAME: &str = "atuin-desktop-capture (alice)";
 
     struct SignedSetup {
         _dir: tempfile::TempDir,
