@@ -2,10 +2,10 @@
 
 use std::fmt::Write as _;
 
-use atuin_client::settings::{Dialect, ParseDateError, Settings};
+use atuin_client::settings::{Dialect, RangeEnd, Settings};
 use atuin_common::range::Clamped;
-use jiff::ZonedDateTime;
 use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -26,8 +26,11 @@ pub struct AtuinThreadsListToolCall {
     /// Only sessions from this AI harness. Omit for every harness.
     #[serde(default)]
     pub harness: Option<HarnessArg>,
-    /// Only sessions active at or after this time, e.g. 'today', 'yesterday', '3 days ago',
-    /// '2026-09-01'. Relative dates are in the user's local time.
+    /// Only sessions active at or after this time.
+    ///
+    /// Give an RFC 3339 time, a duration to count back from now such as '2h' or '1d 12h', or a
+    /// date such as 'today', 'yesterday', '3 days ago', or '2026-09-01'. A date without a clock
+    /// time means the start of that day. Dates are in the user's local time.
     #[serde(default)]
     pub since: Option<String>,
     /// Maximum number of sessions to return, newest first.
@@ -43,28 +46,18 @@ pub struct AtuinThreadsListToolCall {
 
 impl AtuinThreadsListToolCall {
     pub(crate) async fn execute(&self, settings: &Settings, caller: &Caller<'_>) -> ToolOutcome {
+        let tz = TimeZone::system();
+        let since = match self.since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(since) => {
+                let now = Timestamp::now().to_zoned_datetime(tz.clone());
+                Some(parse_since(since, &now, settings.dialect)?)
+            }
+        };
         let mut client = connect(settings).await?;
         let harness = self.harness.map(Into::into);
         let root = resolve_cwd(self.cwd.as_deref())?;
         let limit = self.limit.get() as usize;
-        let tz = TimeZone::system();
-
-        let since = match self.since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            None => None,
-            Some(since) => {
-                let now = jiff::Timestamp::now().to_zoned_datetime(tz.clone());
-
-                match parse_since(since, &now, settings.dialect) {
-                    Ok(parsed) => Some(parsed),
-                    Err(e) => {
-                        return Err(format!(
-                            "Could not parse since {since:?} ({e}). Try 'today', '2 days ago' or \
-                             a date like '2026-09-01'."
-                        ));
-                    }
-                }
-            }
-        };
 
         // The whole listing, not just a page: it also identifies the caller's own session, and
         // with a cwd filter, the sessions outside it say whether the project lives elsewhere too.
@@ -115,61 +108,19 @@ impl AtuinThreadsListToolCall {
     }
 }
 
-/// [`Dialect::parse_date`] resolves "today" and "yesterday" to now's time of day on that date,
-/// but as a lower bound they mean the whole day. That day starts at its own midnight in `now`'s
-/// zone, so a DST change since doesn't shift the bound by an hour.
-fn parse_since(
-    since: &str,
-    now: &ZonedDateTime,
-    dialect: Dialect,
-) -> Result<jiff::Timestamp, ParseDateError> {
-    let parsed = dialect.parse_date(since, now)?;
-
-    if !since.eq_ignore_ascii_case("today") && !since.eq_ignore_ascii_case("yesterday") {
-        return Ok(parsed.timestamp());
-    }
-
-    // The date the parse landed on at the offset it worked in, which is `now`'s.
-    let date = now.offset().to_datetime(parsed.timestamp()).date();
-    date.to_zoned_datetime(now.time_zone().clone())
-        .map(|midnight| midnight.timestamp())
-        .map_err(|_| ParseDateError::OutOfRange)
+/// Reads `since` as the start of the listing, or returns the error that the model sees.
+fn parse_since(since: &str, now: &ZonedDateTime, dialect: Dialect) -> Result<Timestamp, String> {
+    dialect
+        .parse_range_end(since, now, RangeEnd::Start)
+        .map_err(|e| format!("Could not read since {since:?}: {e}."))
 }
 
 #[cfg(test)]
 mod tests {
-    use jiff::tz::offset;
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
-
-    #[rstest]
-    #[case("today", "2026-09-29T00:00:00+01:00".parse::<jiff::Timestamp>().unwrap())]
-    #[case("Yesterday", "2026-09-28T00:00:00+01:00".parse::<jiff::Timestamp>().unwrap())]
-    #[case("3 hours ago", "2026-09-29T16:30:00+01:00".parse::<jiff::Timestamp>().unwrap())]
-    #[case("2026-09-01", "2026-09-01T00:00:00+01:00".parse::<jiff::Timestamp>().unwrap())]
-    fn since_bounds(#[case] since: &str, #[case] expected: jiff::Timestamp) {
-        let now = "2026-09-29T19:30:00+01:00"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .to_zoned_datetime(TimeZone::fixed(offset(1)));
-
-        assert_eq!(parse_since(since, &now, Dialect::Uk).unwrap(), expected);
-    }
-
-    // US Eastern falls back from -4 to -5 at 06:00 UTC on 2026-11-01.
-    #[rstest]
-    #[case("today", "2026-11-01T00:00:00-04:00".parse::<jiff::Timestamp>().unwrap())]
-    #[case("yesterday", "2026-10-31T00:00:00-04:00".parse::<jiff::Timestamp>().unwrap())]
-    fn since_bounds_across_dst(#[case] since: &str, #[case] expected: jiff::Timestamp) {
-        let now = "2026-11-01T19:30:00-05:00"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .to_zoned_datetime(TimeZone::get("America/New_York").unwrap());
-
-        assert_eq!(parse_since(since, &now, Dialect::Uk).unwrap(), expected);
-    }
 
     #[rstest]
     fn defaults() {
@@ -178,5 +129,26 @@ mod tests {
         assert!(!call.include_subagents);
         assert!(call.cwd.is_none());
         assert!(call.since.is_none());
+    }
+
+    /// The model reads these errors, so each one says what went wrong with `since` and how to
+    /// fix the input.
+    #[rstest]
+    #[case::ago("2h", Ok("2026-11-14T10:00:00Z"))]
+    #[case::later_than_now(
+        "tomorrow",
+        Err(r#"Could not read since "tomorrow": the start of the range is later than now."#)
+    )]
+    #[case::unrecognized(
+        "soon",
+        Err(
+            r#"Could not read since "soon": give an RFC 3339 time such as '2026-11-14T09:30:00+01:00', a duration to count back from now such as '2h' or '1d 12h', or a date such as 'yesterday' or '3 days ago'."#
+        )
+    )]
+    fn since_is_read_or_explained(#[case] since: &str, #[case] expected: Result<&str, &str>) {
+        let now =
+            "2026-11-14T12:00:00Z".parse::<Timestamp>().unwrap().to_zoned_datetime(TimeZone::UTC);
+        let expected = expected.map(|at| at.parse::<Timestamp>().unwrap()).map_err(str::to_owned);
+        assert_eq!(parse_since(since, &now, Dialect::Uk), expected);
     }
 }
