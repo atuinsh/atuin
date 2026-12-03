@@ -59,11 +59,10 @@ pub enum DurationStyle {
     /// The largest non-zero unit only: `1s`, `3d`, `814ms`, `0s`.
     #[default]
     LargestUnit,
-    /// A stopwatch readout: `1h2m3s`, `1m30s`, `1.234s`, `5ms`.
+    /// A stopwatch readout: `1d2h3m`, `1h2m3s`, `1m30s`, `1.234s`, `5ms`.
     ///
     /// Keeps everything down to seconds, and sub-second resolution when that is all
-    /// there is. Like a real stopwatch it never rolls past hours, so a three-day
-    /// duration reads `72h0m0s`.
+    /// there is. A duration of a day or more drops the seconds.
     Stopwatch,
     /// How long ago something happened, in whole days: `today`, `yesterday`, `3 days ago`.
     ///
@@ -202,7 +201,12 @@ impl DurationDisplay {
         let total_secs = self.duration.as_secs();
         let millis = self.duration.subsec_millis();
 
-        if total_secs >= 3600 {
+        if total_secs >= 3600 * 24 {
+            let days = total_secs / (3600 * 24);
+            let hours = (total_secs % (3600 * 24)) / 3600;
+            let mins = (total_secs % 3600) / 60;
+            write!(f, "{days}d{hours}h{mins}m")
+        } else if total_secs >= 3600 {
             let hours = total_secs / 3600;
             let mins = (total_secs % 3600) / 60;
             let secs = total_secs % 60;
@@ -783,8 +787,8 @@ mod tests {
     #[case::fractional_second(1_234_000_000, "1.234s")]
     #[case::minutes(90_000_000_000, "1m30s")]
     #[case::hours(3_723_000_000_000, "1h2m3s")]
-    // never rolls past hours, unlike the largest-unit style
-    #[case::days_stay_in_hours(259_200_000_000_000, "72h0m0s")]
+    #[case::just_under_a_day(86_399_000_000_000, "23h59m59s")]
+    #[case::days_drop_seconds(93_784_000_000_000, "1d2h3m")]
     fn stopwatch_keeps_subsecond_resolution(#[case] nanos: i64, #[case] expected: &str) {
         assert_eq!(
             std::time::Duration::saturating_from_nanos_i64(nanos).display().stopwatch().to_string(),
