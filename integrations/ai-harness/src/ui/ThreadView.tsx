@@ -6,9 +6,9 @@ import type { Outcome } from '../outcome'
 import { Viewed, type Resume } from '../viewed'
 
 const PULL_LABELS = {
-  idle: 'Pull into this session',
-  pulling: 'Pulling...',
-  pulled: 'Pulled into this session',
+  idle: 'Pull context into active session',
+  pulling: 'Pulling context...',
+  pulled: 'Pulled context into active session',
   failed: 'Pull failed; try again',
 } as const
 
@@ -19,21 +19,27 @@ const CONTINUE_IN = 3
 function ConversationMarkdown({ conversation, view }: { conversation: Conversation; view: Viewed }) {
   const { thread } = view.source
   const branch = thread.git_branch === null ? '' : ` on \`${thread.git_branch}\``
+  const { messages, isPartial } = Conversation.shown(conversation)
   const text = [
     `**${Viewed.owner(view)}** in \`${thread.cwd}\`${branch}`,
-    ...Conversation.texts(conversation).map(message => `**${message.role}**: ${message.text}`),
-    ...(Conversation.isPartial(conversation) ? ['*Later messages are left out.*'] : []),
+    ...messages.map(message => `**${message.role}**: ${message.text}`),
+    ...(isPartial ? ['*Later messages are left out.*'] : []),
     ...(conversation.last_reply === null ? [] : [`**last reply**: ${conversation.last_reply}`]),
   ].join('\n\n')
   return <Markdown text={text} />
 }
 
-/** Keys that resume a thread of `harness`'s: in it, and as a new session of each of `agents`. */
+/**
+ * Keys that resume a thread of `harness`'s: in it, here when it's `here`, the agent atuin runs in,
+ * and as a new session of each of `agents`.
+ */
 function ResumeKeys({
+  here,
   harness,
   agents,
   onResume,
 }: {
+  here: string
   harness: string
   agents: readonly string[]
   onResume: (agent: string, press: Press) => Promise<void>
@@ -42,7 +48,7 @@ function ResumeKeys({
   return (
     <Row gap={2}>
       <Button key="resume" hotkey="r" onPress={press => onResume(harness, press)}>
-        Resume in {LocalThread.agentName(harness)}
+        {harness === here ? 'Resume here' : `Resume in ${LocalThread.agentName(harness)}`}
       </Button>
       {others.slice(0, CONTINUE_IN).map((agent, index) => (
         <Button key={`continue:${agent}`} hotkey={String(index + 1)} onPress={press => onResume(agent, press)}>
@@ -65,10 +71,13 @@ function ResumeText({ resume }: { resume: Resume }) {
   }
   const { command, isCopied } = resume.outcome.value
   return (
-    <Text tone="dim">
-      {isCopied ? `Copied; paste it in a terminal to resume it in ${agent}:` : `Run this to resume it in ${agent}:`}{' '}
-      {command}
-    </Text>
+    <Column>
+      {resume.notHere !== null && <Text tone="warning">Could not resume it here: {resume.notHere}</Text>}
+      <Text tone="dim">
+        {isCopied ? `Copied; paste it in a terminal to resume it in ${agent}:` : `Run this to resume it in ${agent}:`}{' '}
+        {command}
+      </Text>
+    </Column>
   )
 }
 
@@ -77,6 +86,7 @@ function ResumeText({ resume }: { resume: Resume }) {
  * machine's, the keys that resume it here or in `agents`.
  */
 export function ThreadView({
+  here,
   view,
   conversation,
   isPulling,
@@ -84,6 +94,7 @@ export function ThreadView({
   onPull,
   onResume,
 }: {
+  here: string
   view: Viewed
   conversation: Outcome<Conversation> | null
   isPulling: boolean
@@ -99,9 +110,15 @@ export function ThreadView({
         {PULL_LABELS[pull]}
       </Button>
       {view.source.kind === 'local' && (
-        <ResumeKeys harness={view.source.thread.harness} agents={agents} onResume={onResume} />
+        <ResumeKeys here={here} harness={view.source.thread.harness} agents={agents} onResume={onResume} />
       )}
       {view.resume !== null && <ResumeText resume={view.resume} />}
+      {pull === 'pulled' && view.pulled !== null && (
+        <Column>
+          <Text tone="dim">What it pulled in:</Text>
+          <Markdown text={view.pulled} />
+        </Column>
+      )}
       {conversation === null ? (
         <Text tone="dim">Reading {Viewed.owner(view)}'s thread...</Text>
       ) : conversation.isOk ? (

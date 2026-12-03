@@ -16,12 +16,14 @@ import { Moves } from './src/moves'
 import { Octavo } from './src/octavo'
 import { Outcome } from './src/outcome'
 import { Pull } from './src/pull'
+import { SearchTerms } from './src/search'
 import { SeenCard, SeenLookup } from './src/seen'
 import type { Notice } from './src/shares-pane'
 import { Report } from './src/status'
 import {
   conversation,
   earlierThreads,
+  foundThreads,
   paneOpen,
   recentThreads,
   report as threadReport,
@@ -31,6 +33,7 @@ import {
   team as orgTeam,
   viewedThread,
 } from './src/store'
+import { TeamThread } from './src/team-thread'
 import { Chip } from './src/ui/Chip'
 import { SeenView } from './src/ui/SeenView'
 import { SharesView } from './src/ui/SharesView'
@@ -78,6 +81,12 @@ export default mod(({ atuinPath = 'atuin', mcpServer = 'atuin', summaryModel = '
   )
   const pullKey = `${harness.session.id}:${viewed === null ? '' : Viewed.key(viewed)}`
   const team = useQuery(orgTeam, isOpen ? octavo.settings : null)
+  const found = useQuery(
+    foundThreads,
+    isOpen && pane.search !== null
+      ? { atuin: atuin.settings, octavo: octavo.settings, search: pane.search, at: pane.searchedAt }
+      : null,
+  )
   // The thread pane offers to continue a thread in the agents of this machine's recent threads.
   const recent = useQuery(recentThreads, isOpen || viewed !== null ? atuin.settings : null)
   const earlier = useQuery(earlierThreads, isOpen ? atuin.settings : null)
@@ -85,6 +94,12 @@ export default mod(({ atuinPath = 'atuin', mcpServer = 'atuin', summaryModel = '
 
   const setNotice = (notice: Notice) => {
     setPane(view => ({ ...view, notice, isConfirmingPrivate: false }))
+  }
+
+  /** Searches the user's and their organizations' threads for `typed`, or stops searching when it has no words. */
+  const search = (typed: string) => {
+    const text = SearchTerms.of(typed).isEmpty ? null : typed.trim()
+    setPane(view => ({ ...view, search: text, searchedAt: text === null ? null : harness.now() }))
   }
 
   /** Asks for confirmation on the first press, and closes the thread to every org on the second. */
@@ -126,8 +141,8 @@ export default mod(({ atuinPath = 'atuin', mcpServer = 'atuin', summaryModel = '
     const [readThread, readMore] =
       source.kind === 'team'
         ? [
-            () => octavo.conversation(source.thread.share_id),
-            `Read more of it with the ${octavo.settings.mcpServer} MCP server's get_thread tool, passing share_id ${source.thread.share_id}.`,
+            () => octavo.conversation(source.thread),
+            `Read more of it with the ${octavo.settings.mcpServer} MCP server's get_thread tool, passing ${TeamThread.ids(source.thread)}.`,
           ]
         : [
             () => atuin.conversation(source.thread.atuin_id),
@@ -138,23 +153,41 @@ export default mod(({ atuinPath = 'atuin', mcpServer = 'atuin', summaryModel = '
     const pulled = await new Pull({ harness, summaryModel })
       .of({ source, read: readThread, readMore })
       .finally(() => pulling.delete(pullKey))
-    updateViewed(key, now => ({ ...now, pull: pulled.isOk ? 'pulled' : 'failed' }))
-    if (!pulled.isOk) harness.notify(`Could not pull it in: ${pulled.reason}`)
+    if (!pulled.isOk) {
+      updateViewed(key, now => ({ ...now, pull: 'failed' }))
+      harness.notify(`Could not pull it in: ${pulled.reason}`)
+      return
+    }
+    updateViewed(key, now => ({ ...now, pull: 'pulled', pulled: pulled.value }))
   }
 
-  /** Copies the command that resumes this machine's thread in view in `agent`, where pressed. */
+  /**
+   * Resumes this machine's thread in view in `agent`: in place of this session when it's a thread
+   * of the agent atuin runs in, else by copying the command that does, where pressed.
+   */
   const resume = async (agent: string, { surface }: Press) => {
     if (viewed?.source.kind !== 'local') return
     const key = Viewed.key(viewed)
     const { thread } = viewed.source
+    // Catches this machine's copy up with sync, which resuming it here needs too.
     const command = await atuin.resumeCommand({
       id: thread.atuin_id,
       ...(agent !== thread.harness && { agent }),
     })
-    const outcome = command.isOk
-      ? Outcome.ok({ command: command.value, isCopied: (await harness.copy(command.value, { surface })).isCopied })
-      : command
-    updateViewed(key, now => ({ ...now, resume: { agent, outcome } }))
+    if (!command.isOk) {
+      updateViewed(key, now => ({ ...now, resume: { agent, outcome: command, notHere: null } }))
+      return
+    }
+    const isHere = agent === harness.name && agent === thread.harness
+    const resumed = isHere ? await harness.resume(thread.session_id) : null
+    // atuin starts over on the session it resumed.
+    if (resumed?.isResumed === true) return
+    const { isCopied } = await harness.copy(command.value, { surface })
+    const notHere = resumed === null || resumed.isResumed ? null : resumed.reason
+    updateViewed(key, now => ({
+      ...now,
+      resume: { agent, outcome: Outcome.ok({ command: command.value, isCopied }), notHere },
+    }))
   }
 
   /** Looks a failed command's error up once, to card the threads that hit it too. */
@@ -213,9 +246,11 @@ export default mod(({ atuinPath = 'atuin', mcpServer = 'atuin', summaryModel = '
               earlier={earlier.value}
               sessionId={harness.session.id}
               pane={pane}
+              found={found.value}
               nowMs={harness.now()}
               onPrivate={makePrivate}
               onCopyLink={copyLink}
+              onSearch={search}
               onView={view}
             />
           </Pane>
@@ -230,6 +265,7 @@ export default mod(({ atuinPath = 'atuin', mcpServer = 'atuin', summaryModel = '
             }}
           >
             <ThreadView
+              here={harness.name}
               view={viewed}
               conversation={read.value}
               isPulling={pulling.has(pullKey)}

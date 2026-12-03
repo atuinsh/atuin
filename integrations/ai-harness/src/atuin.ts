@@ -4,10 +4,17 @@ import * as v from 'valibot'
 import type { Conversation } from './conversation'
 import { LocalThread } from './local-thread'
 import { Outcome } from './outcome'
+import { CapturedThreads, LocalMatches, type SearchTerms } from './search'
 import { ThreadStatus } from './status'
 
 const CLI_TIMEOUT_MS = 10_000
 const DEFAULT_PATH = 'atuin'
+
+/**
+ * How many matches a search asks atuin for. atuin lists subagents and each agent's copy of a
+ * conversation as threads of their own, which the pane folds away, and 200 matches cost what 10 do.
+ */
+const SEARCH_MATCHES = 200
 
 const WorkspaceSchema = v.object({ orgs: v.array(v.string()), config: v.nullable(v.string()) })
 
@@ -21,17 +28,15 @@ type Listed = v.InferOutput<typeof ListedSchema>[number]
 /** How far back the session's own thread is looked for first: it is active, so most likely captured then. */
 const OWN_THREAD_WITHIN_MS = 24 * 60 * 60 * 1000
 
-// A content block of a message, as `atuin threads show --style json` prints it, of which the mod
-// reads the text.
+// A content block of a message, as `atuin threads show` prints it, of which the mod reads the text.
 const BlockSchema = v.looseObject({ type: v.string(), text: v.optional(v.string()) })
 
-// A thread as `atuin threads show --style json` prints it, of which the mod reads what was said.
-const ShownSchema = v.object({
-  session: v.object({ last_reply: v.nullish(v.string(), null) }),
-  messages: v.array(
-    v.object({ role: v.string(), content: v.union([v.string(), v.array(BlockSchema)]) }),
-  ),
-})
+// A line of `atuin threads show --style ndjson`, which prints the thread first and then each of its
+// messages. The mod reads what was said.
+const ShownLineSchema = v.variant('kind', [
+  v.object({ kind: v.literal('session'), last_reply: v.nullish(v.string(), null) }),
+  v.object({ kind: v.literal('message'), role: v.string(), content: v.union([v.string(), v.array(BlockSchema)]) }),
+])
 
 /** The blocks whose text a reader reads: what was said, a compaction's recap, a recorded failure. */
 const TEXT_BLOCKS: ReadonlySet<string> = new Set(['text', 'summary', 'error'])
@@ -130,14 +135,45 @@ export class Atuin {
     return this.#json(args, { schema: v.array(LocalThread.schema), what: 'threads' })
   }
 
-  /** What was said in the thread whose atuin id is `id`, as a conversation. */
+  /** The user's threads on their machines that have every one of `terms`, best first. */
+  async search(terms: SearchTerms): Promise<Outcome<LocalMatches>> {
+    // atuin reads every word after `--` as one to look for, flags included.
+    const args = ['threads', 'search', '--style', 'json', '--limit', String(SEARCH_MATCHES), '--', ...terms.terms]
+    const printed = await this.#run(args)
+    if (!printed.isOk) return printed
+    const matches = v.safeParse(v.pipe(v.string(), v.parseJson(), v.array(v.unknown())), printed.value)
+    return matches.success ? Outcome.ok(LocalMatches.parse(matches.output)) : Outcome.failed('atuin printed no matches')
+  }
+
+  /**
+   * The user's threads on their machines, without subagents. atuin prints one thread on each line,
+   * newest first, so a list longer than the output a harness reads still gives its newest threads.
+   */
+  async captured(): Promise<Outcome<CapturedThreads>> {
+    const printed = await this.#run(['threads', 'list', '--exclude-subagents', '--style', 'ndjson'])
+    return printed.isOk ? Outcome.ok(CapturedThreads.parse(printed.value)) : printed
+  }
+
+  /**
+   * What was said in the thread whose atuin id is `id`, as a conversation. atuin prints one message
+   * on each line, so a thread longer than the output a harness reads gives its first messages.
+   */
   async conversation(id: string): Promise<Outcome<Conversation>> {
-    const shown = await this.#json(['threads', 'show', id], { schema: ShownSchema, what: 'thread' })
-    if (!shown.isOk) return shown
+    const printed = await this.#run(['threads', 'show', id, '--style', 'ndjson'])
+    if (!printed.isOk) return printed
+    const lines = printed.value.split('\n').filter(line => line.trim() !== '')
+    const shown = lines.map(line => v.safeParse(v.pipe(v.string(), v.parseJson(), ShownLineSchema), line))
+    const parsed = shown.flatMap(line => (line.success ? [line.output] : []))
+    const session = parsed.find(line => line.kind === 'session')
+    if (session === undefined) return Outcome.failed('atuin printed no thread')
     return Outcome.ok({
-      messages: shown.value.messages.map(message => ({ role: message.role, text: textOf(message.content) })),
-      next_cursor: null,
-      last_reply: shown.value.session.last_reply,
+      messages: parsed.flatMap(line =>
+        line.kind === 'message' ? [{ role: line.role, text: textOf(line.content) }] : [],
+      ),
+      // A conversation marks that more of it follows with a cursor. A thread cut short has no cursor
+      // to read the rest with, so it gets one that only says more follows.
+      next_cursor: shown.at(-1)?.success === false ? 'cut short' : null,
+      last_reply: session.last_reply,
     })
   }
 

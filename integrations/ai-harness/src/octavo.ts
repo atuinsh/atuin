@@ -4,6 +4,7 @@ import * as v from 'valibot'
 import { Activity } from './activity'
 import { Conversation } from './conversation'
 import { Outcome } from './outcome'
+import { snippetLine, type SearchTerms, type TeamFound } from './search'
 import { SeenHit } from './seen-hit'
 import { TeamThread } from './team-thread'
 
@@ -11,6 +12,13 @@ const DEFAULT_SERVER = 'atuin'
 const THREADS_PAGE = 50
 const THREADS_PAGES = 5
 const SEARCH_HITS = 3
+
+/**
+ * How many hits a search asks each organization for, the most Octavo gives. Octavo lists each
+ * agent's copy of a conversation and the user's own threads as hits, which the pane folds away or
+ * lists under the user's own.
+ */
+const SHARED_HITS = 50
 const CONVERSATION_MESSAGES = 100
 
 const OrgsSchema = v.object({
@@ -28,10 +36,26 @@ const ThreadsSchema = v.object({
 
 const HitsSchema = v.object({ hits: v.array(SeenHit.schema) })
 
+// Hits of a search in an organization, each a thread shared with it, read a hit at a time.
+const SharedHitsSchema = v.object({ hits: v.array(v.unknown()) })
+
+const SnippetSchema = v.object({ snippet: v.nullish(v.string(), '') })
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
 export type OctavoSettings = { mcpServer: string }
+
+/**
+ * What a search of the user's organizations found, the user's username, how many organizations it
+ * looked in, and the organizations it skipped.
+ */
+export type Shared = {
+  username: string | null
+  found: TeamFound[]
+  orgs: number
+  skipped: { org: string; reason: string }[]
+}
 
 export class Octavo {
   readonly settings: OctavoSettings
@@ -104,9 +128,45 @@ export class Octavo {
     return answer.isOk ? Outcome.ok(answer.value.hits) : answer
   }
 
-  async conversation(shareId: string): Promise<Outcome<Conversation>> {
+  /**
+   * The threads shared with each of the user's organizations that have every one of `terms`, with
+   * each organization's best match first, and the user's username. A subagent's matches count for
+   * the conversation it ran in. An organization whose search fails is skipped with its reason,
+   * unless every organization's search fails.
+   */
+  async findShared(terms: SearchTerms): Promise<Outcome<Shared>> {
+    const orgs = await this.orgs()
+    if (!orgs.isOk) return orgs
+    const answers = await Promise.all(
+      orgs.value.orgs.map(async ({ slug }) => ({ org: slug, answer: await this.#find({ org: slug, terms }) })),
+    )
+    const skipped = answers.flatMap(({ org, answer }) => (answer.isOk ? [] : [{ org, reason: answer.reason }]))
+    const [first] = skipped
+    if (first !== undefined && skipped.length === answers.length) return Outcome.failed(first.reason)
+    const found = answers.flatMap(({ answer }) => (answer.isOk ? answer.value : []))
+    return Outcome.ok({ username: orgs.value.username, found, orgs: answers.length, skipped })
+  }
+
+  async #find({ org, terms }: { org: string; terms: SearchTerms }): Promise<Outcome<TeamFound[]>> {
+    const answer = await this.#call('search_threads', {
+      input: { query: terms.query(), limit: SHARED_HITS, org_slug: org, include_subagents: false },
+      schema: SharedHitsSchema,
+      what: 'threads',
+    })
+    if (!answer.isOk) return answer
+    return Outcome.ok(
+      answer.value.hits.flatMap((hit): TeamFound[] => {
+        const thread = v.safeParse(TeamThread.schema, hit)
+        const snippet = v.safeParse(SnippetSchema, hit)
+        if (!thread.success) return []
+        return [{ org, thread: thread.output, line: snippetLine(snippet.success ? snippet.output.snippet : '', terms) }]
+      }),
+    )
+  }
+
+  async conversation(thread: TeamThread): Promise<Outcome<Conversation>> {
     return this.#call('get_thread', {
-      input: { share_id: shareId, detail: 'conversation', message_limit: CONVERSATION_MESSAGES },
+      input: { ...TeamThread.address(thread), detail: 'conversation', message_limit: CONVERSATION_MESSAGES },
       schema: Conversation.schema,
       what: 'conversation',
     })

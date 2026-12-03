@@ -9,14 +9,17 @@ const schema = v.pipe(
   v.object({
     thread_id: v.string(),
     share_id: v.nullish(v.string(), null),
+    // The server names who wrote a thread `author`, where it once said `owner`.
+    author: v.nullish(v.string()),
     owner: v.nullish(v.string(), null),
     title: v.nullish(v.string()),
     preview: v.nullish(v.string()),
     snippet: v.nullish(v.string(), ''),
     started_at: v.nullish(v.string(), null),
   }),
-  v.transform(({ preview, ...hit }) => ({
+  v.transform(({ preview, author, ...hit }) => ({
     ...hit,
+    owner: author ?? hit.owner,
     title: hit.title ?? preview ?? 'Untitled thread',
     snippet: hit.snippet.replaceAll('**', '').replace(/\s+/g, ' ').trim(),
   })),

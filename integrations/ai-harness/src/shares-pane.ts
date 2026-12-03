@@ -15,9 +15,20 @@ const NoticeSchema = v.variant('action', [
 /** The last action pressed in the shares pane, and how it went. */
 export type Notice = v.InferOutput<typeof NoticeSchema>
 
-const schema = v.object({ notice: v.nullable(NoticeSchema), isConfirmingPrivate: v.boolean() })
+const schema = v.object({
+  notice: v.nullable(NoticeSchema),
+  isConfirmingPrivate: v.boolean(),
+  // What the pane searches the user's and their organizations' threads for, or null for no search.
+  search: v.pipe(
+    v.nullish(v.string(), null),
+    v.transform(search => (search === '' ? null : search)),
+  ),
+  // When the person last asked for the search. Each ask is a search of its own, so asking again
+  // searches afresh where an earlier answer for the same words would show.
+  searchedAt: v.nullish(v.number(), null),
+})
 
-/** What the shares pane shows besides the report: the last action's outcome. */
+/** What the shares pane shows besides the report: the last action's outcome, and its search. */
 export type SharesPane = v.InferOutput<typeof schema>
 
 export const SharesPane = { schema }
