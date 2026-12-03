@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use serde_json::json;
 
 use super::json_hooks::{HookStyle, SessionStarts};
+use super::prompt_hook::InstallPromptHook;
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
 use super::{Harness, InstallHookError, json_hooks};
@@ -22,6 +23,17 @@ pub mod session;
 /// Copilot's config directory: `$COPILOT_HOME`, else `~/.copilot`.
 pub(crate) fn copilot_home() -> PathBuf {
     var_nonempty("COPILOT_HOME").map(PathBuf::from).unwrap_or_else(|| home_dir().joined(".copilot"))
+}
+
+/// The file that holds Atuin's hooks, which Copilot reads along with every other `*.json` in its
+/// hooks directory.
+fn config_path() -> PathBuf {
+    copilot_home().joined("hooks").joined("atuin.json")
+}
+
+/// What Copilot wants around the hooks: it rejects a file without a valid `version`.
+fn skeleton() -> serde_json::Value {
+    json!({"version": 1})
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -57,27 +69,26 @@ impl Harness for Copilot {
     /// Copilot runs commands through PowerShell, which cannot parse a quoted executable path at
     /// the start of one.
     async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        let config_path = copilot_home().joined("hooks").joined("atuin.json");
+        let config_path = config_path();
         json_hooks::install_in(
             &config_path,
             "^Bash$",
             self.name(),
             SessionStarts::Unheard,
             HookStyle::Exec,
-            json!({"version": 1}),
+            skeleton(),
         )
         .await?;
         Ok(config_path)
     }
 
     async fn has_hooks(&self) -> Result<bool, InstallHookError> {
-        json_hooks::has(&copilot_home().joined("hooks").joined("atuin.json"), self.name()).await
+        json_hooks::has(&config_path(), self.name()).await
     }
 
     /// The file goes with atuin's hooks, unless something else was put in it.
     async fn uninstall_hooks(&self) -> Result<bool, InstallHookError> {
-        let config_path = copilot_home().joined("hooks").joined("atuin.json");
-        json_hooks::uninstall_own(&config_path, self.name(), &json!({"version": 1})).await
+        json_hooks::uninstall_own(&config_path(), self.name(), &skeleton()).await
     }
 
     /// `copilot --resume=<id>`. Copilot finds the session from anywhere and reopens it in the
@@ -104,11 +115,85 @@ impl Harness for Copilot {
     }
 }
 
+impl InstallPromptHook for Copilot {
+    /// Registers the prompt hook as `UserPromptSubmit` in the same file as the other hooks.
+    async fn install_prompt_hook(&self) -> Result<PathBuf, InstallHookError> {
+        let config_path = config_path();
+        json_hooks::install_prompt_hook_in(&config_path, self.name(), HookStyle::Exec, skeleton())
+            .await?;
+        Ok(config_path)
+    }
+
+    /// The file goes with the prompt hook, unless something else was put in it.
+    async fn uninstall_prompt_hook(&self) -> Result<bool, InstallHookError> {
+        json_hooks::uninstall_own_prompt_hook(&config_path(), self.name(), &skeleton()).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
+    use rstest::{fixture, rstest};
+    use serde_json::Value;
 
     use super::*;
+    use crate::env::MockEnv;
+
+    #[fixture]
+    fn home() -> (tempfile::TempDir, MockEnv) {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MockEnv::install();
+        env.set("HOME", dir.path());
+        (dir, env)
+    }
+
+    fn read_json(path: &std::path::Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// Taking Atuin's hooks out takes the prompt hook too, and the config goes once nothing
+    /// else is left in it.
+    #[rstest]
+    #[tokio::test]
+    async fn uninstalling_tool_hooks_takes_the_prompt_hook_too(home: (tempfile::TempDir, MockEnv)) {
+        let (_dir, _env) = home;
+        let path = Copilot.install_hooks().await.unwrap();
+        Copilot.install_prompt_hook().await.unwrap();
+        assert!(read_json(&path)["hooks"]["UserPromptSubmit"].is_array());
+
+        assert!(Copilot.uninstall_hooks().await.unwrap());
+
+        assert!(!path.exists());
+    }
+
+    /// The prompt hook alone doesn't count as Atuin's hooks, and taking it out removes the file
+    /// that it made.
+    #[rstest]
+    #[tokio::test]
+    async fn the_prompt_hook_alone_is_not_the_hooks(home: (tempfile::TempDir, MockEnv)) {
+        let (_dir, _env) = home;
+        let path = Copilot.install_prompt_hook().await.unwrap();
+        assert_eq!(read_json(&path)["version"], 1);
+        assert!(!Copilot.has_hooks().await.unwrap());
+
+        assert!(Copilot.uninstall_prompt_hook().await.unwrap());
+        assert!(!Copilot.uninstall_prompt_hook().await.unwrap());
+
+        assert!(!path.exists());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn uninstalling_the_prompt_hook_keeps_the_tool_hooks(home: (tempfile::TempDir, MockEnv)) {
+        let (_dir, _env) = home;
+        let path = Copilot.install_hooks().await.unwrap();
+        let before = read_json(&path);
+        Copilot.install_prompt_hook().await.unwrap();
+
+        assert!(Copilot.uninstall_prompt_hook().await.unwrap());
+
+        assert_eq!(read_json(&path), before);
+        assert!(Copilot.has_hooks().await.unwrap());
+    }
 
     #[rstest]
     fn resumes_by_id_from_anywhere() {

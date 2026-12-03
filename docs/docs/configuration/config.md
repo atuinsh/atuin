@@ -1380,11 +1380,11 @@ The capture helper's executable, for development.
 
 Default: `10`
 
-The maximum number of minutes of desktop activity that the Claude Code prompt
-hook adds to a prompt. Each prompt includes only activity since the previous
+The maximum number of minutes of desktop activity that the prompt hook adds
+to a prompt. Each prompt includes only activity since the previous
 prompt in that session, up to `hook_minutes`. Setting `hook_minutes` to `0`
 turns the prompt hook off. Setup installs the hook when desktop capture is on
-and Atuin's Claude Code hooks are installed.
+and either Atuin's hooks or Atuin's MCP server are installed for an agent.
 
 ### `max_disk_usage`
 

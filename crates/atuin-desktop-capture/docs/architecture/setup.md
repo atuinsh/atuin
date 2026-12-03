@@ -9,16 +9,29 @@ provides](environments.md) collects the findings that these steps are based on.
 Desktop capture is a choice of `atuin setup`. Builds without the daemon, or for
 a platform other than Linux and macOS, don't offer it. Turning capture on
 writes `desktop_capture.enabled`, prepares the platform as the next two
-sections describe, starts the daemon, and registers the prompt hook for Claude
-Code. Turning capture off removes what setup wrote, including the prompt hook,
-and keeps Atuin's other Claude Code hooks. `--no-desktop-capture` removes these
-files even when capture is already off. On macOS, turning capture off also
+sections describe, and starts the daemon. Turning capture off removes what
+setup wrote. `--no-desktop-capture` removes these files even when capture is
+already off. On macOS, turning capture off also
 removes the certificate, the keychain and its entry in the search list, the
 signed copy of the helper, and the leftovers of an interrupted creation or
 signing. The first time a process asks for the signed helper, signing also
 removes temporary copies left behind by ended processes. For example, this
 cleans up copies left by a daemon that was killed mid-copy. The helper's row in
 System Settings stays, so turning capture on again needs a new grant.
+
+A run of setup that changes desktop capture, Atuin's agent hooks, or its MCP
+server then syncs the [prompt hook](../guide.md#the-prompt-hook) of every
+agent. An agent gets the prompt hook when capture is on and either Atuin's
+hooks or its MCP server are installed for that agent. Every other agent loses
+the prompt hook, and keeps Atuin's other hooks. Setup looks only at the hooks
+that record commands, so a prompt hook stays installed only when the agent has
+those hooks or Atuin's MCP server. When setup can't read an agent's config,
+setup leaves that agent's prompt hook as it is. Pi, omp, Amp, OpenCode, and
+Hermes carry the prompt hook in Atuin's plugin, so each of these agents gets
+context whenever its plugin is installed and capture is on. The summary
+reports a removed prompt hook and each failure on the desktop capture line.
+When the permission page turns capture off, setup takes the prompt hook out of
+every agent too.
 
 Neither turning capture on nor turning capture off removes the stop file of
 `atuin desktop-capture stop`, so a stop still holds after setup turns capture
@@ -180,8 +193,7 @@ anything when capture is off. Applications that start while capture is
 connected see the accessibility flag on from their first moment, so capture
 starts with the session. Setup also sets `toolkit-accessibility`, records the
 old value, and warns about variables that hide applications, such as
-`GTK_A11Y=none`. Setup also registers the Claude Code prompt hook when Atuin's
-Claude Code hooks are installed.
+`GTK_A11Y=none`.
 
 Setup appends its marked line to a file, after a blank line, so that `login`
 and the daemon that it starts see what the rest of the file sets, such as

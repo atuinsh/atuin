@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use super::prompt_hook::InstallPromptHook;
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
 use super::{Harness, InstallHookError};
@@ -14,6 +15,7 @@ use crate::dirs::home_dir;
 use crate::env::var_nonempty;
 use crate::path::PathBufExt as _;
 
+pub mod hooks;
 pub mod rehydrate;
 pub mod session;
 
@@ -92,6 +94,16 @@ impl Harness for Vibe {
 
     async fn rehydrate(&self, session: &RehydrateSession) -> Result<Rehydrated, RehydrateError> {
         rehydrate::rehydrate(&session_root(), session).await.map(Rehydrated::at)
+    }
+}
+
+impl InstallPromptHook for Vibe {
+    async fn install_prompt_hook(&self) -> Result<PathBuf, InstallHookError> {
+        hooks::install_prompt_hook(&home(), crate::atuin_exe::launch_path().await?).await
+    }
+
+    async fn uninstall_prompt_hook(&self) -> Result<bool, InstallHookError> {
+        hooks::uninstall_prompt_hook(&home()).await
     }
 }
 

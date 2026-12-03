@@ -161,6 +161,25 @@ mod tests {
     }
 
     #[rstest]
+    fn the_manifest_provides_the_prompt_hook() {
+        let hooks: Vec<_> = MANIFEST
+            .lines()
+            .skip_while(|line| *line != "provides_hooks:")
+            .skip(1)
+            .map_while(|line| line.strip_prefix("  - "))
+            .collect();
+        assert!(hooks.contains(&"pre_llm_call"), "{hooks:?}");
+    }
+
+    #[rstest]
+    fn the_plugin_registers_the_prompt_hook() {
+        assert!(
+            PLUGIN.contains(r#"ctx.register_hook("pre_llm_call", _on_pre_llm_call)"#),
+            "{PLUGIN}"
+        );
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn writes_the_plugin_and_enables_it() {
         let home = tempfile::tempdir().unwrap();
@@ -334,7 +353,7 @@ class Context:
     def register_hook(self, name, callback):
         hooks.setdefault(name, []).append(callback)
 plugin.register(Context())
-assert sorted(hooks) == ["post_tool_call", "pre_tool_call"], hooks
+assert sorted(hooks) == ["post_tool_call", "pre_llm_call", "pre_tool_call"], hooks
 
 slowest = 0.0
 def fire(name, **kwargs):

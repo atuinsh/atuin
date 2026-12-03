@@ -7,6 +7,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use super::prompt_hook::InstallPromptHook;
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
 use super::{Harness, InstallHookError};
@@ -68,7 +69,7 @@ impl Harness for Kiro {
     }
 
     async fn uninstall_hooks(&self) -> Result<bool, InstallHookError> {
-        super::remove_own_file(&hooks::path(&kiro_home())).await
+        hooks::uninstall(&kiro_home()).await
     }
 
     /// `kiro-cli chat --resume-id <id>`. Kiro finds the session in whichever bucket holds it,
@@ -92,6 +93,16 @@ impl Harness for Kiro {
 
     async fn rehydrate(&self, session: &RehydrateSession) -> Result<Rehydrated, RehydrateError> {
         rehydrate::rehydrate(session).await.map(Rehydrated::at)
+    }
+}
+
+impl InstallPromptHook for Kiro {
+    async fn install_prompt_hook(&self) -> Result<PathBuf, InstallHookError> {
+        hooks::install_prompt_hook(&kiro_home(), crate::atuin_exe::launch_path().await?).await
+    }
+
+    async fn uninstall_prompt_hook(&self) -> Result<bool, InstallHookError> {
+        hooks::uninstall_prompt_hook(&kiro_home()).await
     }
 }
 

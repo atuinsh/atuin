@@ -14,6 +14,9 @@ command when the callback overruns or raises. So the callbacks only queue the ev
 None, and one worker thread hands the events to atuin in order: a command's end never reaches
 atuin before its start.
 
+Each turn's `pre_llm_call` runs `atuin hook hermes` in line and returns its text as the turn's
+context: the recent desktop activity, when desktop capture is on.
+
 `hermes atuin import <file>` is how atuin writes a session: a restore, a fork, or a continuation
 from another agent. The gateway is the only process Hermes lets write `state.db`. The only verb
 that takes a whole session is `session.mutate import`, and `hermes sessions import` reaches it only
@@ -43,6 +46,9 @@ ATUIN_ENV = {}
 # A hung atuin is killed after this many seconds, so it can't stall the events behind it.
 _SEND_TIMEOUT_S = 10
 
+# Hermes waits on the prompt hook before it sends the prompt, so atuin gets this many seconds.
+_PROMPT_TIMEOUT_S = 2
+
 # How long a Hermes that is exiting waits for events still queued. Before v0.22 the hooks ran
 # in the CLI process, which exits when the chat ends.
 _DRAIN_TIMEOUT_S = 5
@@ -55,6 +61,7 @@ _worker_lock = threading.Lock()
 def register(ctx):
     ctx.register_hook("pre_tool_call", _on_pre_tool_call)
     ctx.register_hook("post_tool_call", _on_post_tool_call)
+    ctx.register_hook("pre_llm_call", _on_pre_llm_call)
     # Hermes before plugin commands still records commands; only atuin's writes need this.
     register_cli_command = getattr(ctx, "register_cli_command", None)
     if register_cli_command is not None:
@@ -71,6 +78,30 @@ def _on_pre_tool_call(**kwargs):
 def _on_post_tool_call(**kwargs):
     _queue_event("post_tool_call", kwargs)
     return None
+
+
+def _on_pre_llm_call(**kwargs):
+    """Return atuin's summary of recent desktop activity as context for the turn's prompt.
+
+    Runs atuin in line instead of through the queue, because Hermes needs the return value. A
+    subagent's turn gets nothing.
+    """
+    if kwargs.get("parent_session_id"):
+        return None
+    try:
+        event = {"hook_event_name": "pre_llm_call", "session_id": kwargs["session_id"]}
+        done = subprocess.run(
+            [ATUIN, "hook", "hermes"],
+            input=json.dumps(event).encode("utf-8"),
+            env={**os.environ, **ATUIN_ENV},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=_PROMPT_TIMEOUT_S,
+        )
+        context = done.stdout.decode("utf-8").strip() if done.returncode == 0 else ""
+    except Exception:
+        return None
+    return {"context": context} if context else None
 
 
 def _queue_event(name, kwargs):

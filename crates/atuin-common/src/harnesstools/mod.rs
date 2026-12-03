@@ -22,6 +22,7 @@ pub mod note;
 pub mod opencode;
 pub mod pi;
 pub mod plugin;
+pub mod prompt_hook;
 pub mod rehydrate;
 pub mod resume;
 pub mod session;
@@ -39,6 +40,7 @@ use kiro::Kiro;
 use mcp::{InstallMcp, InstallMcpError};
 use opencode::Opencode;
 use pi::Pi;
+use prompt_hook::InstallPromptHook;
 use rehydrate::{RehydrateError, RehydrateMessage, RehydrateSession, Rehydrated};
 use resume::{ResumeError, ResumePlan, ResumeTarget};
 use session::any::{AnySessions, ObservableExt};
@@ -158,7 +160,7 @@ async fn remove_own_file(path: &Path) -> Result<bool, InstallHookError> {
     }
 }
 
-#[enum_dispatch(Harness, SessionSync, ObservableExt, InstallMcp)]
+#[enum_dispatch(Harness, SessionSync, ObservableExt, InstallMcp, InstallPromptHook)]
 #[derive(Debug, Clone, Copy)]
 pub enum AnyHarness {
     Amp(Amp),

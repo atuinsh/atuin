@@ -81,7 +81,7 @@ link accessibility code.
   service and its client, and the dependencies that only capture uses. The
   feature of `atuin` turns on the daemon's feature, the second binary, the
   subcommand, the Desktop row of `atuin setup`, the `desktop_capture` section
-  of `atuin doctor`, and the prompt context of the Claude Code hook. `atuin-ai`
+  of `atuin doctor`, and the prompt hook of the coding agents. `atuin-ai`
   registers the desktop tools only with the feature. The build string ends in
   `.desktop-capture` in a build with the feature, so a client replaces a daemon
   of the same commit that lacks the `DesktopCapture` service.

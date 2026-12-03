@@ -170,12 +170,12 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
 /// fails shows the user an error, so a failed write adds nothing, quietly.
 #[cfg(feature = "desktop-capture")]
 async fn add_prompt_context(harness: AnyHarness, settings: &Arc<Settings>, session_id: &str) {
-    if !prompt_context::supports(harness) {
+    let Some(output) = prompt_context::context_output(harness) else {
         return;
-    }
+    };
     if let Some(summary) = prompt_context::recent_activity(settings, session_id).await
         && let Err(err) =
-            prompt_context::write_context(harness, &summary, &mut std::io::stdout().lock())
+            prompt_context::write_context(output, &summary, &mut std::io::stdout().lock())
     {
         tracing::debug!(%err, "could not write the prompt's context");
     }

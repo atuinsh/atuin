@@ -17,6 +17,8 @@ const ATUIN_AUTHOR = "pi";
 // the shell's PATH.
 const ATUIN = "atuin";
 const ATUIN_TIMEOUT_MS = 10_000;
+// Each prompt waits for this long at most, so a stuck `atuin` can't hold up the turn.
+const PROMPT_CONTEXT_TIMEOUT_MS = 2_000;
 
 async function startHistory(
 	pi: ExtensionAPI,
@@ -94,6 +96,44 @@ function sessionStarted(sessionId: string, cwd: string): Promise<void> {
 	});
 }
 
+// Asks Atuin for the desktop activity since the session's last prompt. Resolves
+// to an empty string when Atuin has nothing to add, fails, or takes longer than
+// PROMPT_CONTEXT_TIMEOUT_MS, and never rejects.
+function promptContext(sessionId: string, cwd: string): Promise<string> {
+	return new Promise((resolve) => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const settle = (text: string) => {
+			clearTimeout(timer);
+			resolve(text);
+		};
+		try {
+			let output = "";
+			const child = spawn(ATUIN, ["hook", ATUIN_AUTHOR], {
+				cwd,
+				stdio: ["pipe", "pipe", "ignore"],
+			});
+			timer = setTimeout(() => {
+				child.kill("SIGKILL");
+				settle("");
+			}, PROMPT_CONTEXT_TIMEOUT_MS);
+			child.stdout?.setEncoding("utf8");
+			child.stdout?.on("data", (chunk: string) => {
+				output += chunk;
+			});
+			child.stdout?.on("error", () => {});
+			child.on("error", () => settle(""));
+			child.on("close", (code) => settle(code === 0 ? output.trim() : ""));
+			child.stdin?.on("error", () => {});
+			child.stdin?.end(
+				JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: sessionId, cwd }),
+			);
+		} catch {
+			// Ignore Atuin failures so the prompt is never blocked.
+			settle("");
+		}
+	});
+}
+
 // pi's bash tool reports failures by appending a status line to the result
 // text rather than exposing a numeric exit code, so recover it from there.
 // omp's keeps them in its details too, and brackets the status lines.
@@ -128,6 +168,25 @@ export default function atuinPiExtension(pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx: ExtensionContext) => {
 		await sessionStarted(ctx.sessionManager.getSessionId(), ctx.cwd);
+	});
+
+	// Only prompts that the user submits get context. Messages that an extension
+	// sends to start a turn (`messageType` "custom") and steer or follow-up
+	// prompts, which don't start a run, get none.
+	pi.on("before_agent_start", async (event, ctx: ExtensionContext) => {
+		if (event.messageType === "custom") return undefined;
+
+		try {
+			const text = await promptContext(ctx.sessionManager.getSessionId(), ctx.cwd);
+			if (text.length === 0) return undefined;
+
+			return {
+				message: { customType: "atuin-desktop-activity", content: text, display: false },
+			};
+		} catch {
+			// Ignore failures so the prompt is never blocked.
+			return undefined;
+		}
 	});
 
 	// Observe bash executions through events instead of registering a bash

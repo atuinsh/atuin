@@ -10,7 +10,10 @@ mod start;
 
 use atuin_client::settings::{AppSelection, Settings, desktop_capture};
 #[cfg(feature = "ai")]
-use atuin_common::harnesstools::{InstallHookError, ccode};
+use atuin_common::harnesstools::{
+    AnyHarness, Harness as _, InstallHookError, mcp::InstallMcp as _,
+    prompt_hook::InstallPromptHook as _,
+};
 use eyre::Result;
 use ratatui::DefaultTerminal;
 use toml_edit::Value;
@@ -21,6 +24,8 @@ use super::super::config::update_config_file;
 use super::super::desktop_capture::{
     Conflict, HelperAccess, StopState, start_through_daemon, stop_state,
 };
+#[cfg(feature = "ai")]
+use super::join_with_and;
 use super::plan::{DesktopCapture, Plan};
 use super::{Found, Scope, Status, Step, Updates, send, send_also, summary};
 
@@ -74,33 +79,6 @@ pub(super) enum AppsWrite {
     Kept,
 }
 
-/// Whether Claude Code's prompt hook was already handled earlier in the same setup run.
-#[cfg(feature = "ai")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PromptHookState {
-    /// Agent hook installation already installed or reported the prompt hook in this run.
-    Handled,
-    /// The prompt hook has not been checked yet in this run.
-    Unchecked,
-}
-
-#[cfg(feature = "ai")]
-impl PromptHookState {
-    pub(super) const fn unchecked() -> Self {
-        Self::Unchecked
-    }
-}
-
-/// Registers Claude Code's prompt hook directly when Atuin's Claude Code hooks are already known
-/// to be installed.
-#[cfg(feature = "ai")]
-pub(super) async fn install_prompt_hook() -> Result<(), InstallHookError> {
-    match ccode::install_prompt_hook().await {
-        Ok(_) | Err(InstallHookError::AlreadyInstalled) => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
 /// The phrase of the summary that says what `change` and `apps` did to capture, when they did
 /// anything.
 ///
@@ -142,13 +120,12 @@ pub(super) struct Phrases {
     pub(super) failed: Vec<String>,
 }
 
-/// Applies `change` to desktop capture, including platform setup and Claude Code's prompt hook.
+/// Applies `change` to desktop capture, including platform setup.
 ///
 /// A running daemon reads the config's change by itself.
 pub(super) async fn capture_desktop(
     change: DesktopChange,
     apps: AppsWrite,
-    #[cfg(feature = "ai")] prompt_hook: PromptHookState,
     settings: &Settings,
     tx: &Updates,
 ) {
@@ -167,41 +144,145 @@ pub(super) async fn capture_desktop(
         phrases.done.push(phrase.to_owned());
     }
     platform::apply(change, &mut phrases).await;
-    #[cfg(feature = "ai")]
-    if change.is_on() {
-        if prompt_hook == PromptHookState::Unchecked {
-            ensure_prompt_hook(&mut phrases).await;
-        }
-    } else {
-        remove_prompt_hook(&mut phrases).await;
-    }
     if let Some(status) = summary(phrases.done, phrases.failed) {
         send(tx, Step::DesktopCapture, status);
     }
 }
 
-/// Registers Claude Code's prompt hook when Atuin's Claude Code hooks are installed.
+/// Whether desktop capture is on once setup is done.
 #[cfg(feature = "ai")]
-async fn ensure_prompt_hook(phrases: &mut Phrases) {
-    if !ccode::is_installed().await {
-        return;
-    }
-    if let Err(e) = install_prompt_hook().await {
-        phrases.failed.push(format!("couldn't add the prompt hook to Claude Code ({e})"));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaptureOn {
+    On,
+    Off,
+}
+
+#[cfg(feature = "ai")]
+impl From<bool> for CaptureOn {
+    fn from(enabled: bool) -> Self {
+        if enabled {
+            Self::On
+        } else {
+            Self::Off
+        }
     }
 }
 
-/// Takes Claude Code's prompt hook out, keeping Atuin's other Claude Code hooks.
+/// Whether Atuin's hooks or its MCP server are installed for a harness.
 #[cfg(feature = "ai")]
-async fn remove_prompt_hook(phrases: &mut Phrases) {
-    match ccode::uninstall_prompt_hook().await {
-        Ok(true) => {
-            phrases.done.push("took the prompt hook out of Claude Code".to_owned());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Integration {
+    Connected,
+    Disconnected,
+    /// Setup couldn't read the harness's config, so it can't tell.
+    Unknown,
+}
+
+/// Whether a harness should have the prompt hook, which adds recent desktop activity to each
+/// prompt.
+#[cfg(feature = "ai")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PromptHookWanted {
+    Wanted,
+    Unwanted,
+    /// The harness keeps the prompt hook as it is.
+    Unchanged,
+}
+
+/// Whether a harness should have the prompt hook, given `capture` and its `integration`.
+#[cfg(feature = "ai")]
+pub(super) const fn prompt_hook_wanted(
+    capture: CaptureOn,
+    integration: Integration,
+) -> PromptHookWanted {
+    match (capture, integration) {
+        (CaptureOn::On, Integration::Connected) => PromptHookWanted::Wanted,
+        (CaptureOn::On, Integration::Unknown) => PromptHookWanted::Unchanged,
+        (CaptureOn::Off, _) | (_, Integration::Disconnected) => PromptHookWanted::Unwanted,
+    }
+}
+
+/// Gives the prompt hook to every harness that should have it, and takes the hook out of every
+/// other harness, adding what changed and what failed to `phrases`.
+#[cfg(feature = "ai")]
+pub(super) async fn sync_prompt_hooks(capture: CaptureOn, phrases: &mut Phrases) {
+    let synced = futures_util::future::join_all(
+        AnyHarness::all().iter().map(|&harness| sync_prompt_hook(harness, capture)),
+    )
+    .await;
+    let mut removed = Vec::new();
+    for (harness, sync) in AnyHarness::all().iter().zip(synced) {
+        let name = harness.display_name();
+        match sync {
+            PromptHookSync::Unreported => {}
+            PromptHookSync::Removed => removed.push(name),
+            PromptHookSync::InstallFailed(e) => {
+                phrases.failed.push(format!("couldn't add the prompt hook to {name} ({e})"));
+            }
+            PromptHookSync::UninstallFailed(e) => {
+                phrases.failed.push(format!("couldn't take the prompt hook out of {name} ({e})"));
+            }
         }
-        Ok(false) => {}
-        Err(e) => {
-            phrases.failed.push(format!("couldn't take the prompt hook out of Claude Code ({e})"));
-        }
+    }
+    if !removed.is_empty() {
+        phrases.done.push(format!("took the prompt hook out of {}", join_with_and(&removed)));
+    }
+}
+
+/// Syncs every harness's prompt hook with `capture`, and adds what that did to the
+/// [`Step::DesktopCapture`] line of the summary.
+#[cfg(feature = "ai")]
+pub(super) async fn report_prompt_hooks(capture: CaptureOn, tx: &Updates) {
+    let mut phrases = Phrases::default();
+    sync_prompt_hooks(capture, &mut phrases).await;
+    if let Some(status) = summary(phrases.done, phrases.failed) {
+        send_also(tx, Step::DesktopCapture, status);
+    }
+}
+
+/// What [`sync_prompt_hook`] did to one harness, as far as the summary says.
+#[cfg(feature = "ai")]
+enum PromptHookSync {
+    /// The harness got the hook, already had it, still lacks it, kept it as it was, or has no
+    /// prompt hook. The summary doesn't mention any of these.
+    Unreported,
+    Removed,
+    InstallFailed(InstallHookError),
+    UninstallFailed(InstallHookError),
+}
+
+/// Gives `harness` the prompt hook when it should have it, and takes the hook out otherwise.
+#[cfg(feature = "ai")]
+async fn sync_prompt_hook(harness: AnyHarness, capture: CaptureOn) -> PromptHookSync {
+    let integration = match capture {
+        CaptureOn::On => integration(harness).await,
+        // Capture that is off takes every prompt hook out, so the harness's integration doesn't
+        // matter.
+        CaptureOn::Off => Integration::Disconnected,
+    };
+    match prompt_hook_wanted(capture, integration) {
+        PromptHookWanted::Wanted => match harness.install_prompt_hook().await {
+            Ok(_) | Err(InstallHookError::AlreadyInstalled | InstallHookError::Unsupported) => {
+                PromptHookSync::Unreported
+            }
+            Err(e) => PromptHookSync::InstallFailed(e),
+        },
+        PromptHookWanted::Unwanted => match harness.uninstall_prompt_hook().await {
+            Ok(true) => PromptHookSync::Removed,
+            Ok(false) => PromptHookSync::Unreported,
+            Err(e) => PromptHookSync::UninstallFailed(e),
+        },
+        PromptHookWanted::Unchanged => PromptHookSync::Unreported,
+    }
+}
+
+/// Whether Atuin's hooks or its MCP server are installed for `harness`.
+#[cfg(feature = "ai")]
+async fn integration(harness: AnyHarness) -> Integration {
+    match (harness.has_hooks().await, harness.has_mcp().await) {
+        (Ok(true), _) | (_, Ok(true)) => Integration::Connected,
+        (Ok(false), Ok(false)) => Integration::Disconnected,
+        (Err(_), _) | (_, Err(_)) => Integration::Unknown,
     }
 }
 
@@ -439,15 +520,9 @@ async fn turn_off_desktop_capture(plan: &mut Plan, settings: &Settings, tx: &Upd
         return;
     }
     plan.desktop_capture = DesktopCapture(false);
-    capture_desktop(
-        DesktopChange::TurnOff,
-        AppsWrite::Kept,
-        #[cfg(feature = "ai")]
-        PromptHookState::Unchecked,
-        settings,
-        tx,
-    )
-    .await;
+    capture_desktop(DesktopChange::TurnOff, AppsWrite::Kept, settings, tx).await;
+    #[cfg(feature = "ai")]
+    report_prompt_hooks(CaptureOn::Off, tx).await;
 }
 
 /// The phrase that says how to grant the Accessibility permission later.
@@ -468,6 +543,8 @@ fn permission_failed(failed: String, tx: &Updates) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "ai")]
+    use atuin_common::path::PathBufExt as _;
     use rstest::rstest;
     use tokio::sync::mpsc;
 
@@ -507,6 +584,95 @@ mod tests {
         settings.daemon.autostart = false;
 
         assert_eq!(start_after_grant(selection, stop, &settings).await, expected);
+    }
+
+    /// A harness gets the prompt hook when capture is on and Atuin's hooks or MCP server connect
+    /// the harness. Capture that is on leaves the hook of a harness whose config setup can't read
+    /// as it is.
+    #[cfg(feature = "ai")]
+    #[rstest]
+    #[case::connected(CaptureOn::On, Integration::Connected, PromptHookWanted::Wanted)]
+    #[case::disconnected(CaptureOn::On, Integration::Disconnected, PromptHookWanted::Unwanted)]
+    #[case::unknown(CaptureOn::On, Integration::Unknown, PromptHookWanted::Unchanged)]
+    #[case::off_connected(CaptureOn::Off, Integration::Connected, PromptHookWanted::Unwanted)]
+    #[case::off_disconnected(CaptureOn::Off, Integration::Disconnected, PromptHookWanted::Unwanted)]
+    #[case::off_unknown(CaptureOn::Off, Integration::Unknown, PromptHookWanted::Unwanted)]
+    fn prompt_hook_follows_capture_and_integration(
+        #[case] capture: CaptureOn,
+        #[case] integration: Integration,
+        #[case] expected: PromptHookWanted,
+    ) {
+        assert_eq!(prompt_hook_wanted(capture, integration), expected);
+    }
+
+    /// A temp home that Claude Code's settings and MCP config resolve into, with the settings
+    /// path.
+    #[cfg(feature = "ai")]
+    struct ClaudeHome {
+        _dir: tempfile::TempDir,
+        _env: atuin_common::env::MockEnv,
+        settings: std::path::PathBuf,
+    }
+
+    #[cfg(feature = "ai")]
+    #[rstest::fixture]
+    fn claude_home() -> ClaudeHome {
+        let dir = tempfile::tempdir().unwrap();
+        let env = atuin_common::env::MockEnv::install();
+        env.set("HOME", dir.path());
+        env.set("CLAUDE_CONFIG_DIR", dir.path().join(".claude"));
+        let settings = dir.path().join(".claude").joined("settings.json");
+        ClaudeHome {
+            _dir: dir,
+            _env: env,
+            settings,
+        }
+    }
+
+    /// The number of `UserPromptSubmit` entries in the settings at `path`.
+    #[cfg(feature = "ai")]
+    fn prompt_entries(path: &std::path::Path) -> usize {
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        settings["hooks"]["UserPromptSubmit"].as_array().map_or(0, Vec::len)
+    }
+
+    /// A Claude Code that holds only Atuin's prompt hook isn't connected to Atuin, so capture that
+    /// is on takes the hook out.
+    #[cfg(feature = "ai")]
+    #[rstest]
+    #[tokio::test]
+    #[expect(clippy::future_not_send, reason = "the mock environment belongs to this thread")]
+    async fn the_prompt_hook_alone_is_taken_out(claude_home: ClaudeHome) {
+        let claude = AnyHarness::ClaudeCode(atuin_common::harnesstools::ccode::Ccode);
+        claude.install_prompt_hook().await.unwrap();
+        assert_eq!(prompt_entries(&claude_home.settings), 1);
+
+        assert_eq!(integration(claude).await, Integration::Disconnected);
+        let sync = sync_prompt_hook(claude, CaptureOn::On).await;
+
+        assert!(matches!(sync, PromptHookSync::Removed));
+        assert_eq!(prompt_entries(&claude_home.settings), 0);
+    }
+
+    /// A Claude Code that has only Atuin's MCP server is connected to Atuin, so capture that is on
+    /// gives it the prompt hook.
+    #[cfg(feature = "ai")]
+    #[rstest]
+    #[tokio::test]
+    #[expect(clippy::future_not_send, reason = "the mock environment belongs to this thread")]
+    async fn an_mcp_server_alone_gets_the_prompt_hook(claude_home: ClaudeHome) {
+        let claude = AnyHarness::ClaudeCode(atuin_common::harnesstools::ccode::Ccode);
+        let mcp =
+            serde_json::json!({"mcpServers": {"atuin": {"command": "atuin", "args": ["mcp"]}}});
+        std::fs::create_dir_all(claude_home.settings.parent().unwrap()).unwrap();
+        std::fs::write(claude.mcp_config_path(), mcp.to_string()).unwrap();
+
+        assert_eq!(integration(claude).await, Integration::Connected);
+        let sync = sync_prompt_hook(claude, CaptureOn::On).await;
+
+        assert!(matches!(sync, PromptHookSync::Unreported));
+        assert_eq!(prompt_entries(&claude_home.settings), 1);
     }
 
     /// Capture that a stop keeps off doesn't capture, so the summary doesn't say that it does.

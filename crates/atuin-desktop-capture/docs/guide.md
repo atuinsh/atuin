@@ -83,9 +83,19 @@ build of `main`.
    `claude` is on `PATH`. Check with `claude mcp get atuin` that Claude Code's
    MCP entry names mainline `atuin`.
 
-If you skip step 1, remove the `UserPromptSubmit` hook from
-`~/.claude/settings.json` by hand, because mainline `atuin` doesn't know that
-hook.
+If you skip step 1, remove these prompt entries by hand, because mainline
+`atuin` doesn't know them:
+
+- Claude Code: the `UserPromptSubmit` hook in `~/.claude/settings.json`.
+- Codex: the `UserPromptSubmit` hook in `$CODEX_HOME/hooks.json`, and its trust
+  record under `[hooks.state]` in `$CODEX_HOME/config.toml`. `$CODEX_HOME`
+  defaults to `~/.codex`.
+- Kiro: the file `$KIRO_HOME/hooks/atuin-prompt.json`. `$KIRO_HOME` defaults to
+  `~/.kiro`.
+- Mistral Vibe: the `[[hooks]]` table named `atuin-prompt-context` in
+  `$VIBE_HOME/hooks.toml`. `$VIBE_HOME` defaults to `~/.vibe`.
+- Copilot: the `UserPromptSubmit` entry in `~/.copilot/hooks/atuin.json`, or in
+  `$COPILOT_HOME/hooks/atuin.json` when that variable is set.
 
 ## Install
 
@@ -227,9 +237,9 @@ changes the limit.
 
 What capture stored can leave your machine through an agent:
 
-- With Atuin's Claude Code hooks, each prompt carries a list of the windows,
-  dialogs, and notifications since the previous prompt in that session, up to
-  10 minutes back by default. The list holds their titles and URLs, and the
+- With the [prompt hook](#the-prompt-hook) of an agent, each prompt carries a
+  list of the windows, dialogs, and notifications since the previous prompt in
+  that session, up to 10 minutes back by default. The list holds their titles and URLs, and the
   message of each dialog. It doesn't hold the text of the windows.
 - With the MCP server, an agent can search and read the text of every captured
   window. Claude Code asks you before it calls a tool, unless you allowed the
@@ -295,7 +305,7 @@ atuin desktop-capture delete --all   # optional: delete what capture stored
 Turn capture off before you delete, because capture would otherwise read the
 open windows again.
 
-Setup stops the helper, takes the prompt hook out of Claude Code, and undoes
+Setup stops the helper, takes the prompt hook out of every agent, and undoes
 what it wrote for capture. On macOS, you can remove the entry in the
 Accessibility pane with the minus button. Turn capture off before you switch to
 an `atuin` without capture, because only a build with capture can undo its setup.
@@ -382,17 +392,34 @@ MCP server. Once the store exists, the server lists three more tools:
 
 The tools use the time zone of the `timezone` setting.
 
-### The prompt hook for Claude Code
+### The prompt hook
 
-`atuin hook claude-code` handles the `UserPromptSubmit` event. It adds one line
-to the prompt for each window, dialog, and notification since the session's
-last prompt, with its time, application, title, and URL. The hook goes back at
-most `hook_minutes`, and it leaves out windows that stayed in the background.
-The hook waits at most 300 ms for the daemon, and it doesn't add anything when
-capture isn't running.
+The prompt hook adds recent desktop activity to each prompt that you submit to
+a coding agent. It adds one line for each window, dialog, and notification
+since the session's last prompt, with its time, application, title, and URL.
+The hook goes back at most `hook_minutes`, and it leaves out windows that
+stayed in the background. The hook waits at most 300 ms for the daemon, and it
+doesn't add anything when capture isn't running.
 
-`atuin setup` registers the hook when both desktop capture and Atuin's Claude
-Code hooks are on, in either order.
+`atuin setup` gives an agent the prompt hook when desktop capture is on and
+either Atuin's hooks or its MCP server are installed for that agent. A run of
+setup that changes desktop capture, Atuin's hooks, or its MCP server brings
+every agent's prompt hook in line with that rule. Turning capture off takes the
+prompt hook out of every agent, and keeps Atuin's other hooks. Pi, omp, Amp,
+OpenCode, and Hermes carry the prompt hook in Atuin's plugin, so each of these
+agents gets context whenever its plugin is installed and capture is on.
+
+| Harness | How Atuin adds the context | Notes |
+| --- | --- | --- |
+| Claude Code | `atuin hook claude-code` handles the `UserPromptSubmit` event in Claude Code's `settings.json`. | |
+| Codex | `atuin hook codex` handles the `UserPromptSubmit` event in `hooks.json` under `$CODEX_HOME`, and Atuin trusts its own entry in `config.toml`. | Codex has run hooks by default since 0.124. Codex spills context past 2,500 tokens to a file. |
+| Kiro | `atuin hook kiro` handles the `UserPromptSubmit` event in `atuin-prompt.json` under `$KIRO_HOME/hooks`. | Kiro adds `Output: … Exit Code: 0` to prompts that get no new activity, and it labels the hook's output `HOOK_INSTRUCTION`. |
+| Mistral Vibe | `atuin hook vibe` handles the `pre_agent` event of a `[[hooks]]` table named `atuin-prompt-context` in `hooks.toml` under `$VIBE_HOME`. The table matches only `main`, so subagents get nothing. | Vibe has had hooks since 3.1.1. |
+| Hermes | The plugin's `pre_llm_call` hook runs `atuin hook hermes` and returns its text as the turn's context. | The hook waits at most 2 s for `atuin`, and subagents get nothing. |
+| Pi | The extension `atuin.ts` in `extensions` under Pi's agent directory runs `atuin hook pi` in its `before_agent_start` handler and adds the text as a hidden message. `omp` gets the same extension with `atuin hook omp`. | The extension waits at most 2 s for `atuin`. Steer and follow-up prompts, and turns that an extension starts, get nothing. |
+| Amp | The plugin `atuin.ts` in `plugins` under Amp's config directory runs `atuin hook amp` in its `agent.start` handler and adds the text as a hidden message. | The plugin waits at most 2 s for `atuin`. Verified against Amp's published plugin types only, not against a running Amp. |
+| OpenCode 2 | The plugin `atuin.ts` in `plugins` under OpenCode's config directory runs `atuin hook opencode` in its `prompt` hook and adds the text to the session as a hidden synthetic message ahead of the prompt. | The plugin waits at most 2 s for `atuin`, and subagent sessions get nothing. OpenCode 1.x doesn't get the context. |
+| Copilot | `atuin hook copilot` handles the `UserPromptSubmit` event in `atuin.json` under `$COPILOT_HOME/hooks`, and returns the context as a top-level `additionalContext` key. | Not verified against a running Copilot: the shape comes from Copilot 1.0.118's help and changelog (1.0.65 and later). GitHub's public docs say that prompt-hook output is dropped, so the context might not reach the model. |
 
 ### Settings
 

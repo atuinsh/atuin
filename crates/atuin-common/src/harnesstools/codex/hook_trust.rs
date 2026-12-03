@@ -22,7 +22,25 @@ const EVENTS: &[(&str, &str)] = &[
     ("SessionStart", "session_start"),
     ("PreToolUse", "pre_tool_use"),
     ("PostToolUse", "post_tool_use"),
+    (PROMPT_EVENT, PROMPT_EVENT_KEY),
 ];
+
+/// The event of the prompt hook, which has no matcher.
+const PROMPT_EVENT: &str = "UserPromptSubmit";
+const PROMPT_EVENT_KEY: &str = "user_prompt_submit";
+
+/// Which of Atuin's hooks [`untrust`] forgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Forget {
+    AllHooks,
+    PromptHook,
+}
+
+impl Forget {
+    fn covers(self, event_key: &str) -> bool {
+        self == Self::AllHooks || event_key == PROMPT_EVENT_KEY
+    }
+}
 
 /// Codex's `config.toml`, read before anything is installed, so a config atuin can't record
 /// trust in leaves nothing half done.
@@ -88,13 +106,14 @@ pub(super) async fn trust(
     Ok(changed)
 }
 
-/// Forget the trust of the hooks running `atuin hook <harness>` in `home/hooks.json`, before
-/// they're taken out, returning whether that changed `config`. Codex keys trust by where a hook
-/// is, so a user's hook after atuin's in the same stage moves up and needs trusting again; atuin
-/// adds its own last, so that's rare.
+/// Forget the trust of the hooks in `forget` that run `atuin hook <harness>` in
+/// `home/hooks.json`, before they're taken out, returning whether that changed `config`. Codex
+/// keys trust by where a hook is, so a user's hook after atuin's in the same stage moves up and
+/// needs trusting again; atuin adds its own last, so that's rare.
 pub(super) async fn untrust(
     home: &Path,
     harness: &str,
+    forget: Forget,
     mut config: Config,
 ) -> Result<bool, InstallHookError> {
     let text = match tokio::fs::read_to_string(home.join("hooks.json")).await {
@@ -107,7 +126,9 @@ pub(super) async fn untrust(
         AbsPathBuf::canonicalize_async(home).await?.into_path_buf().joined("hooks.json");
     let state = state(&mut config.doc)?;
     let mut changed = false;
-    for (event, group, handler, _) in atuin_hooks(&hooks, harness) {
+    for (event, group, handler, _) in
+        atuin_hooks(&hooks, harness).into_iter().filter(|(event, ..)| forget.covers(event))
+    {
         let key = format!("{}:{event}:{group}:{handler}", hooks_path.display());
         changed |= state.remove(&key).is_some();
     }
@@ -151,13 +172,15 @@ fn atuin_hooks(hooks: &Value, harness: &str) -> Vec<(&'static str, usize, usize,
 }
 
 /// What Codex trusts a hook by: the SHA-256 of the JSON of its event, matcher and handler (its
-/// defaults filled in), keys sorted.
+/// defaults filled in), keys sorted. A `null` matcher leaves the `matcher` key out.
 fn hash(event: &str, matcher: &Value, command: &str) -> String {
-    let hook = json!({
+    let mut hook = json!({
         "event_name": event,
         "hooks": [{"async": false, "command": command, "timeout": 600, "type": "command"}],
-        "matcher": matcher,
     });
+    if !matcher.is_null() {
+        hook["matcher"] = matcher.clone();
+    }
     format!("sha256:{:x}", Sha256::digest(hook.to_string()))
 }
 
@@ -195,8 +218,18 @@ mod tests {
         COMMAND,
         "sha256:274cc2128367ee69da364e7677ebe7489cc8f29de94635225f2e40735e09e642"
     )]
+    #[case::prompt(
+        "user_prompt_submit",
+        COMMAND,
+        "sha256:e77fc673550ea474feaadc440987319d92c6160b0fcdead434f300bb3f983787"
+    )]
     fn hashes_are_codexs(#[case] event: &str, #[case] command: &str, #[case] expected: &str) {
-        assert_eq!(hash(event, &json!("^Bash$"), command), expected);
+        let matcher = if event == PROMPT_EVENT_KEY {
+            Value::Null
+        } else {
+            json!("^Bash$")
+        };
+        assert_eq!(hash(event, &matcher, command), expected);
     }
 
     fn installed() -> Value {
@@ -221,8 +254,16 @@ mod tests {
         let config_of = || config(home.path());
         trust(home.path(), "codex", config_of().await.unwrap()).await.unwrap();
 
-        assert!(untrust(home.path(), "codex", config_of().await.unwrap()).await.unwrap());
-        assert!(!untrust(home.path(), "codex", config_of().await.unwrap()).await.unwrap());
+        assert!(
+            untrust(home.path(), "codex", Forget::AllHooks, config_of().await.unwrap())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !untrust(home.path(), "codex", Forget::AllHooks, config_of().await.unwrap())
+                .await
+                .unwrap()
+        );
 
         let text = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
         let config: toml_edit::DocumentMut = text.parse().unwrap();

@@ -58,14 +58,70 @@ function block(b: Block): Block {
 const ATUIN = "atuin";
 // How long a push may take: a turn it misses is left out of Threads, not held up.
 const PUSH_TIMEOUT_MS = 10_000;
+// Each prompt waits for this long at most, so a stuck `atuin` can't hold up the turn.
+const PROMPT_CONTEXT_TIMEOUT_MS = 2_000;
 
 const STOP: Record<string, string> = { end_turn: "end_turn", tool_use: "tool_use", cancelled: "aborted" };
 
+// Asks Atuin for the desktop activity since the thread's last prompt. Resolves to an empty string
+// when Atuin has nothing to add, fails, or takes longer than PROMPT_CONTEXT_TIMEOUT_MS, and never
+// rejects.
+function promptContext(threadId: string, cwd: string | undefined): Promise<string> {
+	return new Promise((resolve) => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const settle = (text: string) => {
+			clearTimeout(timer);
+			resolve(text);
+		};
+		try {
+			let output = "";
+			const child = spawn(ATUIN, ["hook", "amp"], {
+				cwd,
+				stdio: ["pipe", "pipe", "ignore"],
+			});
+			timer = setTimeout(() => {
+				settle("");
+				child.kill("SIGKILL");
+			}, PROMPT_CONTEXT_TIMEOUT_MS);
+			child.stdout?.setEncoding("utf8");
+			child.stdout?.on("data", (chunk: string) => {
+				output += chunk;
+			});
+			child.stdout?.on("error", () => {});
+			child.on("error", () => settle(""));
+			child.on("close", (code) => settle(code === 0 ? output.trim() : ""));
+			child.stdin?.on("error", () => {});
+			child.stdin?.end(
+				JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: threadId, cwd }),
+			);
+		} catch {
+			// Ignore Atuin failures so the prompt is never blocked.
+			settle("");
+		}
+	});
+}
+
 export default function (amp: PluginAPI) {
+	const workspaceCwd = () => {
+		const root = amp.system.workspaceRoot;
+		return root ? amp.helpers.filePathFromURI(root) : undefined;
+	};
+
+	amp.on("agent.start", async (event) => {
+		try {
+			const text = await promptContext(event.thread.id, workspaceCwd());
+			if (text.length === 0) return {};
+
+			return { message: { content: text, display: false } };
+		} catch {
+			// Never get in Amp's way.
+			return {};
+		}
+	});
+
 	amp.on("agent.end", async (event, ctx) => {
 		try {
-			const root = amp.system.workspaceRoot;
-			const cwd = root ? amp.helpers.filePathFromURI(root) : undefined;
+			const cwd = workspaceCwd();
 			// The message before the turn, which its first follows.
 			const recent = await ctx.thread.messages({ from: "end", limit: event.messages.length + 1 });
 			let parent = recent.length > event.messages.length ? recent[0].id : undefined;

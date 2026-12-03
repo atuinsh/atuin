@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 
 use super::json_hooks::SessionStarts;
+use super::prompt_hook::InstallPromptHook;
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
 use super::{Harness, InstallHookError, json_hooks};
@@ -20,28 +21,6 @@ pub(crate) fn config_dir() -> PathBuf {
 /// The settings file that Claude Code reads its hooks from.
 fn settings_path() -> PathBuf {
     config_dir().joined("settings.json")
-}
-
-/// Registers Atuin's hook for the prompts that the user submits in Claude Code, returning the
-/// settings file that holds it.
-pub async fn install_prompt_hook() -> Result<PathBuf, InstallHookError> {
-    let config_path = settings_path();
-    json_hooks::install_prompt_hook(&config_path, Ccode.name()).await?;
-    Ok(config_path)
-}
-
-/// Takes Atuin's hook for the prompts that the user submits out of Claude Code's settings,
-/// keeping Atuin's other hooks. Returns `false` when the settings didn't hold that hook.
-pub async fn uninstall_prompt_hook() -> Result<bool, InstallHookError> {
-    json_hooks::uninstall_prompt_hook(&settings_path(), Ccode.name()).await
-}
-
-/// Whether Atuin's Claude Code hook is installed for every Bash event.
-pub async fn is_installed() -> bool {
-    let config_path = settings_path();
-    tokio::task::spawn_blocking(move || json_hooks::has_installed(&config_path, Ccode.name()))
-        .await
-        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -83,11 +62,11 @@ impl Harness for Ccode {
     }
 
     async fn has_hooks(&self) -> Result<bool, InstallHookError> {
-        json_hooks::has(&config_dir().joined("settings.json"), self.name()).await
+        json_hooks::has(&settings_path(), self.name()).await
     }
 
     async fn uninstall_hooks(&self) -> Result<bool, InstallHookError> {
-        json_hooks::uninstall(&config_dir().joined("settings.json"), self.name()).await
+        json_hooks::uninstall(&settings_path(), self.name()).await
     }
 
     /// `claude --resume <id>`. Claude Code finds the id from any directory, but the session
@@ -111,6 +90,18 @@ impl Harness for Ccode {
 
     async fn rehydrate(&self, session: &RehydrateSession) -> Result<Rehydrated, RehydrateError> {
         rehydrate::rehydrate(session).await.map(Rehydrated::at)
+    }
+}
+
+impl InstallPromptHook for Ccode {
+    async fn install_prompt_hook(&self) -> Result<PathBuf, InstallHookError> {
+        let config_path = settings_path();
+        json_hooks::install_prompt_hook(&config_path, self.name()).await?;
+        Ok(config_path)
+    }
+
+    async fn uninstall_prompt_hook(&self) -> Result<bool, InstallHookError> {
+        json_hooks::uninstall_prompt_hook(&settings_path(), self.name()).await
     }
 }
 
@@ -158,19 +149,26 @@ mod tests {
         assert!(!dir.path().join(".claude").exists());
     }
 
+    /// Whether the settings hold Atuin's hook for every Bash event.
+    fn records_every_bash_event() -> bool {
+        json_hooks::has_installed(&settings_path(), Ccode.name())
+    }
+
     #[rstest]
     #[tokio::test]
     async fn the_prompt_hook_joins_the_installed_hooks(home: (tempfile::TempDir, MockEnv)) {
         let (_dir, _env) = home;
-        assert!(!is_installed().await);
+        assert!(!records_every_bash_event());
         Ccode::new().install_hooks().await.unwrap();
-        assert!(is_installed().await);
+        assert!(records_every_bash_event());
 
-        let path = install_prompt_hook().await.unwrap();
+        let path = Ccode.install_prompt_hook().await.unwrap();
 
         let settings: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().map(Vec::len), Some(1));
+        assert!(records_every_bash_event());
+        assert!(Ccode.has_hooks().await.unwrap());
     }
 
     /// Taking the prompt hook out keeps the Bash hooks and the user's own prompt hook, and a
@@ -182,20 +180,31 @@ mod tests {
     ) {
         let (_dir, _env) = home;
         Ccode::new().install_hooks().await.unwrap();
-        let path = install_prompt_hook().await.unwrap();
+        let path = Ccode.install_prompt_hook().await.unwrap();
         let mut settings: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let theirs = serde_json::json!({"hooks": [{"type": "command", "command": "notify"}]});
         settings["hooks"]["UserPromptSubmit"].as_array_mut().unwrap().push(theirs.clone());
         std::fs::write(&path, settings.to_string()).unwrap();
 
-        let first = uninstall_prompt_hook().await.unwrap();
-        let second = uninstall_prompt_hook().await.unwrap();
+        let first = Ccode.uninstall_prompt_hook().await.unwrap();
+        let second = Ccode.uninstall_prompt_hook().await.unwrap();
 
         let settings: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(settings["hooks"]["UserPromptSubmit"], serde_json::json!([theirs]));
-        assert!(is_installed().await);
+        assert!(records_every_bash_event());
         assert_eq!((first, second), (true, false));
+    }
+
+    /// Settings that hold only the prompt hook don't count as Atuin's hooks, so the prompt hook
+    /// can't keep itself installed.
+    #[rstest]
+    #[tokio::test]
+    async fn the_prompt_hook_alone_is_not_the_hooks(home: (tempfile::TempDir, MockEnv)) {
+        let (_dir, _env) = home;
+        Ccode.install_prompt_hook().await.unwrap();
+
+        assert!(!Ccode.has_hooks().await.unwrap());
     }
 }

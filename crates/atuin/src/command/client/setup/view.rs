@@ -663,8 +663,8 @@ impl Row {
 /// That desktop capture is a preview, and who reads what capture records, regardless of which
 /// applications capture reads.
 const DESKTOP_ABOUT: &str = "An early preview. Agents that you connect can read the capture, and \
-                             Claude Code gets recent window titles, URLs, dialog text, and \
-                             notifications with each prompt";
+                             each of those agents gets recent window titles, URLs, dialog text, \
+                             and notifications with each prompt";
 
 /// What capturing `apps` means.
 const fn apps_about(apps: DesktopApps, listed: ListedApps) -> &'static str {

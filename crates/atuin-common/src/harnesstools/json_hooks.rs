@@ -42,10 +42,15 @@ fn hooked_events(matcher: &str, starts: SessionStarts) -> Vec<(&'static str, &st
     tools.chain(start).collect()
 }
 
+/// The events that [`install`] can register an Atuin hook in, which [`has`] looks through.
+fn recording_events() -> impl Iterator<Item = &'static str> {
+    HOOK_EVENT_TYPES.iter().copied().chain([SESSION_START])
+}
+
 /// Every event that an Atuin hook can sit in, which taking Atuin's hooks out looks through. The
 /// prompt hook's event is among them.
 fn every_event() -> impl Iterator<Item = &'static str> {
-    HOOK_EVENT_TYPES.iter().copied().chain([SESSION_START, PROMPT_EVENT_TYPE])
+    recording_events().chain([PROMPT_EVENT_TYPE])
 }
 
 /// How a hook entry tells the harness to run `atuin`.
@@ -99,8 +104,19 @@ pub async fn install_prompt_hook(
     config_path: &Path,
     harness: &str,
 ) -> Result<(), InstallHookError> {
-    let hook = hook_entry(crate::atuin_exe::launch_path().await?, harness, HookStyle::Shell)?;
-    edit_hooks(config_path, Value::Object(Map::new()), |hooks| {
+    install_prompt_hook_in(config_path, harness, HookStyle::Shell, Value::Object(Map::new())).await
+}
+
+/// [`install_prompt_hook`], with the hook in `style` and into `skeleton` when there is no config
+/// at `config_path` yet.
+pub async fn install_prompt_hook_in(
+    config_path: &Path,
+    harness: &str,
+    style: HookStyle,
+    skeleton: Value,
+) -> Result<(), InstallHookError> {
+    let hook = hook_entry(crate::atuin_exe::launch_path().await?, harness, style)?;
+    edit_hooks(config_path, skeleton, |hooks| {
         add_hook_entry(hooks, PROMPT_EVENT_TYPE, json!({"hooks": [hook]}), harness)
     })
     .await
@@ -252,8 +268,26 @@ pub(super) fn hook_command(executable: &Path, harness: &str) -> Result<String, I
     Ok(command)
 }
 
-/// Whether the JSON hook config at `config_path` runs `atuin hook <harness>` at any stage.
+/// Whether the JSON hook config at `config_path` runs `atuin hook <harness>` at any stage that
+/// [`install`] writes. A config that holds only the prompt hook counts as one without Atuin's
+/// hooks, so that the prompt hook doesn't keep itself installed.
 pub async fn has(config_path: &Path, harness: &str) -> Result<bool, InstallHookError> {
+    has_in(config_path, harness, recording_events()).await
+}
+
+/// Whether the JSON hook config at `config_path` holds Atuin's hook for the prompts that the user
+/// submits.
+pub async fn has_prompt_hook(config_path: &Path, harness: &str) -> Result<bool, InstallHookError> {
+    has_in(config_path, harness, [PROMPT_EVENT_TYPE]).await
+}
+
+/// Whether one of `stages` in the JSON hook config at `config_path` holds a hook that runs
+/// `atuin hook <harness>`.
+async fn has_in(
+    config_path: &Path,
+    harness: &str,
+    stages: impl IntoIterator<Item = &'static str>,
+) -> Result<bool, InstallHookError> {
     let Some(root) = read(config_path).await? else {
         return Ok(false);
     };
@@ -265,7 +299,7 @@ pub async fn has(config_path: &Path, harness: &str) -> Result<bool, InstallHookE
         let hooks = entry.get("hooks").and_then(Value::as_array);
         hooks.is_some_and(|hooks| hooks.iter().any(|hook| is_atuins(hook, harness, &ours)))
     };
-    Ok(every_event().any(|stage| {
+    Ok(stages.into_iter().any(|stage| {
         let entries = hooks.get(stage).and_then(Value::as_array);
         entries.is_some_and(|entries| entries.iter().any(runs_atuin))
     }))
@@ -308,6 +342,20 @@ pub async fn uninstall_prompt_hook(
     Ok(true)
 }
 
+/// [`uninstall_prompt_hook`] for a config that Atuin made from `skeleton`, which goes once only
+/// that's left of it.
+pub async fn uninstall_own_prompt_hook(
+    config_path: &Path,
+    harness: &str,
+    skeleton: &Value,
+) -> Result<bool, InstallHookError> {
+    if !uninstall_prompt_hook(config_path, harness).await? {
+        return Ok(false);
+    }
+    remove_if_only_skeleton(config_path, skeleton).await?;
+    Ok(true)
+}
+
 /// [`uninstall`] for a config that Atuin made from `skeleton`, which goes once only that's left of
 /// it. What another tool merged into it keeps it, and stays.
 pub async fn uninstall_own(
@@ -318,8 +366,17 @@ pub async fn uninstall_own(
     if !uninstall(config_path, harness).await? {
         return Ok(false);
     }
+    remove_if_only_skeleton(config_path, skeleton).await?;
+    Ok(true)
+}
+
+/// Removes the config at `config_path` when nothing but `skeleton` is left in it.
+async fn remove_if_only_skeleton(
+    config_path: &Path,
+    skeleton: &Value,
+) -> Result<(), InstallHookError> {
     let Some(mut left) = read(config_path).await? else {
-        return Ok(true);
+        return Ok(());
     };
     if let Some(root) = left.as_object_mut()
         && root.get("hooks").and_then(Value::as_object).is_some_and(Map::is_empty)
@@ -329,7 +386,7 @@ pub async fn uninstall_own(
     if left == *skeleton {
         super::remove_own_file(config_path).await?;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// The JSON at `path`, `None` when there's no file.
@@ -519,6 +576,25 @@ mod tests {
         let read = std::fs::read_to_string(&path).ok();
         assert_eq!(read.map(|read| serde_json::from_str::<Value>(&read).unwrap()), left);
         assert!(!uninstall_own(&path, "copilot", &skeleton).await.unwrap());
+    }
+
+    /// The prompt hook alone doesn't count as Atuin's hooks, and with the recording hooks the
+    /// config has them.
+    #[rstest]
+    #[case::prompt_alone(&["UserPromptSubmit"], false)]
+    #[case::prompt_and_recording(&["UserPromptSubmit", "PreToolUse"], true)]
+    #[case::recording_alone(&["PreToolUse"], true)]
+    #[case::session_start(&["SessionStart"], true)]
+    #[tokio::test]
+    async fn has_ignores_the_prompt_hook(#[case] stages: &[&str], #[case] expected: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let atuin = json!({"type": "command", "command": "/opt/atuin/bin/atuin hook claude-code"});
+        let hooks: Map<String, Value> =
+            stages.iter().map(|&stage| (stage.to_owned(), json!([{"hooks": [atuin]}]))).collect();
+        std::fs::write(&path, json!({"hooks": hooks}).to_string()).unwrap();
+
+        assert_eq!(has(&path, "claude-code").await.unwrap(), expected);
     }
 
     /// Taken out, Atuin's hooks leave the user's behind, and drop the stages that they were alone
@@ -795,6 +871,27 @@ mod tests {
 
         assert_eq!(command, r#""C:\Program Files\Atuin\atuin.exe" hook codex"#);
         assert!(invokes_atuin_hook(&command, "codex"));
+    }
+
+    /// A prompt hook installed into a missing config starts from the caller's skeleton, which
+    /// Copilot needs because it rejects a file without a valid `version`.
+    #[rstest]
+    #[tokio::test]
+    async fn prompt_hook_keeps_version_skeleton() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("atuin.json");
+
+        install_prompt_hook_in(&path, "copilot", HookStyle::Exec, json!({"version": 1}))
+            .await
+            .unwrap();
+
+        let config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let hook =
+            hook_entry(&std::env::current_exe().unwrap(), "copilot", HookStyle::Exec).unwrap();
+        assert_eq!(
+            config,
+            json!({"version": 1, "hooks": {"UserPromptSubmit": [{"hooks": [hook]}]}})
+        );
     }
 
     /// The prompt hook joins the Bash hooks and the user's own prompt hooks, once.

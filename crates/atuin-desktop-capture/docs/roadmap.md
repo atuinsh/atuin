@@ -65,7 +65,7 @@ agent:
 - **MCP tool descriptions alone.** This is cheaper and sends less, but is less
   reliable for prompts like the N3254 question.
 
-Atuin uses both. The [prompt hook](guide.md#the-prompt-hook-for-claude-code)
+Atuin uses both. The [prompt hook](guide.md#the-prompt-hook)
 adds the summary to each prompt on `UserPromptSubmit`, and the MCP tools serve
 the full text. The open question is how often the summary changes the answer,
 which step 1 of [Testing in real use](#testing-in-real-use) measures. Claude
@@ -248,8 +248,9 @@ runs from the feature branch, as [the guide](guide.md) describes.
    default, and decide on a default retention period too. Today the store is
    bounded only by its disk budget, which is 10% of the disk by default. Decide
    also whether the prompt hook needs an opt-in of its own. Today turning
-   capture on registers the hook when Atuin's Claude Code hooks are installed,
-   and setup says which context leaves the machine with each prompt.
+   capture on gives an agent the hook when Atuin's hooks or Atuin's MCP server
+   are installed for that agent, and setup says which context leaves the
+   machine with each prompt.
 4. **Show that capture is on.** The feature will be compared to Microsoft
    Recall, so the user needs a visible indicator when capture is running. The
    preview runs without one. Find out first what each platform allows. For
@@ -317,12 +318,7 @@ in both demos. What remains:
 3. Track what was on screen at capture time. A stored tree cannot tell which
    part of the window was on screen. The helper would have to mark the visible
    part of each tree when it reads the tree.
-4. Add the prompt hook for Codex. Codex sends `UserPromptSubmit` too, but
-   neither the output that Codex reads context from nor the trust hash of a
-   hook entry without a matcher is documented. Mistral Vibe doesn't offer any
-   hooks, so Vibe reaches desktop context only through the MCP tools that setup
-   registers for it.
-5. Consider recording the active window of applications that don't expose an
+4. Consider recording the active window of applications that don't expose an
    accessibility tree on Linux. It is undecided whether this is worth the work.
    One example is an imgui application that draws with GLFW or SDL. Such an
    application never registers on the accessibility bus, so capture doesn't see
@@ -336,7 +332,7 @@ in both demos. What remains:
    harness's or a KWin script. Such a segment would carry only the
    application's name and the window's title, and the terminal filter would
    have to apply to it as well.
-6. Consider which other applications `atuin desktop-capture apps` should leave
+5. Consider which other applications `atuin desktop-capture apps` should leave
    out of its suggestion. The suggestion names every application with a known
    name and readable text, in the order of the scan, apart from what
    `Backend::is_left_out` and `Inspect::shows_only_prompts` exclude. Those
@@ -347,11 +343,11 @@ in both demos. What remains:
    applets. A filter would change only the suggestion. `apps = "all"` would
    still capture these applications, because a prompt that the user sees can be
    useful context.
-7. **Sync captured records between machines.** Sync isn't necessary before the
+6. **Sync captured records between machines.** Sync isn't necessary before the
    first release. If Atuin adds sync for desktop capture eventually, that work
    will likely happen alongside sync for output capture. Deletions will have to
    sync too.
-8. Decide how a deletion erases content on disk, for history, output capture,
+7. Decide how a deletion erases content on disk, for history, output capture,
    and desktop capture together, because all three can hold the same secret. A
    deletion in any of them removes the content from what Atuin reads and
    searches, and the bytes stay on disk until the storage engine rewrites them.
@@ -363,14 +359,14 @@ in both demos. What remains:
    encrypted with its own key, and a deletion destroys the key. It only works
    if the keys live somewhere that can really be erased, such as the system
    keychain. The record store already encrypts each record with its own key, so
-   the idea fits with syncing captured records, in step 7 of [After the first
+   the idea fits with syncing captured records, in step 6 of [After the first
    release](#after-the-first-release). Destroying a key would also erase the
    copy on the sync server.
-9. Consider reading a whole browser page on macOS through text markers, if the
+8. Consider reading a whole browser page on macOS through text markers, if the
    cost of reads matters in practice. The 12,000-element page took 33 to 57 ms
    that way, against 300 ms for a walk, as
    [Performance](architecture/performance.md) shows.
-10. Consider reporting a stop apart from the state of capture. The daemon's
+9. Consider reporting a stop apart from the state of capture. The daemon's
     status reply has `Stopped` as a state and a `stopped` field as well, so
     `status` has to avoid saying the stop twice.
 

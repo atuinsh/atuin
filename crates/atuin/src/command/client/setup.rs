@@ -63,10 +63,10 @@ mod widgets;
 use agents::AnyHarness;
 #[cfg(feature = "ai")]
 use agents::Harness;
-#[cfg(all(feature = "ai", feature = "desktop-capture"))]
-use desktop::PromptHookState;
 #[cfg(feature = "desktop-capture")]
 use desktop::{AppsWrite, DesktopChange, capture_desktop};
+#[cfg(all(feature = "ai", feature = "desktop-capture"))]
+use desktop::{CaptureOn, report_prompt_hooks};
 use form::{Flag, Form as _};
 #[cfg(feature = "ai")]
 use plan::{AgentHistory, Mcp};
@@ -818,28 +818,29 @@ async fn apply_hooks(
         send(tx, Step::Shells, status);
     }
     #[cfg(all(feature = "ai", feature = "desktop-capture"))]
-    let prompt_hook = connect(plan, found, scope, settings, tx).await;
+    let agents = connect(plan, found, scope, tx).await;
     #[cfg(all(feature = "ai", not(feature = "desktop-capture")))]
-    let _ = connect(plan, found, scope, settings, tx).await;
+    let _ = connect(plan, found, scope, tx).await;
     if scope.covers::<OutputCapture>() && found.output_changes(plan.output.0) {
         capture_output(plan.output.0, settings, tx).await;
     }
     #[cfg(feature = "desktop-capture")]
-    if let Some(change) = DesktopChange::of(plan, found, scope) {
+    let desktop = DesktopChange::of(plan, found, scope);
+    #[cfg(feature = "desktop-capture")]
+    if let Some(change) = desktop {
         let apps = if changed.contains(&APPS_KEY) {
             AppsWrite::Written
         } else {
             AppsWrite::Kept
         };
-        capture_desktop(
-            change,
-            apps,
-            #[cfg(feature = "ai")]
-            prompt_hook,
-            settings,
-            tx,
-        )
-        .await;
+        capture_desktop(change, apps, settings, tx).await;
+    }
+    #[cfg(all(feature = "ai", feature = "desktop-capture"))]
+    {
+        let capture = CaptureOn::from(settings.desktop_capture.enabled);
+        if prompt_hooks_need_sync(capture, agents, desktop) {
+            report_prompt_hooks(capture, tx).await;
+        }
     }
     if stops_daemon(plan, found, scope) {
         stop_daemon(settings, tx).await;
@@ -1332,40 +1333,48 @@ fn hook_shells(changes: &Changes<Shell>, elsewhere: bool, notes: ShellNotes, tx:
 
 /// Hook the agents into Atuin and connect them to its MCP server, as far as `scope` reaches.
 #[cfg(feature = "ai")]
-async fn connect(
-    plan: &Plan,
-    found: &Found,
-    scope: Scope<'_>,
-    settings: &Settings,
-    tx: &Updates,
-) -> ConnectOutcome {
+async fn connect(plan: &Plan, found: &Found, scope: Scope<'_>, tx: &Updates) -> AgentsTouched {
     let AgentChanges {
         hooks,
         plugins,
         mcp,
     } = agent_changes(plan, found, scope);
-    let outcome = if let Some(hooks) = hooks {
-        hook_agents(&hooks, &plugins, settings, tx).await
+    let touched = if hooks.is_some() || mcp.is_some() {
+        AgentsTouched::Touched
     } else {
-        ConnectOutcome::unchecked()
+        AgentsTouched::Untouched
     };
+    if let Some(hooks) = hooks {
+        hook_agents(&hooks, &plugins, tx).await;
+    }
     if let Some(mcp) = mcp {
         connect_agents(&mcp, tx).await;
     }
-    outcome
+    touched
 }
 
+/// Whether a run brings the agents' prompt hooks in line with the capture setting.
+///
+/// A run that leaves capture off syncs only when it changed desktop capture, so that users who
+/// never used capture don't see errors from the agents' configs.
 #[cfg(all(feature = "ai", feature = "desktop-capture"))]
-type ConnectOutcome = PromptHookState;
-
-#[cfg(all(feature = "ai", not(feature = "desktop-capture")))]
-struct ConnectOutcome;
-
-#[cfg(all(feature = "ai", not(feature = "desktop-capture")))]
-impl ConnectOutcome {
-    const fn unchecked() -> Self {
-        Self
+const fn prompt_hooks_need_sync(
+    capture: CaptureOn,
+    agents: AgentsTouched,
+    desktop: Option<DesktopChange>,
+) -> bool {
+    match capture {
+        CaptureOn::On => matches!(agents, AgentsTouched::Touched) || desktop.is_some(),
+        CaptureOn::Off => desktop.is_some(),
     }
+}
+
+/// Whether a run reached the agents' hooks or their MCP server.
+#[cfg(feature = "ai")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentsTouched {
+    Touched,
+    Untouched,
 }
 
 /// What setup changes of the agents' hooks, and of their MCP server: `None` for a part it leaves
@@ -1480,38 +1489,20 @@ fn agent_changes(plan: &Plan, found: &Found, scope: Scope<'_>) -> AgentChanges {
 
 /// Install the hooks of the agents `changes` adds, and take out those of the agents it removes.
 ///
-/// When desktop capture is on, Claude Code's hooks include the prompt hook, which adds recent
-/// desktop activity to each prompt.
-///
 /// Atuin's plugin comes out of the agents that `plugins` says lose it with their hooks.
 #[cfg(feature = "ai")]
-async fn hook_agents(
-    changes: &Changes<AnyHarness>,
-    plugins: &PluginChanges,
-    settings: &Settings,
-    tx: &Updates,
-) -> ConnectOutcome {
+async fn hook_agents(changes: &Changes<AnyHarness>, plugins: &PluginChanges, tx: &Updates) {
     let unplug = plugins.changes(HubChange::untouched()).remove;
     if changes.add.is_empty() && changes.remove.is_empty() && unplug.is_empty() {
-        return ConnectOutcome::unchecked();
+        return;
     }
     send(tx, Step::AgentHooks, Status::Running("Recording what your agents run".into()));
     let (mut hooked, mut unhooked, mut restart) = (Vec::new(), Vec::new(), Vec::new());
     let mut unload = Vec::new();
     let (mut failed, mut stuck) = (Vec::new(), Vec::new());
-    #[cfg(feature = "desktop-capture")]
-    let mut prompt_hook = PromptHookState::Unchecked;
     for &agent in &changes.add {
         match agent.install_hooks().await {
             Ok(_) | Err(InstallHookError::AlreadyInstalled) => {
-                #[cfg(feature = "desktop-capture")]
-                if settings.desktop_capture.enabled && matches!(agent, AnyHarness::ClaudeCode(_)) {
-                    prompt_hook = PromptHookState::Handled;
-                }
-                if let Err(e) = add_prompt_hook(agent, settings).await {
-                    failed.push(format!("{} ({e})", agent.display_name()));
-                    continue;
-                }
                 hooked.push(agent.display_name());
                 if loads_hooks_on_restart(agent) {
                     restart.push(agent.display_name());
@@ -1565,29 +1556,6 @@ async fn hook_agents(
     if let Some(status) = summary(done, failures) {
         send(tx, Step::AgentHooks, status);
     }
-    #[cfg(feature = "desktop-capture")]
-    return prompt_hook;
-    #[cfg(not(feature = "desktop-capture"))]
-    ConnectOutcome
-}
-
-/// Registers the prompt hook of desktop capture for `agent` when capture is on and `agent` is
-/// Claude Code.
-///
-/// The caller has just installed or confirmed Atuin's Claude Code hooks, so this installs the
-/// prompt hook directly without re-reading Claude Code's settings to verify installation.
-#[cfg(all(feature = "ai", feature = "desktop-capture"))]
-async fn add_prompt_hook(agent: AnyHarness, settings: &Settings) -> Result<(), InstallHookError> {
-    if settings.desktop_capture.enabled && matches!(agent, AnyHarness::ClaudeCode(_)) {
-        desktop::install_prompt_hook().await?;
-    }
-    Ok(())
-}
-
-#[cfg(all(feature = "ai", not(feature = "desktop-capture")))]
-#[expect(clippy::unused_async, reason = "matches the desktop capture build")]
-async fn add_prompt_hook(_: AnyHarness, _: &Settings) -> Result<(), InstallHookError> {
-    Ok(())
 }
 
 /// Atuin's plugin for the agents, as `build.rs` built it.
@@ -2602,6 +2570,25 @@ mod tests {
     use rstest::{fixture, rstest};
 
     use super::*;
+
+    /// A run that leaves capture off syncs the prompt hooks only when it changed desktop capture.
+    #[cfg(all(feature = "ai", feature = "desktop-capture"))]
+    #[rstest]
+    #[case::on_untouched(CaptureOn::On, AgentsTouched::Untouched, None, false)]
+    #[case::on_agents(CaptureOn::On, AgentsTouched::Touched, None, true)]
+    #[case::on_desktop(CaptureOn::On, AgentsTouched::Untouched, Some(DesktopChange::KeepOn), true)]
+    #[case::off_agents(CaptureOn::Off, AgentsTouched::Touched, None, false)]
+    #[case::off_untouched(CaptureOn::Off, AgentsTouched::Untouched, None, false)]
+    #[case::turned_off(CaptureOn::Off, AgentsTouched::Touched, Some(DesktopChange::TurnOff), true)]
+    #[case::kept_off(CaptureOn::Off, AgentsTouched::Untouched, Some(DesktopChange::KeepOff), true)]
+    fn prompt_hooks_sync_decision(
+        #[case] capture: CaptureOn,
+        #[case] agents: AgentsTouched,
+        #[case] desktop: Option<DesktopChange>,
+        #[case] want: bool,
+    ) {
+        assert_eq!(prompt_hooks_need_sync(capture, agents, desktop), want);
+    }
 
     const DAY: Duration = Duration::from_hours(24);
     const JUST_INSIDE: Duration = STILL_USED.saturating_sub(Duration::from_secs(1));

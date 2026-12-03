@@ -1,5 +1,4 @@
-//! Recent desktop activity for the prompt of a coding agent, which Claude Code's prompt hook
-//! adds.
+//! Recent desktop activity for the prompt of a coding agent, which the prompt hook adds.
 //!
 //! The hook answers from what the daemon has already stored, and waits at most [`DAEMON_WAIT`]
 //! for that answer, so a prompt never waits on the desktop. Each session gets only the activity
@@ -29,10 +28,34 @@ pub use self::summary::ActivitySummary;
 /// The longest that the hook waits for the daemon, from looking for it to its answer.
 pub const DAEMON_WAIT: Duration = Duration::from_millis(300);
 
-/// Returns whether Atuin's prompt hook supports injecting desktop activity context into `harness`.
+/// How a harness reads the context that the prompt hook adds to a prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextOutput {
+    /// A `hookSpecificOutput` JSON object in camel case, which Claude Code and Codex read.
+    ClaudeJson,
+    /// A `hook_specific_output` JSON object in snake case, which Mistral Vibe reads.
+    VibeJson,
+    /// An `additionalContext` key at the top of a JSON object, which GitHub Copilot CLI reads.
+    TopLevelJson,
+    /// The summary as plain text, which Kiro and the hook plugins take as it is.
+    PlainText,
+}
+
+/// Returns how `harness` reads prompt context, or `None` when Atuin's prompt hook doesn't add
+/// context to its prompts.
 #[must_use]
-pub const fn supports(harness: AnyHarness) -> bool {
-    matches!(harness, AnyHarness::ClaudeCode(_))
+pub const fn context_output(harness: AnyHarness) -> Option<ContextOutput> {
+    match harness {
+        AnyHarness::ClaudeCode(_) | AnyHarness::Codex(_) => Some(ContextOutput::ClaudeJson),
+        AnyHarness::Vibe(_) => Some(ContextOutput::VibeJson),
+        AnyHarness::Copilot(_) => Some(ContextOutput::TopLevelJson),
+        AnyHarness::Kiro(_)
+        | AnyHarness::Hermes(_)
+        | AnyHarness::Pi(_)
+        | AnyHarness::Amp(_)
+        | AnyHarness::Opencode(_) => Some(ContextOutput::PlainText),
+        AnyHarness::Grok(_) | AnyHarness::Antigravity(_) => None,
+    }
 }
 
 /// Returns whether the current settings allow querying the daemon for prompt context.
@@ -136,38 +159,49 @@ async fn ask(settings: Arc<Settings>, since_ms: i64) -> eyre::Result<RecentActiv
     Ok(client.recent_activity(RecentActivityQuery { since_ms }).await?)
 }
 
-/// Writes `summary` as the context that `harness` adds to the prompt.
+/// Writes `summary` in the format that `output` names.
 pub fn write_context(
-    harness: AnyHarness,
+    output: ContextOutput,
     summary: &ActivitySummary,
     out: &mut impl io::Write,
 ) -> io::Result<()> {
-    if !supports(harness) {
-        // TODO: Codex sends `UserPromptSubmit` in the shared wire format, but the repo documents
-        // neither the output that Codex reads context from nor the trust hash of a hook entry
-        // without a matcher (`codex::hook_trust` hashes only the Bash entries). Add Codex to
-        // `supports` and `write_context`, and register its event in its installer, once both are
-        // known.
-        return Ok(());
-    }
-    match harness {
-        AnyHarness::ClaudeCode(_) => {
-            let output = ClaudeOutput {
+    match output {
+        ContextOutput::ClaudeJson => write_json(
+            &ClaudeOutput {
                 hook_specific_output: ClaudeContext {
                     hook_event_name: "UserPromptSubmit",
                     additional_context: summary,
                 },
-            };
-            // Whole or not at all: Claude Code would show the user an error for half a JSON.
-            let mut json = serde_json::to_vec(&output)?;
-            json.push(b'\n');
-            out.write_all(&json)
-        }
-        _ => Ok(()),
+            },
+            out,
+        ),
+        ContextOutput::VibeJson => write_json(
+            &VibeOutput {
+                hook_specific_output: VibeContext {
+                    additional_context: summary,
+                },
+            },
+            out,
+        ),
+        ContextOutput::TopLevelJson => write_json(
+            &TopLevelOutput {
+                additional_context: summary,
+            },
+            out,
+        ),
+        ContextOutput::PlainText => writeln!(out, "{summary}"),
     }
 }
 
-/// What Claude Code reads from a `UserPromptSubmit` hook's standard output.
+/// Writes `value` as one line of JSON. The line goes out whole or not at all, because the
+/// harness would show the user an error for half a JSON.
+fn write_json(value: &impl Serialize, out: &mut impl io::Write) -> io::Result<()> {
+    let mut json = serde_json::to_vec(value)?;
+    json.push(b'\n');
+    out.write_all(&json)
+}
+
+/// What Claude Code and Codex read from a `UserPromptSubmit` hook's standard output.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ClaudeOutput<'a> {
@@ -178,6 +212,26 @@ struct ClaudeOutput<'a> {
 #[serde(rename_all = "camelCase")]
 struct ClaudeContext<'a> {
     hook_event_name: &'static str,
+    #[serde(serialize_with = "serialize_display")]
+    additional_context: &'a ActivitySummary,
+}
+
+/// What GitHub Copilot CLI reads from a `UserPromptSubmit` hook's standard output.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TopLevelOutput<'a> {
+    #[serde(serialize_with = "serialize_display")]
+    additional_context: &'a ActivitySummary,
+}
+
+/// What Mistral Vibe reads from a `pre_agent` hook's standard output.
+#[derive(Serialize)]
+struct VibeOutput<'a> {
+    hook_specific_output: VibeContext<'a>,
+}
+
+#[derive(Serialize)]
+struct VibeContext<'a> {
     #[serde(serialize_with = "serialize_display")]
     additional_context: &'a ActivitySummary,
 }
