@@ -686,6 +686,23 @@ pub struct PtyProxy {
     // The field has a config builder default, so `settings::aliases` must list this alias.
     #[serde(alias = "enable")]
     pub enabled: bool,
+    /// How the shell that the proxy replaces is started again inside it. Bash, zsh and fish
+    /// follow it; nu always starts as `current`.
+    pub relaunch: ShellRelaunch,
+}
+
+/// How `atuin pty-proxy` starts the shell it replaces.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ShellRelaunch {
+    /// A new shell in the environment the replaced shell had built when the proxy started.
+    #[default]
+    Current,
+    /// The program, arguments and environment the replaced shell was first started with, as if
+    /// its terminal had started it, so state the terminal injected at launch (Ghostty's and
+    /// kitty's shell integration, say) reaches the new shell too. Falls back to `current` where
+    /// that launch can't be read or replayed.
+    Original,
 }
 
 /// `[__debug__]`: settings kept out of the docs on purpose, for pointing Atuin Hub at a hub
@@ -1816,7 +1833,8 @@ impl Settings {
                 atuin_common::env::var_os("NO_MOTION").is_some(),
             )?
             .set_default("no_mouse", false)?
-            .set_default("pty_proxy.enabled", false)?;
+            .set_default("pty_proxy.enabled", false)?
+            .set_default("pty_proxy.relaunch", "current")?;
 
         Ok(builder)
     }
