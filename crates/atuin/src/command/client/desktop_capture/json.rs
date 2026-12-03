@@ -2,9 +2,22 @@
 
 use std::io;
 
-use atuin_common::json::framed::{Framing, write_framed};
+use atuin_common::json::{JsonFramer, JsonFraming};
 use atuin_daemon::grpc::desktop_capture::pb::{ListSnapshotsReply, Segment};
 use serde::Serialize;
+
+/// Writes each of `values` as JSON, laid out as `framing`.
+pub fn write_framed<T: Serialize>(
+    out: &mut impl io::Write,
+    values: impl IntoIterator<Item = T>,
+    framing: JsonFraming,
+) -> io::Result<()> {
+    let mut framer = JsonFramer::new(out, framing)?;
+    for value in values {
+        framer.write(&value)?;
+    }
+    framer.finish()
+}
 
 /// One segment, as the JSON styles of `log` write it.
 #[derive(Serialize)]
@@ -24,7 +37,7 @@ struct JsonSegment<'a> {
 pub fn write_segments<'a>(
     out: &mut impl io::Write,
     segments: impl IntoIterator<Item = &'a Segment>,
-    framing: Framing,
+    framing: JsonFraming,
 ) -> io::Result<()> {
     let segments = segments.into_iter().map(|segment| JsonSegment {
         segment: &segment.id,
@@ -55,7 +68,7 @@ struct JsonSnapshot<'a> {
 pub fn write_snapshots(
     out: &mut impl io::Write,
     reply: &ListSnapshotsReply,
-    framing: Framing,
+    framing: JsonFraming,
 ) -> io::Result<()> {
     let segment = reply.segment.as_ref().map_or("", |segment| segment.id.as_str());
     let snapshots = reply.snapshots.iter().map(|snapshot| JsonSnapshot {
@@ -102,7 +115,7 @@ mod tests {
             kind: SegmentKind::Active.into(),
         };
         let mut out = Vec::new();
-        write_segments(&mut out, [&segment], Framing::Lines).expect("write");
+        write_segments(&mut out, [&segment], JsonFraming::Lines).expect("write");
 
         assert_eq!(
             String::from_utf8(out).expect("UTF-8"),
@@ -131,7 +144,7 @@ mod tests {
             }],
         };
         let mut out = Vec::new();
-        write_snapshots(&mut out, &reply, Framing::Lines).expect("write");
+        write_snapshots(&mut out, &reply, JsonFraming::Lines).expect("write");
 
         assert_eq!(
             String::from_utf8(out).expect("UTF-8"),

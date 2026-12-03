@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use atuin_client::settings::{GivenEnd, Settings, TimeRange, TimeRangeError, UpperEnd};
-use atuin_common::json::framed::Framing;
+use atuin_common::json::JsonFraming;
 use atuin_common::time::SystemTimeExt as _;
 use atuin_daemon::grpc::desktop_capture::pb::SegmentKind;
 use atuin_daemon::grpc::versioning::VersionMatchError;
@@ -155,11 +155,11 @@ pub enum ListStyle {
 
 impl ListStyle {
     /// The framing of a JSON style. `None` for the table.
-    const fn framing(self) -> Option<Framing> {
+    const fn framing(self) -> Option<JsonFraming> {
         match self {
             Self::Table => None,
-            Self::Json => Some(Framing::Array),
-            Self::Ndjson => Some(Framing::Lines),
+            Self::Json => Some(JsonFraming::Array),
+            Self::Ndjson => Some(JsonFraming::Lines),
         }
     }
 }

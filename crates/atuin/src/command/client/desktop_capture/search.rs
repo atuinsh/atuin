@@ -9,7 +9,7 @@ use std::time::Duration;
 use atuin_client::settings::Settings;
 use atuin_client::theme::{Meaning, Theme, ThemeManager};
 use atuin_common::env;
-use atuin_common::json::framed::{Framing, write_framed};
+use atuin_common::json::JsonFraming;
 use atuin_common::string::{OneLine, StrExt as _};
 use atuin_common::time::{DurationExt as _, UnixMillisDisplay};
 use atuin_daemon::SearchQuery;
@@ -122,7 +122,7 @@ impl Search {
 enum Resolved {
     Plain,
     Pretty,
-    Json(Framing),
+    Json(JsonFraming),
 }
 
 impl Style {
@@ -133,8 +133,8 @@ impl Style {
             }
             Self::Auto | Self::Plain => Resolved::Plain,
             Self::Pretty => Resolved::Pretty,
-            Self::Json => Resolved::Json(Framing::Array),
-            Self::Ndjson => Resolved::Json(Framing::Lines),
+            Self::Json => Resolved::Json(JsonFraming::Array),
+            Self::Ndjson => Resolved::Json(JsonFraming::Lines),
         }
     }
 }
@@ -299,7 +299,11 @@ struct JsonHit<'a> {
     snippet: &'a str,
 }
 
-fn write_json(out: &mut impl io::Write, hits: &[SearchHit], framing: Framing) -> io::Result<()> {
+fn write_json(
+    out: &mut impl io::Write,
+    hits: &[SearchHit],
+    framing: JsonFraming,
+) -> io::Result<()> {
     let hits = hits.iter().map(|hit| JsonHit {
         snapshot: &hit.record_id,
         segment: &hit.segment,
@@ -309,7 +313,7 @@ fn write_json(out: &mut impl io::Write, hits: &[SearchHit], framing: Framing) ->
         at_unix_ms: hit.at_ms,
         snippet: &hit.snippet,
     });
-    write_framed(out, hits, framing)
+    super::json::write_framed(out, hits, framing)
 }
 
 #[cfg(test)]
@@ -361,9 +365,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::array(Framing::Array, "[{0},{0}]\n")]
-    #[case::lines(Framing::Lines, "{0}\n{0}\n")]
-    fn json_frames_each_hit(hit: SearchHit, #[case] framing: Framing, #[case] frame: &str) {
+    #[case::array(JsonFraming::Array, "[{0},{0}]\n")]
+    #[case::lines(JsonFraming::Lines, "{0}\n{0}\n")]
+    fn json_frames_each_hit(hit: SearchHit, #[case] framing: JsonFraming, #[case] frame: &str) {
         let text = written(|out| write_json(out, &[hit.clone(), hit], framing));
 
         let object = format!(
