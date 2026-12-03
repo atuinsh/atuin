@@ -26,9 +26,13 @@ use super::history::History;
 use super::ordering;
 use super::settings::{Dialect, FilterMode, SearchMode, Settings};
 use crate::history::{
-    AuthorKind, AuthorPattern, CommandRuns, HistoryId, HistoryStats, KNOWN_AGENTS, ShellSession,
+    AuthorKind, AuthorPattern, CommandRuns, HistoryId, HistoryStats, KNOWN_AGENTS,
     all_user_author_filter,
 };
+
+mod scope;
+
+pub use scope::Scope;
 
 #[derive(Clone)]
 pub struct Context {
@@ -641,27 +645,10 @@ impl Sqlite {
         }
 
         let mut workspace_values = None;
-        let session_start = ShellSession::parse(&context.session).map(|s| s.start_unix_nanos());
-
         for filter in filters {
-            match filter {
-                FilterMode::Global => &mut query,
-                FilterMode::Host => query.and_where(origin_sql_filter(&context.cmd_origin)),
-                FilterMode::Session => query.and_where_eq("session", quote(&context.session)),
-                FilterMode::SessionPreload => {
-                    query.and_where_eq("session", quote(&context.session));
-                    if let Some(session_start) = session_start {
-                        query.or_where_lt("timestamp", session_start);
-                    }
-                    &mut query
-                }
-                FilterMode::Directory => query.and_where_eq("cwd", quote(&context.cwd)),
-                FilterMode::Workspace => {
-                    let (filter, values) = workspace_sql_filter(&context.workspace_root());
-                    workspace_values = Some(values);
-                    query.and_where(filter)
-                }
-            };
+            if let Some(values) = Scope::resolve(filter, context).restrict(&mut query) {
+                workspace_values = Some(values);
+            }
         }
 
         if unique {
@@ -760,27 +747,7 @@ impl Sqlite {
         let mut sql = SqlBuilder::select_from("history");
         sql.field(HISTORY_COLUMNS);
 
-        let mut workspace_values = None;
-        let session_start = ShellSession::parse(&context.session).map(|s| s.start_unix_nanos());
-
-        match filter {
-            FilterMode::Global => &mut sql,
-            FilterMode::Host => sql.and_where(origin_sql_filter(&context.cmd_origin)),
-            FilterMode::Session => sql.and_where_eq("session", quote(&context.session)),
-            FilterMode::SessionPreload => {
-                sql.and_where_eq("session", quote(&context.session));
-                if let Some(session_start) = session_start {
-                    sql.or_where_lt("timestamp", session_start);
-                }
-                &mut sql
-            }
-            FilterMode::Directory => sql.and_where_eq("cwd", quote(&context.cwd)),
-            FilterMode::Workspace => {
-                let (filter, values) = workspace_sql_filter(&context.workspace_root());
-                workspace_values = Some(values);
-                sql.and_where(filter)
-            }
-        };
+        let workspace_values = Scope::resolve(filter, context).restrict(&mut sql);
 
         let orig_query = query;
 
