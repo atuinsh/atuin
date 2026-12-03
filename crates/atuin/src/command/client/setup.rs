@@ -800,8 +800,18 @@ async fn import(offer: &Offer, tx: &Updates, wait: bool, daemon: bool) {
         } else {
             format!("{} threads", count(threads))
         };
-        send(tx, Step::Threads, Status::Running(format!("Importing {threads}")));
-        let status = match import_threads(wait).await {
+        let importing = format!("Importing {threads}");
+        send(tx, Step::Threads, Status::Running(importing.clone()));
+        let imported = async {
+            let mut client = threads_client(|progress| {
+                let text = format!("{importing}\n{}", rebuild_wait(progress));
+                send(tx, Step::Threads, Status::Running(text));
+            })
+            .await?;
+            send(tx, Step::Threads, Status::Running(importing));
+            import_threads(&mut client, wait).await
+        };
+        let status = match imported.await {
             Ok(None) => Status::Done(format!("{done} {threads}{later}")),
             Ok(Some(failed)) => Status::Failed(format!(
                 "Imported {threads}, but couldn't read {} of their lines. Try `atuin threads \
@@ -816,17 +826,30 @@ async fn import(offer: &Offer, tx: &Updates, wait: bool, daemon: bool) {
     }
 }
 
-/// Have the daemon import every harness's threads, in the background unless `wait`. Returns how
-/// many transcript lines and directory reads failed, if it waited and any did.
+/// A client of the daemon that is ready to import threads.
+///
+/// The daemon refuses imports when it is rebuilding its threads index, so `threads_client` waits
+/// for the rebuild to finish first. `threads_client` calls `rebuilding` with the rebuild's
+/// progress each time that it finds the daemon still rebuilding.
 #[cfg(all(feature = "ai", feature = "daemon"))]
-async fn import_threads(wait: bool) -> Result<Option<NonZeroU64>> {
-    use atuin_daemon::grpc::ai::session::pb::import_sessions_event::Event;
-
+async fn threads_client(rebuilding: impl FnMut((u64, u64))) -> Result<atuin_daemon::AiClient> {
     let settings = Settings::new()?;
     // A daemon already running picks the new config up itself; this starts one that isn't.
     super::daemon::ready_client(&settings).await?;
     let mut client = atuin_daemon::AiClient::from_settings(&settings).await?;
-    client.wait_for_sessions(|_| {}).await?;
+    client.wait_for_sessions(rebuilding).await?;
+    Ok(client)
+}
+
+/// Have the daemon import every harness's threads, in the background unless `wait`. Returns how
+/// many transcript lines and directory reads failed, if it waited and any did.
+#[cfg(all(feature = "ai", feature = "daemon"))]
+async fn import_threads(
+    client: &mut atuin_daemon::AiClient,
+    wait: bool,
+) -> Result<Option<NonZeroU64>> {
+    use atuin_daemon::grpc::ai::session::pb::import_sessions_event::Event;
+
     if !wait {
         client.import_sessions_in_background().await?;
         return Ok(None);
@@ -1954,10 +1977,27 @@ async fn threads_here(_: &Settings) -> usize {
     0
 }
 
-/// The threads setup just imported, newest first, for the summary.
+/// The threads that setup just imported, for the summary.
 #[cfg(all(feature = "ai", feature = "daemon"))]
-async fn latest_threads(settings: &Settings) -> Vec<atuin_ai::commands::Recent> {
-    atuin_ai::commands::recent(settings, 3).await.unwrap_or_default()
+async fn latest_threads(settings: &Settings) -> atuin_ai::commands::RecentThreads {
+    atuin_ai::commands::recent(settings, 3)
+        .await
+        .unwrap_or(atuin_ai::commands::RecentThreads::Found(Vec::new()))
+}
+
+/// The line that setup shows when it is waiting for the daemon to rebuild its threads index,
+/// from the rebuild's progress: records replayed, and roughly how many there are to replay.
+#[cfg(all(feature = "ai", feature = "daemon"))]
+fn rebuild_wait((replayed, pending): (u64, u64)) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        f.write_str("Waiting for Atuin to rebuild its threads index")?;
+        if pending == 0 {
+            return Ok(());
+        }
+        // `pending` is an estimate, so `replayed` can exceed it.
+        let replayed = replayed.min(pending);
+        write!(f, " ({} of {} records)", count(replayed), count(pending))
+    })
 }
 
 /// A key or command that the summary suggests trying, and what it does.
@@ -2024,7 +2064,19 @@ async fn print_summary(plan: &Plan, found: &Found, scope: Scope<'_>, steps: &[(S
     if plan.threads.0
         && let Ok(settings) = Settings::new()
     {
-        let latest = latest_threads(&settings).await;
+        let latest = match latest_threads(&settings).await {
+            atuin_ai::commands::RecentThreads::Rebuilding => {
+                println!();
+                println!(
+                    "  {}",
+                    "Atuin is rebuilding its threads index in the background. Run `atuin resume` \
+                     to see your threads once the rebuild finishes."
+                        .dimmed()
+                );
+                Vec::new()
+            }
+            atuin_ai::commands::RecentThreads::Found(latest) => latest,
+        };
         if !latest.is_empty() {
             println!();
             println!("  {}", "Your latest threads".bold());
@@ -2267,6 +2319,17 @@ mod tests {
     #[case(1_234_567, "1,234,567")]
     fn counts_have_thousands_separators(#[case] n: u64, #[case] expected: &str) {
         assert_eq!(count(n), expected);
+    }
+
+    #[cfg(all(feature = "ai", feature = "daemon"))]
+    #[rstest]
+    #[case::unknown_total((0, 0), "")]
+    #[case::started((0, 197_308), " (0 of 197,308 records)")]
+    #[case::partway((1500, 4000), " (1,500 of 4,000 records)")]
+    #[case::past_estimate((4100, 4000), " (4,000 of 4,000 records)")]
+    fn rebuild_progress_reads_as_text(#[case] progress: (u64, u64), #[case] counts: &str) {
+        let expected = format!("Waiting for Atuin to rebuild its threads index{counts}");
+        assert_eq!(rebuild_wait(progress).to_string(), expected);
     }
 
     #[rstest]

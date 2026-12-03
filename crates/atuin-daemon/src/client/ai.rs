@@ -103,6 +103,24 @@ impl AiClient {
         Ok(self.client.list_sessions(request).await?.into_inner())
     }
 
+    /// [`Self::list_sessions`], or `None` if the daemon is rebuilding AI sessions.
+    ///
+    /// Use this function in place of [`Self::wait_for_sessions`] when the caller can't wait for a
+    /// rebuild to finish.
+    pub async fn list_sessions_unless_rebuilding(
+        &mut self,
+        filter: &SessionFilter,
+    ) -> Result<Option<tonic::Streaming<AiSession>>> {
+        let request = ListSessionsRequest {
+            filter: Some(filter.into()),
+        };
+        match self.client.list_sessions(request).await {
+            Ok(response) => Ok(Some(response.into_inner())),
+            Err(status) if crate::grpc::ai::session::is_rebuilding(&status) => Ok(None),
+            Err(status) => Err(status.into()),
+        }
+    }
+
     /// Stream one session: the first event carries the [`AiSession`], each event after it a message.
     pub async fn get_session(
         &mut self,
@@ -320,5 +338,29 @@ mod tests {
         assert_eq!(client.rebuild_status().await.unwrap(), Some((0, 0)));
         state.send_replace(StoreState::Ready);
         assert_eq!(client.rebuild_status().await.unwrap(), None);
+    }
+
+    /// A listing that can't wait gets `None` during a rebuild, and gets the sessions once the
+    /// rebuild is over.
+    #[rstest]
+    #[tokio::test]
+    async fn lists_sessions_unless_rebuilding() {
+        use atuin_client::ai_session::{HarnessKind, HarnessSession, SessionFilter};
+        use futures::TryStreamExt as _;
+
+        let (mut client, state, _dir) = serve(StoreState::Recovering).await;
+        let filter = SessionFilter::default();
+        assert!(client.list_sessions_unless_rebuilding(&filter).await.unwrap().is_none());
+
+        state.send_replace(StoreState::Ready);
+        let handle = HarnessSession {
+            harness: HarnessKind::Amp,
+            session: "T-1".to_owned().into(),
+        };
+        let line = r#"{"v":1,"id":"m1","role":"user","content":[{"type":"text","text":"hi"}]}"#;
+        client.push_messages(handle, vec![vec![line.to_owned()]], Origin::Live).await.unwrap();
+        let sessions = client.list_sessions_unless_rebuilding(&filter).await.unwrap();
+        let sessions: Vec<_> = sessions.expect("ready").try_collect().await.unwrap();
+        assert_eq!(sessions.len(), 1);
     }
 }
