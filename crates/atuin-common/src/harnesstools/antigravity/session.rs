@@ -10,7 +10,9 @@
 //! - `conversations/<id>.db`: the conversation as agy resumes it, steps as protobuf. Only its
 //!   `parent_references` is read, for the conversation a `/fork` was made from.
 //! - `conversation_summaries.db`: one row per conversation, with its generated title, its
-//!   workspace, and for a subagent the conversation that started it.
+//!   workspace, and for a subagent the conversation that started it. A subagent that a
+//!   `run_workflow` script started names that conversation only in the row's `raw_summary`, in
+//!   the tool call that started it.
 //!
 //! **Ids.** Steps have no id, only their index, and `/rewind` appends the steps of the new branch
 //! under the indexes of the steps it dropped, so a row's id is its step index and a hash of its
@@ -247,35 +249,91 @@ impl Meta {
     async fn read(app: &Path, id: &str) -> Self {
         let mut meta = Self::default();
         let summaries = app.to_path_buf().joined("conversation_summaries.db");
-        let row: Option<(String, String, String)> = async {
-            let mut conn = connect(&summaries).await.ok()?;
-            let row = query_as::<Sqlite, (String, String, String)>(
-                "SELECT title, workspace_uris, parent_conversation_id FROM conversation_summaries \
-                 WHERE conversation_id = ?1",
-            )
-            .bind(id)
-            .fetch_optional(&mut conn)
-            .await;
-            let _ = conn.close().await;
-            row.ok().flatten()
-        }
-        .await;
-        if let Some((title, workspaces, parent)) = row {
-            meta.title = Some(title).filter(|t| !t.trim().is_empty());
-            meta.cwd = serde_json::from_str::<Vec<String>>(&workspaces)
+        let spawner = if let Some(summary) = Summary::read(&summaries, id).await {
+            meta.title = Some(summary.title).filter(|t| !t.trim().is_empty());
+            meta.cwd = serde_json::from_str::<Vec<String>>(&summary.workspaces)
                 .ok()
                 .and_then(|uris| uris.into_iter().next())
                 .and_then(|uri| url::Url::parse(&uri).ok()?.to_file_path().ok());
-            if !parent.is_empty() {
-                meta.parent = Some((SessionId::from(parent), ParentKind::Subagent));
+            if !summary.parent.is_empty() {
+                meta.parent = Some((SessionId::from(summary.parent), ParentKind::Subagent));
             }
-        }
+            summary.spawner
+        } else {
+            None
+        };
+        // A fork's summary may hold the spawn of the conversation that it was forked from, so the
+        // fork's own reference is checked before the spawn.
         if meta.parent.is_none() {
             let db = app.to_path_buf().joined("conversations").joined(format!("{id}.db"));
             meta.parent = forked_from(&db, id).await.map(|from| (from, ParentKind::Fork));
         }
+        if meta.parent.is_none() {
+            meta.parent = spawner.map(|spawner| (spawner, ParentKind::Subagent));
+        }
         meta
     }
+}
+
+/// A conversation's row in `conversation_summaries.db`.
+struct Summary {
+    title: String,
+    workspaces: String,
+    /// The `parent_conversation_id` column, empty for a conversation without a parent and for a
+    /// subagent that a `run_workflow` script started.
+    parent: String,
+    /// The conversation whose tool call started this one, from the row's `raw_summary`. Read only
+    /// when [`Self::parent`] is empty.
+    spawner: Option<SessionId>,
+}
+
+impl Summary {
+    /// Conversation `id`'s row in the summaries database `db`, when there is one.
+    async fn read(db: &Path, id: &str) -> Option<Self> {
+        let mut conn = connect(db).await.ok()?;
+        let summary = Self::query(&mut conn, id).await;
+        let _ = conn.close().await;
+        summary
+    }
+
+    async fn query(conn: &mut SqliteConnection, id: &str) -> Option<Self> {
+        let (title, workspaces, parent) = query_as::<Sqlite, (String, String, String)>(
+            "SELECT title, workspace_uris, parent_conversation_id FROM conversation_summaries \
+             WHERE conversation_id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+        .ok()??;
+        // A statement of its own, so a database without the column still yields the rest.
+        let spawner = if parent.is_empty() {
+            query_as::<Sqlite, (Vec<u8>,)>(
+                "SELECT raw_summary FROM conversation_summaries WHERE conversation_id = ?1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|(raw,)| spawner(&raw, id))
+        } else {
+            None
+        };
+        Some(Self {
+            title,
+            workspaces,
+            parent,
+            spawner,
+        })
+    }
+}
+
+/// The conversation whose tool call started conversation `id`, as the `raw_summary` of `id`
+/// names it.
+fn spawner(raw: &[u8], id: &str) -> Option<SessionId> {
+    let conversation =
+        pb::SummarySpawn::decode(raw).ok()?.trajectory?.spawn?.invocation?.conversation_id;
+    (!conversation.is_empty() && conversation != id).then(|| SessionId::from(conversation))
 }
 
 async fn connect(db: &Path) -> Result<SqliteConnection, sqlx::Error> {
