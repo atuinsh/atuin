@@ -312,15 +312,6 @@ enter_accept = true
 ## starts once.
 # enabled = false
 
-## How the proxy starts your shell again inside itself. "current" starts it with the
-## environment your shell config had built when the proxy started. "original" starts
-## it with the arguments and environment your terminal first started it with, so
-## shell integration that the terminal injects at launch (Ghostty, kitty, VS Code)
-## keeps working inside the proxy. "original" falls back to "current" when that
-## launch can't be read, or names a startup file that no longer exists.
-## Supported for bash, zsh and fish.
-# relaunch = "current"
-
 [theme]
 ## Color theme to use for rendering in the terminal.
 ## There are some built-in themes, including the base theme ("default"),

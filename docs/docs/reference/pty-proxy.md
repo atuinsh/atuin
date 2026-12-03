@@ -126,28 +126,21 @@ eval "$(atuin init bash)"
 ## Terminal shell integration
 
 Some terminals load their shell integration by changing how they start your
-shell: Ghostty and kitty point zsh at a `ZDOTDIR` of their own, and start bash
-with `--posix` and an `ENV` script. The shell that the proxy starts in place of
-yours misses those, so features such as opening new tabs in the current
-directory stop working. To have the proxy start your shell with the arguments
-and environment your terminal first gave it, set:
+shell. For example, Ghostty and kitty point zsh at a `ZDOTDIR` of their own,
+start bash with `--posix` and an `ENV` script, and add a directory to fish's
+`XDG_DATA_DIRS`. The terminal's own startup scripts undo those changes before
+your config runs, so a shell started from the environment at your `atuin init`
+line would miss the integration. The proxy instead starts bash, zsh and fish
+with the arguments and environment your terminal first gave them. Your config
+then runs inside the proxy just as it would without one.
 
-```toml
-[pty_proxy]
-enabled = true
-relaunch = "original"
-```
-
-This works for bash, zsh and fish. Your shell config then runs inside the proxy
-just as it would without one, so what it adds to `PATH` before the
-`atuin init` line is added once rather than twice.
-
-The proxy starts your shell the default way instead, and prints why, when it
-can't read how your shell was started, or when your shell was started with a
-startup file or directory that no longer exists.
+The proxy starts your shell from its current environment instead when it can't
+read how your shell was started, or when your shell was started with a startup
+file or directory that no longer exists. Nushell is always started this way.
 
 !!! note "macOS"
 
     macOS doesn't let other programs read the environment of its own shells,
-    `/bin/zsh` and `/bin/bash`, so with those, `relaunch = "original"` has no
-    effect. Shells installed another way, such as with Homebrew, work.
+    `/bin/zsh` and `/bin/bash`, so your terminal's shell integration may not
+    work inside the proxy with those. Shells installed another way, such as
+    with Homebrew, work.

@@ -1,7 +1,5 @@
-use std::borrow::Cow;
 use std::ffi::OsString;
 
-use atuin_client::settings::{Settings, ShellRelaunch};
 use clap::{Args, Subcommand, ValueEnum};
 
 use crate::{CaptureConfig, ShellLaunch, runtime};
@@ -102,11 +100,8 @@ impl PtyProxy {
 impl Init {
     fn run(self) -> Result<(), String> {
         let shell = detect_shell(self.shell)?;
-        // A config that doesn't load is reported by `atuin init`; the proxy then starts the shell
-        // the way it does by default.
-        let relaunch =
-            Settings::new().map_or(ShellRelaunch::Current, |settings| settings.pty_proxy.relaunch);
-        print!("{}", init_script(shell, relaunch));
+        let script = init_script(shell);
+        print!("{script}");
         Ok(())
     }
 }
@@ -161,18 +156,14 @@ fn env_flag(name: &str) -> bool {
 /// The script execs only once `atuin __internal pty-proxy-active` has run and answered `0`: when
 /// `atuin` can't run by name, a failed `exec` would end the shell before its first prompt.
 ///
-/// With [`ShellRelaunch::Original`], Bash, Zsh and Fish also hand the proxy their original launch;
-/// see [`ShellLaunch`].
+/// Bash, Zsh and Fish also ask for the launch of their own process, and hand it to the proxy to
+/// start its shell with; see [`ShellLaunch`].
 #[must_use]
-pub fn init_script(shell: Shell, relaunch: ShellRelaunch) -> Cow<'static, str> {
-    let (preamble, relaunch_original) = match shell {
-        Shell::Bash | Shell::Zsh => (BASH_ZSH_INIT, Some("__atuin_pty_proxy_relaunch=original\n")),
-        Shell::Fish => (FISH_INIT, Some("set -g __atuin_pty_proxy_relaunch original\n")),
-        Shell::Nu => (NU_INIT, None),
-    };
-    match (relaunch, relaunch_original) {
-        (ShellRelaunch::Original, Some(flag)) => Cow::Owned(format!("{flag}{preamble}")),
-        (ShellRelaunch::Original, None) | (ShellRelaunch::Current, _) => Cow::Borrowed(preamble),
+pub fn init_script(shell: Shell) -> &'static str {
+    match shell {
+        Shell::Bash | Shell::Zsh => BASH_ZSH_INIT,
+        Shell::Fish => FISH_INIT,
+        Shell::Nu => NU_INIT,
     }
 }
 
@@ -185,10 +176,10 @@ pub fn init_script(shell: Shell, relaunch: ShellRelaunch) -> Cow<'static, str> {
 const BASH_ZSH_INIT: &str = r#"if [[ "$-" == *i* ]] && [[ -t 0 ]] && [[ -t 1 ]]; then
   if [[ -n ${__atuin_pty_proxy_owns_tty-} ]]; then
     :
-  elif __atuin_pty_proxy_answer=$(atuin __internal pty-proxy-active 2>/dev/null) &&
-    [[ $__atuin_pty_proxy_answer = [01] ]]
+  elif __atuin_pty_proxy_answer=$(atuin __internal pty-proxy-active --launch-of "$$" 2>/dev/null) &&
+    [[ ${__atuin_pty_proxy_answer%%$'\n'*} = [01] ]]
   then
-    __atuin_pty_proxy_owns_tty=$__atuin_pty_proxy_answer
+    __atuin_pty_proxy_owns_tty=${__atuin_pty_proxy_answer%%$'\n'*}
   else
     __atuin_pty_proxy_owns_tty=-1
   fi
@@ -232,13 +223,11 @@ const BASH_ZSH_INIT: &str = r#"if [[ "$-" == *i* ]] && [[ -t 0 ]] && [[ -t 1 ]];
     fi
   }
 
-  # With `pty_proxy.relaunch = "original"`, hand the proxy the arguments and environment this
-  # shell was started with, read now because `exec` replaces them.
+  # The answer's second line, when there is one, holds the arguments and environment this shell
+  # was started with. `exec` replaces them, so hand them to the proxy to start its shell with.
   __atuin_pty_proxy_export_launch() {
-    [[ ${__atuin_pty_proxy_relaunch-} = original ]] || return 0
-    local launch
-    if launch=$(atuin __internal shell-launch "$$"); then
-      export ATUIN_PTY_PROXY_LAUNCH="$launch"
+    if [[ ${__atuin_pty_proxy_answer-} == *$'\n'* ]]; then
+      export ATUIN_PTY_PROXY_LAUNCH="${__atuin_pty_proxy_answer#*$'\n'}"
     fi
   }
 
@@ -294,21 +283,24 @@ fi
 // on stdin, making it necessarily not a tty. This is also why we do `</dev/tty` when invoking
 // `atuin pty-proxy` if stdin is not a terminal.
 const FISH_INIT: &str = r#"if status is-interactive; and test -t 1
+    # The arguments and environment this shell was started with, if `atuin` could read them.
+    # `exec` replaces them, so the init hands them to the proxy to start its shell with.
+    set -l __atuin_pty_proxy_launch
     if set -q __atuin_pty_proxy_owns_tty
-    else if not set -l __atuin_pty_proxy_answer (atuin __internal pty-proxy-active 2>/dev/null)
+    else if not set -l __atuin_pty_proxy_answer (atuin __internal pty-proxy-active --launch-of $fish_pid 2>/dev/null)
         set -g __atuin_pty_proxy_owns_tty -1
-    else if test "$__atuin_pty_proxy_answer" = 0; or test "$__atuin_pty_proxy_answer" = 1
-        set -g __atuin_pty_proxy_owns_tty "$__atuin_pty_proxy_answer"
+    else if test "$__atuin_pty_proxy_answer[1]" = 0; or test "$__atuin_pty_proxy_answer[1]" = 1
+        set -g __atuin_pty_proxy_owns_tty "$__atuin_pty_proxy_answer[1]"
+        if set -q __atuin_pty_proxy_answer[2]
+            set __atuin_pty_proxy_launch $__atuin_pty_proxy_answer[2]
+        end
     else
         set -g __atuin_pty_proxy_owns_tty -1
     end
 
     if test "$__atuin_pty_proxy_owns_tty" = 0; and not set -q ATUIN_PTY_PROXY_FAILED
-        # With `pty_proxy.relaunch = "original"`, hand the proxy the arguments and environment
-        # this shell was started with, read now because `exec` replaces them.
-        if test "$__atuin_pty_proxy_relaunch" = original
-            set -gx ATUIN_PTY_PROXY_LAUNCH (atuin __internal shell-launch $fish_pid)
-            or set -e ATUIN_PTY_PROXY_LAUNCH
+        if set -q __atuin_pty_proxy_launch[1]
+            set -gx ATUIN_PTY_PROXY_LAUNCH $__atuin_pty_proxy_launch
         end
         set __atuin_pty_proxy_args --shell (status fish-path)
         if status is-login
@@ -361,7 +353,6 @@ const NU_INIT: &str = r#"if (is-terminal --stdin) and (is-terminal --stdout) {
 
 #[cfg(test)]
 mod tests {
-    use atuin_client::settings::ShellRelaunch;
     use regex::Regex;
     use rstest::rstest;
 
@@ -380,21 +371,21 @@ mod tests {
     fn every_init_execs_pty_proxy(
         #[values(Shell::Zsh, Shell::Bash, Shell::Fish, Shell::Nu)] shell: Shell,
     ) {
-        assert!(init_script(shell, ShellRelaunch::Current).contains("exec atuin pty-proxy"));
+        assert!(init_script(shell).contains("exec atuin pty-proxy"));
     }
 
     #[rstest]
     fn every_init_asks_atuin_whether_this_terminal_has_a_proxy(
         #[values(Shell::Zsh, Shell::Bash, Shell::Fish, Shell::Nu)] shell: Shell,
     ) {
-        assert!(init_script(shell, ShellRelaunch::Current).contains("__internal pty-proxy-active"));
+        assert!(init_script(shell).contains("__internal pty-proxy-active"));
     }
 
     #[rstest]
     fn every_init_stops_when_the_proxy_says_it_failed(
         #[values(Shell::Zsh, Shell::Bash, Shell::Fish, Shell::Nu)] shell: Shell,
     ) {
-        let script = init_script(shell, ShellRelaunch::Current);
+        let script = init_script(shell);
         assert!(script.contains("ATUIN_PTY_PROXY_FAILED"));
     }
 
@@ -406,21 +397,18 @@ mod tests {
         // `atuin init` embeds the preamble, and users may also still have a standalone
         // `atuin pty-proxy init` line. Whichever copy runs first decides; the second must not
         // repeat the check.
-        assert!(
-            init_script(shell, ShellRelaunch::Current).contains(guard),
-            "{shell:?} repeats the check"
-        );
+        assert!(init_script(shell).contains(guard), "{shell:?} repeats the check");
     }
 
     #[rstest]
     fn posix_init_has_no_double_braces() {
-        let script = init_script(Shell::Bash, ShellRelaunch::Current);
+        let script = init_script(Shell::Bash);
         assert!(!script.contains("${{"), "double braces in bash init script");
     }
 
     #[rstest]
     fn init_scripts_forward_shell_path() {
-        let posix = init_script(Shell::Bash, ShellRelaunch::Current);
+        let posix = init_script(Shell::Bash);
         assert!(posix.contains(r#"__atuin_pty_proxy_args=(--shell "$BASH")"#));
         // zsh: capture ZSH_ARGZERO (with PATH fallback), strip the leading
         // dash present on login shells, then resolve a bare command name to
@@ -429,10 +417,10 @@ mod tests {
         assert!(posix.contains(r"__atuin_pty_proxy_zsh=$(command -v zsh)"));
         assert!(posix.contains(r#"__atuin_pty_proxy_args=(--shell "$__atuin_pty_proxy_zsh")"#));
 
-        let fish = init_script(Shell::Fish, ShellRelaunch::Current);
+        let fish = init_script(Shell::Fish);
         assert!(fish.contains("set __atuin_pty_proxy_args --shell (status fish-path)"));
 
-        let nu = init_script(Shell::Nu, ShellRelaunch::Current);
+        let nu = init_script(Shell::Nu);
         assert!(nu.contains("mut pty_proxy_args = [--shell $nu.current-exe]"));
     }
 
@@ -444,7 +432,7 @@ mod tests {
         #[case] expected: &str,
     ) {
         // `bash -ic cmd` and `zsh -ic cmd` are interactive, but re-execing them would drop `cmd`.
-        assert!(init_script(shell, ShellRelaunch::Current).contains(expected));
+        assert!(init_script(shell).contains(expected));
     }
 
     #[rstest]
@@ -456,9 +444,9 @@ mod tests {
             Regex::new(&format!(r"if test -t 0\s+{exec}\s+else\s+{exec} </dev/tty\s+end")).unwrap();
 
         assert!(
-            branch.is_match(&init_script(Shell::Fish, ShellRelaunch::Current)),
+            branch.is_match(init_script(Shell::Fish)),
             "fish init: {}",
-            init_script(Shell::Fish, ShellRelaunch::Current)
+            init_script(Shell::Fish)
         );
     }
 
@@ -477,32 +465,6 @@ mod tests {
         r"if \$nu\.is-login \{\s+\$pty_proxy_args = \(\$pty_proxy_args \+\+ \[--shell -l\]\)"
     )]
     fn init_scripts_maintain_login_status(#[case] shell: Shell, #[case] expected: &str) {
-        assert!(
-            Regex::new(expected).unwrap().is_match(&init_script(shell, ShellRelaunch::Current))
-        );
-    }
-
-    #[rstest]
-    #[case::bash(Shell::Bash, "__atuin_pty_proxy_relaunch=original\n")]
-    #[case::zsh(Shell::Zsh, "__atuin_pty_proxy_relaunch=original\n")]
-    #[case::fish(Shell::Fish, "set -g __atuin_pty_proxy_relaunch original\n")]
-    fn only_original_relaunch_has_the_preamble_hand_down_its_launch(
-        #[case] shell: Shell,
-        #[values(ShellRelaunch::Current, ShellRelaunch::Original)] relaunch: ShellRelaunch,
-        #[case] flag: &str,
-    ) {
-        let script = init_script(shell, relaunch);
-
-        assert_eq!(script.starts_with(flag), relaunch == ShellRelaunch::Original);
-        assert!(script.contains("atuin __internal shell-launch"));
-    }
-
-    #[rstest]
-    fn nu_starts_its_shell_afresh_whatever_the_relaunch() {
-        // Nushell's preamble hands no launch down.
-        assert_eq!(
-            init_script(Shell::Nu, ShellRelaunch::Original),
-            init_script(Shell::Nu, ShellRelaunch::Current)
-        );
+        assert!(Regex::new(expected).unwrap().is_match(init_script(shell)));
     }
 }

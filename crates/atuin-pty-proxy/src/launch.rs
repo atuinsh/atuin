@@ -6,8 +6,14 @@
 //! whatever the terminal injected at launch and the old shell's startup files used up: Ghostty and
 //! kitty point zsh at a `ZDOTDIR` of their own, and start bash with `--posix` and an `ENV` script,
 //! and each puts the variable back before loading the user's config. The kernel keeps the
-//! original record until the process execs again, so the init reads it with
-//! `atuin __internal shell-launch $$` just before its `exec`, and hands it down in [`LAUNCH_VAR`].
+//! original record until the process execs again. The init reads it with
+//! `atuin __internal pty-proxy-active --launch-of $$` before its `exec`, and hands it down in
+//! [`LAUNCH_VAR`].
+//!
+//! Either way that falls short, the proxy starts the shell from its current environment, as it
+//! would with no launch at all. A launch that can't be read gets no line in the answer, and the
+//! reason goes to stderr, which the init discards. A launch that can't be replayed is logged at
+//! debug level. Both stay quiet because macOS's own shells never have a readable launch.
 //!
 //! The encoding is NUL-separated fields -- process id, argument count, program, arguments, then
 //! environment entries -- in standard base64, so it fits in a shell variable.
@@ -19,7 +25,6 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use atuin_common::userio;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use portable_pty::CommandBuilder;
@@ -196,7 +201,7 @@ impl ShellLaunch {
         let encoded = atuin_common::env::var(LAUNCH_VAR).ok().filter(|value| !value.is_empty())?;
         Self::replayable_in(&encoded, std::process::id())
             .inspect_err(|err| {
-                userio::log::warn!("pty-proxy-launch-not-replayed", error = err.to_string());
+                tracing::debug!(%err, "starting the shell from its current environment");
             })
             .ok()
     }

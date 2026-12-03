@@ -32,6 +32,7 @@ rustix = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 parking_lot = { workspace = true }

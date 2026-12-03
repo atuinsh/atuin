@@ -18,8 +18,9 @@
 //! loaded by absolute path may find no `atuin` on `PATH`, or a shim that fails, and a failed
 //! `exec` ends a Bash or Zsh still reading its rc.
 //!
-//! With `pty_proxy.relaunch = "original"`, the shell the proxy starts must get what the terminal
-//! injected at launch, which the replaced shell's startup files used up before the preamble ran.
+//! The shell the proxy starts must also get what the terminal injected at launch, which the
+//! replaced shell's startup files used up before the preamble ran. Where that launch can't be
+//! used, the proxy starts the shell from its current environment, and says nothing on screen.
 
 #![cfg(all(unix, feature = "pty-proxy"))]
 
@@ -435,10 +436,12 @@ impl Injection {
                      {name})\"\nPS1='{PROMPT} '\n"
                 ),
             ),
+            // The greeting is off so that the screen holds only what the test checks.
             Self::XdgDataDirs => (
                 ".config/fish/config.fish".into(),
                 format!(
-                    "set -gx E2E_RC_RUNS \"$E2E_RC_RUNS\"x\natuin {init} fish | source\n{}",
+                    "set -g fish_greeting\nset -gx E2E_RC_RUNS \"$E2E_RC_RUNS\"x\natuin {init} \
+                     fish | source\n{}",
                     FISH_PROMPT.replace("{prompt}", PROMPT)
                 ),
             ),
@@ -458,39 +461,63 @@ impl Injection {
         }
     }
 
-    /// Whether `atuin` can read the launch of this shell, which macOS refuses for its own shells.
+    /// Send the report, and wait for `expected` as its answer.
+    ///
+    /// Nothing else may reach the screen but prompts, because a launch that can't be used falls
+    /// back without a word.
+    fn expect_report(self, pty: &PtyShell, expected: &str) {
+        pty.send_line(self.report());
+        let screen = pty.wait_for_line(expected);
+        let stray: Vec<&str> = screen
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with(PROMPT) && *line != expected)
+            .collect();
+        assert!(stray.is_empty(), "stray lines {stray:?} on screen:\n{screen}");
+    }
+
+    /// Whether `atuin` can read the launch of this shell.
+    ///
+    /// macOS keeps the environment of its own shells from other programs, so they never have a
+    /// readable launch. Any other reason fails the test.
     fn launch_is_readable(self, shell: &Path, env: &FreshEnv) -> bool {
         let pid = match self {
             Self::Zdotdir | Self::PosixEnv => "$$",
             Self::XdgDataDirs => "$fish_pid",
         };
-        // The trailing `exit` keeps the shell from exec'ing `atuin` in its own place.
-        Command::new(shell)
-            .args(["-c", &format!("atuin __internal shell-launch {pid} >/dev/null 2>&1; exit")])
+        // With no terminal on stdin, this process has no proxy, so the answer is `0`. The trailing
+        // `exit` keeps the shell from exec'ing `atuin` in its own place.
+        let output = Command::new(shell)
+            .args(["-c", &format!("atuin __internal pty-proxy-active --launch-of {pid}; exit")])
             .env_clear()
             .envs(env.env_vars())
-            .stdout(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&output.stdout).lines().count() == 2 {
+            return true;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("macOS keeps the environment"),
+            "the launch of {} can't be read: {stderr}",
+            shell.display()
+        );
+        false
     }
 }
 
 #[rstest]
-#[case::original("original", "proxy=1 injected=1 rc_runs=x")]
-#[case::current("current", "proxy=1 injected= rc_runs=xx")]
-fn relaunch_decides_whether_the_terminals_injection_reaches_the_proxied_shell(
+fn the_terminals_injection_reaches_the_proxied_shell(
     #[values(Injection::Zdotdir, Injection::PosixEnv, Injection::XdgDataDirs)] injection: Injection,
     #[values("init", "pty-proxy init")] init: &str,
-    #[case] relaunch: &str,
-    #[case] expected: &str,
 ) {
     let Some(shell) = find_shell(injection.shell()) else {
         return;
     };
 
     let env = FreshEnv::new();
-    env.write_config(&format!("[pty_proxy]\nenabled = true\nrelaunch = \"{relaunch}\"\n"));
+    env.write_config("[pty_proxy]\nenabled = true\n");
     // Finish migrations before background shell hooks can open the databases.
     env.run(&["store", "status"]);
     let (rc, contents) = injection.rc(init);
@@ -499,45 +526,38 @@ fn relaunch_decides_whether_the_terminals_injection_reaches_the_proxied_shell(
     std::fs::write(rc, contents).unwrap();
     let (args, vars) = injection.bootstrap(env.home());
 
-    // Where the launch can't be read, the preamble says why and the proxy starts the shell afresh.
-    let (expected, warning) = match relaunch {
-        "original" if !injection.launch_is_readable(&shell, &env) => {
-            ("proxy=1 injected= rc_runs=xx", Some("macOS keeps the environment"))
-        }
-        _ => (expected, None),
+    // A shell started afresh misses the injection, and runs the rc a second time on top of the
+    // environment that the first run left.
+    let expected = if injection.launch_is_readable(&shell, &env) {
+        "proxy=1 injected=1 rc_runs=x"
+    } else {
+        "proxy=1 injected= rc_runs=xx"
     };
 
     let pty = PtyShell::spawn(&shell, &args, &env, &vars);
     pty.wait_for_prompt();
-    pty.send_line(injection.report());
-    pty.wait_for_line(expected);
-    if let Some(warning) = warning {
-        pty.wait_for(warning);
-    }
+    injection.expect_report(&pty, expected);
 }
 
 /// A launch naming a bootstrap the terminal deleted once the shell read it would start a shell
-/// that loads no config, so the proxy starts the shell from its current environment instead, and
-/// says why.
+/// that loads no config, so the proxy starts the shell from its current environment instead.
 #[rstest]
-fn relaunch_falls_back_when_the_terminal_removed_its_bootstrap() {
-    let Some(bash) = find_shell("bash") else {
+fn the_proxy_starts_the_shell_afresh_when_the_terminal_removed_its_bootstrap() {
+    let injection = Injection::PosixEnv;
+    let Some(bash) = find_shell(injection.shell()) else {
         return;
     };
 
     let env = FreshEnv::new();
-    env.write_config("[pty_proxy]\nenabled = true\nrelaunch = \"original\"\n");
+    env.write_config("[pty_proxy]\nenabled = true\n");
     env.run(&["store", "status"]);
-    std::fs::write(
-        env.home().join(".bashrc"),
-        format!("eval \"$(atuin init bash)\"\nPS1='{PROMPT} '\n"),
-    )
-    .unwrap();
+    let (rc, contents) = injection.rc("init");
+    std::fs::write(env.home().join(rc), contents).unwrap();
     let bootstrap = env.home().join("bootstrap.bash");
     std::fs::write(&bootstrap, "rm -f \"${BASH_SOURCE[0]}\"\nbuiltin source \"$HOME/.bashrc\"\n")
         .unwrap();
     assert!(
-        Injection::PosixEnv.launch_is_readable(&bash, &env),
+        injection.launch_is_readable(&bash, &env),
         "{} hides its launch, so a removed bootstrap can't be what stops the replay",
         bash.display()
     );
@@ -545,7 +565,5 @@ fn relaunch_falls_back_when_the_terminal_removed_its_bootstrap() {
     let args = ["--rcfile".to_string(), bootstrap.display().to_string(), "-i".to_string()];
     let pty = PtyShell::spawn(&bash, &args, &env, &BTreeMap::new());
     pty.wait_for_prompt();
-    pty.send_line(REPORT_PROXY);
-    pty.wait_for_line("proxy=1");
-    pty.wait_for(&format!("{} no longer exists", bootstrap.display()));
+    injection.expect_report(&pty, "proxy=1 injected= rc_runs=xx");
 }
