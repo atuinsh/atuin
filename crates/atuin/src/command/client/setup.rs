@@ -14,17 +14,22 @@ use std::time::{Duration, SystemTime};
 use atuin_client::database::Sqlite;
 use atuin_client::meta::SyncChoice;
 use atuin_client::record::sqlite_store::SqliteStore;
-use atuin_client::settings::{RequestedSearchMode, Settings};
+use atuin_client::settings::{RequestedSearchMode, Settings, SyncMode};
 use atuin_common::encryption::paseto_v4;
 use atuin_common::env::var_nonempty;
 use atuin_common::executable::is_executable_with_path_search;
 use atuin_common::fs::can_write;
+#[cfg(feature = "ai-harness")]
+use atuin_common::harnesstools::plugin::Plugin;
 #[cfg(feature = "ai")]
 use atuin_common::harnesstools::{
     InstallHookError,
     mcp::InstallMcp as _,
+    plugin::InstallPlugin as _,
     session::any::{ObservableExt as _, SessionsExt as _},
 };
+#[cfg(feature = "ai-harness")]
+use atuin_common::path::DisplayRichExt as _;
 #[cfg(feature = "ai")]
 use atuin_common::sync::BlockingPool;
 #[cfg(feature = "ai")]
@@ -56,10 +61,12 @@ use agents::AnyHarness;
 use agents::Harness;
 use form::{Flag, Form as _};
 #[cfg(feature = "ai")]
+use plan::Mods;
+#[cfg(feature = "ai")]
 use plan::{AgentHistory, Mcp};
 use plan::{
     AiResume, Asks, AtuinHub, Choices, CtrlR, Daemon, OutputCapture, Plan, ShellHistory,
-    ThreadUploads, Threads, UpArrow,
+    SyncModeChoice, ThreadUploads, Threads, UpArrow,
 };
 use shell_init::{
     RcDirs, Stripped, Unhooked, install_shell_init, remove_shell_init, shell_inits, shells_here,
@@ -112,7 +119,7 @@ impl Cmd {
             #[cfg(feature = "octavo")]
             if let Some(Hub::On { backfill }) = plan.hub() {
                 // Not watched: there's no screen to watch it on.
-                let _upload = turn_on_hub(store, backfill, plan.upload_threads.0, &tx).await;
+                let _upload = turn_on_hub(store, &plan, backfill, &tx).await;
             }
             let mut steps = Vec::new();
             while let Ok(update) = rx.try_recv() {
@@ -211,6 +218,9 @@ const SYNC: bool = cfg!(feature = "sync");
 /// Atuin Hub needs the hub client, which `octavo` builds in.
 const HUB: bool = cfg!(feature = "octavo");
 
+/// Atuin's mod is embedded in builds with the `ai-harness` feature.
+const MODS: bool = cfg!(feature = "ai-harness");
+
 /// `--sync`: `cloud`, `off`, or a server's address.
 fn parse_sync(value: &str) -> Result<Sync, String> {
     match value {
@@ -277,6 +287,8 @@ pub struct Found {
     sync_choice: SyncChoice,
     /// A sync server that isn't Atuin Cloud, already configured.
     server: Option<String>,
+    /// How this machine syncs encrypted records, as configured now.
+    sync_mode: SyncMode,
     /// Which agent threads Atuin Hub uploads while it's on, as configured now.
     upload_threads: ThreadUploads,
     /// The agents Atuin is in, and how.
@@ -325,11 +337,13 @@ fn keys_after(plan: &Plan, found: &Found, scope: Scope<'_>) -> Keybindings {
     }
 }
 
-/// What of Atuin an agent has: hooks that run it, and its MCP server.
+/// What of Atuin an agent has: hooks that run it, its MCP server, and its plugin.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Connection {
     hooks: bool,
     mcp: bool,
+    /// As installed for the agent's configuration here, even by a removal that didn't finish.
+    plugin: bool,
 }
 
 impl Found {
@@ -370,6 +384,7 @@ impl Found {
             signed_in: signed_in(settings).await,
             sync_choice: sync_choice(settings).await,
             server: (!settings.is_hub_sync()).then(|| settings.sync_address.to_string()),
+            sync_mode: settings.sync.mode,
             upload_threads,
             connections: connections().await,
             hub,
@@ -387,6 +402,16 @@ impl Found {
 
     fn hooked_agents(&self) -> Vec<AnyHarness> {
         self.connections.iter().filter(|(_, how)| how.hooks).map(|&(agent, _)| agent).collect()
+    }
+
+    #[cfg(feature = "ai")]
+    fn plugin_agents(&self) -> Vec<AnyHarness> {
+        self.connections.iter().filter(|(_, how)| how.plugin).map(|&(agent, _)| agent).collect()
+    }
+
+    /// Whether an agent with Atuin's hooks has Atuin's mod.
+    fn mods(&self) -> bool {
+        self.connections.iter().any(|(_, how)| how.hooks && how.plugin)
     }
 
     /// Whether a run over `scope` takes the keybinding flags off the `atuin init` lines.
@@ -468,6 +493,8 @@ pub enum Step {
     #[cfg(feature = "ai")]
     AgentHooks,
     #[cfg(feature = "ai")]
+    Mods,
+    #[cfg(feature = "ai")]
     Mcp,
     Daemon,
     Sync,
@@ -534,7 +561,7 @@ async fn apply(
     }
     #[cfg(feature = "octavo")]
     if plan.hub() == Some(Hub::Off) && found.hub {
-        hub::disable(tx).await;
+        send(tx, Step::Hub, hub::disable(tx).await);
     }
 
     // The config now holds the keys that the flags chose, so the flags can come off without
@@ -589,19 +616,21 @@ async fn apply(
         SignedIn::NeedsKey(key) => {
             let stored = use_account_key(&settings, store, &key, tx).await;
             if stored {
-                sync_soon(&settings, plan.daemon.0, tx).await;
+                sync_soon(&settings, plan.daemon.0, plan.sync_mode.0, tx).await;
             } else {
                 sign_out().await;
             }
             stored
         }
         SignedIn::Yes => {
-            sync_soon(&settings, plan.daemon.0, tx).await;
+            sync_soon(&settings, plan.daemon.0, plan.sync_mode.0, tx).await;
             true
         }
         SignedIn::No => found.syncing().as_ref() == Some(&plan.sync),
     };
-    let account = if signed_in {
+    let account = if !plan.sync_mode.0.downloads() {
+        Account::None
+    } else if signed_in {
         account(&settings, store).await
     } else if matches!(plan.sync, Sync::Server(_)) {
         Account::Unknown
@@ -620,19 +649,24 @@ async fn apply(
 #[cfg(feature = "octavo")]
 async fn turn_on_hub(
     store: &SqliteStore,
+    plan: &Plan,
     backfill: bool,
-    uploads: ThreadUploads,
     tx: &Updates,
 ) -> Option<upload::Upload> {
-    match Settings::new() {
-        Ok(settings) => hub::enable(&Arc::new(settings), store, backfill, uploads, tx).await,
-        Err(e) => {
-            let failed =
-                format!("Couldn't turn on Atuin Hub ({e:#}). Run `atuin setup --hub` to try again");
-            send(tx, Step::Hub, Status::Failed(failed));
-            None
+    let hub::Enabled { status, upload } = match Settings::new() {
+        Ok(settings) => {
+            let uploads = plan.upload_threads.0;
+            hub::enable(&Arc::new(settings), store, backfill, uploads, tx).await
         }
-    }
+        Err(e) => hub::Enabled {
+            status: Status::Failed(format!(
+                "Couldn't turn on Atuin Hub ({e:#}). Run `atuin setup --hub` to try again"
+            )),
+            upload: None,
+        },
+    };
+    send(tx, Step::Hub, status);
+    upload
 }
 
 /// What the account this machine syncs with has already. Importing that here before its data
@@ -766,8 +800,18 @@ async fn import(offer: &Offer, tx: &Updates, wait: bool, daemon: bool) {
         } else {
             format!("{} threads", count(threads))
         };
-        send(tx, Step::Threads, Status::Running(format!("Importing {threads}")));
-        let status = match import_threads(wait).await {
+        let importing = format!("Importing {threads}");
+        send(tx, Step::Threads, Status::Running(importing.clone()));
+        let imported = async {
+            let mut client = threads_client(|progress| {
+                let text = format!("{importing}\n{}", rebuild_wait(progress));
+                send(tx, Step::Threads, Status::Running(text));
+            })
+            .await?;
+            send(tx, Step::Threads, Status::Running(importing));
+            import_threads(&mut client, wait).await
+        };
+        let status = match imported.await {
             Ok(None) => Status::Done(format!("{done} {threads}{later}")),
             Ok(Some(failed)) => Status::Failed(format!(
                 "Imported {threads}, but couldn't read {} of their lines. Try `atuin threads \
@@ -782,17 +826,30 @@ async fn import(offer: &Offer, tx: &Updates, wait: bool, daemon: bool) {
     }
 }
 
-/// Have the daemon import every harness's threads, in the background unless `wait`. Returns how
-/// many transcript lines and directory reads failed, if it waited and any did.
+/// A client of the daemon that is ready to import threads.
+///
+/// The daemon refuses imports when it is rebuilding its threads index, so `threads_client` waits
+/// for the rebuild to finish first. `threads_client` calls `rebuilding` with the rebuild's
+/// progress each time that it finds the daemon still rebuilding.
 #[cfg(all(feature = "ai", feature = "daemon"))]
-async fn import_threads(wait: bool) -> Result<Option<NonZeroU64>> {
-    use atuin_daemon::grpc::ai::session::pb::import_sessions_event::Event;
-
+async fn threads_client(rebuilding: impl FnMut((u64, u64))) -> Result<atuin_daemon::AiClient> {
     let settings = Settings::new()?;
     // A daemon already running picks the new config up itself; this starts one that isn't.
     super::daemon::ready_client(&settings).await?;
     let mut client = atuin_daemon::AiClient::from_settings(&settings).await?;
-    client.wait_for_sessions(|_| {}).await?;
+    client.wait_for_sessions(rebuilding).await?;
+    Ok(client)
+}
+
+/// Have the daemon import every harness's threads, in the background unless `wait`. Returns how
+/// many transcript lines and directory reads failed, if it waited and any did.
+#[cfg(all(feature = "ai", feature = "daemon"))]
+async fn import_threads(
+    client: &mut atuin_daemon::AiClient,
+    wait: bool,
+) -> Result<Option<NonZeroU64>> {
+    use atuin_daemon::grpc::ai::session::pb::import_sessions_event::Event;
+
     if !wait {
         client.import_sessions_in_background().await?;
         return Ok(None);
@@ -888,21 +945,31 @@ async fn sync_choice(settings: &Settings) -> SyncChoice {
     }
 }
 
+const fn signed_in_message(mode: SyncMode) -> &'static str {
+    match mode {
+        SyncMode::Full => "Signed in, syncing in the background",
+        SyncMode::Upload => "Signed in, uploading in the background",
+        SyncMode::Download => "Signed in, downloading in the background",
+        SyncMode::Off => "Signed in, encrypted record sync is off",
+    }
+}
+
 /// Start the daemon, if it isn't running, to sync, and tell it of the sign-in as `atuin login`
 /// does. Without the `daemon`, the shell syncs on its next command.
 #[cfg(feature = "daemon")]
-async fn sync_soon(settings: &Settings, daemon: bool, tx: &Updates) {
+async fn sync_soon(settings: &Settings, daemon: bool, mode: SyncMode, tx: &Updates) {
     use atuin_daemon::service::ActiveService;
 
+    let done = signed_in_message(mode);
     if !daemon {
-        send(tx, Step::Sync, Status::Done("Signed in, syncing in the background".into()));
+        send(tx, Step::Sync, Status::Done(done.into()));
         return;
     }
     let status = match ActiveService::find_or_spawn(settings).await {
         Ok(_) => {
             #[cfg(feature = "sync")]
             super::account::login::tell_daemon_logged_in(settings).await;
-            Status::Done("Signed in, syncing in the background".into())
+            Status::Done(done.into())
         }
         Err(e) => Status::Failed(format!(
             "Signed in, but the daemon didn't start ({e:#}). Run `atuin sync` to sync now"
@@ -913,8 +980,8 @@ async fn sync_soon(settings: &Settings, daemon: bool, tx: &Updates) {
 
 /// The shell syncs on its next command.
 #[cfg(not(feature = "daemon"))]
-async fn sync_soon(_: &Settings, _: bool, tx: &Updates) {
-    send(tx, Step::Sync, Status::Done("Signed in, syncing in the background".into()));
+async fn sync_soon(_: &Settings, _: bool, mode: SyncMode, tx: &Updates) {
+    send(tx, Step::Sync, Status::Done(signed_in_message(mode).into()));
 }
 
 /// Write what `plan` sets in the config, as far as `scope` covers. Returns the keys it changed.
@@ -990,6 +1057,9 @@ fn config_changes(
             Sync::Cloud | Sync::Off(_) => {}
         }
     }
+    if scope.covers::<SyncModeChoice>() && plan.sync_mode.0 != settings.sync.mode {
+        changes.push(("sync.mode", Value::from(plan.sync_mode.0.as_str())));
+    }
     changes
 }
 
@@ -1043,23 +1113,28 @@ fn hook_shells(changes: &Changes<Shell>, elsewhere: bool, notes: ShellNotes, tx:
     }
 }
 
-/// Hook the agents into Atuin and connect them to its MCP server, as far as `scope` reaches.
+/// Hook the agents into Atuin, give them its mod, and connect them to its MCP server, as far as
+/// `scope` reaches.
 #[cfg(feature = "ai")]
 async fn connect(plan: &Plan, found: &Found, scope: Scope<'_>, tx: &Updates) {
-    let AgentChanges { hooks, mcp } = agent_changes(plan, found, scope);
+    let AgentChanges { hooks, mods, mcp } = agent_changes(plan, found, scope);
     if let Some(hooks) = hooks {
         hook_agents(&hooks, tx).await;
+    }
+    if let Some(mods) = mods {
+        change_mods(&mods, tx).await;
     }
     if let Some(mcp) = mcp {
         connect_agents(&mcp, tx).await;
     }
 }
 
-/// What setup changes of the agents' hooks, and of their MCP server: `None` for a part it leaves
-/// as it is.
+/// What setup changes of the agents' hooks, Atuin's mod in them, and their MCP server: `None` for
+/// a part it leaves as it is.
 #[cfg(feature = "ai")]
 struct AgentChanges {
     hooks: Option<Changes<AnyHarness>>,
+    mods: Option<Changes<AnyHarness>>,
     mcp: Option<Changes<AnyHarness>>,
 }
 
@@ -1073,16 +1148,61 @@ fn agent_changes(plan: &Plan, found: &Found, scope: Scope<'_>) -> AgentChanges {
     let named = scope.flagged::<plan::Agents>().map(|agents| agents.0);
     let named = named.as_deref();
     let (hooks, mcp) = (scope.covers::<AgentHistory>(), scope.covers::<Mcp>());
-    let alone = named.is_some() && !hooks && !mcp;
+    let alone = named.is_some() && !hooks && !mcp && !scope.covers::<Mods>();
     let hooks = (hooks || alone).then(|| {
         let (on, had) = (plan.agent_history.0, found.hooked_agents());
-        changes::<_, AgentHistory>(scope, on, agents, &had, named, same)
+        let hookable: Vec<_> = agents.iter().copied().filter(Harness::supports_hooks).collect();
+        changes::<_, AgentHistory>(scope, on, &hookable, &had, named, same)
     });
+    let mods = (hooks.is_some() || scope.covers::<Mods>())
+        .then(|| mod_changes(plan, found, scope, hooks.as_ref()));
     let mcp = (mcp || alone).then(|| {
         let (on, had) = (plan.mcp.0, found.mcp_agents());
         changes::<_, Mcp>(scope, on, agents, &had, named, same)
     });
-    AgentChanges { hooks, mcp }
+    AgentChanges { hooks, mods, mcp }
+}
+
+/// What `plan` changes of Atuin's mod, as far as `scope` reaches, once `hooks` change. The mod
+/// goes only in an agent with Atuin's hooks, and comes out with them.
+///
+/// Setting up the mod puts it in each agent with the hooks, again in one that has it, which is how
+/// a newer build of it gets there. A run that leaves the mod as it is puts it only in the agents
+/// it hooks, and only while the mod is on. A build without the mod still takes it out when asked
+/// to.
+#[cfg(feature = "ai")]
+fn mod_changes(
+    plan: &Plan,
+    found: &Found,
+    scope: Scope<'_>,
+    hooks: Option<&Changes<AnyHarness>>,
+) -> Changes<AnyHarness> {
+    let is_in =
+        |agents: &[AnyHarness], agent: &AnyHarness| agents.iter().any(|a| a.name() == agent.name());
+    let (hooked_now, unhooked) =
+        hooks.map_or((&[][..], &[][..]), |hooks| (&hooks.add[..], &hooks.remove[..]));
+    let kept = found
+        .hooked_agents()
+        .into_iter()
+        .filter(|agent| !is_in(unhooked, agent) && !is_in(hooked_now, agent));
+    let hooked: Vec<_> = hooked_now.iter().copied().chain(kept).collect();
+    let installs = plan.ask::<Mods>().is_some();
+    let on = installs && plan.mods.0;
+    let named = scope.flagged::<plan::Agents>().map(|agents| agents.0);
+    let sets = |agent: &AnyHarness| {
+        scope.covers::<Mods>()
+            && (installs || !plan.mods.0)
+            && named.as_deref().is_none_or(|named| is_in(named, agent))
+    };
+    let has = |agent: &AnyHarness| is_in(&hooked, agent) && (on || !sets(agent));
+    Changes {
+        add: hooked
+            .iter()
+            .filter(|agent| on && (sets(agent) || is_in(hooked_now, agent)))
+            .copied()
+            .collect(),
+        remove: found.plugin_agents().into_iter().filter(|agent| !has(agent)).collect(),
+    }
 }
 
 /// Install the hooks of the agents `changes` adds, and take out those of the agents it removes.
@@ -1141,6 +1261,99 @@ async fn hook_agents(changes: &Changes<AnyHarness>, tx: &Updates) {
     }
     if let Some(status) = summary(done, failures) {
         send(tx, Step::AgentHooks, status);
+    }
+}
+
+/// Install Atuin's mod in the agents `changes` adds, and take it out of those it removes.
+#[cfg(feature = "ai")]
+async fn change_mods(changes: &Changes<AnyHarness>, tx: &Updates) {
+    if changes.add.is_empty() && changes.remove.is_empty() {
+        return;
+    }
+    send(tx, Step::Mods, Status::Running("Updating Atuin's mod in your agents".into()));
+    let (mut done, mut failures) = (Vec::new(), Vec::new());
+    #[cfg(feature = "ai-harness")]
+    install_plugins(&changes.add, &mut done, &mut failures).await;
+    uninstall_plugins(&changes.remove, &mut done, &mut failures).await;
+    if let Some(status) = summary(done, failures) {
+        send(tx, Step::Mods, status);
+    }
+}
+
+/// Atuin's mod for the agents, as `build.rs` built it.
+#[cfg(feature = "ai-harness")]
+static PLUGIN: Plugin = include!(concat!(env!("OUT_DIR"), "/ai_harness.rs"));
+
+/// Install Atuin's mod in each of `agents` it has a build for, adding what that did to `done` and
+/// what it couldn't to `failures`.
+#[cfg(feature = "ai-harness")]
+async fn install_plugins(
+    agents: &[AnyHarness],
+    done: &mut Vec<String>,
+    failures: &mut Vec<String>,
+) {
+    let (mut installed, mut failed) = (Vec::new(), Vec::new());
+    let mut codex = false;
+    for &agent in agents {
+        let Some(with_plugin) = agent.with_plugin() else {
+            continue;
+        };
+        match with_plugin.install_plugin(&PLUGIN).await {
+            Ok(_) => {
+                installed.push(agent.display_name());
+                codex |= matches!(agent, AnyHarness::Codex(_));
+            }
+            Err(e) => failed.push(format!("{} ({e})", agent.display_name())),
+        }
+    }
+    if !installed.is_empty()
+        && let Ok(dir) = Plugin::dir()
+    {
+        done.push(format!(
+            "installed Atuin's mod in {} from {}, for their next session",
+            join_with_and(&installed),
+            dir.display_rich().tilde_me()
+        ));
+    }
+    // Codex asks before it runs a plugin's hooks or shows its status line, and only they can
+    // answer.
+    if codex {
+        done.push(
+            "in Codex, approve the plugin's hooks in /hooks, and for its status line turn on \
+             Custom status line in /experimental and pick atuin in /statusline"
+                .into(),
+        );
+    }
+    if !failed.is_empty() {
+        failures.push(format!("couldn't install Atuin's mod in {}", failed.join(", ")));
+    }
+}
+
+/// Take Atuin's mod out of each of `agents` that has it, adding what that did to `done` and what
+/// it couldn't to `failures`. A build that embeds no mod still takes out one that an earlier build
+/// installed.
+#[cfg(feature = "ai")]
+async fn uninstall_plugins(
+    agents: &[AnyHarness],
+    done: &mut Vec<String>,
+    failures: &mut Vec<String>,
+) {
+    let (mut removed, mut stuck) = (Vec::new(), Vec::new());
+    for &agent in agents {
+        let Some(with_plugin) = agent.with_plugin() else {
+            continue;
+        };
+        match with_plugin.uninstall_plugin().await {
+            Ok(true) => removed.push(agent.display_name()),
+            Ok(false) => {}
+            Err(e) => stuck.push(format!("{} ({e})", agent.display_name())),
+        }
+    }
+    if !removed.is_empty() {
+        done.push(format!("took Atuin's mod out of {}", join_with_and(&removed)));
+    }
+    if !stuck.is_empty() {
+        failures.push(format!("couldn't take Atuin's mod out of {}", stuck.join(", ")));
     }
 }
 
@@ -1764,10 +1977,27 @@ async fn threads_here(_: &Settings) -> usize {
     0
 }
 
-/// The threads setup just imported, newest first, for the summary.
+/// The threads that setup just imported, for the summary.
 #[cfg(all(feature = "ai", feature = "daemon"))]
-async fn latest_threads(settings: &Settings) -> Vec<atuin_ai::commands::Recent> {
-    atuin_ai::commands::recent(settings, 3).await.unwrap_or_default()
+async fn latest_threads(settings: &Settings) -> atuin_ai::commands::RecentThreads {
+    atuin_ai::commands::recent(settings, 3)
+        .await
+        .unwrap_or(atuin_ai::commands::RecentThreads::Found(Vec::new()))
+}
+
+/// The line that setup shows when it is waiting for the daemon to rebuild its threads index,
+/// from the rebuild's progress: records replayed, and roughly how many there are to replay.
+#[cfg(all(feature = "ai", feature = "daemon"))]
+fn rebuild_wait((replayed, pending): (u64, u64)) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        f.write_str("Waiting for Atuin to rebuild its threads index")?;
+        if pending == 0 {
+            return Ok(());
+        }
+        // `pending` is an estimate, so `replayed` can exceed it.
+        let replayed = replayed.min(pending);
+        write!(f, " ({} of {} records)", count(replayed), count(pending))
+    })
 }
 
 /// A key or command that the summary suggests trying, and what it does.
@@ -1834,7 +2064,19 @@ async fn print_summary(plan: &Plan, found: &Found, scope: Scope<'_>, steps: &[(S
     if plan.threads.0
         && let Ok(settings) = Settings::new()
     {
-        let latest = latest_threads(&settings).await;
+        let latest = match latest_threads(&settings).await {
+            atuin_ai::commands::RecentThreads::Rebuilding => {
+                println!();
+                println!(
+                    "  {}",
+                    "Atuin is rebuilding its threads index in the background. Run `atuin resume` \
+                     to see your threads once the rebuild finishes."
+                        .dimmed()
+                );
+                Vec::new()
+            }
+            atuin_ai::commands::RecentThreads::Found(latest) => latest,
+        };
         if !latest.is_empty() {
             println!();
             println!("  {}", "Your latest threads".bold());
@@ -1954,8 +2196,15 @@ async fn connections() -> Vec<(AnyHarness, Connection)> {
             tracing::debug!(?err, agent = agent.name(), "can't tell whether it has atuin's mcp");
             false
         });
-        if hooks || mcp {
-            connections.push((agent, Connection { hooks, mcp }));
+        let plugin = agent.with_plugin().is_some_and(|agent| {
+            agent.has_plugin().unwrap_or_else(|err| {
+                tracing::debug!(?err, "can't tell whether it has atuin's plugin");
+                false
+            })
+        });
+        if hooks || mcp || plugin {
+            let connection = Connection { hooks, mcp, plugin };
+            connections.push((agent, connection));
         }
     }
     connections
@@ -2072,6 +2321,17 @@ mod tests {
         assert_eq!(count(n), expected);
     }
 
+    #[cfg(all(feature = "ai", feature = "daemon"))]
+    #[rstest]
+    #[case::unknown_total((0, 0), "")]
+    #[case::started((0, 197_308), " (0 of 197,308 records)")]
+    #[case::partway((1500, 4000), " (1,500 of 4,000 records)")]
+    #[case::past_estimate((4100, 4000), " (4,000 of 4,000 records)")]
+    fn rebuild_progress_reads_as_text(#[case] progress: (u64, u64), #[case] counts: &str) {
+        let expected = format!("Waiting for Atuin to rebuild its threads index{counts}");
+        assert_eq!(rebuild_wait(progress).to_string(), expected);
+    }
+
     #[rstest]
     #[case(&[], "")]
     #[case(&["pi"], "pi")]
@@ -2136,7 +2396,7 @@ mod tests {
         let codex = AnyHarness::Codex(atuin_common::harnesstools::codex::Codex);
         let hooks_only = Connection {
             hooks: true,
-            mcp: false,
+            ..Connection::default()
         };
         found.connections = vec![(codex, hooks_only)];
         let asks = Asks {
@@ -2463,6 +2723,7 @@ mod tests {
             signed_in: false,
             sync_choice: SyncChoice::Enabled,
             server: None,
+            sync_mode: SyncMode::Full,
             upload_threads: ThreadUploads::All,
             connections: Vec::new(),
             hub: false,
@@ -2574,8 +2835,10 @@ mod tests {
             up_arrow: UpArrow(false),
             ai_resume: AiResume(true),
             mcp: Mcp(false),
+            mods: plan::Mods(THREADS),
             daemon: Daemon(true),
             sync: Sync::Off(OffBecause::Chosen),
+            sync_mode: SyncModeChoice(SyncMode::Full),
             atuin_hub: AtuinHub(false),
             upload_threads: plan::UploadThreads(ThreadUploads::All),
             backfill: plan::Backfill(false),
@@ -2955,7 +3218,11 @@ mod tests {
         use atuin_common::harnesstools::ccode::Ccode;
         use atuin_common::harnesstools::codex::Codex;
 
-        let with = |hooks, mcp| Connection { hooks, mcp };
+        let with = |hooks, mcp| Connection {
+            hooks,
+            mcp,
+            plugin: false,
+        };
         found.connections = vec![
             (AnyHarness::ClaudeCode(Ccode), with(true, false)),
             (AnyHarness::Codex(Codex), with(false, true)),
@@ -2971,6 +3238,100 @@ mod tests {
             |(add, remove): (&[&'static str], &[&'static str])| (add.to_vec(), remove.to_vec());
         assert_eq!(names(changes.hooks), hooks.map(as_vecs));
         assert_eq!(names(changes.mcp), mcp.map(as_vecs));
+    }
+
+    /// Agents without command-recording hooks are left out of the hook step, while still getting
+    /// MCP.
+    #[cfg(feature = "ai")]
+    #[rstest]
+    fn hookless_agents_are_left_out_of_hook_changes(mut found: Found) {
+        use atuin_common::harnesstools::antigravity::Antigravity;
+
+        found.connections = vec![(AnyHarness::Antigravity(Antigravity), Connection {
+            hooks: false,
+            mcp: false,
+            plugin: false,
+        })];
+        let cmd = setup(&["--only", "--agent-history", "--mcp"]);
+        let plan = cmd.plan(&found, true).unwrap().effective();
+        let changes = agent_changes(&plan, &found, cmd.scope());
+        let names = |c: Option<Changes<AnyHarness>>| {
+            c.map(|c| c.add.iter().map(Harness::name).collect::<Vec<_>>())
+        };
+        assert_eq!(names(changes.hooks), Some(vec![]));
+        assert_eq!(names(changes.mcp), Some(vec!["antigravity"]));
+    }
+
+    /// Atuin's mod goes only in an agent with Atuin's hooks, and comes out with them. Here Claude
+    /// Code has the hooks, and the mod when `mods` is on, Codex the hooks alone, Pi a mod that
+    /// outlived its hooks when its removal failed, and opencode neither.
+    #[cfg(feature = "ai")]
+    #[rstest]
+    #[cfg_attr(feature = "ai-harness", case::set_on(true, &["--only", "--mods"], Some((&["claude-code", "codex"][..], &["pi"][..]))))]
+    #[cfg_attr(feature = "ai-harness", case::set_on_where_off(false, &["--only", "--mods"], Some((&["claude-code", "codex"][..], &["pi"][..]))))]
+    #[cfg_attr(feature = "ai-harness", case::set_on_where_named(true, &["--only", "--mods", "--agents", "codex"], Some((&["codex"][..], &["pi"][..]))))]
+    // A build without the mod takes it out as well.
+    #[case::set_off(true, &["--only", "--no-mods"], Some((&[][..], &["claude-code", "pi"][..])))]
+    #[case::set_off_where_named(true, &["--only", "--no-mods", "--agents", "codex"], Some((&[][..], &["pi"][..])))]
+    #[cfg_attr(feature = "ai-harness", case::hooked_while_on(true, &["--only", "--agent-history", "--agents", "opencode"], Some((&["opencode"][..], &["pi"][..]))))]
+    #[case::hooked_while_off(false, &["--only", "--agent-history", "--agents", "opencode"], Some((&[][..], &["pi"][..])))]
+    #[case::hooks_taken_out(true, &["--only", "--no-agent-history", "--agents", "claude-code"], Some((&[][..], &["claude-code", "pi"][..])))]
+    #[case::all_off(true, &["--no-mods"], Some((&[][..], &["claude-code", "pi"][..])))]
+    #[case::elsewhere(true, &["--only", "--no-up-arrow"], None)]
+    fn the_mod_goes_with_the_hooks(
+        mut found: Found,
+        #[case] mods: bool,
+        #[case] args: &[&str],
+        #[case] expected: Option<(&[&str], &[&str])>,
+    ) {
+        use atuin_common::harnesstools::ccode::Ccode;
+        use atuin_common::harnesstools::codex::Codex;
+        use atuin_common::harnesstools::opencode::Opencode;
+        use atuin_common::harnesstools::pi::Pi;
+
+        let with = |hooks, plugin| Connection {
+            hooks,
+            mcp: false,
+            plugin,
+        };
+        found.connections = vec![
+            (AnyHarness::ClaudeCode(Ccode), with(true, mods)),
+            (AnyHarness::Codex(Codex), with(true, false)),
+            (AnyHarness::Pi(Pi::PI), with(false, true)),
+        ];
+        found.agents.push((AnyHarness::Opencode(Opencode), 0));
+        let cmd = setup(args);
+        let plan = cmd.plan(&found, true).unwrap().effective();
+
+        let changes = agent_changes(&plan, &found, cmd.scope()).mods;
+
+        let names = |agents: &[AnyHarness]| agents.iter().map(Harness::name).collect::<Vec<_>>();
+        let changes = changes.map(|changes| (names(&changes.add), names(&changes.remove)));
+        let expected = expected.map(|(add, remove)| (add.to_vec(), remove.to_vec()));
+        assert_eq!(changes, expected);
+    }
+
+    /// A fresh setup proposes Atuin's mod, and one in an agent already keeps it as it is.
+    #[cfg(feature = "ai-harness")]
+    #[rstest]
+    #[case::fresh(None, true)]
+    #[case::with_the_mod(Some(true), true)]
+    #[case::without_the_mod(Some(false), false)]
+    fn the_mod_is_proposed_where_atuin_is_new(
+        mut found: Found,
+        #[case] plugin: Option<bool>,
+        #[case] expected: bool,
+    ) {
+        if let Some(plugin) = plugin {
+            let connection = Connection {
+                hooks: true,
+                mcp: false,
+                plugin,
+            };
+            found.connections = vec![(found.agents[0].0, connection)];
+        }
+        let plan = setup(&[]).plan(&found, true).unwrap().effective();
+        assert_eq!(plan.mods, Mods(expected));
     }
 
     #[rstest]
@@ -3122,5 +3483,31 @@ mod tests {
         let plan = setup(&["--agents", "codex", "--agent-history"]).plan(&found, false).unwrap();
         let names: Vec<_> = plan.agents.0.iter().map(Harness::name).collect();
         assert_eq!((names, plan.agent_history), (vec!["codex"], AgentHistory(true)));
+    }
+
+    #[cfg(feature = "sync")]
+    #[rstest]
+    #[case::full(&["--sync-mode", "full"], SyncMode::Full)]
+    #[case::upload(&["--sync-mode", "upload"], SyncMode::Upload)]
+    #[case::download(&["--sync-mode", "download"], SyncMode::Download)]
+    #[case::off(&["--sync-mode", "off"], SyncMode::Off)]
+    #[case::only_upload(&["--only", "--sync-mode", "upload"], SyncMode::Upload)]
+    #[case::yes_upload(&["--yes", "--sync-mode", "upload"], SyncMode::Upload)]
+    fn sync_mode_flag_sets_mode(found: Found, #[case] args: &[&str], #[case] expected: SyncMode) {
+        let cmd = setup(args);
+        let plan = cmd.plan(&found, cmd.yes || cmd.only).unwrap().effective();
+        assert_eq!(plan.sync_mode, SyncModeChoice(expected));
+    }
+
+    #[cfg(feature = "sync")]
+    #[rstest]
+    fn config_changes_writes_sync_mode_when_changed(found: Found) {
+        let cmd = setup(&["--only", "--sync-mode", "upload"]);
+        let plan = cmd.plan(&found, true).unwrap().effective();
+        let settings = Settings::utc();
+        let changes = config_changes(&plan, &found, cmd.scope(), &settings);
+        let rendered: Vec<_> =
+            changes.iter().map(|(k, v)| (*k, v.as_str().map(str::to_owned))).collect();
+        assert_eq!(rendered, vec![("sync.mode", Some("upload".into()))]);
     }
 }

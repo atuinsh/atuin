@@ -81,6 +81,14 @@ vendored-tls = ["atuin-client?/vendored-tls"]
 # axoasset's rustls/aws-lc-rs reqwest backend, which is only avoided by the
 # [patch.crates-io] axoasset fork when building from this repo.
 self-update = ["dep:axoupdater"]
+# Embeds atuin's agent mod (integrations/ai-harness), which `atuin setup`
+# installs in the agents that have its hooks, unless `--no-mods` or the
+# screen's advanced settings turn it off. Not a default feature: the build
+# runs pnpm, which needs Node, the network and this repo's integrations/
+# directory, and `cargo install` and distro builds lack those (dist enables it
+# in dist-workspace.toml). Set ATUIN_AI_HARNESS_DIST to a prebuilt `dist` of
+# the mod to embed that instead, without running pnpm.
+ai-harness = ["ai"]
 profiling-traced = [
     "dep:tracing-opentelemetry",
     "dep:opentelemetry",
@@ -94,7 +102,7 @@ atuin-ai = { workspace = true, optional = true }
 # Keep inline tables on one line: i18n-embed-fl's `fl!` parses this manifest
 # with a TOML 1.0 parser (find-crate -> toml 0.5).
 atuin-client = { path = "../atuin-client", version = "18.25.1", optional = true, default-features = false }
-atuin-common = { workspace = true, features = ["cli-reference", "db", "os", "unicode"] }
+atuin-common = { workspace = true, features = ["cli-reference", "clipboard", "db", "os", "unicode"] }
 atuin-daemon = { workspace = true, optional = true }
 atuin-domain = { workspace = true }
 atuin-dotfiles = { workspace = true }
@@ -160,12 +168,6 @@ url = { workspace = true }
 uuid = { workspace = true }
 xxhash-rust = { workspace = true }
 
-[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-arboard = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-arboard = { workspace = true, features = ["wayland-data-control"] }
-
 # Enable tree-sitter shell parsing on platforms where tree-sitter's bundled C
 # compiles cleanly. tree-sitter 0.26's portable/endian.h fails on illumos,
 # Windows cross-compiles, and potentially other exotic targets.
@@ -182,6 +184,8 @@ windows-sys = { workspace = true }
 atuin-common = { workspace = true, features = ["test-utils"] }
 # An in-process sync server for the AI session e2e tests (tests/e2e_ai_sessions.rs).
 atuin-server = { workspace = true }
+# The PTY e2e tests decode what programs copy with OSC 52.
+base64 = { workspace = true }
 parking_lot = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }

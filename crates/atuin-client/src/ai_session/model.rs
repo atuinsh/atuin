@@ -17,9 +17,18 @@ use typed_builder::TypedBuilder;
 use uuid::{Builder, Uuid};
 
 /// Records name the harness (the variant's name), and a name this build doesn't know reads as
-/// [`Self::Unknown`]. A new variant needs no new record version. It does need a sidecar migration
-/// that rebuilds the projection from the record store, as `0007_reproject_for_vibe.sql` does.
-/// Rows projected while the harness was unknown are then projected again under its name.
+/// [`Self::Unknown`]. A new variant needs no new record version. It does need a sidecar migration,
+/// because sessions that older builds stored before they knew the harness are still labeled
+/// [`Self::Unknown`]. The migration has to relabel those sessions with the new variant.
+//
+// Don't copy migrations 5 through 8 (`0008_reproject_for_antigravity.sql` and the ones before it)
+// for this. They empty the whole projection, so every user waits for a full rebuild of threads.db
+// just to relabel the few sessions whose harness was `Unknown` (stored as 0). A new harness should
+// instead delete only the rows of `Unknown` sessions (their messages, calls, FTS entries, and
+// `regrouped` rows, then the sessions), and replay only the records of those sessions. That is
+// far faster. A replay never rewrites a row that it already has, so the targeted replay must still
+// reach those records without clearing every series' watermark. A targeted version was written
+// once and held back only because it was too risky right before a release.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "proto", derive(prost::Enumeration))]
@@ -35,6 +44,7 @@ pub enum HarnessKind {
     Kiro = 9,
     Hermes = 10,
     Vibe = 11,
+    Antigravity = 12,
     /// No harness atuin knows: unstated, or one a newer atuin added, whose records name it.
     #[serde(other)]
     Unknown = 0,
@@ -44,6 +54,7 @@ impl From<&AnyHarness> for HarnessKind {
     fn from(value: &AnyHarness) -> Self {
         match value {
             AnyHarness::Amp(_) => Self::Amp,
+            AnyHarness::Antigravity(_) => Self::Antigravity,
             AnyHarness::ClaudeCode(_) => Self::ClaudeCode,
             AnyHarness::Codex(_) => Self::Codex,
             AnyHarness::Copilot(_) => Self::Copilot,
@@ -66,10 +77,11 @@ impl HarnessKind {
     #[must_use]
     pub fn harness(self) -> Option<AnyHarness> {
         use atuin_common::harnesstools::{
-            amp, ccode, codex, copilot, grok, hermes, kiro, opencode, pi, vibe,
+            amp, antigravity, ccode, codex, copilot, grok, hermes, kiro, opencode, pi, vibe,
         };
         match self {
             Self::Amp => Some(AnyHarness::Amp(amp::Amp)),
+            Self::Antigravity => Some(AnyHarness::Antigravity(antigravity::Antigravity)),
             Self::ClaudeCode => Some(AnyHarness::ClaudeCode(ccode::Ccode)),
             Self::Codex => Some(AnyHarness::Codex(codex::Codex)),
             Self::Copilot => Some(AnyHarness::Copilot(copilot::Copilot)),
@@ -393,6 +405,15 @@ pub struct Session {
 }
 
 impl Session {
+    #[must_use]
+    pub fn sharing(&self) -> &HarnessSession {
+        // A subagent has no share of its own: its parent's decides who can open it.
+        match (&self.parent, self.parent_kind) {
+            (Some(parent), Some(ParentKind::Subagent)) => parent,
+            _ => &self.handle,
+        }
+    }
+
     /// This session and its `messages` (in transcript order), as its harness can write them back
     /// out to be resumed in `cwd` (see [`atuin_common::harnesstools::Harness::rehydrate`]).
     #[must_use]
@@ -630,6 +651,7 @@ mod tests {
     #[case::kiro(HarnessKind::Kiro, true)]
     #[case::hermes(HarnessKind::Hermes, true)]
     #[case::vibe(HarnessKind::Vibe, true)]
+    #[case::antigravity(HarnessKind::Antigravity, true)]
     #[case::unknown(HarnessKind::Unknown, false)]
     fn a_kind_has_harness_tools_only_when_atuin_knows_the_harness(
         #[case] kind: HarnessKind,

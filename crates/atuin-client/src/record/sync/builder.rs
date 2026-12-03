@@ -8,7 +8,7 @@ use typed_builder::TypedBuilder;
 use super::{SyncError, SyncSession};
 use crate::api_client::{Client, caps_client};
 use crate::record::sqlite_store::SqliteStore;
-use crate::settings::Settings;
+use crate::settings::{Settings, SyncMode};
 
 /// Where a [`SyncSession`]'s API client comes from.
 pub enum ClientSource<'a> {
@@ -33,8 +33,8 @@ impl SyncSessionInit<'_> {
     /// Resolve the configured inputs into a live [`SyncSession`].
     #[instrument(level = "trace", skip_all, err)]
     pub async fn connect(self) -> Result<SyncSession, SyncError> {
-        let client = match self.client_source {
-            ClientSource::FromClient(client) => client,
+        let (client, mode) = match self.client_source {
+            ClientSource::FromClient(client) => (client, SyncMode::Full),
             ClientSource::FromSettings { settings, caps } => {
                 let auth = settings.sync_auth_token().await.map_err(|e| {
                     SyncError::RemoteRequestError {
@@ -49,7 +49,7 @@ impl SyncSessionInit<'_> {
                     })?,
                 };
 
-                Client::new(
+                let client = Client::new(
                     settings.sync_address.clone(),
                     &auth,
                     settings.network_connect_timeout,
@@ -59,7 +59,9 @@ impl SyncSessionInit<'_> {
                 )
                 .map_err(|e| SyncError::OperationalError {
                     msg: format!("{e:#}"),
-                })?
+                })?;
+
+                (client, settings.sync.mode)
             }
         };
 
@@ -67,6 +69,7 @@ impl SyncSessionInit<'_> {
             client,
             store: self.store,
             page_size_override: None,
+            mode,
         })
     }
 }

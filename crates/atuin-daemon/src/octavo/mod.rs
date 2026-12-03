@@ -1,19 +1,126 @@
 mod client;
 
+use std::error::Error as StdError;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use atuin_client::ai_session::{AiSessionDatabase, AiSessionStore, HarnessSession, Message};
 use atuin_client::settings::Settings;
 use atuin_common::dirs;
+use atuin_octavo::hub::HubCallError;
 pub use atuin_octavo::hub::UserId;
+use atuin_octavo::queue::{DirShares, OrgShare, QueueError, QueuedThread, ThreadSharing};
 use atuin_octavo::shares::Configs;
 #[cfg(test)]
 pub use client::RecordingOctavoClient;
 use client::{AnyOctavoClient, DirectThreadUpload, NopOctavoClient, OctavoClient};
+use thiserror::Error;
 use tokio::sync::Notify;
+use url::Url;
 
 use crate::daemon::DaemonHandle;
+
+/// Octavo sharing state for a thread from the local upload queue.
+#[derive(Debug)]
+pub enum ThreadShares {
+    /// Octavo is disabled.
+    Off,
+    /// Octavo has run on this machine, and the user's own config has since turned uploading
+    /// off: no message goes up, but what the thread was shared with before stays shared.
+    TurnedOff(QueuedShares),
+    /// No user is logged in to Atuin Hub.
+    LoggedOut,
+    On(QueuedShares),
+}
+
+/// Queued sharing state for a thread under the active user.
+#[derive(Debug, Default)]
+pub struct QueuedShares {
+    /// Organizations the thread is shared with and their share state.
+    pub orgs: Vec<OrgShare>,
+    /// Directories the thread uploaded messages from and each directory's configured organizations.
+    pub dirs: Vec<DirShares>,
+    pub is_private: bool,
+    /// Whether a private thread's share links are still queued to be revoked.
+    pub revoking_links: bool,
+}
+
+impl QueuedShares {
+    async fn read(thread: &QueuedThread<'_>) -> Result<Self, QueueError> {
+        let ThreadSharing {
+            orgs,
+            dirs,
+            is_private,
+            revoking_links,
+        } = thread.sharing().await?;
+        Ok(Self {
+            orgs,
+            dirs,
+            is_private,
+            revoking_links,
+        })
+    }
+}
+
+/// Why a thread action on Octavo failed.
+#[derive(Debug, Error)]
+pub enum ThreadActionError {
+    #[error("Atuin Hub is off; `atuin setup --only --hub` turns it on")]
+    Off,
+    #[error("not logged in to Atuin Hub; run `atuin login`")]
+    LoggedOut,
+    #[error("Atuin Hub takes no thread of this harness or session id")]
+    NotShareable,
+    #[error("Atuin Hub doesn't store this thread yet; it goes up with its next message")]
+    NotStored,
+    #[error(
+        "Atuin Hub didn't list this thread among your most recently active; it goes up, or moves \
+         up, with its next message"
+    )]
+    NotAmongRecent,
+    #[error(
+        "this thread was captured on another machine, which holds its shares; run `atuin hub \
+         share` there"
+    )]
+    CapturedElsewhere,
+    #[error("failed to log in to Atuin Hub")]
+    Login(#[source] HubCallError),
+    #[error(transparent)]
+    Hub(#[from] HubCallError),
+    #[error("Atuin Hub's address can't hold a share link")]
+    LinkUrl(#[from] url::ParseError),
+    #[error(
+        "this thread is private: `atuin hub unshare` stopped its sharing, and a link would share \
+         it again"
+    )]
+    Private,
+    #[error("failed to read the Atuin Hub upload queue")]
+    Queue(#[from] QueueError),
+}
+
+impl ThreadActionError {
+    /// Join this error and its causes into one line for the client to show.
+    pub(crate) fn causes(&self) -> String {
+        let err: &(dyn StdError + 'static) = self;
+        std::iter::successors(Some(err), |err| (*err).source())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ")
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ThreadSharesError {
+    #[error("Atuin Hub takes no thread of this harness or session id")]
+    NotShareable,
+    #[error(
+        "this thread was captured on another machine, which holds its shares; run `atuin hub \
+         unshare` there"
+    )]
+    CapturedElsewhere,
+    #[error("failed to read the Atuin Hub upload queue")]
+    Queue(#[from] QueueError),
+}
 
 /// Thread messages taken for Octavo before capture stores their records: they go once
 /// [`Self::start`] says the records are stored, so no upload reads the queue ahead of them.
@@ -126,5 +233,46 @@ impl Octavo {
         sidecar: &AiSessionDatabase,
     ) {
         self.client.consider_sharing(user, session, sidecar);
+    }
+
+    pub async fn thread_shares(
+        &self,
+        session: HarnessSession,
+    ) -> Result<ThreadShares, ThreadSharesError> {
+        self.client.thread_shares(session).await
+    }
+
+    /// Make `session`'s thread private, queueing its closes and the revocation of its links, and
+    /// return its sharing state afterwards.
+    pub async fn make_private(
+        &self,
+        session: HarnessSession,
+    ) -> Result<ThreadShares, ThreadSharesError> {
+        self.client.make_private(session).await
+    }
+
+    /// Get a link on the hub's web app that opens `session`'s thread to anyone holding it.
+    pub async fn share_link(&self, session: HarnessSession) -> Result<Url, ThreadActionError> {
+        self.client.share_link(session).await
+    }
+
+    /// Add the labels named `names` to `session`'s thread and return the names of all its labels.
+    pub async fn add_labels(
+        &self,
+        session: HarnessSession,
+        names: &[String],
+    ) -> Result<Vec<String>, ThreadActionError> {
+        self.client.add_labels(session, names).await
+    }
+
+    /// Hears that an agent started `session` in `dir`, before atuin captured a message of it.
+    pub fn thread_started(&self, session: HarnessSession, dir: PathBuf) {
+        self.client.thread_started(session, dir);
+    }
+
+    /// Who the thread an agent started as `id` will be shared with, once its first message is
+    /// captured, or `None` when no agent started one by that id lately.
+    pub async fn new_thread_shares(&self, id: &str) -> Option<ThreadShares> {
+        self.client.new_thread_shares(id).await
     }
 }

@@ -22,11 +22,14 @@ account-run-logout = Run 'atuin logout' to log out.
 account-not-migrated-note = Note: Your account has not been fully migrated to Atuin Hub.
 account-not-logged-in = You are not logged in
 account-provide-password = please provide a password
+account-passwords-differ = the passwords do not match
 prompt-username = Please enter username
 prompt-email = Please enter email
 prompt-password = Please enter password
+prompt-repeat-password = Please repeat the password
 prompt-current-password = Please enter the current password
 prompt-new-password = Please enter the new password
+prompt-repeat-new-password = Please repeat the new password
 prompt-two-factor-code = Please enter two-factor code
 prompt-key-or-existing = Please enter encryption key [blank to use existing key file]
 prompt-key-or-logout = Please enter encryption key [blank to log out and cancel]
@@ -90,6 +93,7 @@ sync-complete = Sync complete! { $count } items in history database, force: { $f
 sync-status-not-logged-in = You are not logged in to a sync server - cannot show sync status
 sync-status-version = Atuin v{ $version } - Build rev { $sha }
 sync-status-local = [Local]
+sync-status-mode = Sync mode: { $mode }
 sync-status-frequency = Sync frequency: { $frequency }
 sync-status-last-sync = Last sync: { $time }
 sync-status-remote = [Remote]
@@ -158,6 +162,12 @@ cmd-workspace-init = Create a .atuin.lua workspace config file in the current di
 arg-workspace-init-org = An organization to share the threads with, by slug. Repeat it to name more than one. Without it, you're asked.
 prompt-workspace-org = An organization that owns this project, by slug:
 workspace-init-created = Created { $path }
+cmd-workspace-orgs = Show which organizations the threads in a directory are shared with, and the config file that decides it
+arg-workspace-orgs-dir = The directory to look up, the current one by default
+arg-workspace-orgs-style = How the answer is printed
+workspace-orgs-none = No config file shares the threads in { $dir }.
+workspace-orgs-nobody = { $path } keeps the threads in { $dir } to you.
+workspace-orgs-shared = { $path } shares the threads in { $dir } with { $orgs }.
 arg-config-get-key = The configuration key to get
 arg-config-get-resolved = Print the value after defaults and overrides are applied
 arg-config-get-verbose = Print both the config file value and the resolved value
@@ -239,6 +249,13 @@ arg-history-last-format = Available variables: {"{"}command{"}"}, {"{"}directory
         Available variables: {"{"}command{"}"}, {"{"}directory{"}"}, {"{"}duration{"}"}, {"{"}user{"}"}, {"{"}host{"}"}, {"{"}author{"}"}, {"{"}intent{"}"}, {"{"}time{"}"}, {"{"}session{"}"}, {"{"}uuid{"}"} and {"{"}relativetime{"}"}.
 
         Example: --format "{"{"}time{"}"} - [{"{"}duration{"}"}] - {"{"}directory{"}"}$\t{"{"}command{"}"}"
+arg-history-style = Print each entry as JSON, with all of its fields
+    .long = 
+        Print each entry as JSON, with all of its fields.
+
+        An entry has id, timestamp, duration_ns, exit, command, cwd, session, hostname, author, intent, deleted_at, shell and author_kind. Timestamps are RFC 3339 in UTC. While a command is still running, its exit and duration_ns are -1.
+value-history-style-json = A single JSON array of history entries
+value-history-style-ndjson = Newline-delimited JSON: one history entry per line
 cmd-history-prune = Delete history entries matching the configured exclusion filters
 arg-history-dry-run = List matching history lines without performing the actual deletion
 cmd-history-dedup = Delete duplicate history entries (that have the same command, cwd and hostname)

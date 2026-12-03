@@ -32,26 +32,28 @@ message ShareManagement {
   // Opens the share, with its id, to anyone, signed in or not; unset while it has no link. A
   // secret: whoever the owner hands it to can read the share.
   optional string link_token = 1 [(buf.validate.field).string.min_len = 1];
-  // The organizations, by slug, whose signed-in members it opens to with its id alone.
-  repeated string org_slugs = 2;
+  // Deprecated: org threads are now owned by the organization rather than shared; always empty.
+  repeated string org_slugs = 2 [deprecated = true];
 }
 
 // Who a share opens to, beside its owner.
 message ShareAudience {
-  // Whether it has a link, which opens it to anyone holding the link's token.
-  bool link = 1;
-  // The organizations, by slug, whose signed-in members it opens to with its id alone, while its
-  // owner belongs to them too.
-  repeated string org_slugs = 2 [(buf.validate.field).repeated = {
-    max_items: 100
-    unique: true
-    items: {
-      string: {
-        min_len: 1
-        not_contains: "\x00"
+  // Whether it has a link, which opens it to anyone holding the link's token. Must be true.
+  bool link = 1 [(buf.validate.field).bool.const = true];
+  // Deprecated: org threads are now owned by the organization rather than shared. Must be empty.
+  repeated string org_slugs = 2 [
+    deprecated = true,
+    (buf.validate.field).repeated = {
+      max_items: 100
+      unique: true
+      items: {
+        string: {
+          min_len: 1
+          not_contains: "\x00"
+        }
       }
     }
-  }];
+  ];
 }
 
 // A share to open.

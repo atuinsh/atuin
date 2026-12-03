@@ -28,6 +28,7 @@ pub use capture::CommandCapture;
 /// [`AuthorPattern::AllUser`].
 pub const KNOWN_AGENTS: &[&str] = &[
     "amp",
+    "antigravity",
     "claude-code",
     "codex",
     "copilot",
@@ -58,7 +59,10 @@ pub fn is_known_agent(author: &str) -> bool {
 /// kind, and [`History::is_agent`] falls back to inspecting the author name. A stored value we
 /// don't recognise (written by a future version with more kinds) decodes as "not stated" too:
 /// [`Self::from_repr`] returns `None` rather than an error.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, clap::ValueEnum, strum_macros::FromRepr)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, clap::ValueEnum, strum_macros::FromRepr,
+)]
+#[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum AuthorKind {
     /// A human ran this command.
@@ -195,7 +199,7 @@ impl Version {
     }
 }
 
-/// Number of fields [`History::serialize`] writes.
+/// Number of fields [`History::encode_record`] writes.
 ///
 /// This is deliberately not [`Version::min_fields`]: fields appended to the latest version grow
 /// this count, while `min_fields` stays at the 12 fields V2 launched with so that entries written
@@ -352,9 +356,12 @@ impl ShellSession {
 //
 // ## Implementation Notes
 //
-// New fields must be added to `History::{serialize,deserialize}` in a backwards
+// New fields must be added to `History::{encode_record,decode_record}` in a backwards
 // compatible way (sensible defaults and careful `nfields` handling).
-#[derive(Debug, Clone, PartialEq, Eq)]
+//
+// The derived `Serialize` is the JSON that `atuin history list --style json` prints, and users'
+// scripts parse it. Adding a field is fine; be very, very careful renaming or retyping one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct History {
     /// A client-generated ID, used to identify the entry when syncing.
     ///
@@ -362,7 +369,12 @@ pub struct History {
     pub id: HistoryId,
     /// When the command was run.
     pub timestamp: Timestamp,
-    /// How long the command took to run.
+    /// How long the command took to run, in nanoseconds, or `-1` while it is running.
+    //
+    // TODO(markovejnovic): Make this an `Option<Duration>` so a running command is `None` rather
+    //                      than `-1`. The JSON from `atuin history list --style json` carries the
+    //                      `-1` too.
+    #[serde(rename = "duration_ns")]
     pub duration: i64,
     /// The exit code of the command.
     pub exit: i64,
@@ -373,6 +385,7 @@ pub struct History {
     /// The session ID, associated with a terminal session.
     pub session: String,
     /// The hostname of the machine the command was run on.
+    #[serde(rename = "hostname")]
     pub cmd_origin: CmdOrigin,
     /// Who wrote this command (human user or automation/agent identity).
     pub author: String,
@@ -520,7 +533,7 @@ impl History {
     /// V2 is designed to allow new fields to be added without incrementing the version. V1 cannot
     /// accommodate this because its deserialization routine errors if more than 11 fields are
     /// provided.
-    pub fn serialize(&self) -> Result<DecryptedData, EncodeError> {
+    pub fn encode_record(&self) -> Result<DecryptedData, EncodeError> {
         let mut output = ByteBuf::new();
 
         // write the version
@@ -552,7 +565,7 @@ impl History {
         Ok(DecryptedData(output.into_vec()))
     }
 
-    pub fn deserialize<'a>(
+    pub fn decode_record<'a>(
         bytes: &'a [u8],
         version: &'a str,
     ) -> std::result::Result<Self, HistoryDeserializeError<'a>> {
@@ -1040,10 +1053,10 @@ mod tests {
         author_kind: Some(AuthorKind::Agent),
     })]
     fn serialize_deserialize_roundtrip(#[case] history: History) {
-        let serialized = history.serialize().expect("failed to serialize history");
+        let serialized = history.encode_record().expect("failed to serialize history");
         assert_eq!(&serialized.0[0..3], [205, 0, 2], "should encode as history v2");
 
-        let deserialized = History::deserialize(&serialized.0, Version::LATEST.name())
+        let deserialized = History::decode_record(&serialized.0, Version::LATEST.name())
             .expect("failed to deserialize history");
         assert_eq!(history, deserialized);
     }
@@ -1116,13 +1129,13 @@ mod tests {
             author_kind: Some(AuthorKind::Agent),
             ..expected_v2()
         };
-        let mut bytes = history.serialize().unwrap().0;
+        let mut bytes = history.encode_record().unwrap().0;
 
         assert_eq!(bytes[3], 0x90 | 13, "v2 should encode 13 fields");
         bytes[3] = 0x90 | 12;
         bytes.pop();
 
-        assert_eq!(History::deserialize(&bytes, Version::Two.name()).unwrap(), History {
+        assert_eq!(History::decode_record(&bytes, Version::Two.name()).unwrap(), History {
             author_kind: None,
             ..history
         });
@@ -1131,14 +1144,14 @@ mod tests {
     #[rstest]
     #[case::from_v0(Version::Zero, BYTES_V0, expected_v0())]
     #[case::from_v1(Version::One, BYTES_V1, expected_v1())]
-    #[case::from_v2(Version::Two, &expected_v2().serialize().unwrap(), expected_v2())]
+    #[case::from_v2(Version::Two, &expected_v2().encode_record().unwrap(), expected_v2())]
     fn deserialize_across_versions(
         #[case] source: Version,
         #[case] bytes: &[u8],
         #[case] expected: History,
         #[values(Version::Zero, Version::One, Version::Two)] decode_as: Version,
     ) {
-        let got = History::deserialize(bytes, decode_as.name());
+        let got = History::decode_record(bytes, decode_as.name());
         if decode_as == source {
             assert_eq!(got.unwrap(), expected, "{decode_as}");
         } else {
@@ -1158,5 +1171,55 @@ mod tests {
         #[case] has_start: bool,
     ) {
         assert_eq!(ShellSession::parse(&session_id).is_some(), has_start);
+    }
+
+    /// The JSON of `atuin history list --style json`, which users' scripts parse.
+    #[rstest]
+    #[case::finished(
+        History { author_kind: Some(AuthorKind::Agent), ..expected_v2() },
+        serde_json::json!({
+            "id": "66d16cbee7cd47538e5c5b8b44e9006e",
+            "timestamp": "2023-05-28T18:35:40.633872Z",
+            "duration_ns": 49_206_000,
+            "exit": 0,
+            "command": "git status",
+            "cwd": "/Users/conrad.ludgate/Documents/code/atuin",
+            "session": "b97d9a306f274473a203d2eba41f9457",
+            "hostname": "fvfg936c0kpf:conrad.ludgate",
+            "author": "conrad.ludgate",
+            "intent": "sample intent",
+            "deleted_at": "2026-07-15T01:57:53Z",
+            "shell": "zsh",
+            "author_kind": "agent",
+        }),
+    )]
+    #[case::running(
+        History {
+            duration: -1,
+            exit: -1,
+            intent: None,
+            deleted_at: None,
+            shell: None,
+            author_kind: None,
+            ..expected_v2()
+        },
+        serde_json::json!({
+            "id": "66d16cbee7cd47538e5c5b8b44e9006e",
+            "timestamp": "2023-05-28T18:35:40.633872Z",
+            "duration_ns": -1,
+            "exit": -1,
+            "command": "git status",
+            "cwd": "/Users/conrad.ludgate/Documents/code/atuin",
+            "session": "b97d9a306f274473a203d2eba41f9457",
+            "hostname": "fvfg936c0kpf:conrad.ludgate",
+            "author": "conrad.ludgate",
+            "intent": null,
+            "deleted_at": null,
+            "shell": null,
+            "author_kind": null,
+        }),
+    )]
+    fn serializes_to_json(#[case] history: History, #[case] expected: serde_json::Value) {
+        assert_eq!(serde_json::to_value(&history).unwrap(), expected);
     }
 }

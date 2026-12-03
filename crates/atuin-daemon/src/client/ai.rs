@@ -103,6 +103,24 @@ impl AiClient {
         Ok(self.client.list_sessions(request).await?.into_inner())
     }
 
+    /// [`Self::list_sessions`], or `None` if the daemon is rebuilding AI sessions.
+    ///
+    /// Use this function in place of [`Self::wait_for_sessions`] when the caller can't wait for a
+    /// rebuild to finish.
+    pub async fn list_sessions_unless_rebuilding(
+        &mut self,
+        filter: &SessionFilter,
+    ) -> Result<Option<tonic::Streaming<AiSession>>> {
+        let request = ListSessionsRequest {
+            filter: Some(filter.into()),
+        };
+        match self.client.list_sessions(request).await {
+            Ok(response) => Ok(Some(response.into_inner())),
+            Err(status) if crate::grpc::ai::session::is_rebuilding(&status) => Ok(None),
+            Err(status) => Err(status.into()),
+        }
+    }
+
     /// Stream one session: the first event carries the [`AiSession`], each event after it a message.
     pub async fn get_session(
         &mut self,
@@ -211,12 +229,11 @@ impl AiClient {
 #[cfg(all(test, unix))]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use rstest::rstest;
     use tokio::net::UnixListener;
-    use tokio::sync::watch;
+    use tokio::sync::{mpsc, watch};
     use tokio_stream::wrappers::UnixListenerStream;
     use tonic::transport::Server;
 
@@ -270,19 +287,24 @@ mod tests {
     #[tokio::test]
     async fn waits_out_a_rebuild_over_the_wire() {
         let (mut client, state, _dir) = serve(StoreState::Recovering).await;
-        let notices = Arc::new(AtomicUsize::new(0));
-        let counter = notices.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let wait = tokio::spawn(async move {
             client
                 .wait_for_sessions(|progress| {
                     // The test's store replays nothing: the daemon reports that it has none to.
                     assert_eq!(progress, (0, 0));
-                    counter.fetch_add(1, Ordering::SeqCst);
+                    let _ = tx.send(());
                 })
                 .await
         });
 
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        // Probed at once, then after 250ms: each probe that finds it rebuilding reports.
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("each wait reports its progress")
+                .expect("each wait reports its progress");
+        }
         assert!(!wait.is_finished(), "returned while the daemon was rebuilding");
 
         state.send_replace(StoreState::Ready);
@@ -291,8 +313,6 @@ mod tests {
             .expect("returns once the rebuild ends")
             .unwrap()
             .unwrap();
-        // Probed at once, then after 250ms: each probe that finds it rebuilding reports.
-        assert!(notices.load(Ordering::SeqCst) >= 2, "each wait reports its progress");
     }
 
     #[rstest]
@@ -318,5 +338,29 @@ mod tests {
         assert_eq!(client.rebuild_status().await.unwrap(), Some((0, 0)));
         state.send_replace(StoreState::Ready);
         assert_eq!(client.rebuild_status().await.unwrap(), None);
+    }
+
+    /// A listing that can't wait gets `None` during a rebuild, and gets the sessions once the
+    /// rebuild is over.
+    #[rstest]
+    #[tokio::test]
+    async fn lists_sessions_unless_rebuilding() {
+        use atuin_client::ai_session::{HarnessKind, HarnessSession, SessionFilter};
+        use futures::TryStreamExt as _;
+
+        let (mut client, state, _dir) = serve(StoreState::Recovering).await;
+        let filter = SessionFilter::default();
+        assert!(client.list_sessions_unless_rebuilding(&filter).await.unwrap().is_none());
+
+        state.send_replace(StoreState::Ready);
+        let handle = HarnessSession {
+            harness: HarnessKind::Amp,
+            session: "T-1".to_owned().into(),
+        };
+        let line = r#"{"v":1,"id":"m1","role":"user","content":[{"type":"text","text":"hi"}]}"#;
+        client.push_messages(handle, vec![vec![line.to_owned()]], Origin::Live).await.unwrap();
+        let sessions = client.list_sessions_unless_rebuilding(&filter).await.unwrap();
+        let sessions: Vec<_> = sessions.expect("ready").try_collect().await.unwrap();
+        assert_eq!(sessions.len(), 1);
     }
 }

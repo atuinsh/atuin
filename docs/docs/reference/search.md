@@ -21,6 +21,7 @@ appended with a wildcard).
 | `--delete-it-all`    | Delete all shell history                                                      |
 | `--reverse`          | Reverse order of search results, oldest first                                 |
 | `--format`/`-f`      | Available variables: {command}, {directory}, {duration}, {user}, {host}, {time}, {exit} and {relativetime}. Example: --format "{time} - [{duration}] - {directory}$\t{command}" |
+| `--style`            | Print each match as JSON: `json` for one array, `ndjson` for one per line. See [history list](list.md#json) for the fields |
 | `--inline-height`    | Set the maximum number of lines Atuin's interface should take up              |
 | `--help`/`-h`        | Print help                                                                    |
 

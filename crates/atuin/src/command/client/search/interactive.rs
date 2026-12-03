@@ -40,7 +40,7 @@ use windows_sys::Win32::System::Console::{GetConsoleOutputCP, SetConsoleOutputCP
 
 use super::cursor::Cursor;
 use super::engines::{AnySearchEngine, SearchEngine, SearchState};
-use super::history_list::{HistoryList, ListState};
+use super::history_list::{HistoryList, ListState, RowLayout};
 use super::inspector::Stats as InspectorStats;
 use super::inspector::bindings::Bindings;
 use super::inspector::browser::{Browser, View as InspectorView};
@@ -879,12 +879,20 @@ impl State {
         border_size: u16,
         preview_width: u16,
     ) -> u16 {
+        if preview_width <= border_size {
+            return 0;
+        }
         if settings.show_preview
             && settings.preview.strategy == PreviewStrategy::Auto
             && tab_index == 0
             && !results.is_empty()
         {
             let length_current_cmd = u16::conv(results[selected].command.width());
+            // In full mode the results list sits inside a left and a right border.
+            let list_width = preview_width.saturating_sub(2 * border_size);
+            let command_cut_off = RowLayout::new(&settings.ui.columns, list_width)
+                .command_width()
+                .is_none_or(|width| length_current_cmd > width);
             // calculate the number of newlines in the command
             let num_newlines =
                 u16::conv(results[selected].command.chars().filter(|&c| c == '\n').count());
@@ -900,9 +908,7 @@ impl State {
                         })
                         .sum(),
                 ) + border_size * 2
-            }
-            // The '- 19' takes the characters before the command (duration and time) into account
-            else if length_current_cmd > preview_width - 19 {
+            } else if command_cut_off {
                 std::cmp::min(
                     settings.max_preview_height,
                     (length_current_cmd + preview_width - 1 - border_size)
@@ -1223,7 +1229,7 @@ impl State {
 
         if !matches!(compactness, Compactness::Ultracompact) {
             let preview_width = match compactness {
-                Compactness::Full => preview_width - 2,
+                Compactness::Full => preview_width.saturating_sub(2),
                 _ => preview_width,
             };
             let preview = self.build_preview(
@@ -1434,7 +1440,11 @@ impl State {
                         Block::default()
                             .borders(Borders::LEFT | Borders::RIGHT)
                             .border_type(BorderType::Rounded)
-                            .title(format!("{:─>width$}", "", width = style.inner_width - 2)),
+                            .title(format!(
+                                "{:─>width$}",
+                                "",
+                                width = style.inner_width.saturating_sub(2)
+                            )),
                     )
                 } else {
                     results_list.block(
@@ -1477,7 +1487,11 @@ impl State {
                         Block::default()
                             .borders(Borders::LEFT | Borders::RIGHT)
                             .border_type(BorderType::Rounded)
-                            .title(format!("{:─>width$}", "", width = style.inner_width - 2)),
+                            .title(format!(
+                                "{:─>width$}",
+                                "",
+                                width = style.inner_width.saturating_sub(2)
+                            )),
                     )
                 }
             }
@@ -1525,7 +1539,7 @@ impl State {
                 Block::default()
                     .borders(Borders::BOTTOM | Borders::LEFT | Borders::RIGHT)
                     .border_type(BorderType::Rounded)
-                    .title(format!("{:─>width$}", "", width = chunk_width - 2)),
+                    .title(format!("{:─>width$}", "", width = chunk_width.saturating_sub(2))),
             ),
             _ => Paragraph::new(command)
                 .style(Style::from_crossterm(theme.as_style(Meaning::Annotation))),
@@ -2339,7 +2353,7 @@ pub async fn history(
                 None
             };
             if let Some(cmd) = cmd
-                && let Err(e) = set_clipboard(cmd)
+                && let Err(e) = atuin_common::clipboard::copy(&cmd)
             {
                 tracing::warn!(?e, "failed to copy to clipboard");
             }
@@ -2434,21 +2448,6 @@ fn backslash_quote(s: &str) -> String {
     format!("'{}'", s.replace('\\', r"\\").replace('\'', r"\'"))
 }
 
-// arboard is a dependency only on these targets.
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-fn set_clipboard(s: String) -> Result<(), arboard::Error> {
-    let mut ctx = arboard::Clipboard::new()?;
-    ctx.set_text(s)?;
-    // Use the clipboard context to make sure it is saved
-    ctx.get_text()?;
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn set_clipboard(_s: String) -> Result<(), std::convert::Infallible> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -2459,18 +2458,21 @@ mod tests {
     use atuin_client::settings::RequestedSearchMode;
     use atuin_client::settings::{
         ExitMode, FilterMode, KeymapMode, Preview, PreviewStrategy, SearchMode, Settings, Shells,
+        Style, Ui, UiColumn, UiColumnType,
     };
     use atuin_client::theme::ThemeManager;
     use atuin_common::path::AbsPathBuf;
     use atuin_common::shell::Shell;
     use atuin_common::userio::log::{Message, Severity};
     use jiff::Timestamp;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use rstest::{fixture, rstest};
 
     use super::{
         Compactness, InputAction, InspectingState, InspectorView, KeymapSet, SearchModeState,
-        State, cd_command, selection_output,
+        State, StyleState, cd_command, selection_output,
     };
     use crate::command::client::search::engines::{self, SearchState};
     use crate::command::client::search::history_list::ListState;
@@ -2626,7 +2628,7 @@ mod tests {
 
     // The border space (`border_size * 2`) is 2 in every case below.
     #[rstest]
-    #[case::no_preview(PreviewStrategy::Auto, None, 0, 80, 1)]
+    #[case::no_preview(PreviewStrategy::Auto, None, 0, 81, 1)]
     #[case::auto_h2(PreviewStrategy::Auto, None, 1, 80, 4)]
     #[case::auto_h3(PreviewStrategy::Auto, None, 2, 80, 5)]
     #[case::auto_one_line(PreviewStrategy::Auto, None, 0, 66, 3)]
@@ -2654,6 +2656,150 @@ mod tests {
             ),
             expected
         );
+    }
+
+    // A three-column terminal leaves one column after the layout's horizontal margins.
+    #[rstest]
+    fn narrow_terminal_repro_full_style_input(state: State) {
+        let _input = state.build_input(
+            StyleState {
+                compactness: Compactness::Full,
+                invert: false,
+                inner_width: 1,
+            },
+            20,
+        );
+    }
+
+    #[rstest]
+    fn narrow_terminal_preview_sweep() {
+        for (strategy, command) in [
+            (PreviewStrategy::Auto, "echo first"),
+            (PreviewStrategy::Auto, "echo first\necho second"),
+            (PreviewStrategy::Static, "echo first"),
+            (PreviewStrategy::Static, "echo first\necho second"),
+            (PreviewStrategy::Fixed, "echo first"),
+        ] {
+            let results = [History::capture()
+                .timestamp(Timestamp::UNIX_EPOCH)
+                .command(command)
+                .cwd("/")
+                .build()
+                .into()];
+            let settings = preview_settings(strategy, None);
+
+            for border_size in [0, 1] {
+                for preview_width in 0..=20 {
+                    eprintln!(
+                        "strategy={strategy:?}, border_size={border_size}, width={preview_width}, \
+                         command={command:?}"
+                    );
+                    let height = State::calc_preview_height(
+                        &settings,
+                        &results,
+                        0,
+                        0,
+                        Compactness::Compact,
+                        border_size,
+                        preview_width,
+                    );
+                    if preview_width <= border_size {
+                        assert_eq!(height, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::full_auto(Style::Full, PreviewStrategy::Auto, 3)]
+    #[case::compact_auto(Style::Compact, PreviewStrategy::Auto, 2)]
+    #[case::compact_static(Style::Compact, PreviewStrategy::Static, 2)]
+    fn narrow_terminal_draw(
+        mut state: State,
+        #[from(preview_corpus)] results: &[History],
+        #[case] style: Style,
+        #[case] strategy: PreviewStrategy,
+        #[case] width: u16,
+    ) {
+        let mut settings = preview_settings(strategy, None);
+        settings.style = style;
+        let mut themes = ThemeManager::builtin_only();
+        let theme = themes.load_theme("(none)");
+        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+
+        terminal.draw(|f| state.draw(f, results, None, None, &settings, theme, false)).unwrap();
+    }
+
+    /// At any width the selected command is readable in full, in its row or in the preview.
+    ///
+    /// Breaks when the preview's idea of the command's width drifts from the row layout.
+    #[rstest]
+    #[case::default_columns(vec![
+        UiColumn::new(UiColumnType::Duration),
+        UiColumn::new(UiColumnType::Time),
+        UiColumn::new(UiColumnType::Command),
+    ])]
+    #[case::datetime_and_exit(vec![
+        UiColumn::new(UiColumnType::Duration),
+        UiColumn::new(UiColumnType::Time),
+        UiColumn::new(UiColumnType::Datetime),
+        UiColumn::new(UiColumnType::Exit),
+        UiColumn::new(UiColumnType::Command),
+    ])]
+    #[case::directory_after_command(vec![
+        UiColumn::new(UiColumnType::Duration),
+        UiColumn::new(UiColumnType::Command),
+        UiColumn::new(UiColumnType::Directory),
+    ])]
+    #[case::narrow_command_not_expanding(vec![
+        UiColumn::new(UiColumnType::Time),
+        UiColumn { column_type: UiColumnType::Command, width: 10, expand: false },
+    ])]
+    #[case::directory_expanding_before_command(vec![
+        UiColumn { column_type: UiColumnType::Directory, width: 20, expand: true },
+        UiColumn { column_type: UiColumnType::Command, width: 30, expand: false },
+    ])]
+    #[case::no_command_column(vec![
+        UiColumn::new(UiColumnType::Duration),
+        UiColumn::new(UiColumnType::Time),
+    ])]
+    fn selected_command_is_never_cut_off_without_a_preview(
+        #[from(preview_corpus)] corpus: &[History],
+        #[with(KeymapMode::Emacs, 1)] mut state: State,
+        #[case] columns: Vec<UiColumn>,
+    ) {
+        let settings = Settings {
+            show_preview: true,
+            preview: Preview {
+                strategy: PreviewStrategy::Auto,
+            },
+            style: Style::Full,
+            ui: Ui {
+                columns,
+                ..Ui::default()
+            },
+            ..Settings::utc()
+        };
+        let mut themes = ThemeManager::builtin_only();
+        let theme = themes.load_theme("default");
+        let results = &corpus[..1];
+        let command = &results[0].command;
+
+        // From 64 columns the preview fits the 60 character command on one line.
+        for width in 64..=100 {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|f| state.draw(f, results, None, None, &settings, theme, false)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let screen = (0..buffer.area.height)
+                .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                screen.lines().any(|line| line.contains(command.as_str())),
+                "{width} columns wide, the command is cut off with no preview:\n{screen}"
+            );
+        }
     }
 
     // Test when there's no results, scrolling up or down doesn't underflow

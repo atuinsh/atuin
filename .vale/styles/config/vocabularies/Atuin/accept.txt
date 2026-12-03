@@ -27,9 +27,11 @@
 [Ww]orktrees?
 [Xx]onsh
 [Zz]sh
+Antigravity
 Artifactory
 Atlassian
 Atuin
+agy
 autostart
 autosuggest
 bindable
@@ -46,6 +48,7 @@ dotdir
 Dynatrace
 Entra
 enum
+Firecrawl
 fullscreen
 fulltext
 fzf

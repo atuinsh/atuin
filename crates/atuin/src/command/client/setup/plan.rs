@@ -2,12 +2,13 @@
 //! each other.
 
 use atuin_client::meta::SyncChoice;
+use atuin_client::settings::SyncMode;
 use clap::{Arg, ArgAction, ArgMatches, Command, FromArgMatches};
 
 use super::super::init::Shell;
 use super::agents::{AnyHarness, Harness};
 use super::form::{Choice, Flag, Form, Needs, Visit, toggles};
-use super::{AGENTS, Found, HUB, Hub, OffBecause, SYNC, Sync, THREADS, parse_sync};
+use super::{AGENTS, Found, HUB, Hub, MODS, OffBecause, SYNC, Sync, THREADS, parse_sync};
 
 /// What setup asks about here, besides what this atuin was built with. What it doesn't ask
 /// about, it leaves as it is.
@@ -41,8 +42,10 @@ pub(super) struct Plan {
     pub(super) up_arrow: UpArrow,
     pub(super) ai_resume: AiResume,
     pub(super) mcp: Mcp,
+    pub(super) mods: Mods,
     pub(super) daemon: Daemon,
     pub(super) sync: Sync,
+    pub(super) sync_mode: SyncModeChoice,
     pub(super) atuin_hub: AtuinHub,
     pub(super) upload_threads: UploadThreads,
     pub(super) backfill: Backfill,
@@ -87,6 +90,11 @@ toggles! {
         on: "Let your agents search Atuin over MCP",
         off: "Don't let your agents search Atuin over MCP",
     }
+    /// Atuin's mod in the agents with Atuin's hooks.
+    Mods("mods") {
+        on: "Install Atuin's mod in the agents that have Atuin's hooks",
+        off: "Take Atuin's mod out of your agents",
+    }
     /// Running the daemon, which searches and captures in the background.
     Daemon("daemon") {
         on: "Run the daemon, which thread and output capture need",
@@ -128,6 +136,39 @@ impl Flag for Sync {
             Self::Server(address) => format!("--sync {address}"),
             Self::Off(_) => "--sync off".to_owned(),
         }
+    }
+}
+
+/// How this machine syncs encrypted records, as set with `--sync-mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SyncModeChoice(pub(super) SyncMode);
+
+fn parse_sync_mode(value: &str) -> Result<SyncMode, String> {
+    SyncMode::EACH
+        .into_iter()
+        .find(|mode| mode.as_str() == value)
+        .ok_or_else(|| "expected full, upload, download or off".to_owned())
+}
+
+impl Flag for SyncModeChoice {
+    fn args(cmd: Command) -> Command {
+        cmd.arg(
+            Arg::new("sync-mode")
+                .long("sync-mode")
+                .value_name("full|upload|download|off")
+                .value_parser(parse_sync_mode)
+                .overrides_with("sync-mode")
+                .help("How to sync encrypted records: `full`, `upload`, `download`, or `off`")
+                .help_heading("Sync"),
+        )
+    }
+
+    fn from_args(matches: &ArgMatches) -> Option<Self> {
+        matches.get_one::<SyncMode>("sync-mode").copied().map(Self)
+    }
+
+    fn flag(&self) -> String {
+        format!("--sync-mode {}", self.0.as_str())
     }
 }
 
@@ -283,8 +324,10 @@ impl Form for Plan {
         visit.field(&mut self.up_arrow);
         visit.field(&mut self.ai_resume);
         visit.field(&mut self.mcp);
+        visit.field(&mut self.mods);
         visit.field(&mut self.daemon);
         visit.field(&mut self.sync);
+        visit.field(&mut self.sync_mode);
         visit.field(&mut self.atuin_hub);
         visit.field(&mut self.upload_threads);
         visit.field(&mut self.backfill);
@@ -328,6 +371,11 @@ const DAEMON: Needs = Needs {
 const SYNCING: Needs = Needs {
     what: "sync",
     flags: "`--sync cloud`, or your own server's address",
+};
+
+const AGENT_HISTORY: Needs = Needs {
+    what: "agent history",
+    flags: "`--agent-history`",
 };
 
 const CONNECTED_AGENT: Needs = Needs {
@@ -434,6 +482,20 @@ impl Choice<Plan> for Mcp {
     }
 }
 
+/// The mod goes in the agents with Atuin's hooks.
+impl Choice<Plan> for Mods {
+    fn asked(plan: &Plan) -> Result<(), &'static str> {
+        if !MODS {
+            return Err("this atuin was built without Atuin's mod");
+        }
+        agents(plan)
+    }
+
+    fn allowed(plan: &Plan) -> Result<(), Needs> {
+        needs(plan.agent_history.0, AGENT_HISTORY)
+    }
+}
+
 impl Choice<Plan> for Shells {
     fn allowed(plan: &Plan) -> Result<(), Needs> {
         needs(plan.shell.0 || plan.asks.unhooks, SHELL_HISTORY)
@@ -465,6 +527,12 @@ impl Choice<Plan> for Sync {
         } else {
             Err("this atuin was built without sync")
         }
+    }
+}
+
+impl Choice<Plan> for SyncModeChoice {
+    fn asked(plan: &Plan) -> Result<(), &'static str> {
+        Sync::asked(plan)
     }
 }
 
@@ -542,8 +610,10 @@ impl Plan {
             up_arrow: UpArrow(found.keys.up_arrow),
             ai_resume: AiResume(found.keys.ai_resume),
             mcp: Mcp(!found.mcp_agents().is_empty()),
+            mods: Mods(found.mods()),
             daemon: Daemon(found.daemon),
             sync: found.syncing().unwrap_or_default(),
+            sync_mode: SyncModeChoice(found.sync_mode),
             atuin_hub: AtuinHub(found.hub),
             upload_threads: UploadThreads(found.upload_threads),
             backfill: Backfill::default(),
@@ -557,8 +627,8 @@ impl Plan {
     /// - Shell history is on.
     /// - The daemon is on, unless the user turned it off.
     /// - The MCP server is on whenever this machine has a coding agent.
-    /// - Agent history and thread capture are on when Atuin isn't in any agent yet. Once Atuin is
-    ///   in an agent, both stay as they are.
+    /// - Agent history, thread capture and Atuin's mod are on when Atuin isn't in any agent yet.
+    ///   Once Atuin is in an agent, all three stay as they are.
     /// - Sync stays as it is when this machine is signed in. Otherwise, sync is off when `yes` is
     ///   set, when the user turned it off in an earlier setup, or when this build lacks sync. In
     ///   every other case, sync uses the configured server, or Atuin Cloud when there isn't one.
@@ -590,6 +660,11 @@ impl Plan {
                 AgentHistory(true)
             } else {
                 self.agent_history
+            },
+            mods: if fresh {
+                Mods(true)
+            } else {
+                self.mods
             },
             mcp: Mcp(agents),
             daemon: Daemon(!found.daemon_off),

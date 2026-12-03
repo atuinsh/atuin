@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 use super::agents::{AnyHarness, Harness};
 use super::form::{Form as _, Needs};
 use super::plan::{
-    AgentHistory, Agents, AiResume, AtuinHub, Backfill, CtrlR, HOOKABLE, OutputCapture, Plan,
+    AgentHistory, Agents, AiResume, AtuinHub, Backfill, CtrlR, HOOKABLE, Mods, OutputCapture, Plan,
     ShellHistory, Shells, ThreadUploads, Threads, UpArrow,
 };
 use super::scroll::Scroll;
@@ -175,7 +175,7 @@ async fn drive(
 
     #[cfg(feature = "octavo")]
     if let Some(super::Hub::On { backfill }) = plan.hub() {
-        let on = super::turn_on_hub(store, backfill, plan.upload_threads.0, &tx);
+        let on = super::turn_on_hub(store, &plan, backfill, &tx);
         match drawn(terminal, &mut running, &mut updates, &mut tick, on).await? {
             Some(Some(upload)) => {
                 watch(terminal, &mut running, &mut updates, &mut tick, &upload).await?;
@@ -386,12 +386,13 @@ enum Row {
     Agents,
     /// One of [`Choose::agents`], in the open list of agents.
     AgentPick(usize),
-    /// Advanced keybindings: a fold of [`Self::CtrlR`], [`Self::UpArrow`] and [`Self::AiResume`]
-    /// at the bottom of the features.
-    Keys,
+    /// Advanced settings: a fold of [`Self::CtrlR`], [`Self::UpArrow`], [`Self::AiResume`] and
+    /// [`Self::Mods`] at the bottom of the features.
+    Advanced,
     CtrlR,
     UpArrow,
     AiResume,
+    Mods,
     /// A place to sync to, on the sync page.
     SyncTo(SyncTo),
     /// The address of their own server, under [`SyncTo::SelfHosted`] once it's picked.
@@ -414,7 +415,7 @@ impl Row {
         Self::Agents,
         Self::AgentHistory,
         Self::Threads,
-        Self::Keys,
+        Self::Advanced,
         Self::SyncTo(SyncTo::Cloud),
         Self::SyncTo(SyncTo::SelfHosted),
         Self::Server,
@@ -440,10 +441,11 @@ impl Row {
             | Self::AgentHistory
             | Self::Agents
             | Self::AgentPick(_)
-            | Self::Keys
+            | Self::Advanced
             | Self::CtrlR
             | Self::UpArrow
-            | Self::AiResume => Some(Page::Features),
+            | Self::AiResume
+            | Self::Mods => Some(Page::Features),
         }
     }
 
@@ -452,7 +454,9 @@ impl Row {
         match self {
             Self::Shells | Self::ShellPick(_) => Some(List::Shells),
             Self::Agents | Self::AgentPick(_) => Some(List::Agents),
-            Self::Keys | Self::CtrlR | Self::UpArrow | Self::AiResume => Some(List::Keys),
+            Self::Advanced | Self::CtrlR | Self::UpArrow | Self::AiResume | Self::Mods => {
+                Some(List::Advanced)
+            }
             Self::Shell
             | Self::Output
             | Self::Threads
@@ -472,7 +476,10 @@ impl Row {
 
     /// Whether the row has a checkbox.
     const fn checked(self) -> bool {
-        !matches!(self, Self::Keys | Self::SyncTo(_) | Self::Server | Self::Sharing(_) | Self::Go)
+        !matches!(
+            self,
+            Self::Advanced | Self::SyncTo(_) | Self::Server | Self::Sharing(_) | Self::Go
+        )
     }
 
     /// The state of the ctrl-t row, which the screen leaves out when threads are disabled.
@@ -490,18 +497,24 @@ impl Row {
             Self::Output => plan.ask::<OutputCapture>(),
             Self::Threads => plan.ask::<Threads>(),
             Self::AgentHistory => plan.ask::<AgentHistory>(),
-            // The row opens if any key can change. When none can, the row shows what the first key
-            // needs.
-            Self::Keys => {
-                let keys =
-                    [plan.ask::<CtrlR>(), plan.ask::<UpArrow>(), Self::ai_resume_state(plan)];
-                keys.into_iter()
+            // The row opens if any setting in it can change. When none can, the row shows what the
+            // first one needs.
+            Self::Advanced => {
+                let settings = [
+                    plan.ask::<CtrlR>(),
+                    plan.ask::<UpArrow>(),
+                    Self::ai_resume_state(plan),
+                    plan.ask::<Mods>(),
+                ];
+                settings
+                    .into_iter()
                     .flatten()
-                    .reduce(|first, key| first.or_else(|need| key.or(Err(need))))
+                    .reduce(|first, setting| first.or_else(|need| setting.or(Err(need))))
             }
             Self::CtrlR => plan.ask::<CtrlR>(),
             Self::UpArrow => plan.ask::<UpArrow>(),
             Self::AiResume => Self::ai_resume_state(plan),
+            Self::Mods => plan.ask::<Mods>(),
             Self::SyncTo(_) => SyncTo::state(plan),
             Self::Server => plan.ask::<Sync>().filter(|_| matches!(plan.sync, Sync::Server(_))),
             Self::Sharing(sharing) => sharing.state(plan),
@@ -521,10 +534,11 @@ impl Row {
             Self::AgentPick(_) => "Agent",
             Self::Output => "Command output",
             Self::Threads => "Threads",
-            Self::Keys => "Advanced keybindings",
+            Self::Advanced => "Advanced settings",
             Self::CtrlR => "Ctrl-R",
             Self::UpArrow => "Up arrow",
             Self::AiResume => "Ctrl-T",
+            Self::Mods => "Agent mods",
             Self::SyncTo(to) => to.label(),
             Self::Server => "Address",
             Self::Sharing(sharing) => sharing.label(),
@@ -533,7 +547,8 @@ impl Row {
         }
     }
 
-    /// The question the row comes under. The keys come under their fold's row instead.
+    /// The question the row comes under. The advanced settings come under their fold's row
+    /// instead.
     const fn heading(self) -> Option<&'static str> {
         match self {
             Self::Shell | Self::Shells | Self::ShellPick(_) | Self::Output => {
@@ -544,7 +559,12 @@ impl Row {
             }
             Self::SyncTo(_) | Self::Server => Some("Where should Atuin sync?"),
             Self::Sharing(_) | Self::Backfill => Some("Atuin Hub"),
-            Self::Keys | Self::CtrlR | Self::UpArrow | Self::AiResume | Self::Go => None,
+            Self::Advanced
+            | Self::CtrlR
+            | Self::UpArrow
+            | Self::AiResume
+            | Self::Mods
+            | Self::Go => None,
         }
     }
 }
@@ -640,8 +660,9 @@ impl Sharing {
 enum List {
     Shells,
     Agents,
-    /// The keys that open Atuin's search, folded away since few change them.
-    Keys,
+    /// The keys that open Atuin's search, and Atuin's mod in the agents, folded away since few
+    /// change them.
+    Advanced,
 }
 
 impl List {
@@ -650,7 +671,7 @@ impl List {
         match self {
             Self::Shells => Row::Shells,
             Self::Agents => Row::Agents,
-            Self::Keys => Row::Keys,
+            Self::Advanced => Row::Advanced,
         }
     }
 }
@@ -780,7 +801,7 @@ impl Choose {
             let picks = match row {
                 Row::Shells if open => (0..HOOKABLE.len()).map(Row::ShellPick).collect(),
                 Row::Agents if open => (0..self.agents.len()).map(Row::AgentPick).collect(),
-                Row::Keys if open => vec![Row::CtrlR, Row::UpArrow, Row::AiResume],
+                Row::Advanced if open => vec![Row::CtrlR, Row::UpArrow, Row::AiResume, Row::Mods],
                 _ => Vec::new(),
             };
             let shown = picks.into_iter().filter_map(|pick| Some((pick, pick.state(&self.plan)?)));
@@ -931,16 +952,17 @@ impl Choose {
             Row::Output => plan.output.0 = !plan.output.0,
             Row::Threads => plan.threads.0 = !plan.threads.0,
             Row::AgentHistory => plan.agent_history.0 = !plan.agent_history.0,
-            Row::Keys => {
-                self.open = if self.open == Some(List::Keys) {
+            Row::Advanced => {
+                self.open = if self.open == Some(List::Advanced) {
                     None
                 } else {
-                    Some(List::Keys)
+                    Some(List::Advanced)
                 };
             }
             Row::CtrlR => plan.ctrl_r.0 = !plan.ctrl_r.0,
             Row::UpArrow => plan.up_arrow.0 = !plan.up_arrow.0,
             Row::AiResume => plan.ai_resume.0 = !plan.ai_resume.0,
+            Row::Mods => plan.mods.0 = !plan.mods.0,
             Row::SyncTo(to) => self.pick(to),
             Row::Sharing(sharing) => self.share(sharing),
             Row::Backfill => plan.backfill.0 = !plan.backfill.0,
@@ -1139,7 +1161,7 @@ impl Choose {
         let mut previous: Option<Row> = None;
         let mut focus = None;
         for (i, (row, needs)) in self.rows().into_iter().enumerate() {
-            // The button stands apart from the keys too, which have no heading.
+            // The button stands apart from the advanced settings too, which have no heading.
             if (row.heading() != heading || row == Row::Go) && row != Row::Server {
                 heading = row.heading();
                 if i > 0 {
@@ -1203,10 +1225,10 @@ impl Choose {
                 };
                 hints(&[("enter", fold), ("↑↓", "move"), esc])
             }
-            (None, Row::Keys) if self.open == Some(List::Keys) => {
+            (None, Row::Advanced) if self.open == Some(List::Advanced) => {
                 hints(&[("enter", "close"), ("↑↓", "move"), esc])
             }
-            (None, Row::Keys) => hints(&[("enter", "open"), ("↑↓", "move"), esc]),
+            (None, Row::Advanced) => hints(&[("enter", "open"), ("↑↓", "move"), esc]),
             (
                 None,
                 Row::Shell
@@ -1218,6 +1240,7 @@ impl Choose {
                 | Row::CtrlR
                 | Row::UpArrow
                 | Row::AiResume
+                | Row::Mods
                 | Row::Backfill,
             ) => hints(&[("enter", "toggle"), ("↑↓", "move"), esc]),
         }
@@ -1299,7 +1322,7 @@ impl Choose {
             }
             // A fold, with no checkbox since there's nothing to choose on it. It heads the rows it
             // opens to, so it starts a level out from them, without their margin.
-            Row::Keys => {
+            Row::Advanced => {
                 let [arrow, gap] = fold_arrow(at, Some(self.fold(row)));
                 Line::from(vec![Span::raw("  "), arrow, gap, pad(row.label())])
             }
@@ -1314,6 +1337,9 @@ impl Choose {
             ),
             Row::AiResume => {
                 key_choice(at, self.plan.ai_resume.0, row.label(), "resumes an agent thread")
+            }
+            Row::Mods => {
+                choice(at, self.plan.mods.0, row.label(), "Atuin's status line and /atuin pane")
             }
             Row::SyncTo(to) => {
                 let signed_in = found.syncing().is_some_and(|syncing| to.is_where(&syncing));
@@ -1829,7 +1855,7 @@ fn ruled_out(row: Row, needs: Needs, colour: bool) -> Line<'static> {
     };
     let box_ = match row {
         Row::SyncTo(_) | Row::Sharing(_) => "( ) ",
-        Row::Keys => "",
+        Row::Advanced => "",
         Row::Shell
         | Row::Shells
         | Row::ShellPick(_)
@@ -1841,6 +1867,7 @@ fn ruled_out(row: Row, needs: Needs, colour: bool) -> Line<'static> {
         | Row::CtrlR
         | Row::UpArrow
         | Row::AiResume
+        | Row::Mods
         | Row::Server
         | Row::Backfill
         | Row::Go => "[ ] ",
@@ -1851,7 +1878,7 @@ fn ruled_out(row: Row, needs: Needs, colour: bool) -> Line<'static> {
         ""
     };
     // The fold starts a level out, as it does once it can open.
-    let margin = if row == Row::Keys {
+    let margin = if row == Row::Advanced {
         ""
     } else {
         "  "
@@ -2105,6 +2132,7 @@ mod tests {
             signed_in: false,
             sync_choice: atuin_client::meta::SyncChoice::Enabled,
             server: None,
+            sync_mode: atuin_client::settings::SyncMode::Full,
             upload_threads: ThreadUploads::All,
             connections: Vec::new(),
             hub: false,
@@ -2144,7 +2172,7 @@ mod tests {
     /// The first page of `atuin setup` with no flags, on Ctrl-R in the open fold of keys.
     fn on_the_keys(found: &Found) -> Choose {
         let mut choose = Choose::new(found, &preset(found));
-        choose.row = Row::Keys;
+        choose.row = Row::Advanced;
         press(&mut choose, &[KeyCode::Enter, KeyCode::Down]);
         choose
     }
@@ -2223,12 +2251,14 @@ mod tests {
             up_arrow: UpArrow(true),
             ai_resume: AiResume(true),
             mcp: Mcp(THREADS),
+            mods: super::super::plan::Mods(THREADS),
             daemon: super::super::plan::Daemon(true),
             sync: if SYNC {
                 Sync::Cloud
             } else {
                 Sync::Off(OffBecause::Chosen)
             },
+            sync_mode: super::super::plan::SyncModeChoice(atuin_client::settings::SyncMode::Full),
             atuin_hub: AtuinHub(false),
             upload_threads: UploadThreads(ThreadUploads::All),
             backfill: Backfill(false),
@@ -2576,21 +2606,23 @@ mod tests {
         let mut choose = Choose::new(&found, &preset(&found));
         let rows =
             |choose: &Choose| choose.rows().into_iter().map(|(row, _)| row).collect::<Vec<_>>();
-        assert!(rows(&choose).ends_with(&[Row::Keys, Row::Go]), "{:?}", rows(&choose));
+        assert!(rows(&choose).ends_with(&[Row::Advanced, Row::Go]), "{:?}", rows(&choose));
 
-        choose.row = Row::Keys;
+        choose.row = Row::Advanced;
         press(&mut choose, &[KeyCode::Enter]);
-        let open: &[Row] = if cfg!(feature = "ai") {
-            &[Row::Keys, Row::CtrlR, Row::UpArrow, Row::AiResume, Row::Go]
+        let open: &[Row] = if cfg!(feature = "ai-harness") {
+            &[Row::Advanced, Row::CtrlR, Row::UpArrow, Row::AiResume, Row::Mods, Row::Go]
+        } else if cfg!(feature = "ai") {
+            &[Row::Advanced, Row::CtrlR, Row::UpArrow, Row::AiResume, Row::Go]
         } else {
-            &[Row::Keys, Row::CtrlR, Row::UpArrow, Row::Go]
+            &[Row::Advanced, Row::CtrlR, Row::UpArrow, Row::Go]
         };
         assert!(rows(&choose).ends_with(open), "{:?}", rows(&choose));
-        let line = drawn(&choose, &found, Row::Keys);
-        assert!(line.starts_with("  ▾ Advanced keybindings"), "{line}");
+        let line = drawn(&choose, &found, Row::Advanced);
+        assert!(line.starts_with("  ▾ Advanced settings"), "{line}");
 
         press(&mut choose, &[KeyCode::Down, KeyCode::Left, KeyCode::Right]);
-        assert_eq!((choose.row, choose.open), (Row::CtrlR, Some(List::Keys)));
+        assert_eq!((choose.row, choose.open), (Row::CtrlR, Some(List::Advanced)));
         assert!(choose.plan.ctrl_r.0);
     }
 
@@ -2600,10 +2632,12 @@ mod tests {
         choose.row = Row::Shell;
         press(&mut choose, &[KeyCode::Enter]);
         assert!(!choose.plan.shell.0);
-        let rows = [Row::Keys, Row::CtrlR, Row::UpArrow, Row::AiResume];
-        assert_eq!(states(&choose, &rows), [(Row::Keys, Some("shell history"))]);
-        let line = drawn(&choose, &found, Row::Keys);
-        assert!(line.starts_with("  ▸ Advanced keybindings       needs shell history"), "{line}");
+        // Atuin's mod, the fold's other setting, waits on agent history.
+        choose.plan.agent_history = AgentHistory(false);
+        let rows = [Row::Advanced, Row::CtrlR, Row::UpArrow, Row::AiResume];
+        assert_eq!(states(&choose, &rows), [(Row::Advanced, Some("shell history"))]);
+        let line = drawn(&choose, &found, Row::Advanced);
+        assert!(line.starts_with("  ▸ Advanced settings          needs shell history"), "{line}");
         // Something to set up without shell history.
         choose.plan.sync = Sync::Cloud;
         let plan = finish(&mut choose);
@@ -2650,8 +2684,8 @@ mod tests {
     fn ai_resume_is_hidden_until_threads_are_on(found: Found) {
         let mut choose = on_the_keys(&found);
         choose.plan.threads = Threads(false);
-        let keys = [Row::Keys, Row::CtrlR, Row::UpArrow, Row::AiResume];
-        let hidden = [(Row::Keys, None), (Row::CtrlR, None), (Row::UpArrow, None)];
+        let keys = [Row::Advanced, Row::CtrlR, Row::UpArrow, Row::AiResume];
+        let hidden = [(Row::Advanced, None), (Row::CtrlR, None), (Row::UpArrow, None)];
         assert_eq!(states(&choose, &keys), hidden);
 
         choose.plan.threads = Threads(true);
@@ -2671,14 +2705,29 @@ mod tests {
         assert!(!choose.plan.ai_resume.0);
     }
 
+    #[cfg(feature = "ai-harness")]
+    #[rstest]
+    fn the_mod_is_on_by_default_and_waits_on_agent_history(found: Found) {
+        let mut choose = on_the_keys(&found);
+        choose.row = Row::Mods;
+        assert!(choose.plan.mods.0);
+        assert!(drawn(&choose, &found, Row::Mods).contains("Atuin's status line"));
+        press(&mut choose, &[KeyCode::Enter]);
+        assert!(!choose.plan.mods.0);
+
+        choose.plan.agent_history = AgentHistory(false);
+        assert_eq!(states(&choose, &[Row::Mods]), [(Row::Mods, Some("agent history"))]);
+    }
+
     #[cfg(feature = "ai")]
     #[rstest]
     fn the_keys_name_shell_history_when_nothing_is_on(found: Found) {
         let mut choose = on_the_keys(&found);
         choose.plan.shell = ShellHistory(false);
         choose.plan.threads = Threads(false);
-        let rows = [Row::Keys, Row::CtrlR, Row::UpArrow, Row::AiResume];
-        assert_eq!(states(&choose, &rows), [(Row::Keys, Some("shell history"))]);
+        choose.plan.agent_history = AgentHistory(false);
+        let rows = [Row::Advanced, Row::CtrlR, Row::UpArrow, Row::AiResume];
+        assert_eq!(states(&choose, &rows), [(Row::Advanced, Some("shell history"))]);
     }
 
     #[cfg(feature = "sync")]

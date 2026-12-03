@@ -18,12 +18,16 @@ mod pty;
 #[allow(dead_code, reason = "shared with the other e2e test binaries")]
 #[path = "common/shell.rs"]
 mod shell;
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "shared with the other e2e test binaries")]
+#[path = "common/x11.rs"]
+mod x11;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use agents::{Agent, Transcript, Turn, ran, said};
-use ai::{Machine, shared_dir};
+use ai::{Machine, shared_dir, target_tmp};
 use pty::PtyShell;
 use rstest::rstest;
 
@@ -127,4 +131,61 @@ fn the_shell_widget_resumes_the_session_chosen(
     pick(&pty, &turn);
     pty.send_enter();
     pty.wait_for_line(&ran(Agent::Claude, &format!("--resume {}", session.id), project.path()));
+}
+
+/// What happens to the `atuin` that runs the picker before the picker copies.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+enum Install {
+    Kept,
+    /// An upgrade deleted the executable that the picker is running.
+    Upgraded,
+}
+
+/// A command copied in the picker stays on the clipboard after the picker exits.
+#[cfg(target_os = "linux")]
+#[rstest]
+fn a_copy_stays_on_the_clipboard_after_the_picker_exits(
+    #[from(x11::x_server)] x_server: Option<x11::XServer>,
+    #[values(Install::Kept, Install::Upgraded)] install: Install,
+) {
+    let Some(x) = x_server else {
+        return;
+    };
+    let bin = tempfile::tempdir_in(target_tmp()).unwrap();
+    let atuin = match install {
+        Install::Kept => PathBuf::from(env!("CARGO_BIN_EXE_atuin")),
+        Install::Upgraded => {
+            let atuin = bin.path().join("atuin");
+            std::fs::copy(env!("CARGO_BIN_EXE_atuin"), &atuin).unwrap();
+            atuin
+        }
+    };
+    let project = shared_dir();
+    let mut machine = Machine::with_config("", "enabled = true\n");
+    let (_, turn) = two_sessions(&mut machine, project.path());
+
+    let vars = BTreeMap::from([
+        ("PATH".to_owned(), machine.path_var()),
+        ("DISPLAY".to_owned(), x.display.clone()),
+    ]);
+    let mut pty =
+        PtyShell::spawn(&atuin, &["threads".to_owned(), "resume".to_owned()], &machine.env, &vars);
+    let word = turn.prompt.split(' ').next_back().unwrap();
+    pty.wait_for("2 threads");
+    if let Install::Upgraded = install {
+        std::fs::remove_file(&atuin).unwrap();
+    }
+    pty.send_str(word);
+    pty.wait_for(" 1 thread");
+    // ctrl-y
+    pty.send(b"\x19");
+    let screen = pty.wait_for("copied: ");
+    let (_, line) = screen.split_once("copied: ").unwrap();
+    let line = line.lines().next().unwrap().trim_end();
+    // ctrl-c
+    pty.send(b"\x03");
+    pty.wait_for_exit();
+
+    assert_eq!(x.clipboard().as_deref(), Some(line));
 }

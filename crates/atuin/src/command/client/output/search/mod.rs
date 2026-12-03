@@ -10,6 +10,7 @@ use atuin_client::database::Sqlite;
 use atuin_client::settings::Settings;
 use atuin_client::theme::Theme;
 use atuin_common::env;
+use atuin_common::json::JsonFraming;
 use atuin_daemon::client::SearchClient;
 use clap::{Parser, ValueEnum};
 use futures_util::{StreamExt, TryStreamExt};
@@ -134,11 +135,11 @@ fn writer_for(style: Style) -> Writer {
         }
         Style::Json => {
             colored::control::set_override(false);
-            Writer::Json(JsonWriter { array: true })
+            Writer::Json(JsonWriter(JsonFraming::Array))
         }
         Style::Ndjson => {
             colored::control::set_override(false);
-            Writer::Json(JsonWriter { array: false })
+            Writer::Json(JsonWriter(JsonFraming::Lines))
         }
     }
 }
