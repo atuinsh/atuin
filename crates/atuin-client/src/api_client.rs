@@ -12,7 +12,7 @@ use atuin_domain::api::{
     LoginRequest, LoginResponse, MeResponse, PackfileDownloadResponse, PackfileResponse,
     RegisterRequest, RegisterResponse,
 };
-use atuin_domain::caps::{AuthHeaderProvider, CapClient, CapMismatch, CapabilitiesExt};
+use atuin_domain::caps::{AuthHeaderProvider, CapClient, CapMiddleware, CapMismatch};
 use atuin_domain::record::{
     EncryptedData, Record, RecordId, RecordIdx, RecordSeriesKey, RecordStatus,
 };
@@ -31,6 +31,9 @@ use tracing::{Instrument, instrument};
 
 use crate::packfile::PackedPackfile;
 use crate::settings::Settings;
+
+mod retry;
+use retry::{Replay, RetryMiddleware};
 
 static APP_USER_AGENT: &str = concat!("atuin/", env!("CARGO_PKG_VERSION"),);
 
@@ -75,7 +78,7 @@ pub struct Client {
     sync_addr: Arc<Url>,
     client: ClientWithMiddleware,
     /// Used for uploading "LFS" data to S3. Carries no default headers, unlike [`Self::client`].
-    lfs_client: reqwest::Client,
+    lfs_client: ClientWithMiddleware,
     caps: Arc<CapClient>,
 }
 
@@ -307,6 +310,9 @@ pub fn caps_client(settings: &Arc<Settings>) -> Result<Arc<CapClient>> {
         .timeout(settings.network_timeout)
         .build()?;
 
+    // Not retried: the daemon's `HistoryJournal::finish` waits for this first fetch, so resending it
+    // would hold up every command while the server is unreachable. A failed fetch only leaves the
+    // capabilities unknown, falling back to defaults, until a later request refreshes them.
     Ok(CapClient::new_with_auth(
         settings.sync_address.append_path("api/v0/capabilities")?,
         http,
@@ -471,21 +477,29 @@ impl Client {
         // used for semver server check
         headers.insert(ATUIN_HEADER_VERSION, ATUIN_CARGO_VERSION.parse()?);
 
-        // Wrap the authenticated client in the capability-negotiation middleware.
         let client = client_builder(extra_headers)
             .default_headers(headers)
             .connect_timeout(connect_timeout)
             .timeout(timeout)
-            .build()?
-            .with_capabilities(caps.clone(), CapMismatch::Continue);
+            .build()?;
+        // Retries wrap capability negotiation, so each resend carries the latest known token.
+        let client = reqwest_middleware::ClientBuilder::new(client)
+            .with(RetryMiddleware::SYNC)
+            .with(
+                CapMiddleware::builder()
+                    .caps(caps.clone())
+                    .on_mismatch(CapMismatch::Continue)
+                    .build(),
+            )
+            .build();
+
+        let lfs_client =
+            reqwest::Client::builder().connect_timeout(connect_timeout).timeout(timeout).build()?;
 
         Ok(Self {
             sync_addr,
             client,
-            lfs_client: reqwest::Client::builder()
-                .connect_timeout(connect_timeout)
-                .timeout(timeout)
-                .build()?,
+            lfs_client: RetryMiddleware::SYNC.wrap(lfs_client),
             caps,
         })
     }
@@ -530,7 +544,8 @@ impl Client {
 
         debug!("uploading {} records to {url}", records.len());
 
-        let resp = self.client.post(url).json(records).send().await?;
+        // Servers skip a record whose (host, tag, idx) they already hold, so a resend is a no-op.
+        let resp = self.client.post(url).json(records).with_extension(Replay::Safe).send().await?;
         handle_resp_error(resp).await?;
 
         Ok(())
@@ -574,7 +589,8 @@ impl Client {
             "records": record_ids,
             "packfile_size_bytes": packfile.as_ref().len(),
         });
-        let resp = self.client.post(url).json(&body).send().await?;
+        // The server presigns a fresh upload for a manifest it already holds, so a resend is safe.
+        let resp = self.client.post(url).json(&body).with_extension(Replay::Safe).send().await?;
         let resp = handle_resp_error(resp).await?;
 
         let parsed: PackfileResponse = resp.json().await?;
@@ -592,7 +608,8 @@ impl Client {
     async fn confirm_packfile(&self, manifest_id: RecordId) -> Result<()> {
         let path = format!("api/v0/packfiles/{}/confirm", manifest_id.0);
         let url = self.sync_addr.append(path.split('/').filter(|s| !s.is_empty()))?;
-        let resp = self.client.post(url).send().await?;
+        // Confirming an already-confirmed packfile is a no-op on the server.
+        let resp = self.client.post(url).with_extension(Replay::Safe).send().await?;
         handle_resp_error(resp).await?;
         Ok(())
     }
@@ -611,7 +628,7 @@ impl Client {
             .body(packfile)
             .send()
             .await
-            .map_err(reqwest::Error::without_url)?;
+            .map_err(reqwest_middleware::Error::without_url)?;
         handle_resp_error(resp).await?;
         Ok(())
     }
@@ -638,7 +655,7 @@ impl Client {
             .send()
             .instrument(tracing::trace_span!("lfs_download"))
             .await
-            .map_err(reqwest::Error::without_url)?;
+            .map_err(reqwest_middleware::Error::without_url)?;
         let resp = handle_resp_error(resp).await?;
         Ok(resp.bytes().await.map_err(reqwest::Error::without_url)?.to_vec())
     }
@@ -868,6 +885,44 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("`sync_address`"), "{err}");
+    }
+
+    /// GUARD: one transient failure mid-upload failed the whole sync (#2967). The server ignores
+    /// records it already holds, so the upload is sent again.
+    #[rstest]
+    #[tokio::test]
+    async fn post_records_resends_after_a_transient_failure() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v0/record"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v0/record"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let addr: Url = server.uri().parse().unwrap();
+        let caps = caps_client_anonymous(&addr, &HashMap::new()).unwrap();
+        let client = Client::new(
+            addr,
+            &AuthToken::Token("t".into()),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            &HashMap::new(),
+            caps,
+        )
+        .unwrap();
+
+        client.post_records(&[]).await.unwrap();
     }
 
     #[rstest]

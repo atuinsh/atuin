@@ -411,6 +411,7 @@ dependencies = [
  "eyre",
  "fs-err",
  "futures",
+ "http",
  "i18n-embed",
  "indicatif",
  "interim",
