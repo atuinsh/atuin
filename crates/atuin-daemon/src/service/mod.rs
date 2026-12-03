@@ -19,7 +19,7 @@ use std::time::Duration;
 use atuin_client::settings::{Daemon as DaemonSettings, Settings};
 use atuin_common::futures::Backoff;
 use atuin_common::userio::log::RequestId;
-pub use backend::{DaemonizeError, SpawnError, StopError, Subproc};
+pub use backend::{DaemonizeError, ExternalRestartError, SpawnError, StopError, Subproc};
 pub use claim::{ClaimError, ServiceClaim};
 pub use connection::FindError;
 use pidfile::Pidfile;
@@ -94,6 +94,44 @@ pub enum ReadyError {
          manually"
     )]
     NeedsRestart(VersionMatchError),
+}
+
+impl ReadyError {
+    /// The refusal to replace a daemon that another program runs, when that refusal is why the
+    /// daemon isn't ready.
+    ///
+    /// The refusal's message names the program, and for `brew services` it says how to stop the
+    /// service so that this `atuin` can run the daemon.
+    #[must_use]
+    pub fn other_program(&self) -> Option<&ExternalRestartError> {
+        match self {
+            Self::Find(ServiceFindError::Replace(replace)) => replace.other_program(),
+            _ => None,
+        }
+    }
+}
+
+impl RestartError {
+    /// The refusal to replace a daemon that another program runs, when that refusal is why the
+    /// restart failed.
+    #[must_use]
+    pub fn other_program(&self) -> Option<&ExternalRestartError> {
+        match self {
+            Self::Replace(replace) => replace.other_program(),
+            Self::StartupLock(_) => None,
+        }
+    }
+}
+
+impl ReplaceError {
+    fn other_program(&self) -> Option<&ExternalRestartError> {
+        match self {
+            Self::Stop(StopError::Backend(err)) | Self::Spawn(SpawnError::Backend(err)) => {
+                err.other_program()
+            }
+            _ => None,
+        }
+    }
 }
 
 impl ActiveService {

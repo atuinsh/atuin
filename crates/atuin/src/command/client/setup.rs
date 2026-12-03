@@ -1448,9 +1448,11 @@ async fn start_daemon(settings: &Settings, tx: &Updates) {
     drop(quiet);
     let status = match started {
         Ok(_) => Status::Done("Started the daemon".into()),
-        Err(e) => {
-            Status::Failed(format!("Couldn't start the daemon ({e:#}): run `atuin daemon start`"))
-        }
+        // `atuin daemon start` would meet the same refusal.
+        Err(e) => Status::Failed(e.other_program().map_or_else(
+            || format!("Couldn't start the daemon ({e:#}): run `atuin daemon start`"),
+            |refusal| format!("Couldn't start the daemon: {refusal}"),
+        )),
     };
     send(tx, Step::Daemon, status);
 }

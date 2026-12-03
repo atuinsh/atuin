@@ -22,6 +22,7 @@ pub mod fs;
 pub mod futures;
 #[cfg(feature = "ai")]
 pub mod harnesstools;
+pub mod homebrew;
 pub mod i18n;
 #[cfg(feature = "io")]
 pub mod io;
