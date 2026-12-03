@@ -163,7 +163,7 @@ impl AtuinHistoryToolCall {
         let mut results = match search(DbSearchMode::FullText).await {
             Ok(results) => atuin_client::ordering::reorder_fuzzy(
                 DbSearchMode::Fuzzy,
-                &database::ranking_query(&self.query),
+                &database::ranking_terms(&self.query),
                 results,
             ),
             Err(e) => return Err(format!("History search failed: {e}")),
@@ -291,11 +291,11 @@ mod tests {
     /// first.
     #[rstest]
     fn substring_matches_rank_by_tightness() {
-        use atuin_client::database::{DbSearchMode, ranking_query};
+        use atuin_client::database::{DbSearchMode, ranking_terms};
         let newest_first = ["ffmpeg -i in.mkv out.mkv # convert later to av1", "ffmpeg -c:v av1 x"];
         let ranked = atuin_client::ordering::reorder_fuzzy(
             DbSearchMode::Fuzzy,
-            &ranking_query("ffmpeg av1"),
+            &ranking_terms("ffmpeg av1"),
             newest_first.into_iter().map(history).collect(),
         );
         assert_eq!(commands(&ranked), ["ffmpeg -c:v av1 x", newest_first[0]]);
