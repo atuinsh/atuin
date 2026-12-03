@@ -391,7 +391,8 @@ async fn search_filter_modes(
     query: &str,
     opt_filter: OptFilters<'_>,
 ) -> Result<Vec<History>> {
-    let Some(limit) = opt_filter.limit else {
+    // A negative limit means no limit, as it does in SQLite.
+    let Some(limit) = opt_filter.limit.filter(|&limit| limit >= 0) else {
         // Without a limit, return the results of the first mode that yields a match.
         for &filter_mode in modes {
             let found =
@@ -647,5 +648,19 @@ mod tests {
         .await;
 
         assert_eq!(commands, ["b", "a", "c", "a"]);
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn filter_modes_negative_limit_is_unlimited() {
+        let unlimited = search_commands(&ALL_MODES, OptFilters::default()).await;
+        let negative = search_commands(&ALL_MODES, OptFilters {
+            limit: Some(-1),
+            ..Default::default()
+        })
+        .await;
+
+        assert!(!negative.is_empty());
+        assert_eq!(negative, unlimited);
     }
 }
