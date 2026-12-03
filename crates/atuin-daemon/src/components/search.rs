@@ -7,11 +7,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use atuin_client::database::{Context, Scope};
 use atuin_client::history::HistoryId;
 use atuin_client::settings::Settings;
 use atuin_common::filter::OrFilter;
-use atuin_common::path::DisplayRichExt;
 use atuin_common::shell::Shell;
+use atuin_domain::record::CmdOriginParseError;
 use eyre::Result;
 use futures::StreamExt;
 use tokio_stream::Stream;
@@ -23,10 +24,10 @@ use crate::events::DaemonEvent;
 use crate::output_capture::OutputStore;
 use crate::search::search_server::{Search as SearchSvc, SearchServer};
 use crate::search::{
-    FilterMode, FrecencyMultipliers, IndexFilterMode, OutputSearchLine, OutputSearchMatch,
-    PrepareIndexRequest, PrepareIndexResponse, RebuildIndexRequest, RebuildIndexResponse,
-    RebuiltIndex, SearchCommandOutputRequest, SearchIndex, SearchIndexSettings, SearchRequest,
-    SearchResponse, SharedSearchIndex,
+    FilterMode, FrecencyMultipliers, OutputSearchLine, OutputSearchMatch, PrepareIndexRequest,
+    PrepareIndexResponse, RebuildIndexRequest, RebuildIndexResponse, RebuiltIndex,
+    SearchCommandOutputRequest, SearchIndex, SearchIndexSettings, SearchRequest, SearchResponse,
+    SharedSearchIndex,
 };
 
 const RESULTS_LIMIT: usize = 200;
@@ -279,7 +280,7 @@ impl SearchGrpcService {
         &self,
         query: &str,
         shells: &OrFilter<Vec<String>>,
-        filter: &IndexFilterMode,
+        scope: &Scope,
     ) -> Result<Vec<Vec<u8>>, ()> {
         fn ids(ids: impl Iterator<Item = HistoryId>) -> Vec<Vec<u8>> {
             ids.map(|id| id.into_bytes().to_vec()).collect()
@@ -290,7 +291,7 @@ impl SearchGrpcService {
         // the index's read lock.
         let pending = {
             let index = self.maybe_rebuild_index(shells).await?;
-            match index.search(query, filter, RESULTS_LIMIT) {
+            match index.search(query, scope, RESULTS_LIMIT) {
                 Ok(results) => return Ok(ids(results)),
                 Err(pending) => pending,
             }
@@ -332,27 +333,27 @@ impl SearchSvc for SearchGrpcService {
                     }
                 };
 
+                let scope = match Scope::try_from(&search_req) {
+                    Ok(scope) => scope,
+                    Err(err) => {
+                        let status =
+                            Status::invalid_argument(format!("invalid search context: {err}"));
+                        let _ = tx.send(Err(status)).await;
+                        break;
+                    }
+                };
                 let query = search_req.query;
                 let query_id = search_req.query_id;
-                let filter_mode: FilterMode =
-                    search_req.filter_mode.try_into().unwrap_or(FilterMode::Global);
-                let proto_context = search_req.context;
 
                 debug!(
-                    "search request: query = {}, query_id = {}, filter_mode = {}, context = {:?}",
-                    query,
-                    query_id,
-                    filter_mode.as_str_name(),
-                    proto_context
+                    "search request: query = {}, query_id = {}, scope = {:?}",
+                    query, query_id, scope
                 );
-
-                // Convert proto FilterMode + context to IndexFilterMode
-                let index_filter = convert_filter_mode(filter_mode, proto_context.as_ref());
 
                 // An empty list in `SearchRequest::shells` means "all".
                 let shells = OrFilter::from_list(search_req.shells).unwrap_or_default();
                 let history_ids = this
-                    .search_index(&query, &shells, &index_filter)
+                    .search_index(&query, &shells, &scope)
                     .instrument(span!(Level::TRACE, "daemon_search_query", %query, query_id))
                     .await;
                 let Ok(history_ids) = history_ids else {
@@ -473,30 +474,16 @@ impl SearchSvc for SearchGrpcService {
     }
 }
 
-/// Convert proto FilterMode and context to IndexFilterMode.
-fn convert_filter_mode(
-    mode: FilterMode,
-    context: Option<&crate::search::SearchContext>,
-) -> IndexFilterMode {
-    match (mode, context) {
-        (FilterMode::Global, _) => IndexFilterMode::Global,
-        (FilterMode::Directory, Some(ctx)) => {
-            IndexFilterMode::Directory(ctx.cwd.display_rich().trailing_slash(true).to_string())
-        }
-        (FilterMode::Workspace, Some(ctx)) => {
-            if let Some(ref vcs_root) = ctx.vcs_root {
-                IndexFilterMode::Workspace(vcs_root.display_rich().trailing_slash(true).to_string())
-            } else {
-                // Fall back to directory if no repo root
-                IndexFilterMode::Directory(ctx.cwd.display_rich().trailing_slash(true).to_string())
-            }
-        }
-        (FilterMode::Host, Some(ctx)) => IndexFilterMode::Host(ctx.hostname.clone()),
-        (FilterMode::Session, Some(ctx)) => IndexFilterMode::Session(ctx.session_id.clone()),
-        (FilterMode::SessionPreload, Some(ctx)) => {
-            IndexFilterMode::SessionPreload(ctx.session_id.clone())
-        }
-        // If no context provided, fall back to global
-        _ => IndexFilterMode::Global,
+impl TryFrom<&SearchRequest> for Scope {
+    type Error = CmdOriginParseError;
+
+    fn try_from(request: &SearchRequest) -> Result<Self, Self::Error> {
+        // Without a context, there is nothing to bind the mode to, so the request searches
+        // everything.
+        let Some(context) = request.context.clone() else {
+            return Ok(Self::Global);
+        };
+        let mode = FilterMode::try_from(request.filter_mode).unwrap_or(FilterMode::Global);
+        Ok(Self::resolve(mode.into(), &Context::try_from(context)?))
     }
 }

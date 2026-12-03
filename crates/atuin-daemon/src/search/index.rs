@@ -8,7 +8,7 @@ use atuin_common::filter::OrFilter;
 mod core;
 mod shared;
 
-pub use core::{IndexFilterMode, LoadedSearch, PendingSearch, SearchIndex};
+pub use core::{LoadedSearch, PendingSearch, SearchIndex};
 
 pub use shared::{AddPermit, RebuildSettings, RebuiltIndex, SharedSearchIndex};
 

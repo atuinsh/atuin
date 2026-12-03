@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::pin::pin;
 use std::sync::Arc;
 
-use atuin_client::database::Sqlite;
+use atuin_client::database::{Scope, Sqlite};
 use atuin_client::history::{History, HistoryId, ShellSession};
 use atuin_common::string::StrExt;
 use easy_cast::Conv;
@@ -32,7 +32,6 @@ mod session_preload;
 
 use command::CommandData;
 use filter::CompiledFilter;
-pub use filter::IndexFilterMode;
 use session_preload::SessionPreload;
 pub use session_preload::{LoadedSearch, PendingSearch};
 
@@ -398,11 +397,10 @@ impl SearchIndex {
     pub fn search(
         &self,
         query: &str,
-        filter_mode: &IndexFilterMode,
+        scope: &Scope,
         limit: usize,
     ) -> Result<impl Iterator<Item = HistoryId> + use<'_>, PendingSearch> {
-        let filter = filter_mode
-            .compile(self)
+        let filter = CompiledFilter::compile(scope, self)
             .map_err(|session| PendingSearch::new(self, query, limit, session))?;
         Ok(self.search_compiled(query, &filter, limit))
     }
@@ -416,11 +414,11 @@ impl SearchIndex {
     }
 
     /// The core of [`Self::search`]. Requires a filter that is already
-    /// [compiled](IndexFilterMode::compile).
+    /// [compiled](CompiledFilter::compile).
     fn search_compiled(
         &self,
         query: &str,
-        filter: &CompiledFilter<'_>,
+        filter: &CompiledFilter,
         limit: usize,
     ) -> impl Iterator<Item = HistoryId> + use<'_> {
         let query = crate::search::truncate_query(query);
@@ -643,7 +641,6 @@ pub(super) mod tests {
 
     use atuin_client::history::AuthorKind;
     use atuin_common::filter::OrFilter;
-    use atuin_common::path::DisplayRichExt;
     use rstest::{fixture, rstest};
     use uuid::Uuid;
 
@@ -759,9 +756,7 @@ pub(super) mod tests {
 
         // Search with directory filter
         // git status and git commit
-        let directory = IndexFilterMode::Directory(
-            "/home/user/project".display_rich().trailing_slash(true).to_string(),
-        );
+        let directory = Scope::Directory("/home/user/project".to_owned());
         assert_eq!(index.search("", &directory, 10).unwrap().count(), 2);
     }
 
@@ -1190,9 +1185,9 @@ pub(super) mod tests {
 
         let reloaded = index_of(&remaining);
         assert_eq!(snapshot(&index), snapshot(&reloaded));
-        let c = IndexFilterMode::Directory("/c".display_rich().trailing_slash(true).to_string());
+        let c = Scope::Directory("/c".to_owned());
         for query in ["git", "cargo", "ls", "deja", ""] {
-            for filter in [&IndexFilterMode::Global, &c] {
+            for filter in [&Scope::Global, &c] {
                 let hits = |index: &SearchIndex| -> BTreeSet<HistoryId> {
                     index.search(query, filter, 10).unwrap().collect()
                 };
@@ -1215,18 +1210,16 @@ pub(super) mod tests {
         index.sync_commands([remaining_runs(&[], "echo gone")], Timestamp::now());
 
         assert_eq!(index.command_count(), 1);
-        let global: Vec<_> = index.search("echo", &IndexFilterMode::Global, 10).unwrap().collect();
+        let global: Vec<_> = index.search("echo", &Scope::Global, 10).unwrap().collect();
         assert_eq!(global, vec![kept.id]);
         // A directory filter reads each command's data by its index. The removal moved that index.
-        let tmp =
-            IndexFilterMode::Directory("/tmp".display_rich().trailing_slash(true).to_string());
+        let tmp = Scope::Directory("/tmp".to_owned());
         assert_eq!(index.search("", &tmp, 10).unwrap().collect::<Vec<_>>(), vec![kept.id]);
 
         let again =
             make_history("echo gone", "/tmp", "2024-01-01T10:02:00Z".parse::<Timestamp>().unwrap());
         index.add_history([&again]);
-        let hits: BTreeSet<_> =
-            index.search("echo", &IndexFilterMode::Global, 10).unwrap().collect();
+        let hits: BTreeSet<_> = index.search("echo", &Scope::Global, 10).unwrap().collect();
         assert_eq!(hits, BTreeSet::from([kept.id, again.id]));
         assert_eq!(snapshot(&index).len(), 2);
     }
@@ -1304,7 +1297,7 @@ pub(super) mod tests {
         let runs = remaining_runs(std::slice::from_ref(&missed), "echo missed");
         index.sync_commands([runs], Timestamp::now());
 
-        let hits: Vec<_> = index.search("missed", &IndexFilterMode::Global, 10).unwrap().collect();
+        let hits: Vec<_> = index.search("missed", &Scope::Global, 10).unwrap().collect();
         assert_eq!(hits, vec![missed.id]);
         assert_eq!(snapshot(&index), snapshot(&index_of(&[missed])));
     }
