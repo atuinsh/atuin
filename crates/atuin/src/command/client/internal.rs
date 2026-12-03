@@ -20,7 +20,15 @@ pub enum Cmd {
     /// Prints `-1` if the answer can't be determined, or if there is some reason that a proxy
     /// should not be spawned even if one isn't running (e.g., we're in a Linux virtual console,
     /// where spawning a proxy would interfere with commands that need direct console access).
-    PtyProxyActive,
+    PtyProxyActive {
+        /// When the answer is `0`, follow it with a line that encodes how this process was
+        /// started, for `atuin pty-proxy` to start its own shell the same way.
+        ///
+        /// A launch that can't be read or handed down leaves the answer on its own line, and the
+        /// reason goes to stderr.
+        #[arg(long, value_name = "PID")]
+        launch_of: Option<u32>,
+    },
 
     /// Print the process ID, a NUL byte, and the path of the current running executable, without a
     /// trailing newline.
@@ -58,8 +66,12 @@ impl Cmd {
             Self::PrepareSearchIndex => {
                 Ok(Some(async |settings| super::search::prepare_index(&Arc::new(settings)).await))
             }
-            Self::PtyProxyActive => {
-                println!("{}", pty_proxy_answer());
+            Self::PtyProxyActive { launch_of } => {
+                let answer = pty_proxy_answer();
+                println!("{answer}");
+                if let (0, Some(pid)) = (answer, *launch_of) {
+                    Self::print_launch(pid);
+                }
                 Ok(None)
             }
             Self::PrintExe => {
@@ -79,11 +91,30 @@ impl Cmd {
             // initializing logging. Also, commands that are handled synchronously are run before
             // logging is even initialized.
             Self::PrepareSearchIndex
-            | Self::PtyProxyActive
+            | Self::PtyProxyActive { .. }
             | Self::PrintExe
             | Self::PersistClipboard => None,
         }
     }
+
+    /// Print how process `pid` was started, encoded for `atuin pty-proxy`, on a line of its own.
+    ///
+    /// The init discards stderr, so a launch that can't be read only shows its reason when this
+    /// runs by hand.
+    #[cfg(all(unix, feature = "pty-proxy"))]
+    fn print_launch(pid: u32) {
+        let launch = atuin_pty_proxy::ShellLaunch::of_process(pid)
+            .map_err(eyre::Report::from)
+            .and_then(|launch| Ok(launch.encode()?));
+        match launch {
+            Ok(launch) => println!("{launch}"),
+            Err(err) => eprintln!("atuin: the launch of process {pid} isn't handed down: {err}"),
+        }
+    }
+
+    /// A pty proxy is never active in a build without one, so there is no launch to print.
+    #[cfg(not(all(unix, feature = "pty-proxy")))]
+    const fn print_launch(_pid: u32) {}
 }
 
 /// The value printed by [`Cmd::PtyProxyActive`]; see its documentation.

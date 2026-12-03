@@ -2,7 +2,7 @@ use std::ffi::OsString;
 
 use clap::{Args, Subcommand, ValueEnum};
 
-use crate::{CaptureConfig, runtime};
+use crate::{CaptureConfig, ShellLaunch, runtime};
 
 #[derive(Args, Debug)]
 pub struct PtyProxy {
@@ -52,6 +52,9 @@ pub enum Shell {
 pub struct RuntimeOptions {
     pub(crate) debug_markers: bool,
     pub(crate) shell: Vec<OsString>,
+    /// The launch of the shell this proxy replaced, to start the new one with in place of
+    /// `shell`, if the init handed one down.
+    pub(crate) launch: Option<ShellLaunch>,
     pub(crate) command_capture: Box<dyn FnOnce() -> Option<CaptureConfig>>,
 }
 
@@ -64,6 +67,7 @@ impl RuntimeOptions {
         Self {
             debug_markers: debug_markers || env_flag("ATUIN_PTY_PROXY_DEBUG"),
             shell,
+            launch: ShellLaunch::handed_down(),
             command_capture,
         }
     }
@@ -151,6 +155,9 @@ fn env_flag(name: &str) -> bool {
 ///
 /// The script execs only once `atuin __internal pty-proxy-active` has run and answered `0`: when
 /// `atuin` can't run by name, a failed `exec` would end the shell before its first prompt.
+///
+/// Bash, Zsh and Fish also ask for the launch of their own process, and hand it to the proxy to
+/// start its shell with; see [`ShellLaunch`].
 #[must_use]
 pub fn init_script(shell: Shell) -> &'static str {
     match shell {
@@ -169,10 +176,10 @@ pub fn init_script(shell: Shell) -> &'static str {
 const BASH_ZSH_INIT: &str = r#"if [[ "$-" == *i* ]] && [[ -t 0 ]] && [[ -t 1 ]]; then
   if [[ -n ${__atuin_pty_proxy_owns_tty-} ]]; then
     :
-  elif __atuin_pty_proxy_answer=$(atuin __internal pty-proxy-active 2>/dev/null) &&
-    [[ $__atuin_pty_proxy_answer = [01] ]]
+  elif __atuin_pty_proxy_answer=$(atuin __internal pty-proxy-active --launch-of "$$" 2>/dev/null) &&
+    [[ ${__atuin_pty_proxy_answer%%$'\n'*} = [01] ]]
   then
-    __atuin_pty_proxy_owns_tty=$__atuin_pty_proxy_answer
+    __atuin_pty_proxy_owns_tty=${__atuin_pty_proxy_answer%%$'\n'*}
   else
     __atuin_pty_proxy_owns_tty=-1
   fi
@@ -216,6 +223,14 @@ const BASH_ZSH_INIT: &str = r#"if [[ "$-" == *i* ]] && [[ -t 0 ]] && [[ -t 1 ]];
     fi
   }
 
+  # The answer's second line, when there is one, holds the arguments and environment this shell
+  # was started with. `exec` replaces them, so hand them to the proxy to start its shell with.
+  __atuin_pty_proxy_export_launch() {
+    if [[ ${__atuin_pty_proxy_answer-} == *$'\n'* ]]; then
+      export ATUIN_PTY_PROXY_LAUNCH="${__atuin_pty_proxy_answer#*$'\n'}"
+    fi
+  }
+
   if [[ $__atuin_pty_proxy_owns_tty != 0 ]]; then
     # This terminal is already running in an Atuin PTY proxy, or we couldn't run `atuin`,
     # or there's some other reason we shouldn't spawn a proxy (e.g., in a Linux virtual
@@ -232,6 +247,7 @@ const BASH_ZSH_INIT: &str = r#"if [[ "$-" == *i* ]] && [[ -t 0 ]] && [[ -t 1 ]];
     if shopt -q login_shell; then
       __atuin_pty_proxy_args+=(--shell -l)
     fi
+    __atuin_pty_proxy_export_launch
     exec atuin pty-proxy "${__atuin_pty_proxy_args[@]}"
   elif [[ -n "${ZSH_VERSION:-}" ]]; then
     # Prefer ZSH_ARGZERO (zsh 5.3+) -- it preserves the path zsh was
@@ -250,13 +266,14 @@ const BASH_ZSH_INIT: &str = r#"if [[ "$-" == *i* ]] && [[ -t 0 ]] && [[ -t 1 ]];
     if [[ -o login ]]; then
       __atuin_pty_proxy_args+=(--shell -l)
     fi
+    __atuin_pty_proxy_export_launch
     exec atuin pty-proxy "${__atuin_pty_proxy_args[@]}"
   else
     exec atuin pty-proxy
   fi
 
   unset -v __atuin_pty_proxy_answer
-  unset -f __atuin_pty_proxy_spawning_allowed
+  unset -f __atuin_pty_proxy_spawning_allowed __atuin_pty_proxy_export_launch
 fi
 "#;
 
@@ -266,16 +283,25 @@ fi
 // on stdin, making it necessarily not a tty. This is also why we do `</dev/tty` when invoking
 // `atuin pty-proxy` if stdin is not a terminal.
 const FISH_INIT: &str = r#"if status is-interactive; and test -t 1
+    # The arguments and environment this shell was started with, if `atuin` could read them.
+    # `exec` replaces them, so the init hands them to the proxy to start its shell with.
+    set -l __atuin_pty_proxy_launch
     if set -q __atuin_pty_proxy_owns_tty
-    else if not set -l __atuin_pty_proxy_answer (atuin __internal pty-proxy-active 2>/dev/null)
+    else if not set -l __atuin_pty_proxy_answer (atuin __internal pty-proxy-active --launch-of $fish_pid 2>/dev/null)
         set -g __atuin_pty_proxy_owns_tty -1
-    else if test "$__atuin_pty_proxy_answer" = 0; or test "$__atuin_pty_proxy_answer" = 1
-        set -g __atuin_pty_proxy_owns_tty "$__atuin_pty_proxy_answer"
+    else if test "$__atuin_pty_proxy_answer[1]" = 0; or test "$__atuin_pty_proxy_answer[1]" = 1
+        set -g __atuin_pty_proxy_owns_tty "$__atuin_pty_proxy_answer[1]"
+        if set -q __atuin_pty_proxy_answer[2]
+            set __atuin_pty_proxy_launch $__atuin_pty_proxy_answer[2]
+        end
     else
         set -g __atuin_pty_proxy_owns_tty -1
     end
 
     if test "$__atuin_pty_proxy_owns_tty" = 0; and not set -q ATUIN_PTY_PROXY_FAILED
+        if set -q __atuin_pty_proxy_launch[1]
+            set -gx ATUIN_PTY_PROXY_LAUNCH $__atuin_pty_proxy_launch
+        end
         set __atuin_pty_proxy_args --shell (status fish-path)
         if status is-login
             set -a __atuin_pty_proxy_args --shell -l

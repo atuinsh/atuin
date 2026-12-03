@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::debug::RESET;
 use crate::foreground::{ForegroundUpdater, pty_parent_fd};
+use crate::launch::LAUNCH_VAR;
 use crate::parser::Parser;
 use crate::pty_proxy::RuntimeOptions;
 use crate::screen::{self, Msg, SocketServer};
@@ -92,6 +93,8 @@ fn exec_shell(shell: Vec<OsString>) -> std::io::Error {
         cmd
     };
 
+    cmd.env_remove(LAUNCH_VAR);
+
     // The shell must not inherit Atuin's owner-only umask (#3695).
     if let Some(mask) = Umask::original() {
         let _ = mask.install_raw();
@@ -121,6 +124,9 @@ enum InitError {
 /// from endlessly trying to spawn additional PTY proxies.
 fn set_child_env(cmd: &mut CommandBuilder, socket_path: Option<&std::path::Path>) {
     cmd.env("ATUIN_PTY_PROXY_ACTIVE", PROTOCOL_VERSION);
+    // The launch was for this process alone. It holds a whole environment, and a proxy below would
+    // only refuse it.
+    cmd.env_remove(LAUNCH_VAR);
 
     if let Some(path) = socket_path {
         cmd.env("ATUIN_PTY_PROXY_SOCKET", path);
@@ -196,14 +202,16 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
         None
     };
 
-    let shell = options.shell.first().cloned();
-    let mut cmd = CommandBuilder::from_argv(options.shell);
+    let mut cmd = match options.launch {
+        Some(launch) => launch.command(),
+        None => CommandBuilder::from_argv(options.shell),
+    };
     cmd.cwd(".");
     // Reflect the shell we actually spawn in `$SHELL` so the child — and
     // anything it execs via `$SHELL -c` (e.g. fzf's `become`) — sees the
     // shell the user asked for instead of a stale value inherited from the
     // parent environment.
-    if let Some(shell) = shell {
+    if let Some(shell) = cmd.get_argv().first().cloned() {
         cmd.env("SHELL", shell);
     }
     set_child_env(&mut cmd, socket_path.as_deref());

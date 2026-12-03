@@ -17,6 +17,10 @@
 //! Nor may it exec the proxy unless `atuin` ran by name and said this terminal has none: an init
 //! loaded by absolute path may find no `atuin` on `PATH`, or a shim that fails, and a failed
 //! `exec` ends a Bash or Zsh still reading its rc.
+//!
+//! The shell the proxy starts must also get what the terminal injected at launch, which the
+//! replaced shell's startup files used up before the preamble ran. Where that launch can't be
+//! used, the proxy starts the shell from its current environment, and says nothing on screen.
 
 #![cfg(all(unix, feature = "pty-proxy"))]
 
@@ -33,7 +37,7 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use atuin_common::path::PathBufExt as _;
 use common::FreshEnv;
@@ -353,4 +357,213 @@ fn proxy_starts_only_when_atuin_runs_by_name(
     pty.wait_for_prompt();
     pty.send_line(r#"test -n "$ATUIN_PTY_PROXY_ACTIVE" && echo proxy=1 || echo proxy=0"#);
     pty.wait_for_line(expected);
+}
+
+/// How a terminal injects its shell integration at launch, then undoes the injection before the
+/// user's config runs, the way Ghostty and kitty do.
+#[derive(Clone, Copy, Debug)]
+enum Injection {
+    /// Zsh started with a `ZDOTDIR` of the terminal's own, whose `.zshrc` puts the user's back.
+    Zdotdir,
+    /// Bash started with `--posix` and an `ENV` script, which leaves POSIX mode and unsets `ENV`.
+    PosixEnv,
+    /// Fish started with a directory of the terminal's own in `XDG_DATA_DIRS`, whose
+    /// `vendor_conf.d` script takes it back out.
+    XdgDataDirs,
+}
+
+impl Injection {
+    fn shell(self) -> &'static str {
+        match self {
+            Self::Zdotdir => "zsh",
+            Self::PosixEnv => "bash",
+            Self::XdgDataDirs => "fish",
+        }
+    }
+
+    /// Write the terminal's bootstrap into `home`, and return the arguments and variables the
+    /// terminal starts the shell with.
+    fn bootstrap(self, home: &Path) -> (Vec<String>, BTreeMap<String, String>) {
+        match self {
+            Self::Zdotdir => {
+                let zdotdir = home.join("terminal-zdotdir");
+                std::fs::create_dir_all(&zdotdir).unwrap();
+                std::fs::write(
+                    zdotdir.join(".zshrc"),
+                    "ZDOTDIR=$HOME\ninjected=1\nbuiltin source \"$HOME/.zshrc\"\n",
+                )
+                .unwrap();
+                let vars = BTreeMap::from([("ZDOTDIR".into(), zdotdir.display().to_string())]);
+                (vec!["-i".into()], vars)
+            }
+            Self::PosixEnv => {
+                let script = home.join("terminal-env.bash");
+                std::fs::write(
+                    &script,
+                    "set +o posix\nunset ENV\ninjected=1\nbuiltin source \"$HOME/.bashrc\"\n",
+                )
+                .unwrap();
+                let vars = BTreeMap::from([("ENV".into(), script.display().to_string())]);
+                (vec!["--posix".into(), "-i".into()], vars)
+            }
+            Self::XdgDataDirs => {
+                let data = home.join("terminal-data");
+                let confd = data.join("fish/vendor_conf.d");
+                std::fs::create_dir_all(&confd).unwrap();
+                std::fs::write(
+                    confd.join("terminal.fish"),
+                    "set -g injected 1\nset -gx XDG_DATA_DIRS (string replace -- \
+                     \"$HOME/terminal-data:\" \"\" \"$XDG_DATA_DIRS\")\n",
+                )
+                .unwrap();
+                let dirs = format!("{}:/usr/local/share:/usr/share", data.display());
+                (vec!["-i".into()], BTreeMap::from([("XDG_DATA_DIRS".into(), dirs)]))
+            }
+        }
+    }
+
+    /// The user's rc, relative to the home, and its contents with `init` loading the preamble.
+    ///
+    /// The rc counts its runs in the environment: a shell started afresh inherits the count of the
+    /// shell it replaced.
+    fn rc(self, init: &str) -> (String, String) {
+        let name = self.shell();
+        match self {
+            Self::Zdotdir | Self::PosixEnv => (
+                format!(".{name}rc"),
+                format!(
+                    "export E2E_RC_RUNS=\"${{E2E_RC_RUNS-}}x\"\neval \"$(atuin {init} \
+                     {name})\"\nPS1='{PROMPT} '\n"
+                ),
+            ),
+            // The greeting is off so that the screen holds only what the test checks.
+            Self::XdgDataDirs => (
+                ".config/fish/config.fish".into(),
+                format!(
+                    "set -g fish_greeting\nset -gx E2E_RC_RUNS \"$E2E_RC_RUNS\"x\natuin {init} \
+                     fish | source\n{}",
+                    FISH_PROMPT.replace("{prompt}", PROMPT)
+                ),
+            ),
+        }
+    }
+
+    /// A command that prints whether the shell is in a proxy, whether the terminal's injection
+    /// reached it, and how many times its rc ran in the environment it has.
+    fn report(self) -> &'static str {
+        match self {
+            Self::Zdotdir | Self::PosixEnv => {
+                r#"echo "proxy=${ATUIN_PTY_PROXY_ACTIVE:+1} injected=${injected-} rc_runs=${E2E_RC_RUNS-}""#
+            }
+            Self::XdgDataDirs => {
+                r#"echo "proxy="(count $ATUIN_PTY_PROXY_ACTIVE)" injected=$injected rc_runs=$E2E_RC_RUNS""#
+            }
+        }
+    }
+
+    /// Send the report, and wait for `expected` as its answer.
+    ///
+    /// Nothing else may reach the screen but prompts, because a launch that can't be used falls
+    /// back without a word.
+    fn expect_report(self, pty: &PtyShell, expected: &str) {
+        pty.send_line(self.report());
+        let screen = pty.wait_for_line(expected);
+        let stray: Vec<&str> = screen
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with(PROMPT) && *line != expected)
+            .collect();
+        assert!(stray.is_empty(), "stray lines {stray:?} on screen:\n{screen}");
+    }
+
+    /// Whether `atuin` can read the launch of this shell.
+    ///
+    /// macOS keeps the environment of its own shells from other programs, so they never have a
+    /// readable launch. Any other reason fails the test.
+    fn launch_is_readable(self, shell: &Path, env: &FreshEnv) -> bool {
+        let pid = match self {
+            Self::Zdotdir | Self::PosixEnv => "$$",
+            Self::XdgDataDirs => "$fish_pid",
+        };
+        // With no terminal on stdin, this process has no proxy, so the answer is `0`. The trailing
+        // `exit` keeps the shell from exec'ing `atuin` in its own place.
+        let output = Command::new(shell)
+            .args(["-c", &format!("atuin __internal pty-proxy-active --launch-of {pid}; exit")])
+            .env_clear()
+            .envs(env.env_vars())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&output.stdout).lines().count() == 2 {
+            return true;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("macOS keeps the environment"),
+            "the launch of {} can't be read: {stderr}",
+            shell.display()
+        );
+        false
+    }
+}
+
+#[rstest]
+fn the_terminals_injection_reaches_the_proxied_shell(
+    #[values(Injection::Zdotdir, Injection::PosixEnv, Injection::XdgDataDirs)] injection: Injection,
+    #[values("init", "pty-proxy init")] init: &str,
+) {
+    let Some(shell) = find_shell(injection.shell()) else {
+        return;
+    };
+
+    let env = FreshEnv::new();
+    env.write_config("[pty_proxy]\nenabled = true\n");
+    // Finish migrations before background shell hooks can open the databases.
+    env.run(&["store", "status"]);
+    let (rc, contents) = injection.rc(init);
+    let rc = env.home().join(rc);
+    std::fs::create_dir_all(rc.parent().unwrap()).unwrap();
+    std::fs::write(rc, contents).unwrap();
+    let (args, vars) = injection.bootstrap(env.home());
+
+    // A shell started afresh misses the injection, and runs the rc a second time on top of the
+    // environment that the first run left.
+    let expected = if injection.launch_is_readable(&shell, &env) {
+        "proxy=1 injected=1 rc_runs=x"
+    } else {
+        "proxy=1 injected= rc_runs=xx"
+    };
+
+    let pty = PtyShell::spawn(&shell, &args, &env, &vars);
+    pty.wait_for_prompt();
+    injection.expect_report(&pty, expected);
+}
+
+/// A launch naming a bootstrap the terminal deleted once the shell read it would start a shell
+/// that loads no config, so the proxy starts the shell from its current environment instead.
+#[rstest]
+fn the_proxy_starts_the_shell_afresh_when_the_terminal_removed_its_bootstrap() {
+    let injection = Injection::PosixEnv;
+    let Some(bash) = find_shell(injection.shell()) else {
+        return;
+    };
+
+    let env = FreshEnv::new();
+    env.write_config("[pty_proxy]\nenabled = true\n");
+    env.run(&["store", "status"]);
+    let (rc, contents) = injection.rc("init");
+    std::fs::write(env.home().join(rc), contents).unwrap();
+    let bootstrap = env.home().join("bootstrap.bash");
+    std::fs::write(&bootstrap, "rm -f \"${BASH_SOURCE[0]}\"\nbuiltin source \"$HOME/.bashrc\"\n")
+        .unwrap();
+    assert!(
+        injection.launch_is_readable(&bash, &env),
+        "{} hides its launch, so a removed bootstrap can't be what stops the replay",
+        bash.display()
+    );
+
+    let args = ["--rcfile".to_string(), bootstrap.display().to_string(), "-i".to_string()];
+    let pty = PtyShell::spawn(&bash, &args, &env, &BTreeMap::new());
+    pty.wait_for_prompt();
+    injection.expect_report(&pty, "proxy=1 injected= rc_runs=xx");
 }

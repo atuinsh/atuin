@@ -7,6 +7,8 @@ mod foreground;
 #[cfg(unix)]
 mod i18n;
 #[cfg(unix)]
+mod launch;
+#[cfg(unix)]
 mod parser;
 #[cfg(unix)]
 mod pty_proxy;
@@ -19,6 +21,8 @@ mod title;
 
 #[cfg(unix)]
 pub use capture::{CaptureConfig, CommandCapture, CommandCaptureSink};
+#[cfg(unix)]
+pub use launch::ShellLaunch;
 #[cfg(unix)]
 pub use pty_proxy::{PtyProxy, Shell, init_script};
 #[cfg(unix)]

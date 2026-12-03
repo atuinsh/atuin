@@ -122,3 +122,25 @@ eval "$(atuin pty-proxy init bash)"
 
 eval "$(atuin init bash)"
 ```
+
+## Terminal shell integration
+
+Some terminals load their shell integration by changing how they start your
+shell. For example, Ghostty and kitty point zsh at a `ZDOTDIR` of their own,
+start bash with `--posix` and an `ENV` script, and add a directory to fish's
+`XDG_DATA_DIRS`. The terminal's own startup scripts undo those changes before
+your config runs, so a shell started from the environment at your `atuin init`
+line would miss the integration. The proxy instead starts bash, zsh and fish
+with the arguments and environment your terminal first gave them. Your config
+then runs inside the proxy just as it would without one.
+
+The proxy starts your shell from its current environment instead when it can't
+read how your shell was started, or when your shell was started with a startup
+file or directory that no longer exists. Nushell is always started this way.
+
+!!! note "macOS"
+
+    macOS doesn't let other programs read the environment of its own shells,
+    `/bin/zsh` and `/bin/bash`, so your terminal's shell integration may not
+    work inside the proxy with those. Shells installed another way, such as
+    with Homebrew, work.
