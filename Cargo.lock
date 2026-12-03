@@ -296,6 +296,7 @@ dependencies = [
  "enumset",
  "eyre",
  "frizbee",
+ "fs-err",
  "futures-util",
  "i18n-embed",
  "indicatif",

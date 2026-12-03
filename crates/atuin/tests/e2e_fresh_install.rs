@@ -336,3 +336,49 @@ fn doctor_runs_on_fresh_install(env: FreshEnv) {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout(&out).starts_with("Atuin Doctor"));
 }
+
+/// `gen-completions --out-dir` creates the directory and writes the completions under the
+/// caller's umask, not Atuin's owner-only one, so they stay readable in a shared directory.
+#[rstest]
+fn gen_completions_out_dir_follows_the_callers_umask(env: FreshEnv) {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    use atuin_common::os::umask::Umask;
+
+    // Not the usual 022, so a hard-coded 0755/0644 can't pass.
+    const CALLER: Umask = Umask::from_bits(0o027);
+
+    let mut command = env.atuin(&["gen-completions", "--shell", "bash", "--out-dir"]);
+    command.arg(env.home().join("share/bash-completion/completions"));
+    // SAFETY: `umask` is async-signal-safe and touches no memory of this process.
+    unsafe {
+        command.pre_exec(|| {
+            CALLER.install_raw();
+            Ok(())
+        });
+    }
+    let out = Process::spawn(command).wait();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let mode = |path| {
+        let mode = std::fs::metadata(env.home().join(path)).unwrap().permissions().mode();
+        (path, format!("{:o}", mode & 0o777))
+    };
+    let modes: Vec<_> = [
+        "share",
+        "share/bash-completion",
+        "share/bash-completion/completions",
+        "share/bash-completion/completions/atuin.bash",
+    ]
+    .map(mode)
+    .into();
+    let expected = [
+        ("share", "750"),
+        ("share/bash-completion", "750"),
+        ("share/bash-completion/completions", "750"),
+        ("share/bash-completion/completions/atuin.bash", "640"),
+    ]
+    .map(|(path, mode)| (path, mode.to_owned()));
+    assert_eq!(modes, expected);
+}
