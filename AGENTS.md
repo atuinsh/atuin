@@ -97,6 +97,10 @@ atuin-server-sqlite    SQLite implementation (sqlx)
 - Feature flags: `client`, `sync`, `daemon`, `check-update`.
 - Use `#[cfg()]` only for code that actually needs conditional compilation; prefer `if cfg!()` otherwise.
 - Use `let _ = ...` rather than `_ = ...` except where an expression, rather than a statement, is needed.
+- Actions lockfile: `.github/workflows/actions.lock` pins the commit of every action that the
+  workflows use. After you change a `uses:` line, run `gh actions-lock --no-narrow` and commit
+  the lockfile with the change. Without `--no-narrow`, the extension rewrites a new ref such as
+  `@v7` to a full version tag. dist generates `release.yml`, so `dist plan` fails on that edit.
 
 ## Writing style (comments, commit messages, prose)
 
