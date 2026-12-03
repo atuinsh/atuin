@@ -358,7 +358,7 @@ message Thread {
   optional string provider = 17;
   // How many stored threads name this one as their parent.
   uint64 child_count = 18;
-  // The ids of the `Label`s its owner gave it. Empty on org threads and through a share.
+  // The ids of the `Label`s its author gave it. Empty for any other reader and through a share.
   repeated UuidV7 label_ids = 22;
   // The username of the user who authored the thread; unset if their account was deleted.
   optional string author_username = 23;
