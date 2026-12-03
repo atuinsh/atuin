@@ -333,6 +333,10 @@ arg-search-keymap-mode = Notify the keymap at the shell's side
 arg-search-human = Use human-readable formatting for time
 arg-cmd-only = Show only the text of the command
 arg-search-delete = Delete anything matching this query. Will not print out the match
+    .long = 
+        Delete anything matching this query. Will not print out the match.
+
+        With --limit or --offset, delete only the entries in that window of the matches. The window counts every history entry, so it requires --include-duplicates. The window leaves out the history entry of this command. Run the same search without --delete to list the entries that it deletes.
 arg-search-delete-it-all = Delete EVERYTHING!
 arg-search-reverse = Reverse the order of results, oldest first
 arg-search-timezone = 
@@ -576,4 +580,7 @@ setup-settings-updated = Settings updated successfully
 setup-no-changes = No settings changed
 search-keymap-invalid-key = invalid key in keymap config: { $key }: { $error }
 search-keymap-invalid-binding = invalid binding for { $key } in keymap config: { $error }
+search-delete-it-all-window = --delete-it-all deletes all of your history, so it can't be combined with { $flag }. To delete only the newest entries, use --delete with --limit and --include-duplicates.
+search-delete-limit-not-positive = --limit must be at least 1 when deleting, but it is { $limit }.
+search-delete-window-needs-duplicates = --delete with { $flag } counts every history entry, including repeated runs of a command, so it requires --include-duplicates. Run the same search with --include-duplicates and without --delete to list the entries that it deletes.
 client-internal-decoy = this command is not meant to be accessed directly

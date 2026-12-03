@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use atuin_client::database::{OptFilters, Sqlite, current_context};
 use atuin_client::history::store::HistoryStore;
-use atuin_client::history::{AuthorPattern, History};
+use atuin_client::history::{AuthorPattern, History, HistoryId};
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::{FilterMode, KeymapMode, RequestedSearchMode, Settings};
 use atuin_client::theme::Theme;
@@ -13,9 +13,9 @@ use atuin_common::encryption::paseto_v4;
 use atuin_common::filter::OrFilter;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
 use atuin_common::userio::log::Held;
-use atuin_common::utils;
+use atuin_common::{userio, utils};
 use clap::Parser;
-use eyre::{Context as _, Result};
+use eyre::{Context as _, Result, bail};
 use tracing::instrument;
 
 use super::history::{JsonStyle, ListMode};
@@ -158,6 +158,33 @@ impl Cmd {
         self.interactive
     }
 
+    /// Refuse a `--limit` or `--offset` window that `--delete` or `--delete-it-all` can't honour.
+    fn check_delete_window(&self) -> Result<()> {
+        if !(self.delete || self.delete_it_all) {
+            return Ok(());
+        }
+        let flag = match (self.limit, self.offset) {
+            (Some(_), _) => "--limit",
+            (None, Some(_)) => "--offset",
+            (None, None) => return Ok(()),
+        };
+        if self.delete_it_all {
+            bail!(fl!("search-delete-it-all-window", flag = flag));
+        }
+        if let Some(limit) = self.limit.filter(|&limit| limit < 1) {
+            bail!(fl!("search-delete-limit-not-positive", limit = limit));
+        }
+        if !self.include_duplicates {
+            bail!(fl!("search-delete-window-needs-duplicates", flag = flag));
+        }
+        Ok(())
+    }
+
+    /// The history entry of the command that the shell is running, from `ATUIN_HISTORY_ID`.
+    fn running_history_id() -> Option<HistoryId> {
+        atuin_common::env::var("ATUIN_HISTORY_ID").ok()?.parse().ok()
+    }
+
     // clippy: please write this instead
     // clippy: now it has too many lines
     // me: I'll do it later OKAY
@@ -171,6 +198,8 @@ impl Cmd {
         theme: &Theme,
         held: &Held,
     ) -> Result<()> {
+        self.check_delete_window()?;
+
         let query = if self.query.is_empty() {
             atuin_common::env::var("ATUIN_QUERY").map_or_else(
                 |_| vec![],
@@ -245,7 +274,9 @@ impl Cmd {
             let shells = OrFilter::from_list(self.shell).unwrap_or_default();
             let tz = self.timezone.unwrap_or_else(|| settings.timezone.clone());
 
-            let mut opt_filter = OptFilters {
+            let deleting = self.delete || self.delete_it_all;
+            let windowed = self.limit.is_some() || self.offset.is_some();
+            let opt_filter = OptFilters {
                 exit: &self.exit,
                 exclude_exit: &self.exclude_exit,
                 only_failed: false,
@@ -256,31 +287,31 @@ impl Cmd {
                 limit: self.limit,
                 offset: self.offset,
                 reverse: self.reverse,
-                include_duplicates: self.include_duplicates,
+                // Deletion removes older runs of a command along with the newest one.
+                // `check_delete_window` makes a window require `--include-duplicates`, so the
+                // search without `--delete` lists the same entries.
+                include_duplicates: self.include_duplicates || deleting,
                 authors: authors.as_slice_filter(),
                 shells: shells.as_slice_filter(),
                 timezone: tz.clone(),
                 dialect: settings.dialect,
+                // The shell hook saved this command before the search ran, and it would take a
+                // place in the window. Without a window, deletion removes this command if it
+                // matches, so that a query that holds a secret leaves no trace in history.
+                exclude_id: if deleting && windowed {
+                    Self::running_history_id()
+                } else {
+                    None
+                },
             };
 
-            let mut entries =
-                run_non_interactive(&settings, opt_filter.clone(), &query, &db).await?;
+            let entries = run_non_interactive(&settings, opt_filter, &query, &db).await?;
             let matched = !entries.is_empty();
 
-            // if we aren't deleting, print it all
-            if self.delete || self.delete_it_all {
-                // To preserve existing behaviour (deleting a command deletes all instances of that
-                // command), we must include duplicates here. However, if a limit is set, that could
-                // cause a different set of commands to be printed vs deleted: to avoid this, we
-                // explicitly require --include-duplicates if --limit is passed.
-                if self.limit.is_some() && !self.include_duplicates {
-                    eprintln!(
-                        "Using \"--limit\" with \"--delete\" causes individual usages of commands to be deleted, so it requires \"--include-duplicates\"."
-                    );
-                    return Ok(());
+            if deleting {
+                for entry in &entries {
+                    userio::log::info!("history-deleting", id = entry.id.to_string());
                 }
-                opt_filter.include_duplicates = true;
-                entries = run_non_interactive(&settings, opt_filter, &query, &db).await?;
 
                 super::history::delete_history_entries(&settings, &history_store, &db, entries)
                     .await?;
