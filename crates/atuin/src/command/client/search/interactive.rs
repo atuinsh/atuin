@@ -197,6 +197,16 @@ pub enum Compactness {
     Full,
 }
 
+impl Compactness {
+    /// Columns the preview wraps a command at, two fewer in `Full` style for its side borders.
+    const fn preview_wrap_width(self, preview_width: u16) -> u16 {
+        match self {
+            Self::Full => preview_width.saturating_sub(2),
+            Self::Compact | Self::Ultracompact => preview_width,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct StyleState {
     compactness: Compactness,
@@ -921,20 +931,29 @@ impl State {
             && settings.preview.strategy == PreviewStrategy::Static
             && tab_index == 0
         {
-            let longest_command =
-                results.iter().max_by(|h1, h2| h1.command.len().cmp(&h2.command.len()));
-            longest_command.map_or(0, |v| {
-                std::cmp::min(
-                    settings.max_preview_height,
-                    v.command
-                        .split('\n')
-                        .map(|line| {
-                            (u16::conv(line.len()) + preview_width - 1 - border_size)
-                                / (preview_width - border_size)
-                        })
-                        .sum(),
-                )
-            }) + border_size * 2
+            let wrap_width = usize::from(compactness.preview_wrap_width(preview_width));
+            // Mirrors the wrapping in `build_preview`, which drops empty lines.
+            let line_rows = |line: &str| {
+                let (rows, width) = line
+                    .escape_non_printable()
+                    .chars()
+                    .map(|ch| ch.width().unwrap_or(0))
+                    .fold((0, 0), |(rows, width), w| {
+                        if width + w > wrap_width {
+                            (rows + 1, w)
+                        } else {
+                            (rows, width + w)
+                        }
+                    });
+                rows + usize::from(width != 0)
+            };
+            let tallest = results
+                .iter()
+                .map(|h| h.command.split('\n').map(line_rows).sum::<usize>())
+                .max()
+                .unwrap_or(0);
+            u16::try_from(tallest).unwrap_or(u16::MAX).min(settings.max_preview_height)
+                + border_size * 2
         } else if settings.show_preview && settings.preview.strategy == PreviewStrategy::Fixed {
             settings.max_preview_height + border_size * 2
         } else if !matches!(compactness, Compactness::Full) || tab_index == 1 {
@@ -1228,14 +1247,10 @@ impl State {
         }
 
         if !matches!(compactness, Compactness::Ultracompact) {
-            let preview_width = match compactness {
-                Compactness::Full => preview_width.saturating_sub(2),
-                _ => preview_width,
-            };
             let preview = self.build_preview(
                 results,
                 compactness,
-                preview_width,
+                compactness.preview_wrap_width(preview_width),
                 preview_chunk.width.into(),
                 theme,
             );
@@ -2657,6 +2672,53 @@ mod tests {
             ),
             expected
         );
+    }
+
+    // Static sizing follows the command that renders tallest, not the longest one.
+    #[rstest]
+    #[case::multiline_beats_long_line(
+        &[
+            "curl https://veryverylongwebsite.com/about/getcount/testingmultipledifferentverylongcontent",
+            "echo 'test'\necho 'test'\necho 'test'\necho 'test'",
+        ],
+        40,
+        4
+    )]
+    // The tab escapes to `^I`, so the command is 23 columns wide and wraps at 22.
+    #[case::tab_escapes_to_two_columns(&["echo 'test'", "echo 'test'\t;echo 'hi'"], 24, 2)]
+    // 78 columns, which fits the preview width but not the 76 left inside the side borders.
+    #[case::full_style_side_borders(
+        &["rsync -avz --delete --exclude=node_modules ./site/ deploy@example.com:/srv/www"],
+        78,
+        2
+    )]
+    fn calc_preview_height_static(
+        #[case] commands: &[&str],
+        #[case] preview_width: u16,
+        #[case] rows: u16,
+    ) {
+        let results: Vec<History> = commands
+            .iter()
+            .map(|command| {
+                History::capture()
+                    .timestamp(Timestamp::UNIX_EPOCH)
+                    .command(*command)
+                    .cwd("/")
+                    .build()
+                    .into()
+            })
+            .collect();
+        let height = State::calc_preview_height(
+            &preview_settings(PreviewStrategy::Static, Some(10)),
+            &results,
+            0,
+            0,
+            Compactness::Full,
+            1,
+            preview_width,
+        );
+        // The border space (`border_size * 2`) is 2.
+        assert_eq!(height, rows + 2);
     }
 
     // A three-column terminal leaves one column after the layout's horizontal margins.
