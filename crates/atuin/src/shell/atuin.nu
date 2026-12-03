@@ -116,12 +116,32 @@ let _atuin_pre_prompt = {||
     hide-env -i ATUIN_HISTORY_ID
 }
 
+# Moves the cursor to column 0 of the prompt's first row after a search.
+#
+# A search that scrolls the screen leaves reedline to start a new prompt at the cursor, which is on
+# the prompt's last row. Rows come from newlines in `PROMPT_COMMAND` and the command line, so a
+# wrapped line or a multi-line indicator errs low: the prompt lands a row down, not over output.
+def _atuin_cursor_to_prompt_start [
+    before_cursor: string # The command line up to the cursor when the search started.
+] {
+    let prompt = match ($env.PROMPT_COMMAND? | describe) {
+        "closure" => (try { do $env.PROMPT_COMMAND | into string } catch { "" }),
+        "string" => $env.PROMPT_COMMAND,
+        _ => "",
+    }
+    let rows = ($prompt + $before_cursor | split row "\n" | length) - 1
+    if $rows > 0 {
+        print -n $"(ansi --escape $'($rows)A')\r"
+    }
+}
+
 def _atuin_search_cmd [...flags: string] {
     if (version).minor >= 106 or (version).major > 0 {
         [
             $ATUIN_KEYBINDING_TOKEN,
             ([
                 `with-env { ATUIN_QUERY: (commandline), ATUIN_SHELL: nu } {`,
+                    'let before_cursor = (commandline | split chars --grapheme-clusters | first (commandline get-cursor) | str join)',
                     ([
                         'let output = (run-external atuin search',
                         ($flags | append [--interactive] | each {|e| $'"($e)"'}),
@@ -134,6 +154,7 @@ def _atuin_search_cmd [...flags: string] {
                     '} else {',
                     'commandline edit $output',
                     '}',
+                    '_atuin_cursor_to_prompt_start $before_cursor',
                 `}`,
             ] | flatten | str join "\n"),
         ]
@@ -142,10 +163,12 @@ def _atuin_search_cmd [...flags: string] {
             $ATUIN_KEYBINDING_TOKEN,
             ([
                 `with-env { ATUIN_QUERY: (commandline) } {`,
+                    'let before_cursor = (commandline | split chars --grapheme-clusters | first (commandline get-cursor) | str join);',
                     'commandline edit',
                     '(run-external atuin search',
                         ($flags | append [--interactive] | each {|e| $'"($e)"'}),
-                    ' e>| str trim)',
+                    ' e>| str trim);',
+                    '_atuin_cursor_to_prompt_start $before_cursor',
                 `}`,
             ] | flatten | str join ' '),
         ]
