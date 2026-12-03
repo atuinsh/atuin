@@ -871,12 +871,14 @@ impl ReprojectProgress {
 
 /// A row capture made, before it knew better, of a Claude Code `api-request-blob` (2.1.300+): a
 /// message of an API request as sent, repeating the conversation. Such a line has no uuid, so its
-/// row has a synthetic id and no parent, which no conversation row of Claude Code's has; title
-/// rows, the other id-less lines, have a role of their own.
+/// row has a synthetic id and no parent; title rows, the other id-less lines, have a role of their
+/// own. It has no `cwd` either, which every line atuin writes into a transcript has, even one
+/// whose row has a synthetic id and no parent (a row continued from another harness).
 fn is_api_request_blob(msg: &Message) -> bool {
     msg.session.harness == HarnessKind::ClaudeCode
         && msg.source_id.as_ref().starts_with(SYNTHETIC)
         && msg.parent_source_id.is_none()
+        && msg.cwd.is_none()
         && matches!(msg.role, Role::User | Role::Assistant | Role::System | Role::Tool)
 }
 
@@ -1148,7 +1150,8 @@ mod tests {
     }
 
     /// A row capture made of a Claude Code `api-request-blob` is not projected; a title row,
-    /// also id-less, still is.
+    /// also id-less, still is, and so is a parentless synthetic-id line atuin wrote, which has a
+    /// `cwd`.
     #[rstest]
     #[tokio::test]
     async fn build_skips_api_request_blob_rows() {
@@ -1174,6 +1177,9 @@ mod tests {
         ] {
             s.push(&m).await.unwrap();
         }
+        let mut written = row("syn-00000000000000c1", None, Role::User);
+        written.cwd = Some("/work".into());
+        s.push(&written).await.unwrap();
 
         let db = AiSessionDatabase::in_memory().await.unwrap();
         s.build(&db).await.unwrap();
@@ -1181,7 +1187,7 @@ mod tests {
         let rows: Vec<_> = db.messages(&handle).try_collect().await.unwrap();
         let mut ids: Vec<_> = rows.iter().map(|m| m.source_id.as_ref().to_owned()).collect();
         ids.sort();
-        assert_eq!(ids, ["syn-00000000000000a1", "u1", "u2"]);
+        assert_eq!(ids, ["syn-00000000000000a1", "syn-00000000000000c1", "u1", "u2"]);
     }
 
     #[rstest]

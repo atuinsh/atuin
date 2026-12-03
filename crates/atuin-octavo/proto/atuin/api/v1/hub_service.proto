@@ -23,7 +23,7 @@ service HubService {
   rpc InsertThreadMessages(InsertThreadMessagesRequest) returns (InsertThreadMessagesResponse);
 
   // Return one page of the threads that match the filter, the calling user's own or those a share
-  // holds, the most recently active first.
+  // holds, the most recently active first; or only the thread the request's `session` names.
   //
   // Pass `next_page_token` back as `page_token`, with the same filter and share and within a day,
   // for the next page; any other token fails with `INVALID_ARGUMENT` (`INVALID_PAGE_TOKEN`). An
@@ -142,10 +142,11 @@ service HubService {
   // organization admin.
   rpc DeleteOrgThread(DeleteOrgThreadRequest) returns (DeleteOrgThreadResponse);
 
-  // Give the calling user's thread with this id exactly the labels of theirs among these. An id of
-  // no label of theirs, such as one deleted since the client read it, is left out.
+  // Give the thread with this id, which the calling user authored, exactly the labels of theirs
+  // among these: their own thread, or one an organization they belong to owns. An id of no label
+  // of theirs, such as one deleted since the client read it, is left out.
   //
-  // Fails with `NOT_FOUND` (`THREAD_NOT_FOUND`) when the user has no such thread, and with
+  // Fails with `NOT_FOUND` (`THREAD_NOT_FOUND`) when the user authored no such thread, and with
   // `INVALID_ARGUMENT` (`INVALID_THREAD_LABELS`) for ids `SetThreadLabelsRequest` doesn't allow.
   rpc SetThreadLabels(SetThreadLabelsRequest) returns (SetThreadLabelsResponse);
 
@@ -315,6 +316,11 @@ message ListThreadsRequest {
     min_len: 1
     not_contains: "\x00"
   }];
+  // Return only the thread the calling user authored as this harness session, whether they own it
+  // or an organization they belong to does, and none when there is no such thread. `filter`,
+  // `page_size` and `page_token` then go unused. Unused itself with `share` or `org_slug`. Fails
+  // with `INVALID_ARGUMENT` (`INVALID_THREAD`) for a session out of `HarnessSession`'s bounds.
+  HarnessSession session = 6;
 }
 
 message ListThreadsResponse {

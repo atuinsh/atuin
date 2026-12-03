@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::harnesstools::note::command_line;
 
-mod script;
+pub(super) mod script;
 
 /// What a tool call touches.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -97,6 +97,7 @@ impl Access {
                 | "run_command"
                 | "execute_bash"
                 | "execute_pwsh"
+                | "powershell"
                 | "terminal"
         ) {
             let command = match ["command", "cmd", "CommandLine"].iter().find_map(|k| input.get(*k))
@@ -157,6 +158,11 @@ impl Access {
                 | "fs_write"
                 | "fs_append"
                 | "str_replace"
+                // Antigravity's other writes, which name their file `TargetFile`.
+                | "write_to_file"
+                | "replace_file_content"
+                | "multi_replace_file_content"
+                | "sed_file"
         );
         if writes {
             access.writes = paths;
@@ -275,6 +281,10 @@ mod tests {
     #[case::antigravity_read("read_file", json!({"Path": "/work/.pgpass"}), reads(&["/work/.pgpass"]))]
     #[case::antigravity_write("write_file", json!({"Path": "/work/.env", "Content": "A=1"}), writes(&["/work/.env"]))]
     #[case::antigravity_edit("edit_file", json!({"Path": "/work/.env", "Target": "A=1", "Replacement": "A=2"}), writes(&["/work/.env"]))]
+    #[case::antigravity_write_to("write_to_file", json!({"TargetFile": "/work/.env", "CodeContent": "A=1"}), writes(&["/work/.env"]))]
+    #[case::antigravity_replace("replace_file_content", json!({"TargetFile": "/work/.env", "TargetContent": "A=1", "ReplacementContent": "A=2"}), writes(&["/work/.env"]))]
+    #[case::antigravity_multi_replace("multi_replace_file_content", json!({"TargetFile": "/work/.env", "ReplacementChunks": []}), writes(&["/work/.env"]))]
+    #[case::antigravity_sed("sed_file", json!({"TargetFile": "/work/.env", "Script": "s/A=1/A=2/"}), writes(&["/work/.env"]))]
     #[case::opencode_read("read", json!({"filePath": "/w/.env"}), reads(&["/w/.env"]))]
     #[case::grep("Grep", json!({"pattern": "x", "path": "/w"}), reads(&["/w"]))]
     #[case::claude_write("Write", json!({"file_path": "/w/.env", "content": "A=1"}), writes(&["/w/.env"]))]

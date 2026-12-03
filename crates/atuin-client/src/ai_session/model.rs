@@ -17,9 +17,18 @@ use typed_builder::TypedBuilder;
 use uuid::{Builder, Uuid};
 
 /// Records name the harness (the variant's name), and a name this build doesn't know reads as
-/// [`Self::Unknown`]. A new variant needs no new record version. It does need a sidecar migration
-/// that rebuilds the projection from the record store, as `0008_reproject_for_antigravity.sql` does.
-/// Rows projected while the harness was unknown are then projected again under its name.
+/// [`Self::Unknown`]. A new variant needs no new record version. It does need a sidecar migration,
+/// because sessions that older builds stored before they knew the harness are still labeled
+/// [`Self::Unknown`]. The migration has to relabel those sessions with the new variant.
+//
+// Don't copy migrations 5 through 8 (`0008_reproject_for_antigravity.sql` and the ones before it)
+// for this. They empty the whole projection, so every user waits for a full rebuild of threads.db
+// just to relabel the few sessions whose harness was `Unknown` (stored as 0). A new harness should
+// instead delete only the rows of `Unknown` sessions (their messages, calls, FTS entries, and
+// `regrouped` rows, then the sessions), and replay only the records of those sessions. That is
+// far faster. A replay never rewrites a row that it already has, so the targeted replay must still
+// reach those records without clearing every series' watermark. A targeted version was written
+// once and held back only because it was too risky right before a release.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "proto", derive(prost::Enumeration))]

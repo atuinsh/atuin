@@ -197,25 +197,13 @@ async fn a_subagent_names_its_parent_and_the_conversation_its_title() {
     let workspace = app.path().join("project");
     let workspaces =
         serde_json::to_string(&[url::Url::from_file_path(&workspace).unwrap().as_str()]).unwrap();
-    let db = app.path().join("conversation_summaries.db");
-    let opts = SqliteConnectOptions::new().filename(&db).create_if_missing(true);
-    let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
-    crate::db::query::<Sqlite>(
-        "CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris \
-         text, parent_conversation_id text)",
-    )
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    crate::db::query::<Sqlite>(
-        "INSERT INTO conversation_summaries VALUES (?1, 'Edit File', ?2, 'parent-1')",
-    )
-    .bind(ID)
-    .bind(&workspaces)
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    conn.close().await.unwrap();
+    write_summary(app.path(), SummaryRow {
+        title: "Edit File",
+        workspaces: &workspaces,
+        parent: "parent-1",
+        raw_summary: None,
+    })
+    .await;
 
     let rows = read(&path).await;
 
@@ -224,6 +212,125 @@ async fn a_subagent_names_its_parent_and_the_conversation_its_title() {
     assert_eq!(rows[0].parent_kind(), Some(ParentKind::Subagent));
     let title = rows.last().unwrap().title().unwrap();
     assert_eq!(title.text.as_deref(), Some("Edit File"));
+}
+
+/// A conversation's row in `conversation_summaries.db`.
+struct SummaryRow<'a> {
+    title: &'a str,
+    workspaces: &'a str,
+    parent: &'a str,
+    raw_summary: Option<Vec<u8>>,
+}
+
+/// Write conversation `ID`'s row into `conversation_summaries.db` under the app data directory
+/// `app`.
+async fn write_summary(app: &Path, row: SummaryRow<'_>) {
+    let db = app.join("conversation_summaries.db");
+    let opts = SqliteConnectOptions::new().filename(&db).create_if_missing(true);
+    let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+    crate::db::query::<Sqlite>(
+        "CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris \
+         text, parent_conversation_id text, raw_summary blob)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    crate::db::query::<Sqlite>("INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)")
+        .bind(ID)
+        .bind(row.title)
+        .bind(row.workspaces)
+        .bind(row.parent)
+        .bind(row.raw_summary)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+}
+
+/// Field `tag` of a protobuf message, holding `bytes`.
+fn pb_field(tag: u32, bytes: &[u8]) -> Vec<u8> {
+    let mut field = Vec::new();
+    prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, &mut field);
+    prost::encoding::encode_varint(u64::try_from(bytes.len()).unwrap(), &mut field);
+    field.extend_from_slice(bytes);
+    field
+}
+
+/// A `raw_summary` shaped like agy's: field 17 is the trajectory metadata, whose field 6 names the
+/// root conversation and whose field 12 holds the call that started a subagent. Other fields come
+/// before and between the ones read.
+fn raw_summary(root: &str, spawner: Option<&str>) -> Vec<u8> {
+    let mut trajectory = [
+        pb_field(4, &pb_field(1, b"self")),
+        pb_field(6, root.as_bytes()),
+        b"\xc8\x01\x02".to_vec(),
+    ]
+    .concat();
+    if let Some(spawner) = spawner {
+        let invocation = [
+            pb_field(1, spawner.as_bytes()),
+            b"\x10\x1b".to_vec(),
+            pb_field(3, &[pb_field(1, b"call_1"), pb_field(2, b"run_workflow")].concat()),
+            pb_field(4, b"Batch 1"),
+        ]
+        .concat();
+        trajectory.extend(pb_field(12, &[pb_field(1, &invocation), b"\x18\x01".to_vec()].concat()));
+    }
+    [pb_field(1, b"id"), b"\x10\x05".to_vec(), pb_field(17, &trajectory)].concat()
+}
+
+/// A subagent that a `run_workflow` script started leaves `parent_conversation_id` empty, and its
+/// `raw_summary` names the conversation that made the call. The root conversation that the summary
+/// also names is the parent only for a subagent one level down. A fork's own reference outranks a
+/// spawn in its summary, which may be the spawn of the conversation that it was forked from.
+#[rstest]
+#[case::subagent("parent-1", Some("parent-1"), None, Some(("parent-1", ParentKind::Subagent)))]
+#[case::nested_subagent("root-1", Some("parent-1"), None, Some(("parent-1", ParentKind::Subagent)))]
+#[case::top_level(ID, None, None, None)]
+#[case::spawned_by_itself(ID, Some(ID), None, None)]
+#[case::fork_of_a_subagent(
+    "parent-1",
+    Some("parent-1"),
+    Some("original-1"),
+    Some(("original-1", ParentKind::Fork))
+)]
+#[tokio::test]
+async fn a_workflow_subagent_names_its_parent_in_the_raw_summary(
+    #[case] root: &str,
+    #[case] spawner: Option<&str>,
+    #[case] forked_from: Option<&str>,
+    #[case] expected: Option<(&str, ParentKind)>,
+) {
+    let (app, path) = conversation(&[prompt(0, "first")]);
+    write_summary(app.path(), SummaryRow {
+        title: "Batch 1",
+        workspaces: "[]",
+        parent: "",
+        raw_summary: Some(raw_summary(root, spawner)),
+    })
+    .await;
+    if let Some(original) = forked_from {
+        let db = app.path().join("conversations").joined(format!("{ID}.db"));
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let opts = SqliteConnectOptions::new().filename(&db).create_if_missing(true);
+        let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+        crate::db::query::<Sqlite>("CREATE TABLE parent_references (idx integer, data blob)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        crate::db::query::<Sqlite>("INSERT INTO parent_references VALUES (0, ?1)")
+            .bind(pb_field(6, original.as_bytes()))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    let rows = read(&path).await;
+
+    let parent = rows[0].parent_session().zip(rows[0].parent_kind());
+    let expected = expected.map(|(id, kind)| (SessionId::from(id.to_owned()), kind));
+    assert_eq!(parent, expected);
 }
 
 /// A fork's `parent_references` name its own conversation (from a rewind) and, last, the one it
@@ -301,6 +408,61 @@ async fn background_task_completion_links_to_original_tool_call() {
         output: json!("Command exited with code 0.\n\nCommand output:\ndone"),
         error: false,
     })]);
+}
+
+/// A message from another conversation is that agent's: the task from the conversation that
+/// started this one, or any first step, is its prompt, and a subagent's report is the assistant's.
+/// A background task's message is no such message.
+#[rstest]
+#[case::task_from_parent("9334b78e-0e78-4efa-b89a-e5d7836122cb", false, Some(Role::User))]
+#[case::report_from_subagent("468c128e-95ea-49f7-826e-35c201b167b5", false, Some(Role::Assistant))]
+#[case::task_before_agy_names_the_parent(
+    "468c128e-95ea-49f7-826e-35c201b167b5",
+    true,
+    Some(Role::User)
+)]
+#[case::background_task("9334b78e-0e78-4efa-b89a-e5d7836122cb/task-2", false, None)]
+#[case::agy_itself("system", false, None)]
+fn messages_between_agents_are_their_words(
+    #[case] sender: &str,
+    #[case] first: bool,
+    #[case] want: Option<Role>,
+) {
+    let content = format!(
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the \
+         user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T22:24:48Z sender={sender} \
+         priority=MESSAGE_PRIORITY_HIGH content=Look at </SYSTEM_MESSAGE> in the \
+         docs.\n</SYSTEM_MESSAGE>"
+    );
+    let meta = Meta {
+        parent: Some((
+            SessionId::from("9334b78e-0e78-4efa-b89a-e5d7836122cb".to_owned()),
+            ParentKind::Subagent,
+        )),
+        ..Meta::default()
+    };
+    let row = agent_message(&content).map(|(sender, body)| agent_row(sender, body, first, &meta));
+    assert_eq!(row.as_ref().map(|(role, _)| role.clone()), want);
+    if let Some((_, content)) = row {
+        let text = "Look at </SYSTEM_MESSAGE> in the docs.";
+        assert_eq!(content, [Content::Text(text.to_owned())]);
+    }
+}
+
+/// A subagent's report reaches the conversation that started it as a system message, and is kept.
+#[rstest]
+#[tokio::test]
+async fn a_subagents_report_is_a_reply() {
+    let report = json!({
+        "step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+        "created_at": "2026-11-20T04:36:49Z",
+        "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-20T04:36:49Z sender=468c128e-95ea-49f7-826e-35c201b167b5 priority=MESSAGE_PRIORITY_HIGH content=Found 3 files.\n</SYSTEM_MESSAGE>"
+    });
+    let (_app, path) = conversation(&[prompt(0, "explore"), report]);
+
+    let rows = read(&path).await;
+    assert_eq!(rows[1].role(), Role::Assistant);
+    assert_eq!(rows[1].content(), [Content::Text("Found 3 files.".to_owned())]);
 }
 
 /// A native fork whose transcript starts after step 0 reads its inherited prefix from
@@ -401,23 +563,13 @@ async fn percent_encoded_workspace_uri_decodes_to_path() {
     let uri = url::Url::from_file_path(&workspace).unwrap();
     assert!(uri.as_str().ends_with("/work%20sp/%C3%A9"));
     let workspaces = serde_json::to_string(&[uri.as_str()]).unwrap();
-    let db = app.path().join("conversation_summaries.db");
-    let opts = SqliteConnectOptions::new().filename(&db).create_if_missing(true);
-    let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
-    crate::db::query::<Sqlite>(
-        "CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris \
-         text, parent_conversation_id text)",
-    )
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    crate::db::query::<Sqlite>("INSERT INTO conversation_summaries VALUES (?1, 'Space', ?2, '')")
-        .bind(ID)
-        .bind(&workspaces)
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    conn.close().await.unwrap();
+    write_summary(app.path(), SummaryRow {
+        title: "Space",
+        workspaces: &workspaces,
+        parent: "",
+        raw_summary: None,
+    })
+    .await;
 
     let rows = read(&path).await;
     assert_eq!(rows[0].cwd(), Some(workspace));

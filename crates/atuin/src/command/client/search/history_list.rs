@@ -174,6 +174,53 @@ impl<'a> HistoryList<'a> {
     }
 }
 
+/// Cell widths of one result row: the selection indicator, then each configured column.
+#[derive(Clone, Copy)]
+pub struct RowLayout<'a> {
+    columns: &'a [UiColumn],
+    width: u16,
+}
+
+impl<'a> RowLayout<'a> {
+    /// Width of the indicator (`" > "`, a numeric shortcut, or blanks) that starts every row.
+    const INDICATOR_WIDTH: u16 = 3;
+
+    pub fn new(columns: &'a [UiColumn], width: u16) -> Self {
+        Self { columns, width }
+    }
+
+    /// Width every expanding column gets once the indicator and the fixed columns are placed.
+    fn expand_width(self) -> u16 {
+        let fixed = self
+            .columns
+            .iter()
+            .filter(|c| !c.expand)
+            .map(|c| c.width.saturating_add(1))
+            .fold(0, u16::saturating_add);
+        self.width.saturating_sub(Self::INDICATOR_WIDTH.saturating_add(fixed))
+    }
+
+    fn column_width(self, column: &UiColumn) -> u16 {
+        if column.expand {
+            self.expand_width()
+        } else {
+            column.width
+        }
+    }
+
+    /// Cells the command text gets before it is ellipsized, or `None` without a command column.
+    ///
+    /// The command runs to the end of the row whether or not its column expands.
+    pub fn command_width(self) -> Option<u16> {
+        let command = self.columns.iter().position(|c| c.column_type == UiColumnType::Command)?;
+        let start = self.columns[..command]
+            .iter()
+            .map(|c| self.column_width(c).saturating_add(1))
+            .fold(Self::INDICATOR_WIDTH, u16::saturating_add);
+        Some(self.width.saturating_sub(start))
+    }
+}
+
 #[allow(clippy::struct_excessive_bools)]
 struct DrawState<'a> {
     buf: &'a mut Buffer,
@@ -201,14 +248,9 @@ static SLICES: &str = " > 1 2 3 4 5 6 7 8 9   ";
 impl DrawState<'_> {
     /// Render a complete row for a history item based on configured columns.
     fn render_row(&mut self, h: &History) {
-        // Always render the indicator first (width 3)
         self.index();
 
-        // Calculate the width for the expanding column
-        // Fixed columns use their configured width + 1 (trailing space)
-        let indicator_width: u16 = 3;
-        let fixed_width: u16 = self.columns.iter().filter(|c| !c.expand).map(|c| c.width + 1).sum();
-        let expand_width = self.list_area.width.saturating_sub(indicator_width + fixed_width);
+        let layout = RowLayout::new(self.columns, self.list_area.width);
 
         let style = self.theme.as_style(Meaning::Base);
         // Render each configured column
@@ -216,11 +258,7 @@ impl DrawState<'_> {
             if idx != 0 {
                 self.draw(" ", Style::from_crossterm(style));
             }
-            let width = if column.expand {
-                expand_width
-            } else {
-                column.width
-            };
+            let width = layout.column_width(column);
             match column.column_type {
                 UiColumnType::Duration => self.duration(h, width),
                 UiColumnType::Time => self.time(h, width),

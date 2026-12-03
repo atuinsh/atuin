@@ -1045,6 +1045,10 @@ mod tests {
     #[case::mere_mention_with_no_value("echo $AWS_SECRET_ACCESS_KEY", true)]
     #[case::login_without_arguments("atuin login", true)]
     #[case::bare_credential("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", true)]
+    #[case::kubectl_secret_literal(
+        "kubectl create secret generic mysecret --from-literal=password=hunter2",
+        true
+    )]
     #[case::ordinary_command("ls -la /tmp", false)]
     #[case::empty("", false)]
     #[case::the_marker_itself("****", false)]
@@ -1549,6 +1553,39 @@ mod tests {
     fn redacted_but_not_kept_out_of_history(#[case] input: &str) {
         assert!(!contains_secret(input), "{input:?} should not drop a command");
         assert!(matches!(redact(input), Cow::Owned(_)), "{input:?} should be redacted");
+    }
+
+    /// Commands that sit close to a credential's shape and hold none. Recognising one would drop it
+    /// from history without a word.
+    #[rstest]
+    #[case::path("export PATH=\"$PATH:~/bin/\"")]
+    #[case::wrapper("export RUSTC_WRAPPER=sccache")]
+    #[case::referenced("echo $ANTHROPIC_API_KEY")]
+    #[case::unset("unset GITHUB_TOKEN")]
+    #[case::url_without_userinfo("psql 'postgres://localhost:5432/atuin_dev'")]
+    #[case::url_without_a_password("psql 'postgres://ellie@localhost:5432/atuin_dev'")]
+    #[case::bearer_referenced(
+        "curl -H \"Authorization: Bearer $FIRECRAWL_API\" http://localhost:4000"
+    )]
+    #[case::bearer_braced(
+        "curl -i -H \"Authorization: Bearer ${GITHUB_TEST}\" https://api.github.com/repos/atuinsh/infra"
+    )]
+    #[case::kubectl_reads_a_secret("kubectl -n hub get secret hub-secret -o yaml")]
+    #[case::kubectl_patches_another_kind(
+        "kubectl patch pvc server-volume-0 -n monitoring -p '{\"spec\":{}}'"
+    )]
+    #[case::kubectl_configmap_literal("kubectl create configmap demo --from-literal=color=blue")]
+    #[case::user_and_group("docker run -u 1000:1000 --rm alpine")]
+    #[case::commit_message("git commit -m 'create secret scanning for the new endpoint'")]
+    #[case::ssh_remote("git clone git@github.com:nixpulvis/oursh.git")]
+    #[case::cargo("cargo run -p atuin -- search -i")]
+    #[case::sk_inside_a_word("pip install flask-restful-swagger-documentation-generator")]
+    #[case::re_inside_a_word("cat store_metadata_5f4dcc3b5aa765d61d8327deb882cf99.json")]
+    #[case::tid_inside_a_word("grep clientid_from_the_environment_or_config_file src")]
+    #[case::fc_inside_a_word("tar xf build-9a8b7fc-d41d8cd98f00b204e9800998ecf8427e.tar.gz")]
+    #[case::slack_shaped_path("ls Templates/Backgrounds/some_really_long_file_name_here.png")]
+    fn ordinary_commands_are_not_recognised(#[case] command: &str) {
+        assert!(!contains_secret(command), "{command:?} should not be recognised");
     }
 
     /// A HashiCorp token lacks a format to recognise, so a command is kept out of history by where

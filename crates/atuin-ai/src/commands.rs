@@ -9,7 +9,7 @@ pub(crate) mod session;
 
 pub use hub::Cmd as HubCmd;
 pub use resume::{Cmd as ResumeCmd, has_anything_to_resume};
-pub use session::{Cmd as ThreadsCmd, Recent, import_all, one_line, recent};
+pub use session::{Cmd as ThreadsCmd, Recent, RecentThreads, import_all, one_line, recent};
 
 #[derive(Subcommand, Debug)]
 pub enum Command {

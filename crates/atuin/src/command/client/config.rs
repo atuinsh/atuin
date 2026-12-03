@@ -16,6 +16,9 @@ use path::TomlPath;
 mod comment;
 use comment::enable_example;
 
+mod unquoted;
+use unquoted::Unquoted;
+
 #[derive(Subcommand, Debug)]
 #[command(infer_subcommands = true)]
 pub enum Cmd {
@@ -186,9 +189,7 @@ impl GetCmd {
                 dump_table(table, prefix, &mut vec![key.to_string()])?;
             }
             Some(item) => {
-                let val = item.to_string();
-                let val = val.trim().trim_matches('"');
-                println!("{prefix}{val}");
+                println!("{prefix}{}", Unquoted(item));
             }
             None => {
                 println!("{prefix}(not set in config file)");
@@ -377,7 +378,7 @@ impl PrintCmd {
                         &mut vec![key.clone()],
                     )?;
                 } else {
-                    println!("{}", current.to_string().trim().trim_matches('"'));
+                    println!("{}", Unquoted(current));
                 }
             } else {
                 println!("key not found");

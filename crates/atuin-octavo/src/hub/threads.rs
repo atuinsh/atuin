@@ -47,8 +47,9 @@ pub enum ThreadLookup {
 }
 
 impl HubLogin {
-    /// Find the user's thread matching `session` among the 5000 most recently active of its
-    /// harness.
+    /// Find the thread the user authored as `session`: one of their own, or one that an
+    /// organization they belong to owns. A hub that takes no `session` has only the user's own
+    /// threads searched, the 5000 most recently active of the harness.
     pub async fn find_thread(
         &self,
         session: &pb::HarnessSession,
@@ -66,7 +67,8 @@ impl HubLogin {
         Ok(ThreadLookup::NotFoundYet(page_token))
     }
 
-    /// Look for the user's thread matching `session` in one page of the threads of its harness,
+    /// Look for the thread the user authored as `session`, as [`Self::find_thread`] does. A hub
+    /// that takes no `session` has one page of the user's own threads of the harness searched,
     /// the most recently active first. An empty `page_token` reads the first page.
     pub async fn find_thread_in_page(
         &self,
@@ -85,6 +87,9 @@ impl HubLogin {
             page_token,
             share: None,
             org_slug: None,
+            // The hub answers with this thread alone, and finds it when an organization owns it.
+            // A hub that takes no `session` answers with a page of the user's own threads.
+            session: Some(session.clone()),
         });
         let page = self
             .caller

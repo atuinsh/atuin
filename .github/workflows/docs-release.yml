@@ -24,11 +24,11 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/docs-setup
-      - uses: ./.github/actions/docs-deploy-stable
+      - uses: $/.github/actions/docs-setup
+      - uses: $/.github/actions/docs-deploy-stable
         with:
           version: ${{ github.ref_name }}
-      - uses: ./.github/actions/docs-root-files
+      - uses: $/.github/actions/docs-root-files
 
   prerelease:
     if: ${{ contains(github.ref_name, '-') }}
@@ -41,8 +41,8 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/docs-setup
-      - uses: ./.github/actions/docs-deploy-prerelease
+      - uses: $/.github/actions/docs-setup
+      - uses: $/.github/actions/docs-deploy-prerelease
         with:
           version: ${{ github.ref_name }}
-      - uses: ./.github/actions/docs-root-files
+      - uses: $/.github/actions/docs-root-files

@@ -197,6 +197,39 @@ pub(super) mod pb {
         pub workspace_uris: Vec<String>,
     }
 
+    /// A `conversation_summaries` row's `raw_summary`, read only for the call that started a
+    /// subagent. The other fields are left undeclared, so a field of an unexpected shape can't
+    /// fail the read.
+    #[derive(Clone, PartialEq, Eq, prost::Message)]
+    pub struct SummarySpawn {
+        /// Its `TrajectoryMetadata`.
+        #[prost(message, optional, tag = "17")]
+        pub trajectory: Option<SpawnTrajectory>,
+    }
+
+    /// The part of a [`TrajectoryMetadata`] that says what started a subagent.
+    #[derive(Clone, PartialEq, Eq, prost::Message)]
+    pub struct SpawnTrajectory {
+        #[prost(message, optional, tag = "12")]
+        pub spawn: Option<Spawn>,
+    }
+
+    /// What started a subagent's conversation.
+    #[derive(Clone, PartialEq, Eq, prost::Message)]
+    pub struct Spawn {
+        #[prost(message, optional, tag = "1")]
+        pub invocation: Option<Invocation>,
+    }
+
+    /// The tool call that started a subagent. Its field 2 is the step index of the call, its
+    /// field 3 the call itself (a [`ToolCall`]), and its field 4 the task's description.
+    #[derive(Clone, PartialEq, Eq, prost::Message)]
+    pub struct Invocation {
+        /// The conversation that made the call.
+        #[prost(string, tag = "1")]
+        pub conversation_id: String,
+    }
+
     #[derive(Clone, PartialEq, Eq, prost::Message)]
     pub struct Workspace {
         #[prost(string, tag = "1")]

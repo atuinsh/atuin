@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use atuin_client::history::{History, HistoryId};
 use atuin_client::theme::{Meaning, Theme};
+use atuin_common::json::{JsonFramer, JsonFraming};
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
 use atuin_common::time::{DurationExt as _, TimestampExt as _};
 use atuin_daemon::{OutputLine, OutputMatch};
@@ -202,11 +203,8 @@ struct JsonRecord<'a> {
     output: &'a str,
 }
 
-/// Renders each match as JSON. With `array`, the run is framed as one JSON document
-/// (`[{…},{…}]`); otherwise each match is emitted as its own newline-delimited object (NDJSON).
-pub(super) struct JsonWriter {
-    pub array: bool,
-}
+/// Renders each match as JSON, laid out as its [`JsonFraming`].
+pub(super) struct JsonWriter(pub JsonFraming);
 
 impl MatchRenderer for JsonWriter {
     async fn write_stream<S: Stream<Item = HistoryMatch> + Send>(
@@ -216,15 +214,8 @@ impl MatchRenderer for JsonWriter {
         stream: S,
     ) -> io::Result<()> {
         let mut stream = pin!(stream);
-        if self.array {
-            write!(out, "[")?;
-        }
-        let mut first = true;
+        let mut framer = JsonFramer::new(&mut *out, self.0)?;
         while let Some(hm) = stream.next().await {
-            if self.array && !first {
-                write!(out, ",")?;
-            }
-            first = false;
             let history = &hm.history;
             // `-C` windowing and truncation live in the human-readable renderers; the machine shape
             // keeps its long-standing single `output` string, rejoining the daemon's lines.
@@ -245,23 +236,10 @@ impl MatchRenderer for JsonWriter {
                 duration_ns: history.duration,
                 output: &output,
             };
-            serde_json::to_writer(&mut *out, &record).map_err(json_io_error)?;
-            if !self.array {
-                writeln!(out)?;
-            }
+            framer.write(&record)?;
         }
-        if self.array {
-            writeln!(out, "]")?;
-        }
-        Ok(())
+        framer.finish()
     }
-}
-
-/// Map a `serde_json` failure back to an [`io::Error`], preserving the underlying I/O error kind so a
-/// broken pipe (`atuin output search … | head`) still ends the stream cleanly rather than erroring.
-/// Serializing a [`JsonRecord`] can only fail on the writer, so a kind is always present in practice.
-fn json_io_error(err: serde_json::Error) -> io::Error {
-    err.io_error_kind().map_or_else(|| io::Error::other(err), io::Error::from)
 }
 
 pub(super) enum Writer {
@@ -541,7 +519,7 @@ mod tests {
         let match_ =
             match_of(hist("cargo build", 1_234, 2), &highlighted("compiling\nerror here", &[]));
         let id = match_.history.id.to_string();
-        let out = render(&Writer::Json(JsonWriter { array: false }), theme, vec![match_]).await;
+        let out = render(&Writer::Json(JsonWriter(JsonFraming::Lines)), theme, vec![match_]).await;
 
         assert!(out.ends_with('\n'), "ndjson rows are newline-terminated: {out:?}");
         let record: serde_json::Value = serde_json::from_str(out.trim_end()).unwrap();
@@ -565,7 +543,8 @@ mod tests {
         let mut manager = ThemeManager::builtin_only();
         let theme = manager.load_theme("default");
         let out =
-            render(&Writer::Json(JsonWriter { array: false }), theme, vec![hm(command, "")]).await;
+            render(&Writer::Json(JsonWriter(JsonFraming::Lines)), theme, vec![hm(command, "")])
+                .await;
         let record: serde_json::Value = serde_json::from_str(out.trim_end()).unwrap();
         assert_eq!(record["command"].as_str(), Some(command));
     }
@@ -576,7 +555,7 @@ mod tests {
         let mut manager = ThemeManager::builtin_only();
         let theme = manager.load_theme("default");
         let rows = vec![hm("first", "out a"), hm("second", "out b")];
-        let out = render(&Writer::Json(JsonWriter { array: true }), theme, rows).await;
+        let out = render(&Writer::Json(JsonWriter(JsonFraming::Array)), theme, rows).await;
 
         assert!(out.starts_with('['), "array output opens with '[': {out:?}");
         assert!(out.ends_with("]\n"), "array output closes with ']': {out:?}");
@@ -592,7 +571,7 @@ mod tests {
         let mut manager = ThemeManager::builtin_only();
         let theme = manager.load_theme("default");
         let rows = vec![hm("first", "out a"), hm("second", "out b")];
-        let out = render(&Writer::Json(JsonWriter { array: false }), theme, rows).await;
+        let out = render(&Writer::Json(JsonWriter(JsonFraming::Lines)), theme, rows).await;
 
         assert!(!out.starts_with('['), "ndjson is not wrapped in an array: {out:?}");
         let lines: Vec<&str> = out.lines().collect();
@@ -604,13 +583,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::array(true, "[]\n")]
-    #[case::ndjson(false, "")]
+    #[case::array(JsonFraming::Array, "[]\n")]
+    #[case::ndjson(JsonFraming::Lines, "")]
     #[tokio::test]
-    async fn empty_result_framing(#[case] array: bool, #[case] expected: &str) {
+    async fn empty_result_framing(#[case] framing: JsonFraming, #[case] expected: &str) {
         let mut manager = ThemeManager::builtin_only();
         let theme = manager.load_theme("default");
-        let out = render(&Writer::Json(JsonWriter { array }), theme, Vec::new()).await;
+        let out = render(&Writer::Json(JsonWriter(framing)), theme, Vec::new()).await;
         assert_eq!(out, expected);
     }
 
@@ -626,7 +605,8 @@ mod tests {
         let mut manager = ThemeManager::builtin_only();
         let theme = manager.load_theme("default");
         let out =
-            render(&Writer::Json(JsonWriter { array: false }), theme, vec![hm("cmd", raw)]).await;
+            render(&Writer::Json(JsonWriter(JsonFraming::Lines)), theme, vec![hm("cmd", raw)])
+                .await;
         let record: serde_json::Value = serde_json::from_str(out.trim_end()).unwrap();
         assert_eq!(record["output"].as_str(), Some(raw));
     }

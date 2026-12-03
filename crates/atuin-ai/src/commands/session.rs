@@ -658,18 +658,29 @@ pub struct Recent {
     pub title: String,
 }
 
+/// The latest threads that `atuin setup` lists.
+pub enum RecentThreads {
+    /// The daemon is rebuilding its threads index.
+    Rebuilding,
+    /// The latest threads, newest first.
+    Found(Vec<Recent>),
+}
+
 /// The `n` most recently active threads, leaving out subagents.
-pub async fn recent(settings: &Settings, n: usize) -> Result<Vec<Recent>> {
+///
+/// Returns [`RecentThreads::Rebuilding`] at once if the daemon is rebuilding its threads index,
+/// because the rebuild can take a while.
+pub async fn recent(settings: &Settings, n: usize) -> Result<RecentThreads> {
     let mut client = AiClient::from_settings(settings).await?;
-    client.wait_for_sessions(|_| {}).await?;
     let filter = SessionFilter {
         roots_only: true,
         ..SessionFilter::default()
     };
+    let Some(sessions) = client.list_sessions_unless_rebuilding(&filter).await? else {
+        return Ok(RecentThreads::Rebuilding);
+    };
     // Newest first, so only as many as are shown.
-    client
-        .list_sessions(&filter)
-        .await?
+    sessions
         .take(n)
         .map(|s| {
             let s = Session::try_from(s?)?;
@@ -681,6 +692,7 @@ pub async fn recent(settings: &Settings, n: usize) -> Result<Vec<Recent>> {
         })
         .try_collect()
         .await
+        .map(RecentThreads::Found)
 }
 
 async fn import(

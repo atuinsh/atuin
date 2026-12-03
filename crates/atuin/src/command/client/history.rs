@@ -13,6 +13,7 @@ use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::FilterMode::{Directory, Global, Session};
 use atuin_client::settings::Settings;
 use atuin_common::encryption::paseto_v4;
+use atuin_common::json::{JsonFramer, JsonFraming};
 use atuin_common::logs::LogConfig;
 use atuin_common::string::{EscapeNonPrintablePosixExt as _, NonNulStr};
 use atuin_common::time::{DateTimeExt, DurationExt, TimeZoneSpec, TimestampExt};
@@ -23,7 +24,7 @@ use atuin_daemon::grpc::history::pb::{
     TailHistoryReply, tail_history_reply::Event as TailEventProto,
 };
 use atuin_domain::record::CmdOrigin;
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 #[cfg(feature = "daemon")]
 use colored::Colorize;
 use eyre::{Context, Result, bail};
@@ -120,6 +121,15 @@ pub enum Cmd {
             long_help = fl!("arg-history-list-format", "long")
         )]
         format: Option<String>,
+
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with_all = ["human", "cmd_only", "format", "print0"],
+            help = fl!("arg-history-style"),
+            long_help = fl!("arg-history-style", "long")
+        )]
+        style: Option<JsonStyle>,
     },
 
     #[command(about = fl!("cmd-history-last"))]
@@ -145,6 +155,15 @@ pub enum Cmd {
             long_help = fl!("arg-history-last-format", "long")
         )]
         format: Option<String>,
+
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with_all = ["human", "cmd_only", "format"],
+            help = fl!("arg-history-style"),
+            long_help = fl!("arg-history-style", "long")
+        )]
+        style: Option<JsonStyle>,
     },
 
     InitStore,
@@ -168,21 +187,40 @@ pub enum Cmd {
     },
 }
 
+/// The JSON layouts `--style` offers.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum JsonStyle {
+    #[value(help = fl!("value-history-style-json"))]
+    Json,
+    #[value(help = fl!("value-history-style-ndjson"))]
+    Ndjson,
+}
+
+impl From<JsonStyle> for JsonFraming {
+    fn from(style: JsonStyle) -> Self {
+        match style {
+            JsonStyle::Json => Self::Array,
+            JsonStyle::Ndjson => Self::Lines,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum ListMode {
     Human,
     CmdOnly,
     Regular,
+    /// Each entry as its serialized [`History`].
+    Json(JsonFraming),
 }
 
 impl ListMode {
-    pub const fn from_flags(human: bool, cmd_only: bool) -> Self {
-        if human {
-            ListMode::Human
-        } else if cmd_only {
-            ListMode::CmdOnly
-        } else {
-            ListMode::Regular
+    pub fn from_flags(human: bool, cmd_only: bool, style: Option<JsonStyle>) -> Self {
+        match style {
+            Some(style) => Self::Json(style.into()),
+            None if human => Self::Human,
+            None if cmd_only => Self::CmdOnly,
+            None => Self::Regular,
         }
     }
 }
@@ -196,26 +234,35 @@ pub fn print_list(
     reverse: bool,
     tz: &TimeZoneSpec,
 ) {
-    let w = std::io::stdout();
-    let mut w = w.lock();
-
-    let fmt_str = match list_mode {
-        ListMode::Human => format.unwrap_or("{time} · {duration}\t{command}").replace("\\t", "\t"),
-        ListMode::Regular => format.unwrap_or("{time}\t{command}\t{duration}").replace("\\t", "\t"),
-        // not used
-        ListMode::CmdOnly => String::new(),
-    };
-
-    let parsed_fmt = match list_mode {
-        ListMode::Human | ListMode::Regular => parse_fmt(&fmt_str),
-        ListMode::CmdOnly => std::iter::once(ParseSegment::Key("command")).collect(),
-    };
-
-    let iterator = if reverse {
+    let mut iterator = if reverse {
         Box::new(h.iter().rev()) as Box<dyn Iterator<Item = &History>>
     } else {
         Box::new(h.iter()) as Box<dyn Iterator<Item = &History>>
     };
+
+    let template = match list_mode {
+        ListMode::Json(framing) => {
+            let written = JsonFramer::new(io::stdout().lock(), framing).and_then(|mut framer| {
+                iterator.try_for_each(|history| framer.write(history))?;
+                framer.finish()
+            });
+            return check_for_write_errors(written);
+        }
+        ListMode::Human => {
+            Some(format.unwrap_or("{time} · {duration}\t{command}").replace("\\t", "\t"))
+        }
+        ListMode::Regular => {
+            Some(format.unwrap_or("{time}\t{command}\t{duration}").replace("\\t", "\t"))
+        }
+        ListMode::CmdOnly => None,
+    };
+
+    let parsed_fmt = template
+        .as_deref()
+        .map_or_else(|| std::iter::once(ParseSegment::Key("command")).collect(), parse_fmt);
+
+    let w = std::io::stdout();
+    let mut w = w.lock();
 
     let entry_terminator = if print0 {
         "\0"
@@ -1155,9 +1202,10 @@ impl Cmd {
                         reverse,
                         timezone,
                         format,
+                        style,
                     } => {
                         let context = current_context(settings).await?;
-                        let mode = ListMode::from_flags(human, cmd_only);
+                        let mode = ListMode::from_flags(human, cmd_only, style);
                         let tz = timezone.unwrap_or_else(|| settings.timezone.clone());
                         Self::handle_list(
                             &db, settings, context, session, cwd, mode, format, false, print0,
@@ -1171,13 +1219,14 @@ impl Cmd {
                         cmd_only,
                         timezone,
                         format,
+                        style,
                     } => {
                         let last = db.last().await?;
                         let last = last.as_slice();
                         let tz = timezone.unwrap_or_else(|| settings.timezone.clone());
                         print_list(
                             last,
-                            ListMode::from_flags(human, cmd_only),
+                            ListMode::from_flags(human, cmd_only, style),
                             match format {
                                 None => Some(settings.history_format.as_str()),
                                 _ => format.as_deref(),

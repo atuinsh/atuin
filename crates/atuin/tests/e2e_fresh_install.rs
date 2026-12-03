@@ -152,6 +152,59 @@ fn history_reads_from_a_read_only_home(env: FreshEnv, #[case] args: &[&str]) {
     assert_eq!(stdout(&out).trim(), "echo read-only");
 }
 
+/// `--style` prints the entries `--cmd-only` does, in the same order, as JSON. `query` goes last
+/// because `search` reads every word after it as part of the query.
+#[rstest]
+#[case::list(&["history", "list"], &[])]
+#[case::last(&["history", "last"], &[])]
+#[case::search(&["search"], &["echo"])]
+fn style_prints_the_same_entries_as_json(
+    env: FreshEnv,
+    #[case] subcommand: &[&str],
+    #[case] query: &[&str],
+    #[values("json", "ndjson")] style: &str,
+) {
+    for command in ["echo first", "echo second"] {
+        env.record(command, SESSION, &env.home().join("tmp"));
+    }
+    let run = |flags: &[&str]| {
+        let mut command = env.atuin(&[subcommand, flags, query].concat());
+        command.env("ATUIN_SESSION", SESSION);
+        common::output(command)
+    };
+
+    let plain = run(&["--cmd-only"]);
+    let json = run(&["--style", style]);
+
+    let entries: Vec<serde_json::Value> = match style {
+        "json" => serde_json::from_str(&json).unwrap(),
+        _ => json.lines().map(|line| serde_json::from_str(line).unwrap()).collect(),
+    };
+    let commands: Vec<&str> =
+        entries.iter().filter_map(|entry| entry["command"].as_str()).collect();
+    assert_eq!(commands, plain.lines().collect::<Vec<_>>(), "{json}");
+}
+
+/// `--style json` prints `[]` when there is nothing to print, so a script can always parse it.
+/// `search` keeps its no-match exit status of 1.
+#[rstest]
+#[case::list(&["history", "list"], &[], 0)]
+#[case::last(&["history", "last"], &[], 0)]
+#[case::search(&["search"], &["echo"], 1)]
+fn style_json_prints_an_empty_array(
+    env: FreshEnv,
+    #[case] subcommand: &[&str],
+    #[case] query: &[&str],
+    #[case] code: i32,
+) {
+    let mut command = env.atuin(&[subcommand, &["--style", "json"], query].concat());
+    command.env("ATUIN_SESSION", SESSION);
+    let out = Process::spawn(command).wait();
+
+    assert_eq!(out.status.code(), Some(code), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "[]\n");
+}
+
 /// An install from before `$ATUIN_HOME` keeps its XDG data and config where they are.
 #[rstest]
 fn existing_xdg_install_is_used_in_place(env: FreshEnv) {
@@ -282,4 +335,50 @@ fn doctor_runs_on_fresh_install(env: FreshEnv) {
     let out = Process::spawn(env.atuin(&["doctor"])).wait();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout(&out).starts_with("Atuin Doctor"));
+}
+
+/// `gen-completions --out-dir` creates the directory and writes the completions under the
+/// caller's umask, not Atuin's owner-only one, so they stay readable in a shared directory.
+#[rstest]
+fn gen_completions_out_dir_follows_the_callers_umask(env: FreshEnv) {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    use atuin_common::os::umask::Umask;
+
+    // Not the usual 022, so a hard-coded 0755/0644 can't pass.
+    const CALLER: Umask = Umask::from_bits(0o027);
+
+    let mut command = env.atuin(&["gen-completions", "--shell", "bash", "--out-dir"]);
+    command.arg(env.home().join("share/bash-completion/completions"));
+    // SAFETY: `umask` is async-signal-safe and touches no memory of this process.
+    unsafe {
+        command.pre_exec(|| {
+            CALLER.install_raw();
+            Ok(())
+        });
+    }
+    let out = Process::spawn(command).wait();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let mode = |path| {
+        let mode = std::fs::metadata(env.home().join(path)).unwrap().permissions().mode();
+        (path, format!("{:o}", mode & 0o777))
+    };
+    let modes: Vec<_> = [
+        "share",
+        "share/bash-completion",
+        "share/bash-completion/completions",
+        "share/bash-completion/completions/atuin.bash",
+    ]
+    .map(mode)
+    .into();
+    let expected = [
+        ("share", "750"),
+        ("share/bash-completion", "750"),
+        ("share/bash-completion/completions", "750"),
+        ("share/bash-completion/completions/atuin.bash", "640"),
+    ]
+    .map(|(path, mode)| (path, mode.to_owned()));
+    assert_eq!(modes, expected);
 }

@@ -595,6 +595,28 @@ mod tests {
         assert!(!format!("{:?}", cli.cmd).contains(SECRET));
     }
 
+    /// `--style` decides the whole output, so a flag that shapes the template output conflicts.
+    #[rstest]
+    #[case::list_human(&["history", "list", "--style", "json", "--human"])]
+    #[case::list_cmd_only(&["history", "list", "--style", "json", "--cmd-only"])]
+    #[case::list_format(&["history", "list", "--style", "json", "--format", "{command}"])]
+    #[case::list_print0(&["history", "list", "--style", "ndjson", "--print0"])]
+    #[case::last_human(&["history", "last", "--style", "json", "--human"])]
+    #[case::last_cmd_only(&["history", "last", "--style", "json", "--cmd-only"])]
+    #[case::last_format(&["history", "last", "--style", "json", "--format", "{command}"])]
+    #[case::search_interactive(&["search", "--style", "json", "--interactive"])]
+    #[case::search_human(&["search", "--style", "json", "--human"])]
+    #[case::search_cmd_only(&["search", "--style", "json", "--cmd-only"])]
+    #[case::search_format(&["search", "--style", "json", "--format", "{command}"])]
+    #[case::search_print0(&["search", "--style", "ndjson", "--print0"])]
+    #[case::search_delete(&["search", "--style", "json", "--delete", "ls"])]
+    #[case::search_delete_it_all(&["search", "--style", "json", "--delete-it-all"])]
+    fn style_conflicts_with_template_flags(#[case] args: &[&str]) {
+        let err = Cli::try_parse_from(std::iter::once("atuin").chain(args.iter().copied()))
+            .expect_err("the flags conflict");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
     /// `atuin resume`, `atuin threads resume` and (as it was) `atuin ai resume` take the same.
     #[cfg(feature = "ai")]
     #[rstest]

@@ -144,7 +144,7 @@ dependencies = [
  "objc2-foundation",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -263,7 +263,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "atuin"
-version = "18.25.1"
+version = "18.26.0"
 dependencies = [
  "ansi-to-tui",
  "async-stream",
@@ -297,6 +297,7 @@ dependencies = [
  "enumset",
  "eyre",
  "frizbee",
+ "fs-err",
  "futures-util",
  "i18n-embed",
  "indicatif",
@@ -353,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-ai"
-version = "18.25.1"
+version = "18.26.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -401,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-client"
-version = "18.25.1"
+version = "18.26.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -419,6 +420,7 @@ dependencies = [
  "eyre",
  "fs-err",
  "futures",
+ "http",
  "humantime",
  "i18n-embed",
  "indicatif",
@@ -475,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-common"
-version = "18.25.1"
+version = "18.26.0"
 dependencies = [
  "arboard",
  "async-stream",
@@ -560,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-daemon"
-version = "18.25.1"
+version = "18.26.0"
 dependencies = [
  "async-stream",
  "atuin-client",
@@ -627,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-desktop-capture"
-version = "18.25.1"
+version = "18.26.0"
 dependencies = [
  "atuin-common",
  "blake3",
@@ -653,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-domain"
-version = "18.25.1"
+version = "18.26.0"
 dependencies = [
  "async-trait",
  "atuin-common",
@@ -688,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-dotfiles"
-version = "18.25.1"
+version = "18.26.0"
 dependencies = [
  "atuin-client",
  "atuin-common",
@@ -706,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-history"
-version = "18.25.1"
+version = "18.26.0"
 dependencies = [
  "atuin-client",
  "crossterm",
@@ -719,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-kv"
-version = "18.25.1"
+version = "18.26.0"
 dependencies = [
  "atuin-client",
  "atuin-common",
@@ -740,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-octavo"
-version = "18.25.1"
+version = "18.26.0"
 dependencies = [
  "atuin-client",
  "atuin-common",
@@ -772,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-pty-proxy"
-version = "18.25.1"
+version = "18.26.0"
 dependencies = [
  "atuin-client",
  "atuin-common",
@@ -797,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-scripts"
-version = "18.25.1"
+version = "18.26.0"
 dependencies = [
  "atuin-client",
  "atuin-common",
@@ -825,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-server"
-version = "18.25.1"
+version = "18.26.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1115,9 +1117,9 @@ dependencies = [
 
 [[package]]
 name = "blake3"
-version = "1.8.7"
+version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
 dependencies = [
  "arrayvec",
  "cc",
@@ -1458,7 +1460,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1559,9 +1561,12 @@ dependencies = [
 
 [[package]]
 name = "constant_time_eq"
-version = "0.4.2"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "convert_case"
@@ -2255,7 +2260,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4498,7 +4503,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5662,7 +5667,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6614,7 +6619,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7899,7 +7904,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8411,9 +8416,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "6.3.0"
+version = "6.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b4aae740b23927ceabed962431abab2cdefb9f7f885e5bbab062da09bf580e4"
+checksum = "1e0ea2f1a9da0558d47969ca08a4bb5397aa0a2d1e700e599c72f2064b2c0abe"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -8439,9 +8444,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "6.3.0"
+version = "6.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37c9dd4beaf145c16fcb2902862f50da86e54aed13dd368ddf64a1d17e6b8529"
+checksum = "f6101224e3a5ff01f23f19510837e30aae926060869781b79f7b230203420c26"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8451,9 +8456,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_utils"
-version = "6.1.0"
+version = "6.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af55e52da295311b368c45bcae221f020e28e97a2420360170ce389218e76ec7"
+checksum = "7b180774785a9d3ae6695dbf0d0baac91eb4facef62f7be0007d3e3965d86fc6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8464,9 +8469,9 @@ dependencies = [
 
 [[package]]
 name = "zcheapstr"
-version = "1.2.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "939f186d9ecebe044315a5cb6d6f78568bbc21152adc954d5a0c2f58bdbc9920"
+checksum = "2da34e7164b75d803c3197b86e6cf61b874106fbd472c5082575a8bc5fbd0907"
 dependencies = [
  "serde",
 ]
@@ -8574,9 +8579,9 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zruntime"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce6a55d4f521760475a30f7b96779508fe8c40dc834478709454dd1d5f0ebc72"
+checksum = "ac67096b97c00742108c4674db6bb6178adb78c4b66a506b0e4a7a9593aa5d9e"
 dependencies = [
  "futures-core",
  "futures-io",

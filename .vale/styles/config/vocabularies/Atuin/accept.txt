@@ -48,6 +48,7 @@ dotdir
 Dynatrace
 Entra
 enum
+Firecrawl
 fullscreen
 fulltext
 fzf

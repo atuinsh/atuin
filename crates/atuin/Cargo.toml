@@ -109,14 +109,14 @@ vendored-tls = ["atuin-client?/vendored-tls"]
 # axoasset's rustls/aws-lc-rs reqwest backend, which is only avoided by the
 # [patch.crates-io] axoasset fork when building from this repo.
 self-update = ["dep:axoupdater"]
-# Embeds atuin's agent plugin (integrations/ai-harness), which `atuin setup
-# --hub` installs in the agents that have its hooks. It needs octavo, as only
-# turning Atuin Hub on installs it. Not a default feature: the build runs pnpm,
-# which needs Node, the network and this repo's integrations/ directory, and
-# `cargo install` and distro builds lack those (dist enables it in
-# dist-workspace.toml). Set ATUIN_AI_HARNESS_DIST to a prebuilt `dist` of the
-# plugin to embed that instead, without running pnpm.
-ai-harness = ["octavo"]
+# Embeds atuin's agent mod (integrations/ai-harness), which `atuin setup`
+# installs in the agents that have its hooks, unless `--no-mods` or the
+# screen's advanced settings turn it off. Not a default feature: the build
+# runs pnpm, which needs Node, the network and this repo's integrations/
+# directory, and `cargo install` and distro builds lack those (dist enables it
+# in dist-workspace.toml). Set ATUIN_AI_HARNESS_DIST to a prebuilt `dist` of
+# the mod to embed that instead, without running pnpm.
+ai-harness = ["ai"]
 profiling-traced = [
     "dep:tracing-opentelemetry",
     "dep:opentelemetry",
@@ -129,7 +129,7 @@ atuin-ai = { workspace = true, optional = true }
 # TODO(taylordotfish): in Rust 1.99 we can change this to `workspace = true`
 # Keep inline tables on one line: i18n-embed-fl's `fl!` parses this manifest
 # with a TOML 1.0 parser (find-crate -> toml 0.5).
-atuin-client = { path = "../atuin-client", version = "18.25.1", optional = true, default-features = false }
+atuin-client = { path = "../atuin-client", version = "18.26.0", optional = true, default-features = false }
 atuin-common = { workspace = true, features = ["cli-reference", "clipboard", "db", "os", "unicode"] }
 atuin-daemon = { workspace = true, optional = true }
 atuin-desktop-capture = { workspace = true, optional = true, features = ["link"] }
@@ -159,6 +159,7 @@ enum_dispatch = { workspace = true }
 enumset = { workspace = true }
 eyre = { workspace = true }
 frizbee = { workspace = true }
+fs-err = { workspace = true }
 futures-util = { workspace = true }
 i18n-embed = { workspace = true }
 indicatif = { workspace = true }

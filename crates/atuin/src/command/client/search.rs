@@ -18,7 +18,7 @@ use clap::Parser;
 use eyre::{Context as _, Result};
 use tracing::instrument;
 
-use super::history::ListMode;
+use super::history::{JsonStyle, ListMode};
 
 mod engines;
 mod history_list;
@@ -124,6 +124,17 @@ pub struct Cmd {
         long_help = fl!("arg-search-format", "long")
     )]
     format: Option<String>,
+
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = [
+            "interactive", "human", "cmd_only", "format", "print0", "delete", "delete_it_all"
+        ],
+        help = fl!("arg-history-style"),
+        long_help = fl!("arg-history-style", "long")
+    )]
+    style: Option<JsonStyle>,
 
     #[arg(long, help = fl!("arg-search-inline-height"))]
     inline_height: Option<u16>,
@@ -266,10 +277,7 @@ impl Cmd {
 
             let mut entries =
                 run_non_interactive(&settings, opt_filter.clone(), &query, &db).await?;
-
-            if entries.is_empty() {
-                std::process::exit(1)
-            }
+            let matched = !entries.is_empty();
 
             // if we aren't deleting, print it all
             if self.delete || self.delete_it_all {
@@ -292,12 +300,17 @@ impl Cmd {
 
                 super::history::print_list(
                     &entries,
-                    ListMode::from_flags(self.human, self.cmd_only),
+                    ListMode::from_flags(self.human, self.cmd_only, self.style),
                     Some(format),
                     self.print0,
                     true,
                     &tz,
                 );
+            }
+
+            // Print before exiting so that `--style json` still writes `[]` when nothing matches.
+            if !matched {
+                std::process::exit(1)
             }
         }
         Ok(())
