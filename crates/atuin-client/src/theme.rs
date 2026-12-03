@@ -282,7 +282,7 @@ static DEFAULT_THEME: LazyLock<Theme> = LazyLock::new(|| {
             (Meaning::AlertError, StyleFactory::from_fg_color(Color::DarkRed)),
             (Meaning::AlertWarn, StyleFactory::from_fg_color(Color::DarkYellow)),
             (Meaning::AlertInfo, StyleFactory::from_fg_color(Color::DarkGreen)),
-            (Meaning::Annotation, StyleFactory::from_fg_color(Color::DarkGrey)),
+            (Meaning::Annotation, StyleFactory::known_fg_string("steelblue")),
             (Meaning::Guidance, StyleFactory::from_fg_color(Color::DarkBlue)),
             (
                 Meaning::Important,
@@ -323,7 +323,7 @@ static BUILTIN_THEMES: LazyLock<HashMap<&'static str, Theme>> = LazyLock::new(||
                 (Meaning::AlertError, StyleFactory::known_fg_string("saddlebrown")),
                 (Meaning::AlertWarn, StyleFactory::known_fg_string("darkorange")),
                 (Meaning::AlertInfo, StyleFactory::known_fg_string("gold")),
-                (Meaning::Annotation, StyleFactory::from_fg_color(Color::DarkGrey)),
+                (Meaning::Annotation, StyleFactory::known_fg_string("steelblue")),
                 (Meaning::Guidance, StyleFactory::known_fg_string("brown")),
             ]),
         ),
