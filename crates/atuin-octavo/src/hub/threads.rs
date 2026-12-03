@@ -113,7 +113,8 @@ impl HubLogin {
     /// Get a link that opens `thread` to anyone holding it, creating a link-only share if no
     /// share of it has one.
     pub async fn thread_link(&self, thread: &pb::UuidV7) -> Result<ShareLink, HubCallError> {
-        if let Some(link) = self.thread_shares(thread).await?.iter().find_map(ShareLink::of) {
+        let shares = self.thread_shares(thread, SharesOf::WholeThread).await?;
+        if let Some(link) = shares.iter().find_map(ShareLink::of) {
             return Ok(link);
         }
 
@@ -138,10 +139,18 @@ impl HubLogin {
         created.share.as_ref().and_then(ShareLink::of).ok_or(HubCallError::Incomplete("share link"))
     }
 
-    /// Delete every share of `thread`, so that no link and no organization opens it.
+    /// Delete every share of `thread`, whole or an excerpt, so that no link and no organization
+    /// opens any of it.
     pub async fn delete_thread_shares(&self, thread: &pb::Thread) -> Result<(), HubCallError> {
         let id = thread.id.clone().ok_or(HubCallError::Incomplete("thread id"))?;
-        for share in self.thread_shares(&id).await? {
+        // A hub older than `thread_id` ignores it, and lists the caller's own shares rather than
+        // those of the thread's owner, which may be an organization; by target it lists the
+        // owner's whole-thread shares on every hub.
+        let whole = self.thread_shares(&id, SharesOf::WholeThread).await?;
+        let mut shares = self.thread_shares(&id, SharesOf::AnyPart).await?;
+        shares.retain(|share| !whole.iter().any(|other| other.id == share.id));
+        shares.extend(whole);
+        for share in shares {
             let id = share.id.ok_or(HubCallError::Incomplete("share id"))?;
             let request = self.caller.request(pb::DeleteShareRequest { id: Some(id) });
             match self.caller.service.clone().delete_share(request).await {
@@ -154,14 +163,22 @@ impl HubLogin {
         Ok(())
     }
 
-    /// List every share of `thread`, newest first.
-    async fn thread_shares(&self, thread: &pb::UuidV7) -> Result<Vec<pb::Share>, HubCallError> {
-        let target = pb::ShareTarget::of_thread(thread);
+    /// List the shares of `thread` that `of` names, newest first.
+    async fn thread_shares(
+        &self,
+        thread: &pb::UuidV7,
+        of: SharesOf,
+    ) -> Result<Vec<pb::Share>, HubCallError> {
+        let (target, thread_id) = match of {
+            SharesOf::WholeThread => (Some(pb::ShareTarget::of_thread(thread)), None),
+            SharesOf::AnyPart => (None, Some(thread.clone())),
+        };
         let mut shares = Vec::new();
         let mut page_token = String::new();
         loop {
             let request = self.caller.request(pb::ListSharesRequest {
-                target: Some(target.clone()),
+                target: target.clone(),
+                thread_id: thread_id.clone(),
                 page_size: 0,
                 page_token,
             });
@@ -173,7 +190,8 @@ impl HubLogin {
                 .await
                 .map_err(HubCallError::from)?
                 .into_inner();
-            shares.extend(page.shares);
+            // A hub older than `thread_id` ignores it and lists every share of the owner's.
+            shares.extend(page.shares.into_iter().filter(|share| share.is_of(thread)));
             if page.next_page_token.is_empty() {
                 return Ok(shares);
             }
@@ -267,6 +285,15 @@ impl HubLogin {
     }
 }
 
+/// Which of a thread's shares [`HubLogin::thread_shares`] lists.
+#[derive(Clone, Copy)]
+enum SharesOf {
+    /// Those of the whole thread.
+    WholeThread,
+    /// Those of the whole thread and of excerpts of it.
+    AnyPart,
+}
+
 impl pb::ShareTarget {
     fn of_thread(thread: &pb::UuidV7) -> Self {
         Self {
@@ -274,6 +301,18 @@ impl pb::ShareTarget {
                 id: Some(thread.clone()),
             })),
         }
+    }
+}
+
+impl pb::Share {
+    /// Whether this share is of `thread`, whole or in part.
+    fn is_of(&self, thread: &pb::UuidV7) -> bool {
+        let shared = match self.target.as_ref().and_then(|target| target.target.as_ref()) {
+            Some(pb::share_target::Target::Thread(shared)) => shared.id.as_ref(),
+            Some(pb::share_target::Target::Excerpt(excerpt)) => excerpt.thread_id.as_ref(),
+            None => None,
+        };
+        shared == Some(thread)
     }
 }
 

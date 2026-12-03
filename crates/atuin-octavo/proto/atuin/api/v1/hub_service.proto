@@ -80,9 +80,10 @@ service HubService {
   // Return one page of the messages of a thread, the calling user's own or one a share holds, in
   // transcript order: by timestamp, then by id.
   //
-  // A page may hold fewer than `page_size` messages when their content is large. Pages as
-  // `ListThreads` does, with the same thread. Fails with `NOT_FOUND` (`THREAD_NOT_FOUND`) when the
-  // user, or the share, has no such thread. Takes a call without a token when it names a share.
+  // A page may hold fewer than `page_size` messages when their content is large. Through an
+  // excerpt, holds only the messages its spans hold. Pages as `ListThreads` does, with the same
+  // thread. Fails with `NOT_FOUND` (`THREAD_NOT_FOUND`) when the user, or the share, has no such
+  // thread. Takes a call without a token when it names a share.
   rpc ListThreadMessages(ListThreadMessagesRequest) returns (ListThreadMessagesResponse);
 
   // Stream a thread, the calling user's own or one a share holds: what is stored of it, then each
@@ -97,11 +98,11 @@ service HubService {
   // without a message. Fails with `NOT_FOUND` (`THREAD_NOT_FOUND`) when the user, or the share,
   // has no such thread, or once the thread is deleted. Of the user's own thread, fails with
   // `FAILED_PRECONDITION` (`OCTAVO_NOT_ENABLED`) within a heartbeat of the user losing Octavo.
-  // Through a share, sends a `child` only for a thread the share holds, and fails with `NOT_FOUND`
-  // (`SHARE_NOT_FOUND`) once the share no longer opens: within a heartbeat of its owner losing
-  // Octavo, or of the caller or its owner leaving the organization it opens through, and at once
-  // when it is deleted or its audience changes so it no longer opens to the caller. Takes a call
-  // without a token when it names a share.
+  // Through a share, sends a `child` or a message only for a thread or message the share holds,
+  // and fails with `NOT_FOUND` (`SHARE_NOT_FOUND`) once the share no longer opens: within a
+  // heartbeat of its owner losing Octavo, or of the caller or its owner leaving the organization it
+  // opens through, and at once when it is deleted or its audience changes so it no longer opens to
+  // the caller. Takes a call without a token when it names a share.
   rpc WatchThread(WatchThreadRequest) returns (stream WatchThreadResponse);
 
   // Stream the calling user's threads that match the filter: the most recently active of them, then
@@ -180,8 +181,11 @@ service HubService {
   //
   // Fails with `ALREADY_EXISTS` (`SHARE_ALREADY_EXISTS`) when a share has this id, so a client can
   // repeat a creation it did not hear back from, with `NOT_FOUND` (`SHARE_TARGET_NOT_FOUND`) when
-  // the user owns nothing the target names, and with `NOT_FOUND` (`SHARE_ORG_NOT_FOUND`) when the
-  // user belongs to no organization with one of the audience's slugs.
+  // the user owns nothing the target names, or the thread holds no message an excerpt's span
+  // names, with `INVALID_ARGUMENT` (`SHARE_SPANS_OUT_OF_ORDER`) when an excerpt's spans, placed by
+  // their messages, are out of transcript order or overlap, and with `NOT_FOUND`
+  // (`SHARE_ORG_NOT_FOUND`) when the user belongs to no organization with one of the audience's
+  // slugs.
   rpc CreateShare(CreateShareRequest) returns (CreateShareResponse);
 
   // The share the request names, if the caller may open it: with its link token, as a signed-in
@@ -518,7 +522,7 @@ message GetThreadRequest {
   // A share to read through instead of the calling user's own threads, failing with `NOT_FOUND`
   // (`SHARE_NOT_FOUND`) unless the caller may open it, as `GetShare` does. Through a share, a
   // thread's parent is unset unless the share holds it, and `child_count` counts only the threads
-  // it holds.
+  // it holds. Through an excerpt, its thread is as `ThreadExcerpt` says.
   ShareRef share = 2;
   // Require the thread to be owned by this organization. Fails with `NOT_FOUND` when the thread is
   // not owned by it or the caller does not belong to it.
@@ -769,11 +773,25 @@ message GetShareResponse {
 }
 
 message ListSharesRequest {
+  option (buf.validate.message).cel = {
+    id: "list_shares_request.target_or_thread_id"
+    message: "filters by a target or a thread, not both"
+    expression: "!has(this.target) || !has(this.thread_id)"
+  };
+  option (buf.validate.message).cel = {
+    id: "list_shares_request.target_not_excerpt"
+    message: "target can't be an excerpt; list a thread's excerpts by thread_id"
+    expression: "!has(this.target.excerpt)"
+  };
+
   reserved 1;
   reserved "thread";
 
-  // Only the shares of this target; unset lists every share.
+  // Only the shares of exactly this target: of a thread, only those of the whole thread. Never an
+  // excerpt; list a thread's excerpts by `thread_id`. Unset lists every share.
   ShareTarget target = 4;
+  // Only the shares of this thread, whole or in part, as `Thread.id` gives it.
+  UuidV7 thread_id = 5;
   // The most shares to return in one page. At most 200; larger values are rejected. 0 means 50.
   uint32 page_size = 2 [(buf.validate.field).uint32.lte = 200];
   // Opaque. Copy the `next_page_token` of the previous page, or leave empty for the first page.
