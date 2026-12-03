@@ -1431,7 +1431,8 @@ impl State {
             show_numeric_shortcuts,
             syntax_highlight,
             columns,
-        );
+        )
+        .ultracompact(matches!(style.compactness, Compactness::Ultracompact));
 
         match style.compactness {
             Compactness::Full => {
