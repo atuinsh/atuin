@@ -36,7 +36,7 @@ pub trait FtsQueryExt {
 
 impl FtsQueryExt for Query<'_, Sqlite, <Sqlite as Database>::Arguments> {
     fn bind_highlight(self, highlighter: TextHighlighter) -> Self {
-        // sqlite has no native `char` type; bind the markers as one-char strings.
+        // SQLite doesn't provide a native `char` type; bind the markers as one-char strings.
         let [open, close] = highlighter.markers();
         self.bind(open.to_string()).bind(close.to_string())
     }
@@ -78,6 +78,7 @@ impl<O> FtsQueryExt for QueryScalar<'_, Sqlite, O, <Sqlite as Database>::Argumen
 /// several words is a phrase, which matches only where they appear together and in that order:
 /// `["T", "K L"]` is translated to `"T" AND "K L"`, effectively.
 ///
+/// A NUL byte separates terms, because FTS5 reads a `MATCH` expression only up to its first NUL.
 /// Returns `None` when no term has anything to search.
 #[must_use]
 pub fn match_expression<I>(terms: I) -> Option<String>
@@ -85,31 +86,53 @@ where
     I: IntoIterator,
     I::Item: AsRef<str>,
 {
-    terms
-        .into_iter()
-        .filter_map(|term| {
-            let term = term.as_ref().trim();
-            (!term.is_empty()).then(|| format!("\"{}\"", term.replace('"', "\"\"")))
-        })
-        .reduce(|expr, term| format!("{expr} {term}"))
+    join_quoted(terms, " ", "")
 }
 
 /// A looser [`match_expression`]: any term may match, and each as a prefix (`"deploy"*` also
 /// matches `deployment`; in a phrase, its last word is the prefix). For a fallback when no single
 /// row contains every term.
+///
+/// A NUL byte separates terms, as in [`match_expression`].
 #[must_use]
 pub fn match_any_expression<I>(terms: I) -> Option<String>
 where
     I: IntoIterator,
     I::Item: AsRef<str>,
 {
-    terms
-        .into_iter()
-        .filter_map(|term| {
-            let term = term.as_ref().trim();
-            (!term.is_empty()).then(|| format!("\"{}\"*", term.replace('"', "\"\"")))
-        })
-        .reduce(|expr, term| format!("{expr} OR {term}"))
+    join_quoted(terms, " OR ", "*")
+}
+
+/// Quotes each NUL-separated, non-blank part of `terms` and joins the parts with `separator`,
+/// appending `suffix` to each part. Returns `None` when no part is left.
+fn join_quoted<I>(terms: I, separator: &str, suffix: &str) -> Option<String>
+where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+{
+    let mut out = String::new();
+    for term in terms {
+        for part in term.as_ref().split('\0').map(str::trim).filter(|part| !part.is_empty()) {
+            if !out.is_empty() {
+                out.push_str(separator);
+            }
+            push_quoted(&mut out, part);
+            out.push_str(suffix);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Appends `term` to `out` as a quoted FTS5 string, doubling any embedded `"`.
+fn push_quoted(out: &mut String, term: &str) {
+    out.push('"');
+    for (index, part) in term.split('"').enumerate() {
+        if index > 0 {
+            out.push_str("\"\"");
+        }
+        out.push_str(part);
+    }
+    out.push('"');
 }
 
 /// [`match_expression`] over the words of `input`, for search as you type: the last word also
@@ -117,18 +140,17 @@ where
 /// marks the word as finished. A word of several tokens (`foo-ba`) is a phrase whose last token is
 /// the prefix.
 ///
-/// No `prefix=` index is needed: FTS5 answers a prefix query by merging the doclists of every
-/// indexed term starting with it, which is slower but costs no disk.
+/// A `prefix=` index isn't needed: FTS5 answers a prefix query by merging the doclists of every
+/// indexed term starting with it, which is slower but doesn't use extra disk space.
 ///
-/// Returns `None` when the input has no searchable words.
+/// Returns `None` when the input doesn't contain any searchable words.
 #[must_use]
 pub fn prefix_match_expression(input: &str) -> Option<String> {
-    let expr = match_expression(input.split_whitespace())?;
-    if input.ends_with(char::is_whitespace) {
-        Some(expr)
-    } else {
-        Some(format!("{expr}*"))
+    let mut expr = match_expression(input.split_whitespace())?;
+    if !input.ends_with(char::is_whitespace) {
+        expr.push('*');
     }
+    Some(expr)
 }
 
 #[cfg(test)]
@@ -137,6 +159,7 @@ mod tests {
     use std::ops::Range;
 
     use pretty_assertions::assert_eq;
+    use proptest::prelude::*;
     use rstest::rstest;
     use sqlx::Row;
 
@@ -147,6 +170,8 @@ mod tests {
     #[case::many(&["key", "perms"], Some(r#""key"* OR "perms"*"#))]
     #[case::phrase(&["key perms", "x"], Some(r#""key perms"* OR "x"*"#))]
     #[case::quote(&[r#"a"b"#], Some(r#""a""b"*"#))]
+    #[case::embedded_nul(&["foo\0bar"], Some(r#""foo"* OR "bar"*"#))]
+    #[case::only_nul(&["\0"], None)]
     #[case::blank(&["   "], None)]
     fn any_expression_ors_prefix_terms(#[case] terms: &[&str], #[case] want: Option<&str>) {
         assert_eq!(match_any_expression(terms).as_deref(), want);
@@ -189,7 +214,8 @@ mod tests {
     #[case::multibyte_match("the café", "café", vec![7..12], vec!["café"])]
     // FTS5 folds case, but highlight() wraps the original-case bytes, so both hits keep their case.
     #[case::two_matches_case_preserved("Error and error", "error", vec![3..8, 19..24], vec!["Error", "error"])]
-    // A stray default marker in the source is stripped on insert, so it produces no phantom span.
+    // A stray default marker in the source is stripped on insert, so it doesn't produce a phantom
+    // span.
     #[case::stray_source_marker("a\u{E000}b error", "error", vec![6..11], vec!["error"])]
     #[tokio::test]
     async fn highlight_round_trips_through_fts5(
@@ -230,7 +256,8 @@ mod tests {
             .await
             .unwrap();
 
-        // Match the title column but highlight the body column: highlight() inserts no markers.
+        // Match the title column but highlight the body column: highlight() doesn't insert any
+        // markers.
         let row = crate::db::query::<Sqlite>(
             "select highlight(docs, 1, ?, ?) as body from docs where docs match ?",
         )
@@ -245,6 +272,21 @@ mod tests {
         assert!(matches!(h.sanitize(&marked), Cow::Borrowed(_)));
     }
 
+    proptest! {
+        #[rstest]
+        fn expressions_never_contain_nul(terms in proptest::collection::vec(".*", 0..4)) {
+            prop_assert!(!match_expression(&terms).is_some_and(|expr| expr.contains('\0')));
+            prop_assert!(!match_any_expression(&terms).is_some_and(|expr| expr.contains('\0')));
+        }
+
+        #[rstest]
+        fn a_nul_separates_terms(terms in proptest::collection::vec("[^\\x00]*", 0..4)) {
+            let joined = terms.join("\0");
+            prop_assert_eq!(match_expression([&joined]), match_expression(&terms));
+            prop_assert_eq!(match_any_expression([&joined]), match_any_expression(&terms));
+        }
+    }
+
     #[rstest]
     #[case::single_term(&["error"], Some("\"error\""))]
     #[case::terms_are_anded(&["build", "failed"], Some("\"build\" \"failed\""))]
@@ -254,6 +296,10 @@ mod tests {
     #[case::blank_term_is_skipped(&["x", " "], Some("\"x\""))]
     // `:` would be an FTS5 column filter raw; quoting keeps it a literal.
     #[case::operator_char_kept_literal(&["refused:"], Some("\"refused:\""))]
+    #[case::embedded_nul_splits_terms(&["foo\0bar"], Some("\"foo\" \"bar\""))]
+    #[case::trailing_nul_stripped(&["foo\0"], Some("\"foo\""))]
+    #[case::only_nul_is_none(&["\0"], None)]
+    #[case::nul_and_whitespace_is_none(&["  \0  "], None)]
     #[case::no_terms_is_none(&[], None)]
     #[case::whitespace_only_is_none(&["  \t\n "], None)]
     fn match_expression_escapes_each_term(#[case] terms: &[&str], #[case] expected: Option<&str>) {
@@ -265,6 +311,7 @@ mod tests {
     #[case::only_the_last_term("cargo tes", Some("\"cargo\" \"tes\"*"))]
     #[case::trailing_whitespace_finishes_the_term("cargo ", Some("\"cargo\""))]
     #[case::embedded_quote_is_doubled("a\"b", Some("\"a\"\"b\"*"))]
+    #[case::embedded_nul_splits_terms("foo\0ba", Some("\"foo\" \"ba\"*"))]
     #[case::empty_is_none("", None)]
     #[case::whitespace_only_is_none("  \t ", None)]
     fn prefix_match_expression_prefixes_the_last_term(
@@ -327,5 +374,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(row.try_get::<i64, _>("n").unwrap(), 1);
+
+        let nul_row =
+            crate::db::query::<Sqlite>("select count(*) as n from docs where docs match ?")
+                .bind_match_query(["connection\0refused"])
+                .expect("non-blank query")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(nul_row.try_get::<i64, _>("n").unwrap(), 1);
     }
 }

@@ -1873,7 +1873,7 @@ fn fts_token_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
 /// must appear consecutively (so `app` matches the token `app`, not the word `apple`, and
 /// `foo-bar` and `foo bar` match `foo bar` across words). A phrase's last token also matches as a prefix: every phrase's for
 /// [`SearchTerms::Any`], and the last term's for [`SearchTerms::Typed`] when
-/// [`Self::prefixes_last`].
+/// [`Self::prefixes_last`]. A NUL byte separates terms, as in [`match_expression`].
 struct QueryTerms {
     /// Each phrase, and whether its last token is a prefix.
     phrases: Vec<(Vec<String>, bool)>,
@@ -1883,11 +1883,14 @@ struct QueryTerms {
 
 impl QueryTerms {
     fn parse(search: &SearchTerms) -> Self {
+        let is_part = |part: &&str| !part.trim().is_empty();
         let terms: Vec<&str> = match search {
             SearchTerms::All(terms) | SearchTerms::Any(terms) => {
-                terms.iter().map(String::as_str).collect()
+                terms.iter().flat_map(|term| term.split('\0')).filter(is_part).collect()
             }
-            SearchTerms::Typed(line) => line.split_whitespace().collect(),
+            SearchTerms::Typed(line) => {
+                line.split_whitespace().flat_map(|word| word.split('\0')).filter(is_part).collect()
+            }
         };
         let prefix = |i: usize| match search {
             SearchTerms::All(_) => false,
@@ -3304,6 +3307,28 @@ mod tests {
         assert!(hits[0].preview.to_plain().text.contains("distinctive"));
     }
 
+    /// SQLite reads a term's NUL-separated parts as separate terms, so the preview has to land
+    /// on a match of one part alone and highlight it.
+    #[rstest]
+    #[case::all(SearchTerms::All(vec!["failed\0deployment".into()]))]
+    #[case::any(SearchTerms::Any(vec!["deployment\0missing".into()]))]
+    #[case::typed(SearchTerms::Typed("failed\0deploy".into()))]
+    #[tokio::test]
+    async fn search_preview_lands_on_a_nul_separated_part(#[case] terms: SearchTerms) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let filler: String = (0..200).map(|i| format!("filler-{i:03} ")).collect();
+        db.append(&message_in(&sample_handle(), 0, &format!("{filler}the deployment failed")))
+            .await
+            .unwrap();
+
+        let hits: Vec<_> =
+            db.search(terms, &SessionFilter::default(), 0).try_collect().await.unwrap();
+        assert_eq!(hits.len(), 1);
+        let preview = marked(&hits[0].preview);
+        assert!(preview.contains("[deployment]"), "{preview}");
+        assert!(!preview.contains("filler-000"), "{preview}");
+    }
+
     #[rstest]
     #[tokio::test]
     async fn search_preview_folds_diacritics_like_the_index() {
@@ -3640,6 +3665,26 @@ mod tests {
         SearchTerms::All(vec!["build failed".into()]),
         "failed to build, the build failed",
         "failed to build, the [build] [failed]"
+    )]
+    #[case::nul_separates_all_terms(
+        SearchTerms::All(vec!["failed\0build".into()]),
+        "build it, then it failed",
+        "[build] it, then it [failed]"
+    )]
+    #[case::nul_separates_any_terms(
+        SearchTerms::Any(vec!["build\0nothing".into()]),
+        "the builder failed",
+        "the [builder] failed"
+    )]
+    #[case::nul_separates_typed_words(
+        SearchTerms::Typed("failed\0builde".into()),
+        "the builder failed",
+        "the [builder] [failed]"
+    )]
+    #[case::trailing_nul_keeps_the_typed_prefix(
+        SearchTerms::Typed("builde\0".into()),
+        "the builder failed",
+        "the [builder] failed"
     )]
     fn highlights_mark_what_the_index_matched(
         #[case] terms: SearchTerms,
