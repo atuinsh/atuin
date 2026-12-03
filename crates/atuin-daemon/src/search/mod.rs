@@ -71,8 +71,8 @@ pub fn truncate_query(query: &str) -> &str {
 
 // Re-export the index and related types
 pub use index::{
-    AddPermit, FrecencyMultipliers, IndexFilterMode, LoadedSearch, PendingSearch, RebuildSettings,
-    RebuiltIndex, SearchIndex, SearchIndexSettings, SharedSearchIndex,
+    AddPermit, FrecencyMultipliers, LoadedSearch, PendingSearch, RebuildSettings, RebuiltIndex,
+    SearchIndex, SearchIndexSettings, SharedSearchIndex,
 };
 
 #[cfg(test)]

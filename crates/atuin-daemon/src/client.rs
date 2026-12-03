@@ -1,4 +1,5 @@
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 
 use atuin_client::database::Context;
 use atuin_client::history::{History, HistoryId};
@@ -6,6 +7,7 @@ use atuin_client::settings::{FilterMode, Settings};
 use atuin_common::filter::{self, OrFilter};
 use atuin_common::range::PyStyleIdxRange;
 use atuin_common::userio::log::{Message, SINK};
+use atuin_domain::record::{CmdOrigin, CmdOriginParseError};
 use easy_cast::Conv;
 use eyre::Result;
 use futures::{Stream, StreamExt};
@@ -421,6 +423,33 @@ impl From<FilterMode> for RpcFilterMode {
     }
 }
 
+impl From<RpcFilterMode> for FilterMode {
+    fn from(filter_mode: RpcFilterMode) -> Self {
+        match filter_mode {
+            RpcFilterMode::Global => Self::Global,
+            RpcFilterMode::Host => Self::Host,
+            RpcFilterMode::Session => Self::Session,
+            RpcFilterMode::Directory => Self::Directory,
+            RpcFilterMode::Workspace => Self::Workspace,
+            RpcFilterMode::SessionPreload => Self::SessionPreload,
+        }
+    }
+}
+
+impl TryFrom<RpcSearchContext> for Context {
+    type Error = CmdOriginParseError;
+
+    fn try_from(context: RpcSearchContext) -> Result<Self, Self::Error> {
+        Ok(Self {
+            session: context.session_id,
+            cwd: context.cwd,
+            cmd_origin: CmdOrigin::try_from(context.hostname)?,
+            host_id: context.host_id,
+            vcs_root: context.vcs_root.map(PathBuf::from),
+        })
+    }
+}
+
 impl From<Context> for RpcSearchContext {
     fn from(context: Context) -> Self {
         Self {
@@ -437,12 +466,65 @@ impl From<Context> for RpcSearchContext {
 mod search_tests {
     use std::path::PathBuf;
 
+    use atuin_client::database::Scope;
     use atuin_domain::record::CmdOrigin;
     use rstest::rstest;
 
     use crate::client::{
         Context, FilterMode, OrFilter, RpcFilterMode, SearchParams, SearchRequest,
     };
+
+    fn context(vcs_root: Option<&str>) -> Context {
+        Context {
+            session: "session".to_string(),
+            cwd: "/work/repo/sub".to_string(),
+            cmd_origin: CmdOrigin::try_from("host:user").unwrap(),
+            host_id: "host-id".to_string(),
+            vcs_root: vcs_root.map(PathBuf::from),
+        }
+    }
+
+    /// The daemon resolves the scope that the client resolves from the same context.
+    #[rstest]
+    fn search_request_carries_the_clients_scope(
+        #[values(
+            FilterMode::Global,
+            FilterMode::Host,
+            FilterMode::Session,
+            FilterMode::SessionPreload,
+            FilterMode::Directory,
+            FilterMode::Workspace
+        )]
+        filter_mode: FilterMode,
+        #[values(None, Some("/work/repo"))] vcs_root: Option<&str>,
+    ) {
+        let context = context(vcs_root);
+        let request = SearchRequest::from(SearchParams {
+            query: String::new(),
+            query_id: 0,
+            filter_mode,
+            context: Some(context.clone()),
+            shells: OrFilter::default(),
+        });
+
+        assert_eq!(Scope::try_from(&request).ok(), Some(Scope::resolve(filter_mode, &context)));
+    }
+
+    #[rstest]
+    #[case::without_a_context_searches_everything(None, Some(Scope::Global))]
+    #[case::rejects_an_origin_without_a_user(Some("host"), None)]
+    fn search_request_scope(#[case] hostname: Option<&str>, #[case] expected: Option<Scope>) {
+        let request = SearchRequest {
+            filter_mode: i32::from(RpcFilterMode::Host),
+            context: hostname.map(|hostname| crate::search::SearchContext {
+                hostname: hostname.to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(Scope::try_from(&request).ok(), expected);
+    }
 
     #[rstest]
     #[case::no_repository(None)]

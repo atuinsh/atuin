@@ -36,8 +36,7 @@ impl CommandData {
         let session = Uuid::parse_str(&history.session).ok()?;
         let timestamp = history.timestamp.as_second();
 
-        let dir_key =
-            interner.get_or_intern(history.cwd.display_rich().trailing_slash(true).to_string());
+        let dir_key = interner.get_or_intern(Self::directory_key(&history.cwd));
         let host_key = interner.get_or_intern(history.cmd_origin.as_str());
 
         Some(Self {
@@ -48,6 +47,11 @@ impl CommandData {
             hosts: HashSet::from([host_key]),
             sessions: HashSet::from([session]),
         })
+    }
+
+    /// The key that the index stores `dir` under.
+    pub fn directory_key(dir: &str) -> String {
+        dir.display_rich().trailing_slash(true).to_string()
     }
 
     /// Add an invocation from a history entry.
@@ -63,8 +67,7 @@ impl CommandData {
         self.count += 1;
 
         // Update pre-computed indexes for O(1) filter lookups
-        let dir_key =
-            interner.get_or_intern(history.cwd.display_rich().trailing_slash(true).to_string());
+        let dir_key = interner.get_or_intern(Self::directory_key(&history.cwd));
         self.directories.insert(dir_key);
         self.hosts.insert(interner.get_or_intern(history.cmd_origin.as_str()));
         self.sessions.insert(session);

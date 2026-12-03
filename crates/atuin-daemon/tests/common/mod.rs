@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use atuin_client::database::{Context, Sqlite};
+use atuin_client::database::{Context, Scope, Sqlite};
 use atuin_client::history::store::{HistoryRecord, HistoryStore};
 use atuin_client::history::{CommandCapture, History, HistoryId};
 use atuin_client::record::sqlite_store::SqliteStore;
@@ -30,7 +30,7 @@ use atuin_daemon::grpc::HistoryService;
 use atuin_daemon::grpc::history::pb;
 use atuin_daemon::grpc::history::pb::history_server::HistoryServer;
 use atuin_daemon::grpc::versioning::StrictVersionInterceptor;
-use atuin_daemon::search::{IndexFilterMode, SharedSearchIndex};
+use atuin_daemon::search::SharedSearchIndex;
 use atuin_daemon::server::STRICT_VERSION_LAYER;
 use atuin_daemon::{
     Daemon, DaemonEvent, DaemonHandle, HistoryJournal, OutputCaptureEngine, SearchComponent,
@@ -433,7 +433,7 @@ impl TestEnv {
 
     /// Ids the live index returns for `query` (global filter, generous limit).
     pub fn index_hits(&self, query: &str) -> Vec<HistoryId> {
-        self.index.read().search(query, &IndexFilterMode::Global, 200).unwrap().collect()
+        self.index.read().search(query, &Scope::Global, 200).unwrap().collect()
     }
 
     /// Ids the Search RPC returns for `query`, i.e. what the TUI would show.

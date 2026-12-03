@@ -11,7 +11,7 @@ use tracing::{error, instrument};
 use crate::search::index::core::{CompiledFilter, IndexIdentity, SearchIndex};
 
 /// Which commands were run before a session started.
-/// [`IndexFilterMode::SessionPreload`](super::IndexFilterMode::SessionPreload) uses this.
+/// [`Scope::SessionPreload`](atuin_client::database::Scope::SessionPreload) uses this.
 ///
 /// The set is built once, when the preload is prepared. A search then checks one bit per command.
 /// That keeps the search from reading each command's [`CommandData`](super::CommandData).
@@ -188,13 +188,13 @@ impl LoadedSearch {
 
 #[cfg(test)]
 mod tests {
+    use atuin_client::database::Scope;
     use atuin_client::history::{AuthorKind, HistoryId};
     use jiff::Timestamp;
     use rstest::{fixture, rstest};
     use uuid::Uuid;
 
     use super::*;
-    use crate::search::index::core::IndexFilterMode;
     use crate::search::index::core::tests::*;
 
     /// A session that started at 2024-01-01 12:00:00.5 UTC. Its UUIDv7 id records the start time.
@@ -235,7 +235,7 @@ mod tests {
     async fn search_with_db(
         index: &SearchIndex,
         query: &str,
-        filter: &IndexFilterMode,
+        filter: &Scope,
         db: &Sqlite,
     ) -> Vec<HistoryId> {
         let mut results: Vec<_> = match index.search(query, filter, 10) {
@@ -309,7 +309,7 @@ mod tests {
             index.add_history([&history]);
         }
 
-        let filter = IndexFilterMode::SessionPreload(session.as_simple().to_string());
+        let filter = Scope::SessionPreload(session.as_simple().to_string());
         assert_eq!(search_with_db(&index, "", &filter, &db).await, ids(&index, expected));
     }
 
@@ -328,7 +328,7 @@ mod tests {
     ) {
         let start = session.start;
         let other = Uuid::new_v4();
-        let filter = IndexFilterMode::SessionPreload(session.id.as_simple().to_string());
+        let filter = Scope::SessionPreload(session.id.as_simple().to_string());
         let minutes = jiff::SignedDuration::from_mins;
 
         let mut index = SearchIndex::default();
@@ -367,7 +367,7 @@ mod tests {
     ) {
         let start = session.start;
         let other = Uuid::new_v4();
-        let filter = IndexFilterMode::SessionPreload(session.id.as_simple().to_string());
+        let filter = Scope::SessionPreload(session.id.as_simple().to_string());
         let minutes = jiff::SignedDuration::from_mins;
 
         let mut index = SearchIndex::default();
@@ -400,7 +400,7 @@ mod tests {
     ) {
         let start = session.start;
         let other = Uuid::new_v4();
-        let filter = IndexFilterMode::SessionPreload(session.id.as_simple().to_string());
+        let filter = Scope::SessionPreload(session.id.as_simple().to_string());
 
         // "old" was run in another session just before the start, in the same second, and again
         // a minute after it. Only the database query can tell that the first run was before the
@@ -454,7 +454,7 @@ mod tests {
         #[future(awt)] db: Sqlite,
         session: ShellSession,
     ) {
-        let filter = IndexFilterMode::SessionPreload(session.id.as_simple().to_string());
+        let filter = Scope::SessionPreload(session.id.as_simple().to_string());
         let other = Uuid::new_v4();
         let minutes = jiff::SignedDuration::from_mins;
         let mut index = SearchIndex::default();
