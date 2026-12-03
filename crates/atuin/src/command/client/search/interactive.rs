@@ -40,7 +40,7 @@ use windows_sys::Win32::System::Console::{GetConsoleOutputCP, SetConsoleOutputCP
 
 use super::cursor::Cursor;
 use super::engines::{AnySearchEngine, SearchEngine, SearchState};
-use super::history_list::{HistoryList, ListState};
+use super::history_list::{HistoryList, ListState, RowLayout};
 use super::inspector::Stats as InspectorStats;
 use super::inspector::bindings::Bindings;
 use super::inspector::browser::{Browser, View as InspectorView};
@@ -888,6 +888,11 @@ impl State {
             && !results.is_empty()
         {
             let length_current_cmd = u16::conv(results[selected].command.width());
+            // In full mode the results list sits inside a left and a right border.
+            let list_width = preview_width.saturating_sub(2 * border_size);
+            let command_cut_off = RowLayout::new(&settings.ui.columns, list_width)
+                .command_width()
+                .is_none_or(|width| length_current_cmd > width);
             // calculate the number of newlines in the command
             let num_newlines =
                 u16::conv(results[selected].command.chars().filter(|&c| c == '\n').count());
@@ -903,9 +908,7 @@ impl State {
                         })
                         .sum(),
                 ) + border_size * 2
-            }
-            // The '- 19' takes the characters before the command (duration and time) into account
-            else if length_current_cmd > preview_width.saturating_sub(19) {
+            } else if command_cut_off {
                 std::cmp::min(
                     settings.max_preview_height,
                     (length_current_cmd + preview_width - 1 - border_size)
@@ -2455,7 +2458,7 @@ mod tests {
     use atuin_client::settings::RequestedSearchMode;
     use atuin_client::settings::{
         ExitMode, FilterMode, KeymapMode, Preview, PreviewStrategy, SearchMode, Settings, Shells,
-        Style,
+        Style, Ui, UiColumn, UiColumnType,
     };
     use atuin_client::theme::ThemeManager;
     use atuin_common::path::AbsPathBuf;
@@ -2625,7 +2628,7 @@ mod tests {
 
     // The border space (`border_size * 2`) is 2 in every case below.
     #[rstest]
-    #[case::no_preview(PreviewStrategy::Auto, None, 0, 80, 1)]
+    #[case::no_preview(PreviewStrategy::Auto, None, 0, 81, 1)]
     #[case::auto_h2(PreviewStrategy::Auto, None, 1, 80, 4)]
     #[case::auto_h3(PreviewStrategy::Auto, None, 2, 80, 5)]
     #[case::auto_one_line(PreviewStrategy::Auto, None, 0, 66, 3)]
@@ -2726,6 +2729,77 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
 
         terminal.draw(|f| state.draw(f, results, None, None, &settings, theme, false)).unwrap();
+    }
+
+    /// At any width the selected command is readable in full, in its row or in the preview.
+    ///
+    /// Breaks when the preview's idea of the command's width drifts from the row layout.
+    #[rstest]
+    #[case::default_columns(vec![
+        UiColumn::new(UiColumnType::Duration),
+        UiColumn::new(UiColumnType::Time),
+        UiColumn::new(UiColumnType::Command),
+    ])]
+    #[case::datetime_and_exit(vec![
+        UiColumn::new(UiColumnType::Duration),
+        UiColumn::new(UiColumnType::Time),
+        UiColumn::new(UiColumnType::Datetime),
+        UiColumn::new(UiColumnType::Exit),
+        UiColumn::new(UiColumnType::Command),
+    ])]
+    #[case::directory_after_command(vec![
+        UiColumn::new(UiColumnType::Duration),
+        UiColumn::new(UiColumnType::Command),
+        UiColumn::new(UiColumnType::Directory),
+    ])]
+    #[case::narrow_command_not_expanding(vec![
+        UiColumn::new(UiColumnType::Time),
+        UiColumn { column_type: UiColumnType::Command, width: 10, expand: false },
+    ])]
+    #[case::directory_expanding_before_command(vec![
+        UiColumn { column_type: UiColumnType::Directory, width: 20, expand: true },
+        UiColumn { column_type: UiColumnType::Command, width: 30, expand: false },
+    ])]
+    #[case::no_command_column(vec![
+        UiColumn::new(UiColumnType::Duration),
+        UiColumn::new(UiColumnType::Time),
+    ])]
+    fn selected_command_is_never_cut_off_without_a_preview(
+        #[from(preview_corpus)] corpus: &[History],
+        #[with(KeymapMode::Emacs, 1)] mut state: State,
+        #[case] columns: Vec<UiColumn>,
+    ) {
+        let settings = Settings {
+            show_preview: true,
+            preview: Preview {
+                strategy: PreviewStrategy::Auto,
+            },
+            style: Style::Full,
+            ui: Ui {
+                columns,
+                ..Ui::default()
+            },
+            ..Settings::utc()
+        };
+        let mut themes = ThemeManager::builtin_only();
+        let theme = themes.load_theme("default");
+        let results = &corpus[..1];
+        let command = &results[0].command;
+
+        // From 64 columns the preview fits the 60 character command on one line.
+        for width in 64..=100 {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|f| state.draw(f, results, None, None, &settings, theme, false)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let screen = (0..buffer.area.height)
+                .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                screen.lines().any(|line| line.contains(command.as_str())),
+                "{width} columns wide, the command is cut off with no preview:\n{screen}"
+            );
+        }
     }
 
     // Test when there's no results, scrolling up or down doesn't underflow
