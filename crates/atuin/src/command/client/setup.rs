@@ -61,6 +61,8 @@ use agents::AnyHarness;
 use agents::Harness;
 use form::{Flag, Form as _};
 #[cfg(feature = "ai")]
+use plan::Mods;
+#[cfg(feature = "ai")]
 use plan::{AgentHistory, Mcp};
 use plan::{
     AiResume, Asks, AtuinHub, Choices, CtrlR, Daemon, OutputCapture, Plan, ShellHistory,
@@ -117,7 +119,7 @@ impl Cmd {
             #[cfg(feature = "octavo")]
             if let Some(Hub::On { backfill }) = plan.hub() {
                 // Not watched: there's no screen to watch it on.
-                let _upload = turn_on_hub(store, &plan, &found, scope, backfill, &tx).await;
+                let _upload = turn_on_hub(store, &plan, backfill, &tx).await;
             }
             let mut steps = Vec::new();
             while let Ok(update) = rx.try_recv() {
@@ -215,6 +217,9 @@ const SYNC: bool = cfg!(feature = "sync");
 
 /// Atuin Hub needs the hub client, which `octavo` builds in.
 const HUB: bool = cfg!(feature = "octavo");
+
+/// Atuin's mod is embedded in builds with the `ai-harness` feature.
+const MODS: bool = cfg!(feature = "ai-harness");
 
 /// `--sync`: `cloud`, `off`, or a server's address.
 fn parse_sync(value: &str) -> Result<Sync, String> {
@@ -404,6 +409,11 @@ impl Found {
         self.connections.iter().filter(|(_, how)| how.plugin).map(|&(agent, _)| agent).collect()
     }
 
+    /// Whether an agent with Atuin's hooks has Atuin's mod.
+    fn mods(&self) -> bool {
+        self.connections.iter().any(|(_, how)| how.hooks && how.plugin)
+    }
+
     /// Whether a run over `scope` takes the keybinding flags off the `atuin init` lines.
     ///
     /// A run does this if the flags can move and the run covers a key, shell history, or the
@@ -473,33 +483,6 @@ pub enum Hub {
     },
 }
 
-/// What a run does about Atuin Hub, for the plugin that comes and goes with it.
-#[cfg(feature = "ai")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HubChange {
-    #[cfg(feature = "octavo")]
-    TurnedOn,
-    #[cfg(feature = "octavo")]
-    TurnedOff,
-    /// As it was, which is also how a run that couldn't turn it on leaves it.
-    Left,
-    /// This atuin was built without Atuin Hub, so it can't tell whether it is on, and must not
-    /// take it for off.
-    Unknown,
-}
-
-#[cfg(feature = "ai")]
-impl HubChange {
-    /// What a run that does nothing about Atuin Hub did about it.
-    const fn untouched() -> Self {
-        if HUB {
-            Self::Left
-        } else {
-            Self::Unknown
-        }
-    }
-}
-
 /// The lines of the list setup shows while it works, in the order shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Step {
@@ -509,6 +492,8 @@ pub enum Step {
     Output,
     #[cfg(feature = "ai")]
     AgentHooks,
+    #[cfg(feature = "ai")]
+    Mods,
     #[cfg(feature = "ai")]
     Mcp,
     Daemon,
@@ -575,13 +560,8 @@ async fn apply(
         send(tx, Step::Config, Status::Done(changed));
     }
     #[cfg(feature = "octavo")]
-    if plan.hub() == Some(Hub::Off) {
-        let plugins = agent_changes(plan, found, scope).plugins.changes(HubChange::TurnedOff);
-        if found.hub {
-            send_hub(hub::disable(tx).await, &plugins, tx).await;
-        } else if !plugins.remove.is_empty() {
-            send_hub(Status::Done("Atuin Hub is off".into()), &plugins, tx).await;
-        }
+    if plan.hub() == Some(Hub::Off) && found.hub {
+        send(tx, Step::Hub, hub::disable(tx).await);
     }
 
     // The config now holds the keys that the flags chose, so the flags can come off without
@@ -664,14 +644,12 @@ async fn apply(
 }
 
 /// Turn Atuin Hub on, once sign-in has said who the account is, so the hub can say whether
-/// it has it, and after the imports, so what it uploads takes them in. Once it is on, the agents
-/// with Atuin's hooks get its plugin. Returns the upload to watch, if it started one.
+/// it has it, and after the imports, so what it uploads takes them in. Returns the upload to
+/// watch, if it started one.
 #[cfg(feature = "octavo")]
 async fn turn_on_hub(
     store: &SqliteStore,
     plan: &Plan,
-    found: &Found,
-    scope: Scope<'_>,
     backfill: bool,
     tx: &Updates,
 ) -> Option<upload::Upload> {
@@ -687,25 +665,8 @@ async fn turn_on_hub(
             upload: None,
         },
     };
-    let plugins = agent_changes(plan, found, scope).plugins.changes(HubChange::TurnedOn);
-    send_hub(status, &plugins, tx).await;
+    send(tx, Step::Hub, status);
     upload
-}
-
-/// Send the hub step's `status`. One that is done is sent with what `plugins` then does: Atuin's
-/// plugin goes in and comes out with Atuin Hub, so a step that failed leaves it where it is.
-#[cfg(feature = "octavo")]
-async fn send_hub(status: Status, plugins: &Changes<AnyHarness>, tx: &Updates) {
-    let Status::Done(hub) = status else {
-        return send(tx, Step::Hub, status);
-    };
-    let (mut done, mut failures) = (vec![hub], Vec::new());
-    #[cfg(feature = "ai-harness")]
-    install_plugins(&plugins.add, &mut done, &mut failures).await;
-    uninstall_plugins(&plugins.remove, &mut done, &mut failures).await;
-    if let Some(status) = summary(done, failures) {
-        send(tx, Step::Hub, status);
-    }
 }
 
 /// What the account this machine syncs with has already. Importing that here before its data
@@ -1129,87 +1090,29 @@ fn hook_shells(changes: &Changes<Shell>, elsewhere: bool, notes: ShellNotes, tx:
     }
 }
 
-/// Hook the agents into Atuin and connect them to its MCP server, as far as `scope` reaches.
+/// Hook the agents into Atuin, give them its mod, and connect them to its MCP server, as far as
+/// `scope` reaches.
 #[cfg(feature = "ai")]
 async fn connect(plan: &Plan, found: &Found, scope: Scope<'_>, tx: &Updates) {
-    let AgentChanges {
-        hooks,
-        plugins,
-        mcp,
-    } = agent_changes(plan, found, scope);
+    let AgentChanges { hooks, mods, mcp } = agent_changes(plan, found, scope);
     if let Some(hooks) = hooks {
-        hook_agents(&hooks, &plugins, tx).await;
+        hook_agents(&hooks, tx).await;
+    }
+    if let Some(mods) = mods {
+        change_mods(&mods, tx).await;
     }
     if let Some(mcp) = mcp {
         connect_agents(&mcp, tx).await;
     }
 }
 
-/// What setup changes of the agents' hooks, and of their MCP server: `None` for a part it leaves
-/// as it is. With them, what that means for Atuin's plugin in the agents.
+/// What setup changes of the agents' hooks, Atuin's mod in them, and their MCP server: `None` for
+/// a part it leaves as it is.
 #[cfg(feature = "ai")]
 struct AgentChanges {
     hooks: Option<Changes<AnyHarness>>,
-    plugins: PluginChanges,
+    mods: Option<Changes<AnyHarness>>,
     mcp: Option<Changes<AnyHarness>>,
-}
-
-/// What a run means for Atuin's plugin in the agents. Turning Atuin Hub on, as `atuin setup
-/// --hub` does, is the one thing that gives an agent the plugin, and only an agent with Atuin's
-/// hooks. An agent keeps it until it loses the hooks or Atuin Hub is turned off.
-#[cfg(feature = "ai")]
-#[derive(Debug)]
-struct PluginChanges {
-    /// The agents with Atuin's hooks once the run is done.
-    hooked: Vec<AnyHarness>,
-    /// The agents with the plugin now, even from a removal that didn't finish.
-    plugged: Vec<AnyHarness>,
-    /// The agents the run gives hooks while Atuin Hub is on and stays so.
-    #[cfg(feature = "ai-harness")]
-    hooked_with_hub_on: Vec<AnyHarness>,
-}
-
-#[cfg(feature = "ai")]
-impl PluginChanges {
-    /// Whether `agent` has the plugin once the run is done, given what the run did about Atuin
-    /// Hub.
-    fn has(&self, agent: AnyHarness, hub: HubChange) -> bool {
-        let is_in = |agents: &[AnyHarness]| agents.iter().any(|a| a.name() == agent.name());
-        match hub {
-            #[cfg(feature = "octavo")]
-            HubChange::TurnedOn => is_in(&self.hooked),
-            #[cfg(feature = "octavo")]
-            HubChange::TurnedOff => false,
-            // Nothing was learned of Atuin Hub, so only losing the hooks takes the plugin out.
-            HubChange::Left | HubChange::Unknown => is_in(&self.hooked) && is_in(&self.plugged),
-        }
-    }
-
-    /// The agents to install the plugin in, and those to take it out of, given what the run did
-    /// about Atuin Hub. Turning it on installs again in an agent that has the plugin, which is
-    /// how a newer build of it gets there.
-    fn changes(&self, hub: HubChange) -> Changes<AnyHarness> {
-        let has = |agent: &&AnyHarness| self.has(**agent, hub);
-        #[cfg(feature = "octavo")]
-        let installs = hub == HubChange::TurnedOn;
-        // A build without Atuin Hub can't turn it on.
-        #[cfg(not(feature = "octavo"))]
-        let installs = false;
-        Changes {
-            add: self.hooked.iter().filter(|agent| installs && has(agent)).copied().collect(),
-            remove: self.plugged.iter().filter(|agent| !has(agent)).copied().collect(),
-        }
-    }
-
-    /// The agents that get hooks in a run that isn't `atuin setup --hub`, with Atuin Hub on:
-    /// the plugin has a build for them, and they have it only once that is run again.
-    #[cfg(feature = "ai-harness")]
-    fn waiting(&self) -> Vec<AnyHarness> {
-        let waits = |agent: &&AnyHarness| {
-            agent.with_plugin().is_some() && !self.has(**agent, HubChange::untouched())
-        };
-        self.hooked_with_hub_on.iter().filter(waits).copied().collect()
-    }
 }
 
 /// The [`AgentChanges`] `plan` makes, as far as `scope` reaches. Agents named alone get each part
@@ -1222,45 +1125,67 @@ fn agent_changes(plan: &Plan, found: &Found, scope: Scope<'_>) -> AgentChanges {
     let named = scope.flagged::<plan::Agents>().map(|agents| agents.0);
     let named = named.as_deref();
     let (hooks, mcp) = (scope.covers::<AgentHistory>(), scope.covers::<Mcp>());
-    let alone = named.is_some() && !hooks && !mcp;
+    let alone = named.is_some() && !hooks && !mcp && !scope.covers::<Mods>();
     let hooks = (hooks || alone).then(|| {
         let (on, had) = (plan.agent_history.0, found.hooked_agents());
         let hookable: Vec<_> = agents.iter().copied().filter(Harness::supports_hooks).collect();
         changes::<_, AgentHistory>(scope, on, &hookable, &had, named, same)
     });
-    let plugins = {
-        let had = found.hooked_agents();
-        let add = hooks.as_ref().map_or(&[][..], |hooks| &hooks.add);
-        let remove = hooks.as_ref().map_or(&[][..], |hooks| &hooks.remove);
-        let is_in = |list: &[AnyHarness], agent: &AnyHarness| list.iter().any(|a| same(a, agent));
-        let stays = |agent: &&AnyHarness| !is_in(remove, agent) && !is_in(add, agent);
-        PluginChanges {
-            hooked: add.iter().chain(had.iter().filter(stays)).copied().collect(),
-            plugged: found.plugin_agents(),
-            #[cfg(feature = "ai-harness")]
-            hooked_with_hub_on: match plan.hub() {
-                None if found.hub => add.to_vec(),
-                None | Some(Hub::On { .. } | Hub::Off) => Vec::new(),
-            },
-        }
-    };
+    let mods = (hooks.is_some() || scope.covers::<Mods>())
+        .then(|| mod_changes(plan, found, scope, hooks.as_ref()));
     let mcp = (mcp || alone).then(|| {
         let (on, had) = (plan.mcp.0, found.mcp_agents());
         changes::<_, Mcp>(scope, on, agents, &had, named, same)
     });
-    AgentChanges {
-        hooks,
-        plugins,
-        mcp,
+    AgentChanges { hooks, mods, mcp }
+}
+
+/// What `plan` changes of Atuin's mod, as far as `scope` reaches, once `hooks` change. The mod
+/// goes only in an agent with Atuin's hooks, and comes out with them.
+///
+/// Setting up the mod puts it in each agent with the hooks, again in one that has it, which is how
+/// a newer build of it gets there. A run that leaves the mod as it is puts it only in the agents
+/// it hooks, and only while the mod is on. A build without the mod still takes it out when asked
+/// to.
+#[cfg(feature = "ai")]
+fn mod_changes(
+    plan: &Plan,
+    found: &Found,
+    scope: Scope<'_>,
+    hooks: Option<&Changes<AnyHarness>>,
+) -> Changes<AnyHarness> {
+    let is_in =
+        |agents: &[AnyHarness], agent: &AnyHarness| agents.iter().any(|a| a.name() == agent.name());
+    let (hooked_now, unhooked) =
+        hooks.map_or((&[][..], &[][..]), |hooks| (&hooks.add[..], &hooks.remove[..]));
+    let kept = found
+        .hooked_agents()
+        .into_iter()
+        .filter(|agent| !is_in(unhooked, agent) && !is_in(hooked_now, agent));
+    let hooked: Vec<_> = hooked_now.iter().copied().chain(kept).collect();
+    let installs = plan.ask::<Mods>().is_some();
+    let on = installs && plan.mods.0;
+    let named = scope.flagged::<plan::Agents>().map(|agents| agents.0);
+    let sets = |agent: &AnyHarness| {
+        scope.covers::<Mods>()
+            && (installs || !plan.mods.0)
+            && named.as_deref().is_none_or(|named| is_in(named, agent))
+    };
+    let has = |agent: &AnyHarness| is_in(&hooked, agent) && (on || !sets(agent));
+    Changes {
+        add: hooked
+            .iter()
+            .filter(|agent| on && (sets(agent) || is_in(hooked_now, agent)))
+            .copied()
+            .collect(),
+        remove: found.plugin_agents().into_iter().filter(|agent| !has(agent)).collect(),
     }
 }
 
 /// Install the hooks of the agents `changes` adds, and take out those of the agents it removes.
-/// Atuin's plugin comes out of the agents that `plugins` says lose it with their hooks.
 #[cfg(feature = "ai")]
-async fn hook_agents(changes: &Changes<AnyHarness>, plugins: &PluginChanges, tx: &Updates) {
-    let unplug = plugins.changes(HubChange::untouched()).remove;
-    if changes.add.is_empty() && changes.remove.is_empty() && unplug.is_empty() {
+async fn hook_agents(changes: &Changes<AnyHarness>, tx: &Updates) {
+    if changes.add.is_empty() && changes.remove.is_empty() {
         return;
     }
     send(tx, Step::AgentHooks, Status::Running("Recording what your agents run".into()));
@@ -1311,26 +1236,33 @@ async fn hook_agents(changes: &Changes<AnyHarness>, plugins: &PluginChanges, tx:
     if !stuck.is_empty() {
         failures.push(format!("couldn't take the hooks out of {}", stuck.join(", ")));
     }
-    uninstall_plugins(&unplug, &mut done, &mut failures).await;
-    #[cfg(feature = "ai-harness")]
-    {
-        let waiting: Vec<_> = plugins.waiting().iter().map(Harness::display_name).collect();
-        if !waiting.is_empty() {
-            let waiting = join_with_and(&waiting);
-            done.push(format!("run `atuin setup --hub` to give {waiting} Atuin's plugin"));
-        }
-    }
     if let Some(status) = summary(done, failures) {
         send(tx, Step::AgentHooks, status);
     }
 }
 
-/// Atuin's plugin for the agents, as `build.rs` built it.
+/// Install Atuin's mod in the agents `changes` adds, and take it out of those it removes.
+#[cfg(feature = "ai")]
+async fn change_mods(changes: &Changes<AnyHarness>, tx: &Updates) {
+    if changes.add.is_empty() && changes.remove.is_empty() {
+        return;
+    }
+    send(tx, Step::Mods, Status::Running("Updating Atuin's mod in your agents".into()));
+    let (mut done, mut failures) = (Vec::new(), Vec::new());
+    #[cfg(feature = "ai-harness")]
+    install_plugins(&changes.add, &mut done, &mut failures).await;
+    uninstall_plugins(&changes.remove, &mut done, &mut failures).await;
+    if let Some(status) = summary(done, failures) {
+        send(tx, Step::Mods, status);
+    }
+}
+
+/// Atuin's mod for the agents, as `build.rs` built it.
 #[cfg(feature = "ai-harness")]
 static PLUGIN: Plugin = include!(concat!(env!("OUT_DIR"), "/ai_harness.rs"));
 
-/// Install Atuin's plugin in each of `agents` it has a build for, adding what that did to `done`
-/// and what it couldn't to `failures`.
+/// Install Atuin's mod in each of `agents` it has a build for, adding what that did to `done` and
+/// what it couldn't to `failures`.
 #[cfg(feature = "ai-harness")]
 async fn install_plugins(
     agents: &[AnyHarness],
@@ -1355,7 +1287,7 @@ async fn install_plugins(
         && let Ok(dir) = Plugin::dir()
     {
         done.push(format!(
-            "installed Atuin's plugin in {} from {}, for their next session",
+            "installed Atuin's mod in {} from {}, for their next session",
             join_with_and(&installed),
             dir.display_rich().tilde_me()
         ));
@@ -1370,13 +1302,13 @@ async fn install_plugins(
         );
     }
     if !failed.is_empty() {
-        failures.push(format!("couldn't install Atuin's plugin in {}", failed.join(", ")));
+        failures.push(format!("couldn't install Atuin's mod in {}", failed.join(", ")));
     }
 }
 
-/// Take Atuin's plugin out of each of `agents` that has it, adding what that did to `done` and
-/// what it couldn't to `failures`. A build that embeds no plugin still takes out one that an
-/// earlier build installed.
+/// Take Atuin's mod out of each of `agents` that has it, adding what that did to `done` and what
+/// it couldn't to `failures`. A build that embeds no mod still takes out one that an earlier build
+/// installed.
 #[cfg(feature = "ai")]
 async fn uninstall_plugins(
     agents: &[AnyHarness],
@@ -1395,10 +1327,10 @@ async fn uninstall_plugins(
         }
     }
     if !removed.is_empty() {
-        done.push(format!("took Atuin's plugin out of {}", join_with_and(&removed)));
+        done.push(format!("took Atuin's mod out of {}", join_with_and(&removed)));
     }
     if !stuck.is_empty() {
-        failures.push(format!("couldn't take Atuin's plugin out of {}", stuck.join(", ")));
+        failures.push(format!("couldn't take Atuin's mod out of {}", stuck.join(", ")));
     }
 }
 
@@ -2840,6 +2772,7 @@ mod tests {
             up_arrow: UpArrow(false),
             ai_resume: AiResume(true),
             mcp: Mcp(false),
+            mods: plan::Mods(THREADS),
             daemon: Daemon(true),
             sync: Sync::Off(OffBecause::Chosen),
             sync_mode: SyncModeChoice(SyncMode::Full),
@@ -3266,32 +3199,31 @@ mod tests {
         assert_eq!(names(changes.mcp), Some(vec!["antigravity"]));
     }
 
-    /// Only turning Atuin Hub on gives an agent Atuin's plugin, and only one with Atuin's hooks.
-    /// It goes with the hooks, and with Atuin Hub. Here Claude Code has both, Codex the hooks
-    /// alone, and Pi a plugin that outlived its hooks when its removal failed. `waiting` are the
-    /// agents setup says to run `atuin setup --hub` for.
-    #[cfg(feature = "ai-harness")]
+    /// Atuin's mod goes only in an agent with Atuin's hooks, and comes out with them. Here Claude
+    /// Code has the hooks, and the mod when `mods` is on, Codex the hooks alone, Pi a mod that
+    /// outlived its hooks when its removal failed, and opencode neither.
+    #[cfg(feature = "ai")]
     #[rstest]
-    #[case::hub_turned_on(false, &["--only", "--hub"], HubChange::TurnedOn, &["claude-code", "codex"], &["pi"], &[])]
-    #[case::hub_turned_on_again(true, &["--only", "--hub"], HubChange::TurnedOn, &["claude-code", "codex"], &["pi"], &[])]
-    #[case::hub_refused(false, &["--only", "--hub"], HubChange::Left, &[], &["pi"], &[])]
-    #[case::hooked_with_the_hub_on(true, &["--only", "--agent-history", "--agents", "codex"], HubChange::Left, &[], &["pi"], &["codex"])]
-    #[case::hooked_with_the_hub_off(false, &["--only", "--agent-history", "--agents", "codex"], HubChange::Left, &[], &["pi"], &[])]
-    #[case::hub_turned_off(true, &["--only", "--no-hub"], HubChange::TurnedOff, &[], &["claude-code", "pi"], &[])]
-    #[case::hooks_taken_out(true, &["--only", "--no-agent-history", "--agents", "claude-code"], HubChange::Left, &[], &["claude-code", "pi"], &[])]
-    #[case::hooked_by_a_build_without_the_hub(false, &["--only", "--agent-history", "--agents", "codex"], HubChange::Unknown, &[], &["pi"], &[])]
-    #[case::hooks_taken_out_by_a_build_without_the_hub(false, &["--only", "--no-agent-history", "--agents", "claude-code"], HubChange::Unknown, &[], &["claude-code", "pi"], &[])]
-    fn only_turning_the_hub_on_gives_an_agent_the_plugin(
+    #[cfg_attr(feature = "ai-harness", case::set_on(true, &["--only", "--mods"], Some((&["claude-code", "codex"][..], &["pi"][..]))))]
+    #[cfg_attr(feature = "ai-harness", case::set_on_where_off(false, &["--only", "--mods"], Some((&["claude-code", "codex"][..], &["pi"][..]))))]
+    #[cfg_attr(feature = "ai-harness", case::set_on_where_named(true, &["--only", "--mods", "--agents", "codex"], Some((&["codex"][..], &["pi"][..]))))]
+    // A build without the mod takes it out as well.
+    #[case::set_off(true, &["--only", "--no-mods"], Some((&[][..], &["claude-code", "pi"][..])))]
+    #[case::set_off_where_named(true, &["--only", "--no-mods", "--agents", "codex"], Some((&[][..], &["pi"][..])))]
+    #[cfg_attr(feature = "ai-harness", case::hooked_while_on(true, &["--only", "--agent-history", "--agents", "opencode"], Some((&["opencode"][..], &["pi"][..]))))]
+    #[case::hooked_while_off(false, &["--only", "--agent-history", "--agents", "opencode"], Some((&[][..], &["pi"][..])))]
+    #[case::hooks_taken_out(true, &["--only", "--no-agent-history", "--agents", "claude-code"], Some((&[][..], &["claude-code", "pi"][..])))]
+    #[case::all_off(true, &["--no-mods"], Some((&[][..], &["claude-code", "pi"][..])))]
+    #[case::elsewhere(true, &["--only", "--no-up-arrow"], None)]
+    fn the_mod_goes_with_the_hooks(
         mut found: Found,
-        #[case] hub: bool,
+        #[case] mods: bool,
         #[case] args: &[&str],
-        #[case] change: HubChange,
-        #[case] add: &[&str],
-        #[case] remove: &[&str],
-        #[case] waiting: &[&str],
+        #[case] expected: Option<(&[&str], &[&str])>,
     ) {
         use atuin_common::harnesstools::ccode::Ccode;
         use atuin_common::harnesstools::codex::Codex;
+        use atuin_common::harnesstools::opencode::Opencode;
         use atuin_common::harnesstools::pi::Pi;
 
         let with = |hooks, plugin| Connection {
@@ -3300,20 +3232,43 @@ mod tests {
             plugin,
         };
         found.connections = vec![
-            (AnyHarness::ClaudeCode(Ccode), with(true, true)),
+            (AnyHarness::ClaudeCode(Ccode), with(true, mods)),
             (AnyHarness::Codex(Codex), with(true, false)),
             (AnyHarness::Pi(Pi::PI), with(false, true)),
         ];
-        (found.hub, found.daemon, found.signed_in) = (hub, true, true);
+        found.agents.push((AnyHarness::Opencode(Opencode), 0));
         let cmd = setup(args);
         let plan = cmd.plan(&found, true).unwrap().effective();
 
-        let plugins = agent_changes(&plan, &found, cmd.scope()).plugins;
+        let changes = agent_changes(&plan, &found, cmd.scope()).mods;
 
-        let changes = plugins.changes(change);
         let names = |agents: &[AnyHarness]| agents.iter().map(Harness::name).collect::<Vec<_>>();
-        assert_eq!((names(&changes.add), names(&changes.remove)), (add.to_vec(), remove.to_vec()));
-        assert_eq!(names(&plugins.waiting()), waiting);
+        let changes = changes.map(|changes| (names(&changes.add), names(&changes.remove)));
+        let expected = expected.map(|(add, remove)| (add.to_vec(), remove.to_vec()));
+        assert_eq!(changes, expected);
+    }
+
+    /// A fresh setup proposes Atuin's mod, and one in an agent already keeps it as it is.
+    #[cfg(feature = "ai-harness")]
+    #[rstest]
+    #[case::fresh(None, true)]
+    #[case::with_the_mod(Some(true), true)]
+    #[case::without_the_mod(Some(false), false)]
+    fn the_mod_is_proposed_where_atuin_is_new(
+        mut found: Found,
+        #[case] plugin: Option<bool>,
+        #[case] expected: bool,
+    ) {
+        if let Some(plugin) = plugin {
+            let connection = Connection {
+                hooks: true,
+                mcp: false,
+                plugin,
+            };
+            found.connections = vec![(found.agents[0].0, connection)];
+        }
+        let plan = setup(&[]).plan(&found, true).unwrap().effective();
+        assert_eq!(plan.mods, Mods(expected));
     }
 
     #[rstest]
