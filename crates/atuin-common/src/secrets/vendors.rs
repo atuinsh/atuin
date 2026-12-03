@@ -831,4 +831,154 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
             },
         ],
     },
+    // Slack's ids have grown past the eight characters the original pattern (in the parent
+    // module) takes. Anchored to the host, as a path can have this shape.
+    Pattern {
+        name: "Slack webhook with longer ids",
+        regex: r"hooks\.slack\.com/services/(?<secret>T[a-zA-Z0-9_]{8,12}/B[a-zA-Z0-9_]{8,12}/[a-zA-Z0-9_]{24})",
+        prefilter: None,
+        #[cfg(test)]
+        tests: &[
+            Test {
+                input: concat!("https://hooks.slack.com/services/", "T00000000A00/B00000000A00/XXXXXXXXXXXXXXXXXXXXXXXX"),
+                redacted: "https://hooks.slack.com/services/****",
+            },
+        ],
+    },
+    // The prefix OpenAI began, on the keys of the many providers that copied it. This and the
+    // other short prefixes below start at a word boundary, as `flask-` and `store_` end with one.
+    Pattern {
+        name: "`sk-` prefixed API key",
+        regex: r"(?-u:\b)(?<secret>sk-[A-Za-z0-9_-]{32,})",
+        prefilter: None,
+        #[cfg(test)]
+        tests: &[
+            Test {
+                input: concat!("sk-", "proj-000000000000000000000000000000000000000000000000"),
+                redacted: REDACTED,
+            },
+        ],
+    },
+    // Atuin Hub's own
+    Pattern {
+        name: "Atuin Hub API token",
+        regex: r"(?<secret>atapi_[0-9a-f]{48})",
+        prefilter: None,
+        #[cfg(test)]
+        tests: &[
+            Test {
+                input: concat!("atapi_", "000000000000000000000000000000000000000000000000"),
+                redacted: REDACTED,
+            },
+        ],
+    },
+    Pattern {
+        name: "Google OAuth client secret",
+        regex: r"(?<secret>GOCSPX-[A-Za-z0-9_-]{28})",
+        prefilter: None,
+        #[cfg(test)]
+        tests: &[
+            Test {
+                input: concat!("GOCSPX-", "0000000000000000000000000000"),
+                redacted: REDACTED,
+            },
+        ],
+    },
+    Pattern {
+        name: "PostHog API key",
+        regex: r"(?-u:\b)(?<secret>ph[cxsp]_[A-Za-z0-9]{40,})",
+        prefilter: None,
+        #[cfg(test)]
+        tests: &[
+            Test {
+                input: concat!("phc_", "0000000000000000000000000000000000000000000"),
+                redacted: REDACTED,
+            },
+        ],
+    },
+    Pattern {
+        name: "Resend API key",
+        regex: r"(?-u:\b)(?<secret>re_[A-Za-z0-9]{8,}_[A-Za-z0-9]{20,})",
+        prefilter: None,
+        #[cfg(test)]
+        tests: &[
+            Test {
+                input: concat!("re_", "00000000_000000000000000000000000"),
+                redacted: REDACTED,
+            },
+        ],
+    },
+    Pattern {
+        name: "Tigris storage key",
+        regex: r"(?-u:\b)(?<secret>tid_[A-Za-z0-9_-]{32,}|tsec_[A-Za-z0-9_-]{48,})",
+        prefilter: None,
+        #[cfg(test)]
+        tests: &[
+            Test {
+                input: concat!("tid_", "eh_00000000000000000000000000000000000000000000000"),
+                redacted: REDACTED,
+            },
+            Test {
+                input: concat!("tsec_", "000000000000000000000000000000000000000000000000000000000000000000000000"),
+                redacted: REDACTED,
+            },
+        ],
+    },
+    Pattern {
+        name: "Fireworks AI API key",
+        regex: r"(?-u:\b)(?<secret>fw_[A-Za-z0-9]{20,})",
+        prefilter: None,
+        #[cfg(test)]
+        tests: &[
+            Test {
+                input: concat!("fw_", "00000000000000000000000"),
+                redacted: REDACTED,
+            },
+        ],
+    },
+    Pattern {
+        name: "Firecrawl API key",
+        regex: r"(?-u:\b)(?<secret>fc-[0-9a-f]{32})",
+        prefilter: None,
+        #[cfg(test)]
+        tests: &[
+            Test {
+                input: concat!("fc-", "00000000000000000000000000000000"),
+                redacted: REDACTED,
+            },
+        ],
+    },
+    // What `Phoenix.Token` signs: `SFMyNTY` is its `HS256`, encoded.
+    Pattern {
+        name: "Phoenix signed token",
+        regex: r"(?<secret>SFMyNTY\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})",
+        prefilter: None,
+        #[cfg(test)]
+        tests: &[
+            Test {
+                input: concat!("SFMyNTY.", "g2gDbQAAACQwMDAwMDAwMC0wMDAwbgYA00000000dwhpbmZpbml0eQ.0000000000000000000000000000000000000000000"),
+                redacted: REDACTED,
+            },
+        ],
+    },
+    // A command that writes a secret is recognised whatever it holds; a patch holds the data.
+    Pattern {
+        name: "Kubernetes secret create/patch",
+        regex: concat!(
+            r"(?-u:\b)kubectl\s[^\n]*?(?-u:\b)(?:create|patch|replace|edit)\s+secrets?(?-u:\b)",
+            r#"(?:[^\n]*?\s(?:-p|--patch)(?:=|[ \t]+)(?<secret>'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|[^\s"']+))?"#
+        ),
+        prefilter: None,
+        #[cfg(test)]
+        tests: &[
+            Test {
+                input: "kubectl -n hub patch secret hub-secret --type merge -p '{\"data\":{}}'",
+                redacted: "kubectl -n hub patch secret hub-secret --type merge -p ****",
+            },
+            Test {
+                input: "kubectl -n hub create secret generic hub-secret",
+                redacted: "kubectl -n hub create secret generic hub-secret",
+            },
+        ],
+    },
 ];
