@@ -22,6 +22,17 @@ pub enum Cmd {
     /// where spawning a proxy would interfere with commands that need direct console access).
     PtyProxyActive,
 
+    /// Print how process `pid` was started -- its program, arguments and environment -- encoded
+    /// for `atuin pty-proxy` to start its own shell the same way.
+    ///
+    /// The pty-proxy init runs this with its own process ID just before it execs the proxy, when
+    /// `pty_proxy.relaunch` is `original`. If the launch can't be read, or is too large to hand
+    /// down, prints why to stderr instead, and exits with status 1.
+    ShellLaunch {
+        /// The process ID of the shell.
+        pid: u32,
+    },
+
     /// Print the process ID, a NUL byte, and the path of the current running executable, without a
     /// trailing newline.
     ///
@@ -62,6 +73,33 @@ impl Cmd {
                 println!("{}", pty_proxy_answer());
                 Ok(None)
             }
+            Self::ShellLaunch { pid } => {
+                #[cfg(all(unix, feature = "pty-proxy"))]
+                {
+                    let launch = atuin_pty_proxy::ShellLaunch::of_process(*pid)
+                        .map_err(eyre::Report::from)
+                        .and_then(|launch| Ok(launch.encode()?));
+                    // Shown as the shell starts, so one line rather than a report.
+                    match launch {
+                        Ok(launch) => print!("{launch}"),
+                        Err(err) => {
+                            eprintln!(
+                                "atuin: the pty proxy starts this shell from its current \
+                                 environment, since {err}"
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                    Ok(None)
+                }
+                #[cfg(not(all(unix, feature = "pty-proxy")))]
+                {
+                    eyre::bail!(
+                        "atuin was built without the pty proxy, so it reads no launch of process \
+                         {pid}"
+                    )
+                }
+            }
             Self::PrintExe => {
                 print_exe()?;
                 Ok(None)
@@ -80,6 +118,7 @@ impl Cmd {
             // logging is even initialized.
             Self::PrepareSearchIndex
             | Self::PtyProxyActive
+            | Self::ShellLaunch { .. }
             | Self::PrintExe
             | Self::PersistClipboard => None,
         }

@@ -20,12 +20,16 @@ atuin-client = { workspace = true }
 atuin-common = { workspace = true, features = ["os"] }
 atuin-vt100 = { workspace = true }
 atuin-vte = { workspace = true }
+# Carries a shell's original launch through an environment variable to the proxy.
+base64 = { workspace = true }
 crossterm = { workspace = true }
 i18n-embed = { workspace = true }
 libc = { workspace = true }
 portable-pty = { workspace = true }
 rust-embed = { workspace = true }
 rustix = { workspace = true }
+# Reads a shell's original argv and environment (`/proc` on Linux, `KERN_PROCARGS2` on macOS).
+sysinfo = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 

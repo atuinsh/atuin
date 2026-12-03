@@ -288,7 +288,7 @@ impl Cmd {
             }
         };
 
-        print!("{}", atuin_pty_proxy::init_script(shell));
+        print!("{}", atuin_pty_proxy::init_script(shell, settings.pty_proxy.relaunch));
     }
 
     #[cfg(not(all(feature = "pty-proxy", unix)))]
