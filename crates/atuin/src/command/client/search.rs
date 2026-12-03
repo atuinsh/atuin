@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{IsTerminal as _, Write, stderr, stdout};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use atuin_client::database::{OptFilters, Sqlite, current_context};
@@ -15,7 +16,7 @@ use atuin_common::string::EscapeNonPrintablePosixExt as _;
 use atuin_common::userio::log::Held;
 use atuin_common::{userio, utils};
 use clap::Parser;
-use eyre::{Context as _, Result, bail};
+use eyre::{Context as _, Result};
 use tracing::instrument;
 
 use super::history::{JsonStyle, ListMode};
@@ -59,10 +60,10 @@ pub struct Cmd {
     after: Option<String>,
 
     #[arg(long, help = fl!("arg-search-limit"))]
-    limit: Option<i64>,
+    limit: Option<NonZeroU32>,
 
     #[arg(long, help = fl!("arg-search-offset"))]
-    offset: Option<i64>,
+    offset: Option<u32>,
 
     #[arg(long, short, help = fl!("arg-search-interactive"))]
     interactive: bool,
@@ -98,7 +99,11 @@ pub struct Cmd {
     #[arg(long, help = fl!("arg-search-delete"))]
     delete: bool,
 
-    #[arg(long, help = fl!("arg-search-delete-it-all"))]
+    #[arg(
+        long,
+        conflicts_with_all = ["limit", "offset"],
+        help = fl!("arg-search-delete-it-all")
+    )]
     delete_it_all: bool,
 
     #[arg(long, short, help = fl!("arg-search-reverse"))]
@@ -158,33 +163,6 @@ impl Cmd {
         self.interactive
     }
 
-    /// Refuse a `--limit` or `--offset` window that `--delete` or `--delete-it-all` can't honour.
-    fn check_delete_window(&self) -> Result<()> {
-        if !(self.delete || self.delete_it_all) {
-            return Ok(());
-        }
-        let flag = match (self.limit, self.offset) {
-            (Some(_), _) => "--limit",
-            (None, Some(_)) => "--offset",
-            (None, None) => return Ok(()),
-        };
-        if self.delete_it_all {
-            bail!(fl!("search-delete-it-all-window", flag = flag));
-        }
-        if let Some(limit) = self.limit.filter(|&limit| limit < 1) {
-            bail!(fl!("search-delete-limit-not-positive", limit = limit));
-        }
-        if !self.include_duplicates {
-            bail!(fl!("search-delete-window-needs-duplicates", flag = flag));
-        }
-        Ok(())
-    }
-
-    /// The history entry of the command that the shell is running, from `ATUIN_HISTORY_ID`.
-    fn running_history_id() -> Option<HistoryId> {
-        atuin_common::env::var("ATUIN_HISTORY_ID").ok()?.parse().ok()
-    }
-
     // clippy: please write this instead
     // clippy: now it has too many lines
     // me: I'll do it later OKAY
@@ -198,7 +176,7 @@ impl Cmd {
         theme: &Theme,
         held: &Held,
     ) -> Result<()> {
-        self.check_delete_window()?;
+        let action = Action::try_from(&self)?;
 
         let query = if self.query.is_empty() {
             atuin_common::env::var("ATUIN_QUERY").map_or_else(
@@ -274,8 +252,6 @@ impl Cmd {
             let shells = OrFilter::from_list(self.shell).unwrap_or_default();
             let tz = self.timezone.unwrap_or_else(|| settings.timezone.clone());
 
-            let deleting = self.delete || self.delete_it_all;
-            let windowed = self.limit.is_some() || self.offset.is_some();
             let opt_filter = OptFilters {
                 exit: &self.exit,
                 exclude_exit: &self.exclude_exit,
@@ -284,31 +260,21 @@ impl Cmd {
                 exclude_cwd: self.exclude_cwd.as_deref(),
                 before: self.before.as_deref(),
                 after: self.after.as_deref(),
-                limit: self.limit,
-                offset: self.offset,
+                limit: self.limit.map(|limit| i64::from(limit.get())),
+                offset: self.offset.map(i64::from),
                 reverse: self.reverse,
-                // Deletion removes older runs of a command along with the newest one.
-                // `check_delete_window` makes a window require `--include-duplicates`, so the
-                // search without `--delete` lists the same entries.
-                include_duplicates: self.include_duplicates || deleting,
+                include_duplicates: self.include_duplicates || action.deletes(),
                 authors: authors.as_slice_filter(),
                 shells: shells.as_slice_filter(),
                 timezone: tz.clone(),
                 dialect: settings.dialect,
-                // The shell hook saved this command before the search ran, and it would take a
-                // place in the window. Without a window, deletion removes this command if it
-                // matches, so that a query that holds a secret leaves no trace in history.
-                exclude_id: if deleting && windowed {
-                    Self::running_history_id()
-                } else {
-                    None
-                },
+                exclude_id: action.excluded_id(),
             };
 
             let entries = run_non_interactive(&settings, opt_filter, &query, &db).await?;
             let matched = !entries.is_empty();
 
-            if deleting {
+            if action.deletes() {
                 for entry in &entries {
                     userio::log::info!("history-deleting", id = entry.id.to_string());
                 }
@@ -334,6 +300,64 @@ impl Cmd {
             }
         }
         Ok(())
+    }
+}
+
+/// What `atuin search` does with the entries that it finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    /// Print the entries.
+    List,
+    /// Delete every entry that matches, including older runs of each command.
+    DeleteMatches,
+    /// Delete the entries in a `--limit`/`--offset` window, counted one history entry at a time.
+    ///
+    /// The window was asked for with `--include-duplicates`, so the search without `--delete`
+    /// lists the same entries.
+    DeleteWindow,
+}
+
+/// `--delete` with `--limit` or `--offset` but without `--include-duplicates`.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", fl!("search-delete-window-needs-duplicates"))]
+struct WindowWithoutDuplicates;
+
+impl TryFrom<&Cmd> for Action {
+    type Error = WindowWithoutDuplicates;
+
+    fn try_from(cmd: &Cmd) -> Result<Self, Self::Error> {
+        if !(cmd.delete || cmd.delete_it_all) {
+            return Ok(Self::List);
+        }
+        if cmd.limit.is_none() && cmd.offset.is_none() {
+            return Ok(Self::DeleteMatches);
+        }
+        if !cmd.include_duplicates {
+            return Err(WindowWithoutDuplicates);
+        }
+        Ok(Self::DeleteWindow)
+    }
+}
+
+impl Action {
+    const fn deletes(self) -> bool {
+        match self {
+            Self::List => false,
+            Self::DeleteMatches | Self::DeleteWindow => true,
+        }
+    }
+
+    /// The entry that the search leaves out, if any.
+    ///
+    /// The shell hook saves the running command before the search starts, and that entry would
+    /// take a place in a deletion window. `ATUIN_HISTORY_ID` holds its id. Without a window,
+    /// deletion removes the running command if it matches, so that a query that holds a secret
+    /// leaves no trace in history.
+    fn excluded_id(self) -> Option<HistoryId> {
+        match self {
+            Self::DeleteWindow => atuin_common::env::var("ATUIN_HISTORY_ID").ok()?.parse().ok(),
+            Self::List | Self::DeleteMatches => None,
+        }
     }
 }
 
@@ -393,7 +417,7 @@ mod tests {
     use clap::Parser;
     use rstest::rstest;
 
-    use super::{AuthorPattern, Cmd};
+    use super::{Action, AuthorPattern, Cmd, WindowWithoutDuplicates};
 
     #[rstest]
     #[case::default(vec![], vec![], vec![])]
@@ -428,6 +452,26 @@ mod tests {
         #[values("invalid", "9223372036854775808")] value: &str,
     ) {
         assert!(Cmd::try_parse_from(["search", flag, value]).is_err());
+    }
+
+    /// `--delete` counts a `--limit`/`--offset` window in history entries, so the window needs
+    /// `--include-duplicates`. A search that only lists entries takes a window without it.
+    #[rstest]
+    #[case::list(&[], Ok(Action::List))]
+    #[case::list_window(&["--limit", "1"], Ok(Action::List))]
+    #[case::delete(&["--delete"], Ok(Action::DeleteMatches))]
+    #[case::delete_it_all(&["--delete-it-all"], Ok(Action::DeleteMatches))]
+    #[case::limit(&["--delete", "--limit", "1", "--include-duplicates"], Ok(Action::DeleteWindow))]
+    #[case::offset(&["--delete", "--offset", "1", "--include-duplicates"], Ok(Action::DeleteWindow))]
+    #[case::limit_alone(&["--delete", "--limit", "1"], Err(WindowWithoutDuplicates))]
+    #[case::offset_alone(&["--delete", "--offset", "1"], Err(WindowWithoutDuplicates))]
+    fn a_delete_window_needs_include_duplicates(
+        #[case] args: &[&str],
+        #[case] expected: Result<Action, WindowWithoutDuplicates>,
+    ) {
+        let cmd =
+            Cmd::try_parse_from(std::iter::once("search").chain(args.iter().copied())).unwrap();
+        assert_eq!(Action::try_from(&cmd), expected);
     }
 
     #[rstest]
