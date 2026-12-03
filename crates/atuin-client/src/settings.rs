@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use atuin_common::path::{AbsPathBuf, ExpandError, PathAnchor, PathExt, RelativeTo, ShellExpanded};
+use atuin_common::secrets::BuiltinSecrets;
 // `AsDuration` is deprecated.
 #[allow(deprecated)]
 use atuin_common::time::{AsDuration, DurationSchema, Seconds};
@@ -1303,6 +1304,16 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Whether redaction removes the built-in secrets, as `secrets_filter` says.
+    #[must_use]
+    pub const fn builtin_secrets(&self) -> BuiltinSecrets {
+        if self.secrets_filter {
+            BuiltinSecrets::On
+        } else {
+            BuiltinSecrets::Off
+        }
+    }
+
     #[must_use]
     pub fn utc() -> Self {
         Self::builder()
@@ -2239,6 +2250,7 @@ mod tests {
     use atuin_common::db::SqliteDbUrl;
     use atuin_common::env::MockEnv;
     use atuin_common::path::{AbsPathBuf, PathBufExt as _};
+    use atuin_common::secrets::BuiltinSecrets;
     use config::{Config, ValueKind};
     use eyre::Result;
     use jiff::ZonedDateTime;
@@ -2968,7 +2980,10 @@ mod tests {
             "redact_patterns = [\"ACME-[0-9]{6}\"]\n",
             "sensitive_files = [\"*.secret\"]\n",
         ));
-        assert_eq!(settings.security.redactor(true).redact("id ACME-123456"), "id ****");
+        assert_eq!(
+            settings.security.redactor(BuiltinSecrets::On).redact("id ACME-123456"),
+            "id ****"
+        );
         let files = settings.security.sensitive_files(&settings.key_path);
         assert!(files.matches("notes.secret", None));
         assert!(files.matches(&settings.key_path.to_string_lossy(), None));
