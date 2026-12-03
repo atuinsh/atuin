@@ -45,7 +45,12 @@
 //!
 //! Every row carries the session's `cwd` and the model's rows its `model` and provider
 //! (`model_config.gateway_runtime.provider`). There is no per-row usage: Hermes keeps token
-//! counts per session only.
+//! counts per session, per model and task (`session_model_usage`: the conversation's calls, and
+//! auxiliary ones such as compression). The reader yields each such count as a usage row of its
+//! own whenever it grows, after the rows of the read that saw it grow. Each count is one model call
+//! whose figures only grow, so its newest row is what it spent. A count is keyed on when Hermes
+//! first counted it, so a session restored on another machine, which counts from nothing there,
+//! is a count of its own.
 //!
 //! **Titles.** `sessions.title`, which Hermes writes at the start of a turn and may upgrade from a
 //! model call later, and `/title` sets. The reader yields it as a row of its own (a title row, as
@@ -94,13 +99,13 @@ use typed_builder::TypedBuilder;
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::store::{
-    self, DB_FILE, MessageFlags, MessageRow, PROFILES_DIR, SessionRow, Store, WAL_FILE,
+    self, DB_FILE, MessageFlags, MessageRow, ModelUsage, PROFILES_DIR, SessionRow, Store, WAL_FILE,
 };
 use super::{Hermes, hermes_home};
 use crate::fs::tree_watcher::TreeWatcher;
 use crate::harnesstools::session::model::{
     Content, MessageId, ParentKind, Role, StopReason, TitleChange, TitleSource, ToolCallId,
-    ToolResult, ToolUse,
+    ToolResult, ToolUse, Usage,
 };
 use crate::harnesstools::session::synthetic::SYNTHETIC;
 use crate::harnesstools::session::{
@@ -241,13 +246,14 @@ struct Known {
     seen: Mark,
 }
 
-/// What of a session's row says its reader has something new to read: a row or a title. A
-/// rewind adds no row, and the reader checks which rows it undid when the next one lands.
+/// What of a session's row says its reader has something new to read: a row, a title or spent
+/// tokens. A rewind adds no row, and the reader checks which rows it undid when the next one lands.
 #[derive(Debug, PartialEq, Eq)]
 struct Mark {
     tip: Option<i64>,
     title: Option<String>,
     title_source: Option<String>,
+    spent_at: Option<u64>,
 }
 
 impl Mark {
@@ -256,6 +262,7 @@ impl Mark {
             tip: row.tip,
             title: row.title.clone(),
             title_source: row.title_source.clone(),
+            spent_at: row.spent_at.map(f64::to_bits),
         }
     }
 }
@@ -489,6 +496,8 @@ struct Reading {
     /// The title last yielded, and how many title rows were.
     title: Option<TitleChange>,
     titled: u32,
+    /// The usage rows yielded.
+    spent: HashSet<String>,
 }
 
 impl Reading {
@@ -571,6 +580,8 @@ struct Page {
     session: Option<SessionRow>,
     rows: Vec<MessageRow>,
     rewound: Option<HashSet<i64>>,
+    /// What the session spent.
+    usage: Vec<ModelUsage>,
     /// The row the read last yielded is gone or no longer the same: the store was replaced (a
     /// backup restored, a repair) or the session's rows rewritten, so ids past it may have been
     /// handed out again, and the read has to start over.
@@ -626,12 +637,14 @@ impl HermesSession {
                         session: None,
                         rows: Vec::new(),
                         rewound: None,
+                        usage: Vec::new(),
                         moved: true,
                     });
                 }
             }
             let session = store.session(self.id.as_ref()).await?;
             let rows = store.messages_after(self.id.as_ref(), after, PAGE).await?;
+            let usage = store.usage(self.id.as_ref()).await?;
             let rewound = if recheck && !rows.is_empty() {
                 Some(store.rewound_upto(self.id.as_ref(), after).await?)
             } else {
@@ -642,6 +655,7 @@ impl HermesSession {
                 session,
                 rows,
                 rewound,
+                usage,
                 moved: false,
             })
         }
@@ -661,7 +675,7 @@ impl HermesSession {
             let mut reading = Reading::default();
             // How many times this stream started the session over: its checkpoints' generation.
             let mut starts = 0u32;
-            // The checkpoint of the last row yielded, which a title row goes with.
+            // The checkpoint of the last row yielded, which a title or usage row goes with.
             let mut last = None;
             if let Some(from) = from {
                 match self.resume_at(from).await {
@@ -730,6 +744,18 @@ impl HermesSession {
                         reading.titled += 1;
                         reading.title = title;
                     }
+                    for spent in &page.usage {
+                        let counted = [spent.usage.input, spent.usage.output, spent.usage.cache_read]
+                            .into_iter()
+                            .any(|count| count.unwrap_or(0) > 0);
+                        let Some(at) = last.filter(|_| counted) else { continue };
+                        let row = HermesMessage::usage_row(&session.id, spent, &context);
+                        if let Kind::Usage { id, .. } = &row.kind
+                            && reading.spent.insert(id.clone())
+                        {
+                            yield Ok((at, row));
+                        }
+                    }
                     if !full {
                         break;
                     }
@@ -794,9 +820,19 @@ enum Kind {
         change: TitleChange,
         at: Option<Timestamp>,
     },
+    /// A usage row: what the session spent on a model for a task so far (see the module docs),
+    /// with its id, the one model call it stands for, and its time.
+    Usage {
+        id: String,
+        turn: String,
+        model: String,
+        provider: Option<String>,
+        usage: Usage,
+        at: Option<Timestamp>,
+    },
 }
 
-/// One conversation row of a Hermes session, or a title row the reader made.
+/// One conversation row of a Hermes session, or a title or usage row the reader made.
 #[derive(Debug, Clone)]
 pub struct HermesMessage {
     kind: Kind,
@@ -830,15 +866,42 @@ impl HermesMessage {
         }
     }
 
+    /// What `session` spent on a model for a task so far: one call whose figures grow, so each
+    /// new count is a row of its own and the newest is what it spent.
+    fn usage_row(session: &str, spent: &ModelUsage, context: &Context) -> Self {
+        // Hermes's own key for the count, and when it started it.
+        let turn = format!(
+            "hermes-usage:{session}:{}:{}:{}:{}:{}:{}",
+            spent.first_seen, spent.model, spent.provider, spent.base_url, spent.mode, spent.task
+        );
+        let counts = serde_json::to_vec(&(&turn, spent.usage)).unwrap_or_default();
+        let id = format!("{SYNTHETIC}usage-{:016x}", xxh3_64(&counts));
+        Self {
+            kind: Kind::Usage {
+                id,
+                turn,
+                model: spent.model.clone(),
+                provider: Some(spent.provider.clone()).filter(|p| !p.is_empty()),
+                usage: spent.usage,
+                at: Timestamp::from_unix_secs_f64(spent.last_seen),
+            },
+            parent: None,
+            context: Arc::new(Context {
+                parent: context.parent.clone(),
+                ..Context::default()
+            }),
+        }
+    }
+
     fn row_ref(&self) -> Option<&MessageRow> {
         match &self.kind {
             Kind::Row(row) => Some(row),
-            Kind::Title { .. } => None,
+            Kind::Title { .. } | Kind::Usage { .. } => None,
         }
     }
 
     /// Whether the row is in the conversation Hermes resumes, as it was read; `None` for a
-    /// title row.
+    /// title or usage row.
     pub(crate) fn live(&self) -> Option<bool> {
         self.row_ref().map(|row| row.live)
     }
@@ -939,7 +1002,7 @@ impl Message for HermesMessage {
     fn id(&self) -> Option<MessageId> {
         Some(MessageId::from(match &self.kind {
             Kind::Row(row) => row_key(row.id, row.message_uid.as_deref()),
-            Kind::Title { id, .. } => id.clone(),
+            Kind::Title { id, .. } | Kind::Usage { id, .. } => id.clone(),
         }))
     }
 
@@ -953,13 +1016,14 @@ impl Message for HermesMessage {
                 other => Role::Other(other.to_owned()),
             },
             Kind::Title { .. } => Role::Other(TITLE_ROW.to_owned()),
+            Kind::Usage { .. } => Role::System,
         }
     }
 
     fn timestamp(&self) -> Option<Timestamp> {
         match &self.kind {
             Kind::Row(row) => Timestamp::from_unix_secs_f64(row.timestamp),
-            Kind::Title { at, .. } => *at,
+            Kind::Title { at, .. } | Kind::Usage { at, .. } => *at,
         }
     }
 
@@ -1007,10 +1071,16 @@ impl Message for HermesMessage {
     }
 
     fn model(&self) -> Option<String> {
+        if let Kind::Usage { model, .. } = &self.kind {
+            return Some(model.clone());
+        }
         self.is_assistant().then(|| self.context.model.clone()).flatten()
     }
 
     fn provider(&self) -> Option<String> {
+        if let Kind::Usage { provider, .. } = &self.kind {
+            return provider.clone();
+        }
         self.is_assistant().then(|| self.context.provider.clone()).flatten()
     }
 
@@ -1026,6 +1096,20 @@ impl Message for HermesMessage {
             "content_filter" => StopReason::Refusal,
             other => StopReason::Other(other.to_owned()),
         })
+    }
+
+    fn usage(&self) -> Option<Usage> {
+        match &self.kind {
+            Kind::Usage { usage, .. } => Some(*usage),
+            _ => None,
+        }
+    }
+
+    fn turn_id(&self) -> Option<String> {
+        match &self.kind {
+            Kind::Usage { turn, .. } => Some(turn.clone()),
+            _ => None,
+        }
     }
 
     fn cwd(&self) -> Option<PathBuf> {
@@ -1047,7 +1131,7 @@ impl Message for HermesMessage {
     fn title(&self) -> Option<TitleChange> {
         match &self.kind {
             Kind::Title { change, .. } => Some(change.clone()),
-            Kind::Row(_) => None,
+            Kind::Row(_) | Kind::Usage { .. } => None,
         }
     }
 }

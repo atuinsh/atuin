@@ -468,6 +468,36 @@ fn task_completion(content: &str) -> Option<(&str, &str)> {
     (!task_id.is_empty()).then_some((task_id, body))
 }
 
+/// The sender and body of a message another conversation sent this one (`[Message] ...
+/// sender=<conversation> priority=... content=<body>`): a subagent's task from the conversation
+/// that started it, or a subagent's report back. A background task's sender is
+/// `<conversation>/task-<n>`, and agy's own is `system`: neither is one.
+fn agent_message(content: &str) -> Option<(&str, &str)> {
+    let (_, after) = content.split_once("[Message] ")?;
+    let (header, body) = after.split_once(" content=")?;
+    let sender = header.split(' ').find_map(|field| field.strip_prefix("sender="))?;
+    if uuid::Uuid::try_parse(sender).is_err() {
+        return None;
+    }
+    let body = body.trim_end();
+    let body = body.strip_suffix("</SYSTEM_MESSAGE>").unwrap_or(body).trim();
+    Some((sender, body))
+}
+
+/// A message from another conversation (see [`agent_message`]) as a row. The task that opens a
+/// subagent, its first step, is its prompt, as a Codex subagent's is. Agy can name the parent only
+/// after the first step lands, so the first step counts whoever sent it. Anything else another
+/// agent sent, such as a subagent's report, is the assistant's, as Codex hands it to the model.
+fn agent_row(sender: &str, body: &str, first: bool, meta: &Meta) -> (Role, Vec<Content>) {
+    let from_parent = meta.parent.as_ref().is_some_and(|(parent, _)| parent.as_ref() == sender);
+    let role = if first || from_parent {
+        Role::User
+    } else {
+        Role::Assistant
+    };
+    (role, vec![Content::Text(body.to_owned())])
+}
+
 /// The `step_index` of the first complete JSONL line in `bytes`, if any.
 fn first_step_index(bytes: &[u8]) -> Option<u64> {
     #[derive(Deserialize)]
@@ -633,6 +663,9 @@ impl Reader {
                         })],
                         None,
                     )
+                } else if let Some((sender, body)) = agent_message(&text) {
+                    let (role, content) = agent_row(sender, body, index == 0, meta);
+                    (role, content, None)
                 } else {
                     (Role::System, vec![Content::Text(text)], None)
                 }
@@ -726,6 +759,7 @@ impl Reader {
         previous: Option<String>,
         git_branch: Option<&str>,
     ) -> Option<AntigravityMessage> {
+        let first = step.step_index == 0;
         let text = step.content.as_deref().unwrap_or_default();
         let mut usage = None;
         let mut stop = None;
@@ -777,6 +811,8 @@ impl Reader {
                         output: Value::String(body.to_owned()),
                         error: failed,
                     })])
+                } else if let Some((sender, body)) = agent_message(text) {
+                    agent_row(sender, body, first, meta)
                 } else {
                     (Role::System, vec![Content::Text(text.to_owned())])
                 }

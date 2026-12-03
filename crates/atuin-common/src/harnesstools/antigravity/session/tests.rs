@@ -410,6 +410,61 @@ async fn background_task_completion_links_to_original_tool_call() {
     })]);
 }
 
+/// A message from another conversation is that agent's: the task from the conversation that
+/// started this one, or any first step, is its prompt, and a subagent's report is the assistant's.
+/// A background task's message is no such message.
+#[rstest]
+#[case::task_from_parent("9334b78e-0e78-4efa-b89a-e5d7836122cb", false, Some(Role::User))]
+#[case::report_from_subagent("468c128e-95ea-49f7-826e-35c201b167b5", false, Some(Role::Assistant))]
+#[case::task_before_agy_names_the_parent(
+    "468c128e-95ea-49f7-826e-35c201b167b5",
+    true,
+    Some(Role::User)
+)]
+#[case::background_task("9334b78e-0e78-4efa-b89a-e5d7836122cb/task-2", false, None)]
+#[case::agy_itself("system", false, None)]
+fn messages_between_agents_are_their_words(
+    #[case] sender: &str,
+    #[case] first: bool,
+    #[case] want: Option<Role>,
+) {
+    let content = format!(
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the \
+         user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T22:24:48Z sender={sender} \
+         priority=MESSAGE_PRIORITY_HIGH content=Look at </SYSTEM_MESSAGE> in the \
+         docs.\n</SYSTEM_MESSAGE>"
+    );
+    let meta = Meta {
+        parent: Some((
+            SessionId::from("9334b78e-0e78-4efa-b89a-e5d7836122cb".to_owned()),
+            ParentKind::Subagent,
+        )),
+        ..Meta::default()
+    };
+    let row = agent_message(&content).map(|(sender, body)| agent_row(sender, body, first, &meta));
+    assert_eq!(row.as_ref().map(|(role, _)| role.clone()), want);
+    if let Some((_, content)) = row {
+        let text = "Look at </SYSTEM_MESSAGE> in the docs.";
+        assert_eq!(content, [Content::Text(text.to_owned())]);
+    }
+}
+
+/// A subagent's report reaches the conversation that started it as a system message, and is kept.
+#[rstest]
+#[tokio::test]
+async fn a_subagents_report_is_a_reply() {
+    let report = json!({
+        "step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+        "created_at": "2026-11-20T04:36:49Z",
+        "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-20T04:36:49Z sender=468c128e-95ea-49f7-826e-35c201b167b5 priority=MESSAGE_PRIORITY_HIGH content=Found 3 files.\n</SYSTEM_MESSAGE>"
+    });
+    let (_app, path) = conversation(&[prompt(0, "explore"), report]);
+
+    let rows = read(&path).await;
+    assert_eq!(rows[1].role(), Role::Assistant);
+    assert_eq!(rows[1].content(), [Content::Text("Found 3 files.".to_owned())]);
+}
+
 /// A native fork whose transcript starts after step 0 reads its inherited prefix from
 /// `conversations/<id>.db` and chains the first transcript line onto it.
 #[rstest]

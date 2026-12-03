@@ -557,8 +557,20 @@ pub(super) fn withhold_written(input: &mut Value) {
 }
 
 /// The keys a call names a file under, kept when what it writes isn't.
-const PATH_KEYS: &[&str] =
-    &["file_path", "filePath", "path", "notebook_path", "filename", "file", "paths", "file_paths"];
+const PATH_KEYS: &[&str] = &[
+    "file_path",
+    "filePath",
+    "path",
+    "notebook_path",
+    "filename",
+    "file",
+    "paths",
+    "file_paths",
+    // Antigravity's and Cursor's.
+    "Path",
+    "TargetFile",
+    "target_file",
+];
 
 /// About the length of [`clip`]'s note.
 const NOTE: usize = 40;
@@ -925,6 +937,10 @@ mod tests {
     #[case::codex_arguments(
         json!(r#"{"path":".env","content":"A=1"}"#),
         json!(json!({"path": ".env", "content": WITHHELD}).to_string()),
+    )]
+    #[case::antigravity(
+        json!({"TargetFile": "/work/.env", "CodeContent": "A=1"}),
+        json!({"TargetFile": "/work/.env", "CodeContent": WITHHELD}),
     )]
     #[case::patch(
         json!("*** Begin Patch\n*** Update File: .env\n@@\n-A=1\n+A=2\n*** End Patch"),
