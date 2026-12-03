@@ -15,7 +15,7 @@ appended with a wildcard).
 | `--timezone`/`--tz`  | Timezone to display times in and to read `--before`/`--after` in (default: configured `timezone`) |
 | `--interactive`/`-i` | Open the interactive search UI (default: false)                               |
 | `--human`            | Use human-readable formatting for the timestamp and duration (default: false) |
-| `--limit`            | Limit the number of results (default: none)                                   |
+| `--limit`            | Return at most this many results, which must be 1 or more (default: none)     |
 | `--offset`           | Offset from the start of the results (default: none)                          |
 | `--delete`           | Delete history matching this query. With `--limit` or `--offset`, it needs `--include-duplicates` |
 | `--delete-it-all`    | Delete all shell history                                                      |

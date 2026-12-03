@@ -45,8 +45,8 @@ atuin search --delete "^curl https://internal"
 You can combine `--delete` with any search filter:
 
 ```shell
-# Delete all failed commands run from a specific directory
-atuin search --delete --exit 1 --cwd /home/user/experiments
+# Delete the failed make commands that ran in a specific directory
+atuin search --delete --exit 1 --cwd /home/user/experiments make
 
 # Delete commands matching a pattern that ran before a certain date
 atuin search --delete --before "2024-01-01" "^tmp-script"
@@ -56,7 +56,7 @@ atuin search --delete --exit 0 --after "yesterday 3pm" cargo
 ```
 
 !!! warning
-    `--delete` requires a query or filter. It won't run without one. This is intentional to prevent accidental bulk deletion.
+    `--delete` requires a query, or `--limit` to delete only the newest entries. Filters such as `--exit` don't replace the query. This is intentional to prevent accidental bulk deletion.
 
 ### Deleting the most recent entries
 
