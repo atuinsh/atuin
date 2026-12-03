@@ -67,7 +67,7 @@ impl HistoryRecord {
                 // 0 -> a history create
                 encode::write_u8(&mut output, 0)?;
 
-                let bytes = history.serialize()?;
+                let bytes = history.encode_record()?;
 
                 encode::write_bin(&mut output, &bytes.0)?;
             }
@@ -99,8 +99,8 @@ impl HistoryRecord {
                 // written by write_bin above
                 let _ = decode::read_bin_len(&mut bytes).map_err(error_report)?;
 
-                let record =
-                    History::deserialize(bytes.remaining_slice(), version).map_err(error_report)?;
+                let record = History::decode_record(bytes.remaining_slice(), version)
+                    .map_err(error_report)?;
 
                 Ok(Self::Create(record))
             }

@@ -249,6 +249,13 @@ arg-history-last-format = Available variables: {"{"}command{"}"}, {"{"}directory
         Available variables: {"{"}command{"}"}, {"{"}directory{"}"}, {"{"}duration{"}"}, {"{"}user{"}"}, {"{"}host{"}"}, {"{"}author{"}"}, {"{"}intent{"}"}, {"{"}time{"}"}, {"{"}session{"}"}, {"{"}uuid{"}"} and {"{"}relativetime{"}"}.
 
         Example: --format "{"{"}time{"}"} - [{"{"}duration{"}"}] - {"{"}directory{"}"}$\t{"{"}command{"}"}"
+arg-history-style = Print each entry as JSON, with all of its fields
+    .long = 
+        Print each entry as JSON, with all of its fields.
+
+        An entry has id, timestamp, duration_ns, exit, command, cwd, session, hostname, author, intent, deleted_at, shell and author_kind. Timestamps are RFC 3339 in UTC. While a command is still running, its exit and duration_ns are -1.
+value-history-style-json = A single JSON array of history entries
+value-history-style-ndjson = Newline-delimited JSON: one history entry per line
 cmd-history-prune = Delete history entries matching the configured exclusion filters
 arg-history-dry-run = List matching history lines without performing the actual deletion
 cmd-history-dedup = Delete duplicate history entries (that have the same command, cwd and hostname)
