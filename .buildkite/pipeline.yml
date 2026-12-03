@@ -25,8 +25,11 @@
 # Linux queue also made for this pipeline.
 #
 # Scheduled builds (the nightly schedule, set in the pipeline settings) run
-# everything plus the nightly tests, which also keeps main's cache entries
-# from expiring.
+# everything plus the nightly tests. They are the atuin pipeline's only main
+# builds: its filter condition skips pushes to main, which come from mono's
+# subtree-sync after mono's land and main builds have built the same tree.
+# The nightly saves the main cache entries that atuin's PR builds restore,
+# and keeps them from expiring.
 
 # YAML anchors for what the steps below repeat; Buildkite ignores this key.
 common:
@@ -191,13 +194,18 @@ steps:
     timeout_in_minutes: 45
     env:
       <<: *test-engine
-      CARGO_TOOLS: nextest bktec
+      # pnpm: --all-features builds atuin's agent plugin.
+      CARGO_TOOLS: nextest bktec pnpm
       BREW_PACKAGES: "bash fish"
       ATUIN_E2E_REQUIRE_SHELLS: "1"
     command:
       - *restore-macos
       - *toolchain
       - .buildkite/scripts/build-tests.sh macos --lib --bins --test "e2e_*"
+      # Here rather than in the macOS check, so a PR build takes one macOS
+      # agent. No system libssl on macOS: --all-features builds vendored
+      # OpenSSL, as the old GitHub Actions job did.
+      - 'section ":mag: check (all features)" cargo check --all-features --workspace'
       - *prune
       - *save-target
       # Test with Homebrew's bash, not macOS's /bin/bash 3.2.
@@ -229,41 +237,24 @@ steps:
       - 'section ":package: cargo fetch" cargo fetch --locked'
       # Registry contents are the same for every step; this one saves them.
       - .buildkite/scripts/cache-save.sh --name cargo_registry
-      - 'section ":mag: check (no features)" cargo check --no-default-features --workspace'
-      - 'section ":mag: check (sync)" cargo check --no-default-features --features sync --workspace'
-      - 'section ":mag: check (server)" cargo check -p atuin-server'
-      - 'section ":mag: check (client only)" cargo check --no-default-features --features client --workspace'
-      # The README's `cargo install` for a binary without the AI features, so
-      # keep the two feature lists in sync.
-      - 'section ":mag: check (without ai)" cargo check -p atuin --locked --no-default-features --features client,sync,check-update,daemon,pty-proxy'
-      - 'section ":mag: check (release profile)" cargo check --workspace --locked --release'
+      - .buildkite/scripts/check-variants.sh
       - *prune
       - *save-target
 
+  # The macOS tests step checks --all-features. This step checks the other
+  # feature sets, which PR builds check on Linux only.
   - label: ":mag: Check (macOS)"
     key: check-macos
+    if: build.pull_request.id == null
     agents: *macos-large
     timeout_in_minutes: 45
-    env:
-      # --all-features builds atuin's agent plugin, which takes pnpm.
-      CARGO_TOOLS: pnpm
     command:
       - *restore-macos
       - *toolchain
       - 'section ":package: cargo fetch" cargo fetch --locked'
       # The registry key includes the OS, so macOS saves its own.
       - .buildkite/scripts/cache-save.sh --name cargo_registry --name downloads
-      # No system libssl on macOS: --all-features builds vendored OpenSSL,
-      # as the old GitHub Actions job did.
-      - 'section ":mag: check (all features)" cargo check --all-features --workspace'
-      - 'section ":mag: check (no features)" cargo check --no-default-features --workspace'
-      - 'section ":mag: check (sync)" cargo check --no-default-features --features sync --workspace'
-      - 'section ":mag: check (server)" cargo check -p atuin-server'
-      - 'section ":mag: check (client only)" cargo check --no-default-features --features client --workspace'
-      # The README's `cargo install` for a binary without the AI features, so
-      # keep the two feature lists in sync.
-      - 'section ":mag: check (without ai)" cargo check -p atuin --locked --no-default-features --features client,sync,check-update,daemon,pty-proxy'
-      - 'section ":mag: check (release profile)" cargo check --workspace --locked --release'
+      - .buildkite/scripts/check-variants.sh
       - *prune
       - *save-target
 
@@ -339,8 +330,20 @@ steps:
       - .buildkite/scripts/cache-save.sh --name apt_debs --name downloads
       - 'section ":art: cargo fmt --check" cargo fmt -- --check'
 
+  # Only when a manifest, the lockfile or deny's own setup changes. New
+  # advisories need none of these, so scheduled builds, which ignore
+  # if_changed, catch those.
   - label: ":no_entry: cargo-deny"
     key: deny
+    if_changed:
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "crates/*/Cargo.toml"
+      - "vendor/*/Cargo.toml"
+      - "deny.toml"
+      - "crates/*/deny.toml"
+      - ".buildkite/pipeline.yml"
+      - ".buildkite/scripts/toolchain.sh"
     timeout_in_minutes: 15
     retry: *infra-retry
     env:

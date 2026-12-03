@@ -9,8 +9,8 @@ use clap::Parser;
 use eyre::{Result, bail};
 use secrecy::ExposeSecret;
 
-use super::PasswordArg;
 use super::login::or_user_input;
+use super::{NewPassword, PasswordArg};
 use crate::i18n::fl;
 
 #[derive(Parser, Debug)]
@@ -119,7 +119,7 @@ impl Cmd {
             let username = or_user_input(self.username.clone(), &fl!("prompt-username"));
             let email = or_user_input(self.email.clone(), &fl!("prompt-email"));
             let password = PasswordArg::resolve(self.password.as_ref(), std::io::stdin().lock())?
-                .unwrap_or_else(super::login::read_user_password);
+                .map_or_else(|| NewPassword::Register.read(), Ok)?;
 
             if password.expose_secret().is_empty() {
                 bail!(fl!("account-provide-password"));

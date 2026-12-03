@@ -3,6 +3,7 @@ import type { Harness } from '@atuin/modkit'
 import { Conversation } from './conversation'
 import { LocalThread } from './local-thread'
 import { Outcome } from './outcome'
+import { TeamThread } from './team-thread'
 import type { Source } from './viewed'
 
 const DEFAULT_MODEL = 'haiku'
@@ -24,7 +25,8 @@ export class Pull {
 
   /**
    * Summarises the thread `source` names, as `read` gives it, and appends the summary to this
-   * session for the model to read, with `readMore`: how the model reads more of it.
+   * session for the model to read, with `readMore`: how the model reads more of it. The summary,
+   * once the session took it.
    */
   async of({
     source,
@@ -48,9 +50,11 @@ export class Pull {
       timeoutMs: SUMMARY_TIMEOUT_MS,
     })
     if (!summary.isAnswered) return Outcome.failed(`the summary failed (${summary.detail})`)
-    const note = [Pull.#from(source), '', summary.text.trim(), '', readMore].join('\n')
-    if ((await this.#harness.inject(note)) === 'dropped') return Outcome.failed('the session refused the summary')
-    return Outcome.ok(note)
+    const text = summary.text.trim()
+    const delivery = await this.#harness.inject([Pull.#from(source), '', text, '', readMore].join('\n'))
+    if (delivery === 'dropped') return Outcome.failed('the session refused the summary')
+    this.#harness.log(`Pulled context of Atuin Session '${source.thread.title}'`)
+    return Outcome.ok(text)
   }
 
   /** Where a pulled thread came from, as the row it leaves the model starts. */
@@ -60,7 +64,7 @@ export class Pull {
     if (source.kind === 'team') {
       return [
         `Context pulled in from ${source.thread.owner}'s Octavo thread "${thread.title}", shared with ${source.org}`,
-        `(cwd ${thread.cwd}${branch}, share_id ${source.thread.share_id}).`,
+        `(cwd ${thread.cwd}${branch}, ${TeamThread.ids(source.thread)}).`,
       ].join('\n')
     }
     const agent = LocalThread.agentName(source.thread.harness)

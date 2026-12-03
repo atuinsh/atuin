@@ -36,7 +36,8 @@ caches:
       - target
       # v3: check and clippy build different feature sets, and the tests
       # build in build-tests.
-      - v3
+      # v4: the macOS tests step also checks --all-features.
+      - v4
       - agent: step
       - agent: os
       - agent: arch

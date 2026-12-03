@@ -5,10 +5,10 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  '@atuin/modkit': github:atuinsh/modkit#896988b26430f752c28fc0a3f1098653a96e5b15&path:/modkit
-  '@atuin/modkit-compiler': github:atuinsh/modkit#896988b26430f752c28fc0a3f1098653a96e5b15&path:/modkit-compiler
-  '@atuin/modkit-target': github:atuinsh/modkit#896988b26430f752c28fc0a3f1098653a96e5b15&path:/modkit-target
-  '@atuin/modkit-target-node': github:atuinsh/modkit#896988b26430f752c28fc0a3f1098653a96e5b15&path:/modkit-target-node
+  '@atuin/modkit': github:atuinsh/modkit#c95d287c2ae541c9c48ab54a6ef871881560ab74&path:/modkit
+  '@atuin/modkit-compiler': github:atuinsh/modkit#c95d287c2ae541c9c48ab54a6ef871881560ab74&path:/modkit-compiler
+  '@atuin/modkit-target': github:atuinsh/modkit#c95d287c2ae541c9c48ab54a6ef871881560ab74&path:/modkit-target
+  '@atuin/modkit-target-node': github:atuinsh/modkit#c95d287c2ae541c9c48ab54a6ef871881560ab74&path:/modkit-target-node
   es-toolkit: ^1.53.2
   scule: ^1.3.0
   valibot: ^1.5.0
@@ -18,27 +18,30 @@ importers:
   .:
     dependencies:
       '@atuin/modkit':
-        specifier: github:atuinsh/modkit#896988b26430f752c28fc0a3f1098653a96e5b15&path:/modkit
-        version: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2)
+        specifier: github:atuinsh/modkit#c95d287c2ae541c9c48ab54a6ef871881560ab74&path:/modkit
+        version: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2)
       valibot:
         specifier: ^1.5.0
         version: 1.5.0(typescript@7.0.2)
     devDependencies:
       '@atuin/modkit-claude-code':
-        specifier: github:atuinsh/modkit#896988b26430f752c28fc0a3f1098653a96e5b15&path:/modkit-claude-code
-        version: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-claude-code(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2))
+        specifier: github:atuinsh/modkit#c95d287c2ae541c9c48ab54a6ef871881560ab74&path:/modkit-claude-code
+        version: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-claude-code(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))
       '@atuin/modkit-cli':
-        specifier: github:atuinsh/modkit#896988b26430f752c28fc0a3f1098653a96e5b15&path:/modkit-cli
-        version: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-cli(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2))
+        specifier: github:atuinsh/modkit#c95d287c2ae541c9c48ab54a6ef871881560ab74&path:/modkit-cli
+        version: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-cli(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))
       '@atuin/modkit-codex':
-        specifier: github:atuinsh/modkit#896988b26430f752c28fc0a3f1098653a96e5b15&path:/modkit-codex
-        version: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-codex(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(typescript@7.0.2)
+        specifier: github:atuinsh/modkit#c95d287c2ae541c9c48ab54a6ef871881560ab74&path:/modkit-codex
+        version: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-codex(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(typescript@7.0.2)
       '@atuin/modkit-opencode':
-        specifier: github:atuinsh/modkit#896988b26430f752c28fc0a3f1098653a96e5b15&path:/modkit-opencode
-        version: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-opencode(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(@opencode/plugin@2.4.1(@opentelemetry/semantic-conventions@1.45.0)(@opentui/core@0.8.4(typescript@7.0.2)(web-tree-sitter@0.25.10))(@opentui/solid@0.8.4(solid-js@1.9.20)(typescript@7.0.2)(web-tree-sitter@0.25.10))(redis@6.4.0(@opentelemetry/api@1.9.0))(solid-js@1.9.20)(vite@8.3.8(@types/node@26.6.7)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0)))(@opentui/core@0.8.4(typescript@7.0.2)(web-tree-sitter@0.25.10))(@opentui/solid@0.8.4(solid-js@1.9.20)(typescript@7.0.2)(web-tree-sitter@0.25.10))(solid-js@1.9.20)(typescript@7.0.2)
+        specifier: github:atuinsh/modkit#c95d287c2ae541c9c48ab54a6ef871881560ab74&path:/modkit-opencode
+        version: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-opencode(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(@opencode/plugin@2.4.1(@opentelemetry/semantic-conventions@1.45.0)(@opentui/core@0.8.4(typescript@7.0.2)(web-tree-sitter@0.25.10))(@opentui/solid@0.8.4(solid-js@1.9.20)(typescript@7.0.2)(web-tree-sitter@0.25.10))(redis@6.4.0(@opentelemetry/api@1.9.0))(solid-js@1.9.20)(vite@8.3.8(@types/node@26.6.7)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0)))(@opentui/core@0.8.4(typescript@7.0.2)(web-tree-sitter@0.25.10))(@opentui/solid@0.8.4(solid-js@1.9.20)(typescript@7.0.2)(web-tree-sitter@0.25.10))(solid-js@1.9.20)(typescript@7.0.2)
       '@atuin/modkit-pi':
-        specifier: github:atuinsh/modkit#896988b26430f752c28fc0a3f1098653a96e5b15&path:/modkit-pi
-        version: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-pi(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0))(@earendil-works/pi-tui@1.6.0)(typescript@7.0.2)
+        specifier: github:atuinsh/modkit#c95d287c2ae541c9c48ab54a6ef871881560ab74&path:/modkit-pi
+        version: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-pi(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0))(@earendil-works/pi-tui@1.6.0)(typescript@7.0.2)
+      node:
+        specifier: runtime:26.12.1
+        version: runtime:26.12.1
       tsx:
         specifier: ^4.20.0
         version: 4.23.15
@@ -61,32 +64,31 @@ packages:
       zod:
         optional: true
 
-  '@atuin/modkit-claude-code@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-claude-code':
-    resolution: {gitHosted: true, integrity: sha512-ZKOPqtgmn2YiVoXlqRLb+nMf4qw5JX3j0Trm45vNnSDwGa/PI+vMOdJMRq86TMMeLkodHTa1/ifMjuEeL2NLig==, path: /modkit-claude-code, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15}
+  '@atuin/modkit-claude-code@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-claude-code':
+    resolution: {gitHosted: true, integrity: sha512-xa+8dqou2Fb21v2EyBc/zEjrAkTUl4ozyv2SpJ4SWe6VBK55RFEkY0/FqkDuTtLvwEHLGPOIMpWV8EJuTQiwfw==, path: /modkit-claude-code, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74}
     version: 0.0.0
     peerDependencies:
       '@atuin/modkit-target': workspace:^
 
-  '@atuin/modkit-cli@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-cli':
-    resolution: {gitHosted: true, integrity: sha512-ZKOPqtgmn2YiVoXlqRLb+nMf4qw5JX3j0Trm45vNnSDwGa/PI+vMOdJMRq86TMMeLkodHTa1/ifMjuEeL2NLig==, path: /modkit-cli, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15}
+  '@atuin/modkit-cli@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-cli':
+    resolution: {gitHosted: true, integrity: sha512-xa+8dqou2Fb21v2EyBc/zEjrAkTUl4ozyv2SpJ4SWe6VBK55RFEkY0/FqkDuTtLvwEHLGPOIMpWV8EJuTQiwfw==, path: /modkit-cli, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74}
     version: 0.0.0
     hasBin: true
     peerDependencies:
       '@atuin/modkit-target': workspace:^
 
-  '@atuin/modkit-codex@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-codex':
-    resolution: {gitHosted: true, integrity: sha512-ZKOPqtgmn2YiVoXlqRLb+nMf4qw5JX3j0Trm45vNnSDwGa/PI+vMOdJMRq86TMMeLkodHTa1/ifMjuEeL2NLig==, path: /modkit-codex, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15}
+  '@atuin/modkit-codex@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-codex':
+    resolution: {gitHosted: true, integrity: sha512-xa+8dqou2Fb21v2EyBc/zEjrAkTUl4ozyv2SpJ4SWe6VBK55RFEkY0/FqkDuTtLvwEHLGPOIMpWV8EJuTQiwfw==, path: /modkit-codex, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74}
     version: 0.0.0
     peerDependencies:
       '@atuin/modkit-target': workspace:^
 
-  '@atuin/modkit-compiler@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-compiler':
-    resolution: {gitHosted: true, integrity: sha512-ZKOPqtgmn2YiVoXlqRLb+nMf4qw5JX3j0Trm45vNnSDwGa/PI+vMOdJMRq86TMMeLkodHTa1/ifMjuEeL2NLig==, path: /modkit-compiler, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15}
+  '@atuin/modkit-compiler@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-compiler':
+    resolution: {gitHosted: true, integrity: sha512-xa+8dqou2Fb21v2EyBc/zEjrAkTUl4ozyv2SpJ4SWe6VBK55RFEkY0/FqkDuTtLvwEHLGPOIMpWV8EJuTQiwfw==, path: /modkit-compiler, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74}
     version: 0.0.0
 
-  '@atuin/modkit-opencode@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-opencode':
-    resolution: {gitHosted: true, integrity: sha512-ZKOPqtgmn2YiVoXlqRLb+nMf4qw5JX3j0Trm45vNnSDwGa/PI+vMOdJMRq86TMMeLkodHTa1/ifMjuEeL2NLig==, path: /modkit-opencode, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15}
-    version: 0.0.0
+  '@atuin/modkit-opencode@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-opencode':
+    resolution: {gitHosted: true, integrity: sha512-xa+8dqou2Fb21v2EyBc/zEjrAkTUl4ozyv2SpJ4SWe6VBK55RFEkY0/FqkDuTtLvwEHLGPOIMpWV8EJuTQiwfw==, path: /modkit-opencode, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74}
     peerDependencies:
       '@atuin/modkit-target': workspace:^
       '@opencode/plugin': ^2.2.6
@@ -94,28 +96,27 @@ packages:
       '@opentui/solid': ^0.8.4
       solid-js: ^1.9.17
 
-  '@atuin/modkit-pi@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-pi':
-    resolution: {gitHosted: true, integrity: sha512-ZKOPqtgmn2YiVoXlqRLb+nMf4qw5JX3j0Trm45vNnSDwGa/PI+vMOdJMRq86TMMeLkodHTa1/ifMjuEeL2NLig==, path: /modkit-pi, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15}
+  '@atuin/modkit-pi@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-pi':
+    resolution: {gitHosted: true, integrity: sha512-xa+8dqou2Fb21v2EyBc/zEjrAkTUl4ozyv2SpJ4SWe6VBK55RFEkY0/FqkDuTtLvwEHLGPOIMpWV8EJuTQiwfw==, path: /modkit-pi, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74}
     version: 0.0.0
     peerDependencies:
       '@atuin/modkit-target': workspace:^
       '@earendil-works/pi-coding-agent': ^1.6.0
       '@earendil-works/pi-tui': ^1.6.0
 
-  '@atuin/modkit-target-node@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target-node':
-    resolution: {gitHosted: true, integrity: sha512-ZKOPqtgmn2YiVoXlqRLb+nMf4qw5JX3j0Trm45vNnSDwGa/PI+vMOdJMRq86TMMeLkodHTa1/ifMjuEeL2NLig==, path: /modkit-target-node, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15}
+  '@atuin/modkit-target-node@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target-node':
+    resolution: {gitHosted: true, integrity: sha512-xa+8dqou2Fb21v2EyBc/zEjrAkTUl4ozyv2SpJ4SWe6VBK55RFEkY0/FqkDuTtLvwEHLGPOIMpWV8EJuTQiwfw==, path: /modkit-target-node, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74}
     version: 0.0.0
     peerDependencies:
       '@atuin/modkit-target': workspace:^
 
-  '@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target':
-    resolution: {gitHosted: true, integrity: sha512-ZKOPqtgmn2YiVoXlqRLb+nMf4qw5JX3j0Trm45vNnSDwGa/PI+vMOdJMRq86TMMeLkodHTa1/ifMjuEeL2NLig==, path: /modkit-target, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15}
-    version: 0.0.0
+  '@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target':
+    resolution: {gitHosted: true, integrity: sha512-xa+8dqou2Fb21v2EyBc/zEjrAkTUl4ozyv2SpJ4SWe6VBK55RFEkY0/FqkDuTtLvwEHLGPOIMpWV8EJuTQiwfw==, path: /modkit-target, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74}
     peerDependencies:
       '@atuin/modkit': workspace:^
 
-  '@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit':
-    resolution: {gitHosted: true, integrity: sha512-ZKOPqtgmn2YiVoXlqRLb+nMf4qw5JX3j0Trm45vNnSDwGa/PI+vMOdJMRq86TMMeLkodHTa1/ifMjuEeL2NLig==, path: /modkit, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15}
+  '@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit':
+    resolution: {gitHosted: true, integrity: sha512-xa+8dqou2Fb21v2EyBc/zEjrAkTUl4ozyv2SpJ4SWe6VBK55RFEkY0/FqkDuTtLvwEHLGPOIMpWV8EJuTQiwfw==, path: /modkit, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74}
     version: 0.0.0
 
   '@aws-crypto/crc32@5.2.0':
@@ -1924,6 +1925,7 @@ packages:
 
   jsonparse@1.3.1:
     resolution: {integrity: sha512-POQXvpdL69+CluYsillJ7SUhKvytYjW9vG/GKpnf+xP8UWgYEM/RaMzHHofbALDiKbbP1W8UEYmgGl39WkPZsg==}
+    engines: {'0': node >= 0.2.0}
 
   just-diff-apply@5.5.0:
     resolution: {integrity: sha512-OYTthRfSh55WOItVqwpefPtNt2VdKsq5AnAK6apdtR6yCH8pr0CmSr710J0Mf+WdQy7K/OzMy7K2MgAfdQURDw==}
@@ -2144,6 +2146,138 @@ packages:
   node-releases@2.0.65:
     resolution: {integrity: sha512-PfvofsGQ+MiOQIPkX9fU8ELUWmy5zL74CdQaph/ismKszfFkfwXaw0cGiwbwym2hT9k5+mdyl8O5WQ1MD8EHmA==}
     engines: {node: '>=18'}
+
+  node@runtime:26.12.1:
+    resolution:
+      type: variations
+      variants:
+        - resolution:
+            archive: tarball
+            bin:
+              node: bin/node
+            integrity: sha256-DLlub0CRtke2b4EQMNXEvw0Kbm9H5B4SSBe2RMr/kcE=
+            type: binary
+            url: https://nodejs.org/download/release/v26.12.1/node-v26.12.1-aix-ppc64.tar.gz
+          targets:
+            - cpu: ppc64
+              os: aix
+        - resolution:
+            archive: tarball
+            bin:
+              node: bin/node
+            integrity: sha256-GQHVOZEsAq+hDRzBJpQ6iFWn7t6+gwEZRjRw215sWeg=
+            type: binary
+            url: https://nodejs.org/download/release/v26.12.1/node-v26.12.1-darwin-arm64.tar.gz
+          targets:
+            - cpu: arm64
+              os: darwin
+        - resolution:
+            archive: tarball
+            bin:
+              node: bin/node
+            integrity: sha256-uFwupEIK0LxKvy3Gzx9VEw7WgfHKv2DPP1JuTJ4nEv8=
+            type: binary
+            url: https://nodejs.org/download/release/v26.12.1/node-v26.12.1-darwin-x64.tar.gz
+          targets:
+            - cpu: x64
+              os: darwin
+        - resolution:
+            archive: tarball
+            bin:
+              node: bin/node
+            integrity: sha256-psAa9FndiXKrP7CO5dqBJE0muoxJRKYtW7uoxZeuFU8=
+            type: binary
+            url: https://nodejs.org/download/release/v26.12.1/node-v26.12.1-linux-arm64.tar.gz
+          targets:
+            - cpu: arm64
+              os: linux
+        - resolution:
+            archive: tarball
+            bin:
+              node: bin/node
+            integrity: sha256-lnFXnUWHMf6rAX+bGZ8hUAVKtxkQotbN81QAQoUbMnA=
+            type: binary
+            url: https://nodejs.org/download/release/v26.12.1/node-v26.12.1-linux-ppc64le.tar.gz
+          targets:
+            - cpu: ppc64le
+              os: linux
+        - resolution:
+            archive: tarball
+            bin:
+              node: bin/node
+            integrity: sha256-2oK09HBZlNL5IpHjStc2IHpaa4sTm2k5OHXYEwLtedg=
+            type: binary
+            url: https://nodejs.org/download/release/v26.12.1/node-v26.12.1-linux-s390x.tar.gz
+          targets:
+            - cpu: s390x
+              os: linux
+        - resolution:
+            archive: tarball
+            bin:
+              node: bin/node
+            integrity: sha256-Q8QG48qIFItZaBoHu5Ru3HXeAF1e9IuZg1IizyyHiT0=
+            type: binary
+            url: https://nodejs.org/download/release/v26.12.1/node-v26.12.1-linux-x64-musl.tar.gz
+          targets:
+            - cpu: x64
+              os: linux
+              libc: musl
+        - resolution:
+            archive: tarball
+            bin:
+              node: bin/node
+            integrity: sha256-D9Hrd3BZj1KiGZXt9u01/GkEAPpDfCOGrzKVGekUMTI=
+            type: binary
+            url: https://nodejs.org/download/release/v26.12.1/node-v26.12.1-linux-x64.tar.gz
+          targets:
+            - cpu: x64
+              os: linux
+        - resolution:
+            archive: zip
+            bin:
+              node: node.exe
+            integrity: sha256-NFZ1ge5jlns3r7a3oMxjotVQpD1dg4rbdZgtfjVvLiw=
+            prefix: node-v26.12.1-win-arm64
+            type: binary
+            url: https://nodejs.org/download/release/v26.12.1/node-v26.12.1-win-arm64.zip
+          targets:
+            - cpu: arm64
+              os: win32
+        - resolution:
+            archive: zip
+            bin:
+              node: node.exe
+            integrity: sha256-s+/Vxwy6MwjtRufmmam4qsB1u8awJ/yznITDGswl4rQ=
+            prefix: node-v26.12.1-win-x64
+            type: binary
+            url: https://nodejs.org/download/release/v26.12.1/node-v26.12.1-win-x64.zip
+          targets:
+            - cpu: x64
+              os: win32
+        - resolution:
+            archive: tarball
+            bin:
+              node: bin/node
+            integrity: sha256-w2lFUfbLiI/gvvtMsuE//kWwuyUo7BQefDopp9eXTRM=
+            type: binary
+            url: https://unofficial-builds.nodejs.org/download/release/v26.12.1/node-v26.12.1-linux-arm64-musl.tar.gz
+          targets:
+            - cpu: arm64
+              os: linux
+              libc: musl
+        - resolution:
+            archive: tarball
+            bin:
+              node: bin/node
+            integrity: sha256-i/nMDn+OPH7FNo3KGSQsrWUbawnTW83PKQrD+Akl6N0=
+            type: binary
+            url: https://unofficial-builds.nodejs.org/download/release/v26.12.1/node-v26.12.1-linux-x64-musl.tar.gz
+          targets:
+            - cpu: x64
+              os: linux
+              libc: musl
+    version: 26.12.1
+    hasBin: true
 
   nopt@9.0.0:
     resolution: {integrity: sha512-Zhq3a+yFKrYwSBluL4H9XP3m3y5uvQkB/09CwDruCiRmR/UJYnn9W4R48ry0uGC70aeTPKLynBtscP9efFFcPw==}
@@ -2680,32 +2814,30 @@ snapshots:
       json-schema-to-ts: 3.1.1
       standardwebhooks: 1.3.0
 
-  '@atuin/modkit-claude-code@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-claude-code(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2))':
+  '@atuin/modkit-claude-code@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-claude-code(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))':
     dependencies:
-      '@atuin/modkit-target': https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2)
+      '@atuin/modkit-target': https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2)
       knitwork: 1.3.0
       rolldown: 1.3.3
       scule: 1.3.0
 
-  '@atuin/modkit-cli@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-cli(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2))':
+  '@atuin/modkit-cli@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-cli(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))':
     dependencies:
-      '@atuin/modkit-compiler': https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-compiler
-      '@atuin/modkit-target': https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2)
+      '@atuin/modkit-compiler': https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-compiler
+      '@atuin/modkit-target': https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2)
       chokidar: 6.0.0
       citty: 0.2.2
       es-toolkit: 1.53.2
 
-  '@atuin/modkit-codex@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-codex(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(typescript@7.0.2)':
+  '@atuin/modkit-codex@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-codex(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(typescript@7.0.2)':
     dependencies:
-      '@atuin/modkit-target': https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2)
-      '@atuin/modkit-target-node': https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target-node(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(typescript@7.0.2)
-      es-toolkit: 1.53.2
-      knitwork: 1.3.0
+      '@atuin/modkit-target': https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2)
+      '@atuin/modkit-target-node': https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target-node(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(typescript@7.0.2)
       valibot: 1.5.0(typescript@7.0.2)
     transitivePeerDependencies:
       - typescript
 
-  '@atuin/modkit-compiler@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-compiler':
+  '@atuin/modkit-compiler@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-compiler':
     dependencies:
       '@sindresorhus/slugify': 4.0.1
       canonicalize: 5.1.0
@@ -2716,52 +2848,49 @@ snapshots:
       typescript: 7.0.2
       valibot: 1.5.0(typescript@7.0.2)
 
-  '@atuin/modkit-opencode@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-opencode(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(@opencode/plugin@2.4.1(@opentelemetry/semantic-conventions@1.45.0)(@opentui/core@0.8.4(typescript@7.0.2)(web-tree-sitter@0.25.10))(@opentui/solid@0.8.4(solid-js@1.9.20)(typescript@7.0.2)(web-tree-sitter@0.25.10))(redis@6.4.0(@opentelemetry/api@1.9.0))(solid-js@1.9.20)(vite@8.3.8(@types/node@26.6.7)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0)))(@opentui/core@0.8.4(typescript@7.0.2)(web-tree-sitter@0.25.10))(@opentui/solid@0.8.4(solid-js@1.9.20)(typescript@7.0.2)(web-tree-sitter@0.25.10))(solid-js@1.9.20)(typescript@7.0.2)':
+  '@atuin/modkit-opencode@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-opencode(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(@opencode/plugin@2.4.1(@opentelemetry/semantic-conventions@1.45.0)(@opentui/core@0.8.4(typescript@7.0.2)(web-tree-sitter@0.25.10))(@opentui/solid@0.8.4(solid-js@1.9.20)(typescript@7.0.2)(web-tree-sitter@0.25.10))(redis@6.4.0(@opentelemetry/api@1.9.0))(solid-js@1.9.20)(vite@8.3.8(@types/node@26.6.7)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0)))(@opentui/core@0.8.4(typescript@7.0.2)(web-tree-sitter@0.25.10))(@opentui/solid@0.8.4(solid-js@1.9.20)(typescript@7.0.2)(web-tree-sitter@0.25.10))(solid-js@1.9.20)(typescript@7.0.2)':
     dependencies:
-      '@atuin/modkit-target': https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2)
-      '@atuin/modkit-target-node': https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target-node(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(typescript@7.0.2)
+      '@atuin/modkit-target': https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2)
+      '@atuin/modkit-target-node': https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target-node(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(typescript@7.0.2)
       '@opencode/plugin': 2.4.1(@opentelemetry/semantic-conventions@1.45.0)(@opentui/core@0.8.4(typescript@7.0.2)(web-tree-sitter@0.25.10))(@opentui/solid@0.8.4(solid-js@1.9.20)(typescript@7.0.2)(web-tree-sitter@0.25.10))(redis@6.4.0(@opentelemetry/api@1.9.0))(solid-js@1.9.20)(vite@8.3.8(@types/node@26.6.7)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0))
       '@opentui/core': 0.8.4(typescript@7.0.2)(web-tree-sitter@0.25.10)
       '@opentui/solid': 0.8.4(solid-js@1.9.20)(typescript@7.0.2)(web-tree-sitter@0.25.10)
-      es-toolkit: 1.53.2
       knitwork: 1.3.0
       solid-js: 1.9.20
       valibot: 1.5.0(typescript@7.0.2)
     transitivePeerDependencies:
       - typescript
 
-  '@atuin/modkit-pi@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-pi(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0))(@earendil-works/pi-tui@1.6.0)(typescript@7.0.2)':
+  '@atuin/modkit-pi@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-pi(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0))(@earendil-works/pi-tui@1.6.0)(typescript@7.0.2)':
     dependencies:
-      '@atuin/modkit-target': https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2)
-      '@atuin/modkit-target-node': https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target-node(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(typescript@7.0.2)
+      '@atuin/modkit-target': https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2)
+      '@atuin/modkit-target-node': https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target-node(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(typescript@7.0.2)
       '@earendil-works/pi-coding-agent': 1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)
       '@earendil-works/pi-tui': 1.6.0
-      es-toolkit: 1.53.2
-      knitwork: 1.3.0
       valibot: 1.5.0(typescript@7.0.2)
     transitivePeerDependencies:
       - typescript
 
-  '@atuin/modkit-target-node@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target-node(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(typescript@7.0.2)':
+  '@atuin/modkit-target-node@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target-node(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(typescript@7.0.2)':
     dependencies:
-      '@atuin/modkit-target': https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2)
-      es-toolkit: 1.53.2
+      '@atuin/modkit-target': https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2)
+      knitwork: 1.3.0
       rolldown: 1.3.3
       valibot: 1.5.0(typescript@7.0.2)
     transitivePeerDependencies:
       - typescript
 
-  '@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2))(typescript@7.0.2)':
+  '@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2)':
     dependencies:
-      '@atuin/modkit': https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2)
-      '@atuin/modkit-compiler': https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit-compiler
+      '@atuin/modkit': https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2)
+      '@atuin/modkit-compiler': https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-compiler
       import-meta-resolve: 4.2.0
       knitwork: 1.3.0
       valibot: 1.5.0(typescript@7.0.2)
     transitivePeerDependencies:
       - typescript
 
-  '@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/896988b26430f752c28fc0a3f1098653a96e5b15#path:/modkit(typescript@7.0.2)':
+  '@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2)':
     dependencies:
       canonicalize: 5.1.0
       es-toolkit: 1.53.2
@@ -2812,7 +2941,7 @@ snapshots:
       '@aws-sdk/types': 3.975.1
       '@smithy/core': 3.41.1
       '@smithy/fetch-http-handler': 5.8.1
-      '@smithy/node-http-handler': 4.12.1
+      '@smithy/node-http-handler': 4.14.2
       '@smithy/types': 4.20.0
       tslib: 2.9.1
 
@@ -4498,7 +4627,7 @@ snapshots:
   gcp-metadata@8.1.2:
     dependencies:
       gaxios: 7.3.1
-      google-logging-utils: 1.1.3
+      google-logging-utils: 1.2.0
       json-bigint: 1.0.0
     transitivePeerDependencies:
       - supports-color
@@ -4817,7 +4946,7 @@ snapshots:
   minimatch@11.0.3:
     dependencies:
       '@isaacs/nonrecursive-glob-match': 1.1.0
-      brace-expansion: 5.0.12
+      brace-expansion: 5.1.0
 
   minimatch@8.0.7:
     dependencies:
@@ -4894,6 +5023,8 @@ snapshots:
       which: 6.0.1
 
   node-releases@2.0.65: {}
+
+  node@runtime:26.12.1: {}
 
   nopt@9.0.0:
     dependencies:

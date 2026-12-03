@@ -1,4 +1,4 @@
-import { Button, Column, Row, Text, type ModElement, type Press } from '@atuin/modkit'
+import { Button, Column, Input, Row, Text, type ModElement, type Press } from '@atuin/modkit'
 
 import type { Activity } from '../activity'
 import { LocalThread } from '../local-thread'
@@ -6,13 +6,21 @@ import type { Outcome } from '../outcome'
 import { Shares } from '../shares'
 import type { Notice, SharesPane } from '../shares-pane'
 import { Report } from '../status'
+import { Found } from '../search'
 import { EARLIER_THREADS } from '../store'
 import { Team, type OrgTeam } from '../team'
 import type { TeamThread } from '../team-thread'
+import { Title } from '../title'
 import type { Source } from '../viewed'
 import { ATUIN_GREEN, StatusView } from './StatusView'
 
 const BARS = '▁▂▃▄▅▆▇█'
+
+/**
+ * The most characters of a title that a row shows. With the age and the agent or owner before it,
+ * a row fits a pane 66 columns wide, which is how wide Claude Code docks a pane at a 150-column terminal.
+ */
+const TITLE_CHARS = 44
 const ACTIVE_MEMBERS = 4
 
 /** `values` as a row of bars, the tallest for the largest: `▁▄█`. */
@@ -167,7 +175,7 @@ function LocalStats({ threads, nowMs }: { threads: readonly LocalThread[]; nowMs
   )
 }
 
-/** A thread of this machine's, its key opening it in the thread pane. */
+/** A thread of the user's, its key opening it in the thread pane. */
 function LocalRow({
   thread,
   hotkey,
@@ -182,7 +190,7 @@ function LocalRow({
   return (
     <Button {...hotkeyOf(hotkey)} onPress={() => onView({ kind: 'local', thread })}>
       <Text tone="dim">{age({ iso: thread.updated_at, nowMs }).padStart(3)}</Text>{' '}
-      {LocalThread.agentName(thread.harness)} <Text tone="dim">·</Text> {thread.title}
+      {LocalThread.agentName(thread.harness)} <Text tone="dim">·</Text> {Title.clipped(thread.title, TITLE_CHARS)}
     </Button>
   )
 }
@@ -247,6 +255,32 @@ function EarlierThreads({
 const LAST_KEY = 9
 const hotkeyOf = (key: number) => (key <= LAST_KEY ? { hotkey: String(key) } : {})
 
+/** A thread shared with an organization, by `owner`, as a row that its digit opens. */
+function TeamRow({
+  thread,
+  hotkey,
+  owner,
+  org,
+  nowMs,
+  onView,
+}: {
+  thread: TeamThread
+  hotkey: number
+  owner: string
+  // The organization it's shared with, named where the user is in several.
+  org?: string
+  nowMs: number
+  onView: () => void
+}) {
+  return (
+    <Button key={thread.thread_id} {...hotkeyOf(hotkey)} onPress={onView}>
+      <Text tone="dim">{age({ iso: thread.last_active_at, nowMs }).padStart(3)}</Text> {owner}{' '}
+      <Text tone="dim">·</Text> {Title.clipped(thread.title, TITLE_CHARS)}
+      {org !== undefined && <Text tone="dim"> @{org}</Text>}
+    </Button>
+  )
+}
+
 const rowsOf = ({ threads }: OrgTeam): readonly TeamThread[] =>
   threads.isOk ? threads.value.slice(0, Team.WORKING_ROWS) : []
 
@@ -269,10 +303,14 @@ function Working({
       {!threads.isOk && <Text tone="warning">Could not read its threads: {threads.reason}</Text>}
       {threads.isOk && rows.length === 0 && <Text tone="dim">Nobody else in the last day.</Text>}
       {rows.map((thread, row) => (
-        <Button key={thread.share_id} {...hotkeyOf(firstKey + row)} onPress={() => onView(thread)}>
-          <Text tone="dim">{age({ iso: thread.last_active_at, nowMs }).padStart(3)}</Text> {thread.owner}{' '}
-          <Text tone="dim">·</Text> {thread.title}
-        </Button>
+        <TeamRow
+          key={thread.thread_id}
+          thread={thread}
+          hotkey={firstKey + row}
+          owner={thread.owner}
+          nowMs={nowMs}
+          onView={() => onView(thread)}
+        />
       ))}
     </Column>
   )
@@ -309,9 +347,84 @@ function Org({
   )
 }
 
+/** A thread's matching text, dim on a line of its own under its row, when it has some. */
+function MatchLine({ line }: { line: string }) {
+  return line === '' ? null : <Text tone="dim">     {line}</Text>
+}
+
+/** The search as the heading quotes it: in quotes, unless the person typed quotes of their own. */
+const quoted = (search: string): string => (/["“”]/u.test(search) ? search : `“${search}”`)
+
 /**
- * The `/atuin` pane: the thread's sharing, then what each of the user's organizations does, or
- * with none, what their own agents do, then this project's earlier threads.
+ * What a search found: the user's conversations on their machines, then their organizations'
+ * threads. The two lists share the digit keys, and each list's failure shows in its place.
+ */
+function Results({
+  search,
+  found,
+  nowMs,
+  onView,
+}: {
+  search: string
+  found: Found | null
+  nowMs: number
+  onView: (source: Source) => void
+}) {
+  if (found === null) return <Text tone="dim">Searching for {quoted(search)}...</Text>
+  const { mine, team, skipped, username, orgs } = found
+  const rows = Found.rows({ mine: mine.isOk ? mine.value.length : 0, team: team.isOk ? team.value.length : 0 })
+  const isEmpty = rows.mine + rows.team === 0 && mine.isOk && team.isOk
+  return (
+    <Column gap={1}>
+      <Text>
+        <Text bold>Threads with {quoted(search)}</Text>
+        <Text tone="dim"> · / then enter on nothing clears it</Text>
+      </Text>
+      {isEmpty && <Text tone="dim">No thread has all of it.</Text>}
+      {!mine.isOk && <Text tone="warning">Could not search your threads: {mine.reason}</Text>}
+      {rows.mine > 0 && mine.isOk && (
+        <Column>
+          <Text bold>Yours</Text>
+          {mine.value.slice(0, rows.mine).map(({ thread, line }, row) => (
+            <Column key={thread.atuin_id}>
+              <LocalRow thread={thread} hotkey={1 + row} nowMs={nowMs} onView={onView} />
+              <MatchLine line={line} />
+            </Column>
+          ))}
+        </Column>
+      )}
+      {!team.isOk && <Text tone="dim">Could not search your team's threads: {team.reason}</Text>}
+      {rows.team > 0 && team.isOk && (
+        <Column>
+          <Text bold>Your team</Text>
+          {team.value.slice(0, rows.team).map(({ org, thread, line }, row) => (
+            <Column key={`${org}:${thread.thread_id}`}>
+              <TeamRow
+                thread={thread}
+                hotkey={1 + rows.mine + row}
+                owner={thread.owner === username ? 'you' : thread.owner}
+                {...(orgs > 1 && { org })}
+                nowMs={nowMs}
+                onView={() => onView({ kind: 'team', org, thread })}
+              />
+              <MatchLine line={line} />
+            </Column>
+          ))}
+        </Column>
+      )}
+      {skipped.map(({ org, reason }) => (
+        <Text key={`skipped:${org}`} tone="dim">
+          Could not search {org}'s threads: {reason}
+        </Text>
+      ))}
+    </Column>
+  )
+}
+
+/**
+ * The `/atuin` pane. It shows the thread's sharing and a search field. Under them it shows what the
+ * search found. Without a search, it shows what each of the user's organizations does, or with no
+ * organization, what the user's own agents do, and then this project's earlier threads.
  */
 export function SharesView({
   report,
@@ -320,9 +433,11 @@ export function SharesView({
   earlier,
   sessionId,
   pane,
+  found,
   nowMs,
   onPrivate,
   onCopyLink,
+  onSearch,
   onView,
 }: {
   report: Report
@@ -331,9 +446,11 @@ export function SharesView({
   earlier: Outcome<readonly LocalThread[]> | null
   sessionId: string
   pane: SharesPane
+  found: Found | null
   nowMs: number
   onPrivate: () => Promise<void>
   onCopyLink: (press: Press) => Promise<void>
+  onSearch: (search: string) => void
   onView: (source: Source) => void
 }) {
   const shares = Report.shares(report)
@@ -378,27 +495,41 @@ export function SharesView({
         )}
         {pane.notice !== null && <NoticeText notice={pane.notice} />}
       </Column>
-      {orgs.map((org, index) => {
-        const firstKey = 1 + orgs.slice(0, index).reduce((rows, one) => rows + rowsOf(one).length, 0)
-        return (
-          <Org
-            key={org.org}
-            team={org}
-            firstKey={firstKey}
-            username={username}
-            nowMs={nowMs}
-            onView={thread => onView({ kind: 'team', org: org.org, thread })}
-          />
-        )
-      })}
-      {isTeamless && recent !== null && !recent.isOk && (
-        <Text tone="warning">Could not list this machine's threads: {recent.reason}</Text>
+      <Input
+        key="search"
+        hotkey="/"
+        label="Search: "
+        placeholder="yours and your team's threads"
+        value={pane.search ?? ''}
+        onSubmit={onSearch}
+      />
+      {pane.search !== null ? (
+        <Results search={pane.search} found={found} nowMs={nowMs} onView={onView} />
+      ) : (
+        <>
+          {orgs.map((org, index) => {
+            const firstKey = 1 + orgs.slice(0, index).reduce((rows, one) => rows + rowsOf(one).length, 0)
+            return (
+              <Org
+                key={org.org}
+                team={org}
+                firstKey={firstKey}
+                username={username}
+                nowMs={nowMs}
+                onView={thread => onView({ kind: 'team', org: org.org, thread })}
+              />
+            )
+          })}
+          {isTeamless && recent !== null && !recent.isOk && (
+            <Text tone="warning">Could not list this machine's threads: {recent.reason}</Text>
+          )}
+          {isTeamless && recent?.isOk === true && (
+            <LocalAgents threads={others(recent)} rows={working} firstKey={1} nowMs={nowMs} onView={onView} />
+          )}
+          <EarlierThreads rows={earlierRows} firstKey={1 + rowsAbove} nowMs={nowMs} onView={onView} />
+          <NoTeam team={team} isOctavoOff={shares?.upload === 'off' || shares?.upload === 'turned-off'} />
+        </>
       )}
-      {isTeamless && recent?.isOk === true && (
-        <LocalAgents threads={others(recent)} rows={working} firstKey={1} nowMs={nowMs} onView={onView} />
-      )}
-      <EarlierThreads rows={earlierRows} firstKey={1 + rowsAbove} nowMs={nowMs} onView={onView} />
-      <NoTeam team={team} isOctavoOff={shares?.upload === 'off' || shares?.upload === 'turned-off'} />
     </Column>
   )
 }

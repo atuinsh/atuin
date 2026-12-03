@@ -1,5 +1,7 @@
 import * as v from 'valibot'
 
+import { Title } from './title'
+
 // A thread as `atuin threads list --style json` prints it, which leaves out what a thread lacks,
 // so one schema reads the list and the store.
 const schema = v.pipe(
@@ -15,11 +17,10 @@ const schema = v.pipe(
     title: v.nullish(v.string()),
     preview: v.nullish(v.string()),
   }),
-  // An empty title or preview says as little as a missing one.
-  v.transform(({ preview, ...thread }) => ({ ...thread, title: thread.title || preview || 'Untitled thread' })),
+  v.transform(({ preview, ...thread }) => ({ ...thread, title: Title.of(thread.title, preview) })),
 )
 
-/** A thread an agent on this machine captured. */
+/** A thread an agent captured on one of the user's machines. */
 export type LocalThread = v.InferOutput<typeof schema>
 
 /** Agents by the names their users know them by, keyed as atuin names them. */

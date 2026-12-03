@@ -2,43 +2,67 @@ syntax = "proto3";
 
 package atuin.search.v1;
 
-// Thread search over one tantivy index per user, kept in object storage, with its manifests in the
-// service's own Postgres. The hub calls it; nothing else does.
+// Thread search over one tantivy index per owner (a user's personal space or an organization),
+// kept in object storage, with its manifests in the service's own Postgres. The hub calls it;
+// nothing else does.
 service SearchService {
-  // Bring a user's index up to date: the service pulls the user's changes from the hub's
-  // `SearchFeedService` until it has them all, and returns the cursor it reached. Sent by the hub after it
-  // stores or deletes a user's threads, as a hint with no data. A user the feed doesn't know
-  // (deleted) has their index removed.
+  // Bring an owner's index up to date: the service pulls the owner's changes from the hub's
+  // `SearchFeedService` until it has them all, and returns the cursor it reached. Sent by the hub
+  // after it stores, deletes, or moves an owner's threads, as a hint with no data. An owner the
+  // feed doesn't know (deleted user or organization) has its index removed.
   rpc Sync(SyncRequest) returns (SyncResponse);
-  // The cursor a user's index has applied up to: empty when it has none.
+  // The cursor an owner's index has applied up to: empty when it has none.
   rpc Head(HeadRequest) returns (HeadResponse);
-  // Remove a user's index, locally, in object storage and its manifest; the next `Sync` rebuilds it.
-  rpc DeleteUser(DeleteUserRequest) returns (DeleteUserResponse);
-  // Every message and title of the given owners that matches a query.
+  // Deprecated alias for `DeleteOwner`, kept for wire compatibility during rolling deploys.
+  rpc DeleteUser(DeleteUserRequest) returns (DeleteUserResponse) {
+    option deprecated = true;
+  }
+  // Remove an owner's index, locally, in object storage and its manifest; the next `Sync` rebuilds it.
+  rpc DeleteOwner(DeleteOwnerRequest) returns (DeleteOwnerResponse);
+  // Every message and title of the owner that matches a query.
   rpc Search(SearchRequest) returns (SearchResponse);
 }
 
-// The hub's internal feed of a user's thread changes, which the search service pulls from. Served
+// The hub's internal feed of an owner's thread changes, which the search service pulls from. Served
 // on an internal port only, behind a shared token; never on the hub's public gRPC endpoint.
 service SearchFeedService {
-  // A user's changes after `cursor`, a window per message, until they are caught up: the last
+  // An owner's changes after `cursor`, a window per message, until it is caught up: the last
   // message has `caught_up` set, then the stream ends. Each window's `cursor` is where the next one
-  // starts. NOT_FOUND when the user doesn't exist.
+  // starts. NOT_FOUND when the owner doesn't exist.
   rpc Changes(ChangesRequest) returns (stream ChangesResponse);
-  // Which of `user_ids` still exist: the service's sweep drops the indexes of the rest.
-  rpc ExistingUsers(ExistingUsersRequest) returns (ExistingUsersResponse);
+  // Deprecated alias for `ExistingOwners`, kept for wire compatibility during rolling deploys.
+  rpc ExistingUsers(ExistingUsersRequest) returns (ExistingUsersResponse) {
+    option deprecated = true;
+  }
+  // Which of `owner_ids` still exist (users or organizations): the service's sweep drops the
+  // indexes of the rest.
+  rpc ExistingOwners(ExistingOwnersRequest) returns (ExistingOwnersResponse);
 }
 
 message ExistingUsersRequest {
+  option deprecated = true;
+
   // At most 1,000.
   repeated string user_ids = 1;
 }
 
 message ExistingUsersResponse {
+  option deprecated = true;
+
   repeated string user_ids = 1;
 }
 
+message ExistingOwnersRequest {
+  // At most 1,000.
+  repeated string owner_ids = 1;
+}
+
+message ExistingOwnersResponse {
+  repeated string owner_ids = 1;
+}
+
 message SyncRequest {
+  // The owner's UUID (a user id or an organization id). Named `user_id` for wire compatibility.
   string user_id = 1;
 }
 
@@ -47,6 +71,7 @@ message SyncResponse {
 }
 
 message HeadRequest {
+  // The owner's UUID (a user id or an organization id). Named `user_id` for wire compatibility.
   string user_id = 1;
 }
 
@@ -55,8 +80,9 @@ message HeadResponse {
 }
 
 message ChangesRequest {
+  // The owner's UUID (a user id or an organization id). Named `user_id` for wire compatibility.
   string user_id = 1;
-  // Opaque, as a previous response gave it; empty for everything the user has (a new index or a
+  // Opaque, as a previous response gave it; empty for everything the owner has (a new index or a
   // reindex).
   string cursor = 2;
   // Bounds on each window; the hub may lower them, and every window holds at least one change
@@ -100,33 +126,48 @@ message Title {
 }
 
 message DeleteUserRequest {
+  option deprecated = true;
+
   string user_id = 1;
 }
 
-message DeleteUserResponse {}
+message DeleteUserResponse {
+  option deprecated = true;
+}
+
+message DeleteOwnerRequest {
+  string owner_id = 1;
+}
+
+message DeleteOwnerResponse {}
 
 message Owner {
+  option deprecated = true;
+
   string user_id = 1;
   // Only these threads, when given: an org's reader of the threads shared with it.
   repeated string thread_ids = 2;
 }
 
 message SearchRequest {
-  // One owner for a user's own search; several for an org's, ranked with statistics summed over
-  // them so their scores compare.
-  repeated Owner owners = 1;
+  // Deprecated: use `owner_id` (and `thread_ids`) instead. Kept for wire compatibility during
+  // rolling deploys.
+  repeated Owner owners = 1 [deprecated = true];
   // Each term a phrase of its words; a message or title matches when it holds every term.
   repeated string terms = 2;
   // The last word of the last term also matches as a prefix, when it is prefixable.
   bool prefix_last_term = 3;
   // Only messages of these roles, and no titles, when given.
   repeated string roles = 4;
-  // Only messages of these threads (and titles of these threads), when given: a thread's matches.
+  // Only messages of these threads (and titles of these threads), when given: a thread's matches
+  // or a link share's threads.
   repeated string thread_ids = 5;
   // Return each thread's best message only (highest score, then newest timestamp, then greatest
   // id), with how many of its messages matched: what a thread search ranks by. Otherwise every
   // matching message.
   bool best_per_thread = 6;
+  // The owner whose index to search (a user id or an organization id).
+  string owner_id = 7;
 }
 
 message MessageMatch {

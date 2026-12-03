@@ -9,6 +9,7 @@ import { Outcome } from './outcome'
 import { SeenCard } from './seen'
 import { SharesPane } from './shares-pane'
 import { Report } from './status'
+import { Found, SearchTerms } from './search'
 import { Team, TeamLookup } from './team'
 import { Viewed, type Source } from './viewed'
 
@@ -69,6 +70,29 @@ export const earlierThreads = query({
     }),
 })
 
+// Asked for only while the pane shows a search: the user's conversations on their machines, and
+// their organizations' threads, that have every word of `search`. The search asks for the
+// organizations itself, so a failed refresh of the team doesn't change what it found.
+export const foundThreads = query({
+  id: 'foundThreads',
+  schema: v.nullable(Found.schema),
+  initial: null,
+  fetch: async (
+    harness,
+    { atuin, octavo, search }: { atuin: AtuinSettings; octavo: OctavoSettings; search: string; at: number | null },
+  ): Promise<Found> => {
+    const terms = SearchTerms.of(search)
+    if (terms.isEmpty) return Found.NOTHING
+    const local = new Atuin(harness, atuin)
+    const [mine, captured, shared] = await Promise.all([
+      local.search(terms),
+      local.captured(),
+      new Octavo(harness, octavo).findShared(terms),
+    ])
+    return Found.of({ sessionId: harness.session.id, mine, captured, shared })
+  },
+})
+
 // A query rather than state, so a read cut short by a restart is asked for again.
 export const conversation = query({
   id: 'conversation',
@@ -79,7 +103,7 @@ export const conversation = query({
     { octavo, atuin, source }: { octavo: OctavoSettings; atuin: AtuinSettings; source: Source },
   ) =>
     source.kind === 'team'
-      ? new Octavo(harness, octavo).conversation(source.thread.share_id)
+      ? new Octavo(harness, octavo).conversation(source.thread)
       : new Atuin(harness, atuin).conversation(source.thread.atuin_id),
 })
 
@@ -88,7 +112,7 @@ export const paneOpen = state({ id: 'paneOpen', schema: v.boolean(), initial: fa
 export const sharesPane = state({
   id: 'sharesPane',
   schema: SharesPane.schema,
-  initial: { notice: null, isConfirmingPrivate: false },
+  initial: { notice: null, isConfirmingPrivate: false, search: null, searchedAt: null },
 })
 
 export const viewedThread = state({ id: 'viewedThread', schema: v.nullable(Viewed.schema), initial: null })
