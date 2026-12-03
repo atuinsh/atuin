@@ -98,7 +98,7 @@ impl Harness for Pi {
 
     /// Install the hooks on the current active user's machine
     async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        const PLUGIN_SOURCE: &str = include_str!("../../../res/harnesstools/pi/atuin.ts");
+        const PLUGIN_SOURCE: &str = super::plugin_text!("pi/atuin.ts");
         const PLUGIN_NAME: &str = "atuin.ts";
 
         let extensions_dir = self.flavour.agent_dir().joined("extensions");

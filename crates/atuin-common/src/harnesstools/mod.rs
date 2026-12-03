@@ -222,6 +222,15 @@ pub enum InstallHookError {
     Unsupported,
 }
 
+/// The text of the agent plugin at `path` under `res/harnesstools`, as the build script wrote it:
+/// with the prompt hook only if the `prompt-hook` feature is on.
+macro_rules! plugin_text {
+    ($path:literal) => {
+        include_str!(concat!(env!("OUT_DIR"), "/harnesstools/", $path))
+    };
+}
+use plugin_text;
+
 /// The line of a TypeScript plugin that names atuin, for [`plugin_with_executable`].
 const TS_ATUIN_LINE: &str = r#"const ATUIN = "atuin";"#;
 
@@ -332,12 +341,28 @@ mod tests {
 
     /// Each TypeScript plugin has the one line that installing names atuin's path on.
     #[rstest]
-    #[case::amp(include_str!("../../res/harnesstools/amp/atuin.ts"))]
-    #[case::opencode_1(include_str!("../../res/harnesstools/opencode/atuin.ts"))]
-    #[case::opencode_2(include_str!("../../res/harnesstools/opencode/atuin.v2.ts"))]
-    #[case::pi(include_str!("../../res/harnesstools/pi/atuin.ts"))]
+    #[case::amp(plugin_text!("amp/atuin.ts"))]
+    #[case::opencode_1(plugin_text!("opencode/atuin.ts"))]
+    #[case::opencode_2(plugin_text!("opencode/atuin.v2.ts"))]
+    #[case::pi(plugin_text!("pi/atuin.ts"))]
     fn each_plugin_names_atuin_once(#[case] plugin: &str) {
         assert_eq!(plugin.matches(TS_ATUIN_LINE).count(), 1);
+    }
+
+    /// The build script takes out every line that marks a prompt hook block, and keeps the blocks
+    /// only with the `prompt-hook` feature.
+    #[rstest]
+    #[case::amp(plugin_text!("amp/atuin.ts"), "UserPromptSubmit")]
+    #[case::hermes(plugin_text!("hermes/__init__.py"), "pre_llm_call")]
+    #[case::hermes_manifest(plugin_text!("hermes/plugin.yaml"), "pre_llm_call")]
+    #[case::opencode_2(plugin_text!("opencode/atuin.v2.ts"), "UserPromptSubmit")]
+    #[case::pi(plugin_text!("pi/atuin.ts"), "UserPromptSubmit")]
+    fn each_plugin_has_the_prompt_hook_only_with_the_feature(
+        #[case] plugin: &str,
+        #[case] prompt_event: &str,
+    ) {
+        assert!(!plugin.contains("atuin:prompt-hook"), "{plugin}");
+        assert_eq!(plugin.contains(prompt_event), cfg!(feature = "prompt-hook"), "{plugin}");
     }
 
     #[rstest]

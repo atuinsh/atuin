@@ -58,11 +58,14 @@ function block(b: Block): Block {
 const ATUIN = "atuin";
 // How long a push may take: a turn it misses is left out of Threads, not held up.
 const PUSH_TIMEOUT_MS = 10_000;
+// atuin:prompt-hook:begin
 // Each prompt waits for this long at most, so a stuck `atuin` can't hold up the turn.
 const PROMPT_CONTEXT_TIMEOUT_MS = 2_000;
+// atuin:prompt-hook:end
 
 const STOP: Record<string, string> = { end_turn: "end_turn", tool_use: "tool_use", cancelled: "aborted" };
 
+// atuin:prompt-hook:begin
 // Asks Atuin for the desktop activity since the thread's last prompt. Resolves to an empty string
 // when Atuin has nothing to add, fails, or takes longer than PROMPT_CONTEXT_TIMEOUT_MS, and never
 // rejects.
@@ -101,7 +104,9 @@ function promptContext(threadId: string, cwd: string | undefined): Promise<strin
 	});
 }
 
+// atuin:prompt-hook:end
 export default function (amp: PluginAPI) {
+	// atuin:prompt-hook:begin
 	const workspaceCwd = () => {
 		const root = amp.system.workspaceRoot;
 		return root ? amp.helpers.filePathFromURI(root) : undefined;
@@ -119,9 +124,11 @@ export default function (amp: PluginAPI) {
 		}
 	});
 
+	// atuin:prompt-hook:end
 	amp.on("agent.end", async (event, ctx) => {
 		try {
-			const cwd = workspaceCwd();
+			const root = amp.system.workspaceRoot;
+			const cwd = root ? amp.helpers.filePathFromURI(root) : undefined;
 			// The message before the turn, which its first follows.
 			const recent = await ctx.thread.messages({ from: "end", limit: event.messages.length + 1 });
 			let parent = recent.length > event.messages.length ? recent[0].id : undefined;

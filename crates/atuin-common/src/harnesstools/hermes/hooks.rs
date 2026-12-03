@@ -18,8 +18,8 @@ use super::home::InstallHome;
 use crate::path::PathBufExt as _;
 use crate::string::StringExt as _;
 
-const MANIFEST: &str = include_str!("../../../res/harnesstools/hermes/plugin.yaml");
-const PLUGIN: &str = include_str!("../../../res/harnesstools/hermes/__init__.py");
+const MANIFEST: &str = super::super::plugin_text!("hermes/plugin.yaml");
+const PLUGIN: &str = super::super::plugin_text!("hermes/__init__.py");
 
 /// The line of [`PLUGIN`] that install replaces with atuin's own path.
 const ATUIN_LINE: &str = r#"ATUIN = "atuin""#;
@@ -161,20 +161,21 @@ mod tests {
     }
 
     #[rstest]
-    fn the_manifest_provides_the_prompt_hook() {
+    fn the_manifest_provides_the_prompt_hook_with_the_feature() {
         let hooks: Vec<_> = MANIFEST
             .lines()
             .skip_while(|line| *line != "provides_hooks:")
             .skip(1)
             .map_while(|line| line.strip_prefix("  - "))
             .collect();
-        assert!(hooks.contains(&"pre_llm_call"), "{hooks:?}");
+        assert_eq!(hooks.contains(&"pre_llm_call"), cfg!(feature = "prompt-hook"), "{hooks:?}");
     }
 
     #[rstest]
-    fn the_plugin_registers_the_prompt_hook() {
-        assert!(
+    fn the_plugin_registers_the_prompt_hook_with_the_feature() {
+        assert_eq!(
             PLUGIN.contains(r#"ctx.register_hook("pre_llm_call", _on_pre_llm_call)"#),
+            cfg!(feature = "prompt-hook"),
             "{PLUGIN}"
         );
     }
@@ -353,7 +354,11 @@ class Context:
     def register_hook(self, name, callback):
         hooks.setdefault(name, []).append(callback)
 plugin.register(Context())
-assert sorted(hooks) == ["post_tool_call", "pre_llm_call", "pre_tool_call"], hooks
+with open(sys.argv[1] + "/plugin.yaml") as manifest:
+    lines = manifest.read().splitlines()
+provided = lines[lines.index("provides_hooks:") + 1:]
+provided = [line[len("  - "):] for line in provided if line.startswith("  - ")]
+assert sorted(hooks) == sorted(provided), (hooks, provided)
 
 slowest = 0.0
 def fire(name, **kwargs):

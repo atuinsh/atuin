@@ -5,4 +5,6 @@ author: Atuin
 provides_hooks:
   - pre_tool_call
   - post_tool_call
+  # atuin:prompt-hook:begin
   - pre_llm_call
+  # atuin:prompt-hook:end

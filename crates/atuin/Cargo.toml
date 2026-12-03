@@ -75,10 +75,11 @@ daemon = ["dep:async-stream", "atuin-client/daemon", "atuin-daemon"]
 ai = ["atuin-ai", "atuin-client/ai", "atuin-common/ai", "atuin-daemon?/ai"]
 pty-proxy = ["dep:atuin-pty-proxy"]
 # Desktop capture: the `atuin-desktop-capture` helper, the daemon that runs it, the
-# `desktop-capture` subcommand, its parts of `atuin setup` and `atuin doctor`, and the
-# `atuin_desktop_*` MCP tools.
+# `desktop-capture` subcommand, its parts of `atuin setup` and `atuin doctor`, the prompt hook in
+# Atuin's agent plugins, and the `atuin_desktop_*` MCP tools.
 desktop-capture = [
     "daemon",
+    "atuin-common/prompt-hook",
     "atuin-common/rmp-frame",
     "dep:atuin-desktop-capture",
     "atuin-desktop-capture/platform",

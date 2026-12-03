@@ -51,7 +51,7 @@ impl Harness for Amp {
     ///
     /// [Plugin API]: https://ampcode.com/docs/plugin-api
     async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        const PLUGIN_SOURCE: &str = include_str!("../../../res/harnesstools/amp/atuin.ts");
+        const PLUGIN_SOURCE: &str = super::plugin_text!("amp/atuin.ts");
 
         let source = plugin_with_executable(PLUGIN_SOURCE, TS_ATUIN_LINE, launch_path().await?)?;
         let plugins_dir = config_dir().joined("plugins");

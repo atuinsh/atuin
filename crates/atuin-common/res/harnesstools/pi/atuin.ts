@@ -17,8 +17,10 @@ const ATUIN_AUTHOR = "pi";
 // the shell's PATH.
 const ATUIN = "atuin";
 const ATUIN_TIMEOUT_MS = 10_000;
+// atuin:prompt-hook:begin
 // Each prompt waits for this long at most, so a stuck `atuin` can't hold up the turn.
 const PROMPT_CONTEXT_TIMEOUT_MS = 2_000;
+// atuin:prompt-hook:end
 
 async function startHistory(
 	pi: ExtensionAPI,
@@ -96,6 +98,7 @@ function sessionStarted(sessionId: string, cwd: string): Promise<void> {
 	});
 }
 
+// atuin:prompt-hook:begin
 // Asks Atuin for the desktop activity since the session's last prompt. Resolves
 // to an empty string when Atuin has nothing to add, fails, or takes longer than
 // PROMPT_CONTEXT_TIMEOUT_MS, and never rejects.
@@ -134,6 +137,7 @@ function promptContext(sessionId: string, cwd: string): Promise<string> {
 	});
 }
 
+// atuin:prompt-hook:end
 // pi's bash tool reports failures by appending a status line to the result
 // text rather than exposing a numeric exit code, so recover it from there.
 // omp's keeps them in its details too, and brackets the status lines.
@@ -170,6 +174,7 @@ export default function atuinPiExtension(pi: ExtensionAPI) {
 		await sessionStarted(ctx.sessionManager.getSessionId(), ctx.cwd);
 	});
 
+	// atuin:prompt-hook:begin
 	// Only prompts that the user submits get context. Messages that an extension
 	// sends to start a turn (`messageType` "custom") and steer or follow-up
 	// prompts, which don't start a run, get none.
@@ -189,6 +194,7 @@ export default function atuinPiExtension(pi: ExtensionAPI) {
 		}
 	});
 
+	// atuin:prompt-hook:end
 	// Observe bash executions through events instead of registering a bash
 	// tool: registering one conflicts with other extensions that provide
 	// their own bash tool (sandboxes, RTK, remote runners), while events

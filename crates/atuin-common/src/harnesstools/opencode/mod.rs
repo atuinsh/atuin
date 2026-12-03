@@ -31,9 +31,9 @@ pub(crate) fn config_dir() -> PathBuf {
 }
 
 /// The plugin for opencode 1.x, whose loaders (up to 1.3) call every export of a plugin file.
-const PLUGIN_1: &str = include_str!("../../../res/harnesstools/opencode/atuin.ts");
+const PLUGIN_1: &str = super::plugin_text!("opencode/atuin.ts");
 /// The plugin for opencode 2, which loads a default export's `id` and `setup`.
-const PLUGIN_2: &str = include_str!("../../../res/harnesstools/opencode/atuin.v2.ts");
+const PLUGIN_2: &str = super::plugin_text!("opencode/atuin.v2.ts");
 
 /// The plugin for the opencode of major version `major`: no export shape loads in both. One
 /// whose version can't be told (not installed yet) gets 1.x's, which npm still ships.
