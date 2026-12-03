@@ -14,8 +14,7 @@ stored, or running `atuin setup` again.
 It has two parts:
 
 - `crates/atuin-desktop-capture` is the library that every desktop read goes
-  through. The library doesn't store anything or have a user interface. It
-  isn't published.
+  through. The library doesn't store anything or have a user interface.
 - `atuin-desktop-capture` is the helper that the daemon runs. The `atuin`
   package builds it as a second binary with the `desktop-capture` feature. The
   helper does every read of the desktop, so that only the helper needs the

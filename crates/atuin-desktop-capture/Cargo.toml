@@ -2,15 +2,17 @@
 name = "atuin-desktop-capture"
 edition = "2024"
 description = "Captures desktop context through accessibility APIs"
-publish = false
 
 authors.workspace = true
 homepage.workspace = true
 license.workspace = true
-readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
+
+readme = "README.md"
+# The docs and the test harness are for working on capture in this repository.
+include = ["/src", "/README.md"]
 
 [features]
 default = ["platform"]
