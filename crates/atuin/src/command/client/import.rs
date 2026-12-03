@@ -1,8 +1,11 @@
+use std::path::PathBuf;
+
 use async_trait::async_trait;
 use atuin_client::database::Sqlite;
 use atuin_client::history::History;
 use atuin_client::import::bash::Bash;
 use atuin_client::import::fish::Fish;
+use atuin_client::import::mcfly::Mcfly;
 use atuin_client::import::nu::Nu;
 use atuin_client::import::nu_histdb::NuHistDb;
 use atuin_client::import::powershell::PowerShell;
@@ -50,6 +53,11 @@ pub enum Cmd {
     XonshSqlite,
     #[command(about = fl!("cmd-import-shell", shell = "powershell"))]
     Powershell,
+    #[command(about = fl!("cmd-import-mcfly"))]
+    Mcfly {
+        #[arg(long, short, value_name = "PATH", help = fl!("arg-import-mcfly-file"))]
+        file: Option<PathBuf>,
+    },
 }
 
 const BATCH_SIZE: usize = 100;
@@ -134,6 +142,8 @@ impl Cmd {
             Self::Xonsh => import::<Xonsh>(db).await,
             Self::XonshSqlite => import::<XonshSqlite>(db).await,
             Self::Powershell => import::<PowerShell>(db).await,
+            Self::Mcfly { file: None } => import::<Mcfly>(db).await,
+            Self::Mcfly { file: Some(path) } => import_from(db, Mcfly::open(path)).await,
         }
     }
 }
@@ -174,9 +184,17 @@ impl Loader for HistoryImporter<'_> {
 }
 
 async fn import<I: Importer + Send>(db: &Sqlite) -> Result<()> {
+    import_from(db, I::new()).await
+}
+
+/// Await `importer`, then load all of its history into `db`.
+async fn import_from<I: Importer + Send>(
+    db: &Sqlite,
+    importer: impl Future<Output = Result<I>> + Send,
+) -> Result<()> {
     userio::log::info!("import-from", name = I::NAME);
 
-    let mut importer = I::new().await?;
+    let mut importer = importer.await?;
     let len = importer.entries().await?;
     let mut loader = HistoryImporter::new(db, len);
     importer.load(&mut loader).await?;

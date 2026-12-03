@@ -67,6 +67,13 @@ impl Cmd {
 
         match out_dir {
             Some(out_dir) => {
+                // Completions are public. Under the owner-only umask `AtuinCmd::run` installs,
+                // a shared completions directory would come out unreadable to everyone else.
+                #[cfg(unix)]
+                if let Some(umask) = atuin_common::os::umask::Umask::original() {
+                    umask.install();
+                }
+                fs_err::create_dir_all(&out_dir)?;
                 generate_to(shell, &mut cli, env!("CARGO_PKG_NAME"), &out_dir)?;
             }
             None => {

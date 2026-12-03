@@ -13,7 +13,7 @@ version.workspace = true
 
 [features]
 default = ["sync", "hub", "daemon"]
-sync = ["reqwest", "dep:reqwest-middleware"]
+sync = ["reqwest", "dep:reqwest-middleware", "dep:http"]
 hub = ["reqwest"]
 daemon = []
 check-update = []
@@ -84,6 +84,8 @@ rusty_paserk = { workspace = true }
 rusty_paseto = { workspace = true }
 
 # sync
+# `http` names the `Extensions` a reqwest middleware receives.
+http = { workspace = true, optional = true }
 indicatif = { workspace = true }
 reqwest = { workspace = true, optional = true }
 reqwest-middleware = { workspace = true, optional = true, features = ["json", "query"] }

@@ -97,6 +97,7 @@ impl Access {
                 | "run_command"
                 | "execute_bash"
                 | "execute_pwsh"
+                | "powershell"
                 | "terminal"
         ) {
             let command = match ["command", "cmd", "CommandLine"].iter().find_map(|k| input.get(*k))

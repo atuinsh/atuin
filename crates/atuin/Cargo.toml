@@ -130,6 +130,7 @@ enum_dispatch = { workspace = true }
 enumset = { workspace = true }
 eyre = { workspace = true }
 frizbee = { workspace = true }
+fs-err = { workspace = true }
 futures-util = { workspace = true }
 i18n-embed = { workspace = true }
 indicatif = { workspace = true }

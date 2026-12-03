@@ -362,6 +362,9 @@ message Thread {
   repeated UuidV7 label_ids = 22;
   // The username of the user who authored the thread; unset if their account was deleted.
   optional string author_username = 23;
+  // The slug of the organization that owns the thread. Set only by `GetThread` and `WatchThread`,
+  // which read a thread by its id alone; unset on a personal thread and through a share.
+  optional string org_slug = 24;
 }
 
 // A label its owner gives threads to sort them by, as GitHub labels issues.
