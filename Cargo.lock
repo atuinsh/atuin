@@ -587,7 +587,6 @@ dependencies = [
  "prost",
  "prost-types",
  "protox",
- "rand 0.8.7",
  "regex",
  "reqwest",
  "rstest",

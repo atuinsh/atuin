@@ -1,3 +1,4 @@
+#[cfg(feature = "ai")]
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -8,6 +9,7 @@ use atuin_client::history::store::HistoryStore;
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::Settings;
 use atuin_client::settings::watcher::global_settings_watcher;
+#[cfg(feature = "ai")]
 use atuin_common::sync::BlockingPool;
 use atuin_common::userio::log::SINK;
 use atuin_kv::database::Database as KvDatabase;
@@ -57,6 +59,7 @@ pub use output_capture::{
 
 /// Blocking work running at once in the daemon's [`BlockingPool`]. Tokio's own blocking pool
 /// allows 512 threads, past macOS's default soft limit of 256 open files.
+#[cfg(feature = "ai")]
 const MAX_BLOCKING_WORKERS: NonZeroUsize = NonZeroUsize::new(32).expect("32 is non-zero");
 
 /// The daemon's version (the Atuin version).
@@ -78,6 +81,7 @@ pub async fn boot(
 
     // Create the components
     let search_component = SearchComponent::new(Arc::clone(&settings)).await;
+    #[cfg(feature = "ai")]
     let blocking_pool = BlockingPool::new(MAX_BLOCKING_WORKERS);
 
     let output_capture = match settings.output.limits() {
@@ -233,24 +237,26 @@ pub async fn boot(
     });
 
     // Start the gRPC server in the background
-    server::run_grpc_server(
-        listener,
-        history_service,
-        search_service.build(handle.clone()),
+    let services = server::Services {
+        history: history_service,
+        search: search_service.build(handle.clone()),
         #[cfg(feature = "ai")]
-        ai_session_service,
-        UserIoServer::new(userio),
+        ai_session: ai_session_service,
+        userio: UserIoServer::new(userio),
         #[cfg(feature = "octavo")]
-        grpc::octavo::pb::threads_server::ThreadsServer::new(grpc::OctavoService::new(octavo)),
-        handle,
-    )?;
+        octavo: grpc::octavo::pb::threads_server::ThreadsServer::new(grpc::OctavoService::new(
+            octavo,
+        )),
+    };
+    let run_result = match server::run_grpc_server(listener, services, handle) {
+        Ok(()) => daemon.run_event_loop().await,
+        Err(err) => Err(err),
+    };
 
-    // Run the daemon event loop
-    daemon.run_event_loop().await?;
-
-    // Stop all components on shutdown
+    // Stop all components on shutdown, even when starting the server or running the loop failed.
     daemon.stop_components().await;
 
+    run_result?;
     tracing::info!("daemon shut down complete");
     Ok(())
 }
