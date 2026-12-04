@@ -55,6 +55,7 @@ mod upload;
 #[cfg(feature = "octavo")]
 mod users_file;
 mod view;
+mod widgets;
 
 use agents::AnyHarness;
 #[cfg(feature = "ai")]
@@ -65,7 +66,7 @@ use plan::Mods;
 #[cfg(feature = "ai")]
 use plan::{AgentHistory, Mcp};
 use plan::{
-    AiResume, Asks, AtuinHub, Choices, CtrlR, Daemon, OutputCapture, Plan, ShellHistory,
+    AiResume, Asks, AtuinHub, Choices, Confirm, CtrlR, Daemon, OutputCapture, Plan, ShellHistory,
     SyncModeChoice, ThreadUploads, Threads, UpArrow,
 };
 use shell_init::{
@@ -98,11 +99,15 @@ pub struct Cmd {
 impl Cmd {
     #[instrument(level = "trace", skip_all, err)]
     pub async fn run(self, settings: &Settings, db: &Sqlite, store: &SqliteStore) -> Result<()> {
-        let yes = self.yes || self.only || !io::stdout().is_terminal();
+        let confirm = if self.yes || self.only || !io::stdout().is_terminal() {
+            Confirm::Yes
+        } else {
+            Confirm::Ask
+        };
         let found = Found::detect(settings, db).await;
-        let plan = self.plan(&found, yes)?;
+        let plan = self.plan(&found, confirm)?;
 
-        if yes {
+        if confirm == Confirm::Yes {
             let plan = plan.effective();
             if plan.sync == Sync::Cloud && found.syncing() != Some(Sync::Cloud) {
                 eyre::bail!("signing in to Atuin Cloud needs you: run `atuin setup` without --yes");
@@ -110,7 +115,14 @@ impl Cmd {
             let scope = self.scope();
             let (tx, mut rx) = mpsc::unbounded_channel();
             let (_answer, answers) = mpsc::unbounded_channel();
-            let offer = Box::pin(apply(&plan, &found, scope, store, &tx, answers)).await?;
+            let Applied {
+                offer,
+                #[cfg_attr(
+                    not(feature = "octavo"),
+                    expect(unused_variables, reason = "only Hub reads fresh settings")
+                )]
+                settings,
+            } = Box::pin(apply(&plan, &found, scope, store, &tx, answers)).await?;
             if self.no_import {
                 skip_import(&offer, &tx);
             } else {
@@ -119,7 +131,7 @@ impl Cmd {
             #[cfg(feature = "octavo")]
             if let Some(Hub::On { backfill }) = plan.hub() {
                 // Not watched: there's no screen to watch it on.
-                let _upload = turn_on_hub(store, &plan, backfill, &tx).await;
+                let _upload = turn_on_hub(&settings, store, &plan, backfill, &tx).await;
             }
             let mut steps = Vec::new();
             while let Ok(update) = rx.try_recv() {
@@ -150,7 +162,7 @@ impl Cmd {
 
     /// What's set up here, with what setup proposes unless `--only` says to leave it, and then the
     /// flags: the first screen starts from this, and `--yes` sets it up.
-    fn plan(&self, found: &Found, yes: bool) -> Result<Plan, form::FlagError> {
+    fn plan(&self, found: &Found, confirm: Confirm) -> Result<Plan, form::FlagError> {
         let flags = self.choices.matches();
         let asks = Asks {
             // As long as Atuin is in one, so it can come out.
@@ -165,7 +177,7 @@ impl Cmd {
         let mut plan = if self.only {
             here
         } else {
-            here.proposal(found, yes)
+            here.proposal(found, confirm)
         };
         plan.set_from(flags);
         plan.check(flags)?;
@@ -449,6 +461,17 @@ impl Found {
     fn syncing(&self) -> Option<Sync> {
         self.signed_in.then(|| self.server.clone().map_or(Sync::Cloud, Sync::Server))
     }
+
+    /// Whether Atuin is already set up on this machine, so turning everything off still removes
+    /// existing setup.
+    fn is_set_up(&self) -> bool {
+        self.hooked
+            || !self.inits.is_empty()
+            || !self.connections.is_empty()
+            || self.threads
+            || self.output
+            || self.syncing().is_some()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -543,9 +566,18 @@ fn send(tx: &Updates, step: Step, status: Status) {
     let _ = tx.send(Update::Step(step, status));
 }
 
+/// What [`apply`] produced for the steps that follow it.
+struct Applied {
+    /// What setup offers to import, once sign-in has said what the account holds.
+    offer: Offer,
+    /// Settings reloaded after writing the config.
+    settings: Arc<Settings>,
+}
+
 /// Do what `plan` says, telling the screen as it goes, up to the imports and Atuin Hub.
-/// Sign-in, if any, reads `answers`. Returns what there is to import, now sign-in has said what
-/// the account holds.
+///
+/// Sign-in, if any, reads `answers`. Returns what there is to import together with the freshly
+/// reloaded settings.
 async fn apply(
     plan: &Plan,
     found: &Found,
@@ -553,7 +585,7 @@ async fn apply(
     store: &SqliteStore,
     tx: &Updates,
     answers: mpsc::UnboundedReceiver<Answer>,
-) -> Result<Offer> {
+) -> Result<Applied> {
     let changed = write_config(plan, found, scope).await?;
     if matches!(scope, Scope::Flagged(_)) && !changed.is_empty() {
         let changed = format!("Set {} in your config", join_with_and(&changed));
@@ -576,37 +608,13 @@ async fn apply(
     // Before anything writes records, so the daemon and sign-in agree on it.
     paseto_v4::Key::try_load_or_generate(&settings.key_path)?;
 
-    let hooks = async {
-        if scope.covers::<ShellHistory>() || scope.covers::<plan::Shells>() {
-            let named = scope.flagged::<plan::Shells>().map(|shells| shells.0);
-            let shells = changes::<_, ShellHistory>(
-                scope,
-                plan.shell.0,
-                &plan.shells.0,
-                &found.inits,
-                named.as_deref(),
-                PartialEq::eq,
-            );
-            let elsewhere = !plan.shell.0 && found.hooked && found.inits.is_empty();
-            hook_shells(&shells, elsewhere, notes, tx);
-        } else if let Some(status) = summary(notes.done, notes.failed) {
-            send(tx, Step::Shells, status);
-        }
-        #[cfg(feature = "ai")]
-        connect(plan, found, scope, tx).await;
-        if scope.covers::<OutputCapture>() && found.output_changes(plan.output.0) {
-            capture_output(plan.output.0, &settings, tx).await;
-        }
-        if stops_daemon(plan, found, scope) {
-            stop_daemon(&settings, tx).await;
-        }
-        if wakes_daemon(plan, found, scope) {
-            start_daemon(&settings, tx).await;
-        }
-    };
+    let hooks = apply_hooks(plan, found, scope, notes, &settings, tx);
     if !scope.covers::<Sync>() {
         hooks.await;
-        return Ok(Offer::default());
+        return Ok(Applied {
+            offer: Offer::default(),
+            settings,
+        });
     }
     let sync = sync(plan, found, &settings, store, tx, answers);
 
@@ -637,10 +645,49 @@ async fn apply(
     } else {
         Account::None
     };
-    if matches!(scope, Scope::Flagged(_)) {
-        return Ok(Offer::default());
+    let offer = if matches!(scope, Scope::Flagged(_)) {
+        Offer::default()
+    } else {
+        offer(plan, found, account, tx)
+    };
+    Ok(Applied { offer, settings })
+}
+
+/// Applies the local shell, agent, output, and daemon steps of `plan`.
+async fn apply_hooks(
+    plan: &Plan,
+    found: &Found,
+    scope: Scope<'_>,
+    notes: ShellNotes,
+    settings: &Settings,
+    tx: &Updates,
+) {
+    if scope.covers::<ShellHistory>() || scope.covers::<plan::Shells>() {
+        let named = scope.flagged::<plan::Shells>().map(|shells| shells.0);
+        let shells = changes::<_, ShellHistory>(
+            scope,
+            plan.shell.0,
+            &plan.shells.0,
+            &found.inits,
+            named.as_deref(),
+            PartialEq::eq,
+        );
+        let elsewhere = !plan.shell.0 && found.hooked && found.inits.is_empty();
+        hook_shells(&shells, elsewhere, notes, tx);
+    } else if let Some(status) = summary(notes.done, notes.failed) {
+        send(tx, Step::Shells, status);
     }
-    Ok(offer(plan, found, account, tx))
+    #[cfg(feature = "ai")]
+    connect(plan, found, scope, tx).await;
+    if scope.covers::<OutputCapture>() && found.output_changes(plan.output.0) {
+        capture_output(plan.output.0, settings, tx).await;
+    }
+    if stops_daemon(plan, found, scope) {
+        stop_daemon(settings, tx).await;
+    }
+    if wakes_daemon(plan, found, scope) {
+        start_daemon(settings, tx).await;
+    }
 }
 
 /// Turn Atuin Hub on, once sign-in has said who the account is, so the hub can say whether
@@ -648,23 +695,14 @@ async fn apply(
 /// watch, if it started one.
 #[cfg(feature = "octavo")]
 async fn turn_on_hub(
+    settings: &Arc<Settings>,
     store: &SqliteStore,
     plan: &Plan,
     backfill: bool,
     tx: &Updates,
 ) -> Option<upload::Upload> {
-    let hub::Enabled { status, upload } = match Settings::new() {
-        Ok(settings) => {
-            let uploads = plan.upload_threads.0;
-            hub::enable(&Arc::new(settings), store, backfill, uploads, tx).await
-        }
-        Err(e) => hub::Enabled {
-            status: Status::Failed(format!(
-                "Couldn't turn on Atuin Hub ({e:#}). Run `atuin setup --hub` to try again"
-            )),
-            upload: None,
-        },
-    };
+    let uploads = plan.upload_threads.0;
+    let hub::Enabled { status, upload } = hub::enable(settings, store, backfill, uploads, tx).await;
     send(tx, Step::Hub, status);
     upload
 }
@@ -2412,7 +2450,7 @@ mod tests {
         assert_eq!(names(&here), ["codex"]);
         assert_eq!((here.agent_history, here.mcp), (AgentHistory(true), Mcp(false)));
 
-        let proposed = here.proposal(&found, false);
+        let proposed = here.proposal(&found, Confirm::Ask);
         assert_eq!(names(&proposed), ["codex"]);
         assert_eq!((proposed.agent_history, proposed.mcp), (AgentHistory(true), Mcp(true)));
     }
@@ -2541,7 +2579,7 @@ mod tests {
         found.keys = inits.flags.chosen(settings);
         found.threads = settings.threads.enabled;
         let cmd = setup(args);
-        let plan = cmd.plan(found, true).unwrap().effective();
+        let plan = cmd.plan(found, Confirm::Yes).unwrap().effective();
         let mut changed = false;
         for (key, value) in config_changes(&plan, found, cmd.scope(), settings) {
             let value = value.as_bool();
@@ -2820,7 +2858,7 @@ mod tests {
     #[rstest]
     fn flags_turn_choices_off(found: Found) {
         let flags = ["--no-agent-history", "--no-up-arrow", "--no-mcp", "--sync", "off"];
-        assert_eq!(setup(&flags).plan(&found, false).unwrap(), Plan {
+        assert_eq!(setup(&flags).plan(&found, Confirm::Ask).unwrap(), Plan {
             asks: Asks {
                 agents: true,
                 hub: false,
@@ -2925,7 +2963,7 @@ mod tests {
         #[case] args: &[&str],
         #[case] expected: &str,
     ) {
-        let error = setup(args).plan(&found, false).unwrap_err();
+        let error = setup(args).plan(&found, Confirm::Ask).unwrap_err();
         assert_eq!(error.to_string(), expected);
     }
 
@@ -2941,7 +2979,7 @@ mod tests {
     ) {
         (found.imported, found.threads_here) = (imported, threads);
         let args = ["--no-shell-history", "--no-threads", "--no-agent-history", "--mcp"];
-        assert_eq!(setup(&args).plan(&found, false).unwrap().mcp, Mcp(true));
+        assert_eq!(setup(&args).plan(&found, Confirm::Ask).unwrap().mcp, Mcp(true));
     }
 
     #[rstest]
@@ -2952,9 +2990,9 @@ mod tests {
         } else {
             "`--mcp` can't be on here: this atuin was built without agent support"
         };
-        let error = setup(&["--mcp"]).plan(&found, false).unwrap_err();
+        let error = setup(&["--mcp"]).plan(&found, Confirm::Ask).unwrap_err();
         assert_eq!(error.to_string(), expected);
-        assert!(setup(&["--no-mcp"]).plan(&found, false).is_ok());
+        assert!(setup(&["--no-mcp"]).plan(&found, Confirm::Ask).is_ok());
     }
 
     /// `--only` changes what its flags name and nothing else, as the commands it replaced did.
@@ -2969,7 +3007,7 @@ mod tests {
             searchable: false,
             unhooks: false,
         });
-        let plan = setup(&["--only", "--mcp", "--no-threads"]).plan(&found, true).unwrap();
+        let plan = setup(&["--only", "--mcp", "--no-threads"]).plan(&found, Confirm::Yes).unwrap();
         assert_eq!(plan, Plan {
             mcp: Mcp(true),
             threads: Threads(false),
@@ -2980,7 +3018,7 @@ mod tests {
     /// What `atuin setup <args>` writes, against a config that reads as `settings`.
     fn changes(found: &Found, settings: &Settings, args: &[&str]) -> Vec<(&'static str, String)> {
         let cmd = setup(args);
-        let plan = cmd.plan(found, true).unwrap().effective();
+        let plan = cmd.plan(found, Confirm::Yes).unwrap().effective();
         let changes = config_changes(&plan, found, cmd.scope(), settings);
         changes.into_iter().map(|(key, value)| (key, value.to_string().trim().to_owned())).collect()
     }
@@ -3163,7 +3201,7 @@ mod tests {
     ) {
         (found.daemon, found.daemon_running) = (daemon, running);
         let cmd = setup(args);
-        let plan = cmd.plan(&found, true).unwrap().effective();
+        let plan = cmd.plan(&found, Confirm::Yes).unwrap().effective();
         assert_eq!(stops_daemon(&plan, &found, cmd.scope()), expected);
     }
 
@@ -3172,11 +3210,12 @@ mod tests {
     #[rstest]
     fn shells_named_narrow_unhooking(mut found: Found) {
         found.inits = vec![Shell::Zsh, Shell::Bash];
-        let plan = setup(&["--only", "--no-shell-history", "--shells", "bash"]).plan(&found, true);
+        let plan =
+            setup(&["--only", "--no-shell-history", "--shells", "bash"]).plan(&found, Confirm::Yes);
         assert_eq!(plan.unwrap().effective().shells, plan::Shells(vec![Shell::Bash]));
 
         found.inits.clear();
-        let error = setup(&["--only", "--shells", "zsh"]).plan(&found, true).unwrap_err();
+        let error = setup(&["--only", "--shells", "zsh"]).plan(&found, Confirm::Yes).unwrap_err();
         assert_eq!(error.to_string(), "`--shells zsh` needs shell history: `--shell-history`");
     }
 
@@ -3199,7 +3238,7 @@ mod tests {
     ) {
         (found.daemon, found.threads) = (daemon, threads);
         let cmd = setup(args);
-        let plan = cmd.plan(&found, true).unwrap().effective();
+        let plan = cmd.plan(&found, Confirm::Yes).unwrap().effective();
         assert_eq!(wakes_daemon(&plan, &found, cmd.scope()), expected);
     }
 
@@ -3230,7 +3269,7 @@ mod tests {
             (AnyHarness::Codex(Codex), with(false, true)),
         ];
         let cmd = setup(args);
-        let plan = cmd.plan(&found, true).unwrap().effective();
+        let plan = cmd.plan(&found, Confirm::Yes).unwrap().effective();
         let changes = agent_changes(&plan, &found, cmd.scope());
         let names = |agents: &[AnyHarness]| agents.iter().map(Harness::name).collect::<Vec<_>>();
         let names = |changes: Option<Changes<AnyHarness>>| {
@@ -3255,7 +3294,7 @@ mod tests {
             plugin: false,
         })];
         let cmd = setup(&["--only", "--agent-history", "--mcp"]);
-        let plan = cmd.plan(&found, true).unwrap().effective();
+        let plan = cmd.plan(&found, Confirm::Yes).unwrap().effective();
         let changes = agent_changes(&plan, &found, cmd.scope());
         let names = |c: Option<Changes<AnyHarness>>| {
             c.map(|c| c.add.iter().map(Harness::name).collect::<Vec<_>>())
@@ -3303,7 +3342,7 @@ mod tests {
         ];
         found.agents.push((AnyHarness::Opencode(Opencode), 0));
         let cmd = setup(args);
-        let plan = cmd.plan(&found, true).unwrap().effective();
+        let plan = cmd.plan(&found, Confirm::Yes).unwrap().effective();
 
         let changes = agent_changes(&plan, &found, cmd.scope()).mods;
 
@@ -3332,7 +3371,7 @@ mod tests {
             };
             found.connections = vec![(found.agents[0].0, connection)];
         }
-        let plan = setup(&[]).plan(&found, true).unwrap().effective();
+        let plan = setup(&[]).plan(&found, Confirm::Yes).unwrap().effective();
         assert_eq!(plan.mods, Mods(expected));
     }
 
@@ -3357,23 +3396,28 @@ mod tests {
         #[case] expected: bool,
     ) {
         found.daemon_off = daemon_off;
-        assert_eq!(setup(&[]).plan(&found, false).unwrap().daemon, Daemon(expected));
+        assert_eq!(setup(&[]).plan(&found, Confirm::Ask).unwrap().daemon, Daemon(expected));
     }
 
     #[rstest]
-    #[case::asked(false, None, SyncChoice::Enabled, Sync::Cloud)]
-    #[case::not_asked(true, None, SyncChoice::Enabled, Sync::Off(OffBecause::NobodyToSignIn))]
-    #[case::their_server(false, Some("https://atuin.example.com"), SyncChoice::Enabled, Sync::Server("https://atuin.example.com".into()))]
-    #[case::turned_off(false, None, SyncChoice::Disabled, Sync::Off(OffBecause::Chosen))]
+    #[case::asked(Confirm::Ask, None, SyncChoice::Enabled, Sync::Cloud)]
+    #[case::not_asked(
+        Confirm::Yes,
+        None,
+        SyncChoice::Enabled,
+        Sync::Off(OffBecause::NobodyToSignIn)
+    )]
+    #[case::their_server(Confirm::Ask, Some("https://atuin.example.com"), SyncChoice::Enabled, Sync::Server("https://atuin.example.com".into()))]
+    #[case::turned_off(Confirm::Ask, None, SyncChoice::Disabled, Sync::Off(OffBecause::Chosen))]
     #[case::turned_off_with_their_server(
-        false,
+        Confirm::Ask,
         Some("https://atuin.example.com"),
         SyncChoice::Disabled,
         Sync::Off(OffBecause::Chosen)
     )]
     fn sync_without_the_flag(
         mut found: Found,
-        #[case] yes: bool,
+        #[case] confirm: Confirm,
         #[case] server: Option<&str>,
         #[case] sync_choice: SyncChoice,
         #[case] expected: Sync,
@@ -3383,17 +3427,20 @@ mod tests {
         // Without sync, there's nowhere to sync to.
         let expected = if cfg!(feature = "sync") {
             expected
-        } else if yes {
+        } else if confirm == Confirm::Yes {
             Sync::Off(OffBecause::NobodyToSignIn)
         } else {
             Sync::Off(OffBecause::Chosen)
         };
-        assert_eq!(setup(&[]).plan(&found, yes).unwrap().sync, expected);
+        assert_eq!(setup(&[]).plan(&found, confirm).unwrap().sync, expected);
     }
 
     #[rstest]
-    fn sync_off_from_the_flag_is_chosen(found: Found, #[values(false, true)] yes: bool) {
-        let sync = setup(&["--sync", "off"]).plan(&found, yes).unwrap().sync;
+    fn sync_off_from_the_flag_is_chosen(
+        found: Found,
+        #[values(Confirm::Ask, Confirm::Yes)] confirm: Confirm,
+    ) {
+        let sync = setup(&["--sync", "off"]).plan(&found, confirm).unwrap().sync;
         assert_eq!(sync, Sync::Off(OffBecause::Chosen));
     }
 
@@ -3402,7 +3449,7 @@ mod tests {
     #[case::their_server(Some("https://atuin.example.com"), Sync::Server("https://atuin.example.com".into()))]
     fn sync_stays_where_it_is_signed_in(
         mut found: Found,
-        #[values(false, true)] yes: bool,
+        #[values(Confirm::Ask, Confirm::Yes)] confirm: Confirm,
         #[values(SyncChoice::Enabled, SyncChoice::Disabled)] sync_choice: SyncChoice,
         #[case] server: Option<&str>,
         #[case] expected: Sync,
@@ -3410,7 +3457,7 @@ mod tests {
         found.signed_in = true;
         found.sync_choice = sync_choice;
         found.server = server.map(Into::into);
-        assert_eq!(setup(&[]).plan(&found, yes).unwrap().sync, expected);
+        assert_eq!(setup(&[]).plan(&found, confirm).unwrap().sync, expected);
     }
 
     #[rstest]
@@ -3428,7 +3475,7 @@ mod tests {
         if !agents {
             found.agents.clear();
         }
-        assert_eq!(setup(flags).plan(&found, false).unwrap().threads.0, expected);
+        assert_eq!(setup(flags).plan(&found, Confirm::Ask).unwrap().threads.0, expected);
     }
 
     #[cfg(feature = "octavo")]
@@ -3444,7 +3491,7 @@ mod tests {
         #[case] expected: Option<Hub>,
     ) {
         found.signed_in = true;
-        assert_eq!(setup(flags).plan(&found, false).unwrap().effective().hub(), expected);
+        assert_eq!(setup(flags).plan(&found, Confirm::Ask).unwrap().effective().hub(), expected);
     }
 
     #[rstest]
@@ -3468,7 +3515,7 @@ mod tests {
         #[case] args: &[&str],
         #[case] expected: &[Shell],
     ) {
-        assert_eq!(setup(args).plan(&found, false).unwrap().shells.0, expected);
+        assert_eq!(setup(args).plan(&found, Confirm::Ask).unwrap().shells.0, expected);
     }
 
     #[rstest]
@@ -3482,7 +3529,8 @@ mod tests {
     #[rstest]
     fn agents_are_those_the_flags_name(mut found: Found) {
         found.agents.clear();
-        let plan = setup(&["--agents", "codex", "--agent-history"]).plan(&found, false).unwrap();
+        let plan =
+            setup(&["--agents", "codex", "--agent-history"]).plan(&found, Confirm::Ask).unwrap();
         let names: Vec<_> = plan.agents.0.iter().map(Harness::name).collect();
         assert_eq!((names, plan.agent_history), (vec!["codex"], AgentHistory(true)));
     }
@@ -3497,7 +3545,12 @@ mod tests {
     #[case::yes_upload(&["--yes", "--sync-mode", "upload"], SyncMode::Upload)]
     fn sync_mode_flag_sets_mode(found: Found, #[case] args: &[&str], #[case] expected: SyncMode) {
         let cmd = setup(args);
-        let plan = cmd.plan(&found, cmd.yes || cmd.only).unwrap().effective();
+        let confirm = if cmd.yes || cmd.only {
+            Confirm::Yes
+        } else {
+            Confirm::Ask
+        };
+        let plan = cmd.plan(&found, confirm).unwrap().effective();
         assert_eq!(plan.sync_mode, SyncModeChoice(expected));
     }
 
@@ -3505,7 +3558,7 @@ mod tests {
     #[rstest]
     fn config_changes_writes_sync_mode_when_changed(found: Found) {
         let cmd = setup(&["--only", "--sync-mode", "upload"]);
-        let plan = cmd.plan(&found, true).unwrap().effective();
+        let plan = cmd.plan(&found, Confirm::Yes).unwrap().effective();
         let settings = Settings::utc();
         let changes = config_changes(&plan, &found, cmd.scope(), &settings);
         let rendered: Vec<_> =

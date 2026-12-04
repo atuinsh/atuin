@@ -10,6 +10,16 @@ use super::agents::{AnyHarness, Harness};
 use super::form::{Choice, Flag, Form, Needs, Visit, toggles};
 use super::{AGENTS, Found, HUB, Hub, MODS, OffBecause, SYNC, Sync, THREADS, parse_sync};
 
+/// Whether setup asks the user to confirm the plan before setup sets the plan up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Confirm {
+    /// The first screen shows the plan, and the user confirms it there.
+    Ask,
+    /// Setup sets the plan up without asking, as with `--yes`, with `--only`, or when there isn't
+    /// a terminal to ask on.
+    Yes,
+}
+
 /// What setup asks about here, besides what this atuin was built with. What it doesn't ask
 /// about, it leaves as it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -629,21 +639,22 @@ impl Plan {
     /// - The MCP server is on whenever this machine has a coding agent.
     /// - Agent history, thread capture and Atuin's mod are on when Atuin isn't in any agent yet.
     ///   Once Atuin is in an agent, all three stay as they are.
-    /// - Sync stays as it is when this machine is signed in. Otherwise, sync is off when `yes` is
-    ///   set, when the user turned it off in an earlier setup, or when this build lacks sync. In
-    ///   every other case, sync uses the configured server, or Atuin Cloud when there isn't one.
+    /// - Sync stays as it is when this machine is signed in. Otherwise, sync is off when `confirm`
+    ///   is [`Confirm::Yes`], when the user turned it off in an earlier setup, or when this build
+    ///   lacks sync. In every other case, sync uses the configured server, or Atuin Cloud when
+    ///   there isn't one.
     /// - Atuin for Teams is on when its flag is given.
     ///
-    /// Everything else stays as it is, including output capture and the key bindings. Pass `yes`
-    /// when nobody is there to sign in.
+    /// Everything else stays as it is, including output capture and the key bindings. Pass
+    /// [`Confirm::Yes`] when nobody is there to sign in.
     #[must_use]
-    pub(super) fn proposal(self, found: &Found, yes: bool) -> Self {
+    pub(super) fn proposal(self, found: &Found, confirm: Confirm) -> Self {
         let agents = agents(&self).is_ok();
         let fresh = agents && found.connections.is_empty();
         let sync = match found.syncing() {
             // Left as it is, rather than signing them out.
             Some(syncing) => syncing,
-            None if yes => Sync::Off(OffBecause::NobodyToSignIn),
+            None if confirm == Confirm::Yes => Sync::Off(OffBecause::NobodyToSignIn),
             None if !SYNC || found.sync_choice == SyncChoice::Disabled => {
                 Sync::Off(OffBecause::Chosen)
             }
@@ -690,6 +701,18 @@ impl Plan {
     /// would stop one going in the background, and its upload takes in only what's imported.
     pub(super) fn waits_for_imports(&self) -> bool {
         matches!(self.hub(), Some(Hub::On { .. }))
+    }
+
+    /// Whether the plan turns on any capture, agent connection, or sync.
+    ///
+    /// The plan's other choices, such as the keys and Atuin's mod, each need one of these.
+    pub(super) const fn has_any_enabled(&self) -> bool {
+        self.shell.0
+            || self.output.0
+            || self.threads.0
+            || self.agent_history.0
+            || self.mcp.0
+            || !matches!(self.sync, Sync::Off(_))
     }
 }
 
