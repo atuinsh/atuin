@@ -25,6 +25,7 @@ pub use index::{
 use tracing::warn;
 
 use super::{OutputLine, OutputMatch};
+use crate::disk_budget::Evict;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReconcileError {
@@ -176,17 +177,6 @@ impl OutputStore {
         ChunkedStream::new(hits.chunks(SEARCH_CHUNK))
     }
 
-    pub fn estimated_disk_space(&self) -> u64 {
-        self.blob.estimated_disk_space()
-    }
-
-    pub async fn eviction_candidates(
-        &self,
-        reclaim_bytes: u64,
-    ) -> Result<Vec<HistoryId>, DeleteOutputError> {
-        self.blob.eviction_candidates(reclaim_bytes).await
-    }
-
     pub async fn reconcile(&self) -> Result<(), ReconcileError> {
         let blob = self.blob.all_ids().await.items().filter_map(|res| async move {
             match res {
@@ -235,6 +225,19 @@ impl OutputStore {
                 Ok(())
             })
             .await
+    }
+}
+
+impl Evict for OutputStore {
+    type Error = DeleteOutputError;
+
+    fn estimated_disk_space(&self) -> u64 {
+        self.blob.estimated_disk_space()
+    }
+
+    async fn evict(&self, bytes: u64) -> Result<(), DeleteOutputError> {
+        let victims = self.blob.eviction_candidates(bytes).await?;
+        self.remove(&victims).await
     }
 }
 
@@ -390,6 +393,27 @@ mod tests {
         backend.capture(hid(1), cap("searchable content")).await.expect("capture");
         backend.remove(&[hid(1)]).await.expect("remove");
         assert!(search_hits(&backend, ["searchable"], 10).await.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn evict_removes_the_oldest_output_from_the_store_and_search() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = temp_backend(dir.path()).await;
+        for n in 1..=3u128 {
+            backend.capture(hid(n), cap(&format!("evictable out{n}"))).await.expect("capture");
+        }
+        let before = backend.estimated_disk_space();
+
+        backend.evict(1).await.expect("evict");
+
+        assert!(backend.get(hid(1)).await.expect("get").is_none());
+        assert!(backend.get(hid(2)).await.expect("get").is_some());
+        let hits = search_hits(&backend, ["evictable"], 10).await;
+        let mut ids: Vec<_> = hits.iter().map(|hit| hit.history_id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [hid(2), hid(3)]);
+        assert!(backend.estimated_disk_space() < before);
     }
 
     #[rstest]

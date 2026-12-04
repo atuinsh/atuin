@@ -27,7 +27,9 @@ use crate::session_capture::AiHarnessSessionCapture;
 pub mod client;
 pub mod components;
 pub mod daemon;
+mod disk_budget;
 pub mod events;
+mod flusher;
 pub mod grpc;
 pub(crate) mod history_journal;
 #[cfg(feature = "octavo")]

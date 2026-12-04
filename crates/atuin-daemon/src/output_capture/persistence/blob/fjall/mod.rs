@@ -10,48 +10,44 @@ mod schema;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
 
 use atuin_client::history::{CommandCapture, HistoryId};
 use atuin_common::futures::stream::ChunkedStream;
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, PersistMode, Readable};
 use schema::{Schema as _, SchemaV2};
-use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::error;
 
 use super::{BlobStore, CaptureError, DeleteOutputError, GetOutputError};
+use crate::disk_budget::DiskUsage;
+use crate::flusher::{DirtyFlag, Flusher, Persist};
 
 /// The schema currently in use for stored output.
 type ActiveSchema = SchemaV2;
 
 /// The store and every operation on it.
 ///
-/// This structure is shared between the [`FjallBlobStore`] and the task in [`Flusher`].
+/// This structure is shared between the [`FjallBlobStore`] and the task of its [`Flusher`].
 struct FjallStorageInner {
     db: OptimisticTxDatabase,
     keyspace: OptimisticTxKeyspace,
-    /// Set on every mutation; the flusher clears it and persists. See `Flusher` for the
-    /// memory-ordering rationale.
-    dirty: Arc<AtomicBool>,
+    /// Marked after every mutation. The flusher clears the flag and then persists the store.
+    dirty: Arc<DirtyFlag>,
     /// Running estimate of stored bytes for the disk budget.
-    estimated_usage: AtomicU64,
+    estimated_usage: DiskUsage,
 }
 
 impl FjallStorageInner {
     fn estimated_disk_space(&self) -> u64 {
-        self.estimated_usage.load(Ordering::Relaxed)
+        self.estimated_usage.get()
     }
 
     fn add_estimated(&self, bytes: u64) {
-        self.estimated_usage.fetch_add(bytes, Ordering::Relaxed);
+        self.estimated_usage.add(bytes);
     }
 
     fn sub_estimated(&self, bytes: u64) {
-        let _ = self.estimated_usage.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            Some(cur.saturating_sub(bytes))
-        });
+        self.estimated_usage.sub(bytes);
     }
 
     async fn capture(&self, id: HistoryId, capture: CommandCapture) -> Result<(), CaptureError> {
@@ -75,7 +71,7 @@ impl FjallStorageInner {
             tx.insert(&keyspace, key, value);
             match tx.commit().map_err(|err| CaptureError::Storage(Box::new(err)))? {
                 Ok(()) => {
-                    dirty.store(true, Ordering::Release);
+                    dirty.mark();
                     Ok(())
                 }
                 // Another writer committed this key first, so it's already captured.
@@ -148,7 +144,7 @@ impl FjallStorageInner {
             }
             match tx.commit().map_err(|err| DeleteOutputError::Storage(Box::new(err)))? {
                 Ok(()) => {
-                    dirty.store(true, Ordering::Release);
+                    dirty.mark();
                     Ok(freed)
                 }
                 // fjall only reports conflicts for transactions that read; this one never does.
@@ -243,86 +239,13 @@ impl FjallStorageInner {
     }
 }
 
-/// Task responsible for flushing fjall data buffered in memory onto the disk.
-#[derive(Debug)]
-struct Flusher {
-    /// Handle to the background task.
-    task: JoinHandle<()>,
-}
-
-impl Flusher {
-    /// How often to try to flush.
-    ///
-    /// We'd expect flush itself to take anywhere between 1-10ms, so this is plenty of overhead.
-    const SYNC_INTERVAL: Duration = Duration::from_secs(5);
-
-    pub fn spawn(inner: Arc<FjallStorageInner>) -> Self {
-        let task = tokio::task::spawn(async move {
-            let mut interval = tokio::time::interval(Self::SYNC_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                interval.tick().await;
-
-                // TODO(markovejnovic): @taylordotfish and I were wondering whether it is possible
-                // to use relaxed here. @taylordotfish claims that's not possible and I am more and
-                // more convinced by her argument.
-                //
-                // The concern is that one thread may perform some writes
-                //
-                // db-write
-                // db-write
-                // dirty-set
-                //
-                // while another thread does
-                //
-                // dirty-load
-                // persist
-                //
-                // In the pathological case, the db writes can be re-ordered after the dirty-set
-                // (under relaxed semantics):
-                //
-                // dirty-set
-                // db-write
-                // db-write
-                //
-                // while the other thread does
-                //
-                // dirty-load
-                // persist
-                //
-                // Well the persist won't observe those db-writes.
-                //
-                // The counter-argument is that both db-write and persist acquire the same mutex,
-                // so must be seq-cst-ordered?
-                //
-                // Unsure but would be curious to learn more.
-                //
-                // @taylordotfish mentioned we shouldn't rely on the internal implementation
-                // details.
-                if !inner.dirty.swap(false, Ordering::Acquire) {
-                    continue;
-                }
-
-                let db = inner.db.clone();
-                if let Err(err) =
-                    tokio::task::spawn_blocking(move || db.persist(PersistMode::SyncAll))
-                        .await
-                        .expect("persistence task shouldn't panic")
-                {
-                    error!(?err, "failed to persist data on disk. will try again...");
-                    inner.dirty.store(true, Ordering::Relaxed);
-                }
-            }
-        });
-
-        Self { task }
+impl Persist for FjallStorageInner {
+    fn dirty(&self) -> &DirtyFlag {
+        &self.dirty
     }
-}
 
-impl Drop for Flusher {
-    fn drop(&mut self) {
-        // Stop the background loop once nothing is holding the flusher any more.
-        self.task.abort();
+    fn persist(&self) -> fjall::Result<()> {
+        self.db.persist(PersistMode::SyncAll)
     }
 }
 
@@ -348,11 +271,11 @@ impl FjallBlobStore {
         let inner = Arc::new(FjallStorageInner {
             db,
             keyspace,
-            dirty: Arc::new(AtomicBool::new(false)),
-            estimated_usage: AtomicU64::new(seed),
+            dirty: Arc::default(),
+            estimated_usage: DiskUsage::new(seed),
         });
 
-        let flusher = Arc::new(Flusher::spawn(inner.clone()));
+        let flusher = Arc::new(Flusher::spawn(Arc::downgrade(&inner), "output capture"));
 
         Ok(Self {
             inner,
@@ -405,14 +328,21 @@ impl BlobStore for FjallBlobStore {
 #[cfg(test)]
 mod tests {
     use easy_cast::Conv;
+    use rstest::{fixture, rstest};
     use uuid::Uuid;
 
     use super::*;
 
-    fn temp_storage() -> (FjallBlobStore, tempfile::TempDir) {
+    struct TempStorage {
+        store: FjallBlobStore,
+        _dir: tempfile::TempDir,
+    }
+
+    #[fixture]
+    fn storage() -> TempStorage {
         let dir = tempfile::tempdir().expect("tempdir");
-        let backend = FjallBlobStore::open(dir.path()).expect("open");
-        (backend, dir)
+        let store = FjallBlobStore::open(dir.path()).expect("open");
+        TempStorage { store, _dir: dir }
     }
 
     fn hid(n: u128) -> HistoryId {
@@ -429,9 +359,10 @@ mod tests {
         }
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn round_trips_output_by_history_id() {
-        let (store, _dir) = temp_storage();
+    async fn round_trips_output_by_history_id(storage: TempStorage) {
+        let store = &storage.store;
         store.capture(hid(1), cap("hello")).await.expect("capture");
         let got = store.get(hid(1)).await.expect("get").expect("present");
         assert_eq!(got.output_start, "hello");
@@ -450,9 +381,10 @@ mod tests {
         }
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn round_trips_a_capture_that_lost_its_middle() {
-        let (store, _dir) = temp_storage();
+    async fn round_trips_a_capture_that_lost_its_middle(storage: TempStorage) {
+        let store = &storage.store;
         let capture = split_cap("first lines", "last lines", 10_000);
         store.capture(hid(1), capture.clone()).await.expect("capture");
 
@@ -464,11 +396,12 @@ mod tests {
         assert_eq!(got.output_observed_bytes, 10_000, "the observed count is not the kept count");
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn an_empty_tail_is_not_the_same_as_no_tail() {
+    async fn an_empty_tail_is_not_the_same_as_no_tail(storage: TempStorage) {
         // `Some("")` means "everything after the start was discarded"; `None` means "nothing was".
         // Collapsing the two would lose the only signal that a capture is incomplete.
-        let (store, _dir) = temp_storage();
+        let store = &storage.store;
         store.capture(hid(1), split_cap("kept", "", 500)).await.expect("capture");
         store.capture(hid(2), cap("kept")).await.expect("capture");
 
@@ -478,15 +411,16 @@ mod tests {
         assert_eq!(whole.output_end, None);
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn missing_id_returns_none() {
-        let (store, _dir) = temp_storage();
-        assert!(store.get(hid(9)).await.expect("get").is_none());
+    async fn missing_id_returns_none(storage: TempStorage) {
+        assert!(storage.store.get(hid(9)).await.expect("get").is_none());
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn second_capture_for_same_id_is_rejected() {
-        let (store, _dir) = temp_storage();
+    async fn second_capture_for_same_id_is_rejected(storage: TempStorage) {
+        let store = &storage.store;
         store.capture(hid(1), cap("first")).await.expect("first");
         let err = store.capture(hid(1), cap("second")).await.unwrap_err();
         assert!(matches!(err, CaptureError::AlreadyExists));
@@ -494,10 +428,10 @@ mod tests {
         assert_eq!(store.get(hid(1)).await.expect("get").expect("present").output_start, "first");
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn concurrent_writers_store_exactly_one() {
-        let (store, _dir) = temp_storage();
-        let store = std::sync::Arc::new(store);
+    async fn concurrent_writers_store_exactly_one(storage: TempStorage) {
+        let store = std::sync::Arc::new(storage.store);
         let mut handles = Vec::new();
         for n in 0..16u8 {
             let store = store.clone();
@@ -514,24 +448,27 @@ mod tests {
         assert_eq!(ok, 1, "exactly one writer wins, no TOCTOU double-store");
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn remove_removes_stored_output() {
-        let (store, _dir) = temp_storage();
+    async fn remove_removes_stored_output(storage: TempStorage) {
+        let store = &storage.store;
         store.capture(hid(1), cap("hello")).await.expect("capture");
         store.remove(std::iter::once(hid(1))).await.expect("remove");
         assert!(store.get(hid(1)).await.expect("get").is_none());
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn remove_of_absent_ids_is_ok() {
-        let (store, _dir) = temp_storage();
+    async fn remove_of_absent_ids_is_ok(storage: TempStorage) {
+        let store = &storage.store;
         store.remove(std::iter::empty()).await.expect("remove of nothing is idempotent");
         store.remove(std::iter::once(hid(9))).await.expect("remove of an absent id is idempotent");
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn remove_only_removes_requested_ids() {
-        let (store, _dir) = temp_storage();
+    async fn remove_only_removes_requested_ids(storage: TempStorage) {
+        let store = &storage.store;
         for n in 1..=3u128 {
             store.capture(hid(n), cap(&format!("out{n}"))).await.expect("capture");
         }
@@ -541,9 +478,10 @@ mod tests {
         assert!(store.get(hid(3)).await.expect("get").is_none());
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn removed_id_can_be_captured_again() {
-        let (store, _dir) = temp_storage();
+    async fn removed_id_can_be_captured_again(storage: TempStorage) {
+        let store = &storage.store;
         store.capture(hid(1), cap("first")).await.expect("first");
         store.remove(std::iter::once(hid(1))).await.expect("remove");
         // The tombstone must free the id for the capture-once check, not merely hide the value.
@@ -551,9 +489,10 @@ mod tests {
         assert_eq!(store.get(hid(1)).await.expect("get").expect("present").output_start, "second");
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn remove_after_removal_is_idempotent() {
-        let (store, _dir) = temp_storage();
+    async fn remove_after_removal_is_idempotent(storage: TempStorage) {
+        let store = &storage.store;
         store.capture(hid(1), cap("hello")).await.expect("capture");
         store.remove(std::iter::once(hid(1))).await.expect("remove");
         assert!(store.get(hid(1)).await.expect("get").is_none());
@@ -561,9 +500,10 @@ mod tests {
         store.remove([hid(1), hid(9)].into_iter()).await.expect("remove again");
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn eviction_candidates_names_oldest_until_budget_met() {
-        let (store, _dir) = temp_storage();
+    async fn eviction_candidates_names_oldest_until_budget_met(storage: TempStorage) {
+        let store = &storage.store;
         for n in 1..=3u128 {
             store.capture(hid(n), cap(&format!("out{n}"))).await.expect("capture");
         }
@@ -579,16 +519,18 @@ mod tests {
         assert_eq!(all, vec![hid(1), hid(2), hid(3)]);
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn eviction_candidates_for_zero_bytes_is_empty() {
-        let (store, _dir) = temp_storage();
+    async fn eviction_candidates_for_zero_bytes_is_empty(storage: TempStorage) {
+        let store = &storage.store;
         store.capture(hid(1), cap("keep")).await.expect("capture");
         assert!(store.eviction_candidates(0).await.expect("candidates").is_empty());
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn all_ids_lists_every_stored_id_oldest_first() {
-        let (store, _dir) = temp_storage();
+    async fn all_ids_lists_every_stored_id_oldest_first(storage: TempStorage) {
+        let store = &storage.store;
         for n in 1..=3u128 {
             store.capture(hid(n), cap(&format!("out{n}"))).await.expect("capture");
         }
@@ -596,9 +538,10 @@ mod tests {
         assert_eq!(ids, vec![hid(1), hid(2), hid(3)]);
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn all_ids_streams_every_id_across_chunk_boundaries() {
-        let (store, _dir) = temp_storage();
+    async fn all_ids_streams_every_id_across_chunk_boundaries(storage: TempStorage) {
+        let store = &storage.store;
         // More ids than one internal scan chunk (512), so the walker must send a full chunk and
         // keep walking -- the flush-and-continue path a single-chunk store never reaches.
         let count = 600u128;
@@ -611,9 +554,10 @@ mod tests {
         assert_eq!(ids, expected);
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn all_ids_skips_unreadable_keys_and_keeps_walking() {
-        let (store, _dir) = temp_storage();
+    async fn all_ids_skips_unreadable_keys_and_keeps_walking(storage: TempStorage) {
+        let store = &storage.store;
         for n in 1..=3u128 {
             store.capture(hid(n), cap(&format!("out{n}"))).await.expect("capture");
         }
@@ -630,9 +574,10 @@ mod tests {
         assert_eq!(ids, vec![hid(1), hid(2), hid(3)], "the bad key is skipped, the rest survive");
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn get_surfaces_an_error_for_an_undecodable_value() {
-        let (store, _dir) = temp_storage();
+    async fn get_surfaces_an_error_for_an_undecodable_value(storage: TempStorage) {
+        let store = &storage.store;
 
         // A stored value that isn't valid MessagePack -- disk corruption or a torn write. `get`
         // must surface a recoverable error, not panic (search/reconcile/the RPC all call it).
@@ -642,9 +587,10 @@ mod tests {
         assert!(matches!(err, GetOutputError::Storage(_)));
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn estimated_disk_space_shrinks_when_entries_are_removed() {
-        let (store, _dir) = temp_storage();
+    async fn estimated_disk_space_shrinks_when_entries_are_removed(storage: TempStorage) {
+        let store = &storage.store;
         let base = store.estimated_disk_space();
 
         store.capture(hid(1), cap(&"x".repeat(50_000))).await.expect("capture");
