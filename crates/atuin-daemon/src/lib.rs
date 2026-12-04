@@ -16,7 +16,6 @@ use atuin_kv::database::Database as KvDatabase;
 use atuin_scripts::database::Database as ScriptsDatabase;
 use eyre::{Context, Result};
 
-#[cfg(feature = "desktop-capture")]
 use crate::desktop_capture::DesktopCapture;
 #[cfg(feature = "ai")]
 use crate::grpc::ai::session::pb::ai_session_server::AiSessionServer;
@@ -31,7 +30,7 @@ use crate::session_capture::AiHarnessSessionCapture;
 pub mod client;
 pub mod components;
 pub mod daemon;
-#[cfg(feature = "desktop-capture")]
+#[cfg_attr(not(feature = "desktop-capture"), path = "desktop_capture/unavailable.rs")]
 mod desktop_capture;
 mod disk_budget;
 pub mod events;
@@ -62,10 +61,10 @@ pub use client::{
 pub use components::SearchComponent;
 pub use daemon::{AnyComponent, Daemon, DaemonBuilder, DaemonHandle};
 #[cfg(feature = "desktop-capture")]
-pub use desktop_capture::signing::{Signing, SigningError, SigningFiles};
-#[cfg(feature = "desktop-capture")]
 pub use desktop_capture::{
-    HELPER_NAME, Requested, StopFile, StopFileError, helper_path, store_exists,
+    HELPER_NAME, Requested, StopFile, StopFileError, helper_path,
+    signing::{Signing, SigningError, SigningFiles},
+    store_exists,
 };
 pub use events::DaemonEvent;
 pub use history_journal::{
@@ -225,7 +224,6 @@ pub async fn boot(
 
     // Open desktop capture only after every fallible boot step has succeeded so the supervisor
     // is never leaked by an early boot failure.
-    #[cfg(feature = "desktop-capture")]
     let desktop_capture = Arc::new(DesktopCapture::open(&settings).await);
 
     // Spawn config file watcher to reload settings on changes
@@ -234,7 +232,6 @@ pub async fn boot(
         let watcher_handle = handle.clone();
         #[cfg(feature = "ai")]
         let ai_session_capture = ai_session_capture.clone();
-        #[cfg(feature = "desktop-capture")]
         let desktop_capture = Arc::clone(&desktop_capture);
         tokio::spawn(async move {
             tracing::info!("config file watcher started");
@@ -244,7 +241,6 @@ pub async fn boot(
                 let new_settings = (*settings_rx.borrow()).clone();
                 #[cfg(feature = "ai")]
                 ai_session_capture.set_capture(new_settings.threads.enabled);
-                #[cfg(feature = "desktop-capture")]
                 desktop_capture.apply_settings(&new_settings);
                 watcher_handle.apply_settings(new_settings).await;
             }
@@ -287,7 +283,6 @@ pub async fn boot(
 
     // Stop all components on shutdown, even when starting the server or running the loop failed.
     daemon.stop_components().await;
-    #[cfg(feature = "desktop-capture")]
     desktop_capture.shutdown().await;
 
     run_result?;
