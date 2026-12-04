@@ -280,13 +280,19 @@ impl Cmd {
 
             if key.expose_secret().is_empty() {
                 if !key_path.exists() {
-                    paseto_v4::Key::try_load_or_generate(key_path)
+                    let key = paseto_v4::Key::try_load_or_generate(key_path)
                         .context(fl!("login-key-generate-failed"))?;
                     userio::log::info!("login-key-generated");
                     // A running daemon may still hold the key that the missing key file held.
                     #[cfg(feature = "daemon")]
                     restart_daemon_after_key_change(settings, DaemonBeforeKeyChange::Untouched)
                         .await;
+                    // A sync would upload the local records as they are, so records that the new
+                    // key can't read would end up on the server, where no key can read them.
+                    if store.verify(&key).await.is_err() {
+                        delete_sessions(settings).await;
+                        bail!(fl!("login-key-generated-unreadable-local"));
+                    }
                     return Ok(());
                 }
 

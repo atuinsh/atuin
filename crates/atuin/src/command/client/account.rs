@@ -122,7 +122,7 @@ pub enum Commands {
 }
 
 impl Cmd {
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(self, settings: &Arc<Settings>, store: SqliteStore) -> Result<()> {
         match self.command {
             Commands::Login(l) => l.run(settings, &store).await,

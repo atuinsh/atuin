@@ -97,7 +97,7 @@ pub struct Cmd {
 }
 
 impl Cmd {
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(self, settings: &Settings, db: &Sqlite, store: &SqliteStore) -> Result<()> {
         let confirm = if self.yes || self.only || !io::stdout().is_terminal() {
             Confirm::Yes

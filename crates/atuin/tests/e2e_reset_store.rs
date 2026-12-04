@@ -85,7 +85,12 @@ fn login(machine: &Machine, account: &Machine, key: &str, extra: &[&str]) -> Out
 /// `key`.
 fn reset_on_terminal(machine: &Machine, account: &Machine, key: &str) -> PtyShell {
     let user = account.user();
-    let args = ["login", "-u", &user, "-p", &user, "-k", key, "--reset-store"].map(str::to_owned);
+    on_terminal(machine, &["login", "-u", &user, "-p", &user, "-k", key, "--reset-store"])
+}
+
+/// `atuin args` on a terminal on `machine`.
+fn on_terminal(machine: &Machine, args: &[&str]) -> PtyShell {
+    let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
     let vars = BTreeMap::from([("PATH".to_owned(), machine.path_var())]);
     PtyShell::spawn(Path::new(env!("CARGO_BIN_EXE_atuin")), &args, &machine.env, &vars)
 }
@@ -115,7 +120,7 @@ fn finish(mut pty: PtyShell) -> Result<String, String> {
 }
 
 /// The prompt where `atuin login` asks the user to type `delete` and the username.
-const CONFIRM_PROMPT: &str = "to delete the synced data and start over";
+const CONFIRM_PROMPT: &str = "to delete all of your synced data and start over";
 
 fn key_of(machine: &Machine) -> String {
     machine.run(&["key", "--base64"]).trim().to_owned()
@@ -185,10 +190,10 @@ fn reset_store_flag_with_the_right_key_keeps_the_remote(accounts: Accounts) {
 }
 
 /// What `atuin login --reset-store` says when this machine holds records that its key can't read.
-const UNREADABLE_LOCAL: &str = "holds records that its key can't read";
+const UNREADABLE_LOCAL: &str = "contains local undecryptable records";
 
 /// What `atuin login --reset-store` says when the sync mode can't upload.
-const CANNOT_UPLOAD: &str = "set `mode` under `[sync]` to `full` or `upload`";
+const CANNOT_UPLOAD: &str = "Set `sync.mode` to `full` or `upload`";
 
 /// Assert that a new machine that logs into `account`'s account with `key` finds `marker` in the
 /// synced history.
@@ -316,7 +321,7 @@ fn reset_store_flag_needs_a_terminal(accounts: Accounts) {
     } = accounts;
 
     let refused = failed(&login(&fresh, &one, &key_of(&fresh), &["--reset-store"]));
-    assert!(refused.contains("needs a terminal"), "`atuin login` said:\n{refused}");
+    assert!(refused.contains("must be run from a terminal"), "`atuin login` said:\n{refused}");
     let status = failed(&run_unattended(&fresh, &["status"]));
     assert!(status.contains(NOT_LOGGED_IN), "`atuin status` on fresh said:\n{status}");
 
@@ -337,6 +342,35 @@ fn declining_the_reset_keeps_the_remote(accounts: Accounts) {
     answer_confirmation(&pty, "delete");
     let declined = finish(pty).unwrap_err();
     assert!(declined.contains("Nothing was deleted"), "`atuin login` said:\n{declined}");
+    let status = failed(&run_unattended(&fresh, &["status"]));
+    assert!(status.contains(NOT_LOGGED_IN), "`atuin status` on fresh said:\n{status}");
+
+    assert_remote_holds(&server, &one, &key_of(&one), &one_marker);
+}
+
+#[rstest]
+fn generated_key_refuses_unreadable_local_records(accounts: Accounts) {
+    let Accounts {
+        server,
+        one,
+        one_marker,
+        fresh,
+        ..
+    } = accounts;
+    // `key_of` makes sure that `fresh` has a key before the key file goes missing.
+    key_of(&fresh);
+    fs::remove_file(fresh.data_dir().joined("key")).unwrap();
+
+    let user = one.user();
+    let pty = on_terminal(&fresh, &["login", "-u", &user, "-p", &user]);
+    pty.wait_for("Please enter encryption key");
+    pty.send_enter();
+    let refused = finish(pty).unwrap_err();
+    assert!(
+        refused.contains("this machine contains existing encrypted records"),
+        "`atuin login` said:\n{refused}"
+    );
+    assert!(refused.contains("atuin store purge"), "`atuin login` said:\n{refused}");
     let status = failed(&run_unattended(&fresh, &["status"]));
     assert!(status.contains(NOT_LOGGED_IN), "`atuin status` on fresh said:\n{status}");
 

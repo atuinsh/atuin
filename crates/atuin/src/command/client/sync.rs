@@ -57,7 +57,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(
         self,
         settings: &Arc<Settings>,
@@ -85,7 +85,7 @@ impl Cmd {
     }
 }
 
-#[instrument(level = "trace", skip_all, fields(force), err)]
+#[instrument(level = "trace", skip_all, fields(force), err(level = "debug"))]
 async fn run(settings: &Arc<Settings>, force: bool, db: &Sqlite, store: SqliteStore) -> Result<()> {
     if settings.sync.mode == SyncMode::Off {
         return Err(SyncError::Disabled.into());

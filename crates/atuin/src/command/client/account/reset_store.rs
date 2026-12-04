@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use atuin_client::api_client::{delete_remote_store, logged_in_username};
 use atuin_client::record::sqlite_store::SqliteStore;
-use atuin_client::record::sync::SyncSession;
+use atuin_client::record::sync::{SyncError, SyncSession};
 use atuin_client::settings::{Settings, SyncMode};
 use atuin_common::encryption::paseto_v4;
 use atuin_common::userio;
@@ -67,8 +67,12 @@ pub async fn reset_remote_store(
     delete_remote_store(settings).await?;
 
     userio::log::info!("login-reset-uploading");
-    if let Err(err) = session.keyed(key).sync().await {
-        userio::log::warn!("login-reset-upload-failed", error = err.to_string());
+    match session.keyed(key).sync().await {
+        Ok(_) => {}
+        // The server was empty after the delete, so only another machine can have uploaded the
+        // records that `key` can't read.
+        Err(SyncError::WrongKey) => bail!(fl!("login-reset-overwritten")),
+        Err(err) => userio::log::warn!("login-reset-upload-failed", error = err.to_string()),
     }
 
     userio::log::info!("login-reset-done");
