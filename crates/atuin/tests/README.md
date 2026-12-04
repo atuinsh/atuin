@@ -15,6 +15,9 @@ macOS, with Homebrew Bash on macOS.
 - `e2e_daemon`: startup, concurrent writers, persistence, and restart.
 - `e2e_sync`: `atuin sync` with a running daemon, between two machines on an
   in-process sync server: what it downloads is in the daemon's search at once.
+- `e2e_reset_store`: `atuin login --reset-store` on an in-process sync server: a
+  machine whose key can't read the synced data deletes that data and starts the
+  account over with its own key.
 - `e2e_workspace`: history and search filters for Jujutsu workspaces and Git worktrees.
 - `e2e_ai_sessions`: AI agent sessions captured from each agent's transcripts,
   synced between two machines through an in-process sync server, and resumed:

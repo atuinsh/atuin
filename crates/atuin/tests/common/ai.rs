@@ -191,6 +191,22 @@ impl Machine {
         (one, two)
     }
 
+    /// A machine that registers a new account on `server`, its daemon never syncing.
+    pub fn registered(server: &SyncServer) -> Self {
+        Self::syncing(server, None, 0, "enabled = true\n")
+    }
+
+    /// A machine that logs into `account`'s account on `server` with `key`, its daemon never
+    /// syncing.
+    pub fn logged_in(server: &SyncServer, account: &Self, key: &str) -> Self {
+        Self::syncing(server, Some((account, key)), 0, "enabled = true\n")
+    }
+
+    /// A machine configured to sync through `server` that isn't logged in and runs no daemon.
+    pub fn logged_out(server: &SyncServer) -> Self {
+        Self::configured(Some((&server.address, 0)), "", "enabled = true\n")
+    }
+
     /// A machine syncing through `server`, its daemon every `sync_frequency` seconds, with the
     /// `[threads]` settings `threads`: registering a new account, or logging into `login`'s with its key.
     /// Logged in before its daemon starts, which keeps the key it starts with.
@@ -224,7 +240,7 @@ impl Machine {
     }
 
     /// The account name this machine registers, and the password: unique to the home.
-    fn user(&self) -> String {
+    pub fn user(&self) -> String {
         let name = self.env.home().file_name().unwrap().to_string_lossy();
         name.replace(|c: char| !c.is_ascii_alphanumeric(), "")
     }

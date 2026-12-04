@@ -4,7 +4,7 @@ use atuin_common::logs::{FileConfig, LogConfig, StderrConfig};
 use atuin_common::userio::log::{SINK, UserFilterExt as _, UserLayer};
 use tracing::Level;
 use tracing_appender::rolling::{self, RollingFileAppender, Rotation};
-use tracing_subscriber::filter::{self, EnvFilter};
+use tracing_subscriber::filter::{self, EnvFilter, FilterExt as _};
 use tracing_subscriber::fmt;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::util::TryInitError;
@@ -136,7 +136,19 @@ where
         .with_ansi(std::io::stderr().is_terminal())
         .with_target(config.show_target)
         .map_event_format(|f| f.with_timer(T::default()))
-        .with_filter(filter)
+        .with_filter(filter.and(filter::filter_fn(|meta| !is_returned_error(meta))))
+}
+
+/// Whether `meta` belongs to the event that `#[instrument(err)]` logs when a function returns an
+/// error.
+///
+/// The terminal leaves these events out because `main` prints the error that a command returns,
+/// and the event would print it a second time. Log files and traces keep them.
+fn is_returned_error(meta: &tracing::Metadata<'_>) -> bool {
+    let mut fields = meta.fields().iter();
+    meta.is_event()
+        && fields.next().is_some_and(|field| field.name() == "error")
+        && fields.next().is_none()
 }
 
 fn get_base_filter(config: &LogConfig) -> EnvFilter {
@@ -192,4 +204,45 @@ fn make_file_writer(config: &FileConfig) -> Result<RollingFileAppender, FileWrit
         .filename_prefix(prefix)
         .build(config.directory())?;
     Ok(writer)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use parking_lot::Mutex;
+    use rstest::rstest;
+    use tracing::instrument;
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::{Context, SubscriberExt as _};
+
+    use super::is_returned_error;
+
+    /// Keeps whether each event that it sees is a returned error.
+    #[derive(Clone, Default)]
+    struct Seen(Arc<Mutex<Vec<bool>>>);
+
+    impl<S: tracing::Subscriber> Layer<S> for Seen {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            self.0.lock().push(is_returned_error(event.metadata()));
+        }
+    }
+
+    #[instrument(level = "trace", skip_all, err)]
+    fn fails() -> Result<(), &'static str> {
+        Err("failed")
+    }
+
+    #[rstest]
+    fn only_the_event_of_instrument_err_is_a_returned_error() {
+        let seen = Seen::default();
+        let subscriber = tracing_subscriber::registry().with(seen.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = fails();
+            tracing::error!("plain");
+            tracing::error!(error = "failed", "with a message");
+            tracing::error!(error = "failed", other = 1);
+        });
+        assert_eq!(*seen.0.lock(), [true, false, false, false]);
+    }
 }

@@ -32,7 +32,8 @@ prompt-new-password = Please enter the new password
 prompt-repeat-new-password = Please repeat the new password
 prompt-two-factor-code = Please enter two-factor code
 prompt-key-or-existing = Please enter encryption key [blank to use existing key file]
-prompt-key-or-logout = Please enter encryption key [blank to log out and cancel]
+prompt-key-or-reset = Please enter encryption key [blank if you don't have it]
+prompt-reset-confirm = Type `delete { $username }` to delete all of your synced data and start over [blank to log out and cancel]
 account-hub-authenticated = You are already authenticated with Atuin Hub.
 login-legacy-logged-in = You are logged in to your sync server.
 login-upgrading-legacy = You have a legacy sync session. Continuing login to upgrade to full Hub authentication.
@@ -51,7 +52,7 @@ login-key-find = You can find your key by running 'atuin key' on the other machi
 login-key-secret = Do not share this key with anyone.
 login-key-read-more = Read more here: { $url }
 login-no-key-provided = No encryption key provided
-login-no-key-found = No key provided and no existing key file found. Please use 'atuin key' on your other machine, or recover your key from a backup
+login-key-generated = No existing key file was found, so a new key has been generated for this machine.
 login-key-file-invalid = The key in existing key file at '{ $path }' is invalid
 login-key-try-again = { $error }. Please try again.
 login-reencrypting = Re-encrypting local store with new key
@@ -65,6 +66,28 @@ login-wrong-key-body =
     The encryption key on this machine does not match the data on the server. You have been logged out.
 
     To fix this, find your existing key by running `atuin key` on a machine that already syncs successfully, then run `atuin login` again here with that key.
+
+    If you've completely lost your key, run `atuin login --reset-store` to delete all of your account's data and start over with this machine's key.
+login-reset-summary = The server holds { $records ->
+        [one] 1 record
+       *[other] { $records } records
+    } from { $machines ->
+        [one] 1 machine
+       *[other] { $machines } machines
+    }, and at least one of them was encrypted with a different key than this machine's.
+login-reset-offer = If you've completely lost your key, you can delete all of your account's synced data and start over with this machine's key. This operation cannot be undone.
+login-reset-needs-terminal = This command must be run from a terminal because it requires you to type a confirmation message.
+login-reset-declined =
+    Your account has been left as is. Nothing was deleted, and you are now logged out.
+
+    To set up sync on this machine, find your existing key by running `atuin key` on a machine that already syncs successfully, then run `atuin login` again here with that key.
+login-reset-cannot-upload = Refusing to delete your synced data because this machine doesn't upload. Set `sync.mode` to `full` or `upload` and try again.
+login-reset-unreadable-local = Refusing to delete your synced data because this machine contains local undecryptable records. Run `atuin daemon restart` to ensure it's using this machine's key, then run `atuin store purge` to delete those records, and try again.
+login-reset-deleting = Deleting your synced data
+login-reset-uploading = Uploading this machine's data with your new key
+login-reset-upload-failed = Couldn't upload this machine's data yet: { $error }. The next sync will try again.
+login-reset-done = This machine's key is now your account's key. Run `atuin key` and store the key somewhere safe, like a password manager.
+login-reset-other-machines = Machines that are logged in with your old key will fail to sync. On those machines, run `atuin logout` followed by `atuin login` with your new key.
 register-legacy-already = You are already logged in.
 register-has-legacy-session = You already have a sync session. Run 'atuin login' to upgrade to full Hub authentication.
 register-logout-first = Run 'atuin logout' first if you want to register a new account.
@@ -130,6 +153,7 @@ cmd-account-delete = Delete your account, and all synced data
 cmd-account-change-password = Change your password
 cmd-account-link = Link your CLI sync account to your Hub account
 arg-account-login-key = The encryption key for your account. Falls back to `ATUIN_ENCRYPTION_KEY`, then a prompt
+arg-account-login-reset-store = Delete all of your synced data and start over with this machine's key. Use this only if you've completely lost your key and can't recover it from any machine
 arg-totp-code = The two-factor authentication code for your account, if any
 cmd-config-get = Get a configuration value from your config.toml file or after defaults and overrides are applied
 cmd-config-set = Set a configuration value in your config.toml file
