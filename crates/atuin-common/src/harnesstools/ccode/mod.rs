@@ -17,6 +17,11 @@ pub(crate) fn config_dir() -> PathBuf {
     var_nonempty("CLAUDE_CONFIG_DIR").map_or_else(|| home_dir().joined(".claude"), PathBuf::from)
 }
 
+/// The settings file that Claude Code reads its hooks from.
+fn settings_path() -> PathBuf {
+    config_dir().joined("settings.json")
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Ccode;
 
@@ -50,19 +55,18 @@ impl Harness for Ccode {
 
     /// Install the hooks on the current active user's machine
     async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        // Claude Code reads hooks from its settings.json.
-        let config_path = config_dir().joined("settings.json");
+        let config_path = settings_path();
         json_hooks::install(&config_path, "^(Bash|PowerShell)$", self.name(), SessionStarts::Heard)
             .await?;
         Ok(config_path)
     }
 
     async fn has_hooks(&self) -> Result<bool, InstallHookError> {
-        json_hooks::has(&config_dir().joined("settings.json"), self.name()).await
+        json_hooks::has(&settings_path(), self.name()).await
     }
 
     async fn uninstall_hooks(&self) -> Result<bool, InstallHookError> {
-        json_hooks::uninstall(&config_dir().joined("settings.json"), self.name()).await
+        json_hooks::uninstall(&settings_path(), self.name()).await
     }
 
     /// `claude --resume <id>`. Claude Code finds the id from any directory, but the session
