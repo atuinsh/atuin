@@ -508,7 +508,7 @@ async fn handle_end(
         return Ok(());
     }
 
-    if !settings.store_failed && exit > 0 {
+    if !settings.store_failed && exit != 0 {
         debug!("history has non-zero exit code, and store_failed is false");
 
         // the history has already been inserted half complete. remove it
@@ -563,7 +563,7 @@ async fn handle_daemon_end(
     exit: i64,
     duration: Option<u64>,
 ) -> Result<()> {
-    if !settings.store_failed && exit > 0 {
+    if !settings.store_failed && exit != 0 {
         debug!("history has non-zero exit code, and store_failed is false");
         daemon::cancel_history(settings, id).await?;
     } else {
@@ -1334,6 +1334,39 @@ mod tests {
             .pop()
             .unwrap();
         assert_eq!(history.command, expected);
+    }
+
+    #[rstest]
+    #[case::drops_failure(false, 1, false)]
+    #[case::drops_signal_kill(false, -1, false)]
+    #[case::keeps_success(false, 0, true)]
+    #[case::keeps_failure_when_enabled(true, 1, true)]
+    #[tokio::test]
+    async fn handle_end_honours_store_failed(
+        #[future] db: Sqlite,
+        #[case] store_failed: bool,
+        #[case] exit: i64,
+        #[case] kept: bool,
+    ) {
+        use atuin_common::utils::uuid_v7;
+        use atuin_domain::record::HostId;
+
+        let db = db.await;
+        let settings = Arc::new(Settings {
+            store_failed,
+            auto_sync: false,
+            ..Settings::utc()
+        });
+        let store = SqliteStore::in_memory(Duration::from_secs(2)).await.unwrap();
+        let history_store =
+            HistoryStore::new(store.clone(), HostId(uuid_v7()), paseto_v4::Key::generate());
+        let h = make_starting_history(&settings, "false", None, None, None, None, None).unwrap();
+        handle_start(&db, &h).await;
+
+        handle_end(&db, store, history_store, &settings, h.id, exit, Some(1_000)).await.unwrap();
+
+        let saved = db.load(h.id).await.unwrap();
+        assert_eq!(saved.map(|h| h.exit), kept.then_some(exit));
     }
 
     #[rstest]

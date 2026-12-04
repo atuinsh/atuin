@@ -3816,7 +3816,7 @@ mod tests {
             };
             found.connections = vec![(found.agents[0].0, connection)];
         }
-        let plan = setup(&[]).plan(&found, true).unwrap().effective();
+        let plan = setup(&[]).plan_at_screen(&found, Confirm::Yes).unwrap().effective();
         assert_eq!(plan.mods, Mods(expected));
     }
 

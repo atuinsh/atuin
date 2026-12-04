@@ -1,7 +1,5 @@
 //! The pieces that the pages of `atuin setup` draw with.
 
-use std::borrow::Cow;
-
 use atuin_common::string::wrap;
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -108,8 +106,8 @@ pub(super) fn paragraph(
     wrap(text, columns).map(move |line| Line::from(vec![Span::raw(pad), Span::styled(line, style)]))
 }
 
-pub(super) fn dim<'a>(text: impl Into<Cow<'a, str>>) -> Span<'a> {
-    Span::raw(text).dim()
+pub(super) fn dim<'a>(text: impl Into<Span<'a>>) -> Span<'a> {
+    text.into().dim()
 }
 
 /// "enter toggle · ↑↓ move", the keys bold.

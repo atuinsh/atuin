@@ -68,6 +68,13 @@ atuin-server-sqlite    SQLite implementation (sqlx)
 - Migrations live alongside each crate. Never modify existing migrations, only add new ones.
   - Exception: the AI session sidecar's migrations (`atuin-client/src/ai_session/migrations`) were squashed into one `0001_init.sql` before release, and the sidecar file was renamed (`ai_harness_sessions.db` → `ai_session_sidecar.db`) so no old sidecar meets the new history. It is now `threads.db`; the daemon renames `ai_session_sidecar.db` on start. Don't add back compatibility with the old migrations; from here on, add new ones as usual.
 
+## UI changes
+
+A pull request that changes what a user sees must include screenshots in its description. This
+applies to the TUI and to anything a command prints. Show the screen before the change and after
+it. GitHub has no API to add an image to a description, so an agent that can't attach the
+screenshots gives the files to the person to drag in.
+
 ## Hot paths
 
 `history start`, `history end`, and `init` skip database initialization for latency. Don't add DB calls to these without good reason.

@@ -536,6 +536,7 @@ fn is_atuin_hook_argv<'a>(argv: impl IntoIterator<Item = &'a str>, harness: &str
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use rstest::rstest;
 
     use super::*;
@@ -935,5 +936,76 @@ mod tests {
     #[case::different_harness("atuin hook claude-code", false)]
     fn recognizes_only_atuin_executables(#[case] command: &str, #[case] expected: bool) {
         assert_eq!(invokes_atuin_hook(command, "codex"), expected);
+    }
+
+    /// The hook that the `hooks` strategy uses as the one that Atuin installs.
+    const INSTALLED_COMMAND: &str = "/opt/atuin/bin/atuin hook claude-code";
+
+    /// A hook config that mixes Atuin's current and stale hooks with the user's hooks, empty
+    /// entries, entries without hooks, and stages of other events.
+    fn hooks() -> impl Strategy<Value = Map<String, Value>> {
+        let hook = prop_oneof![
+            Just(json!({"type": "command", "command": INSTALLED_COMMAND})),
+            Just(json!({"type": "command", "command": "atuin hook claude-code"})),
+            Just(json!({"type": "command", "command": "atuin hook codex"})),
+            Just(json!({"type": "command", "exec": "atuin", "args": ["hook", "claude-code"]})),
+            Just(json!({"type": "command", "command": "echo hi"})),
+        ];
+        let matcher = prop_oneof![Just(Some("^Bash$")), Just(Some(".*")), Just(None)];
+        let entry = prop_oneof![
+            (matcher, proptest::collection::vec(hook, 0..3)).prop_map(|(matcher, entry_hooks)| {
+                match matcher {
+                    Some(matcher) => json!({"matcher": matcher, "hooks": entry_hooks}),
+                    None => json!({"hooks": entry_hooks}),
+                }
+            }),
+            Just(json!({"matcher": "^Bash$"})),
+        ];
+        let event = prop_oneof![
+            Just("PreToolUse"),
+            Just("PostToolUse"),
+            Just("PostToolUseFailure"),
+            Just("SessionStart"),
+            Just("UserPromptSubmit"),
+            Just("Notification"),
+        ];
+        proptest::collection::btree_map(event, proptest::collection::vec(entry, 0..4), 0..5)
+            .prop_map(|stages| {
+                stages
+                    .into_iter()
+                    .map(|(event, entries)| (event.to_owned(), Value::Array(entries)))
+                    .collect()
+            })
+    }
+
+    proptest! {
+        /// Adding Atuin's hooks reports a change exactly when `hooks` changed, and a second add
+        /// finds nothing left to change.
+        #[rstest]
+        fn add_hook_entries_reports_exactly_its_changes(
+            mut hooks in hooks(),
+            starts in prop_oneof![Just(SessionStarts::Heard), Just(SessionStarts::Unheard)],
+        ) {
+            let hook = json!({"type": "command", "command": INSTALLED_COMMAND});
+            let events = hooked_events("^Bash$", starts);
+            let before = hooks.clone();
+
+            let changed = add_hook_entries(&mut hooks, &events, "claude-code", &hook).unwrap();
+
+            prop_assert_eq!(changed, hooks != before);
+            prop_assert!(!add_hook_entries(&mut hooks, &events, "claude-code", &hook).unwrap());
+        }
+
+        /// Taking Atuin's hooks out reports a change exactly when `hooks` changed, and a second
+        /// removal finds nothing left to take out.
+        #[rstest]
+        fn remove_hook_entries_reports_exactly_its_changes(mut hooks in hooks()) {
+            let before = hooks.clone();
+
+            let changed = remove_hook_entries(&mut hooks, "claude-code");
+
+            prop_assert_eq!(changed, hooks != before);
+            prop_assert!(!remove_hook_entries(&mut hooks, "claude-code"));
+        }
     }
 }
