@@ -8,7 +8,6 @@ use atuin_client::history::HistoryStats;
 use atuin_common::time::DurationExt as _;
 use jiff::civil::Date;
 use ratatui::Frame;
-use ratatui::backend::FromCrossterm as _;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -148,10 +147,9 @@ impl From<HistoryStats> for Stats {
 /// Aggregate-only: occurrence metadata and command context belong in Runs.
 pub fn draw(f: &mut Frame<'_>, area: Rect, stats: &Stats, theme: &Theme) {
     let styles = Styles {
-        base: Style::from_crossterm(theme.as_style(Meaning::Base)),
-        muted: Style::from_crossterm(theme.as_style(Meaning::Annotation)),
-        important: Style::from_crossterm(theme.as_style(Meaning::Important))
-            .add_modifier(Modifier::BOLD),
+        base: theme.style(Meaning::Base),
+        muted: theme.style(Meaning::Annotation),
+        important: theme.style(Meaning::Important).add_modifier(Modifier::BOLD),
     };
     let compact = area.height < 16 || area.width < 50;
     let areas = Layout::vertical([

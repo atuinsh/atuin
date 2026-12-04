@@ -1,0 +1,8 @@
+# Warmer alerts and guidance. Base stays unset.
+
+[colors]
+AlertInfo = "#ffd700"
+AlertWarn = "#ff8c00"
+AlertError = "#8b4513"
+Annotation = "#4682b4"
+Guidance = "#a52a2a"

@@ -11,9 +11,7 @@ use easy_cast::Conv;
 use itertools::Itertools;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use ratatui::backend::FromCrossterm;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::style;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, StatefulWidget, Widget};
@@ -297,10 +295,7 @@ static SLICES: &str = " > 1 2 3 4 5 6 7 8 9   ";
 impl DrawState<'_> {
     fn render_empty_row(&mut self) {
         self.index();
-        self.draw(
-            self.history_highlighter.search_input,
-            Style::from_crossterm(self.theme.as_style(Meaning::Base)),
-        );
+        self.draw(self.history_highlighter.search_input, self.theme.style(Meaning::Base));
     }
 
     /// Render a complete row for a history item based on configured columns.
@@ -309,11 +304,11 @@ impl DrawState<'_> {
 
         let layout = RowLayout::new(self.columns, self.list_area.width);
 
-        let style = self.theme.as_style(Meaning::Base);
+        let style = self.theme.style(Meaning::Base);
         // Render each configured column
         for (idx, column) in self.columns.iter().enumerate() {
             if idx != 0 {
-                self.draw(" ", Style::from_crossterm(style));
+                self.draw(" ", style);
             }
             let width = layout.column_width(column);
             match column.column_type {
@@ -357,7 +352,7 @@ impl DrawState<'_> {
     }
 
     fn duration(&mut self, h: &History, width: u16) {
-        let style = self.theme.as_style(if h.success() {
+        let style = self.theme.style(if h.success() {
             Meaning::AlertInfo
         } else {
             Meaning::AlertError
@@ -372,11 +367,11 @@ impl DrawState<'_> {
             Indicator::UNICODE,
             Alignment::End,
         );
-        self.draw(&display, Style::from_crossterm(style));
+        self.draw(&display, style);
     }
 
     fn time(&mut self, h: &History, width: u16) {
-        let style = self.theme.as_style(Meaning::Guidance);
+        let style = self.theme.style(Meaning::Guidance);
 
         let time = (self.now)().saturating_duration_since(h.timestamp).display().largest_unit();
 
@@ -390,19 +385,18 @@ impl DrawState<'_> {
             Indicator::UNICODE,
             Alignment::End,
         );
-        self.draw(&display, Style::from_crossterm(style));
+        self.draw(&display, style);
     }
 
     fn command(&mut self, h: &History, _width: u16) {
-        let mut style = self.theme.as_style(Meaning::Base);
+        let mut style = self.theme.style(Meaning::Base);
         let mut row_highlighted = false;
         if !self.alternate_highlight
             && (usize::conv(self.y) + self.state.offset == self.state.selected)
         {
             row_highlighted = true;
             // if not applying alternative highlighting to the whole row, color the command
-            style = self.theme.as_style(Meaning::AlertError);
-            style.attributes.set(style::Attribute::Bold);
+            style = self.theme.style(Meaning::AlertError).add_modifier(Modifier::BOLD);
         }
 
         // Build the normalized command string (whitespace-collapsed, control chars escaped)
@@ -439,22 +433,22 @@ impl DrawState<'_> {
             let highlighted = source_byte.is_some_and(|b| highlight_indices.contains(&b));
             let mut char_style = source_byte
                 .and_then(|b| syntax.get(b))
-                .map_or(style, |&meaning| self.theme.as_style(meaning));
+                .map_or(style, |&meaning| self.theme.style(meaning));
             if highlighted {
                 if row_highlighted {
-                    char_style = self.theme.as_style(Meaning::AlertWarn);
+                    char_style = self.theme.style(Meaning::AlertWarn);
                 }
-                char_style.attributes.set(style::Attribute::Bold);
+                char_style = char_style.add_modifier(Modifier::BOLD);
             }
 
             let mut ch_buf = [0u8; 4];
-            self.draw(ch.encode_utf8(&mut ch_buf), Style::from_crossterm(char_style));
+            self.draw(ch.encode_utf8(&mut ch_buf), char_style);
         }
     }
 
     /// Render the absolute datetime column (e.g., "2025-01-22 14:35")
     fn datetime(&mut self, h: &History, width: u16) {
-        let style = self.theme.as_style(Meaning::Annotation);
+        let style = self.theme.style(Meaning::Annotation);
         let formatted = self.tz.to_datetime(h.timestamp).display().ymd_hm().to_string();
         let w = usize::conv(width);
         let display = formatted.pad_ellipsize(
@@ -463,12 +457,12 @@ impl DrawState<'_> {
             Indicator::UNICODE,
             Alignment::Start,
         );
-        self.draw(&display, Style::from_crossterm(style));
+        self.draw(&display, style);
     }
 
     /// Render the directory column (working directory, truncated)
     fn directory(&mut self, h: &History, width: u16) {
-        let style = self.theme.as_style(Meaning::Annotation);
+        let style = self.theme.style(Meaning::Annotation);
         let w = usize::conv(width);
         let cwd = &h.cwd;
         // Elide from the left with "…" so the leaf directory stays visible;
@@ -479,41 +473,41 @@ impl DrawState<'_> {
             Indicator::UNICODE,
             Alignment::Start,
         );
-        self.draw(&display, Style::from_crossterm(style));
+        self.draw(&display, style);
     }
 
     /// Render the host column (just the hostname)
     fn host(&mut self, h: &History, width: u16) {
-        let style = self.theme.as_style(Meaning::Annotation);
+        let style = self.theme.style(Meaning::Annotation);
         let w = usize::conv(width);
         // Database stores hostname as "hostname:username"
         let host = h.cmd_origin.host().into_inner();
         let display =
             host.pad_ellipsize(Measure::Columns(w), Pos::End, Indicator::UNICODE, Alignment::Start);
-        self.draw(&display, Style::from_crossterm(style));
+        self.draw(&display, style);
     }
 
     /// Render the user column
     fn user(&mut self, h: &History, width: u16) {
-        let style = self.theme.as_style(Meaning::Annotation);
+        let style = self.theme.style(Meaning::Annotation);
         let w = usize::conv(width);
         // Database stores hostname as "hostname:username"
         let user = h.cmd_origin.user().into_inner();
         let display =
             user.pad_ellipsize(Measure::Columns(w), Pos::End, Indicator::UNICODE, Alignment::Start);
-        self.draw(&display, Style::from_crossterm(style));
+        self.draw(&display, style);
     }
 
     /// Render the exit code column
     fn exit_code(&mut self, h: &History, width: u16) {
         let style = if h.success() {
-            self.theme.as_style(Meaning::AlertInfo)
+            self.theme.style(Meaning::AlertInfo)
         } else {
-            self.theme.as_style(Meaning::AlertError)
+            self.theme.style(Meaning::AlertError)
         };
         let w = usize::conv(width);
         let display = format!("{:>w$}", h.exit);
-        self.draw(&display, Style::from_crossterm(style));
+        self.draw(&display, style);
     }
 
     fn draw(&mut self, s: &str, mut style: Style) {

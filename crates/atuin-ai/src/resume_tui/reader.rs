@@ -12,7 +12,7 @@ use atuin_client::theme::{Meaning, Theme};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::render::{Body, harness_style, style};
+use super::render::{Body, harness_style};
 use super::source::{SessionRow, Transcript, TranscriptEntry, harness_label};
 use super::state::{Pane, State};
 use super::{markdown, title};
@@ -150,8 +150,8 @@ impl Rendered {
         let pad = " ".repeat(*indent);
         let text_pad = " ".repeat(indent + TEXT_INDENT);
         let text_width = width.saturating_sub(indent + TEXT_INDENT).max(1);
-        let base = style(theme, Meaning::Base);
-        let muted = style(theme, Meaning::Annotation);
+        let base = theme.style(Meaning::Base);
+        let muted = theme.style(Meaning::Annotation);
 
         // A blank line between entries (none over the first), but a run of tool calls sits
         // right under the text before it.

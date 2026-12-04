@@ -1,0 +1,20 @@
+# The theme that every other theme starts from: a meaning that a theme leaves out keeps its style
+# from here. The 16 ANSI color names follow the terminal's own palette, so this theme reads on any
+# terminal color scheme.
+
+[colors]
+AlertInfo = "green"
+AlertWarn = "yellow"
+AlertError = "red"
+Annotation = "#4682b4"
+# An empty table keeps the terminal's own colors.
+Base = {}
+Guidance = "blue"
+Important = { fg = "white", modifiers = ["bold"] }
+Muted = "gray"
+SyntaxCommand = "light-green"
+SyntaxFlag = "cyan"
+SyntaxString = "yellow"
+SyntaxVariable = "light-magenta"
+SyntaxOperator = {}
+SyntaxComment = "dark-gray"

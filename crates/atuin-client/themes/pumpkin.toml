@@ -1,0 +1,15 @@
+# Orange, purple and slime green, for spooky season. The colors are from the Dracula palette (MIT).
+# Base stays unset so that the theme reads on light terminals too.
+
+[colors]
+AlertInfo = "#50fa7b"
+AlertWarn = "#ffb86c"
+AlertError = "#ff5555"
+Annotation = "#6272a4"
+Guidance = "#bd93f9"
+Important = { fg = "#ffb86c", modifiers = ["bold"] }
+SyntaxCommand = "#ffb86c"
+SyntaxFlag = "#bd93f9"
+SyntaxString = "#50fa7b"
+SyntaxVariable = "#ff79c6"
+SyntaxComment = "#6272a4"

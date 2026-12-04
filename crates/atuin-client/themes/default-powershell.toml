@@ -1,0 +1,9 @@
+# The default theme with PowerShell's default syntax colors.
+
+[colors]
+SyntaxCommand = "light-yellow"
+SyntaxFlag = "dark-gray"
+SyntaxString = "cyan"
+SyntaxVariable = "light-green"
+SyntaxOperator = "dark-gray"
+SyntaxComment = "green"

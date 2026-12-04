@@ -1,0 +1,9 @@
+# Greens and blues throughout, so it sets Base too.
+
+[colors]
+AlertInfo = "#40e0d0"
+AlertWarn = "#00ffff"
+AlertError = "#9acd32"
+Annotation = "#4682b4"
+Base = "#b0c4de"
+Guidance = "#008080"

@@ -17,7 +17,6 @@ use atuin_common::time::{DateTimeExt as _, TimestampExt as _};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
-use ratatui::backend::FromCrossterm;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -60,10 +59,6 @@ pub fn to_compactness(area: Rect, settings: &Settings) -> Compactness {
     } else {
         Compactness::Full
     }
-}
-
-pub(super) fn style(theme: &Theme, meaning: Meaning) -> Style {
-    Style::from_crossterm(theme.as_style(meaning))
 }
 
 /// Collapse whitespace and control characters to single spaces, remembering each output byte's
@@ -158,14 +153,14 @@ fn snippet_lines(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let pad = " ".repeat(indent);
-    let heading = style(theme, Meaning::Annotation).add_modifier(Modifier::BOLD);
+    let heading = theme.style(Meaning::Annotation).add_modifier(Modifier::BOLD);
     let opts = markdown::Opts {
         width: width.saturating_sub(indent).max(1),
         max_lines: 2,
         spacing: false,
         urls: false,
     };
-    let styles = markdown::Styles::new(theme, style(theme, Meaning::Base));
+    let styles = markdown::Styles::new(theme, theme.style(Meaning::Base));
     let mut lines = vec![Line::from(Span::styled(format!("{pad}Match"), heading))];
     for line in markdown::render(text, highlights, opts, &styles) {
         let mut spans = vec![Span::raw(pad.clone())];
@@ -338,7 +333,7 @@ pub(super) fn harness_style(theme: &Theme, harness: HarnessKind) -> Style {
         | HarnessKind::Antigravity
         | HarnessKind::Unknown => Meaning::Annotation,
     };
-    style(theme, meaning).add_modifier(Modifier::BOLD)
+    theme.style(meaning).add_modifier(Modifier::BOLD)
 }
 
 // --- the session list ------------------------------------------------------------------------
@@ -655,7 +650,7 @@ impl StatefulWidget for SessionList<'_> {
             let selected = row == state.selected && !matches!(line, ListLine::Heading(_));
             // The row the chooser is open under, in a border: that says it's the one chosen.
             let boxed = selected && self.chooser.is_some();
-            let border = style(self.theme, Meaning::Base);
+            let border = self.theme.style(Meaning::Base);
             let mut w = RowWriter {
                 buf: &mut *buf,
                 x: list_area.left(),
@@ -752,9 +747,9 @@ impl RowWriter<'_> {
 impl SessionList<'_> {
     /// A day's heading: its name, then a rule to the edge.
     fn render_heading(&self, w: &mut RowWriter<'_>, day: &str) {
-        let muted = style(self.theme, Meaning::Annotation);
+        let muted = self.theme.style(Meaning::Annotation);
         w.put(" ", Style::default());
-        w.put(day, style(self.theme, Meaning::Important).add_modifier(Modifier::BOLD));
+        w.put(day, self.theme.style(Meaning::Important).add_modifier(Modifier::BOLD));
         w.put(" ", Style::default());
         let rule = "─".repeat(usize::from(w.right.saturating_sub(w.x)));
         w.put(&rule, muted);
@@ -766,15 +761,15 @@ impl SessionList<'_> {
     fn render_place(&self, w: &mut RowWriter<'_>, row: &SessionRow) {
         // Dimmed, the agent too, so the eye goes to the titles; only a live session's dot stands
         // out.
-        let muted = style(self.theme, Meaning::Annotation).add_modifier(Modifier::DIM);
+        let muted = self.theme.style(Meaning::Annotation).add_modifier(Modifier::DIM);
         w.pad_to(w.x + self.shape.title_x());
         // The tree goes on down past a fork's title: `├─ ` as `│  `.
         let tree = row.tree.replace("├─ ", "│  ").replace("└─ ", "   ");
-        w.put(&tree, style(self.theme, Meaning::Annotation));
+        w.put(&tree, self.theme.style(Meaning::Annotation));
         if is_live(self.now, row) {
-            w.put("● ", style(self.theme, Meaning::AlertInfo));
+            w.put("● ", self.theme.style(Meaning::AlertInfo));
         } else if is_fork_live(self.now, row) {
-            w.put("↳● ", style(self.theme, Meaning::AlertInfo));
+            w.put("↳● ", self.theme.style(Meaning::AlertInfo));
         }
         w.put(&self.when(row), muted);
         w.put(" · ", muted);
@@ -838,7 +833,7 @@ impl SessionList<'_> {
                     } else {
                         (when, Meaning::Annotation)
                     };
-                    w.put(&pad(&text, cw, Align::End), style(theme, meaning));
+                    w.put(&pad(&text, cw, Align::End), theme.style(meaning));
                 }
                 Column::Harness => {
                     w.put(
@@ -848,20 +843,20 @@ impl SessionList<'_> {
                 }
                 Column::Title => {
                     let (base, hl) = if boxed {
-                        let base = style(theme, Meaning::Base).add_modifier(Modifier::BOLD);
-                        (base, style(theme, Meaning::AlertWarn).add_modifier(Modifier::BOLD))
+                        let base = theme.style(Meaning::Base).add_modifier(Modifier::BOLD);
+                        (base, theme.style(Meaning::AlertWarn).add_modifier(Modifier::BOLD))
                     } else if selected && !self.alternate_highlight {
-                        let base = style(theme, Meaning::Guidance).add_modifier(Modifier::BOLD);
-                        (base, style(theme, Meaning::AlertWarn).add_modifier(Modifier::BOLD))
+                        let base = theme.style(Meaning::Guidance).add_modifier(Modifier::BOLD);
+                        (base, theme.style(Meaning::AlertWarn).add_modifier(Modifier::BOLD))
                     } else {
-                        let base = style(theme, Meaning::Base);
+                        let base = theme.style(Meaning::Base);
                         (base, base.add_modifier(Modifier::BOLD))
                     };
-                    w.put(&row.tree, style(theme, Meaning::Annotation));
+                    w.put(&row.tree, theme.style(Meaning::Annotation));
                     let cw = cw.saturating_sub(row.tree.width());
                     if is_untitled(row) {
                         let untitled =
-                            style(theme, Meaning::Annotation).add_modifier(Modifier::ITALIC);
+                            theme.style(Meaning::Annotation).add_modifier(Modifier::ITALIC);
                         w.put(&pad("untitled", cw, Align::Start), untitled);
                     } else {
                         let spans =
@@ -872,7 +867,7 @@ impl SessionList<'_> {
                 Column::Messages => {
                     w.put(
                         &format!("{:>cw$}", message_count(row.messages)),
-                        style(theme, Meaning::Annotation),
+                        theme.style(Meaning::Annotation),
                     );
                 }
             }
@@ -1002,7 +997,7 @@ fn draw_scrollbar(f: &mut Frame, track: Rect, body: &Body, height: usize, theme:
         .end_symbol(None)
         .track_symbol(Some("│"))
         .thumb_symbol("┃")
-        .style(style(theme, Meaning::Annotation));
+        .style(theme.style(Meaning::Annotation));
     f.render_stateful_widget(bar, track, &mut state);
 }
 
@@ -1034,8 +1029,8 @@ impl State {
     /// highlights, and the style it runs in.
     fn preview_sources(&self, theme: &Theme) -> Option<(bool, Vec<PreviewSource<'_>>)> {
         let parts = self.preview_parts()?;
-        let base = style(theme, Meaning::Base);
-        let muted = style(theme, Meaning::Annotation);
+        let base = theme.style(Meaning::Base);
+        let muted = theme.style(Meaning::Annotation);
         let mut sources = Vec::new();
         if let Some((text, highlights)) = parts.first {
             sources.push(PreviewSource {
@@ -1090,7 +1085,7 @@ impl State {
         let forks = panel::forks(self.children.get(&row.handle).map(Vec::as_slice))?;
         Some(Line::from(vec![
             Span::raw(" ".repeat(PREVIEW_LABEL_WIDTH)),
-            Span::styled(forks, style(theme, Meaning::Annotation)),
+            Span::styled(forks, theme.style(Meaning::Annotation)),
         ]))
     }
 
@@ -1102,7 +1097,7 @@ impl State {
         height: usize,
         theme: &Theme,
     ) -> Vec<Line<'static>> {
-        let label = |s: &'static str| Span::styled(s, style(theme, Meaning::Annotation));
+        let label = |s: &'static str| Span::styled(s, theme.style(Meaning::Annotation));
         let inner = width.saturating_sub(PREVIEW_LABEL_WIDTH);
         let rendered = Self::preview_rendered(sources, width, height);
         let wants: Vec<usize> = rendered.iter().map(Vec::len).collect();
@@ -1153,7 +1148,7 @@ impl State {
                 markdown::render_window(&source.text, &source.highlights, opts, &source.styles);
             for (i, line) in body.into_iter().enumerate() {
                 let mut spans = vec![if i == 0 {
-                    Span::styled(source.label, style(theme, Meaning::Annotation))
+                    Span::styled(source.label, theme.style(Meaning::Annotation))
                 } else {
                     Span::raw(" ".repeat(PREVIEW_LABEL_WIDTH))
                 }];
@@ -1194,7 +1189,7 @@ impl State {
         let mut lines: Vec<Line<'static>> = meta.into_iter().collect();
         lines.extend(body.lines.iter().cloned());
         if !loaded && lines.len() == top {
-            lines.push(Line::from(Span::styled("…", style(theme, Meaning::Annotation))));
+            lines.push(Line::from(Span::styled("…", theme.style(Meaning::Annotation))));
         }
         (lines, Some((row.handle.clone(), top, body)))
     }
@@ -1372,7 +1367,7 @@ impl State {
         f.render_widget(
             Paragraph::new(Span::styled(
                 title,
-                style(theme, Meaning::Base).add_modifier(Modifier::BOLD),
+                theme.style(Meaning::Base).add_modifier(Modifier::BOLD),
             )),
             header_chunks[0],
         );
@@ -1384,7 +1379,7 @@ impl State {
             f.render_widget(
                 Paragraph::new(Span::styled(
                     message.clone(),
-                    style(theme, *meaning).add_modifier(Modifier::BOLD),
+                    theme.style(*meaning).add_modifier(Modifier::BOLD),
                 )),
                 status_chunk,
             );
@@ -1498,7 +1493,7 @@ impl State {
             height: list_area.height,
         });
         if let Some(divider) = divider {
-            let line = style(theme, Meaning::Annotation);
+            let line = theme.style(Meaning::Annotation);
             for y in divider.top()..divider.bottom() {
                 f.buffer_mut()[(divider.x, y)].set_symbol("│").set_style(line);
             }
@@ -1518,7 +1513,7 @@ impl State {
                 .end_symbol(None)
                 .track_symbol(Some("│"))
                 .thumb_symbol("┃")
-                .style(style(theme, Meaning::Annotation));
+                .style(theme.style(Meaning::Annotation));
             f.render_stateful_widget(bar, track, &mut state);
         }
 
@@ -1559,7 +1554,7 @@ impl State {
                         width = usize::from(preview_chunk.width).saturating_sub(2)
                     )),
             ),
-            _ => Paragraph::new(Text::from(lines)).style(style(theme, Meaning::Annotation)),
+            _ => Paragraph::new(Text::from(lines)).style(theme.style(Meaning::Annotation)),
         };
         f.render_widget(preview, preview_chunk);
         if let Some((session, top, body)) = scrolled {
@@ -1702,7 +1697,7 @@ impl State {
             spans.push(Span::raw(format!(" {label}")));
         }
         Paragraph::new(Line::from(spans))
-            .style(style(theme, Meaning::Annotation))
+            .style(theme.style(Meaning::Annotation))
             .alignment(Alignment::Center)
     }
 
@@ -1712,7 +1707,7 @@ impl State {
             Some(n) if n == "1" => "1 thread".to_owned(),
             Some(n) => format!("{n} threads"),
         };
-        Paragraph::new(text).style(style(theme, Meaning::Annotation)).alignment(Alignment::Right)
+        Paragraph::new(text).style(theme.style(Meaning::Annotation)).alignment(Alignment::Right)
     }
 
     /// What the list holds, for the header: `105`, or `500+` when the search
@@ -1736,7 +1731,7 @@ impl State {
         prefix_width: u16,
         theme: &Theme,
     ) -> (Paragraph<'static>, Option<usize>) {
-        let muted = style(theme, Meaning::Annotation);
+        let muted = theme.style(Meaning::Annotation);
         // The prompt ends where the titles start.
         let width = usize::from(prefix_width);
         let mut spans = vec![Span::styled(format!("{:>width$}", "› "), muted)];
@@ -1751,16 +1746,16 @@ impl State {
             }
             let chip = match (token.state, token.kind) {
                 (TokenState::Invalid, _) => {
-                    style(theme, Meaning::AlertError).add_modifier(Modifier::UNDERLINED)
+                    theme.style(Meaning::AlertError).add_modifier(Modifier::UNDERLINED)
                 }
                 (TokenState::Pending, _) => {
-                    style(theme, Meaning::Annotation).add_modifier(Modifier::REVERSED)
+                    theme.style(Meaning::Annotation).add_modifier(Modifier::REVERSED)
                 }
                 (TokenState::Valid, TokenKind::Harness) => {
-                    style(theme, Meaning::Important).add_modifier(Modifier::REVERSED)
+                    theme.style(Meaning::Important).add_modifier(Modifier::REVERSED)
                 }
                 (TokenState::Valid, _) => {
-                    style(theme, Meaning::Guidance).add_modifier(Modifier::REVERSED)
+                    theme.style(Meaning::Guidance).add_modifier(Modifier::REVERSED)
                 }
             };
             spans.push(Span::styled(input[token.range.clone()].to_owned(), chip));
@@ -1826,7 +1821,7 @@ impl State {
     /// What the list says with nothing to show, in its middle: `No threads match "flaky" in
     /// this repo`, and what to do about it.
     fn no_results(&self, theme: &Theme) -> Paragraph<'static> {
-        let muted = style(theme, Meaning::Annotation);
+        let muted = theme.style(Meaning::Annotation);
         let query = self.applied_query.as_str();
         let narrowed = !query.is_empty() || self.applied_chips;
         let place = match self.mode {
@@ -1856,7 +1851,7 @@ impl State {
             });
         }
         Paragraph::new(vec![
-            Line::from(Span::styled(what, style(theme, Meaning::Base))),
+            Line::from(Span::styled(what, theme.style(Meaning::Base))),
             Line::from(Span::styled(hints.join(" · "), muted)),
         ])
         .alignment(Alignment::Center)
@@ -1866,9 +1861,9 @@ impl State {
     /// branch  dir  host`, the one listed highlighted. Those that can't apply here (a repository
     /// or branch outside one) are left out.
     fn scope_spans(&self, theme: &Theme, only_current: bool) -> Vec<Span<'static>> {
-        let muted = style(theme, Meaning::Annotation);
+        let muted = theme.style(Meaning::Annotation);
         let current =
-            style(theme, Meaning::Important).add_modifier(Modifier::REVERSED | Modifier::BOLD);
+            theme.style(Meaning::Important).add_modifier(Modifier::REVERSED | Modifier::BOLD);
         let mut spans = vec![Span::styled("ctrl-r ", muted)];
         let modes = FilterMode::CYCLE.into_iter().filter(|m| self.mode_available(*m));
         for mode in modes.filter(|m| !only_current || *m == self.mode) {
@@ -1914,8 +1909,8 @@ impl State {
 
         let now = (self.now)();
         let tz = &settings.timezone.time_zone();
-        let key = style(theme, Meaning::Annotation);
-        let base = style(theme, Meaning::Base);
+        let key = theme.style(Meaning::Annotation);
+        let base = theme.style(Meaning::Base);
         let width = usize::from(inner.width).saturating_sub(12);
         let field = |name: &'static str, spans: Vec<Span<'static>>| {
             let mut line = vec![Span::styled(format!(" {name:<11}"), key)];
@@ -1960,12 +1955,10 @@ impl State {
             field("Updated", {
                 let mut spans = text(when(row.updated_at));
                 if is_live(now, &row) {
-                    spans.push(Span::styled("  ● live", style(theme, Meaning::AlertInfo)));
+                    spans.push(Span::styled("  ● live", theme.style(Meaning::AlertInfo)));
                 } else if is_fork_live(now, &row) {
-                    spans.push(Span::styled(
-                        "  ↳● a fork is live",
-                        style(theme, Meaning::AlertInfo),
-                    ));
+                    spans
+                        .push(Span::styled("  ↳● a fork is live", theme.style(Meaning::AlertInfo)));
                 }
                 spans
             }),
@@ -1979,7 +1972,7 @@ impl State {
             Some(Ok(resume)) => field("Resume", vec![
                 Span::styled(
                     shell_line(&resume.plan),
-                    style(theme, Meaning::Important).add_modifier(Modifier::BOLD),
+                    theme.style(Meaning::Important).add_modifier(Modifier::BOLD),
                 ),
                 // Its transcript is written from the synced messages first.
                 Span::styled(
@@ -1993,7 +1986,7 @@ impl State {
             ]),
             Some(Err(why)) => field("Resume", vec![Span::styled(
                 format!("not resumable: {why}"),
-                style(theme, Meaning::AlertError),
+                theme.style(Meaning::AlertError),
             )]),
         });
 
@@ -2079,7 +2072,7 @@ impl State {
         });
         let line = Line::from(vec![
             Span::raw(" ".repeat(indent)),
-            Span::styled(format!("{frame} reading…"), style(theme, Meaning::Annotation)),
+            Span::styled(format!("{frame} reading…"), theme.style(Meaning::Annotation)),
         ]);
         Body {
             lines: vec![line],
@@ -2102,7 +2095,7 @@ impl State {
                     height: text.height.min(1),
                     ..text
                 };
-                let note = Span::styled("Nothing to read", style(theme, Meaning::Annotation));
+                let note = Span::styled("Nothing to read", theme.style(Meaning::Annotation));
                 f.render_widget(Paragraph::new(note).alignment(Alignment::Center), middle);
             }
             return;
@@ -2115,7 +2108,7 @@ impl State {
         // Without its transcript, the conversation is the preview's parts, once read.
         if !self.reading(&row) && !self.previews.contains_key(&row.handle) {
             lines.push(Line::default());
-            lines.push(Line::from(Span::styled("…", style(theme, Meaning::Annotation))));
+            lines.push(Line::from(Span::styled("…", theme.style(Meaning::Annotation))));
             // Already wrapped (markdown keeps its indents, which the paragraph's wrap would trim).
             f.render_widget(Paragraph::new(Text::from(lines)), text);
             return;
@@ -2147,7 +2140,7 @@ impl State {
         tz: &TimeZone,
         theme: &Theme,
     ) -> Vec<Line<'static>> {
-        let key = style(theme, Meaning::Annotation);
+        let key = theme.style(Meaning::Annotation);
         let heading = panel::forks(Some(children)).unwrap_or_default();
         let mut lines = vec![Line::default()];
         let tree =

@@ -7,7 +7,6 @@ use atuin_client::settings::Settings;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
 use atuin_common::time::{DateTimeExt as _, DurationExt as _};
 use ratatui::Frame;
-use ratatui::backend::FromCrossterm as _;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -392,7 +391,7 @@ struct Styles {
 
 impl Styles {
     fn new(theme: &Theme) -> Self {
-        let style = |meaning| Style::from_crossterm(theme.as_style(meaning));
+        let style = |meaning| theme.style(meaning);
         Self {
             base: style(Meaning::Base),
             muted: style(Meaning::Annotation),
@@ -496,9 +495,7 @@ fn command_text(history: &History, highlight: bool, theme: &Theme) -> Text<'stat
             continue;
         }
 
-        let style = meanings
-            .get(index)
-            .map_or(fallback, |meaning| Style::from_crossterm(theme.as_style(*meaning)));
+        let style = meanings.get(index).map_or(fallback, |meaning| theme.style(*meaning));
         let line = lines.last_mut().expect("at least one line");
         if let Some(span) = line.spans.last_mut()
             && span.style == style
@@ -597,10 +594,9 @@ pub fn draw_views(
             bindings.title("Stats", &Action::InspectStats),
         ])
         .select(index)
-        .style(Style::from_crossterm(theme.as_style(Meaning::Base)))
+        .style(theme.style(Meaning::Base))
         .highlight_style(
-            Style::from_crossterm(theme.as_style(Meaning::Important))
-                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            theme.style(Meaning::Important).add_modifier(Modifier::BOLD | Modifier::REVERSED),
         ),
         areas[0],
     );
@@ -609,7 +605,7 @@ pub fn draw_views(
 
 #[cfg(test)]
 mod tests {
-    use atuin_client::theme::ThemeManager;
+    use atuin_client::theme::Theme;
     use jiff::Timestamp;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -697,8 +693,7 @@ mod tests {
         #[case] rows: u16,
     ) {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        let mut themes = ThemeManager::builtin_only();
-        let theme = themes.load_theme("(none)");
+        let theme = &Theme::UNSTYLED;
         let mut browser = Browser::default();
         browser.prepare(&history, &Settings::utc(), theme);
         history.id = HistoryId::new(atuin_common::utils::uuid_v7());
@@ -722,16 +717,12 @@ mod tests {
         #[case] highlight: bool,
     ) {
         history.command = "echo héllo\0\ncat '\x1b[31m世界'".into();
-        let mut themes = ThemeManager::builtin_only();
-        let theme = themes.load_theme("(none)");
+        let theme = &Theme::UNSTYLED;
         let text = command_text(&history, highlight, theme);
         assert_eq!(text.to_string(), "echo héllo^@\ncat '^[[31m世界'");
         if highlight {
             let meaning = syntax::classify("echo", None)[0];
-            assert_eq!(
-                text.lines[0].spans[0].style,
-                Style::from_crossterm(theme.as_style(meaning))
-            );
+            assert_eq!(text.lines[0].spans[0].style, theme.style(meaning));
         } else {
             assert!(
                 text.lines
@@ -789,8 +780,7 @@ mod tests {
     ) {
         use ratatui::style::Color;
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        let mut themes = ThemeManager::builtin_only();
-        let theme = themes.load_theme("(none)");
+        let theme = &Theme::UNSTYLED;
         let mut browser = Browser {
             view: View::Output,
             output: Capture::from_text(
