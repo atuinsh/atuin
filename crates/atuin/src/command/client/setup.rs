@@ -523,17 +523,6 @@ impl Found {
         }
     }
 
-    /// Whether `agent`'s configuration held Atuin's MCP server when setup started.
-    #[cfg(feature = "ai")]
-    fn mcp_entry(&self, agent: AnyHarness) -> McpEntry {
-        let has = self.connections.iter().any(|(a, how)| how.mcp && a.name() == agent.name());
-        if has {
-            McpEntry::Present
-        } else {
-            McpEntry::Absent
-        }
-    }
-
     fn mcp_agents(&self) -> Vec<AnyHarness> {
         self.connections.iter().filter(|(_, how)| how.mcp).map(|&(agent, _)| agent).collect()
     }
@@ -1342,7 +1331,7 @@ async fn connect(plan: &Plan, found: &Found, scope: Scope<'_>, tx: &Updates) -> 
         change_mods(&mods, tx).await;
     }
     if let Some(mcp) = mcp {
-        connect_agents(&mcp, found, tx).await;
+        connect_agents(&mcp, tx).await;
     }
     touched
 }
@@ -1738,20 +1727,15 @@ async fn stop_daemon(_: &Settings, tx: &Updates) {
 
 /// Connect the agents `changes` adds to Atuin's MCP server, and disconnect those it removes.
 #[cfg(feature = "ai")]
-async fn connect_agents(changes: &Changes<AnyHarness>, found: &Found, tx: &Updates) {
+async fn connect_agents(changes: &Changes<AnyHarness>, tx: &Updates) {
     let now = SystemTime::now();
     let pool = BlockingPool::new(NonZeroUsize::MIN);
     let mut connected = Vec::new();
     let mut failed = Vec::new();
     let mut connect = Vec::new();
     for &agent in &changes.add {
-        match McpAction::for_agent(agent, found.mcp_entry(agent), now, &pool).await {
+        match McpAction::for_agent(agent, now, &pool).await {
             McpAction::Connect => connect.push(agent),
-            McpAction::ReportStale { command } => failed.push(format!(
-                "{} (`{command}` isn't on your PATH, so its Atuin MCP server may still run \
-                 another `atuin`: run setup again where `{command}` is on your PATH)",
-                agent.display_name(),
-            )),
             McpAction::ReportMissing { command, ago } => failed.push(format!(
                 "{} (`{command}` isn't on your PATH, though it was used here {})",
                 agent.display_name(),
@@ -1826,63 +1810,33 @@ enum McpAction {
         command: &'static str,
         ago: Duration,
     },
-    /// Setup reports that the agent's command isn't on `PATH`, so setup can't update the MCP
-    /// server that the agent already has. That server may run another `atuin`, or one that is
-    /// gone.
-    ReportStale {
-        command: &'static str,
-    },
     /// Setup leaves the agent alone and doesn't mention it. The agent's command isn't on `PATH`,
     /// and the agent hasn't been used here recently.
     Skip,
 }
 
-/// Whether an agent's configuration already holds Atuin's MCP server.
-#[cfg(feature = "ai")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum McpEntry {
-    Present,
-    Absent,
-}
-
 #[cfg(feature = "ai")]
 impl McpAction {
-    /// The action for `agent`, whose configuration holds Atuin's MCP server as `entry` says.
-    async fn for_agent(
-        agent: AnyHarness,
-        entry: McpEntry,
-        now: SystemTime,
-        pool: &BlockingPool,
-    ) -> Self {
+    async fn for_agent(agent: AnyHarness, now: SystemTime, pool: &BlockingPool) -> Self {
         let Some(command) = agent.mcp_program() else {
             return Self::Connect;
         };
         if is_executable_with_path_search(command) {
             return Self::Connect;
         }
-        let ago = match entry {
-            // Setup reports the entry regardless of when the agent was used.
-            McpEntry::Present => None,
-            McpEntry::Absent => {
-                let sessions = agent.sessions(pool);
-                let last_active = tokio::task::spawn_blocking(move || sessions?.last_active());
-                let last_active = last_active.await.ok().flatten();
-                // A session with a timestamp in the future counts as brand new.
-                last_active.map(|at| now.duration_since(at).unwrap_or_default())
-            }
-        };
-        Self::without_command(command, entry, ago)
+        let sessions = agent.sessions(pool);
+        let last_active = tokio::task::spawn_blocking(move || sessions?.last_active());
+        let last_active = last_active.await.ok().flatten();
+        // A session with a timestamp in the future counts as brand new.
+        Self::without_command(
+            command,
+            last_active.map(|at| now.duration_since(at).unwrap_or_default()),
+        )
     }
 
-    /// The action for an agent whose `command` isn't on `PATH`, and whose configuration holds
-    /// Atuin's MCP server as `entry` says. The agent was last used here `ago`.
-    ///
-    /// An entry that setup can't update is reported however long ago the agent was used, because
-    /// the entry keeps the path of whichever `atuin` set it up.
-    fn without_command(command: &'static str, entry: McpEntry, ago: Option<Duration>) -> Self {
-        if entry == McpEntry::Present {
-            return Self::ReportStale { command };
-        }
+    /// The action for an agent whose `command` isn't on `PATH`. The agent was last used here
+    /// `ago`.
+    fn without_command(command: &'static str, ago: Option<Duration>) -> Self {
         match ago {
             Some(ago) if ago < STILL_USED => Self::ReportMissing { command, ago },
             _ => Self::Skip,
@@ -2602,17 +2556,7 @@ mod tests {
         #[case] ago: Option<Duration>,
         #[case] expected: McpAction,
     ) {
-        assert_eq!(McpAction::without_command("grok", McpEntry::Absent, ago), expected);
-    }
-
-    /// An agent that already has Atuin's MCP server, but whose command isn't on `PATH`, keeps the
-    /// server's old path, so setup says so however long ago the agent was used.
-    #[rstest]
-    fn an_mcp_server_that_setup_cannot_update_is_reported(
-        #[values(Some(Duration::ZERO), Some(90 * DAY), None)] ago: Option<Duration>,
-    ) {
-        let action = McpAction::without_command("claude", McpEntry::Present, ago);
-        assert_eq!(action, McpAction::ReportStale { command: "claude" });
+        assert_eq!(McpAction::without_command("grok", ago), expected);
     }
 
     const fn reported(ago: Duration) -> McpAction {
