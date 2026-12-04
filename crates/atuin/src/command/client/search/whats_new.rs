@@ -4,7 +4,6 @@ use atuin_client::settings::Settings;
 use eyre::Result;
 use jiff::Timestamp;
 use ratatui::Frame;
-use ratatui::backend::FromCrossterm;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -106,7 +105,7 @@ impl WhatsNew {
         let y = screen.y + (screen.height - height) / 2;
         let area = Rect::new(x, y, width, height);
 
-        let style = |meaning| Style::from_crossterm(theme.as_style(meaning));
+        let style = |meaning| theme.style(meaning);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -124,7 +123,7 @@ impl WhatsNew {
 
     /// Each item is a paragraph, with `code` and **bold** picked out.
     fn lines(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-        let style = |meaning| Style::from_crossterm(theme.as_style(meaning));
+        let style = |meaning| theme.style(meaning);
         let base = style(Meaning::Base);
         let code = style(Meaning::SyntaxCommand);
 

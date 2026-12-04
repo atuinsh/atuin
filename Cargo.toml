@@ -108,7 +108,6 @@ objc2-service-management = { version = "0.3", default-features = false, features
 opentelemetry = "0.32"
 opentelemetry-otlp = "0.32"
 opentelemetry_sdk = "0.32"
-palette = { version = "0.7", features = ["serializing"] }
 parking_lot = "0.12"
 percent-encoding = "2"
 portable-pty = "0.9"
@@ -121,6 +120,8 @@ protox = "0.9"
 pulldown-cmark = "0.13"
 rand = { version = "0.8", features = ["std"] }
 ratatui = "0.30"
+# The crate that `ratatui` re-exports its style types from, for crates that only need those.
+ratatui-core = "0.1"
 ref-cast = "1"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "stream", "gzip", "zstd"] }

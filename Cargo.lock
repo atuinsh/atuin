@@ -424,12 +424,12 @@ dependencies = [
  "minspan",
  "mlua",
  "notify",
- "palette",
  "parking_lot",
  "pretty_assertions",
  "proptest",
  "prost",
  "rand 0.8.7",
+ "ratatui-core",
  "regex",
  "reqwest",
  "reqwest-middleware",
@@ -675,6 +675,7 @@ dependencies = [
  "crossterm",
  "easy-cast",
  "jiff 1.0.1",
+ "ratatui",
  "rstest",
  "serde",
  "unicode-segmentation",
@@ -1413,6 +1414,7 @@ dependencies = [
  "itoa",
  "rustversion",
  "ryu",
+ "serde",
  "static_assertions",
 ]
 
@@ -1635,7 +1637,6 @@ dependencies = [
  "mio",
  "parking_lot",
  "rustix",
- "serde",
  "signal-hook",
  "signal-hook-mio",
  "winapi",
@@ -4426,8 +4427,6 @@ dependencies = [
  "fast-srgb8",
  "libm",
  "palette_derive",
- "phf",
- "serde",
 ]
 
 [[package]]

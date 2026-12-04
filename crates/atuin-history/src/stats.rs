@@ -5,6 +5,7 @@ use atuin_client::settings::Settings;
 use atuin_client::theme::{Meaning, Theme};
 use crossterm::style::{Color, ResetColor, SetAttribute, SetForegroundColor};
 use easy_cast::Conv;
+use ratatui::backend::IntoCrossterm;
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -211,43 +212,27 @@ pub fn pretty_print(stats: Stats, ngram_size: usize, theme: &Theme) {
             acc.iter().zip(item.iter()).map(|(a, i)| *std::cmp::max(a, i)).collect()
         });
 
+    // The theme's color for `meaning`, or `fallback` where the theme leaves it to the terminal.
+    let fg = |meaning, fallback| {
+        SetForegroundColor(theme.style(meaning).fg.map_or(fallback, IntoCrossterm::into_crossterm))
+    };
+
     for (command, count) in stats.top {
-        let gray = SetForegroundColor(match theme.as_style(Meaning::Muted).foreground_color {
-            Some(color) => color,
-            None => Color::Grey,
-        });
+        let gray = fg(Meaning::Muted, Color::Grey);
         let bold = SetAttribute(crossterm::style::Attribute::Bold);
 
         let in_ten = 10 * count / max;
 
         print!("[");
-        print!(
-            "{}",
-            SetForegroundColor(match theme.get_error().foreground_color {
-                Some(color) => color,
-                None => Color::Red,
-            })
-        );
+        print!("{}", fg(Meaning::AlertError, Color::Red));
 
         for i in 0..in_ten {
             if i == 2 {
-                print!(
-                    "{}",
-                    SetForegroundColor(match theme.get_warning().foreground_color {
-                        Some(color) => color,
-                        None => Color::Yellow,
-                    })
-                );
+                print!("{}", fg(Meaning::AlertWarn, Color::Yellow));
             }
 
             if i == 5 {
-                print!(
-                    "{}",
-                    SetForegroundColor(match theme.get_info().foreground_color {
-                        Some(color) => color,
-                        None => Color::Green,
-                    })
-                );
+                print!("{}", fg(Meaning::AlertInfo, Color::Green));
             }
 
             print!("▮");

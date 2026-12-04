@@ -12,6 +12,7 @@ use atuin_daemon::{OutputLine, OutputMatch};
 use colored::Colorize;
 use futures_util::{Stream, StreamExt as _};
 use jiff::Timestamp;
+use ratatui::backend::IntoCrossterm as _;
 use serde::Serialize;
 use unicode_width::UnicodeWidthStr as _;
 
@@ -132,15 +133,15 @@ impl PrettyWriter {
             hit.ctx.width.saturating_sub("$ ".width() + command.width() + meta.width() + 2).max(2);
 
         let theme = hit.ctx.theme;
-        let marker = theme.as_style(Meaning::Annotation).apply("$");
-        let time = theme.as_style(Meaning::Guidance).apply(time);
-        let duration = theme.as_style(Meaning::Muted).apply(duration);
+        let marker = theme.style(Meaning::Annotation).into_crossterm().apply("$");
+        let time = theme.style(Meaning::Guidance).into_crossterm().apply(time);
+        let duration = theme.style(Meaning::Muted).into_crossterm().apply(duration);
         let exit_meaning = if history.exit == 0 {
             Meaning::AlertInfo
         } else {
             Meaning::AlertError
         };
-        let exit = theme.as_style(exit_meaning).apply(exit);
+        let exit = theme.style(exit_meaning).into_crossterm().apply(exit);
         writeln!(out, "{marker} {command}{:gap$}{time}  {duration}  {exit}  ", "")
     }
 
@@ -151,7 +152,7 @@ impl PrettyWriter {
             if let Some(gap) = gap(previous, line) {
                 let label = gap.to_string();
                 let pad = hit.ctx.width.saturating_sub(label.width()) / 2;
-                let label = hit.ctx.theme.as_style(Meaning::Annotation).apply(label);
+                let label = hit.ctx.theme.style(Meaning::Annotation).into_crossterm().apply(label);
                 writeln!(out, "{:pad$}{label}", "")?;
             }
             let plain = line.content.to_plain();
@@ -178,7 +179,11 @@ impl MatchRenderer for PrettyWriter {
         while let Some(hm) = stream.next().await {
             let hit = Hit { m: &hm, ctx };
             if !first {
-                let rule = ctx.theme.as_style(Meaning::Annotation).apply(HorizontalRule(ctx.width));
+                let rule = ctx
+                    .theme
+                    .style(Meaning::Annotation)
+                    .into_crossterm()
+                    .apply(HorizontalRule(ctx.width));
                 writeln!(out, "{rule}")?;
             }
             first = false;
@@ -315,7 +320,7 @@ impl std::fmt::Display for PrettyLine<'_> {
 mod tests {
     use std::borrow::Cow;
 
-    use atuin_client::theme::ThemeManager;
+    use atuin_client::theme::{BuiltinTheme, Theme};
     use atuin_common::string::highlighted::{HighlightedString, TextHighlighter};
     use atuin_common::test_utils::ansi::strip_sgr;
     use rstest::rstest;
@@ -414,8 +419,7 @@ mod tests {
     #[case::multi_line("ls", "one\ntwo\nthree", "ls\none\ntwo\nthree\n")]
     #[tokio::test]
     async fn plain_renders(#[case] command: &str, #[case] output: &str, #[case] expected: &str) {
-        let mut manager = ThemeManager::builtin_only();
-        let theme = manager.load_theme("default");
+        let theme = &Theme::builtin(BuiltinTheme::Default);
         let out = render(&Writer::Plain(PlainWriter), theme, vec![hm(command, output)]).await;
         assert_eq!(out, expected);
     }
@@ -428,8 +432,7 @@ mod tests {
     )]
     #[tokio::test]
     async fn plain_marks_gaps(#[case] lines: &[(i64, &str)], #[case] expected: &str) {
-        let mut manager = ThemeManager::builtin_only();
-        let theme = manager.load_theme("default");
+        let theme = &Theme::builtin(BuiltinTheme::Default);
         let rows = vec![match_lines(hist("ls", 0, 0), numbered(lines))];
         assert_eq!(render(&Writer::Plain(PlainWriter), theme, rows).await, expected);
     }
@@ -437,8 +440,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn pretty_centers_a_gap_marker() {
-        let mut manager = ThemeManager::builtin_only();
-        let theme = manager.load_theme("default");
+        let theme = &Theme::builtin(BuiltinTheme::Default);
         let rows = vec![match_lines(hist("cmd", 0, 0), numbered(&[(0, "«a»"), (7, "«b»")]))];
         let mut buf = Vec::new();
         let ctx = RenderCtx {
@@ -456,8 +458,7 @@ mod tests {
     }
 
     async fn body(output: &str, ranges: &[(usize, usize)]) -> String {
-        let mut manager = ThemeManager::builtin_only();
-        let theme = manager.load_theme("default");
+        let theme = &Theme::builtin(BuiltinTheme::Default);
         let rows = vec![match_of(hist("cmd", 0, 0), &highlighted(output, ranges))];
         let full = render(&Writer::Pretty(PrettyWriter), theme, rows).await;
         full.split_once('\n').map(|(_, body)| body.to_string()).unwrap_or(full)
@@ -495,8 +496,7 @@ mod tests {
     ) {
         let (age_secs, duration_nanos) = timing;
         let now = Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(age_secs);
-        let mut manager = ThemeManager::builtin_only();
-        let theme = manager.load_theme("default");
+        let theme = &Theme::builtin(BuiltinTheme::Default);
         let m = match_of(hist(command, duration_nanos, exit), &highlighted("", &[]));
         let ctx = RenderCtx { now, width, theme };
         let hit = Hit { m: &m, ctx: &ctx };
@@ -514,8 +514,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn ndjson_record_has_expected_fields() {
-        let mut manager = ThemeManager::builtin_only();
-        let theme = manager.load_theme("default");
+        let theme = &Theme::builtin(BuiltinTheme::Default);
         let match_ =
             match_of(hist("cargo build", 1_234, 2), &highlighted("compiling\nerror here", &[]));
         let id = match_.history.id.to_string();
@@ -540,8 +539,7 @@ mod tests {
     #[case::plain("plain")]
     #[tokio::test]
     async fn command_is_emitted_raw(#[case] command: &str) {
-        let mut manager = ThemeManager::builtin_only();
-        let theme = manager.load_theme("default");
+        let theme = &Theme::builtin(BuiltinTheme::Default);
         let out =
             render(&Writer::Json(JsonWriter(JsonFraming::Lines)), theme, vec![hm(command, "")])
                 .await;
@@ -552,8 +550,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn json_array_frames_records() {
-        let mut manager = ThemeManager::builtin_only();
-        let theme = manager.load_theme("default");
+        let theme = &Theme::builtin(BuiltinTheme::Default);
         let rows = vec![hm("first", "out a"), hm("second", "out b")];
         let out = render(&Writer::Json(JsonWriter(JsonFraming::Array)), theme, rows).await;
 
@@ -568,8 +565,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn ndjson_frames_records() {
-        let mut manager = ThemeManager::builtin_only();
-        let theme = manager.load_theme("default");
+        let theme = &Theme::builtin(BuiltinTheme::Default);
         let rows = vec![hm("first", "out a"), hm("second", "out b")];
         let out = render(&Writer::Json(JsonWriter(JsonFraming::Lines)), theme, rows).await;
 
@@ -587,8 +583,7 @@ mod tests {
     #[case::ndjson(JsonFraming::Lines, "")]
     #[tokio::test]
     async fn empty_result_framing(#[case] framing: JsonFraming, #[case] expected: &str) {
-        let mut manager = ThemeManager::builtin_only();
-        let theme = manager.load_theme("default");
+        let theme = &Theme::builtin(BuiltinTheme::Default);
         let out = render(&Writer::Json(JsonWriter(framing)), theme, Vec::new()).await;
         assert_eq!(out, expected);
     }
@@ -602,8 +597,7 @@ mod tests {
     #[case::tab("tab\tafter")]
     #[tokio::test]
     async fn output_control_characters_are_escaped(#[case] raw: &str) {
-        let mut manager = ThemeManager::builtin_only();
-        let theme = manager.load_theme("default");
+        let theme = &Theme::builtin(BuiltinTheme::Default);
         let out =
             render(&Writer::Json(JsonWriter(JsonFraming::Lines)), theme, vec![hm("cmd", raw)])
                 .await;

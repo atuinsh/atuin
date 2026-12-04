@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 use atuin_client::ai_session::{Analysis, AtuinSessionId, HarnessKind, HarnessSession, SourceId};
 use atuin_client::settings::{AiSessionFilterMode, Settings};
-use atuin_client::theme::ThemeManager;
+use atuin_client::theme::Theme;
 use atuin_common::quote;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
 use atuin_common::time::DateTimeExt as _;
@@ -508,8 +508,7 @@ pub async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
              resume <id>` (`atuin threads list` lists them)"
         );
     }
-    let mut themes = ThemeManager::default();
-    let theme = themes.load_theme(settings.theme.name.as_str());
+    let theme = &Theme::load(&settings.theme.name);
     let (outcome, note) = Picker {
         settings: &settings,
         theme,

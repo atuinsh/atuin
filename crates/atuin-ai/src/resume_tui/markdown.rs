@@ -22,8 +22,6 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::render::style;
-
 /// The styles markdown renders in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Styles {
@@ -41,9 +39,9 @@ impl Styles {
     pub fn new(theme: &Theme, base: Style) -> Self {
         Self {
             base,
-            muted: style(theme, Meaning::Annotation),
-            code: style(theme, Meaning::SyntaxCommand),
-            highlight: style(theme, Meaning::AlertWarn).add_modifier(Modifier::BOLD),
+            muted: theme.style(Meaning::Annotation),
+            code: theme.style(Meaning::SyntaxCommand),
+            highlight: theme.style(Meaning::AlertWarn).add_modifier(Modifier::BOLD),
         }
     }
 }

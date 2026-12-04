@@ -327,7 +327,6 @@ impl Cmd {
     #[allow(clippy::too_many_lines)]
     async fn run_async(self, mut settings: Settings, messages: Held) -> Result<()> {
         tracing::trace!(command = ?self, "client command");
-        let mut theme_manager = theme::ThemeManager::default();
 
         // Skip initializing any databases for history
         // This is a pretty hot path, as it runs before and after every single command the user
@@ -359,8 +358,7 @@ impl Cmd {
         let db = Sqlite::new(db_path, settings.local_timeout).await?;
         let sqlite_store = SqliteStore::new(record_store_path, settings.local_timeout).await?;
 
-        let theme_name = settings.theme.name.clone();
-        let theme = theme_manager.load_theme(theme_name.as_str());
+        let theme = &theme::Theme::load(&settings.theme.name);
 
         match self {
             Self::Setup(setup) => setup.run(&settings, &db, &sqlite_store).await,

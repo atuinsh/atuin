@@ -1,6 +1,6 @@
 hub-linked = Successfully linked CLI account to Hub
-theme-color-invalid = tried to load string as a color unsuccessfully: ({ $name }={ $color }) { $error }
 theme-load-failed = could not load theme { $name }: { $error }
+theme-parent-ignored = theme { $name } sets parent = "{ $parent }", which Atuin ignores: copy the colors you want from { $parent } into { $path }
 logout-done = You have logged out!
 logout-not-logged-in = You are not logged in
 plugin-update-rollback-failed = failed to roll back the update, you may need to reinstall Atuin: { $error }
