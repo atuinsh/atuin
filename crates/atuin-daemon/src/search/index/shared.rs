@@ -102,10 +102,11 @@ impl SharedState {
 /// The state only moves forward:
 ///
 /// * [`SharedSearchIndex::fill`] moves it from `Waiting` to `Filling` when the fill starts.
-/// * The fill moves it from `Filling` to `Filled` when the fill ends.
-/// * An install moves it from `Waiting` to `Filled`, because the installed index is then
-///   complete. An install during a fill leaves it at `Filling`. The fill then stops at its next
-///   page and moves the state on.
+/// * The fill moves it from `Filling` to `Filled` when the fill loads every page. If the fill
+///   fails or is cancelled first, it moves the state to `Incomplete` instead.
+/// * An install moves it from `Waiting` or `Incomplete` to `Filled`, because the installed index is
+///   then complete. An install during a fill leaves it at `Filling`. The fill then stops at its
+///   next page and moves the state to `Filled`.
 #[derive(Debug, Clone)]
 enum FillState {
     /// The installed index is the empty one that [`SharedSearchIndex::unfilled`] made. It waits
@@ -117,6 +118,11 @@ enum FillState {
     /// A fill is running. Permits record the ids of the entries they register here. The fill's
     /// load skips those entries, because their permits add them.
     Filling(Arc<Mutex<HashSet<HistoryId>>>),
+    /// The fill ended before it loaded every page. For example, a database read failed.
+    ///
+    /// Adds go straight into the index. [`SharedSearchIndex::reload_if_incomplete`] or any other
+    /// install replaces the index with a complete one.
+    Incomplete,
     /// The installed index has its contents. Adds go straight into it.
     Filled,
 }
@@ -133,11 +139,20 @@ struct Fill<'a> {
     installed: IndexIdentity,
     /// When the fill started. Frecency is computed as of this time.
     now: Timestamp,
+    /// Whether the fill has finished its load. It stays false if the load fails or the fill is
+    /// cancelled.
+    finished: bool,
 }
 
 impl Drop for Fill<'_> {
     fn drop(&mut self) {
-        self.shared.state.write().fill = FillState::Filled;
+        let mut state = self.shared.state.write();
+        // A rebuild that installed during the fill replaced the index with a complete one.
+        state.fill = if self.finished || state.index.identity != self.installed {
+            FillState::Filled
+        } else {
+            FillState::Incomplete
+        };
     }
 }
 
@@ -208,6 +223,10 @@ impl SharedSearchIndex {
     /// both before and during the load. If a rebuild installs another index during the load, the
     /// load stops, because that index is complete. The load doesn't run at all if the index isn't
     /// waiting for a fill. For example, a rebuild may have installed first, or a fill already ran.
+    ///
+    /// If the load fails or this future is dropped before the load finishes, the index keeps the
+    /// pages that it loaded. Searches and adds keep using it. Call [`Self::reload_if_incomplete`]
+    /// to load the rest.
     pub async fn fill(&self, db: &Sqlite) -> Result<(), LoadFromDbError> {
         self.fill_from(SearchIndex::history_pages(db)).await
     }
@@ -217,7 +236,7 @@ impl SharedSearchIndex {
         &self,
         pages: impl Stream<Item = Result<Vec<History>, LoadFromDbError>>,
     ) -> Result<(), LoadFromDbError> {
-        let Some(fill) = self.start_fill().await else {
+        let Some(mut fill) = self.start_fill().await else {
             tracing::info!("The search index isn't waiting for a fill; skipping the load");
             return Ok(());
         };
@@ -233,6 +252,7 @@ impl SharedSearchIndex {
             let unregistered = page.iter().filter(|history| !registered.contains(&history.id));
             state.index.add_history_at(unregistered, fill.now);
         }
+        fill.finished = true;
         Ok(())
     }
 
@@ -274,6 +294,20 @@ impl SharedSearchIndex {
         Ok(rebuild.install(new_index).await)
     }
 
+    /// Reload the index from `db` if the [fill](Self::fill) didn't load every page.
+    ///
+    /// Once the index is complete, this does nothing. For example, another rebuild may have
+    /// replaced the index since the fill ended. The installed index stays live during the reload,
+    /// as with any [rebuild](Self::rebuild).
+    pub async fn reload_if_incomplete(&self, db: &Sqlite) -> Result<(), LoadFromDbError> {
+        if !matches!(self.state.read().fill, FillState::Incomplete) {
+            return Ok(());
+        }
+        // Another rebuild may install before this one starts. This rebuild then only repeats a
+        // complete load, which is still correct.
+        self.rebuild(db, |settings| Some(settings.latest.clone())).await.map(drop)
+    }
+
     /// Start a fill, if the installed index is waiting for one.
     async fn start_fill(&self) -> Option<Fill<'_>> {
         // Wait for adds in progress to finish. Those adds were ignored, and their entries are in
@@ -291,6 +325,7 @@ impl SharedSearchIndex {
             registered,
             installed: state.index.identity.clone(),
             now: Timestamp::now(),
+            finished: false,
         })
     }
 
@@ -356,6 +391,7 @@ impl SharedSearchIndex {
     /// * `settings` asks for settings that differ from the installed index's.
     /// * A rebuild is pending, or the fill hasn't finished. Their loads may have read the deleted
     ///   runs.
+    /// * The fill failed, so the index needs a rebuild anyway.
     /// * There are more than `MAX_SYNCED_COMMANDS` commands, or they have more than
     ///   `MAX_SYNCED_ROWS` live rows. Adds wait while a sync reads them.
     /// * The commands' runs can't be read.
@@ -429,6 +465,7 @@ impl SharedSearchIndex {
     /// * A rebuild is pending. Its load may have read the deleted runs. Its install would then
     ///   bring them back.
     /// * The fill hasn't finished. Its load may read the deleted runs too.
+    /// * The fill failed. The index then needs a rebuild anyway.
     ///
     /// Rebuild the index instead in those cases.
     ///
@@ -534,7 +571,7 @@ impl AddPermit<'_> {
     fn filling(&self) -> Option<MutexGuard<'_, HashSet<HistoryId>>> {
         match &self.fill {
             FillState::Filling(registered) => Some(registered.lock()),
-            FillState::Waiting | FillState::Filled => None,
+            FillState::Waiting | FillState::Incomplete | FillState::Filled => None,
         }
     }
 
@@ -606,7 +643,7 @@ impl SyncPermit<'_> {
 #[cfg(test)]
 mod tests {
     use atuin_common::filter::OrFilter;
-    use futures::stream;
+    use futures::{StreamExt as _, stream};
     use rstest::rstest;
 
     use super::*;
@@ -854,18 +891,96 @@ mod tests {
         assert_eq!(count(&shared.read(), "echo saved"), 1, "the fill didn't load again");
     }
 
-    /// A fill whose load fails still stops the index from ignoring adds.
+    /// How a fill can end before it loads every page.
+    #[derive(Debug, Clone, Copy)]
+    enum FillEnd {
+        Failed,
+        Cancelled,
+    }
+
+    /// Fill `shared` with `loaded` as the first page, and then end the fill as `end` says.
+    async fn fill_partly(shared: &SharedSearchIndex, loaded: History, end: FillEnd) {
+        let first = stream::iter([Ok(vec![loaded])]);
+        match end {
+            FillEnd::Failed => {
+                let pages = first.chain(stream::iter([Err(load_failure())]));
+                assert!(shared.fill_from(pages).await.is_err());
+            }
+            FillEnd::Cancelled => {
+                let pages = first.chain(stream::pending());
+                let wait = std::time::Duration::from_millis(50);
+                assert!(tokio::time::timeout(wait, shared.fill_from(pages)).await.is_err());
+            }
+        }
+    }
+
+    /// A fill that ends before it loads every page leaves the index incomplete. Adds go through,
+    /// and rebuilds that aren't needed don't reload the index. [`SharedSearchIndex::reload_if_incomplete`]
+    /// reloads it. After that, the index is complete, so another call does nothing.
     #[rstest]
     #[tokio::test]
-    async fn adds_go_through_after_a_failed_fill() {
-        let shared = SharedSearchIndex::unfilled(SearchIndexSettings::default());
-        let pages = stream::iter([Err(load_failure())]);
-        assert!(shared.fill_from(pages).await.is_err());
-        assert!(matches!(shared.state.read().fill, FillState::Filled));
+    async fn incomplete_fill_is_reloaded_on_request(
+        #[values(FillEnd::Failed, FillEnd::Cancelled)] end: FillEnd,
+        #[future(awt)] db: Sqlite,
+    ) {
+        // An imported entry's id comes from its timestamp, so each entry needs its own.
+        let now = Timestamp::now();
+        let history = |command, secs_ago| {
+            make_history(command, "/tmp", now - jiff::SignedDuration::from_secs(secs_ago))
+        };
+        let loaded = history("echo loaded", 1);
+        db.save(&loaded).await.unwrap();
+        db.save(&history("echo missed", 2)).await.unwrap();
 
-        add_through_permit(&shared, None, &make_history("echo after", "/tmp", Timestamp::now()))
-            .await;
-        assert!(has(&shared, "echo after"));
+        let shared = SharedSearchIndex::unfilled(SearchIndexSettings::default());
+        fill_partly(&shared, loaded, end).await;
+        assert!(matches!(shared.state.read().fill, FillState::Incomplete));
+
+        add_through_permit(&shared, Some(&db), &history("echo after", 3)).await;
+        assert!(has(&shared, "echo after"), "adds go through once the fill has ended");
+
+        drop(shared.rebuild(&db, |_| None).await.unwrap());
+        assert!(!has(&shared, "echo missed"), "a rebuild that isn't needed doesn't reload");
+
+        shared.reload_if_incomplete(&db).await.unwrap();
+        assert!(matches!(shared.state.read().fill, FillState::Filled));
+        let index = shared.read();
+        for name in ["echo loaded", "echo missed", "echo after"] {
+            assert_eq!(count(&index, name), 1, "{name}");
+        }
+        drop(index);
+
+        // Only the index has this entry. A rebuild from the db would drop it.
+        add_through_permit(&shared, None, &history("echo sentinel", 4)).await;
+        shared.reload_if_incomplete(&db).await.unwrap();
+        assert!(has(&shared, "echo sentinel"), "the complete index wasn't reloaded");
+    }
+
+    /// A fill that fails after a rebuild installed leaves the index complete, because the rebuilt
+    /// index replaced the index that the fill was loading.
+    #[rstest]
+    #[tokio::test]
+    async fn fill_that_fails_after_a_rebuild_installed_leaves_the_index_complete(
+        #[future(awt)] db: Sqlite,
+    ) {
+        let shared = SharedSearchIndex::unfilled(SearchIndexSettings::default());
+        let (installed, rebuild_installed) = tokio::sync::oneshot::channel();
+        let early = make_history("echo early", "/tmp", Timestamp::now());
+        let pages = stream::iter([Ok(vec![early])]).chain(stream::once(async {
+            rebuild_installed.await.unwrap();
+            Err(load_failure())
+        }));
+
+        let shared_ref = &shared;
+        let feed = async move {
+            until(|| has(shared_ref, "echo early")).await;
+            let rebuilt = shared_ref.rebuild(&db, |settings| Some(settings.latest.clone()));
+            assert!(matches!(rebuilt.await.unwrap(), RebuiltIndex::Installed(_)));
+            installed.send(()).unwrap();
+        };
+        let (filled, ()) = tokio::join!(shared.fill_from(pages), feed);
+        assert!(filled.is_err());
+        assert!(matches!(shared.state.read().fill, FillState::Filled));
     }
 
     /// A sync of commands with more than `MAX_SYNCED_ROWS` live rows rebuilds the index instead,
