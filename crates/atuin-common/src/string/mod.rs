@@ -297,29 +297,6 @@ fn find_range_ignoring_case_before(
     None
 }
 
-/// Puts the lines of `text` on one line, in `text`'s own buffer.
-///
-/// Line breaks become spaces, each run of spaces becomes one space, and spaces at either end are
-/// removed.
-#[must_use]
-pub fn join_lines(text: String) -> String {
-    let mut bytes = text.into_bytes();
-    for byte in &mut bytes {
-        if matches!(*byte, b'\n' | b'\r') {
-            *byte = b' ';
-        }
-    }
-    bytes.dedup_by(|byte, previous| *byte == b' ' && *previous == b' ');
-    if bytes.last() == Some(&b' ') {
-        bytes.pop();
-    }
-    if bytes.first() == Some(&b' ') {
-        bytes.remove(0);
-    }
-    // Only ASCII bytes changed or went away, so the bytes are still UTF-8.
-    String::from_utf8(bytes).expect("joining lines keeps UTF-8")
-}
-
 /// Returns `text` with `inserted` before each character at one of `offsets`.
 ///
 /// The offsets count characters and come in ascending order. Duplicate offsets insert once, and
@@ -501,7 +478,7 @@ mod tests {
 
     use super::{
         FormatSafeUrlExt, NonEmptyOrExt, ReplaceWithinError, StrExt, StringExt as _,
-        insert_before_chars, join_lines,
+        insert_before_chars,
     };
 
     #[rstest]
@@ -516,24 +493,6 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(insert_before_chars(text, ' ', offsets.iter().copied()), expected);
-    }
-
-    #[rstest]
-    #[case::one_line("Error while copying.", "Error while copying.")]
-    #[case::two_lines("Error while copying.\nThe folder", "Error while copying. The folder")]
-    #[case::blank_lines_and_crlf("\r\na\r\n\r\n  b \n", "a b")]
-    #[case::multibyte("“atuin-1003”\nkann nicht", "“atuin-1003” kann nicht")]
-    #[case::only_breaks("\n\n", "")]
-    fn join_lines_puts_lines_on_one_line(#[case] text: &str, #[case] expected: &str) {
-        assert_eq!(join_lines(text.to_owned()), expected);
-    }
-
-    proptest! {
-        #[rstest]
-        fn join_lines_matches_joining_the_words(text in "[a-zé \r\n]{0,40}") {
-            let words: Vec<_> = text.split([' ', '\r', '\n']).filter(|w| !w.is_empty()).collect();
-            prop_assert_eq!(join_lines(text.clone()), words.join(" "));
-        }
     }
 
     /// Only the text within the context changes, even when the same text comes earlier in the

@@ -13,7 +13,7 @@ version.workspace = true
 
 [features]
 # Adds the MCP tools that read what the daemon's desktop capture stored.
-desktop-capture = ["atuin-daemon/desktop-capture"]
+desktop-capture = ["atuin-daemon/desktop-capture", "dep:imara-diff"]
 
 [dependencies]
 atuin-client = { workspace = true, features = ["ai"] }
@@ -30,8 +30,7 @@ eyre = { workspace = true }
 fs-err = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
-humantime = { workspace = true }
-imara-diff = { workspace = true }
+imara-diff = { workspace = true, optional = true }
 i18n-embed = { workspace = true }
 jiff = { workspace = true }
 parking_lot = { workspace = true }

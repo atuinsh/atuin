@@ -12,23 +12,6 @@ pub struct OneLine<'a> {
     pub max_chars: usize,
 }
 
-impl OneLine<'_> {
-    /// Returns whether the text is longer than `max_chars` once its whitespace is joined, so
-    /// that the display ends in `…`.
-    #[must_use]
-    pub fn is_cut(&self) -> bool {
-        let mut chars = 0usize;
-        for (index, word) in self.text.split_whitespace().enumerate() {
-            chars =
-                chars.saturating_add(usize::from(index > 0)).saturating_add(word.chars().count());
-            if chars > self.max_chars {
-                return true;
-            }
-        }
-        false
-    }
-}
-
 impl fmt::Display for OneLine<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut chars = 0usize;
@@ -74,7 +57,6 @@ mod tests {
     fn one_line(#[case] text: &str, #[case] max_chars: usize, #[case] expected: &str) {
         let line = OneLine { text, max_chars };
         assert_eq!(line.to_string(), expected);
-        assert_eq!(line.is_cut(), expected.ends_with('…'));
     }
 
     proptest! {
@@ -91,8 +73,9 @@ mod tests {
             prop_assert!(!rendered.contains("  "));
             prop_assert_eq!(rendered.trim(), rendered.as_str());
             prop_assert!(rendered.chars().count() <= max_chars + 1);
-            prop_assert_eq!(line.is_cut(), joined.chars().count() > max_chars);
-            if line.is_cut() {
+            let cut = joined.chars().count() > max_chars;
+            prop_assert_eq!(rendered.ends_with('…'), cut);
+            if cut {
                 prop_assert!(rendered.ends_with('…'));
                 if max_chars >= 2 {
                     prop_assert!(rendered.chars().count() >= 2);

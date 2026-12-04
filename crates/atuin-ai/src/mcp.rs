@@ -898,6 +898,7 @@ mod tests {
     }
 
     /// Puts a file in the desktop capture directory, which makes the directory count as a store.
+    #[cfg(feature = "desktop-capture")]
     fn make_desktop_store(settings: &Settings) {
         let store = settings.desktop_capture_dir();
         fs_err::create_dir_all(&store).unwrap();
@@ -913,6 +914,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut settings = Settings::utc();
         settings.data_dir = dir.path().to_path_buf().try_into().unwrap();
+        #[cfg(feature = "desktop-capture")]
         make_desktop_store(&settings);
         let octavo = ["search_threads", "get_thread"].map(octavo_tool).to_vec();
         let names: Vec<_> =

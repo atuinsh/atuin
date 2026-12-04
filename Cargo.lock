@@ -369,7 +369,6 @@ dependencies = [
  "fs-err",
  "futures",
  "http",
- "humantime",
  "i18n-embed",
  "imara-diff",
  "jiff 1.0.1",
