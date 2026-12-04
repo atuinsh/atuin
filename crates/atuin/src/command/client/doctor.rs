@@ -395,29 +395,19 @@ struct DoctorDump<'a> {
     pub atuin: AtuinInfo,
     pub shell: ShellInfo,
     pub system: SystemInfo,
-    #[cfg(feature = "desktop-capture")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop_capture: Option<super::desktop_capture::Report<'a>>,
-    #[cfg(not(feature = "desktop-capture"))]
-    #[serde(skip)]
-    pub settings: std::marker::PhantomData<&'a Settings>,
 }
 
 impl<'a> DoctorDump<'a> {
     pub async fn new(settings: &'a Settings) -> Self {
-        #[cfg(feature = "desktop-capture")]
         let (atuin, desktop_capture) =
             tokio::join!(AtuinInfo::new(settings), super::desktop_capture::report(settings));
-        #[cfg(not(feature = "desktop-capture"))]
-        let atuin = AtuinInfo::new(settings).await;
         Self {
             atuin,
             shell: ShellInfo::new(),
             system: SystemInfo::new(),
-            #[cfg(feature = "desktop-capture")]
             desktop_capture,
-            #[cfg(not(feature = "desktop-capture"))]
-            settings: std::marker::PhantomData,
         }
     }
 }
@@ -436,7 +426,6 @@ fn checks(info: &DoctorDump<'_>, settings: &Settings) {
 
     info.atuin.setting_paths.verify();
 
-    #[cfg(feature = "desktop-capture")]
     if let Some(explanation) =
         info.desktop_capture.as_ref().and_then(super::desktop_capture::Report::conflict)
     {

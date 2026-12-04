@@ -26,7 +26,7 @@ mod account;
 #[cfg(feature = "daemon")]
 mod daemon;
 
-#[cfg(feature = "desktop-capture")]
+#[cfg_attr(not(feature = "desktop-capture"), path = "client/desktop_capture/unavailable.rs")]
 mod desktop_capture;
 
 #[cfg(all(feature = "ai", feature = "daemon"))]
@@ -266,10 +266,7 @@ impl Cmd {
 
         // A session's login runs `desktop-capture login`, which must never fail the login, even
         // when the settings do not load.
-        #[cfg(feature = "desktop-capture")]
-        let at_login = matches!(&self, Self::DesktopCapture(cmd) if cmd.is_login());
-        #[cfg(not(feature = "desktop-capture"))]
-        let at_login = false;
+        let at_login = self.is_desktop_capture_login();
 
         let future = match self.run_inner() {
             Ok(Some(future)) => future,
@@ -318,8 +315,7 @@ impl Cmd {
         let (settings, held) = HeldEvents::hold(Settings::new);
         let settings = settings.wrap_err("could not load client settings")?;
         #[cfg(feature = "desktop-capture")]
-        if let Self::DesktopCapture(cmd) = &self
-            && cmd.is_login()
+        if self.is_desktop_capture_login()
             && (!settings.desktop_capture.enabled || !settings.daemon.enabled)
         {
             drop(sink);
@@ -525,8 +521,7 @@ impl Cmd {
             #[cfg(feature = "ai")]
             Self::Ai(cmd) if cmd.is_widget() => Some(Quiet::Drop),
             Self::Internal(_) => Some(Quiet::Drop),
-            #[cfg(feature = "desktop-capture")]
-            Self::DesktopCapture(cmd) if cmd.is_login() => Some(Quiet::Drop),
+            _ if self.is_desktop_capture_login() => Some(Quiet::Drop),
             _ => None,
         }
     }
@@ -550,10 +545,18 @@ impl Cmd {
 
             Self::Internal(cmd) => cmd.log_config(),
 
-            #[cfg(feature = "desktop-capture")]
-            Self::DesktopCapture(cmd) if cmd.is_login() => None,
+            _ if self.is_desktop_capture_login() => None,
 
             _ => Some(LogConfig::stderr_only()),
+        }
+    }
+
+    /// Returns whether this is the `desktop-capture login` that a session's login runs.
+    const fn is_desktop_capture_login(&self) -> bool {
+        match self {
+            #[cfg(feature = "desktop-capture")]
+            Self::DesktopCapture(cmd) => cmd.is_login(),
+            _ => false,
         }
     }
 }
