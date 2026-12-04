@@ -86,7 +86,7 @@ toggles! {
         off: "Don't capture what your commands print",
     }
     /// Capturing what the desktop's windows show, through the daemon's desktop capture helper.
-    DesktopCapture("desktop-capture", "Capture") {
+    DesktopCapture("desktop-capture", "Capture"; hidden = !DESKTOP_CAPTURE) {
         on: "Capture what your desktop's windows show",
         off: "Don't capture your desktop",
     }
@@ -335,7 +335,8 @@ impl Flag for DesktopApps {
                     "Which applications desktop capture reads: all of them, or those that \
                      `desktop_capture.apps` lists",
                 )
-                .help_heading("Capture"),
+                .help_heading("Capture")
+                .hide(!DESKTOP_CAPTURE),
         )
     }
 

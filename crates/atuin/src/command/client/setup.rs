@@ -3120,6 +3120,15 @@ mod tests {
         assert!(help.contains("--no-up-arrow"), "{help}");
     }
 
+    /// Help lists desktop capture's flags only in a build that can capture the desktop.
+    #[rstest]
+    fn help_lists_desktop_capture_only_where_it_is_built(
+        #[values("--desktop-capture", "--no-desktop-capture", "--desktop-apps")] flag: &str,
+    ) {
+        let help = <Cmd as clap::CommandFactory>::command().render_long_help().to_string();
+        assert_eq!(help.contains(flag), DESKTOP_CAPTURE, "{help}");
+    }
+
     /// On platforms that tie capture permissions to console presence, setup turns desktop
     /// capture on only for the user at the screen, and leaves capture that is on already to the
     /// user wherever the user is.

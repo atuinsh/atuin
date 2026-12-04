@@ -184,12 +184,12 @@ impl<F> Visit<F> for Check<'_, F> {
 
 /// Declares choices that are on or off, each set by `--<flag>` and `--no-<flag>`, whichever comes
 /// last. Short help shows only `--<flag>`; full help, which `install.sh` reads, shows both. An
-/// `alias` is a hidden old name for `--<flag>`.
+/// `alias` is a hidden old name for `--<flag>`, and `hidden` hides both flags from help when true.
 macro_rules! toggles {
     ($(
         $(#[$attr:meta])*
         $name:ident(
-            $flag:literal $(, $heading:literal)? $(; hidden = $hidden:literal)?
+            $flag:literal $(, $heading:literal)? $(; hidden = $hidden:expr)?
             $(; alias = $alias:literal)?
         ) {
             on: $on:literal,
