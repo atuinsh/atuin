@@ -200,7 +200,7 @@ impl<'a> Rebuild<'a> {
             new_index.rebuild_frecency(state.frecency_multipliers);
         }
         let old = std::mem::replace(&mut state.index, new_index);
-        if matches!(state.fill, FillState::Waiting) {
+        if matches!(state.fill, FillState::Waiting | FillState::Incomplete) {
             state.fill = FillState::Filled;
         }
         let state = RwLockWriteGuard::downgrade(state);
