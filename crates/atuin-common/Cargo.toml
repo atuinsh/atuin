@@ -37,6 +37,10 @@ proto = ["dep:prost"]
 # Adds the prompt hook, which brings recent desktop activity into each prompt, to the plugins that
 # `atuin_common::harnesstools` installs into agents.
 prompt-hook = []
+# Enables `atuin_common::os::macos::responsibility`, with which a macOS program disclaims
+# responsibility for the permissions of the processes that it starts. It makes unsafe calls to
+# `posix_spawn` and `kqueue`.
+responsibility = ["os"]
 # Enables `atuin_common::rmp::frame`.
 rmp-frame = ["dep:rmp-serde"]
 # Enables `atuin_common::db::sqlite`.

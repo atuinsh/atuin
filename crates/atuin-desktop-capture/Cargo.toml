@@ -59,7 +59,7 @@ futures = { workspace = true, optional = true }
 zbus = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-atuin-common = { workspace = true, features = ["os"] }
+atuin-common = { workspace = true, features = ["os", "responsibility"] }
 block2 = { workspace = true, optional = true }
 core-foundation = { workspace = true, optional = true }
 dispatch2 = { workspace = true, optional = true }
