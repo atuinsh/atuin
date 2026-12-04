@@ -26,6 +26,7 @@ libc = { workspace = true }
 portable-pty = { workspace = true }
 rust-embed = { workspace = true }
 rustix = { workspace = true }
+sysinfo = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 

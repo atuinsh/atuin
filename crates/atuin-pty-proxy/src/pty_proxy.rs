@@ -123,6 +123,22 @@ fn detect_shell(cli_shell: Option<Shell>) -> Result<Shell, String> {
         .to_string())
 }
 
+/// Check whether the shell that ran this process has a reason to skip spawning a proxy.
+///
+/// `$ATUIN_SHELL` names the shell. Only fish needs this check, because the Bash and Zsh preamble
+/// checks the shell's arguments in shell script.
+#[must_use]
+pub fn current_shell_is_exempt() -> bool {
+    let Ok(name) = atuin_common::env::var("ATUIN_SHELL") else {
+        return false;
+    };
+
+    match shell_from_name(&name) {
+        Some(Shell::Fish) => crate::fish::parent_runs_code_from_args(),
+        Some(Shell::Bash | Shell::Zsh | Shell::Nu) | None => false,
+    }
+}
+
 fn shell_from_name(name: &str) -> Option<Shell> {
     let shell =
         name.trim().rsplit('/').next().unwrap_or(name).trim_start_matches('-').to_ascii_lowercase();
@@ -267,7 +283,7 @@ fi
 // `atuin pty-proxy` if stdin is not a terminal.
 const FISH_INIT: &str = r#"if status is-interactive; and test -t 1
     if set -q __atuin_pty_proxy_owns_tty
-    else if not set -l __atuin_pty_proxy_answer (atuin __internal pty-proxy-active 2>/dev/null)
+    else if not set -l __atuin_pty_proxy_answer (ATUIN_SHELL=fish atuin __internal pty-proxy-active 2>/dev/null)
         set -g __atuin_pty_proxy_owns_tty -1
     else if test "$__atuin_pty_proxy_answer" = 0; or test "$__atuin_pty_proxy_answer" = 1
         set -g __atuin_pty_proxy_owns_tty "$__atuin_pty_proxy_answer"
