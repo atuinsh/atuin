@@ -106,7 +106,7 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
         return Ok(());
     }
 
-    match HookEvent::from_json_str(&input, harness.name())? {
+    match HookEvent::from_json_str(&input, harness)? {
         Some(HookEvent::Start {
             command,
             intent,
@@ -136,7 +136,8 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
         }) => {
             let exit = exit
                 .or_else(|| {
-                    let transcript = transcript.filter(|_| harness.name() == "codex")?;
+                    let transcript =
+                        transcript.filter(|_| matches!(harness, AnyHarness::Codex(_)))?;
                     codex::session::command_exit_code(&transcript, &tool_use_id)
                 })
                 .unwrap_or(0);
