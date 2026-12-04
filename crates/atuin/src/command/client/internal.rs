@@ -18,8 +18,9 @@ pub enum Cmd {
     /// PTY proxy is in use.
     ///
     /// Prints `-1` if the answer can't be determined, or if there is some reason that a proxy
-    /// should not be spawned even if one isn't running (e.g., we're in a Linux virtual console,
-    /// where spawning a proxy would interfere with commands that need direct console access).
+    /// should not be spawned even if one isn't running. For example, in a Linux virtual console,
+    /// a proxy would interfere with commands that need direct console access. A proxy would also
+    /// drop the code that a parent `fish` received through `-c`, `-C`, or a script path.
     PtyProxyActive,
 
     /// Print the process ID, a NUL byte, and the path of the current running executable, without a
@@ -93,7 +94,9 @@ fn pty_proxy_answer() -> i8 {
 
     if atuin_pty_proxy::is_pty_proxy_child() {
         1
-    } else if TtyId::current().is_some_and(TtyId::is_virtual_console) {
+    } else if TtyId::current().is_some_and(TtyId::is_virtual_console)
+        || atuin_pty_proxy::current_shell_is_exempt()
+    {
         -1
     } else {
         0

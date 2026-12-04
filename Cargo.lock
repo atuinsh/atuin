@@ -791,6 +791,7 @@ dependencies = [
  "rstest",
  "rust-embed",
  "rustix",
+ "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
