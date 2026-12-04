@@ -48,8 +48,7 @@ static DEFINITIONS: LazyLock<[Tool; 3]> = LazyLock::new(build_definitions);
 
 /// Returns whether the desktop capture tools are listed: they are, once the daemon has made the
 /// store.
-#[must_use]
-pub fn is_listed(settings: &Settings) -> bool {
+fn is_listed(settings: &Settings) -> bool {
     atuin_daemon::store_exists(&settings.desktop_capture_dir())
 }
 
@@ -302,10 +301,21 @@ impl DesktopTools {
         })
     }
 
-    /// The definitions of the desktop capture tools, for `tools/list`.
+    /// The tools to list with `settings`: all of them once the daemon has made the store, and
+    /// none before.
     #[must_use]
-    pub fn definitions() -> &'static [Tool; 3] {
-        &DEFINITIONS
+    pub fn listed(settings: &Settings) -> &'static [Tool] {
+        if is_listed(settings) {
+            Self::definitions()
+        } else {
+            &[]
+        }
+    }
+
+    /// The definitions of the desktop capture tools.
+    #[must_use]
+    pub fn definitions() -> &'static [Tool] {
+        &*DEFINITIONS
     }
 }
 
