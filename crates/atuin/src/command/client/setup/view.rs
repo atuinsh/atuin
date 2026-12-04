@@ -97,10 +97,6 @@ async fn drive(
     screen: ChooseScreen,
     store: &SqliteStore,
 ) -> Result<Option<(Plan, Vec<(Step, Status)>)>> {
-    #[cfg_attr(
-        not(feature = "desktop-capture"),
-        expect(unused_mut, reason = "only the permission page changes the plan")
-    )]
     let Some(mut plan) = choose(terminal, found, plan, screen).await? else {
         return Ok(None);
     };
@@ -141,15 +137,7 @@ async fn drive(
     };
     drop(work);
 
-    let Some(Applied {
-        offer,
-        #[cfg_attr(
-            not(any(feature = "octavo", feature = "desktop-capture")),
-            expect(unused_variables, reason = "only Hub and desktop capture read fresh settings")
-        )]
-        settings,
-    }) = applied
-    else {
+    let Some(Applied { offer, settings }) = applied else {
         // ctrl-c: what was running stays as it was.
         return Ok(Some(outcome(&plan, running, &mut updates)));
     };
@@ -170,7 +158,6 @@ async fn drive(
                 let import = super::import(&take, &tx, plan.waits_for_imports(), plan.daemon.0);
                 let imported = drawn(terminal, &mut running, &mut updates, &mut tick, import);
                 if imported.await?.is_none() {
-                    #[cfg(feature = "desktop-capture")]
                     super::desktop::report_what_capture_waits_for(
                         &plan,
                         Scope::All,
@@ -193,7 +180,6 @@ async fn drive(
             }
             Some(None) => {}
             None => {
-                #[cfg(feature = "desktop-capture")]
                 super::desktop::report_what_capture_waits_for(&plan, Scope::All, &settings, &tx)
                     .await;
                 return Ok(Some(outcome(&plan, running, &mut updates)));
@@ -201,7 +187,6 @@ async fn drive(
         }
     }
 
-    #[cfg(feature = "desktop-capture")]
     super::desktop::finish(terminal, &mut plan, &settings, &tx).await?;
     Ok(Some(outcome(&plan, running, &mut updates)))
 }

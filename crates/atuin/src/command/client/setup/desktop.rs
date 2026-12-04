@@ -24,19 +24,24 @@ use super::super::config::{every_app_value, listed_apps_value, update_config_fil
 use super::super::desktop_capture::{
     Conflict, HelperAccess, StopState, start_through_daemon, stop_state,
 };
-#[cfg(feature = "ai")]
-use super::join_with_and;
 use super::plan::{DesktopApps, DesktopCapture, FoundDesktop, ListedApps, Plan};
+#[cfg(feature = "ai")]
+use super::{AgentsTouched, join_with_and};
 use super::{Found, Scope, Status, Step, Updates, send, send_also, summary};
 
 pub(super) fn is_away_from_screen() -> bool {
     platform::is_away_from_screen()
 }
 
+/// What the desktop capture settings of `settings` say, for the first screen.
+pub(super) fn found(settings: &Settings) -> FoundDesktop {
+    FoundDesktop::read(&settings.desktop_capture)
+}
+
 impl FoundDesktop {
     /// What `config` says, for the first screen. An empty list when capture is off reads as every
     /// application, which setup proposes.
-    pub(super) fn read(config: &desktop_capture::DesktopCapture) -> Self {
+    fn read(config: &desktop_capture::DesktopCapture) -> Self {
         let selection = config.selection();
         Self {
             capture: config.enabled,
@@ -129,7 +134,7 @@ impl DesktopChange {
 
 /// Whether a run of setup wrote the applications that desktop capture reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AppsWrite {
+enum AppsWrite {
     Written,
     Kept,
 }
@@ -175,10 +180,30 @@ pub(super) struct Phrases {
     pub(super) failed: Vec<String>,
 }
 
+/// Applies what `plan` does about desktop capture, as far as `scope` reaches, and returns that
+/// change. `changed` holds the config keys that this run wrote.
+pub(super) async fn apply(
+    plan: &Plan,
+    found: &Found,
+    scope: Scope<'_>,
+    changed: &[&str],
+    settings: &Settings,
+    tx: &Updates,
+) -> Option<DesktopChange> {
+    let change = DesktopChange::of(plan, found, scope)?;
+    let apps = if changed.contains(&desktop_capture::APPS_KEY) {
+        AppsWrite::Written
+    } else {
+        AppsWrite::Kept
+    };
+    capture_desktop(change, apps, settings, tx).await;
+    Some(change)
+}
+
 /// Applies `change` to desktop capture, including platform setup.
 ///
 /// A running daemon reads the config's change by itself.
-pub(super) async fn capture_desktop(
+async fn capture_desktop(
     change: DesktopChange,
     apps: AppsWrite,
     settings: &Settings,
@@ -284,10 +309,41 @@ pub(super) async fn sync_prompt_hooks(capture: CaptureOn, phrases: &mut Phrases)
     }
 }
 
+/// Brings the agents' prompt hooks in line with the capture setting, if this run needs to, given
+/// whether it touched the `agents` and the `desktop` change that it made.
+#[cfg(feature = "ai")]
+pub(super) async fn update_prompt_hooks(
+    agents: AgentsTouched,
+    desktop: Option<DesktopChange>,
+    settings: &Settings,
+    tx: &Updates,
+) {
+    let capture = CaptureOn::from(settings.desktop_capture.enabled);
+    if prompt_hooks_need_sync(capture, agents, desktop) {
+        report_prompt_hooks(capture, tx).await;
+    }
+}
+
+/// Whether a run brings the agents' prompt hooks in line with the capture setting.
+///
+/// A run that leaves capture off syncs only when it changed desktop capture, so that users who
+/// never used capture don't see errors from the agents' configs.
+#[cfg(feature = "ai")]
+const fn prompt_hooks_need_sync(
+    capture: CaptureOn,
+    agents: AgentsTouched,
+    desktop: Option<DesktopChange>,
+) -> bool {
+    match capture {
+        CaptureOn::On => matches!(agents, AgentsTouched::Touched) || desktop.is_some(),
+        CaptureOn::Off => desktop.is_some(),
+    }
+}
+
 /// Syncs every harness's prompt hook with `capture`, and adds what that did to the
 /// [`Step::DesktopCapture`] line of the summary.
 #[cfg(feature = "ai")]
-pub(super) async fn report_prompt_hooks(capture: CaptureOn, tx: &Updates) {
+async fn report_prompt_hooks(capture: CaptureOn, tx: &Updates) {
     let mut phrases = Phrases::default();
     sync_prompt_hooks(capture, &mut phrases).await;
     if let Some(status) = summary(phrases.done, phrases.failed) {
@@ -603,6 +659,8 @@ mod tests {
     use rstest::rstest;
     use tokio::sync::mpsc;
 
+    #[cfg(feature = "ai")]
+    use super::super::AgentsTouched;
     use super::super::form::Form as _;
     use super::super::plan::Confirm;
     use super::super::tests::{found, setup};
@@ -940,5 +998,24 @@ mod tests {
                         desktop capture is waiting for the Accessibility permission: run `atuin \
                         setup` to grant it";
         assert_eq!(steps, [(Step::DesktopCapture, Status::Failed(expected.into()))]);
+    }
+
+    /// A run that leaves capture off syncs the prompt hooks only when it changed desktop capture.
+    #[cfg(feature = "ai")]
+    #[rstest]
+    #[case::on_untouched(CaptureOn::On, AgentsTouched::Untouched, None, false)]
+    #[case::on_agents(CaptureOn::On, AgentsTouched::Touched, None, true)]
+    #[case::on_desktop(CaptureOn::On, AgentsTouched::Untouched, Some(DesktopChange::KeepOn), true)]
+    #[case::off_agents(CaptureOn::Off, AgentsTouched::Touched, None, false)]
+    #[case::off_untouched(CaptureOn::Off, AgentsTouched::Untouched, None, false)]
+    #[case::turned_off(CaptureOn::Off, AgentsTouched::Touched, Some(DesktopChange::TurnOff), true)]
+    #[case::kept_off(CaptureOn::Off, AgentsTouched::Untouched, Some(DesktopChange::KeepOff), true)]
+    fn prompt_hooks_sync_decision(
+        #[case] capture: CaptureOn,
+        #[case] agents: AgentsTouched,
+        #[case] desktop: Option<DesktopChange>,
+        #[case] want: bool,
+    ) {
+        assert_eq!(prompt_hooks_need_sync(capture, agents, desktop), want);
     }
 }

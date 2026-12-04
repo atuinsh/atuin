@@ -44,7 +44,7 @@ use toml_edit::Value;
 use tracing::instrument;
 
 mod agents;
-#[cfg(feature = "desktop-capture")]
+#[cfg_attr(not(feature = "desktop-capture"), path = "setup/desktop/unavailable.rs")]
 mod desktop;
 mod form;
 #[cfg(feature = "octavo")]
@@ -62,10 +62,6 @@ mod widgets;
 use agents::AnyHarness;
 #[cfg(feature = "ai")]
 use agents::Harness;
-#[cfg(feature = "desktop-capture")]
-use desktop::{AppsWrite, DesktopChange, capture_desktop};
-#[cfg(all(feature = "ai", feature = "desktop-capture"))]
-use desktop::{CaptureOn, report_prompt_hooks};
 use form::{Flag, Form as _};
 #[cfg(feature = "ai")]
 use plan::Mods;
@@ -73,8 +69,7 @@ use plan::Mods;
 use plan::{AgentHistory, Mcp};
 use plan::{
     AiResume, Asks, AtuinHub, Choices, Confirm, CtrlR, Daemon, DesktopApps, DesktopCapture,
-    FoundDesktop, ListedApps, OutputCapture, Plan, ShellHistory, SyncModeChoice, ThreadUploads,
-    Threads, UpArrow,
+    ListedApps, OutputCapture, Plan, ShellHistory, SyncModeChoice, ThreadUploads, Threads, UpArrow,
 };
 use shell_init::{
     RcDirs, Stripped, Unhooked, install_shell_init, remove_shell_init, shell_inits, shells_here,
@@ -127,17 +122,8 @@ impl Cmd {
             let scope = self.scope();
             let (tx, mut rx) = mpsc::unbounded_channel();
             let (_answer, answers) = mpsc::unbounded_channel();
-            let Applied {
-                offer,
-                #[cfg_attr(
-                    not(any(feature = "octavo", feature = "desktop-capture")),
-                    expect(
-                        unused_variables,
-                        reason = "only Hub and desktop capture read fresh settings"
-                    )
-                )]
-                settings,
-            } = Box::pin(apply(&plan, &found, scope, store, &tx, answers)).await?;
+            let Applied { offer, settings } =
+                Box::pin(apply(&plan, &found, scope, store, &tx, answers)).await?;
             if self.no_import {
                 skip_import(&offer, &tx);
             } else {
@@ -148,7 +134,6 @@ impl Cmd {
                 // Not watched: there's no screen to watch it on.
                 let _upload = turn_on_hub(&settings, store, &plan, backfill, &tx).await;
             }
-            #[cfg(feature = "desktop-capture")]
             desktop::report_what_capture_waits_for(&plan, scope, &settings, &tx).await;
             let mut steps = Vec::new();
             while let Ok(update) = rx.try_recv() {
@@ -278,7 +263,6 @@ enum Login {
 
 impl Login {
     fn current() -> Self {
-        #[cfg(feature = "desktop-capture")]
         if desktop::is_away_from_screen() {
             return Self::Elsewhere;
         }
@@ -435,10 +419,7 @@ impl Found {
         let dirs = RcDirs::here();
         let inits = shell_inits(&dirs).await;
         let keys_set_by_env = keys_set_by_env();
-        #[cfg(feature = "desktop-capture")]
-        let desktop = FoundDesktop::read(&settings.desktop_capture);
-        #[cfg(not(feature = "desktop-capture"))]
-        let desktop = FoundDesktop::default();
+        let desktop = desktop::found(settings);
         #[cfg(feature = "octavo")]
         let (upload_threads, hub) = hub::found().await;
         // As a build with Atuin Hub would read an unset config.
@@ -776,10 +757,6 @@ async fn apply_hooks(
     plan: &Plan,
     found: &Found,
     scope: Scope<'_>,
-    #[cfg_attr(
-        not(feature = "desktop-capture"),
-        expect(unused_variables, reason = "only desktop capture checks which keys changed")
-    )]
     changed: &[&str],
     notes: ShellNotes,
     settings: &Settings,
@@ -800,31 +777,15 @@ async fn apply_hooks(
     } else if let Some(status) = summary(notes.done, notes.failed) {
         send(tx, Step::Shells, status);
     }
-    #[cfg(all(feature = "ai", feature = "desktop-capture"))]
+    #[cfg(feature = "ai")]
     let agents = connect(plan, found, scope, tx).await;
-    #[cfg(all(feature = "ai", not(feature = "desktop-capture")))]
-    let _ = connect(plan, found, scope, tx).await;
     if scope.covers::<OutputCapture>() && found.output_changes(plan.output.0) {
         capture_output(plan.output.0, settings, tx).await;
     }
-    #[cfg(feature = "desktop-capture")]
-    let desktop = DesktopChange::of(plan, found, scope);
-    #[cfg(feature = "desktop-capture")]
-    if let Some(change) = desktop {
-        let apps = if changed.contains(&atuin_client::settings::desktop_capture::APPS_KEY) {
-            AppsWrite::Written
-        } else {
-            AppsWrite::Kept
-        };
-        capture_desktop(change, apps, settings, tx).await;
-    }
-    #[cfg(all(feature = "ai", feature = "desktop-capture"))]
-    {
-        let capture = CaptureOn::from(settings.desktop_capture.enabled);
-        if prompt_hooks_need_sync(capture, agents, desktop) {
-            report_prompt_hooks(capture, tx).await;
-        }
-    }
+    #[cfg_attr(not(feature = "ai"), expect(unused_variables, reason = "only agents read it"))]
+    let desktop = desktop::apply(plan, found, scope, changed, settings, tx).await;
+    #[cfg(feature = "ai")]
+    desktop::update_prompt_hooks(agents, desktop, settings, tx).await;
     if stops_daemon(plan, found, scope) {
         stop_daemon(settings, tx).await;
     }
@@ -1216,7 +1177,6 @@ fn config_changes(
         }
     }
 
-    #[cfg(feature = "desktop-capture")]
     desktop::push_config_changes(plan, found, scope, settings, &mut changes);
 
     if scope.covers::<Threads>() && plan.threads.0 != settings.threads.enabled {
@@ -1317,22 +1277,6 @@ async fn connect(plan: &Plan, found: &Found, scope: Scope<'_>, tx: &Updates) -> 
         connect_agents(&mcp, tx).await;
     }
     touched
-}
-
-/// Whether a run brings the agents' prompt hooks in line with the capture setting.
-///
-/// A run that leaves capture off syncs only when it changed desktop capture, so that users who
-/// never used capture don't see errors from the agents' configs.
-#[cfg(all(feature = "ai", feature = "desktop-capture"))]
-const fn prompt_hooks_need_sync(
-    capture: CaptureOn,
-    agents: AgentsTouched,
-    desktop: Option<DesktopChange>,
-) -> bool {
-    match capture {
-        CaptureOn::On => matches!(agents, AgentsTouched::Touched) || desktop.is_some(),
-        CaptureOn::Off => desktop.is_some(),
-    }
 }
 
 /// Whether a run reached the agents' hooks or their MCP server.
@@ -2506,25 +2450,6 @@ mod tests {
 
     use super::*;
 
-    /// A run that leaves capture off syncs the prompt hooks only when it changed desktop capture.
-    #[cfg(all(feature = "ai", feature = "desktop-capture"))]
-    #[rstest]
-    #[case::on_untouched(CaptureOn::On, AgentsTouched::Untouched, None, false)]
-    #[case::on_agents(CaptureOn::On, AgentsTouched::Touched, None, true)]
-    #[case::on_desktop(CaptureOn::On, AgentsTouched::Untouched, Some(DesktopChange::KeepOn), true)]
-    #[case::off_agents(CaptureOn::Off, AgentsTouched::Touched, None, false)]
-    #[case::off_untouched(CaptureOn::Off, AgentsTouched::Untouched, None, false)]
-    #[case::turned_off(CaptureOn::Off, AgentsTouched::Touched, Some(DesktopChange::TurnOff), true)]
-    #[case::kept_off(CaptureOn::Off, AgentsTouched::Untouched, Some(DesktopChange::KeepOff), true)]
-    fn prompt_hooks_sync_decision(
-        #[case] capture: CaptureOn,
-        #[case] agents: AgentsTouched,
-        #[case] desktop: Option<DesktopChange>,
-        #[case] want: bool,
-    ) {
-        assert_eq!(prompt_hooks_need_sync(capture, agents, desktop), want);
-    }
-
     const DAY: Duration = Duration::from_hours(24);
     const JUST_INSIDE: Duration = STILL_USED.saturating_sub(Duration::from_secs(1));
 
@@ -3348,7 +3273,7 @@ mod tests {
         found.desktop_capture = true;
         settings.desktop_capture.enabled = true;
         settings.desktop_capture.apps = apps;
-        found.desktop_apps = FoundDesktop::read(&settings.desktop_capture).apps;
+        found.desktop_apps = desktop::found(settings).apps;
     }
 
     #[rstest]
@@ -3623,26 +3548,26 @@ mod tests {
     /// capture is already off.
     #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
     #[rstest]
-    #[case::turn_on(&["--only", "--desktop-capture"], false, Some(DesktopChange::TurnOn))]
-    #[case::keep_on(&["--only", "--desktop-capture"], true, Some(DesktopChange::KeepOn))]
-    #[case::keep_on_in_a_full_setup(&[], true, Some(DesktopChange::KeepOn))]
-    #[case::turn_off(&["--only", "--no-desktop-capture"], true, Some(DesktopChange::TurnOff))]
+    #[case::turn_on(&["--only", "--desktop-capture"], false, Some(desktop::DesktopChange::TurnOn))]
+    #[case::keep_on(&["--only", "--desktop-capture"], true, Some(desktop::DesktopChange::KeepOn))]
+    #[case::keep_on_in_a_full_setup(&[], true, Some(desktop::DesktopChange::KeepOn))]
+    #[case::turn_off(&["--only", "--no-desktop-capture"], true, Some(desktop::DesktopChange::TurnOff))]
     #[case::left_on_by_daemon_flags(&["--only", "--no-daemon"], true, None)]
-    #[case::keep_off(&["--only", "--no-desktop-capture"], false, Some(DesktopChange::KeepOff))]
-    #[case::keep_off_in_a_full_setup(&["--no-desktop-capture"], false, Some(DesktopChange::KeepOff))]
+    #[case::keep_off(&["--only", "--no-desktop-capture"], false, Some(desktop::DesktopChange::KeepOff))]
+    #[case::keep_off_in_a_full_setup(&["--no-desktop-capture"], false, Some(desktop::DesktopChange::KeepOff))]
     #[case::left_off_in_a_full_setup(&[], false, None)]
     #[case::elsewhere(&["--only", "--no-up-arrow"], true, None)]
     fn desktop_capture_changes(
         mut found: Found,
         #[case] args: &[&str],
         #[case] on: bool,
-        #[case] expected: Option<DesktopChange>,
+        #[case] expected: Option<desktop::DesktopChange>,
     ) {
         found.daemon = true;
         found.desktop_capture = on;
         let cmd = setup(args);
         let plan = cmd.plan_at_screen(&found, Confirm::Yes).unwrap().effective();
-        assert_eq!(DesktopChange::of(&plan, &found, cmd.scope()), expected);
+        assert_eq!(desktop::DesktopChange::of(&plan, &found, cmd.scope()), expected);
     }
 
     #[cfg(feature = "desktop-capture")]
