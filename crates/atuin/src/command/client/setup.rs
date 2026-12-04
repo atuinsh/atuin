@@ -14,8 +14,7 @@ use std::time::{Duration, SystemTime};
 use atuin_client::database::Sqlite;
 use atuin_client::meta::SyncChoice;
 use atuin_client::record::sqlite_store::SqliteStore;
-use atuin_client::settings::desktop_capture::{APPS_KEY, ENABLED_KEY};
-use atuin_client::settings::{Apps, RequestedSearchMode, Settings, SyncMode};
+use atuin_client::settings::{RequestedSearchMode, Settings, SyncMode};
 use atuin_common::encryption::paseto_v4;
 use atuin_common::env::var_nonempty;
 use atuin_common::executable::is_executable_with_path_search;
@@ -74,14 +73,15 @@ use plan::Mods;
 use plan::{AgentHistory, Mcp};
 use plan::{
     AiResume, Asks, AtuinHub, Choices, Confirm, CtrlR, Daemon, DesktopApps, DesktopCapture,
-    ListedApps, OutputCapture, Plan, ShellHistory, SyncModeChoice, ThreadUploads, Threads, UpArrow,
+    FoundDesktop, ListedApps, OutputCapture, Plan, ShellHistory, SyncModeChoice, ThreadUploads,
+    Threads, UpArrow,
 };
 use shell_init::{
     RcDirs, Stripped, Unhooked, install_shell_init, remove_shell_init, shell_inits, shells_here,
     strip_init_flags,
 };
 
-use super::config::{every_app_value, listed_apps_value, update_config_file};
+use super::config::update_config_file;
 use super::init::{Key, KeyContext, KeySet, Keybindings, Shell, keys_set_by_env};
 
 /// Each flag sets a choice on the first screen, which starts from what's found here.
@@ -435,6 +435,10 @@ impl Found {
         let dirs = RcDirs::here();
         let inits = shell_inits(&dirs).await;
         let keys_set_by_env = keys_set_by_env();
+        #[cfg(feature = "desktop-capture")]
+        let desktop = FoundDesktop::read(&settings.desktop_capture);
+        #[cfg(not(feature = "desktop-capture"))]
+        let desktop = FoundDesktop::default();
         #[cfg(feature = "octavo")]
         let (upload_threads, hub) = hub::found().await;
         // As a build with Atuin Hub would read an unset config.
@@ -460,9 +464,9 @@ impl Found {
             keys_set_by_env,
             threads: settings.threads.enabled,
             output: settings.output.limits().is_some() && settings.pty_proxy.enabled,
-            desktop_capture: settings.desktop_capture.enabled,
-            desktop_apps: DesktopApps::found(&settings.desktop_capture),
-            desktop_listed_apps: ListedApps::found(&settings.desktop_capture),
+            desktop_capture: desktop.capture,
+            desktop_apps: desktop.apps,
+            desktop_listed_apps: desktop.listed,
             saves_output: settings.output.limits().is_some(),
             daemon: settings.daemon.enabled,
             daemon_running: daemon_running(settings),
@@ -807,7 +811,7 @@ async fn apply_hooks(
     let desktop = DesktopChange::of(plan, found, scope);
     #[cfg(feature = "desktop-capture")]
     if let Some(change) = desktop {
-        let apps = if changed.contains(&APPS_KEY) {
+        let apps = if changed.contains(&atuin_client::settings::desktop_capture::APPS_KEY) {
             AppsWrite::Written
         } else {
             AppsWrite::Kept
@@ -1212,20 +1216,8 @@ fn config_changes(
         }
     }
 
-    if scope.covers::<DesktopCapture>()
-        && plan.desktop_capture.0 != settings.desktop_capture.enabled
-    {
-        changes.push((ENABLED_KEY, Value::from(plan.desktop_capture.0)));
-    }
-    // A hand-written list stays as it is when the choice stays on the listed applications.
-    if sets_desktop_apps(plan, found, scope) {
-        let all = settings.desktop_capture.apps == Apps::All;
-        match plan.desktop_apps {
-            DesktopApps::All if !all => changes.push((APPS_KEY, every_app_value())),
-            DesktopApps::Listed if all => changes.push((APPS_KEY, listed_apps_value([]))),
-            DesktopApps::All | DesktopApps::Listed => {}
-        }
-    }
+    #[cfg(feature = "desktop-capture")]
+    desktop::push_config_changes(plan, found, scope, settings, &mut changes);
 
     if scope.covers::<Threads>() && plan.threads.0 != settings.threads.enabled {
         changes.push(("threads.enabled", Value::from(plan.threads.0)));
@@ -1253,15 +1245,6 @@ fn config_changes(
         changes.push(("sync.mode", Value::from(plan.sync_mode.0.as_str())));
     }
     changes
-}
-
-/// Whether setup writes the applications that desktop capture reads, as far as `scope` reaches.
-///
-/// Setup writes them when capture ends up on and either `scope` names them or `scope` turns
-/// capture on. Capture that turns on without the applications captures nothing.
-fn sets_desktop_apps(plan: &Plan, found: &Found, scope: Scope<'_>) -> bool {
-    let turns_on = scope.covers::<DesktopCapture>() && !found.desktop_capture;
-    plan.desktop_capture.0 && (scope.covers::<DesktopApps>() || turns_on)
 }
 
 /// Put `atuin init` into the rc files of the shells `changes` adds, and take it out of those it
@@ -3352,11 +3335,11 @@ mod tests {
 
     /// Turns desktop capture on, here and in its config, capturing `apps`.
     #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
-    fn desktop_on(found: &mut Found, settings: &mut Settings, apps: Apps) {
+    fn desktop_on(found: &mut Found, settings: &mut Settings, apps: atuin_client::settings::Apps) {
         found.desktop_capture = true;
         settings.desktop_capture.enabled = true;
         settings.desktop_capture.apps = apps;
-        found.desktop_apps = DesktopApps::found(&settings.desktop_capture);
+        found.desktop_apps = FoundDesktop::read(&settings.desktop_capture).apps;
     }
 
     #[rstest]
@@ -3395,7 +3378,7 @@ mod tests {
         &["--only", "--desktop-capture", "--desktop-apps", "listed"],
         |found: &mut Found, settings: &mut Settings| {
             daemon_on(found, settings);
-            desktop_on(found, settings, Apps::Listed(vec!["firefox".to_owned()]));
+            desktop_on(found, settings, atuin_client::settings::Apps::Listed(vec!["firefox".to_owned()]));
         },
         &[],
     ))]
@@ -3403,7 +3386,7 @@ mod tests {
         &["--only", "--desktop-apps", "listed"],
         |found: &mut Found, settings: &mut Settings| {
             daemon_on(found, settings);
-            desktop_on(found, settings, Apps::All);
+            desktop_on(found, settings, atuin_client::settings::Apps::All);
         },
         &[("desktop_capture.apps", "[]")],
     ))]
@@ -3411,7 +3394,7 @@ mod tests {
         &["--only", "--no-desktop-capture", "--desktop-apps", "listed"],
         |found: &mut Found, settings: &mut Settings| {
             daemon_on(found, settings);
-            desktop_on(found, settings, Apps::All);
+            desktop_on(found, settings, atuin_client::settings::Apps::All);
         },
         &[("desktop_capture.enabled", "false")],
     ))]
@@ -3624,26 +3607,6 @@ mod tests {
         let args = ["--only", "--desktop-apps", "listed", "--desktop-capture"];
         let plan = setup(&args).plan_at_screen(&found, Confirm::Yes).unwrap();
         assert_eq!(plan.desktop_apps, DesktopApps::Listed);
-    }
-
-    /// The first screen proposes every application, unless capture is on with a list, or on
-    /// with an empty list, which the user may be about to fill.
-    #[rstest]
-    #[case::all(false, Apps::All, DesktopApps::All)]
-    #[case::listed(false, Apps::Listed(vec!["firefox".to_owned()]), DesktopApps::Listed)]
-    #[case::empty_when_on(true, Apps::Listed(Vec::new()), DesktopApps::Listed)]
-    #[case::empty_when_off(false, Apps::Listed(Vec::new()), DesktopApps::All)]
-    fn found_desktop_apps(
-        #[case] enabled: bool,
-        #[case] apps: Apps,
-        #[case] expected: DesktopApps,
-    ) {
-        let config = atuin_client::settings::DesktopCapture {
-            enabled,
-            apps,
-            ..Default::default()
-        };
-        assert_eq!(DesktopApps::found(&config), expected);
     }
 
     /// Setup turns desktop capture on and off as the flags say, brings the login files up to

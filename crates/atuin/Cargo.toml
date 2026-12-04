@@ -84,6 +84,7 @@ pty-proxy = ["dep:atuin-pty-proxy"]
 # Atuin's agent plugins, and the `atuin_desktop_*` MCP tools.
 desktop-capture = [
     "daemon",
+    "atuin-client?/desktop-capture",
     "atuin-common/prompt-hook",
     "atuin-common/rmp-frame",
     "dep:atuin-desktop-capture",

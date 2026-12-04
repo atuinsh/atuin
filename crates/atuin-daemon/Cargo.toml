@@ -15,7 +15,7 @@ version.workspace = true
 ai = ["atuin-client/ai", "atuin-common/ai"]
 octavo = ["ai", "dep:atuin-octavo", "atuin-client/octavo"]
 # Runs the desktop capture helper, stores what it reads, and serves the store over gRPC.
-desktop-capture = ["atuin-common/rmp-frame", "dep:atuin-desktop-capture", "dep:blake3", "dep:rand", "dep:rmp-serde", "dep:zstd"]
+desktop-capture = ["atuin-client/desktop-capture", "atuin-common/rmp-frame", "dep:atuin-desktop-capture", "dep:blake3", "dep:rand", "dep:rmp-serde", "dep:zstd"]
 
 [dependencies]
 async-stream = { workspace = true }

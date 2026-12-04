@@ -20,17 +20,72 @@ use toml_edit::Value;
 
 use self::permission::PermissionOutcome;
 use self::start::StartOutcome;
-use super::super::config::update_config_file;
+use super::super::config::{every_app_value, listed_apps_value, update_config_file};
 use super::super::desktop_capture::{
     Conflict, HelperAccess, StopState, start_through_daemon, stop_state,
 };
 #[cfg(feature = "ai")]
 use super::join_with_and;
-use super::plan::{DesktopCapture, Plan};
+use super::plan::{DesktopApps, DesktopCapture, FoundDesktop, ListedApps, Plan};
 use super::{Found, Scope, Status, Step, Updates, send, send_also, summary};
 
 pub(super) fn is_away_from_screen() -> bool {
     platform::is_away_from_screen()
+}
+
+impl FoundDesktop {
+    /// What `config` says, for the first screen. An empty list when capture is off reads as every
+    /// application, which setup proposes.
+    pub(super) fn read(config: &desktop_capture::DesktopCapture) -> Self {
+        let selection = config.selection();
+        Self {
+            capture: config.enabled,
+            apps: match selection {
+                AppSelection::Only(_) => DesktopApps::Listed,
+                AppSelection::None if config.enabled => DesktopApps::Listed,
+                AppSelection::All | AppSelection::None => DesktopApps::All,
+            },
+            listed: match selection {
+                AppSelection::Only(_) => ListedApps::Populated,
+                AppSelection::All | AppSelection::None => ListedApps::Empty,
+            },
+        }
+    }
+}
+
+/// Pushes to `changes` what `plan` changes in the desktop capture settings of `settings`, as far as
+/// `scope` covers.
+pub(super) fn push_config_changes(
+    plan: &Plan,
+    found: &Found,
+    scope: Scope<'_>,
+    settings: &Settings,
+    changes: &mut Vec<(&'static str, Value)>,
+) {
+    if scope.covers::<DesktopCapture>()
+        && plan.desktop_capture.0 != settings.desktop_capture.enabled
+    {
+        changes.push((desktop_capture::ENABLED_KEY, Value::from(plan.desktop_capture.0)));
+    }
+    // A hand-written list stays as it is when the choice stays on the listed applications.
+    if sets_desktop_apps(plan, found, scope) {
+        let all = settings.desktop_capture.apps == desktop_capture::Apps::All;
+        let apps = match plan.desktop_apps {
+            DesktopApps::All if !all => every_app_value(),
+            DesktopApps::Listed if all => listed_apps_value([]),
+            DesktopApps::All | DesktopApps::Listed => return,
+        };
+        changes.push((desktop_capture::APPS_KEY, apps));
+    }
+}
+
+/// Whether setup writes the applications that desktop capture reads, as far as `scope` reaches.
+///
+/// Setup writes them when capture ends up on and either `scope` names them or `scope` turns
+/// capture on. Capture that turns on without the applications captures nothing.
+fn sets_desktop_apps(plan: &Plan, found: &Found, scope: Scope<'_>) -> bool {
+    let turns_on = scope.covers::<DesktopCapture>() && !found.desktop_capture;
+    plan.desktop_capture.0 && (scope.covers::<DesktopApps>() || turns_on)
 }
 
 /// What setup does about desktop capture.
@@ -553,6 +608,30 @@ mod tests {
     use super::super::tests::{found, setup};
     use super::super::{Update, view};
     use super::*;
+
+    /// The first screen proposes every application, unless capture is on with a list, or on
+    /// with an empty list, which the user may be about to fill.
+    #[rstest]
+    #[case::all(false, desktop_capture::Apps::All, DesktopApps::All)]
+    #[case::listed(
+        false,
+        desktop_capture::Apps::Listed(vec!["firefox".to_owned()]),
+        DesktopApps::Listed
+    )]
+    #[case::empty_when_on(true, desktop_capture::Apps::Listed(Vec::new()), DesktopApps::Listed)]
+    #[case::empty_when_off(false, desktop_capture::Apps::Listed(Vec::new()), DesktopApps::All)]
+    fn found_desktop_apps(
+        #[case] enabled: bool,
+        #[case] apps: desktop_capture::Apps,
+        #[case] expected: DesktopApps,
+    ) {
+        let config = desktop_capture::DesktopCapture {
+            enabled,
+            apps,
+            ..Default::default()
+        };
+        assert_eq!(FoundDesktop::read(&config).apps, expected);
+    }
 
     /// Capture that doesn't select any application doesn't start, and capture that a stop keeps off
     /// doesn't start either, so setup doesn't start a helper. A daemon that doesn't answer will

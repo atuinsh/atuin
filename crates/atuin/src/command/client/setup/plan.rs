@@ -2,7 +2,7 @@
 //! each other.
 
 use atuin_client::meta::SyncChoice;
-use atuin_client::settings::{AppSelection, SyncMode};
+use atuin_client::settings::SyncMode;
 use clap::{Arg, ArgAction, ArgMatches, Command, FromArgMatches};
 
 use super::super::init::Shell;
@@ -265,19 +265,14 @@ impl Flag for UploadThreads {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ListedApps {
     /// The config already lists at least one application.
+    #[cfg_attr(
+        not(feature = "desktop-capture"),
+        expect(dead_code, reason = "only desktop capture reads the config's list")
+    )]
     Populated,
     /// The config does not list specific applications.
     #[default]
     Empty,
-}
-
-impl ListedApps {
-    pub(super) fn found(config: &atuin_client::settings::DesktopCapture) -> Self {
-        match config.selection() {
-            AppSelection::Only(_) => Self::Populated,
-            AppSelection::All | AppSelection::None => Self::Empty,
-        }
-    }
 }
 
 /// Which applications desktop capture reads.
@@ -298,14 +293,25 @@ impl DesktopApps {
             Self::Listed => "listed",
         }
     }
+}
 
-    /// The choice that `config` makes, for the first screen. An empty list when capture is off
-    /// reads as every application, which setup proposes.
-    pub(super) fn found(config: &atuin_client::settings::DesktopCapture) -> Self {
-        match config.selection() {
-            AppSelection::Only(_) => Self::Listed,
-            AppSelection::None if config.enabled => Self::Listed,
-            AppSelection::All | AppSelection::None => Self::All,
+/// What the config says about desktop capture, as setup found it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FoundDesktop {
+    /// Whether capture is on.
+    pub(super) capture: bool,
+    /// Which applications the first screen offers.
+    pub(super) apps: DesktopApps,
+    pub(super) listed: ListedApps,
+}
+
+impl Default for FoundDesktop {
+    /// Capture is off and doesn't list any application, as in a config without its section.
+    fn default() -> Self {
+        Self {
+            capture: false,
+            apps: DesktopApps::All,
+            listed: ListedApps::Empty,
         }
     }
 }
