@@ -3054,58 +3054,6 @@ mod tests {
         assert_eq!(help.contains(flag), DESKTOP_CAPTURE, "{help}");
     }
 
-    /// On platforms that tie capture permissions to console presence, setup turns desktop
-    /// capture on only for the user at the screen, and leaves capture that is on already to the
-    /// user wherever the user is.
-    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
-    #[rstest]
-    #[case::away_turning_on(
-        false,
-        Login::Elsewhere,
-        Err(
-            "`--desktop-capture` needs you to run setup at this computer's screen: log in there, \
-             then run `atuin setup` in a terminal there"
-        )
-    )]
-    #[case::at_screen_turning_on(false, Login::AtScreen, Ok(true))]
-    #[case::away_keeping_on(true, Login::Elsewhere, Ok(true))]
-    fn desktop_capture_turns_on_only_at_the_screen(
-        #[case] on_already: bool,
-        #[case] login: Login,
-        #[case] expected: Result<bool, &str>,
-        found: Found,
-    ) {
-        let found = Found {
-            daemon: true,
-            desktop_capture: on_already,
-            ..found
-        };
-
-        let plan = setup(&["--only", "--desktop-capture"]).plan_for(&found, Confirm::Yes, login);
-
-        let on = plan.map(|plan| plan.effective().desktop_capture.0);
-        assert_eq!(on.map_err(|error| error.to_string()), expected.map_err(str::to_owned));
-    }
-
-    /// Away from the screen, the first screen shows capture as needing setup at the screen, and
-    /// the proposal leaves capture off.
-    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
-    #[rstest]
-    fn away_from_the_screen_capture_stays_off(found: Found) {
-        let found = Found {
-            daemon: true,
-            ..found
-        };
-
-        let plan = setup(&["--desktop-capture"]).plan_for(&found, Confirm::Ask, Login::Elsewhere);
-
-        assert!(plan.is_err());
-        let plan = setup(&[]).plan_for(&found, Confirm::Ask, Login::Elsewhere).unwrap();
-        let needs = plan.ask::<DesktopCapture>().and_then(Result::err).map(|needs| needs.what);
-        assert_eq!(needs, Some("you to run setup at this computer's screen"));
-        assert!(!plan.effective().desktop_capture.0);
-    }
-
     #[rstest]
     #[case::ctrl_r(&["--no-shell-history", "--ctrl-r"], "`--ctrl-r` needs shell history: `--shell-history`")]
     #[case::up_arrow(&["--no-shell-history", "--up-arrow"], "`--up-arrow` needs shell history: `--shell-history`")]
@@ -3531,43 +3479,6 @@ mod tests {
         let cmd = setup(args);
         let plan = cmd.plan_at_screen(&found, Confirm::Yes).unwrap().effective();
         assert_eq!(wakes_daemon(&plan, &found, cmd.scope()), expected);
-    }
-
-    /// `--desktop-apps` sets which applications capture reads, beside `--desktop-capture`.
-    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
-    #[rstest]
-    fn desktop_apps_flag_sets_the_applications(mut found: Found) {
-        found.daemon = true;
-        let args = ["--only", "--desktop-apps", "listed", "--desktop-capture"];
-        let plan = setup(&args).plan_at_screen(&found, Confirm::Yes).unwrap();
-        assert_eq!(plan.desktop_apps, DesktopApps::Listed);
-    }
-
-    /// Setup turns desktop capture on and off as the flags say, brings the login files up to
-    /// date when capture stays on, and removes them for `--no-desktop-capture` even when
-    /// capture is already off.
-    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
-    #[rstest]
-    #[case::turn_on(&["--only", "--desktop-capture"], false, Some(desktop::DesktopChange::TurnOn))]
-    #[case::keep_on(&["--only", "--desktop-capture"], true, Some(desktop::DesktopChange::KeepOn))]
-    #[case::keep_on_in_a_full_setup(&[], true, Some(desktop::DesktopChange::KeepOn))]
-    #[case::turn_off(&["--only", "--no-desktop-capture"], true, Some(desktop::DesktopChange::TurnOff))]
-    #[case::left_on_by_daemon_flags(&["--only", "--no-daemon"], true, None)]
-    #[case::keep_off(&["--only", "--no-desktop-capture"], false, Some(desktop::DesktopChange::KeepOff))]
-    #[case::keep_off_in_a_full_setup(&["--no-desktop-capture"], false, Some(desktop::DesktopChange::KeepOff))]
-    #[case::left_off_in_a_full_setup(&[], false, None)]
-    #[case::elsewhere(&["--only", "--no-up-arrow"], true, None)]
-    fn desktop_capture_changes(
-        mut found: Found,
-        #[case] args: &[&str],
-        #[case] on: bool,
-        #[case] expected: Option<desktop::DesktopChange>,
-    ) {
-        found.daemon = true;
-        found.desktop_capture = on;
-        let cmd = setup(args);
-        let plan = cmd.plan_at_screen(&found, Confirm::Yes).unwrap().effective();
-        assert_eq!(desktop::DesktopChange::of(&plan, &found, cmd.scope()), expected);
     }
 
     #[cfg(feature = "desktop-capture")]
