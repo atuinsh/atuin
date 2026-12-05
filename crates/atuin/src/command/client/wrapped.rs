@@ -283,7 +283,7 @@ fn print_fun_facts(wrapped_stats: &WrappedStats, stats: &Stats, year: i32) {
     println!();
 }
 
-#[instrument(level = "trace", skip_all, err)]
+#[instrument(level = "trace", skip_all, err(level = "debug"))]
 pub async fn run(
     year: Option<i32>,
     db: &Sqlite,

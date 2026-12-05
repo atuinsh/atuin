@@ -49,7 +49,7 @@ pub struct Cmd {
 }
 
 impl Cmd {
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(&self, db: &Sqlite, settings: &Settings, theme: &Theme) -> Result<()> {
         let context = current_context(settings).await?;
         let words = if self.period.is_empty() {

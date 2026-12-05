@@ -574,7 +574,7 @@ async fn handle_daemon_end(
     Ok(())
 }
 
-#[instrument(level = "trace", skip_all, err)]
+#[instrument(level = "trace", skip_all, err(level = "debug"))]
 pub(super) async fn start_history_entry(
     settings: &Settings,
     command: &str,
@@ -972,7 +972,7 @@ fn push_pretty_field(out: &mut String, label: &str, value: &str) {
 
 impl Cmd {
     #[cfg(feature = "daemon")]
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     async fn handle_tail(settings: &Settings) -> Result<()> {
         let tty = std::io::stdout().is_terminal();
         let mut client = daemon::ready_client(settings).await?;
@@ -1002,7 +1002,7 @@ impl Cmd {
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::fn_params_excessive_bools)]
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     async fn handle_list(
         db: &Sqlite,
         settings: &Settings,
@@ -1040,7 +1040,7 @@ impl Cmd {
         Ok(())
     }
 
-    #[instrument(level = "trace", skip_all, fields(dry_run), err)]
+    #[instrument(level = "trace", skip_all, fields(dry_run), err(level = "debug"))]
     async fn handle_prune(
         db: &Sqlite,
         settings: &Settings,
@@ -1087,7 +1087,7 @@ impl Cmd {
         Ok(())
     }
 
-    #[instrument(level = "trace", skip_all, fields(dry_run, dupkeep), err)]
+    #[instrument(level = "trace", skip_all, fields(dry_run, dupkeep), err(level = "debug"))]
     async fn handle_dedup(
         db: &Sqlite,
         settings: &Settings,
@@ -1134,7 +1134,7 @@ impl Cmd {
     }
 
     #[allow(clippy::too_many_lines)]
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(self, settings: &Arc<Settings>) -> Result<()> {
         match self {
             Self::Start {

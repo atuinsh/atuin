@@ -292,10 +292,15 @@ impl PtyShell {
         String::from_utf8(text).unwrap()
     }
 
-    /// Wait until the program in the PTY exits.
+    /// Wait until the program in the PTY exits, and return how it exited.
     #[allow(dead_code, reason = "not every test binary waits for its program to exit")]
-    pub fn wait_for_exit(&mut self) {
-        wait_until("the program in the PTY to exit", || self.child.try_wait().unwrap().is_some());
+    pub fn wait_for_exit(&mut self) -> portable_pty::ExitStatus {
+        let mut status = None;
+        wait_until("the program in the PTY to exit", || {
+            status = self.child.try_wait().unwrap();
+            status.is_some()
+        });
+        status.unwrap()
     }
 
     /// Match a whole trimmed line to distinguish output from echoed input.

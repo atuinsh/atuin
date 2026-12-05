@@ -20,7 +20,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(self, settings: &Settings, store: SqliteStore) -> Result<()> {
         match self {
             Self::Alias(cmd) => cmd.run(settings, store).await,
