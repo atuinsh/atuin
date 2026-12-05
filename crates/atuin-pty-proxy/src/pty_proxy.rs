@@ -26,6 +26,9 @@ pub struct PtyProxy {
 pub enum Cmd {
     /// Print shell code to initialize atuin pty-proxy on shell startup
     Init(Init),
+    /// Read this terminal's output from Rex. `atuin pty-proxy` runs this in a Rex terminal.
+    #[command(hide = true)]
+    RexReader,
 }
 
 #[derive(Args, Debug)]
@@ -84,6 +87,11 @@ impl PtyProxy {
                     std::process::exit(1);
                 }
             }
+            Some(Cmd::RexReader) => crate::rex::read(RuntimeOptions::new(
+                self.debug_markers,
+                self.shell,
+                Box::new(command_capture),
+            )),
             None => runtime::main(RuntimeOptions::new(
                 self.debug_markers,
                 self.shell,

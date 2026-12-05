@@ -108,11 +108,14 @@ pub fn is_alive(pid: Pid) -> bool {
     !matches!(process::test_kill_process(pid), Err(Errno::SRCH))
 }
 
-/// Check whether the process with the [`u32`] PID `pid` is alive.
+/// Convenience function for [converting] a [`u32`] PID into a [`Pid`] and checking if it's [alive].
 ///
-/// A PID that doesn't fit in a [`Pid`] is never alive.
+/// If the [`u32`] doesn't fit in a [`Pid`], this function returns false.
+///
+/// [converting]: pid_from_u32
+/// [alive]: is_alive
 #[must_use]
-pub fn is_u32_alive(pid: u32) -> bool {
+pub fn is_alive_u32(pid: u32) -> bool {
     pid_from_u32(pid).is_some_and(is_alive)
 }
 

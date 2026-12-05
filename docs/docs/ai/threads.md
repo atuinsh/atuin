@@ -15,8 +15,8 @@ off, and `atuin setup --only --no-threads` turns it off again.
 
 With `enabled = true` under `[threads]`, the Atuin daemon records the
 sessions of your AI coding agents (Claude Code, Codex, Copilot, Grok Build,
-Hermes Agent, Kiro, Mistral Vibe, opencode, Pi, Amp and Antigravity) as threads into the encrypted record
-store, and syncs them like your history.
+Hermes Agent, Kiro, Mistral Vibe, opencode, Pi, Amp and Antigravity) as threads
+into the encrypted record store, and syncs them like your history.
 `atuin threads` lists, shows, searches and follows them.
 
 The daemon keeps a local search index of these threads beside the record
@@ -156,8 +156,8 @@ that says so. Until Vibe has imported the folder, Atuin can catch it up with
 messages from your other machines. After that, Atuin can't catch up the
 session or switch its branch, so it forks instead.
 
-Vibe has had hooks since 3.1.1. Atuin doesn't use them to record the commands
-that Vibe runs, but its threads are captured all the same.
+Atuin doesn't yet use Vibe's hooks (added in Vibe 3.1.1) to record the commands
+it runs, but its threads are captured all the same.
 
 ### Antigravity
 

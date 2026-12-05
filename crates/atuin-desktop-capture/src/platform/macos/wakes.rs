@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use atuin_common::os::unix::process::is_u32_alive;
+use atuin_common::os::unix::process::is_alive_u32;
 use parking_lot::Mutex;
 
 use super::element::Pid;
@@ -103,7 +103,7 @@ impl Wakes {
 
 /// Whether the process `pid` is still running.
 fn process_runs(pid: Pid) -> bool {
-    u32::try_from(pid.raw()).is_ok_and(is_u32_alive)
+    u32::try_from(pid.raw()).is_ok_and(is_alive_u32)
 }
 
 #[cfg(test)]

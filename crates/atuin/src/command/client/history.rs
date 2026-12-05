@@ -1143,8 +1143,17 @@ impl Cmd {
                 author_kind,
                 intent,
                 command,
-                ..
+                hook,
             } => {
+                // The shell marks this command's output once it has the entry's ID, so a reader
+                // must follow the terminal by then.
+                #[cfg(all(unix, feature = "pty-proxy"))]
+                if hook {
+                    atuin_pty_proxy::revive_reader();
+                }
+                #[cfg(not(all(unix, feature = "pty-proxy")))]
+                let _ = hook;
+
                 let command = if cmd_env {
                     atuin_common::env::var("ATUIN_COMMAND_LINE").unwrap_or_default()
                 } else {

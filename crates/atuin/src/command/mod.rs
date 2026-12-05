@@ -141,9 +141,8 @@ fn semantic_command_capture_config() -> Option<atuin_pty_proxy::CaptureConfig> {
     )>(128);
 
     tokio::spawn(async move {
-        let Ok(mut client) = atuin_daemon::HistoryClient::from_settings(&settings).await else {
-            return;
-        };
+        // The daemon may start after this terminal does, so the first output opens the connection.
+        let mut client = None;
 
         let redactor = Arc::new(settings.security.redactor(settings.builtin_secrets()));
         while let Some((history_id, capture)) = rx.recv().await {
@@ -183,6 +182,13 @@ fn semantic_command_capture_config() -> Option<atuin_pty_proxy::CaptureConfig> {
                 }
             };
 
+            if client.is_none() {
+                client = atuin_daemon::HistoryClient::from_settings(&settings).await.ok();
+            }
+            let Some(client) = &mut client else {
+                tracing::debug!(%history_id, "could not reach the daemon; dropping command output");
+                continue;
+            };
             if let Err(err) = client
                 .register_command_output(
                     history_id,

@@ -13,6 +13,8 @@ mod parser;
 #[cfg(unix)]
 mod pty_proxy;
 #[cfg(unix)]
+mod rex;
+#[cfg(unix)]
 mod runtime;
 #[cfg(unix)]
 mod screen;
@@ -23,6 +25,8 @@ mod title;
 pub use capture::{CaptureConfig, CommandCapture, CommandCaptureSink};
 #[cfg(unix)]
 pub use pty_proxy::{PtyProxy, Shell, current_shell_is_exempt, init_script};
+#[cfg(unix)]
+pub use rex::revive_reader;
 #[cfg(unix)]
 pub use screen::{is_pty_proxy_child, parent_socket_path};
 

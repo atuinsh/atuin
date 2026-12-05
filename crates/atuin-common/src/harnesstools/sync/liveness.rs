@@ -217,7 +217,7 @@ fn read_table(pid: Option<u32>) -> io::Result<Vec<TableEntry>> {
 /// Whether process `pid` is there to be signalled, if perhaps not by this one.
 #[cfg(unix)]
 fn signalable(pid: u32) -> bool {
-    crate::os::unix::process::is_u32_alive(pid)
+    crate::os::unix::process::is_alive_u32(pid)
 }
 
 /// Windows' process snapshot lists every process, whoever runs it.

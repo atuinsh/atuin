@@ -447,7 +447,7 @@ impl Drop for TempFile {
 /// Whether the process `pid` is running.
 #[cfg(unix)]
 fn process_runs(pid: u32) -> bool {
-    atuin_common::os::unix::process::is_u32_alive(pid)
+    atuin_common::os::unix::process::is_alive_u32(pid)
 }
 
 /// Whether the process `pid` is running. Only macOS signs the helper, so other platforms keep every
