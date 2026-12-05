@@ -45,8 +45,8 @@ use crate::tools::session::list::AtuinThreadsListToolCall;
 use crate::tools::session::read::AtuinThreadsReadToolCall;
 use crate::tools::session::search::AtuinThreadsSearchToolCall;
 use crate::tools::{
-    AtuinHistoryToolCall, AtuinOutputToolCall, DEFAULT_HISTORY_RESULTS, HistorySearchFilterMode,
-    MAX_HISTORY_RESULTS,
+    self, AtuinHistoryToolCall, AtuinOutputToolCall, DEFAULT_HISTORY_RESULTS,
+    HistorySearchFilterMode, MAX_HISTORY_RESULTS,
 };
 
 struct AtuinMcp {
@@ -411,18 +411,11 @@ fn always_load() -> MetaObject {
 }
 
 fn parse<T: serde::de::DeserializeOwned>(tool: &str, arguments: JsonObject) -> Result<T, String> {
-    serde_json::from_value(Value::Object(arguments)).map_err(|e| invalid_arguments(tool, e))
+    tools::parse_arguments(&TOOLS, tool, arguments)
 }
 
-/// Carries the tool's input schema, because a model that guessed the arguments often never saw
-/// it: clients like Claude Code defer MCP schemas until the model asks for them.
 fn invalid_arguments(tool: &str, err: impl std::fmt::Display) -> String {
-    let schema =
-        TOOLS.iter().find(|t| t.name == tool).map(|t| Value::Object((*t.input_schema).clone()));
-    format!(
-        "Invalid arguments: {err}. Retry with arguments matching this input schema: {}",
-        schema.unwrap_or_default()
-    )
+    tools::invalid_arguments(&TOOLS, tool, err)
 }
 
 /// Lists Octavo's tools into the cache that [`run`] starts from. The daemon calls this to keep the
