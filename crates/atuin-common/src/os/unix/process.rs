@@ -108,6 +108,17 @@ pub fn is_alive(pid: Pid) -> bool {
     !matches!(process::test_kill_process(pid), Err(Errno::SRCH))
 }
 
+/// Convenience function for [converting] a [`u32`] PID into a [`Pid`] and checking if it's [alive].
+///
+/// If the [`u32`] doesn't fit in a [`Pid`], this function returns false.
+///
+/// [converting]: pid_from_u32
+/// [alive]: is_alive
+#[must_use]
+pub fn is_alive_u32(pid: u32) -> bool {
+    pid_from_u32(pid).is_some_and(is_alive)
+}
+
 /// Get when the process was started in seconds.
 pub fn process_start_time(pid: Pid) -> Option<u64> {
     let pid = sysinfo::Pid::from_u32(pid.as_raw_nonzero().get().unsigned_abs());
