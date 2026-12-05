@@ -489,18 +489,26 @@ impl<U> SerializeAs<Option<NonZeroDuration>> for AsDisableableDuration<U> {
     }
 }
 
+/// Whether the JSON Schema description states that zero turns the feature off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZeroBehavior {
+    /// Zero does not turn the feature off.
+    Ordinary,
+    /// Zero turns the feature off.
+    Disables,
+}
+
 /// The schema of a duration field: a units string, or a bare number in the field's unit.
-fn duration_schema<U: DurationUnit>(disableable: bool) -> Schema {
+fn duration_schema<U: DurationUnit>(zero: ZeroBehavior) -> Schema {
     let unit = match U::SECS_PER_UNIT {
         1 => "seconds",
         60 => "minutes",
         86_400 => "days",
         _ => "units",
     };
-    let off = if disableable {
-        " `0` turns it off."
-    } else {
-        ""
+    let off = match zero {
+        ZeroBehavior::Ordinary => "",
+        ZeroBehavior::Disables => " `0` turns it off.",
     };
     json_schema!({
         "type": ["string", "number"],
@@ -521,7 +529,7 @@ impl JsonSchema for NonZeroDuration {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        duration_schema::<Seconds>(false)
+        duration_schema::<Seconds>(ZeroBehavior::Ordinary)
     }
 }
 
@@ -541,7 +549,7 @@ impl<U: DurationUnit> JsonSchema for DurationSchema<U> {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        duration_schema::<U>(false)
+        duration_schema::<U>(ZeroBehavior::Ordinary)
     }
 }
 
@@ -559,7 +567,7 @@ impl<U: DurationUnit> JsonSchema for DisableableDurationSchema<U> {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        duration_schema::<U>(true)
+        duration_schema::<U>(ZeroBehavior::Disables)
     }
 }
 
