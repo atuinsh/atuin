@@ -20,15 +20,21 @@ atuin-client = { workspace = true }
 atuin-common = { workspace = true, features = ["os"] }
 atuin-vt100 = { workspace = true }
 atuin-vte = { workspace = true }
+base64 = { workspace = true }
 crossterm = { workspace = true }
+futures-util = { workspace = true }
 i18n-embed = { workspace = true }
 libc = { workspace = true }
+memchr = { workspace = true }
 portable-pty = { workspace = true }
 rust-embed = { workspace = true }
 rustix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
 
 [dev-dependencies]
 parking_lot = { workspace = true }

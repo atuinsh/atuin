@@ -167,6 +167,7 @@ tiny-bip39 = "2"
 tracing = { version = "0.1", features = ["release_max_level_debug"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
 toml_edit = "0.25"
