@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use agents::{Agent, Transcript, Turn, ran, said};
-use ai::{Machine, shared_dir, target_tmp};
+use ai::{Machine, shared_dir};
 use pty::PtyShell;
 use rstest::rstest;
 
@@ -152,7 +152,7 @@ fn a_copy_stays_on_the_clipboard_after_the_picker_exits(
     let Some(x) = x_server else {
         return;
     };
-    let bin = tempfile::tempdir_in(target_tmp()).unwrap();
+    let bin = tempfile::tempdir_in(ai::target_tmp()).unwrap();
     let atuin = match install {
         Install::Kept => PathBuf::from(env!("CARGO_BIN_EXE_atuin")),
         Install::Upgraded => {
