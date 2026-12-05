@@ -163,7 +163,7 @@ Every Vibe surface that runs on your machine keeps its sessions in one store: th
 
 Vibe's store is private to Vibe, so Atuin never writes it. To restore a session, fork one, or continue another agent's session in Vibe, Atuin writes it out as one of the session folders Vibe 2 kept, beside the store. Vibe imports such a folder into its store when the session is resumed, and resumes that import whenever the session is resumed again. Atuin reads the import as the session it wrote. A system message, such as a compaction summary, goes in as a user message, since Vibe's import drops system messages. Vibe needs a result for every tool call, so a call that has none is answered with a note that says so. Until Vibe has imported the folder, Atuin can catch it up with messages from your other machines. After that, Atuin can't catch up the session or switch its branch, so it forks instead.
 
-Vibe has no hooks that record the commands it runs, but its threads are captured all the same.
+Atuin doesn't yet use Vibe's hooks (added in Vibe 3.1.1) to record the commands it runs, but its threads are captured all the same.
 
 ### Antigravity
 
