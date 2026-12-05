@@ -67,6 +67,9 @@ pub struct OptFilters<'a> {
     pub timezone: TimeZoneSpec,
     /// Date dialect (day/month order) for parsing `before`/`after`. Pass `settings.dialect`.
     pub dialect: Dialect,
+    /// Leave out the entry with this id. `limit` and `offset` count only the entries that are
+    /// left.
+    pub exclude_id: Option<HistoryId>,
 }
 
 /// Build a query [`Context`] without requiring a live shell session.
@@ -877,6 +880,10 @@ impl Sqlite {
 
         apply_author_filter(&mut sql, filter_options.authors);
         apply_shell_filter(&mut sql, filter_options.shells);
+
+        if let Some(id) = filter_options.exclude_id {
+            sql.and_where_ne("id", quote(id.to_string()));
+        }
 
         sql.and_where_is_null("deleted_at");
 
@@ -2024,6 +2031,43 @@ mod test {
             .await
             .unwrap();
         assert_eq!(results.iter().map(|h| h.id).collect::<Vec<_>>(), matching_ids);
+    }
+
+    /// `limit` and `offset` count only the entries that `exclude_id` leaves. History holds `cargo`
+    /// three times, and entry 2 is the newest. For example, leaving out entry 2 with a limit of 1
+    /// gives entry 1 and not an empty window.
+    #[rstest]
+    #[case::newest_with_limit(2, Some(1), None, &[1])]
+    #[case::newest_with_offset(2, None, Some(1), &[0])]
+    #[case::middle_with_limit(1, Some(2), None, &[2, 0])]
+    #[case::oldest_without_window(0, None, None, &[2, 1])]
+    #[tokio::test]
+    async fn search_exclude_id_is_left_out_before_the_window(
+        #[future(awt)] empty_db: Sqlite,
+        #[case] excluded: usize,
+        #[case] limit: Option<i64>,
+        #[case] offset: Option<i64>,
+        #[case] expected: &[usize],
+    ) {
+        let mut ids = Vec::new();
+        for timestamp in 1..=3 {
+            let mut entry = save_history_item(&empty_db, "cargo").await;
+            entry.timestamp = Timestamp::from_second(timestamp).unwrap();
+            empty_db.update(&entry).await.unwrap();
+            ids.push(entry.id);
+        }
+        let results = empty_db
+            .search(DbSearchMode::FullText, FilterMode::Global, &new_context(), "", OptFilters {
+                limit,
+                offset,
+                include_duplicates: true,
+                exclude_id: Some(ids[excluded]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let expected: Vec<_> = expected.iter().map(|&i| ids[i]).collect();
+        assert_eq!(results.iter().map(|h| h.id).collect::<Vec<_>>(), expected);
     }
 
     #[rstest]

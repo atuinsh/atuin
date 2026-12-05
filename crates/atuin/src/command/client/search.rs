@@ -1,10 +1,11 @@
 use std::fs::File;
 use std::io::{IsTerminal as _, Write, stderr, stdout};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use atuin_client::database::{OptFilters, Sqlite, current_context};
 use atuin_client::history::store::HistoryStore;
-use atuin_client::history::{AuthorPattern, History};
+use atuin_client::history::{AuthorPattern, History, HistoryId};
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::{FilterMode, KeymapMode, RequestedSearchMode, Settings};
 use atuin_client::theme::Theme;
@@ -59,10 +60,10 @@ pub struct Cmd {
     after: Option<String>,
 
     #[arg(long, help = fl!("arg-search-limit"))]
-    limit: Option<i64>,
+    limit: Option<NonZeroU32>,
 
     #[arg(long, help = fl!("arg-search-offset"))]
-    offset: Option<i64>,
+    offset: Option<u32>,
 
     #[arg(long, short, help = fl!("arg-search-interactive"))]
     interactive: bool,
@@ -98,7 +99,11 @@ pub struct Cmd {
     #[arg(long, help = fl!("arg-search-delete"))]
     delete: bool,
 
-    #[arg(long, help = fl!("arg-search-delete-it-all"))]
+    #[arg(
+        long,
+        conflicts_with_all = ["limit", "offset"],
+        help = fl!("arg-search-delete-it-all")
+    )]
     delete_it_all: bool,
 
     #[arg(long, short, help = fl!("arg-search-reverse"))]
@@ -164,7 +169,7 @@ impl Cmd {
     #[allow(clippy::too_many_lines)]
     #[instrument(level = "trace", skip_all, err)]
     pub async fn run(
-        self,
+        mut self,
         db: Sqlite,
         mut settings: Settings,
         store: SqliteStore,
@@ -177,35 +182,9 @@ impl Cmd {
                 |query| query.split(' ').map(std::string::ToString::to_string).collect(),
             )
         } else {
-            self.query
+            std::mem::take(&mut self.query)
         };
-
-        if (self.delete_it_all || self.delete) && self.limit.is_some() {
-            // Because of how deletion is implemented, it will always delete all matches
-            // and disregard the limit option. It is also not clear what deletion with a
-            // limit would even mean. Deleting the LIMIT most recent entries that match
-            // the search query would make sense, but that wouldn't match what's displayed
-            // when running the equivalent search, but deleting those entries that are
-            // displayed with the search would leave any duplicates of those lines which may
-            // or may not have been intended to be deleted.
-            eprintln!("\"--limit\" is not compatible with deletion.");
-            return Ok(());
-        }
-
-        if self.delete && query.is_empty() {
-            eprintln!(
-                "Please specify a query to match the items you wish to delete. If you wish to \
-                 delete all history, pass --delete-it-all"
-            );
-            return Ok(());
-        }
-
-        if self.delete_it_all && !query.is_empty() {
-            eprintln!(
-                "--delete-it-all will delete ALL of your history! It does not require a query."
-            );
-            return Ok(());
-        }
+        let action = Action::from_args(&self, &query)?;
 
         if let Some(search_mode) = self.search_mode {
             settings.requested_search_mode = search_mode;
@@ -265,36 +244,27 @@ impl Cmd {
                 exclude_cwd: self.exclude_cwd.as_deref(),
                 before: self.before.as_deref(),
                 after: self.after.as_deref(),
-                limit: self.limit,
-                offset: self.offset,
+                limit: self.limit.map(|limit| i64::from(limit.get())),
+                offset: self.offset.map(i64::from),
                 reverse: self.reverse,
-                include_duplicates: self.include_duplicates,
+                include_duplicates: self.include_duplicates || action.deletes(),
                 authors: authors.as_slice_filter(),
                 shells: shells.as_slice_filter(),
                 timezone: tz.clone(),
                 dialect: settings.dialect,
+                exclude_id: action.excluded_id(),
             };
 
-            let mut entries =
-                run_non_interactive(&settings, opt_filter.clone(), &query, &db).await?;
+            let entries = run_non_interactive(&settings, opt_filter, &query, &db).await?;
             let matched = !entries.is_empty();
 
-            // if we aren't deleting, print it all
-            if self.delete || self.delete_it_all {
-                // delete it
-                // it only took me _years_ to add this
-                // sorry
-                while !entries.is_empty() {
-                    for entry in &entries {
-                        userio::log::info!("history-deleting", id = entry.id.to_string());
-                    }
-
-                    super::history::delete_history_entries(&settings, &history_store, &db, entries)
-                        .await?;
-
-                    entries =
-                        run_non_interactive(&settings, opt_filter.clone(), &query, &db).await?;
+            if action.deletes() {
+                for entry in &entries {
+                    userio::log::info!("history-deleting", id = entry.id.to_string());
                 }
+
+                super::history::delete_history_entries(&settings, &history_store, &db, entries)
+                    .await?;
             } else {
                 let format = self.format.as_deref().unwrap_or(settings.history_format.as_str());
 
@@ -314,6 +284,76 @@ impl Cmd {
             }
         }
         Ok(())
+    }
+}
+
+/// What `atuin search` does with the entries that it finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    /// Print the entries.
+    List,
+    /// Delete every entry that matches, including older runs of each command.
+    DeleteMatches,
+    /// Delete the entries in a `--limit`/`--offset` window, counted one history entry at a time.
+    ///
+    /// The window was asked for with `--include-duplicates`, so the search without `--delete`
+    /// lists the same entries.
+    DeleteWindow,
+}
+
+/// Errors returned by [`Action::from_args`].
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum DeleteArgsError {
+    #[error("{}", fl!("search-delete-needs-query"))]
+    NoQuery,
+    #[error("{}", fl!("search-delete-it-all-with-query"))]
+    DeleteItAllWithQuery,
+    #[error("{}", fl!("search-delete-window-needs-duplicates"))]
+    WindowWithoutDuplicates,
+}
+
+impl Action {
+    /// Read the action from the flags of `cmd`.
+    ///
+    /// `query` is the query from the arguments, or from `ATUIN_QUERY` when they hold none.
+    fn from_args(cmd: &Cmd, query: &[String]) -> Result<Self, DeleteArgsError> {
+        if !(cmd.delete || cmd.delete_it_all) {
+            return Ok(Self::List);
+        }
+        // A `--limit` window bounds what `--delete` removes, so it may stand in for a query.
+        if cmd.delete && query.is_empty() && cmd.limit.is_none() {
+            return Err(DeleteArgsError::NoQuery);
+        }
+        if cmd.delete_it_all && !query.is_empty() {
+            return Err(DeleteArgsError::DeleteItAllWithQuery);
+        }
+        if cmd.limit.is_none() && cmd.offset.is_none() {
+            return Ok(Self::DeleteMatches);
+        }
+        if !cmd.include_duplicates {
+            return Err(DeleteArgsError::WindowWithoutDuplicates);
+        }
+        Ok(Self::DeleteWindow)
+    }
+
+    const fn deletes(self) -> bool {
+        match self {
+            Self::List => false,
+            Self::DeleteMatches | Self::DeleteWindow => true,
+        }
+    }
+
+    /// The entry that the search leaves out, if any.
+    ///
+    /// The shell hook saves the running command before the search starts, and that entry would
+    /// take a place in a deletion window. `ATUIN_HISTORY_ID` holds its id. Without a window,
+    /// deletion removes the running command if it matches, so that a query that holds a secret
+    /// leaves no trace in history.
+    fn excluded_id(self) -> Option<HistoryId> {
+        match self {
+            Self::DeleteWindow => atuin_common::env::var("ATUIN_HISTORY_ID").ok()?.parse().ok(),
+            Self::List | Self::DeleteMatches => None,
+        }
     }
 }
 
@@ -373,7 +413,7 @@ mod tests {
     use clap::Parser;
     use rstest::rstest;
 
-    use super::{AuthorPattern, Cmd};
+    use super::{Action, AuthorPattern, Cmd, DeleteArgsError};
 
     #[rstest]
     #[case::default(vec![], vec![], vec![])]
@@ -408,6 +448,30 @@ mod tests {
         #[values("invalid", "9223372036854775808")] value: &str,
     ) {
         assert!(Cmd::try_parse_from(["search", flag, value]).is_err());
+    }
+
+    /// `--delete` needs a query, or a `--limit` window, and `--delete-it-all` takes no query.
+    /// `--delete` counts a window in history entries, so the window needs
+    /// `--include-duplicates`. A search that only lists entries takes a window without it.
+    #[rstest]
+    #[case::list(&[], Ok(Action::List))]
+    #[case::list_window(&["--limit", "1"], Ok(Action::List))]
+    #[case::delete(&["--delete", "foo"], Ok(Action::DeleteMatches))]
+    #[case::delete_it_all(&["--delete-it-all"], Ok(Action::DeleteMatches))]
+    #[case::limit(&["--delete", "--limit", "1", "--include-duplicates"], Ok(Action::DeleteWindow))]
+    #[case::offset(&["--delete", "--offset", "1", "--include-duplicates", "foo"], Ok(Action::DeleteWindow))]
+    #[case::no_query(&["--delete"], Err(DeleteArgsError::NoQuery))]
+    #[case::offset_without_a_query(&["--delete", "--offset", "1", "--include-duplicates"], Err(DeleteArgsError::NoQuery))]
+    #[case::delete_it_all_with_a_query(&["--delete-it-all", "foo"], Err(DeleteArgsError::DeleteItAllWithQuery))]
+    #[case::limit_alone(&["--delete", "--limit", "1"], Err(DeleteArgsError::WindowWithoutDuplicates))]
+    #[case::offset_alone(&["--delete", "--offset", "1", "foo"], Err(DeleteArgsError::WindowWithoutDuplicates))]
+    fn delete_flags_parse_into_an_action(
+        #[case] args: &[&str],
+        #[case] expected: Result<Action, DeleteArgsError>,
+    ) {
+        let cmd =
+            Cmd::try_parse_from(std::iter::once("search").chain(args.iter().copied())).unwrap();
+        assert_eq!(Action::from_args(&cmd, &cmd.query), expected);
     }
 
     #[rstest]
