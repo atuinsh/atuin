@@ -54,6 +54,8 @@ mod store;
 mod trick_or_treat;
 #[cfg(feature = "self-update")]
 mod update;
+#[cfg(feature = "sync")]
+mod who_am_i;
 #[cfg(feature = "octavo")]
 mod workspace;
 mod wrapped;
@@ -189,6 +191,11 @@ pub enum Cmd {
     #[command(about = fl!("cmd-info"))]
     #[couture(category = "advanced")]
     Info,
+
+    #[command(name = "whoami", visible_alias = "who-am-i", about = fl!("cmd-who-am-i"))]
+    #[cfg(feature = "sync")]
+    #[couture(category = "sync")]
+    WhoAmI,
 
     #[cfg(feature = "daemon")]
     #[command(about = fl!("cmd-daemon"))]
@@ -406,6 +413,8 @@ impl Cmd {
             Self::Wrapped { year } => wrapped::run(year, &db, &settings, sqlite_store, theme).await,
 
             Self::TrickOrTreat(cmd) => cmd.run(&db, &settings).await,
+            #[cfg(feature = "sync")]
+            Self::WhoAmI => who_am_i::run(&Arc::new(settings)).await,
 
             Self::History(_)
             | Self::Init(_)
