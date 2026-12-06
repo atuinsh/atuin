@@ -715,6 +715,8 @@ impl Client {
             bail!("Unknown error");
         }
     }
+
+    /// Builds an authenticated client from the sync address, timeouts and headers in `settings`.
     pub async fn from_settings(settings: &Arc<Settings>) -> Result<Self> {
         let caps = caps_client(settings)?;
         Self::new(

@@ -63,18 +63,21 @@ fn synced_history_is_searchable_through_the_daemon() {
 
     assert_eq!(daemon_finds(&two, &word), 1, "sync printed:\n{synced}\n{}", two.logs());
 }
+
+/// `atuin whoami` on a logged-in machine prints its username and the sync server's address.
 #[rstest]
 fn whoami_prints_logged_in() {
     let server = SyncServer::start();
 
     let (paired, _) = Machine::pair_syncing(&server, 0, "enabled = true\n");
     let out = paired.run(&["whoami"]);
-    assert!(out.contains(&format!("Username: {}", paired.user())));
-    assert!(out.contains(&format!("Server: {}", server.address)));
+    assert!(out.contains(&format!("Username: {}", paired.user())), "{out}");
+    assert!(out.contains(&format!("Server: {}", server.address)), "{out}");
 }
+
+/// `atuin whoami` on a machine that never logged in fails and points to `atuin login`.
 #[rstest]
 fn whoami_prints_not_logged_in() {
-    // A machine on its own never registers or logs in.
     let machine = Machine::new();
 
     let out = Process::spawn(machine.atuin(&["whoami"])).wait();

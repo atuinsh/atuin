@@ -192,8 +192,8 @@ pub enum Cmd {
     #[couture(category = "advanced")]
     Info,
 
-    #[command(name = "whoami", visible_alias = "who-am-i", about = fl!("cmd-who-am-i"))]
     #[cfg(feature = "sync")]
+    #[command(name = "whoami", about = fl!("cmd-who-am-i"))]
     #[couture(category = "sync")]
     WhoAmI,
 
@@ -348,6 +348,8 @@ impl Cmd {
             #[cfg(feature = "self-update")]
             Self::Update(update) => return update.run(&settings).await,
             Self::Config(config) => return config.run(&Arc::new(settings)).await,
+            #[cfg(feature = "sync")]
+            Self::WhoAmI => return who_am_i::run(&Arc::new(settings)).await,
             #[cfg(feature = "octavo")]
             Self::Workspace(workspace) => return workspace.run(),
             // Opens the databases itself, once no other daemon can be using them.
@@ -413,8 +415,6 @@ impl Cmd {
             Self::Wrapped { year } => wrapped::run(year, &db, &settings, sqlite_store, theme).await,
 
             Self::TrickOrTreat(cmd) => cmd.run(&db, &settings).await,
-            #[cfg(feature = "sync")]
-            Self::WhoAmI => who_am_i::run(&Arc::new(settings)).await,
 
             Self::History(_)
             | Self::Init(_)
@@ -427,6 +427,9 @@ impl Cmd {
 
             #[cfg(feature = "self-update")]
             Self::Update(_) => unreachable!(),
+
+            #[cfg(feature = "sync")]
+            Self::WhoAmI => unreachable!(),
 
             #[cfg(feature = "daemon")]
             Self::Daemon(_) => unreachable!(),
