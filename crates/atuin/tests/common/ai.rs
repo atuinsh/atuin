@@ -224,7 +224,7 @@ impl Machine {
     }
 
     /// The account name this machine registers, and the password: unique to the home.
-    fn user(&self) -> String {
+    pub fn user(&self) -> String {
         let name = self.env.home().file_name().unwrap().to_string_lossy();
         name.replace(|c: char| !c.is_ascii_alphanumeric(), "")
     }
