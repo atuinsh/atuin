@@ -50,16 +50,6 @@ impl OfficialPluginRegistry {
     }
 
     #[must_use]
-    pub fn get_plugin(&self, name: &str) -> Option<&OfficialPlugin> {
-        self.plugins.get(name)
-    }
-
-    #[must_use]
-    pub fn is_official_plugin(&self, name: &str) -> bool {
-        self.plugins.contains_key(name)
-    }
-
-    #[must_use]
     pub fn get_install_message(&self, name: &str) -> Option<&str> {
         self.plugins.get(name).map(|plugin| plugin.install_message.as_str())
     }
@@ -133,21 +123,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-
-    #[rstest]
-    fn test_registry_creation() {
-        let registry = OfficialPluginRegistry::new();
-        assert!(registry.is_official_plugin("update"));
-        assert!(!registry.is_official_plugin("nonexistent"));
-    }
-
-    #[rstest]
-    fn test_get_plugin() {
-        let registry = OfficialPluginRegistry::new();
-        let plugin = registry.get_plugin("update");
-        assert!(plugin.is_some());
-        assert_eq!(plugin.unwrap().name, "update");
-    }
 
     #[rstest]
     fn test_get_install_message() {

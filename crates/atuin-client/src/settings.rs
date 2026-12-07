@@ -875,15 +875,6 @@ impl UiColumn {
             column_type,
         }
     }
-
-    #[must_use]
-    pub fn with_width(column_type: UiColumnType, width: u16) -> Self {
-        Self {
-            column_type,
-            width,
-            expand: column_type == UiColumnType::Command,
-        }
-    }
 }
 
 impl JsonSchema for UiColumn {

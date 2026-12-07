@@ -3,7 +3,6 @@
 mod date_time;
 mod duration;
 mod offset_date_time_tuple;
-mod system_time;
 mod time_zone;
 mod timestamp;
 
@@ -15,6 +14,5 @@ pub use duration::{
     NonZeroDuration, Seconds,
 };
 pub use offset_date_time_tuple::OffsetDateTimeTuple;
-pub use system_time::SystemTimeExt;
 pub use time_zone::{TimeZoneDecodingError, TimeZoneSpec};
 pub use timestamp::{TimespecOutOfRange, TimestampExt};

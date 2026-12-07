@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::ops::ControlFlow;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod debounce;
 pub mod stream;
@@ -94,38 +94,6 @@ impl Backoff {
         F: FnMut() -> ControlFlow<B, C>,
     {
         self.retry(|| std::future::ready(fxn()), timeout).await
-    }
-
-    /// A blocking analogue of [`Self::retry`] for synchronous callers: it sleeps the current
-    /// thread between attempts.
-    pub fn retry_blocking<B, C, F>(self, mut fxn: F, timeout: Duration) -> Result<B, C>
-    where
-        F: FnMut() -> ControlFlow<B, C>,
-    {
-        let mut last = match fxn() {
-            ControlFlow::Break(value) => return Ok(value),
-            ControlFlow::Continue(reason) => reason,
-        };
-
-        let deadline = Instant::now().checked_add(timeout);
-        let mut delays = self.delays();
-
-        loop {
-            let mut nap = delays.next_delay();
-            if let Some(deadline) = deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(last);
-                }
-                nap = nap.min(remaining);
-            }
-            std::thread::sleep(nap);
-
-            match fxn() {
-                ControlFlow::Break(value) => return Ok(value),
-                ControlFlow::Continue(reason) => last = reason,
-            }
-        }
     }
 
     /// Poll the given function until it returns [`ControlFlow::Break`], returning that value.
@@ -262,35 +230,6 @@ mod tests {
             "second attempt fired without a backoff delay ({:?} elapsed)",
             start.elapsed()
         );
-    }
-
-    #[rstest]
-    #[case::first_attempt(1)]
-    #[case::after_retries(4)]
-    fn retry_blocking_breaks_after(#[case] attempts: u32) {
-        let backoff = Backoff::Constant(Duration::from_millis(1));
-        let mut calls = 0;
-        let result: Result<u32, ()> = backoff.retry_blocking(
-            || {
-                calls += 1;
-                if calls < attempts {
-                    ControlFlow::Continue(())
-                } else {
-                    ControlFlow::Break(calls)
-                }
-            },
-            Duration::from_secs(1),
-        );
-        assert_eq!(result, Ok(attempts));
-    }
-
-    #[rstest]
-    fn retry_blocking_gives_up_after_timeout() {
-        // Never breaks: returns the last Continue reason once the timeout elapses.
-        let backoff = Backoff::Constant(Duration::from_millis(1));
-        let result: Result<(), u32> =
-            backoff.retry_blocking(|| ControlFlow::Continue(7), Duration::from_millis(20));
-        assert_eq!(result, Err(7));
     }
 
     #[rstest]

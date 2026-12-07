@@ -121,11 +121,6 @@ impl<S> HighlightedText<S> {
         &self.data
     }
 
-    /// Grab a mutable handle to the underlying data.
-    pub fn raw_mut(&mut self) -> &mut S {
-        &mut self.data
-    }
-
     pub fn markers(&self) -> [char; 2] {
         self.highlighter.markers()
     }

@@ -473,7 +473,6 @@ version = "18.26.0"
 dependencies = [
  "arboard",
  "async-stream",
- "atuin-vt100",
  "base64 0.22.1",
  "bytes",
  "bytesize",
@@ -656,7 +655,6 @@ dependencies = [
  "atuin-common",
  "atuin-domain",
  "crypto_secretbox",
- "derive_more",
  "eyre",
  "rand 0.8.7",
  "rmp",

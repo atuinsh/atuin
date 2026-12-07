@@ -1,7 +1,5 @@
 #![deny(unsafe_code)]
 
-#[cfg(feature = "ansi")]
-pub mod ansi;
 #[cfg(feature = "os")]
 pub mod atuin_exe;
 #[cfg(feature = "cli-reference")]

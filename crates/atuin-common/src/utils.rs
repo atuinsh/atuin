@@ -121,38 +121,6 @@ pub fn get_current_dir() -> PathBuf {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum UnquoteError {
-    #[error("not enough chars")]
-    NotEnoughChars,
-    #[error("unexpected eof, quotes do not match")]
-    MismatchedQuotes,
-}
-
-pub fn unquote(s: &str) -> Result<String, UnquoteError> {
-    if s.chars().count() < 2 {
-        return Err(UnquoteError::NotEnoughChars);
-    }
-
-    let quote = s.chars().next().unwrap();
-
-    // not quoted, do nothing
-    if quote != '"' && quote != '\'' && quote != '`' {
-        return Ok(s.to_string());
-    }
-
-    if s.chars().last().unwrap() != quote {
-        return Err(UnquoteError::MismatchedQuotes);
-    }
-
-    // removes quote characters
-    // the sanity checks performed above ensure that the quotes will be ASCII and this will not
-    // panic
-    let s = &s[1..s.len() - 1];
-
-    Ok(s.to_string())
-}
-
 /// Normalize an optional string by trimming whitespace and filtering out empty strings.
 ///
 /// This function always returns either [`None`], or a nonempty string with no leading or trailing

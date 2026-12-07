@@ -153,22 +153,6 @@ impl AiSessionDatabase {
         Ok(done.rows_affected() == 1)
     }
 
-    /// Forget `series`' watermark, so it is replayed from its first record.
-    pub async fn forget_reproject_watermark(
-        &self,
-        series: &RecordSeriesKey,
-    ) -> Result<(), DbError> {
-        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
-        db::query("DELETE FROM reproject_watermark WHERE host = ? AND tag = ?")
-            .bind(series.host_id.as_hyphenated().to_string())
-            .bind(series.tag.as_str())
-            .execute(&mut *tx)
-            .await?;
-        Self::bump_generation(&mut tx).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
     /// Forget every watermark: the next reprojection replays the whole record store.
     pub async fn clear_reproject_watermarks(&self) -> Result<(), DbError> {
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;

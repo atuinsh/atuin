@@ -50,23 +50,6 @@ pub trait TrimExt {
     /// Like [`str::trim_end_matches`], but modifies the [`String`] in-place instead of returning a
     /// substring.
     fn trim_end_matches_in_place<P: PatternRef>(&mut self, pattern: P);
-
-    /// Like [`str::trim`], but modifies the [`String`] in-place instead of returning a substring.
-    fn trim_in_place(&mut self) {
-        self.trim_matches_in_place(char::is_whitespace);
-    }
-
-    /// Like [`str::trim_start`], but modifies the [`String`] in-place instead of returning a
-    /// substring.
-    fn trim_start_in_place(&mut self) {
-        self.trim_start_matches_in_place(char::is_whitespace);
-    }
-
-    /// Like [`str::trim_end`], but modifies the [`String`] in-place instead of returning a
-    /// substring.
-    fn trim_end_in_place(&mut self) {
-        self.trim_end_matches_in_place(char::is_whitespace);
-    }
 }
 
 fn trim_start_matches_in_place<P: PatternRef>(s: &mut String, pattern: &mut P) {
@@ -160,18 +143,6 @@ mod tests {
         assert_eq!(trimmed(input, pattern), expected);
     }
 
-    #[rstest]
-    #[case::ascii_whitespace(" \t\r\nhi \t\r\n", "hi")]
-    #[case::unicode_whitespace("\u{3000}hi\u{3000}", "hi")]
-    #[case::interior_kept("  a b  ", "a b")]
-    #[case::nothing_to_trim("hi", "hi")]
-    fn trim_in_place_matches_str_trim(#[case] input: &str, #[case] expected: &str) {
-        let mut string = input.to_string();
-        string.trim_in_place();
-        assert_eq!(string, expected);
-        assert_eq!(string, input.trim());
-    }
-
     // -- One end at a time ----------------------------------------------------
     //
     // A split capture trims its two halves differently: leading blank lines come off the start
@@ -222,26 +193,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::ascii_whitespace(" \t\r\nhi \t\r\n", "hi \t\r\n", " \t\r\nhi")]
-    #[case::unicode_whitespace("\u{3000}hi\u{3000}", "hi\u{3000}", "\u{3000}hi")]
-    #[case::nothing_to_trim("hi", "hi", "hi")]
-    fn one_sided_whitespace_trims_match_str(
-        #[case] input: &str,
-        #[case] start_trimmed: &str,
-        #[case] end_trimmed: &str,
-    ) {
-        let mut start = input.to_string();
-        start.trim_start_in_place();
-        assert_eq!(start, start_trimmed);
-        assert_eq!(start, input.trim_start());
-
-        let mut end = input.to_string();
-        end.trim_end_in_place();
-        assert_eq!(end, end_trimmed);
-        assert_eq!(end, input.trim_end());
-    }
-
-    #[rstest]
     fn a_stateful_pattern_is_reused_rather_than_consumed() {
         // The point of `PatternRef`: a single `FnMut` drives both ends.
         let mut string = "abhixy".to_string();
@@ -265,13 +216,6 @@ mod tests {
         }
 
         #[rstest]
-        fn agrees_with_str_trim(input in ".{0,64}") {
-            let mut string = input.clone();
-            string.trim_in_place();
-            prop_assert_eq!(string, input.trim());
-        }
-
-        #[rstest]
         fn agrees_with_str_trim_start_matches(
             input in ".{0,64}",
             pattern in prop::char::range('a', 'e'),
@@ -289,20 +233,6 @@ mod tests {
             let mut string = input.clone();
             string.trim_end_matches_in_place(pattern);
             prop_assert_eq!(string, input.trim_end_matches(pattern));
-        }
-
-        #[rstest]
-        fn agrees_with_str_trim_start(input in ".{0,64}") {
-            let mut string = input.clone();
-            string.trim_start_in_place();
-            prop_assert_eq!(string, input.trim_start());
-        }
-
-        #[rstest]
-        fn agrees_with_str_trim_end(input in ".{0,64}") {
-            let mut string = input.clone();
-            string.trim_end_in_place();
-            prop_assert_eq!(string, input.trim_end());
         }
 
         /// Trimming both ends is exactly trimming each end in turn, however they are ordered.

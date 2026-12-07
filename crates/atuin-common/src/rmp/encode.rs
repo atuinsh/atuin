@@ -46,23 +46,6 @@ where
     }
 }
 
-/// Write an iterator of elements as a MessagePack array.
-///
-/// `write` is a function that writes a single element.
-pub fn write_array<W, S, T, F, E>(
-    writer: &mut W,
-    iter: S,
-    write: F,
-) -> Result<(), EncodeError<W::Error>>
-where
-    W: RmpWrite,
-    S: IntoIterator<IntoIter: ExactSizeIterator<Item = T>>,
-    F: FnMut(&mut W, T) -> Result<(), E>,
-    E: Into<EncodeError<W::Error>>,
-{
-    try_write_array(writer, iter.into_iter().map(Ok::<_, Infallible>), write).map_err(Into::into)
-}
-
 /// Write an iterator of bytes as a MessagePack binary array.
 pub fn write_binary_array<W, B>(writer: &mut W, bytes: B) -> Result<(), EncodeError<W::Error>>
 where
@@ -104,9 +87,8 @@ impl<E: RmpWriteErr> From<TryEncodeError<E, Infallible>> for EncodeError<E> {
 
 /// Tries to write an iterator of [`Result`]s as a MessagePack array.
 ///
-/// The difference from [`write_array`] is that this function accepts an iterator of [`Result`]s
-/// rather than an iterator of elements. If any of the [`Result`]s is an [`Err`], this function will
-/// return [`TryEncodeError::Inner`] with that error.
+/// If any of the [`Result`]s is an [`Err`], this function will return [`TryEncodeError::Inner`]
+/// with that error.
 ///
 /// `write` is a function that writes a single element.
 pub fn try_write_array<W, S, T, E, F, WrErr>(

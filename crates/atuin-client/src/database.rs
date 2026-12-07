@@ -410,15 +410,6 @@ impl<'r> ::sqlx::FromRow<'r, SqliteRow> for History {
     }
 }
 
-/// A grouped history row plus its aggregate `count(*)`, used by the deduplicated
-/// list/search query. `#[sqlx(flatten)]` reuses `History`'s `FromRow` impl.
-#[derive(sqlx::FromRow)]
-struct HistoryWithCount {
-    #[sqlx(flatten)]
-    history: History,
-    count: i32,
-}
-
 /// A failure while migrating a local sqlite database on startup.
 #[derive(Debug, Error)]
 pub enum DbSetupError {
@@ -1046,42 +1037,6 @@ impl Sqlite {
         db::query_as::<_, History>(sqlx::AssertSqlSafe(query))
             .bind(command)
             .fetch(self.sqlite.pool())
-    }
-
-    #[instrument(level = "trace", skip_all, err)]
-    pub async fn all_with_count(&self) -> Result<Vec<(History, i32)>> {
-        debug!("listing history");
-
-        let mut query = SqlBuilder::select_from(SqlName::new("history").alias("h").baquoted());
-
-        query
-            .fields(&[
-                "id",
-                "max(timestamp) as timestamp",
-                "max(duration) as duration",
-                "exit",
-                "command",
-                "deleted_at",
-                "null as author",
-                "null as intent",
-                "null as author_kind",
-                "group_concat(cwd, ':') as cwd",
-                "group_concat(session) as session",
-                "group_concat(hostname, ',') as hostname",
-                "count(*) as count",
-            ])
-            .group_by("command")
-            .group_by("exit")
-            .and_where("deleted_at is null")
-            .order_desc("timestamp");
-
-        let query = query.sql().expect("bug in list query. please report");
-
-        let res = db::query_as::<_, HistoryWithCount>(sqlx::AssertSqlSafe(query))
-            .fetch_all(self.sqlite.pool())
-            .await?;
-
-        Ok(res.into_iter().map(|r| (r.history, r.count)).collect())
     }
 
     /// Every command in history run by one of `authors`, with how often and when it ran.
