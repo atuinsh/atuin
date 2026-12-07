@@ -302,6 +302,40 @@ async fn a_migrated_session_reads_its_transcript_then_only_what_followed(dirs: D
     ]);
 }
 
+/// A session copied mid-turn times the turn's reply after the copy from that turn.
+#[rstest]
+#[tokio::test]
+async fn a_session_migrated_mid_turn_times_the_reply_after_the_copy(dirs: Dirs) {
+    let sdir = dirs.transcripts.join("%2Fw").joined(SID);
+    std::fs::create_dir_all(&sdir).unwrap();
+    std::fs::write(sdir.join(SUMMARY_FILE), json!({"info": {"id": SID, "cwd": "/w"}}).to_string())
+        .unwrap();
+    let lines = [
+        json!({"type": "system", "content": "You are Grok."}),
+        json!({"type": "user", "content": [{"type": "text", "text": "<user_query>\nfirst\n</user_query>"}], "prompt_index": 0}),
+    ];
+    std::fs::write(
+        sdir.join(TRANSCRIPT_FILE),
+        lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let mut first = prompt("first");
+    first["providerOptions"] = json!({"cursor": {"requestId": "r1"}});
+    let ms = |s: i64| u64::try_from(STARTED_MS + s * 1_000).unwrap();
+    write_store_with_turns(
+        &dirs.host,
+        &[json!({"role": "system", "content": "rewritten"}), first, said("one")],
+        "migrated-from-renderer-cas",
+        &[turn_blob("r1", ms(1), &[("one", ms(2))])],
+    )
+    .await;
+
+    let records = read_all(&dirs).await;
+    let reply = records.iter().find(|r| r.role() == Role::Assistant).unwrap();
+    assert_eq!(texts(&records), ["first", "one"]);
+    assert_eq!(reply.timestamp(), Timestamp::from_millisecond(STARTED_MS + 2_000).ok());
+}
+
 /// A compaction replaces the list with a summary and the prompts it keeps: the summary and the
 /// prompt after it go on from the reply the read before ended on.
 #[rstest]

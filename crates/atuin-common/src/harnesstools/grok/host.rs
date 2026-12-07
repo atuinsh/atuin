@@ -367,8 +367,14 @@ pub(crate) fn read(
                         rejoin.link = Some(message_id(list, from - 1));
                     }
                     rejoin.compacting = false;
+                    // A read starting mid-turn (past a copy of the transcript, say) takes the
+                    // turn's request from its prompt before `from`.
                     if request.is_none() {
-                        request.clone_from(&snapshot.request);
+                        request = list[..from]
+                            .iter()
+                            .rev()
+                            .find_map(|id| store::prompt_request(snapshot.messages.get(id)?))
+                            .or_else(|| snapshot.request.clone());
                     }
                     let session = Session::new(&snapshot);
                     let mut turns = read_usage(&path).await;
