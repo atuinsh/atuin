@@ -572,6 +572,13 @@ pub(crate) mod tests {
 
     use super::*;
 
+    /// A workspace path absolute on this OS, as a `file://` URI needs.
+    pub const WORKSPACE: &str = if cfg!(windows) {
+        r"C:\w"
+    } else {
+        "/w"
+    };
+
     #[must_use]
     pub fn blob_id(data: &[u8]) -> BlobId {
         sha2::Sha256::digest(data).into()
@@ -612,13 +619,13 @@ pub(crate) mod tests {
     #[rstest]
     fn a_root_decodes_its_messages_turns_and_workspace() {
         let (a, b, c) = (blob_id(b"a"), blob_id(b"b"), blob_id(b"c"));
-        let mut blob = Root::encode(&[a, b], Some(Path::new("/w")));
+        let mut blob = Root::encode(&[a, b], Some(Path::new(WORKSPACE)));
         wire::put_uint(&mut blob, ROOT_STARTED_MS, 7);
         wire::put_bytes(&mut blob, ROOT_TURNS, &c);
         let root = Root::decode(&blob).unwrap();
         assert_eq!(root.messages, vec![a, b]);
         assert_eq!(root.turns, vec![c]);
-        assert_eq!(root.workspace.as_deref(), Some(Path::new("/w")));
+        assert_eq!(root.workspace.as_deref(), Some(Path::new(WORKSPACE)));
         assert_eq!(root.started_ms, Some(7));
     }
 

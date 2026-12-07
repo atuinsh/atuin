@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions as _, Connection as _};
 
-use super::store::tests::{blob_id, turn_blob, with_turns};
+use super::store::tests::{WORKSPACE, blob_id, turn_blob, with_turns};
 use super::store::{Root, hex};
 use super::*;
 use crate::harnesstools::grok::session::{GrokSession, SUMMARY_FILE, TRANSCRIPT_FILE};
@@ -115,7 +115,7 @@ async fn write_store_with_turns(
     let root = if messages.is_empty() {
         Vec::new()
     } else {
-        with_turns(Root::encode(&ids, Some(Path::new("/w"))), &turn_ids)
+        with_turns(Root::encode(&ids, Some(Path::new(WORKSPACE))), &turn_ids)
     };
     let root_id = blob_id(&root);
     put(format!("agentKv:blob:{}", hex(&root_id)), root, "cursorDiskKV").await;
@@ -189,7 +189,7 @@ async fn a_native_session_reads_its_messages_diffs_and_turn_usage(dirs: Dirs) {
 
     let records = read_all(&dirs).await;
     assert_eq!(texts(&records), ["edit a.txt", "call c1", "result c1", "done"]);
-    assert_eq!(records[0].cwd().as_deref(), Some(Path::new("/w")));
+    assert_eq!(records[0].cwd().as_deref(), Some(Path::new(WORKSPACE)));
     assert_eq!(records[1].follows(), None);
     assert_eq!(records[2].follows(), records[1].id(), "a resumed read links on");
     let patch = records.iter().flat_map(Message::content).find_map(|c| match c {
