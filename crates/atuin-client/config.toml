@@ -15,6 +15,9 @@
 ## enable or disable automatic update checks
 # update_check = true
 
+## how long to wait between update checks, such as "1d"
+# update_check_frequency = "1h"
+
 ## which release channel to follow with `atuin update` and update checks
 ## "stable" for stable releases only, "nightly" to also receive prereleases
 # update_channel = "stable"
