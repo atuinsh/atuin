@@ -37,11 +37,6 @@ pub struct ScriptSession {
 }
 
 impl ScriptSession {
-    /// Send input to the running script
-    pub async fn send_input(&self, input: String) -> Result<(), mpsc::error::SendError<String>> {
-        self.stdin_tx.send(input).await
-    }
-
     /// Wait for the script to complete and get the exit code
     pub async fn wait_for_exit(&mut self) -> Option<i32> {
         self.exit_code_rx.recv().await

@@ -375,22 +375,6 @@ pub fn try_desktop_capture_dir() -> Result<PathBuf, HomeError> {
     Ok(PathBuf::from(try_atuin_home()?).joined("desktop-capture"))
 }
 
-#[must_use]
-pub fn dotfiles_cache_dir() -> PathBuf {
-    // atuin-dotfiles was removed before the switch to `atuin_home`. It always stored the dotfiles
-    // cache in ~/.local/share/atuin, ignoring the `data_dir` setting in config.toml.
-    // `unconfigured_data_dir` will fall back to the legacy data dir when `ATUIN_HOME` is unset
-    // and ~/.atuin/data doesn't exist, so we will continue looking for the dotfiles cache in the
-    // same location. The reason we're using `unconfigured_data_dir` instead of calling
-    // `legacy_data_dir` directly is in case a user has manually moved ~/.local/share/atuin to
-    // ~/.atuin/data to migrate to the new layout -- that will move the dotfiles cache too.
-    //
-    // It would potentially be more correct to check `atuin_common::settings::Settings::data_dir`
-    // first, since that would respect `data_dir` in config.toml, but that would involve significant
-    // changes to atuin-dotfiles. Not worth it for a removed feature.
-    unconfigured_data_dir().joined("dotfiles").joined("cache")
-}
-
 #[cfg(test)]
 mod tests {
     use rstest::{fixture, rstest};

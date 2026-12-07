@@ -48,18 +48,6 @@ impl<'a> RichDisplay<'a> {
         }
     }
 
-    /// Attempt to print it out relative to the current working directory.
-    #[must_use]
-    pub fn relative_to_cwd(self) -> Self {
-        match std::env::current_dir() {
-            Ok(cwd) => Self {
-                relative_to: Some(Cow::Owned(cwd)),
-                ..self
-            },
-            Err(_) => self,
-        }
-    }
-
     /// Abbreviate the path as `~` + separator + remainder when it is under
     /// `home`. Borrows `home` for the lifetime of this `RichDisplay`, so no
     /// allocation occurs.

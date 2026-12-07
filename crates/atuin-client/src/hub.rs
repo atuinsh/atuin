@@ -287,14 +287,6 @@ pub async fn delete_session(settings: &Settings) -> Result<()> {
     settings.meta_store().await?.delete_hub_session().await.context("Failed to delete hub session")
 }
 
-/// Check if the user is logged in with Hub authentication
-///
-/// Returns true if the user has a valid Hub session token.
-/// This is independent of whether they have a sync session.
-pub async fn is_logged_in(settings: &Settings) -> Result<bool> {
-    settings.meta_store().await?.hub_logged_in().await
-}
-
 /// Get the hub session token if available
 ///
 /// Returns the Hub session token if the user is logged in with Hub auth,

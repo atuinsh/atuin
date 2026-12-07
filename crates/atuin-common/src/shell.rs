@@ -146,14 +146,6 @@ impl Shell {
         }
     }
 
-    /// Returns true if the shell is posix-like
-    /// Note that while fish is not posix compliant, it behaves well enough for our current
-    /// featureset that this does not matter.
-    #[must_use]
-    pub fn is_posixish(&self) -> bool {
-        matches!(self, Self::Bash | Self::Fish | Self::Zsh)
-    }
-
     /// The value of `ATUIN_SHELL` that this shell's hooks use, if Atuin has hooks for this shell.
     #[must_use]
     pub const fn hook_name(&self) -> Option<&'static str> {

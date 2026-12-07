@@ -14,8 +14,6 @@ version.workspace = true
 [features]
 # Enables `atuin_common::harnesstools`.
 ai = ["fs-watcher", "jsonl", "dep:flate2", "dep:imara-diff", "dep:prost", "dep:sha2", "dep:toml_edit", "dep:xxhash-rust", "dep:yaml-rust2", "dep:zstd", "sqlite"]
-# Enables `atuin_common::ansi`.
-ansi = ["dep:atuin-vt100"]
 # Enables `atuin_common::cli_reference`.
 cli-reference = ["dep:clap"]
 # Enables `atuin_common::clipboard`.
@@ -51,8 +49,6 @@ test-utils = []
 unicode = ["dep:unicode-width", "dep:unicode-segmentation"]
 
 [dependencies]
-atuin-vt100 = { workspace = true, optional = true }
-
 async-stream = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }

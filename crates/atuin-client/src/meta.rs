@@ -323,10 +323,6 @@ impl MetaStore {
         Ok(())
     }
 
-    pub async fn hub_logged_in(&self) -> Result<bool> {
-        Ok(self.get(KEY_HUB_SESSION).await?.is_some())
-    }
-
     // File migration: on first open, migrate old plain-text files into the database.
     // Old files are left in place for safe downgrades.
 
