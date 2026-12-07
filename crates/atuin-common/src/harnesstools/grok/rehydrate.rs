@@ -63,6 +63,10 @@ pub(crate) struct Rendered {
 /// Write `session` under Grok Build's sessions directory (`$GROK_HOME/sessions`, else
 /// `~/.grok/sessions`), keyed by `session.cwd`.
 pub async fn rehydrate(session: &RehydrateSession) -> Result<PathBuf, RehydrateError> {
+    // Grok Build's agent host keeps its own copy, which it resumes instead of a transcript.
+    if let Some(store) = super::host::locate(&super::host::default_root(), &session.id) {
+        return Err(RehydrateError::AlreadyExists(store));
+    }
     let (root, grok_home, session) = (default_root(), super::home(), session.clone());
     tokio::task::spawn_blocking(move || rehydrate_into(&root, &grok_home, &session))
         .await
@@ -94,7 +98,9 @@ pub(crate) fn rehydrate_into(
 
     let mut prev_gk = None;
     let meta = meta_id(&session.id);
-    let rendered = render_messages(&session.id, &session.messages, &mut prev_gk, 0, Some(&meta));
+    let mut rendered =
+        render_messages(&session.id, &session.messages, &mut prev_gk, 0, Some(&meta));
+    rendered.sidecar.fork_of = session.fork_of.as_ref().map(|fork_of| fork_of.id.clone());
     let body = join_jsonl(&rendered.chat_lines);
     let updates_body = join_jsonl(&rendered.update_lines);
     let summary = summary_json(session, grok_home, rendered.chat_lines.len());
@@ -172,7 +178,8 @@ pub(crate) fn summary_json(
         "last_active_at": timestamp(updated_at),
         "num_messages": num_chat_messages,
         "num_chat_messages": num_chat_messages,
-        "current_model_id": start_model(grok_home, session.model.as_deref()).unwrap_or_default(),
+        "current_model_id": start_model(grok_home, session.model.as_deref())
+            .unwrap_or_else(|| NO_MODEL.to_owned()),
         "next_trace_turn": 1,
         "chat_format_version": 1,
         "grok_home": grok_home,
@@ -181,18 +188,18 @@ pub(crate) fn summary_json(
     if let Some(title) = session.title.as_deref().filter(|t| !t.trim().is_empty()) {
         summary["generated_title"] = json!(title);
     }
-    if let Some(fork_of) = &session.fork_of {
-        summary["parent_session_id"] = json!(fork_of.id);
-        summary["forked_at"] = json!(timestamp(session.started_at));
-    }
     summary
 }
+
+/// The model a restored session with none names. Grok Build's unified builds refuse a session
+/// with no model, and Grok Build switches from one it can't use to the account's default.
+const NO_MODEL: &str = "unknown";
 
 /// The model a restored session starts on: the one it was on, if the account Grok Build is
 /// signed in to can use it, else the account's default. Grok Build warns that a model it can't
 /// use (or none) is "no longer available", and switches to another itself. What it can use
 /// (`models_cache.json`) and its default (`settings_cache.json`) are what it last fetched; with
-/// neither yet, the session's own is kept.
+/// no default, the session's own is kept.
 fn start_model(grok_home: &Path, model: Option<&str>) -> Option<String> {
     let read = |name: &str| -> Option<Value> {
         serde_json::from_slice(&std::fs::read(grok_home.join(name)).ok()?).ok()
@@ -201,11 +208,15 @@ fn start_model(grok_home: &Path, model: Option<&str>) -> Option<String> {
         return model.map(str::to_owned);
     };
     let usable = |model: &str| models["models"].get(model).is_some();
-    model.filter(|m| usable(m)).map(str::to_owned).or_else(|| {
-        let payload = read("settings_cache.json")?["payload"].as_str()?.to_owned();
-        let settings: Value = serde_json::from_str(&payload).ok()?;
-        settings["settings"]["default_model"].as_str().filter(|m| usable(m)).map(str::to_owned)
-    })
+    model
+        .filter(|m| usable(m))
+        .map(str::to_owned)
+        .or_else(|| {
+            let payload = read("settings_cache.json")?["payload"].as_str()?.to_owned();
+            let settings: Value = serde_json::from_str(&payload).ok()?;
+            settings["settings"]["default_model"].as_str().filter(|m| usable(m)).map(str::to_owned)
+        })
+        .or_else(|| model.map(str::to_owned))
 }
 
 fn is_session_bookkeeping_row(session_id: &str, row: &RehydrateMessage) -> bool {
@@ -641,7 +652,8 @@ mod tests {
         let summary: Value =
             serde_json::from_slice(&std::fs::read(path.with_file_name(SUMMARY_FILE)).unwrap())
                 .unwrap();
-        assert_eq!(summary["current_model_id"], json!(""));
+        assert_eq!(summary["current_model_id"], json!(NO_MODEL));
+        assert!(summary.get("parent_session_id").is_none(), "the unified builds won't resume it");
         assert!(path.with_file_name(UPDATES_FILE).is_file());
         assert!(path.with_file_name(SIDECAR_FILE).is_file());
 
@@ -898,26 +910,32 @@ mod tests {
     }
 
     /// A restored session starts on its own model when the account can use it, else on the
-    /// account's default, so Grok Build has no model to call unavailable.
+    /// account's default, so Grok Build has no model to call unavailable. Grok Build's unified
+    /// builds keep no default, and switch from a model they can't use themselves.
     #[rstest]
-    #[case::its_own(Some("grok-4.20"), true, "grok-4.20")]
-    #[case::none(None, true, "grok-4.7")]
-    #[case::another_agents(Some("claude-opus-5-5"), true, "grok-4.7")]
-    #[case::nothing_fetched_yet(Some("claude-opus-5-5"), false, "claude-opus-5-5")]
+    #[case::its_own(Some("grok-4.20"), true, true, Some("grok-4.20"))]
+    #[case::none(None, true, true, Some("grok-4.7"))]
+    #[case::another_agents(Some("claude-opus-5-5"), true, true, Some("grok-4.7"))]
+    #[case::nothing_fetched_yet(Some("claude-opus-5-5"), false, false, Some("claude-opus-5-5"))]
+    #[case::no_default(Some("claude-opus-5-5"), true, false, Some("claude-opus-5-5"))]
+    #[case::nothing_at_all(None, true, false, None)]
     fn a_restored_session_starts_on_a_model_the_account_can_use(
         #[case] model: Option<&str>,
-        #[case] fetched: bool,
-        #[case] expected: &str,
+        #[case] models: bool,
+        #[case] default: bool,
+        #[case] expected: Option<&str>,
     ) {
         let home = tempfile::tempdir().unwrap();
-        if fetched {
+        if models {
             let models = json!({"models": {"grok-4.20": {}, "grok-4.7": {}}});
             std::fs::write(home.path().join("models_cache.json"), models.to_string()).unwrap();
+        }
+        if default {
             let settings = json!({"settings": {"default_model": "grok-4.7"}}).to_string();
             let cache = json!({"payload": settings, "signature": ""});
             std::fs::write(home.path().join("settings_cache.json"), cache.to_string()).unwrap();
         }
-        assert_eq!(start_model(home.path(), model).as_deref(), Some(expected));
+        assert_eq!(start_model(home.path(), model).as_deref(), expected);
     }
 
     /// Restores of one session at once take turns: one writes it, and the rest find it written.

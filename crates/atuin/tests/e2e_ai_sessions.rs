@@ -22,7 +22,7 @@ mod ai;
 use std::path::Path;
 use std::process::Stdio;
 
-use agents::{Agent, Transcript, Turn, said, whole, word};
+use agents::{Agent, GrokHostSession, Transcript, Turn, said, whole, word};
 use ai::{Machine, SyncServer, shared_dir, succeeded};
 use atuin_common::path::PathBufExt as _;
 use atuin_common::quote;
@@ -326,6 +326,36 @@ fn capture_starts_when_the_config_turns_it_on(
 
     machine.run(&["threads", "import"]);
     machine.wait_until_said(&untouched.id, &said(&idle));
+}
+
+/// Grok Build 2.0 ("unified") keeps each session in its agent host's store, whose directory may
+/// appear only once the daemon runs: captured as its turns land, each call with what it was given
+/// and returned and its reasoning kept only as a marker, and resumed as itself where it ran.
+#[rstest]
+fn a_grok_build_2_session_is_captured_and_resumes(machine: Machine, project: TempDir) {
+    let turns = [Turn::new()];
+    let mut session = GrokHostSession::create(machine.home(), project.path(), &turns);
+    machine.wait_until_said(&session.id, &said(&turns));
+    let show = machine.show(&session.id);
+    assert_eq!(machine.session(&session.id).unwrap()["harness"], "grok");
+    let calls = ai::calls_in(&show);
+    assert_eq!(calls.len(), 1, "{calls:#?}");
+    assert_eq!(calls[0].name, "Shell");
+    assert!(calls[0].input.contains(&turns[0].command), "{calls:#?}");
+    assert!(calls[0].output.contains(&turns[0].output), "{calls:#?}");
+    assert!(!show.to_string().contains(&turns[0].thinking), "reasoning was captured: {show}");
+
+    let more = [Turn::new()];
+    session.append(&more);
+    machine.wait_until_said(&session.id, &said(&[turns, more].concat()));
+
+    let (stdout, stderr) = succeeded(&machine.resume(&[&session.id, "--print"], machine.home()));
+    let want = format!(
+        "cd -- {} && grok --resume {}",
+        quote::sh(project.path().to_str().unwrap()),
+        session.id
+    );
+    assert_eq!(stdout.trim(), want, "{stderr}");
 }
 
 /// The command `atuin threads resume --print` prints to resume `transcript` in its own agent, from

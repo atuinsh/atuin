@@ -483,13 +483,15 @@ synced messages:
   Pi hasn't opened since version 2 of its format; and opencode sessions, which
   live in a database. Hermes Agent and Antigravity sessions are neither caught
   up nor switched, since they take only new sessions from Atuin: a copy behind,
-  or gone another way, forks.
+  or gone another way, forks. Grok Build 2.0 ("unified") sessions are kept in
+  Grok Build's own database, so they also fork.
 
 Atuin never merges branches, and never writes to a session its agent has open.
 Claude Code, Copilot, and Codex where it keeps session locks, say which session
 they have open. Kiro says while a turn runs (its header's status), and so
 does Hermes Agent (a turn's lease in its database). Antigravity holds a lock on
-`presence/<id>.lock` while a conversation is open. Grok Build,
+`presence/<id>.lock` while a conversation is open, and Grok Build 2.0 holds a
+lock on `agent-host/session-writers/<id>.lock`. Grok Build 1.0,
 opencode, Pi, Kiro between turns and other Codex installs don't, so Atuin treats a
 session as possibly open, and doesn't catch it up, while one of that agent's
 processes works in the session's directory or below it: the directory this
