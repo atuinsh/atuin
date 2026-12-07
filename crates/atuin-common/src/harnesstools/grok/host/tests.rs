@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions as _, Connection as _};
 
-use super::store::tests::blob_id;
+use super::store::tests::{blob_id, turn_blob, with_turns};
 use super::store::{Root, hex};
 use super::*;
 use crate::harnesstools::grok::session::{GrokSession, SUMMARY_FILE, TRANSCRIPT_FILE};
@@ -60,6 +60,17 @@ fn result(id: &str, name: &str, text: &str, digest: &Value) -> Value {
 /// host writes one; `origin` is what the
 /// manifest says it came from.
 async fn write_store(host: &Path, messages: &[Value], origin: &str) -> PathBuf {
+    write_store_with_turns(host, messages, origin, &[]).await
+}
+
+/// [`write_store`], with `turns` (see [`super::store::tests::turn_blob`]) saying when its steps
+/// happened.
+async fn write_store_with_turns(
+    host: &Path,
+    messages: &[Value],
+    origin: &str,
+    turns: &[(Vec<u8>, Vec<Vec<u8>>)],
+) -> PathBuf {
     let dir = host.join(SID);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(STORE);
@@ -92,10 +103,19 @@ async fn write_store(host: &Path, messages: &[Value], origin: &str) -> PathBuf {
         put(format!("agentKv:blob:{}", hex(&id)), blob, "cursorDiskKV").await;
         ids.push(id);
     }
+    let mut turn_ids = Vec::new();
+    for (turn, inner) in turns {
+        for blob in inner {
+            put(format!("agentKv:blob:{}", hex(&blob_id(blob))), blob.clone(), "cursorDiskKV")
+                .await;
+        }
+        turn_ids.push(blob_id(turn));
+        put(format!("agentKv:blob:{}", hex(&blob_id(turn))), turn.clone(), "cursorDiskKV").await;
+    }
     let root = if messages.is_empty() {
         Vec::new()
     } else {
-        Root::encode(&ids, Some(Path::new("/w")))
+        with_turns(Root::encode(&ids, Some(Path::new("/w"))), &turn_ids)
     };
     let root_id = blob_id(&root);
     put(format!("agentKv:blob:{}", hex(&root_id)), root, "cursorDiskKV").await;
@@ -182,6 +202,42 @@ async fn a_native_session_reads_its_messages_diffs_and_turn_usage(dirs: Dirs) {
     let usage = reply.usage().unwrap();
     assert_eq!((usage.input, usage.cache_read, usage.output), (Some(40), Some(60), Some(9)));
     assert_eq!(reply.turn_id().as_deref(), Some("t1"));
+}
+
+/// Two turns that say the same thing each keep their own turn's time and usage.
+#[rstest]
+#[tokio::test]
+async fn a_reply_said_in_two_turns_keeps_each_turns_time_and_usage(dirs: Dirs) {
+    let asked = |text: &str, request: &str| {
+        let mut prompt = prompt(text);
+        prompt["providerOptions"] = json!({"cursor": {"requestId": request}});
+        prompt
+    };
+    let ms = |s: i64| u64::try_from(STARTED_MS + s * 1_000).unwrap();
+    write_store_with_turns(
+        &dirs.host,
+        &[asked("one", "r1"), said("Done."), asked("two", "r2"), said("Done.")],
+        "native",
+        &[
+            turn_blob("r1", ms(1), &[("Done.", ms(2))]),
+            turn_blob("r2", ms(60), &[("Done.", ms(61))]),
+        ],
+    )
+    .await;
+    let turns = [("t1", 3, 10), ("t2", 62, 20)].map(|(id, ended, input)| {
+        let ended = Timestamp::from_millisecond(STARTED_MS + ended * 1_000).unwrap();
+        json!({"turnId": id, "endedAt": ended.to_string(), "inputTokens": input, "outputTokens": 1})
+    });
+    std::fs::write(dirs.host.join(SID).join(USAGE), json!({"turns": turns}).to_string()).unwrap();
+
+    let records = read_all(&dirs).await;
+    let replies: Vec<_> = records.iter().filter(|r| r.role() == Role::Assistant).collect();
+    let at = |s: i64| Timestamp::from_millisecond(STARTED_MS + s * 1_000).unwrap();
+    assert_eq!(replies[0].timestamp(), Some(at(2)));
+    assert_eq!(replies[1].timestamp(), Some(at(61)));
+    assert_eq!(replies[0].turn_id().as_deref(), Some("t1"));
+    assert_eq!(replies[1].turn_id().as_deref(), Some("t2"));
+    assert_eq!(replies[1].usage().unwrap().input, Some(20));
 }
 
 #[rstest]
@@ -329,4 +385,18 @@ async fn a_subagent_names_the_session_that_spawned_it(dirs: Dirs) {
     let records = read_all(&dirs).await;
     assert_eq!(records[0].parent_session(), Some(SessionId::from(parent.to_owned())));
     assert_eq!(records[0].parent_kind(), Some(ParentKind::Subagent));
+}
+
+/// A home reached through a symlink (`/var` is one on macOS) still finds its sessions.
+#[cfg(unix)]
+#[rstest]
+#[tokio::test]
+async fn a_symlinked_home_finds_its_sessions(dirs: Dirs) {
+    let link = dirs.host.with_file_name("linked");
+    std::os::unix::fs::symlink(&dirs.host, &link).unwrap();
+    let mut found = std::pin::pin!(watch(link));
+    write_store(&dirs.host, &[prompt("hi")], "native").await;
+    let next = tokio::time::timeout(std::time::Duration::from_secs(5), found.next());
+    let (id, _) = next.await.expect("a session").unwrap().unwrap();
+    assert_eq!(id, SessionId::from(SID.to_owned()));
 }

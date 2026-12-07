@@ -38,7 +38,7 @@ use crate::harnesstools::session::model::{
 use crate::harnesstools::session::{
     Checkpoint, FilePatch, Message, MessageError, Patch, SessionId,
 };
-use crate::path::PathBufExt as _;
+use crate::path::{AbsPathBuf, PathBufExt as _};
 
 /// The file a session's store is.
 pub(crate) const STORE: &str = "session.sqlite";
@@ -119,6 +119,8 @@ pub(crate) fn watch(
         while !root.is_dir() {
             tokio::time::sleep(ROOT_WAIT).await;
         }
+        // Events name files by their canonical paths (`/private/var/...` on macOS).
+        let root = AbsPathBuf::canonicalize(&root).map_or(root, PathBuf::from);
         let filter_root = root.clone();
         let files = TreeWatcher::builder()
             .filter(move |path| is_store_file(&filter_root, path))
@@ -230,6 +232,7 @@ fn checkpoint(index: usize, id: &BlobId) -> Checkpoint {
 async fn read_store(
     path: PathBuf,
     from: Option<Position>,
+    want_request: bool,
     mut cache: TurnCache,
 ) -> (Result<Option<(Snapshot, usize, bool)>, StoreError>, TurnCache) {
     // In a task of its own: a consumer that stops polling must not hold the database open.
@@ -245,6 +248,7 @@ async fn read_store(
                     start = (found.unwrap_or(0), from.is_some() && found.is_none());
                     start.0
                 },
+                want_request,
                 &mut cache,
             )
             .await;
@@ -312,8 +316,10 @@ pub(crate) fn read(
         // The messages read, and the one the next message not read before follows (see
         // [`Rejoin`]).
         let mut rejoin = Rejoin::default();
+        // The request id of the turn being read: of the last prompt read.
+        let mut request: Option<String> = None;
         loop {
-            let (result, kept) = read_store(path.clone(), position, cache).await;
+            let (result, kept) = read_store(path.clone(), position, request.is_none(), cache).await;
             cache = kept;
             let mut retry = false;
             match result {
@@ -328,6 +334,7 @@ pub(crate) fn read(
                         titled = None;
                         prev = None;
                         taken.clear();
+                        request = None;
                         skip = true;
                         header = keys.is_none();
                     }
@@ -360,6 +367,9 @@ pub(crate) fn read(
                         rejoin.link = Some(message_id(list, from - 1));
                     }
                     rejoin.compacting = false;
+                    if request.is_none() {
+                        request.clone_from(&snapshot.request);
+                    }
                     let session = Session::new(&snapshot);
                     let mut turns = read_usage(&path).await;
                     for index in from..list.len() {
@@ -378,7 +388,11 @@ pub(crate) fn read(
                         safe = at;
                         match serde_json::from_slice::<Value>(blob) {
                             Ok(json) => {
-                                let mut message = session.message(&json, index, list, prev);
+                                if let Some(prompted) = store::prompt_request(blob) {
+                                    request = Some(prompted);
+                                }
+                                let turn = request.as_deref().unwrap_or_default();
+                                let mut message = session.message(&json, index, list, turn, prev);
                                 rejoin.line(&mut message);
                                 prev = message.at_ms;
                                 if message.ends_turn() {
@@ -623,9 +637,10 @@ impl<'a> Session<'a> {
         json: &Value,
         index: usize,
         list: &[BlobId],
+        request: &str,
         prev: Option<i64>,
     ) -> HostMessage {
-        let mut message = HostMessage::from_json(json, &self.snapshot.timing);
+        let mut message = HostMessage::from_json(json, &self.snapshot.timing, request);
         message.id = message_id(list, index);
         message.at_ms = message
             .at_ms
@@ -748,8 +763,9 @@ fn edit_patch(call: &ToolCallId, json: &Value) -> Option<Patch> {
 }
 
 impl HostMessage {
-    /// The message JSON `json` says, timed and with its thinking from `timing`.
-    fn from_json(json: &Value, timing: &Timing) -> Self {
+    /// The message JSON `json` says, timed and with its thinking from `timing`, in the turn of
+    /// request `request`.
+    fn from_json(json: &Value, timing: &Timing, request: &str) -> Self {
         let role = json["role"].as_str().unwrap_or_default();
         let parts: Vec<Value> = match &json["content"] {
             Value::String(text) => vec![serde_json::json!({"type": "text", "text": text})],
@@ -768,9 +784,7 @@ impl HostMessage {
         let mut thinking: Vec<(String, Option<i64>)> = Vec::new();
         if role == "assistant" {
             for key in &keys {
-                if let Some(said) = timing.thinking.get(key) {
-                    thinking.extend(said.iter().cloned());
-                }
+                thinking.extend(timing.thinking(request, key).iter().cloned());
             }
         }
         let mut is_prompt = false;
@@ -798,9 +812,9 @@ impl HostMessage {
                         rest.push(Content::Summary(summary.trim().to_owned()));
                     } else {
                         if role == "assistant"
-                            && let Some(at) = timing.texts.get(text)
+                            && let Some(at) = timing.text(request, text)
                         {
-                            times.push(*at);
+                            times.push(at);
                         }
                         if !text.is_empty() {
                             rest.push(Content::Text(text.to_owned()));

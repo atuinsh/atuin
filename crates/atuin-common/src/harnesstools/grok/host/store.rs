@@ -263,21 +263,38 @@ impl Root {
 
 /// When the steps of a session's turns happened, and the thinking they recorded, keyed by what
 /// the message blobs name them by: a prompt by its request id, a tool call by its id, assistant
-/// text by itself. A message blob says none of it.
+/// text by itself within its turn's request (two turns can say the same). A message blob says
+/// none of it.
 #[derive(Debug, Clone, Default)]
 pub struct Timing {
     /// Request id → when the prompt was sent.
     pub prompts: HashMap<String, i64>,
     /// Tool call id → when it started and finished.
     pub calls: HashMap<String, (Option<i64>, Option<i64>)>,
-    /// Assistant text → when it started.
-    pub texts: HashMap<String, i64>,
-    /// The thinking before a step, by the step's key (`call:<id>` or `text:<text>`), with when
-    /// it started.
-    pub thinking: HashMap<String, Vec<(String, Option<i64>)>>,
+    /// Assistant text, within its turn → when it started.
+    texts: HashMap<String, i64>,
+    /// The thinking before a step, by the step's key (`call:<id>` or `text:<text>`) within its
+    /// turn, with when it started.
+    thinking: HashMap<String, Vec<(String, Option<i64>)>>,
+}
+
+/// The key of `key` within the turn of request `request`.
+fn scoped(request: &str, key: &str) -> String {
+    format!("{request}\n{key}")
 }
 
 impl Timing {
+    /// When assistant text `text` of the turn of request `request` started.
+    #[must_use]
+    pub fn text(&self, request: &str, text: &str) -> Option<i64> {
+        self.texts.get(&scoped(request, text)).copied()
+    }
+
+    /// The thinking before the step `key` of the turn of request `request`.
+    pub fn thinking(&self, request: &str, key: &str) -> &[(String, Option<i64>)] {
+        self.thinking.get(&scoped(request, key)).map_or(&[], Vec::as_slice)
+    }
+
     fn extend(&mut self, other: &Self) {
         self.prompts.extend(other.prompts.iter().map(|(k, v)| (k.clone(), *v)));
         self.calls.extend(other.calls.iter().map(|(k, v)| (k.clone(), *v)));
@@ -322,6 +339,7 @@ fn turn_parts(blob: &[u8]) -> Option<TurnParts> {
 /// The timing of one turn, from its prompt's and steps' blobs.
 fn turn_timing(request: Option<&str>, prompt: Option<&[u8]>, steps: &[&[u8]]) -> Timing {
     let mut timing = Timing::default();
+    let turn = request.unwrap_or_default();
     if let (Some(request), Some(prompt)) = (request, prompt.and_then(wire::fields))
         && let Some(at) = ms(wire::varint_of(&prompt, turn::PROMPT_STARTED))
     {
@@ -347,7 +365,7 @@ fn turn_timing(request: Option<&str>, prompt: Option<&[u8]>, steps: &[&[u8]]) ->
             };
             let said = wire::string(&text, 1).unwrap_or_default();
             if let Some(at) = ms(wire::varint_of(&text, 2)) {
-                timing.texts.entry(said.clone()).or_insert(at);
+                timing.texts.entry(scoped(turn, &said)).or_insert(at);
             }
             format!("text:{said}")
         } else if let Some(call) = wire::bytes(&step, turn::STEP_TOOL) {
@@ -367,7 +385,7 @@ fn turn_timing(request: Option<&str>, prompt: Option<&[u8]>, steps: &[&[u8]]) ->
             continue;
         };
         if !pending.is_empty() {
-            timing.thinking.entry(key).or_default().append(&mut pending);
+            timing.thinking.entry(scoped(turn, &key)).or_default().append(&mut pending);
         }
     }
     timing
@@ -456,6 +474,8 @@ pub struct Snapshot {
     pub root: Root,
     /// The message blobs of `root.messages`, by id (those the store holds).
     pub messages: HashMap<BlobId, Vec<u8>>,
+    /// The request id of the last prompt before the messages read, when it was asked for.
+    pub request: Option<String>,
     pub timing: Timing,
 }
 
@@ -465,6 +485,7 @@ pub struct Snapshot {
 pub async fn snapshot(
     conn: &mut SqliteConnection,
     from: impl FnOnce(&Root) -> usize,
+    want_request: bool,
     cache: &mut TurnCache,
 ) -> Result<Option<Snapshot>, StoreError> {
     let meta = read_meta(conn).await?;
@@ -475,6 +496,11 @@ pub async fn snapshot(
     let root = Root::decode(&root_blob).ok_or_else(|| StoreError::Wire(hex(&root_id)))?;
     let start = from(&root).min(root.messages.len());
     let messages = blobs(conn, root.messages[start..].iter().copied()).await?;
+    let request = if want_request {
+        request_before(conn, &root.messages, start).await?
+    } else {
+        None
+    };
 
     let new: Vec<BlobId> =
         root.turns.iter().copied().filter(|id| !cache.turns.contains_key(id)).collect();
@@ -505,8 +531,38 @@ pub async fn snapshot(
         meta,
         root,
         messages,
+        request,
         timing,
     }))
+}
+
+/// The request id of the last prompt in `list` before `end`, looked for in growing windows back
+/// from it.
+async fn request_before(
+    conn: &mut SqliteConnection,
+    list: &[BlobId],
+    end: usize,
+) -> Result<Option<String>, StoreError> {
+    let (mut stop, mut window) = (end, 32);
+    while stop > 0 {
+        let start = stop.saturating_sub(window);
+        let found = blobs(conn, list[start..stop].iter().copied()).await?;
+        let request = list[start..stop].iter().rev().find_map(|id| prompt_request(found.get(id)?));
+        if request.is_some() {
+            return Ok(request);
+        }
+        (stop, window) = (start, window * 4);
+    }
+    Ok(None)
+}
+
+/// The request id of message blob `blob` when it is a prompt: only prompts carry one.
+pub fn prompt_request(blob: &[u8]) -> Option<String> {
+    let json: Value = serde_json::from_slice(blob).ok()?;
+    if json["role"] != "user" {
+        return None;
+    }
+    json["providerOptions"]["cursor"]["requestId"].as_str().map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -519,6 +575,38 @@ pub(crate) mod tests {
     #[must_use]
     pub fn blob_id(data: &[u8]) -> BlobId {
         sha2::Sha256::digest(data).into()
+    }
+
+    /// A turn of request `request`, its prompt sent at `sent`, saying each text at its time: its
+    /// blob, and the blobs it points at.
+    #[must_use]
+    pub fn turn_blob(request: &str, sent: u64, said: &[(&str, u64)]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let mut prompt = Vec::new();
+        wire::put_uint(&mut prompt, turn::PROMPT_STARTED, sent);
+        let mut agent = Vec::new();
+        wire::put_bytes(&mut agent, turn::USER_MESSAGE, &blob_id(&prompt));
+        let mut inner = vec![prompt];
+        for (text, at) in said {
+            let mut assistant = Vec::new();
+            wire::put_bytes(&mut assistant, 1, text.as_bytes());
+            wire::put_uint(&mut assistant, 2, *at);
+            let mut step = Vec::new();
+            wire::put_bytes(&mut step, turn::STEP_ASSISTANT, &assistant);
+            wire::put_bytes(&mut agent, turn::STEPS, &blob_id(&step));
+            inner.push(step);
+        }
+        wire::put_bytes(&mut agent, turn::REQUEST_ID, request.as_bytes());
+        let mut outer = Vec::new();
+        wire::put_bytes(&mut outer, turn::AGENT_TURN, &agent);
+        (outer, inner)
+    }
+
+    /// `root` listing `turns` as its turns too.
+    pub fn with_turns(mut root: Vec<u8>, turns: &[BlobId]) -> Vec<u8> {
+        for id in turns {
+            wire::put_bytes(&mut root, ROOT_TURNS, id);
+        }
+        root
     }
 
     #[rstest]
@@ -565,7 +653,8 @@ pub(crate) mod tests {
         let timing = turn_timing(Some("r1"), Some(&prompt), &[&think_step, &call_step, &text_step]);
         assert_eq!(timing.prompts["r1"], 100);
         assert_eq!(timing.calls["c1"], (Some(120), Some(130)));
-        assert_eq!(timing.texts["done"], 140);
-        assert_eq!(timing.thinking["call:c1"], vec![("hmm".to_owned(), Some(110))]);
+        assert_eq!(timing.text("r1", "done"), Some(140));
+        assert_eq!(timing.text("r2", "done"), None, "another turn's reply");
+        assert_eq!(timing.thinking("r1", "call:c1"), [("hmm".to_owned(), Some(110))]);
     }
 }
