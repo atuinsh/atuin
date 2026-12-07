@@ -73,6 +73,7 @@ parking_lot = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
+toml = { workspace = true }
 tracing = { workspace = true }
 tracing-futures = { workspace = true }
 unicode-normalization = { workspace = true }
@@ -92,8 +93,8 @@ reqwest = { workspace = true, optional = true }
 reqwest-middleware = { workspace = true, optional = true, features = ["json", "query"] }
 
 # theme
-crossterm = { workspace = true, features = ["serde"] }
-palette = { workspace = true }
+crossterm = { workspace = true }
+ratatui-core = { workspace = true, features = ["serde"] }
 strum = { workspace = true }
 strum_macros = { workspace = true }
 terminal-colorsaurus = { workspace = true }
@@ -110,7 +111,6 @@ rmp-serde = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
-toml = { workspace = true }
 wiremock = { workspace = true }
 
 [lints]

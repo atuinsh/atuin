@@ -17,6 +17,8 @@ atuin-client = { workspace = true }
 crossterm = { workspace = true, features = ["use-dev-tty"] }
 easy-cast = { workspace = true }
 jiff = { workspace = true }
+# Converts the theme's colors to crossterm's, which `stats` prints with.
+ratatui = { workspace = true }
 serde = { workspace = true }
 unicode-segmentation = { workspace = true }
 

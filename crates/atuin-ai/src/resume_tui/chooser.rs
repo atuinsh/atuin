@@ -41,7 +41,6 @@ use ratatui::{Frame, symbols};
 use unicode_width::UnicodeWidthStr;
 
 use super::catchup::{Branch, Held, Why};
-use super::render::style;
 use super::resumer::{NotResumable, ResumePlan};
 use super::source::{SessionRow, harness_label};
 use super::state::{InputAction, LIVE_SECS, Pending, Picked, State};
@@ -455,7 +454,7 @@ impl State {
         theme: &Theme,
     ) -> Option<(Vec<Line<'static>>, usize)> {
         let chooser = self.chooser.as_ref()?;
-        let muted = style(theme, Meaning::Annotation);
+        let muted = theme.style(Meaning::Annotation);
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let choices = self.choices();
         let label_width = choices.iter().map(|c| harness_label(c.harness).width()).max();
@@ -489,9 +488,9 @@ impl State {
                 Span::styled(
                     format!("{label}{pad}  "),
                     if selected {
-                        style(theme, Meaning::Guidance).add_modifier(Modifier::BOLD)
+                        theme.style(Meaning::Guidance).add_modifier(Modifier::BOLD)
                     } else {
-                        style(theme, Meaning::Base)
+                        theme.style(Meaning::Base)
                     },
                 ),
             ];
@@ -533,7 +532,7 @@ impl State {
     pub fn draw_chooser(&self, f: &mut Frame, theme: &Theme) {
         let area = f.area();
         let budget = usize::from(area.width.saturating_sub(4));
-        let muted = style(theme, Meaning::Annotation);
+        let muted = theme.style(Meaning::Annotation);
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let Some((mut lines, selected)) = self.chooser_lines(budget, theme) else {
             return;

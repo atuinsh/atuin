@@ -14,7 +14,7 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::render::{is_fork_live, is_live, repo_name, shown_branch, style};
+use super::render::{is_fork_live, is_live, repo_name, shown_branch};
 use super::source::{SessionRow, harness_label, host_label, shown_title};
 use super::state::State;
 use super::{clock, markdown};
@@ -102,8 +102,8 @@ impl State {
         theme: &Theme,
     ) -> Vec<Line<'static>> {
         let now = (self.now)();
-        let base = style(theme, Meaning::Base);
-        let muted = style(theme, Meaning::Annotation);
+        let base = theme.style(Meaning::Base);
+        let muted = theme.style(Meaning::Annotation);
         let sep = || Span::styled(" · ", muted);
 
         let mut lines = markdown::wrap_plain(
@@ -128,10 +128,10 @@ impl State {
 
         let mut when = Vec::new();
         if is_live(now, row) {
-            when.extend([Span::styled("● live", style(theme, Meaning::AlertInfo)), sep()]);
+            when.extend([Span::styled("● live", theme.style(Meaning::AlertInfo)), sep()]);
         } else if is_fork_live(now, row) {
             when.extend([
-                Span::styled("↳● a fork is live", style(theme, Meaning::AlertInfo)),
+                Span::styled("↳● a fork is live", theme.style(Meaning::AlertInfo)),
                 sep(),
             ]);
         }
@@ -183,8 +183,8 @@ impl State {
         limit: usize,
         theme: &Theme,
     ) -> (Vec<Line<'static>>, bool) {
-        let styles = markdown::Styles::new(theme, style(theme, Meaning::Base));
-        let heading = style(theme, Meaning::Annotation).add_modifier(Modifier::BOLD);
+        let styles = markdown::Styles::new(theme, theme.style(Meaning::Base));
+        let heading = theme.style(Meaning::Annotation).add_modifier(Modifier::BOLD);
         let opts = markdown::Opts {
             width: width.saturating_sub(indent),
             max_lines: limit,
@@ -220,8 +220,8 @@ impl State {
         indent: usize,
         theme: &Theme,
     ) -> Vec<Line<'static>> {
-        let base = style(theme, Meaning::Base);
-        let muted = style(theme, Meaning::Annotation);
+        let base = theme.style(Meaning::Base);
+        let muted = theme.style(Meaning::Annotation);
         let styles = markdown::Styles::new(theme, base);
         let mut parts = self.conversation_parts(row);
         // Each part needs a blank line, its heading and a line of text. Short of that, the match
@@ -324,8 +324,8 @@ pub fn tree_lines(
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    let muted = style(theme, Meaning::Annotation);
-    let base = style(theme, Meaning::Base);
+    let muted = theme.style(Meaning::Annotation);
+    let base = theme.style(Meaning::Base);
     tree_order(root, children)
         .into_iter()
         .map(|(branch, i)| {
@@ -352,7 +352,7 @@ pub fn tree_lines(
                 )
                 .into_owned();
             let (dot, tail_style) = if is_live(now, child) {
-                ("● ", style(theme, Meaning::AlertInfo))
+                ("● ", theme.style(Meaning::AlertInfo))
             } else {
                 ("  ", muted)
             };

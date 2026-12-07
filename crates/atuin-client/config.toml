@@ -316,12 +316,9 @@ enter_accept = true
 ## Color theme to use for rendering in the terminal.
 ## There are some built-in themes, including the base theme ("default"),
 ## "autumn" and "marine". You can add your own themes to `~/.atuin/themes/` as
-## TOML files whose keys should be one or more of AlertInfo, AlertWarn,
-## AlertError, Annotation, Base, Guidance, Important, and the string values as
-## lowercase entries from this list:
-##    https://ogeon.github.io/docs/palette/master/palette/named/index.html
+## TOML files; https://docs.atuin.sh/guide/theming/ describes the format.
 ## If you provide a custom theme file, it should be called "NAME.toml" and the theme below
-## should be the stem, i.e. `theme = "NAME"` for your chosen NAME.
+## should be the stem, i.e. `name = "NAME"` for your chosen NAME.
 # name = "autumn"
 
 [search]

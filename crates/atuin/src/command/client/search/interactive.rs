@@ -19,7 +19,7 @@ use eyre::Result;
 use futures_util::FutureExt;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use ratatui::backend::{CrosstermBackend, FromCrossterm};
+use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{self, Event, KeyEvent, MouseEvent};
 #[cfg(not(target_os = "windows"))]
@@ -1128,7 +1128,7 @@ impl State {
                 .block(Block::default().borders(Borders::NONE))
                 .select(self.tab_index)
                 .style(Style::default())
-                .highlight_style(Style::from_crossterm(theme.as_style(Meaning::Important)));
+                .highlight_style(theme.style(Meaning::Important));
 
             f.render_widget(tabs, tabs_chunk);
         }
@@ -1312,13 +1312,13 @@ impl State {
             ""
         };
         if self.update_needed.is_some() {
-            let error_style: Style = Style::from_crossterm(theme.get_error());
+            let error_style = theme.style(Meaning::AlertError);
             Line::from(Span::styled(
                 format!("Atuin v{VERSION} - UPDATE{pumpkin}"),
                 error_style.add_modifier(Modifier::BOLD),
             ))
         } else {
-            let style: Style = Style::from_crossterm(theme.as_style(Meaning::Base));
+            let style = theme.style(Meaning::Base);
             Line::from(Span::styled(
                 format!("Atuin v{VERSION}{pumpkin}"),
                 style.add_modifier(Modifier::BOLD),
@@ -1353,7 +1353,7 @@ impl State {
 
             _ => unreachable!("invalid tab index"),
         }
-        .style(Style::from_crossterm(theme.as_style(Meaning::Annotation)))
+        .style(theme.style(Meaning::Annotation))
         .alignment(Alignment::Center)
     }
 
@@ -1371,16 +1371,11 @@ impl State {
             Severity::Warn => ("warning: ", Meaning::AlertWarn),
             Severity::Error => ("error: ", Meaning::AlertError),
         };
-        Line::styled(
-            format!("{label}{}", message.text),
-            Style::from_crossterm(theme.as_style(meaning)),
-        )
+        Line::styled(format!("{label}{}", message.text), theme.style(meaning))
     }
 
     fn build_mode_warnings(&self, settings: &Settings, theme: &Theme) -> Text<'static> {
-        let get_style = || {
-            Style::from_crossterm(theme.as_style(Meaning::AlertWarn)).add_modifier(Modifier::BOLD)
-        };
+        let get_style = || theme.style(Meaning::AlertWarn).add_modifier(Modifier::BOLD);
 
         if self.search_mode_state.is_failed_daemon_fuzzy() {
             let msg = if cfg!(feature = "daemon") {
@@ -1396,8 +1391,7 @@ impl State {
         }
 
         let style = get_style();
-        let code_style = Style::from_crossterm(theme.as_style(Meaning::SyntaxCommand))
-            .add_modifier(Modifier::BOLD);
+        let code_style = theme.style(Meaning::SyntaxCommand).add_modifier(Modifier::BOLD);
 
         Text::from(vec![
             Span::styled("Warning: \"skim\" mode was removed; falling back to \"fuzzy\"", style)
@@ -1416,7 +1410,7 @@ impl State {
         Paragraph::new(Text::from(Span::raw(
             self.history_count.map_or_else(String::new, |count| format!("history count: {count}")),
         )))
-        .style(Style::from_crossterm(theme.as_style(Meaning::Annotation)))
+        .style(theme.style(Meaning::Annotation))
         .alignment(Alignment::Right)
     }
 
@@ -1557,8 +1551,7 @@ impl State {
                     .border_type(BorderType::Rounded)
                     .title(format!("{:─>width$}", "", width = chunk_width.saturating_sub(2))),
             ),
-            _ => Paragraph::new(command)
-                .style(Style::from_crossterm(theme.as_style(Meaning::Annotation))),
+            _ => Paragraph::new(command).style(theme.style(Meaning::Annotation)),
         }
     }
 }
@@ -2476,7 +2469,7 @@ mod tests {
         ExitMode, FilterMode, KeymapMode, Preview, PreviewStrategy, SearchMode, Settings, Shells,
         Style, Ui, UiColumn, UiColumnType,
     };
-    use atuin_client::theme::ThemeManager;
+    use atuin_client::theme::{BuiltinTheme, Theme};
     use atuin_common::path::AbsPathBuf;
     use atuin_common::shell::Shell;
     use atuin_common::userio::log::{Message, Severity};
@@ -2554,8 +2547,7 @@ mod tests {
 
     #[rstest]
     fn a_message_for_the_user_shows_until_the_next_key(mut state: State, settings: Arc<Settings>) {
-        let mut themes = ThemeManager::builtin_only();
-        let theme = themes.load_theme("default");
+        let theme = &Theme::builtin(BuiltinTheme::Default);
         state.messages.push(Message {
             severity: Severity::Warn,
             text: "invalid key in keymap config".to_owned(),
@@ -2588,8 +2580,7 @@ mod tests {
     ) {
         let mut settings = Settings::utc();
         settings.timezone = tz.parse().unwrap();
-        let mut themes = ThemeManager::builtin_only();
-        let theme = themes.load_theme("default");
+        let theme = &Theme::builtin(BuiltinTheme::Default);
         state.now = Box::new(move || now);
 
         assert_eq!(state.build_title(&settings, theme).to_string().ends_with('🎃'), pumpkin);
@@ -2787,8 +2778,7 @@ mod tests {
     ) {
         let mut settings = preview_settings(strategy, None);
         settings.style = style;
-        let mut themes = ThemeManager::builtin_only();
-        let theme = themes.load_theme("(none)");
+        let theme = &Theme::UNSTYLED;
         let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
 
         terminal.draw(|f| state.draw(f, results, None, None, &settings, theme, false)).unwrap();
@@ -2844,8 +2834,7 @@ mod tests {
             },
             ..Settings::utc()
         };
-        let mut themes = ThemeManager::builtin_only();
-        let theme = themes.load_theme("default");
+        let theme = &Theme::builtin(BuiltinTheme::Default);
         let results = &corpus[..1];
         let command = &results[0].command;
 
