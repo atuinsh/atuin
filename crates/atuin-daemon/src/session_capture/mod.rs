@@ -8,7 +8,7 @@ mod recovery;
 mod tools;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,7 +23,10 @@ use atuin_client::record::decode::map_parallel;
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_common::encryption::paseto_v4::Key;
 use atuin_common::harnesstools::session::pushed::PushedMessage;
-use atuin_common::harnesstools::session::{AnyMessage, Content, Role, SessionId, ToolCallId};
+use atuin_common::harnesstools::session::synthetic::SYNTHETIC;
+use atuin_common::harnesstools::session::{
+    AnyMessage, Content, Role, SessionId, TitleSource, ToolCallId,
+};
 use atuin_common::sync::BlockingPool;
 use atuin_domain::record::HostId;
 use engine::SessionCaptureEngine;
@@ -444,11 +447,51 @@ impl Sink {
                 seen.insert((session.clone(), source_id));
             }
         }
+        // Synthetic title-only rows carry no conversation of their own. Drop one whose title
+        // already matches the session's stored title for that source, so re-reading a session
+        // whose file was rewritten without a rename does not store duplicate title records.
+        let mut current_titles: HashMap<HarnessSession, BTreeMap<TitleSource, String>> =
+            HashMap::new();
+        for msg in &msgs {
+            if is_synthetic_title_only(msg) && !current_titles.contains_key(&msg.session) {
+                let mut replayed = BTreeMap::new();
+                let changes = self.sidecar.title_changes(&msg.session).await?;
+                for change in changes {
+                    apply_title(&mut replayed, change.source, change.text);
+                }
+                if replayed.is_empty()
+                    && let Some(row) = self.sidecar.get_session(&msg.session).await?
+                    && let Some((source, title)) = row.title_source.zip(row.title)
+                {
+                    replayed.insert(source, title);
+                }
+                current_titles.insert(msg.session.clone(), replayed);
+            }
+        }
         let mut appended = vec![Appended::Duplicate; msgs.len()];
         let (positions, new): (Vec<_>, Vec<_>) = msgs
             .into_iter()
             .enumerate()
-            .filter(|(_, msg)| seen.insert((msg.session.clone(), msg.source_id.clone())))
+            .filter(|(_, msg)| {
+                if !seen.insert((msg.session.clone(), msg.source_id.clone())) {
+                    return false;
+                }
+                if let Some(titles) = current_titles.get_mut(&msg.session)
+                    && let Some(change) = &msg.title_change
+                {
+                    let text = change
+                        .text
+                        .as_deref()
+                        .map(|text| redact_title(text, &self.policy).into_owned());
+                    if is_synthetic_title_only(msg)
+                        && titles.get(&change.source).map(String::as_str) == text.as_deref()
+                    {
+                        return false;
+                    }
+                    apply_title(titles, change.source, text);
+                }
+                true
+            })
             .unzip();
         if new.is_empty() {
             return Ok(appended);
@@ -757,6 +800,39 @@ fn bulky(msg: &Message) -> bool {
 
 /// See [`bulky`].
 const BULKY: usize = 256 * 1024;
+
+/// Whether `msg` is a reader-synthesized title-only row (`atuin-title`).
+fn is_synthetic_title_only(msg: &Message) -> bool {
+    msg.title_change.is_some()
+        && matches!(&msg.role, Role::Other(role) if role == "atuin-title")
+        && msg.source_id.as_ref().starts_with(SYNTHETIC)
+        && msg.content.is_empty()
+        && msg.usage.is_none()
+        && msg.stop_reason.is_none()
+        && msg.model.is_none()
+        && msg.parent_source_id.is_none()
+}
+
+/// Apply a title set or clear to the current title map for each source.
+fn apply_title(
+    titles: &mut BTreeMap<TitleSource, String>,
+    source: TitleSource,
+    text: Option<String>,
+) {
+    match text {
+        Some(text) => {
+            titles.insert(source, text);
+        }
+        None => {
+            titles.remove(&source);
+        }
+    }
+}
+
+/// Redact a title string using the same fallback as [`sanitize`].
+fn redact_title<'a>(text: &'a str, policy: &CapturePolicy) -> Cow<'a, str> {
+    policy.redact(text).unwrap_or(Cow::Borrowed(tools::NOT_REDACTED))
+}
 
 /// Retain conversation text, and of tool calls what `tools` keeps: their inputs and outputs,
 /// unless `threads.capture_tools` is off, `policy` withholds them, or they are over the size limit
@@ -1504,6 +1580,59 @@ mod tests {
         let (from, to) = (id_of(&original.session).await, id_of(&continued.session).await);
         assert_ne!(from, to);
         assert_eq!(uuid::Uuid::from(to).get_version(), Some(uuid::Version::SortRand));
+    }
+
+    /// A synthetic title-only row that repeats the session's current title for that source is
+    /// skipped even under a new source id, while renames back to a previous title and clears are
+    /// kept.
+    #[rstest]
+    #[tokio::test]
+    async fn redundant_synthetic_title_rows_are_skipped_while_renames_are_kept() {
+        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let handle = HarnessSession {
+            harness: HarnessKind::Vscode,
+            session: NativeSessionId::from("vscode-title-dedup".to_owned()),
+        };
+        let title_msg = |id: &str, secs: i64, text: Option<&str>| {
+            let mut msg = sample_message();
+            msg.id = RecordId(atuin_common::utils::uuid_v7());
+            msg.session = handle.clone();
+            msg.source_id = SourceId::from(format!("{SYNTHETIC}title-{id}"));
+            msg.timestamp = Timestamp::from_second(1_768_422_000 + secs).unwrap();
+            msg.role = Role::Other("atuin-title".to_owned());
+            msg.content = Vec::new();
+            msg.model = None;
+            msg.usage = None;
+            msg.stop_reason = None;
+            msg.parent_source_id = None;
+            msg.session_title = text.map(str::to_owned);
+            msg.session_title_source = text.map(|_| TitleSource::Generated);
+            msg.title_change = Some(TitleChange {
+                source: TitleSource::Generated,
+                text: text.map(str::to_owned),
+            });
+            msg
+        };
+
+        assert_eq!(sink.append(title_msg("1", 1, Some("Alpha"))).await.unwrap(), Appended::New);
+        assert_eq!(
+            sink.append(title_msg("2", 2, Some("Alpha"))).await.unwrap(),
+            Appended::Duplicate
+        );
+        assert_eq!(sink.append(title_msg("3", 3, Some("Beta"))).await.unwrap(), Appended::New);
+        assert_eq!(sink.append(title_msg("4", 4, Some("Alpha"))).await.unwrap(), Appended::New);
+        assert_eq!(
+            sink.append(title_msg("5", 5, Some("Alpha"))).await.unwrap(),
+            Appended::Duplicate
+        );
+        assert_eq!(sink.append(title_msg("6", 6, None)).await.unwrap(), Appended::New);
+        assert_eq!(sink.append(title_msg("7", 7, None)).await.unwrap(), Appended::Duplicate);
+
+        let row = sink.sidecar.get_session(&handle).await.unwrap().unwrap();
+        assert_eq!(row.title, None);
+        let changes = sink.sidecar.title_changes(&handle).await.unwrap();
+        let texts: Vec<_> = changes.iter().map(|c| c.text.as_deref()).collect();
+        assert_eq!(texts, [Some("Alpha"), Some("Beta"), Some("Alpha"), None]);
     }
 
     /// An import brings in old conversations by the thousand, which config files must leave
