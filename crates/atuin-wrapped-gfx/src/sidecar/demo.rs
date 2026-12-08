@@ -115,6 +115,7 @@ fn demo_on_terminal(args: &DemoArgs) -> Result<u8, DemoError> {
     use crate::term::{BackendChoice, Hints, Probe, ProbeOptions, Session};
 
     let spawned = Instant::now();
+    super::parent::log_to_file();
     let (start, scenes, reports) = read_fixture(&args.film)?;
     let fps = Fps::new(args.fps)?;
     let gpu = start_gpu(false)?;
@@ -318,6 +319,7 @@ fn probe_json() -> Result<u8, DemoError> {
                 "terminal": caps.terminal.to_string(),
                 "version": caps.version_text,
                 "backend": backend_name(&caps.backend),
+                "transient": transient(&caps.backend),
                 "route": route_name(caps.route),
                 "cells": [caps.grid.cols.get(), caps.grid.rows.get()],
                 "cell_px": [caps.cell.width.get(), caps.cell.height.get()],
@@ -348,6 +350,24 @@ fn probe_json() -> Result<u8, DemoError> {
     let found = json!({ "terminal": terminal, "gpu": gpu });
     let _ = writeln!(io::stdout(), "{found:#}");
     Ok(Exit::Finished.code())
+}
+
+/// Whether kitty takes transient images (`N=1`); `None` for sixel, which has none.
+#[cfg(unix)]
+const fn transient(backend: &crate::term::Backend) -> Option<bool> {
+    use crate::term::{Backend, Transient};
+
+    match backend {
+        Backend::Kitty {
+            transient: Transient::Supported,
+            ..
+        } => Some(true),
+        Backend::Kitty {
+            transient: Transient::Unsupported,
+            ..
+        } => Some(false),
+        Backend::Sixel { .. } => None,
+    }
 }
 
 /// `demo`'s stand-ins for the parent and the viewer.

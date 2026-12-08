@@ -111,6 +111,13 @@ impl Latency {
     };
 }
 
+/// `p50 3.1ms p95 5.2ms max 9.0ms`.
+impl fmt::Display for Latency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "p50 {:.1?} p95 {:.1?} max {:.1?}", self.p50, self.p95, self.max)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualityStep {
     pub at: Duration,
@@ -126,6 +133,21 @@ pub struct Rung {
     pub fps: Fps,
     /// Ambient motion stops once a hold settles.
     pub still: bool,
+}
+
+/// `2304000 px at 60 fps`, then the dither when there is any and `still` on the still rung.
+impl fmt::Display for Rung {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} px at {} fps", self.pixels, self.fps.get())?;
+        match self.dither {
+            Dither::Off => {}
+            Dither::Half | Dither::Full => write!(f, ", dither {:?}", self.dither)?,
+        }
+        if self.still {
+            f.write_str(", still")?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

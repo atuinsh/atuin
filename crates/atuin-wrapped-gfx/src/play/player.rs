@@ -7,10 +7,11 @@
 //! at once, replacing a frame the writer hasn't taken, so a keystroke in the game shows within one
 //! render and one round trip.
 //!
-//! Full redraws (the first sixel frame, resize, recovery from a stall, resume, an area step) and
-//! the too-small notice are submitted as one frame, the clear first. Submitting replaces a frame
-//! the writer hasn't taken yet: as a control message the redraw would go out before that frame,
-//! and the stale frame, placed for the old geometry, would be drawn over the new layout.
+//! Full redraws (the first sixel frame, the first kitty frame in a box short of the window, resize,
+//! recovery from a stall, resume, an area step) and the too-small notice are submitted as one
+//! frame, the clear first. Submitting replaces a frame the writer hasn't taken yet: as a control
+//! message the redraw would go out before that frame, and the stale frame, placed for the old
+//! geometry, would be drawn over the new layout.
 //!
 //! An option with an action (design 08 §8.3) draws the pick and then nothing until the parent
 //! reports: the parent may write to the same terminal (OSC 52), and bytes inside a half-written
@@ -80,6 +81,7 @@ impl Session {
         let result = player.run();
         let (report, film) = player.finish();
         drop(running);
+        log_report(&report, &result);
         result.map(|reason| Played {
             reason,
             report,
@@ -88,8 +90,35 @@ impl Session {
     }
 }
 
+/// The play report at info, as `--report` writes it, without the per-frame timings.
+#[cfg(unix)]
+fn log_report(report: &Report, result: &Result<EndReason, PlayError>) {
+    tracing::info!(
+        reason = result.as_ref().ok().map(tracing::field::debug),
+        error = result.as_ref().err().map(tracing::field::display),
+        elapsed = ?report.elapsed,
+        first_frame = ?report.first_frame,
+        fps = report.fps.get().get(),
+        frames = report.frames_sent,
+        changed = report.ticks_changed,
+        skipped = report.ticks_skipped,
+        unchanged = report.ticks_unchanged,
+        fence = %report.fence_latency,
+        write = %report.write_time,
+        render = %report.render_time,
+        fence_timeouts = report.fence_timeouts,
+        abandoned = report.abandoned_frames,
+        stray = report.stray_answers,
+        steps = report.quality_steps.len(),
+        kitty_errors = report.kitty_errors.len(),
+        medium_changes = report.medium_changes.len(),
+        "playback ended"
+    );
+}
+
 #[cfg(unix)]
 mod unix {
+    use std::num::NonZeroU16;
     use std::os::fd::AsFd as _;
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
@@ -112,7 +141,7 @@ mod unix {
     use crate::play::slot::{Control, Slot};
     use crate::play::{Acks, Blur, Fps, PlayError, PlayOptions};
     use crate::sixel::{self, SixelEncoder};
-    use crate::size::{CellSize, Grid};
+    use crate::size::{CellSize, FrameBox, Grid, PixelScale};
     use crate::term::geometry::{self, Fit, Placement};
     use crate::term::input::InputHandle;
     use crate::term::parse::{Focus, Key, KittyAnswer};
@@ -302,6 +331,9 @@ mod unix {
         backend: Backend,
         grid: Grid,
         cell: CellSize,
+        /// The most pixels a kitty box may have this session, picked before the first frame by
+        /// [`Player::budget`]; `None` for sixel, whose rungs move the box.
+        kitty_budget: Option<u32>,
         placement: Option<Placement>,
         last_spec: Option<F::Spec>,
         next_frame: FrameNo,
@@ -354,6 +386,7 @@ mod unix {
                 backend: caps.backend.clone(),
                 grid: caps.grid,
                 cell: caps.cell,
+                kitty_budget: None,
                 placement: None,
                 last_spec: None,
                 next_frame: FrameNo(0),
@@ -380,8 +413,68 @@ mod unix {
                 renders: Vec::new(),
             };
             player.film.set_ambient(player.pacer.ambient(&player.backend));
+            player.log_ladder();
             player.reflow(now);
             player
+        }
+
+        /// The pixels a frame may have: the rung's, and for kitty no more than the session's box,
+        /// which the first call with room for a frame picks by timing one.
+        fn budget(&mut self, now: Instant) -> u32 {
+            let rung = self.pacer.rung().pixels;
+            if let Some(budget) = self.kitty_budget {
+                return budget.min(rung);
+            }
+            let live = self.live();
+            let (fit, scale) = (live.setup.fit, live.caps.scale);
+            let placement = match self.encoder {
+                Encoder::Kitty(_) => geometry::place(fit, self.grid, self.cell, scale, rung),
+                Encoder::Sixel { .. } => None,
+            };
+            let Some(placement) = placement else {
+                return rung;
+            };
+            let budget = self.time_box(fit, placement, now);
+            self.kitty_budget = Some(budget);
+            budget.min(rung)
+        }
+
+        /// Times our side of a kitty frame in `placement` (render, readback and the frame's
+        /// medium) and gives the pixels [`pacer::affordable`] allows for it. Best effort: a
+        /// failure keeps the box, and the first draw meets it again.
+        fn time_box(&mut self, fit: Fit, placement: Placement, now: Instant) -> u32 {
+            // The fastest of three: the first also makes the GPU's targets for the size.
+            const SAMPLES: usize = 3;
+            let render = placement.render;
+            let pixels = u32::from(render.width().get()) * u32::from(render.height().get());
+            let Encoder::Kitty(kitty) = &self.encoder else {
+                return pixels;
+            };
+            let at = FrameGeometry {
+                grid: geometry::layout_grid(fit, self.grid, placement),
+                render,
+            };
+            let spec = self.film.spec(now, at);
+            let mut fastest = Duration::MAX;
+            for _ in 0..SAMPLES {
+                let timing = Instant::now();
+                let rendered = match self.film.render(&spec, render) {
+                    Ok(rendered) => rendered,
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to time a frame; the box stays");
+                        return pixels;
+                    }
+                };
+                // Dropping the frame unlinks its shared memory object or temp file.
+                if let Err(err) = kitty.encode(self.next_frame, rendered, placement.frame_box) {
+                    tracing::warn!(%err, "failed to time a frame; the box stays");
+                    return pixels;
+                }
+                fastest = fastest.min(timing.elapsed());
+            }
+            let budget = pacer::affordable(pixels, fastest, self.pacer.interval());
+            tracing::info!(took = ?fastest, %render, budget, "timed a frame");
+            budget
         }
 
         /// The loop, until something ends playback.
@@ -879,13 +972,12 @@ mod unix {
             self.needs_clear |= cleared;
         }
 
-        /// `CSI 2J`, then the sixel margins or the tmux layout text (06-sixel.md §6.1, 05-kitty.md
+        /// `CSI 2J`, then the margins, then the tmux layout text (06-sixel.md §6.1, 05-kitty.md
         /// §5.5).
         fn clear(&self, placement: Placement) -> Vec<Segment> {
-            let mut clear = vec![Segment::plain(CLEAR.to_vec())];
-            match &self.encoder {
-                Encoder::Sixel { .. } => clear.push(sixel::margins(self.grid)),
-                Encoder::Kitty(kitty) => clear.extend(kitty.layout_text(placement.frame_box)),
+            let mut clear = vec![Segment::plain(CLEAR.to_vec()), sixel::margins(self.grid)];
+            if let Encoder::Kitty(kitty) = &self.encoder {
+                clear.extend(kitty.layout_text(placement.frame_box));
             }
             clear
         }
@@ -902,14 +994,27 @@ mod unix {
             if step.to.pixels != step.from.pixels {
                 self.reflow(now);
             }
+            tracing::info!(
+                from = %step.from,
+                to = %step.to,
+                why = ?step.why,
+                render = self.placement.map(|placement| tracing::field::display(placement.render)),
+                "quality step"
+            );
+        }
+
+        /// The ladder's start and cap.
+        fn log_ladder(&self) {
+            let ladder = self.pacer.ladder();
+            tracing::info!(start = %ladder.start(), cap = %ladder.cap(), "quality ladder");
         }
 
         /// Places the frame for the current grid and rung; below the minimum, the size note
         /// (design 08 §8.5).
         fn reflow(&mut self, now: Instant) {
+            let budget = self.budget(now);
             let live = self.live();
             let fit = live.setup.fit;
-            let budget = self.pacer.rung().pixels;
             let placement = if geometry::too_small(fit, self.grid, self.cell) {
                 None
             } else {
@@ -919,10 +1024,15 @@ mod unix {
                 self.enter_too_small(now);
                 return;
             };
+            // A box short of the grid needs the margins painted around it.
+            let fills = placement.frame_box.cells == self.grid;
             if self.too_small
-                || self.placement.is_some_and(|old| old.frame_box != placement.frame_box)
+                || self.placement.map_or(!fills, |old| old.frame_box != placement.frame_box)
             {
                 self.needs_clear = true;
+            }
+            if self.placement != Some(placement) {
+                log_placement(placement, self.grid, self.cell, live.caps.scale);
             }
             self.too_small = false;
             self.placement = Some(placement);
@@ -1116,13 +1226,14 @@ mod unix {
         /// switches ladders (08-pacing.md §8.6, design 09 §9.3).
         fn on_medium_change(&mut self, to: KittyMedium, now: Instant) {
             let Backend::Kitty {
+                medium: from,
                 placement,
                 transient,
-                ..
             } = self.backend
             else {
                 return;
             };
+            tracing::info!(?from, ?to, "kitty medium changed");
             self.backend = Backend::Kitty {
                 medium: to,
                 placement,
@@ -1134,6 +1245,7 @@ mod unix {
             if ladder != self.pacer.ladder() {
                 self.pacer.set_ladder(ladder);
                 self.reflow(now);
+                self.log_ladder();
             }
             self.film.set_ambient(self.pacer.ambient(&self.backend));
         }
@@ -1256,6 +1368,29 @@ mod unix {
         Again,
         /// Nothing can carry the frame; it is dropped.
         Nothing,
+    }
+
+    /// A new frame box at info: its cells and where they start, the device pixels they cover, and
+    /// the frame drawn into them, which equal those pixels for kitty.
+    fn log_placement(placement: Placement, grid: Grid, cell: CellSize, scale: PixelScale) {
+        let FrameBox { row, col, cells } = placement.frame_box;
+        let s = u32::from(scale.get().get());
+        let device = |cells: NonZeroU16, cell: NonZeroU16| {
+            u32::from(cells.get()) * u32::from(cell.get()) * s
+        };
+        tracing::info!(
+            grid = %format_args!("{}x{}", grid.cols, grid.rows),
+            cells = %format_args!("{}x{}", cells.cols, cells.rows),
+            at = %format_args!("{row};{col}"),
+            device = %format_args!(
+                "{}x{}",
+                device(cells.cols, cell.width),
+                device(cells.rows, cell.height)
+            ),
+            render = %placement.render,
+            scale = scale.get().get(),
+            "frame placed"
+        );
     }
 
     fn encoder(live: &Live, acks: Acks) -> Encoder {

@@ -14,6 +14,7 @@ use super::{Caps, Hints, Probe, ProbeError, ProbeOptions, Session, Unsupported};
 #[cfg(unix)]
 use super::{
     JobControl, Live, SessionEnv,
+    decide::BackendText,
     probe::{self, Outcome, ProbeTty},
     restore::{RestoreGuard, RestoreState, Teardown, final_wait},
     signals::{self, ActiveGuard},
@@ -95,8 +96,12 @@ impl Session {
         };
         let ready = match probe::run(tty, hints, options, &env, started)? {
             Outcome::Ready(ready) => *ready,
-            Outcome::Unsupported(unsupported) => return Ok(Probe::Unsupported(unsupported)),
+            Outcome::Unsupported(unsupported) => {
+                tracing::info!(%unsupported, "the probe declined");
+                return Ok(Probe::Unsupported(unsupported));
+            }
         };
+        log_caps(&ready.caps);
         let teardown = Teardown::new(&ready.caps, &ready.setup);
         let wait = final_wait(ready.caps.route);
         opened.restore.state().set_teardown(teardown, wait);
@@ -123,6 +128,25 @@ impl Session {
             },
         }))
     }
+}
+
+/// What the probe picked, at info.
+#[cfg(unix)]
+fn log_caps(caps: &Caps) {
+    tracing::info!(
+        terminal = %caps.terminal,
+        version = caps.version_text.as_deref().map(tracing::field::debug),
+        backend = %BackendText(&caps.backend),
+        route = ?caps.route,
+        fence = ?caps.fence,
+        sync = ?caps.sync,
+        grid = %format_args!("{}x{}", caps.grid.cols, caps.grid.rows),
+        cell = %format_args!("{}x{}", caps.cell.width, caps.cell.height),
+        scale = caps.scale.get().get(),
+        round_trip = ?caps.round_trip,
+        notes = ?caps.notes,
+        "the probe picked a backend"
+    );
 }
 
 /// 04 §4.1 checks 3-6, before anything touches the terminal: the side-car runs them before it

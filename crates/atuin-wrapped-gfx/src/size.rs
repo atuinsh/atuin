@@ -2,8 +2,9 @@
 
 use std::num::{NonZeroU8, NonZeroU16};
 
-/// A width and height in pixels, each 1 to 8192.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A width and height in pixels, each 1 to 8192. `Display` gives `1920x1080`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, derive_more::Display)]
+#[display("{width}x{height}")]
 pub struct PixelSize {
     width: NonZeroU16,
     height: NonZeroU16,

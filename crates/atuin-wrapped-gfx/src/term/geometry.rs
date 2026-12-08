@@ -1,9 +1,14 @@
 //! Cell size, frame box and render size (04-detection.md §4.8, 06 §6.1, 08 §8.6, 09 §9.5).
 //!
-//! Kitty stretches an image over its box, so its box is the whole grid and the render size only
-//! keeps the box's aspect. Sixel shows images at their pixel size, so the image area is the grid
-//! minus the last row (a sixel reaching the last row scrolls VTE, Konsole, mlterm and tmux), and
-//! any cap shrinks the box itself, centred at a cell origin.
+//! A frame is drawn at its box's device pixels, one image pixel to one screen pixel. Kitty scales
+//! an image to its `c=`/`r=` cells, so a kitty frame is exactly its box's cells times the cell
+//! size. Sixel shows images at their pixel size, so the image area is the grid minus the last row
+//! (a sixel reaching the last row scrolls VTE, Konsole, mlterm and tmux). For both, a budget or a
+//! cap below the window's pixels shrinks the box itself, centred at a cell origin, never the
+//! frame inside it.
+//!
+//! [`PixelScale`] turns reported pixels into device pixels where the terminal reports points
+//! (iTerm2 on a Retina display); every other terminal is taken at its word.
 
 use std::num::NonZeroU16;
 
@@ -39,7 +44,9 @@ const TMUX_MADE_UP_CELL: (u16, u16) = (16, 32);
 /// Sixel rows are drawn six pixels at a time.
 const SIXEL_ROWS: u32 = 6;
 
-/// Placement for a pixel budget (a rung's pixel count); `None` when the window is too small.
+/// Placement for a pixel budget: the device pixels a kitty frame may have, or a sixel rung's
+/// pixel count in reported pixels. `None` when the window is too small, or a kitty cell is wider
+/// or taller than the renderer's [`MAX_TEXTURE_DIMENSION`].
 #[must_use]
 pub fn place(
     fit: Fit,
@@ -52,7 +59,7 @@ pub fn place(
         return None;
     }
     match fit {
-        Fit::Kitty => place_kitty(grid, cell, budget),
+        Fit::Kitty => place_kitty(grid, cell, scale, budget),
         Fit::Sixel(limits) => place_sixel(limits, grid, cell, scale, budget),
     }
 }
@@ -108,17 +115,41 @@ fn image_area(fit: Fit, grid: Grid, cell: CellSize, scale: PixelScale) -> (u32, 
     )
 }
 
-fn place_kitty(grid: Grid, cell: CellSize, budget: u32) -> Option<Placement> {
-    let area = image_area(Fit::Kitty, grid, cell, PixelScale::ONE);
-    let (width, height) = render_size(area, 1.0, u64::from(budget), 2)?;
+/// The box keeps the grid's aspect within `budget`, and each side keeps at least 480x270 px and
+/// at most [`MAX_TEXTURE_DIMENSION`] on its own; the frame is the box's device pixels exactly.
+fn place_kitty(grid: Grid, cell: CellSize, scale: PixelScale, budget: u32) -> Option<Placement> {
+    let s = u32::from(scale.get().get());
+    let cell_width = u32::from(cell.width.get()).saturating_mul(s);
+    let cell_height = u32::from(cell.height.get()).saturating_mul(s);
+    let (width, height) = image_area(Fit::Kitty, grid, cell, scale);
+    let by_budget = (f64::from(budget) / (f64::from(width) * f64::from(height))).sqrt();
+    let (min_width, min_height) = MIN_AREA;
+    let cols = box_side(grid.cols, by_budget, cell_width, min_width)?;
+    let rows = box_side(grid.rows, by_budget, cell_height, min_height)?;
+    let offset = |free: NonZeroU16, used: NonZeroU16| {
+        NonZeroU16::new(free.get().saturating_sub(used.get()) / 2 + 1)
+    };
+    let px = |cells: NonZeroU16, cell: u32| u16::try_from(u32::from(cells.get()) * cell).ok();
     Some(Placement {
         frame_box: FrameBox {
-            row: NonZeroU16::MIN,
-            col: NonZeroU16::MIN,
-            cells: grid,
+            row: offset(grid.rows, rows)?,
+            col: offset(grid.cols, cols)?,
+            cells: Grid { cols, rows },
         },
-        render: PixelSize::new(width, height).ok()?,
+        render: PixelSize::new(px(cols, cell_width)?, px(rows, cell_height)?).ok()?,
     })
+}
+
+/// The cells of one side of a kitty box: `cells` scaled by `k`, raised to reach `min_px` and
+/// lowered to fit [`MAX_TEXTURE_DIMENSION`], never more than `cells`. `None` when not one cell
+/// fits the texture.
+fn box_side(cells: NonZeroU16, k: f64, cell_px: u32, min_px: u16) -> Option<NonZeroU16> {
+    // The epsilon keeps `k = 1` from landing one cell short.
+    let scaled = crate::num::floor_u32(f64::from(cells.get()) * k + 1e-6);
+    let least = u32::from(min_px).div_ceil(cell_px.max(1));
+    let most = MAX_TEXTURE_DIMENSION / cell_px.max(1);
+    let side = scaled.max(least).min(most).min(u32::from(cells.get()));
+    NonZeroU16::new(u16::try_from(side).ok()?)
 }
 
 fn place_sixel(
@@ -181,8 +212,8 @@ fn render_size(area: (u32, u32), hard: f64, budget: u64, height_step: u32) -> Op
 /// The grid the film lays out on at `placement`: the frame box's cells, but never fewer than
 /// Taylor's 80x24 where the image area has them.
 ///
-/// A sixel box shrinks with the pixel budget, and her layout drops rows that fall off a grid
-/// below 80x24; on that grid the budget shrinks the text instead.
+/// A box shrinks with the pixel budget, and her layout drops rows that fall off a grid below
+/// 80x24; on that grid the budget shrinks the text instead.
 #[must_use]
 pub fn layout_grid(fit: Fit, grid: Grid, placement: Placement) -> Grid {
     let (min_cols, min_rows) = MIN_GRID;

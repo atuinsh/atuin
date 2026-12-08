@@ -33,8 +33,8 @@ const SIXEL_REGISTERS: NonZeroU16 = NonZeroU16::MIN.saturating_add(255);
 const ITERM_MAX_ROWS: NonZeroU16 = NonZeroU16::MIN.saturating_add(254);
 /// The oldest kitty that draws Unicode placeholders, as (major, minor).
 const KITTY_PLACEHOLDERS: (u32, u32) = (0, 28);
-/// The cell size when nothing reported one: kitty stretches to the cells anyway, and 10x20 is
-/// Windows Terminal's virtual sixel cell.
+/// The cell size when nothing reported one: kitty scales the frame to its cells, so it plays,
+/// though not one image pixel to one screen pixel; 10x20 is Windows Terminal's virtual sixel cell.
 const KITTY_CELL: CellSize = CellSize {
     width: NonZeroU16::MIN.saturating_add(7),
     height: NonZeroU16::MIN.saturating_add(15),
@@ -152,7 +152,8 @@ impl fmt::Display for Caps {
     }
 }
 
-struct BackendText<'a>(&'a Backend);
+/// `kitty, shared memory, cells, N=1` or `sixel, 256 registers, largest unlimited`.
+pub(super) struct BackendText<'a>(pub(super) &'a Backend);
 
 impl fmt::Display for BackendText<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -473,6 +474,9 @@ pub fn decide(
     } else {
         ResizeReports::Off
     };
+    let iterm = is_iterm(answers.version.as_deref(), hints);
+    // iTerm2 reports points; every other terminal is taken to report device pixels.
+    let scale = answers.backing_scale.filter(|_| iterm).unwrap_or(PixelScale::ONE);
     match pick {
         Pick::Kitty {
             media,
@@ -485,7 +489,7 @@ pub fn decide(
                 transient: media.transient,
             };
             Ok(Decision {
-                caps: caps(backend, known_cell.unwrap_or(KITTY_CELL), PixelScale::ONE, fence),
+                caps: caps(backend, known_cell.unwrap_or(KITTY_CELL), scale, fence),
                 fallbacks: media.fallbacks,
                 fit: Fit::Kitty,
                 resize_reports,
@@ -493,7 +497,6 @@ pub fn decide(
             })
         }
         Pick::Sixel { fence } => {
-            let iterm = is_iterm(answers.version.as_deref(), hints);
             let limits = SixelLimits {
                 max: answers.largest.or_else(|| largest_by_brand(answers.version.as_deref())),
                 max_text_rows: iterm.then_some(ITERM_MAX_ROWS),
@@ -502,7 +505,6 @@ pub fn decide(
             if too_small_for(fit) {
                 return Err(too_small_error(grid));
             }
-            let scale = answers.backing_scale.filter(|_| iterm).unwrap_or(PixelScale::ONE);
             let (count, registers) = sixel_registers(&answers.registers);
             let backend = Backend::Sixel {
                 registers: count,

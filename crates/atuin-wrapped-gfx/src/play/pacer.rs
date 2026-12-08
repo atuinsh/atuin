@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use super::Fps;
 use super::fence::Done;
 use super::report::{Rung, StepReason};
+use crate::gpu::MAX_TEXTURE_DIMENSION;
 use crate::look::AmbientRate;
 use crate::sixel::Dither;
 use crate::term::{Backend, FenceKind, KittyMedium, Route, Transient, Zlib};
@@ -42,6 +43,12 @@ const CLEAN_TICKS_TO_STEP_UP: u32 = 90;
 const STEP_UP_AFTER_DOWN: Duration = Duration::from_secs(5);
 /// Step-downs from one rung that make it the ceiling: stops oscillating near the edge.
 const DOWNS_FOR_CEILING: u8 = 2;
+/// Our side's share of the interval at the session's kitty box. The timed frame is the film's
+/// opening, and the film's busy frames cost about 1.5 times the median at native size (5.9 ms
+/// p95, 4.0 ms p50 at 3800x2032 on an M5 Pro), so this leaves room for them and the terminal.
+const BOX_SHARE: f64 = 0.4;
+/// The smallest box [`affordable`] shrinks to: below it, the frame rate is the better lever.
+const MIN_BOX_PIXELS: u32 = 518_400;
 /// Bytes a sixel frame through tmux may have: tmux drops DCS strings over 1 MiB silently.
 pub const TMUX_DCS_MAX_BYTES: usize = 1_000_000;
 /// Frames in flight off a remote route: the terminal parses frame n+1 while it reads n.
@@ -71,36 +78,31 @@ const fn still(pixels: u32, dither: Dither) -> Rung {
     }
 }
 
-/// Kitty shared memory on a local route with DA1 fences: the only ladder at 60 fps. Size goes
-/// before rate, since 60 to 30 is the most visible change in motion (design 09 §9.2).
-const KITTY_SHM: [Rung; 7] = [
-    rung(2_304_000, Dither::Off, SIXTY),
-    rung(1_024_000, Dither::Off, SIXTY),
-    rung(1_024_000, Dither::Off, Fps::THIRTY),
-    rung(518_400, Dither::Off, Fps::THIRTY),
-    rung(518_400, Dither::Off, TWENTY),
-    rung(518_400, Dither::Off, FIFTEEN),
-    still(518_400, Dither::Off),
-];
+/// The largest frame the renderer draws: `geometry::place` gives a kitty box the window's own
+/// pixels, up to [`MAX_TEXTURE_DIMENSION`] a side.
+const NATIVE: u32 = MAX_TEXTURE_DIMENSION * MAX_TEXTURE_DIMENSION;
 
-const KITTY_FILE: [Rung; 6] = [
-    rung(2_304_000, Dither::Off, Fps::THIRTY),
-    rung(1_024_000, Dither::Off, Fps::THIRTY),
-    rung(518_400, Dither::Off, Fps::THIRTY),
-    rung(518_400, Dither::Off, TWENTY),
-    rung(518_400, Dither::Off, FIFTEEN),
-    still(518_400, Dither::Off),
-];
+/// A kitty ladder: every rung draws `pixels`, so a step changes the frame rate only and the box
+/// keeps its size for the session. A box that changed size would move the film's layout with it.
+const fn kitty_rungs(pixels: u32) -> [Rung; 5] {
+    [
+        rung(pixels, Dither::Off, SIXTY),
+        rung(pixels, Dither::Off, Fps::THIRTY),
+        rung(pixels, Dither::Off, TWENTY),
+        rung(pixels, Dither::Off, FIFTEEN),
+        still(pixels, Dither::Off),
+    ]
+}
 
-const KITTY_DIRECT: [Rung; 7] = [
-    rung(1_024_000, Dither::Off, Fps::THIRTY),
-    rung(518_400, Dither::Off, Fps::THIRTY),
-    rung(230_400, Dither::Off, Fps::THIRTY),
-    rung(129_600, Dither::Off, Fps::THIRTY),
-    rung(129_600, Dither::Off, TWENTY),
-    rung(129_600, Dither::Off, FIFTEEN),
-    still(129_600, Dither::Off),
-];
+/// Kitty shared memory or temp files with `N=1`: the window's own pixels, which [`affordable`]
+/// shrinks on a machine too slow for them.
+const KITTY_NATIVE: [Rung; 5] = kitty_rungs(NATIVE);
+/// Without `N=1`, kitty writes every frame to its disk cache (05-kitty.md §5.1).
+const KITTY_DISK_CACHE: [Rung; 5] = kitty_rungs(1_024_000);
+/// Kitty direct frames cross the tty as base64: kitty took 960x540 at 66 fps and 1280x720 at
+/// 37.6 fps (05-kitty.md §5.1).
+const KITTY_DIRECT_LOCAL: [Rung; 5] = kitty_rungs(518_400);
+const KITTY_DIRECT_REMOTE: [Rung; 5] = kitty_rungs(230_400);
 
 const SIXEL: [Rung; 9] = [
     rung(1_024_000, Dither::Full, Fps::THIRTY),
@@ -125,8 +127,9 @@ pub struct Ladder {
 impl Ladder {
     /// The ladder for `backend` on `route` with `fence` (08-pacing.md §8.6, design 09 §9.2).
     ///
-    /// Kitty direct starts at 230,400 px with a 518,400 cap whenever the route is not local,
-    /// zlib or not, since a remote link without zlib carries even more bytes.
+    /// Kitty plays at 60 fps only from shared memory on a local route with DA1 fences, else at
+    /// 30, and never climbs above its start. Kitty direct gets a 230,400 px box whenever the
+    /// route is not local, zlib or not, since a remote link without zlib carries even more bytes.
     #[must_use]
     pub const fn new(backend: &Backend, route: Route, fence: FenceKind) -> Self {
         let local = matches!(route, Route::Local);
@@ -136,34 +139,47 @@ impl Ladder {
                 medium: KittyMedium::SharedMemory,
                 transient: Transient::Supported,
                 ..
-            } if shm_60 => (&KITTY_SHM, 0, 0),
+            } if shm_60 => (&KITTY_NATIVE, 0, 0),
             Backend::Kitty {
                 medium: KittyMedium::SharedMemory,
                 transient: Transient::Unsupported,
                 ..
-            } if shm_60 => (&KITTY_SHM, 1, 1),
+            } if shm_60 => (&KITTY_DISK_CACHE, 0, 0),
             Backend::Kitty {
                 medium: KittyMedium::SharedMemory | KittyMedium::TempFile,
                 transient: Transient::Supported,
                 ..
-            } => (&KITTY_FILE, 0, 0),
+            } => (&KITTY_NATIVE, 1, 1),
             Backend::Kitty {
                 medium: KittyMedium::SharedMemory | KittyMedium::TempFile,
                 transient: Transient::Unsupported,
                 ..
-            } => (&KITTY_FILE, 1, 1),
+            } => (&KITTY_DISK_CACHE, 1, 1),
             Backend::Kitty {
                 medium: KittyMedium::Direct { .. },
                 ..
-            } if local => (&KITTY_DIRECT, 1, 0),
+            } if local => (&KITTY_DIRECT_LOCAL, 1, 1),
             Backend::Kitty {
                 medium: KittyMedium::Direct { .. },
                 ..
-            } => (&KITTY_DIRECT, 2, 1),
+            } => (&KITTY_DIRECT_REMOTE, 1, 1),
             Backend::Sixel { .. } if local => (&SIXEL, 1, 0),
             Backend::Sixel { .. } => (&SIXEL, 4, 0),
         };
         Self { rungs, start, cap }
+    }
+
+    /// The rung playback starts at.
+    #[must_use]
+    pub const fn start(self) -> Rung {
+        // `new` only picks indices of its own ladder.
+        self.rungs[self.start]
+    }
+
+    /// The best rung the governor may step up to.
+    #[must_use]
+    pub const fn cap(self) -> Rung {
+        self.rungs[self.cap]
     }
 }
 
@@ -223,6 +239,20 @@ pub fn cost(done: &Done) -> Option<Duration> {
         .write_end
         .map_or(Duration::ZERO, |end| end.saturating_duration_since(done.write_start));
     Some(latency.max(write))
+}
+
+/// The pixel budget of a kitty box of `pixels` whose frame took `took` on our side: `pixels`
+/// when that fits [`BOX_SHARE`] of `interval`, else fewer in proportion, at least
+/// [`MIN_BOX_PIXELS`].
+#[must_use]
+pub fn affordable(pixels: u32, took: Duration, interval: Duration) -> u32 {
+    let allowed = BOX_SHARE * interval.as_secs_f64();
+    let took = took.as_secs_f64();
+    if took <= allowed {
+        return pixels;
+    }
+    let scaled = crate::num::floor_u32(f64::from(pixels) * allowed / took);
+    scaled.max(MIN_BOX_PIXELS).min(pixels)
 }
 
 /// A tick that is due.
