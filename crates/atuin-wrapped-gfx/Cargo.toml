@@ -1,0 +1,64 @@
+[package]
+name = "atuin-wrapped-gfx"
+edition = "2024"
+description = "Plays Atuin Wrapped with GPU shaders in the terminal, over kitty graphics or sixel"
+
+authors.workspace = true
+homepage.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+# a path, not `workspace = true`: the workspace table gains the entry when atuin depends on it
+atuin-wrapped-film = { path = "film", version = "18.26.0" }
+base64 = { workspace = true }
+bytemuck = { version = "1", features = ["derive"] }
+clap = { workspace = true }
+derive_more = { workspace = true }
+flate2 = { workspace = true }
+# civil times of the first command
+jiff = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# ATUIN_WRAPPED_GFX_LOG writes to a file only
+tracing-subscriber = { workspace = true }
+# graphemes, as Taylor's player counts them
+unicode-normalization = { workspace = true }
+unicode-segmentation = { workspace = true }
+# cell widths, as Taylor's layout measures them
+unicode-width = { workspace = true }
+# her typing-jitter seed (xxh3)
+xxhash-rust = { workspace = true }
+# the archetype collages' photos are greyscale JPEGs, decoded straight to luma; without the
+# x86 and neon SIMD paths the dist binary is 50 KB smaller and all 25 decode 1 ms slower
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+# pollster blocks on wgpu's adapter and device futures; no async runtime in the side-car
+pollster = "0.4"
+# mm and shm: kitty's shared-memory transfer (t=s) needs shm_open(3) and mmap(2)
+rustix = { workspace = true, features = ["mm", "shm"] }
+# signal flags, a conditional default action and a self-pipe for the input thread
+signal-hook = "0.3"
+
+# Pinned exactly: wgpu breaks its API in most majors (three breaks moving to 31).
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "=31.0.1", default-features = false, features = ["std", "wgsl", "metal"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+wgpu = { version = "=31.0.1", default-features = false, features = ["std", "wgsl", "vulkan"] }
+
+[build-dependencies]
+# deflates what build.rs embeds
+flate2 = { workspace = true }
+# build.rs bakes the bundled faces' outlines and advances; no shaping needed
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

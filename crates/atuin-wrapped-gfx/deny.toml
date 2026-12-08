@@ -1,0 +1,14 @@
+# cargo-deny config scoped to atuin-wrapped-gfx: a library crate must not depend on eyre or anyhow.
+#   cargo deny --manifest-path crates/atuin-wrapped-gfx/Cargo.toml --all-features check bans
+# The example is a binary and uses eyre, so dev-dependencies are left out of the graph.
+[graph]
+all-features = true
+exclude-dev = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+deny = [
+    { crate = "eyre", reason = "eyre and anyhow are considered anti-patterns for library crates. atuin-wrapped-gfx is a library crate." },
+    { crate = "anyhow", reason = "eyre and anyhow are considered anti-patterns for library crates. atuin-wrapped-gfx is a library crate." },
+]

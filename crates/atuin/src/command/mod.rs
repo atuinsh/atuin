@@ -55,6 +55,11 @@ pub enum AtuinCmd {
     #[command(hide = true)]
     GenReference,
 
+    // Plumbing: `atuin wrapped` runs atuin itself with this to play the shader film.
+    #[cfg(feature = "wrapped-gfx")]
+    #[command(hide = true)]
+    WrappedGfx(atuin_wrapped_gfx::Sidecar),
+
     #[command(about = fl!("cmd-contributors"))]
     #[couture(category = "advanced")]
     Contributors,
@@ -76,6 +81,9 @@ impl AtuinCmd {
         let _log_guard = match &self {
             #[cfg(feature = "client")]
             Self::Client(_) => None,
+            // The side-car's stderr is the terminal it draws on; it logs to ATUIN_WRAPPED_GFX_LOG.
+            #[cfg(feature = "wrapped-gfx")]
+            Self::WrappedGfx(_) => None,
             _ => Some(crate::logs::LogCtx::try_enable("atuin", &LogConfig::stderr_only())?),
         };
 
@@ -94,6 +102,9 @@ impl AtuinCmd {
                 eprintln!("atuin pty-proxy currently supports unix platforms");
                 std::process::exit(1);
             }
+
+            #[cfg(feature = "wrapped-gfx")]
+            Self::WrappedGfx(sidecar) => std::process::exit(i32::from(sidecar.run())),
 
             Self::Contributors => {
                 contributors::run();

@@ -27,6 +27,8 @@ atuin-scripts = { path = "crates/atuin-scripts", version = "18.26.0" }
 atuin-server = { path = "crates/atuin-server", version = "18.26.0" }
 atuin-vt100 = "0.19"
 atuin-vte = "0.15"
+atuin-wrapped-film = { path = "crates/atuin-wrapped-gfx/film", version = "18.26.0" }
+atuin-wrapped-gfx = { path = "crates/atuin-wrapped-gfx", version = "18.26.0" }
 
 ansi-to-tui = { version = "8", default-features = false }
 arboard = { version = "3", default-features = false }
@@ -226,6 +228,15 @@ regex-automata.opt-level = 3
 regex-syntax.opt-level = 3
 aho-corasick.opt-level = 3
 memchr.opt-level = 3
+# `atuin wrapped` in a debug build: the shader side-car answers within the driver's 2 s and
+# draws a frame in about 1.5 ms, as in release, only with these optimised.
+atuin-wrapped-gfx.opt-level = 3
+naga.opt-level = 3
+wgpu.opt-level = 3
+wgpu-core.opt-level = 3
+wgpu-hal.opt-level = 3
+zune-jpeg.opt-level = 3
+zune-core.opt-level = 3
 
 # The profile that 'cargo dist' will build with
 [profile.dist]

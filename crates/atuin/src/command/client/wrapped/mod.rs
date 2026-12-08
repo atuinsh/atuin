@@ -37,6 +37,7 @@ mod facts;
 mod period;
 mod player;
 mod scenes;
+mod sidecar;
 mod summary;
 mod verdict;
 mod wording;
@@ -89,6 +90,13 @@ async fn run_on(
     let effects = effects(demo);
     let build = |facts: &Facts| feature(facts, &env, effects);
     let perform = |action: &Action| perform_action(action, effects, &env);
+    // The shader film plays when the terminal and the GPU can; otherwise the facts, maybe still
+    // loading, go on to the cell film.
+    let facts: sidecar::LoadFacts<'_> = Box::pin(facts);
+    let facts = match sidecar::play(number, demo.is_some(), facts, &build, &perform).await? {
+        sidecar::Outcome::Played => return Ok(()),
+        sidecar::Outcome::Declined(facts) => facts,
+    };
     play(opening, facts, build, perform).await
 }
 

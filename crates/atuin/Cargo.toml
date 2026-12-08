@@ -54,6 +54,7 @@ default = [
     "ai",
     "pty-proxy",
     "octavo",
+    "wrapped-gfx",
 ]
 client = ["atuin-client"]
 sync = ["atuin-client/sync"]
@@ -66,6 +67,9 @@ ai = [
     "dep:rustrict",
 ]
 pty-proxy = ["dep:atuin-pty-proxy"]
+# `atuin wrapped` plays the shader film when the terminal and the GPU can, running atuin itself as
+# the side-car (`atuin wrapped-gfx`); without it, the cell film always plays.
+wrapped-gfx = ["client", "dep:atuin-wrapped-gfx"]
 # Compiled in, but nothing reaches Atuin Hub until the user's own atuin.lua sets
 # `upload.threads`, which `atuin setup --hub` writes.
 octavo = [
@@ -118,6 +122,9 @@ atuin-kv = { workspace = true }
 atuin-octavo = { workspace = true, optional = true }
 atuin-pty-proxy = { workspace = true, optional = true }
 atuin-scripts = { workspace = true }
+# the parent side of the shader film: starts and talks to the side-car
+atuin-wrapped-film = { workspace = true, features = ["driver"] }
+atuin-wrapped-gfx = { workspace = true, optional = true }
 
 ansi-to-tui = { workspace = true }
 async-stream = { workspace = true, optional = true }

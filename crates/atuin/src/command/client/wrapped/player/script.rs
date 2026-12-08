@@ -15,8 +15,11 @@ use super::prose::Prose;
 /// One scene of the film.
 #[derive(Debug, Clone)]
 pub struct Scene {
-    /// The name that tests use to tell scenes apart.
-    #[cfg_attr(not(test), expect(dead_code, reason = "only tests read scene names"))]
+    /// The name that tests and the shader film use to tell scenes apart.
+    #[cfg_attr(
+        not(any(test, all(unix, feature = "wrapped-gfx"))),
+        expect(dead_code, reason = "only tests and the shader film read scene names")
+    )]
     pub name: &'static str,
     pub steps: Vec<Step>,
     pub ending: Ending,
