@@ -18,8 +18,8 @@
 # grows.
 #
 # Queues: light jobs use the cluster's default queue (linux-small, 2 vCPU).
-# Compile-bound jobs use linux-large (8 vCPU) and macOS jobs macos-large
-# (12 vCPU), both default queues in every Buildkite cluster. Windows jobs
+# Compile-bound jobs use linux-large (8 vCPU), a default queue in every
+# Buildkite cluster. macOS jobs use atuin-mac-small. Windows jobs
 # use windows-large (8 vCPU), a hosted Windows queue made for this pipeline.
 # The aarch64-linux Nix builds use linux-arm64-large (8 vCPU), a hosted arm64
 # Linux queue also made for this pipeline.
@@ -66,8 +66,8 @@ common:
     BUILDKITE_TEST_ENGINE_TEST_RUNNER: custom
     BUILDKITE_TEST_ENGINE_TEST_CMD: "python3 .buildkite/scripts/nextest-bktec.py run {{testExamples}}"
     BUILDKITE_TEST_ENGINE_RESULT_PATH: test-results/test-engine.json
-  - &macos-large
-    queue: macos-large
+  - &macos
+    queue: atuin-mac-small
   - &windows-large
     queue: windows-large
 
@@ -187,7 +187,7 @@ steps:
   # Linux agents run.
   - label: ":test_tube: Tests (macOS) %n"
     key: tests-macos
-    agents: *macos-large
+    agents: *macos
     # ~30s of test time, so one job builds and runs them. Raising this needs
     # the build split back out into its own step.
     parallelism: 1
@@ -246,7 +246,7 @@ steps:
   - label: ":mag: Check (macOS)"
     key: check-macos
     if: build.pull_request.id == null
-    agents: *macos-large
+    agents: *macos
     timeout_in_minutes: 45
     command:
       - *restore-macos
@@ -459,7 +459,7 @@ steps:
   - <<: *nix-build
     label: ":nix: Nix build (aarch64-darwin)"
     key: nix-build-aarch64-darwin
-    agents: *macos-large
+    agents: *macos
 
   - &nix-build-no-push
     label: ":nix: Nix build (x86_64-linux)"
@@ -483,7 +483,7 @@ steps:
   - <<: *nix-build-no-push
     label: ":nix: Nix build (aarch64-darwin)"
     key: nix-build-no-push-aarch64-darwin
-    agents: *macos-large
+    agents: *macos
 
   - label: ":nix: nixfmt"
     key: nixfmt
@@ -553,7 +553,7 @@ steps:
     key: install-macos
     if: build.source == "schedule"
     agents:
-      queue: macos-medium
+      queue: atuin-mac-small
     timeout_in_minutes: 10
     command:
       - source .buildkite/scripts/lib.sh
