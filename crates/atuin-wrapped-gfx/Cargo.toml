@@ -54,6 +54,9 @@ wgpu = { version = "=31.0.1", default-features = false, features = ["std", "wgsl
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 wgpu = { version = "=31.0.1", default-features = false, features = ["std", "wgsl", "vulkan"] }
 
+[dev-dependencies]
+rstest = { workspace = true }
+
 [build-dependencies]
 # deflates what build.rs embeds
 flate2 = { workspace = true }

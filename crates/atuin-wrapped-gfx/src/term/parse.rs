@@ -1,12 +1,13 @@
 //! A byte-at-a-time parser for keys and terminal answers (04-detection.md §4.5, 11 §11.1).
 //!
 //! Every complete sequence becomes a key, an answer, or nothing; no key ever comes from part of
-//! one. An `ESC` inside a string aborts it unless `\` follows (as in xterm), so the bytes after
-//! it start a new sequence. A string or CSI that outgrows its limit is still read to its end and
-//! then dropped, so its tail never turns into keys. Pastes (`CSI 200~` to `CSI 201~`) are dropped
-//! whole by matching the end marker byte by byte, whatever the paste holds. Ground decodes
-//! UTF-8; a sequence broken by a byte that can't continue it is dropped whole, and that byte
-//! starts afresh.
+//! one. An `ESC` straight before an answer is the Escape key, since the frame fences keep answers
+//! coming; before a key, `ESC ESC` is the key's Alt prefix. An `ESC` inside a string aborts it
+//! unless `\` follows (as in xterm), so the bytes after it start a new sequence. A string or CSI
+//! that outgrows its limit is still read to its end and then dropped, so its tail never turns into
+//! keys. Pastes (`CSI 200~` to `CSI 201~`) are dropped whole by matching the end marker byte by
+//! byte, whatever the paste holds. Ground decodes UTF-8; a sequence broken by a byte that can't
+//! continue it is dropped whole, and that byte starts afresh.
 
 use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
@@ -165,6 +166,8 @@ pub struct Parser {
     buf: Vec<u8>,
     /// When the pending sequence's `ESC` arrived, or a paste's last byte; `None` in ground.
     since: Option<Instant>,
+    /// Whether another `ESC` came straight before the pending sequence's `ESC`.
+    escape_before: bool,
 }
 
 impl Parser {
@@ -216,6 +219,17 @@ impl Parser {
         self.state = State::Ground;
         self.buf.clear();
         self.since = None;
+        self.escape_before = false;
+    }
+
+    /// Ends the pending sequence as `parsed`. The `ESC` before an answer's own `ESC` is the
+    /// Escape key; before a key's, it is the key's Alt prefix, as in rxvt's `ESC ESC [ A`.
+    fn finish(&mut self, parsed: Option<Parsed>, out: &mut Vec<Parsed>) {
+        if self.escape_before && matches!(parsed, Some(Parsed::Answer(_))) {
+            out.push(Parsed::Key(Key::Escape));
+        }
+        self.reset();
+        out.extend(parsed);
     }
 
     fn step(&mut self, byte: u8, now: Instant, out: &mut Vec<Parsed>) {
@@ -234,10 +248,8 @@ impl Parser {
             State::StringEsc { kind, overflow } => {
                 if byte == b'\\' {
                     let body = std::mem::take(&mut self.buf);
-                    self.reset();
-                    if !overflow {
-                        out.extend(string_answer(kind, &body).map(Parsed::Answer));
-                    }
+                    let answer = (!overflow).then(|| string_answer(kind, &body)).flatten();
+                    self.finish(answer.map(Parsed::Answer), out);
                 } else {
                     // xterm aborts a string at any other escape; the byte starts the next one.
                     self.buf.clear();
@@ -286,6 +298,7 @@ impl Parser {
         self.buf.clear();
         self.state = State::Esc;
         self.since = Some(now);
+        self.escape_before = false;
     }
 
     /// The byte after an `ESC`, whether that `ESC` came in ground or ended a string.
@@ -301,8 +314,11 @@ impl Parser {
             b'_' => string(StringKind::Apc),
             b']' => string(StringKind::Osc),
             b'X' | b'^' => string(StringKind::Other),
-            // `ESC ESC` starts an Alt-modified sequence in some terminals: the first is no key.
-            ESC => return self.begin_escape(now),
+            ESC => {
+                self.begin_escape(now);
+                self.escape_before = true;
+                return;
+            }
             // Alt and a key: a complete sequence that does nothing.
             _ => return self.reset(),
         };
@@ -312,16 +328,16 @@ impl Parser {
         match byte {
             0x40..=0x7e => {
                 let body = std::mem::take(&mut self.buf);
-                self.reset();
                 if overflow {
-                    return;
+                    return self.reset();
                 }
                 if body == b"200" && byte == b'~' {
+                    self.reset();
                     self.state = State::Paste { matched: 0 };
                     self.since = Some(now);
                     return;
                 }
-                out.extend(csi_event(&body, byte));
+                self.finish(csi_event(&body, byte), out);
             }
             0x20..=0x3f if overflow => {}
             0x20..=0x3f if self.buf.len() >= MAX_CSI_BYTES => {
@@ -338,13 +354,11 @@ impl Parser {
     fn string(&mut self, byte: u8, kind: StringKind, overflow: bool, out: &mut Vec<Parsed>) {
         match byte {
             ESC => self.state = State::StringEsc { kind, overflow },
+            // Terminal.app ends OSC answers with BEL.
             BEL if kind == StringKind::Osc => {
                 let body = std::mem::take(&mut self.buf);
-                self.reset();
-                // Terminal.app ends OSC answers with BEL.
-                if !overflow {
-                    out.extend(string_answer(kind, &body).map(Parsed::Answer));
-                }
+                let answer = (!overflow).then(|| string_answer(kind, &body)).flatten();
+                self.finish(answer.map(Parsed::Answer), out);
             }
             _ if overflow => {}
             _ if self.buf.len() >= MAX_STRING_BYTES => {
@@ -542,4 +556,61 @@ fn iterm_cell_size(body: &[u8]) -> Option<Answer> {
         width,
         scale,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    const PRESS: &[u8] = b"\x1b";
+    const DA1_ANSWER: &[u8] = b"\x1b[?62;22c";
+    const KITTY_OK: &[u8] = b"\x1b_Gi=7;OK\x1b\\";
+    /// Alt+Up and Alt+Escape in rxvt.
+    const ALT_UP: &[u8] = b"\x1b\x1b[A";
+    const ALT_ESCAPE: &[u8] = b"\x1b\x1b";
+
+    fn da1() -> Parsed {
+        Parsed::Answer(Answer::Da1 {
+            attrs: vec![62, 22],
+        })
+    }
+
+    fn kitty_ok() -> Parsed {
+        Parsed::Answer(Answer::Kitty(KittyAnswer {
+            id: 7,
+            placement: None,
+            reply: Ok(()),
+        }))
+    }
+
+    /// Everything that `reads` give, each read `gap` after the last, and then a tick once every
+    /// wait is over.
+    fn parse(reads: &[&[u8]], gap: Duration) -> Vec<Parsed> {
+        let mut parser = Parser::new();
+        let mut out = Vec::new();
+        let mut now = Instant::now();
+        for read in reads {
+            parser.feed(read, now, &mut out);
+            now += gap;
+        }
+        parser.tick(now + STALE, &mut out);
+        out
+    }
+
+    #[rstest]
+    #[case::alone(&[PRESS], vec![Parsed::Key(Key::Escape)])]
+    #[case::before_da1(&[PRESS, DA1_ANSWER], vec![Parsed::Key(Key::Escape), da1()])]
+    #[case::before_kitty(&[PRESS, KITTY_OK], vec![Parsed::Key(Key::Escape), kitty_ok()])]
+    #[case::after_da1(&[DA1_ANSWER, PRESS], vec![da1(), Parsed::Key(Key::Escape)])]
+    #[case::alt_up(&[ALT_UP], vec![Parsed::Key(Key::Up)])]
+    #[case::alt_escape(&[ALT_ESCAPE], vec![Parsed::Key(Key::Escape)])]
+    fn escape(
+        #[case] reads: &[&[u8]],
+        #[case] expected: Vec<Parsed>,
+        #[values(Duration::ZERO, Duration::from_millis(10))] gap: Duration,
+    ) {
+        assert_eq!(parse(reads, gap), expected);
+    }
 }

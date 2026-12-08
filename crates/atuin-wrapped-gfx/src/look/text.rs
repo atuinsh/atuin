@@ -172,7 +172,7 @@ pub(crate) fn place_cells(
     (glyphs, col.saturating_sub(text.start.col))
 }
 
-/// How a run of an item of `kind` looks: headings bold, column titles muted bold.
+/// How a run of an item of `kind` looks: headings bold.
 pub(crate) const fn run_style(
     kind: Option<ItemKind>,
     role: Role,
@@ -184,15 +184,12 @@ pub(crate) const fn run_style(
             weight: Weight::Bold,
             ..style
         },
-        Some(ItemKind::ColumnTitle { .. }) => CellStyle {
-            weight: Weight::Bold,
-            ..CellStyle::of(Role::Muted, palette)
-        },
         Some(
             ItemKind::Line
             | ItemKind::Subtitle
             | ItemKind::Boxed
             | ItemKind::Reveal
+            | ItemKind::ColumnTitle { .. }
             | ItemKind::ColumnItem { .. }
             | ItemKind::Quote { .. }
             | ItemKind::Art(Art::Logo | Art::Other),

@@ -918,6 +918,7 @@ dependencies = [
  "jiff 1.0.1",
  "parking_lot",
  "pollster",
+ "rstest",
  "rustix 1.1.6",
  "serde",
  "serde_json",
