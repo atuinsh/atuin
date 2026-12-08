@@ -440,6 +440,29 @@ async fn what_follows_a_fresh_copy_follows_the_transcript(dirs: Dirs) {
     assert_eq!(second.follows().as_ref().map(AsRef::as_ref), Some("the last line"));
 }
 
+/// A read resumed past a message atuin wrote links what follows it to the row it was written
+/// from, as the read that took the checkpoint did.
+#[rstest]
+#[tokio::test]
+async fn a_resumed_read_follows_a_written_message_by_its_row(dirs: Dirs) {
+    let mut written = said("two");
+    written["providerOptions"] = json!({"atuin": {"id": "row-2"}});
+    let path =
+        write_store(&dirs.host, &[prompt("one"), written.clone(), prompt("three")], "native").await;
+    let host = HostStore {
+        path,
+        changes: None,
+    };
+    let from = checkpoint(1, &blob_id(written.to_string().as_bytes()));
+    let read: Vec<GrokRecord> =
+        read(SessionId::from(SID.to_owned()), host, Start::Resume(from), None, 0)
+            .map(|item| item.unwrap().1)
+            .collect()
+            .await;
+    assert_eq!(texts(&read), ["three"]);
+    assert_eq!(read[0].follows().as_ref().map(AsRef::as_ref), Some("row-2"));
+}
+
 /// Grok Build's agent host names a subagent only under its parent, in its daemon's records.
 #[rstest]
 #[tokio::test]
@@ -629,6 +652,25 @@ mod writing {
         assert_eq!(texts(&read_all(&dirs).await), ["one", "a", "c"]);
         let (_, turns) = root_and_turns(&path).await;
         assert_eq!(turns, [(Some("r1".to_owned()), 2)], "\"a\", then \"c\" written after it");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_cut_before_a_repeated_reply_drops_the_repeat(dirs: Dirs) {
+        let ms = |s: i64| u64::try_from(STARTED_MS + s * 1_000).unwrap();
+        let path = write_store_with_turns(
+            &dirs.host,
+            &[asked("one", "r1"), said("a"), said("b"), said("a")],
+            "host-native",
+            &[turn_blob("r1", ms(1), &[("a", ms(2)), ("b", ms(3)), ("a", ms(4))])],
+        )
+        .await;
+        let (root, _) = root_and_turns(&path).await;
+        let rows = [row("a1", Role::Assistant, 10, vec![Content::Text("c".to_owned())])];
+        write::write(&path, &root, Some(2), &rows).await.unwrap();
+        assert_eq!(texts(&read_all(&dirs).await), ["one", "a", "c"]);
+        let (_, turns) = root_and_turns(&path).await;
+        assert_eq!(turns, [(Some("r1".to_owned()), 2)], "the first \"a\", then \"c\"");
     }
 
     #[rstest]

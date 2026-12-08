@@ -452,15 +452,17 @@ async fn kept_turns(
             kept.push(*id);
             continue;
         };
-        // The turn the list is cut in: its steps up to the last one a kept message says.
-        let keys: HashSet<String> = jsons[*at..].iter().flat_map(message_keys).collect();
+        // The turn the list is cut in: its steps up to the last one a kept message says, matched
+        // in order, so a step said again later is not kept.
         let step_blobs = store::blobs(conn, steps.iter().copied()).await?;
-        let upto = steps
-            .iter()
-            .rposition(|s| {
-                step_blobs.get(s).and_then(|b| step_key(b)).is_some_and(|k| keys.contains(&k))
-            })
-            .map_or(0, |at| at + 1);
+        let step_keys: Vec<Option<String>> =
+            steps.iter().map(|s| step_blobs.get(s).and_then(|b| step_key(b))).collect();
+        let mut upto = 0;
+        for key in jsons[*at..].iter().flat_map(message_keys) {
+            if let Some(off) = step_keys[upto..].iter().position(|k| k.as_ref() == Some(&key)) {
+                upto += off + 1;
+            }
+        }
         if upto == steps.len() {
             kept.push(*id);
         } else if let Some(cut) = edit_turn(blob, Some(upto), &[]) {
