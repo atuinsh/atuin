@@ -598,3 +598,54 @@ async fn a_title_waits_for_a_request(user: tempfile::TempDir) {
     running.as_object_mut().unwrap().remove("result");
     assert!(read_all(write_chat(user.path(), &[running])).await.is_empty());
 }
+
+/// When both `.json` and `.jsonl` exist for the same session, `existing` reads only the `.jsonl`
+/// log.
+#[rstest]
+#[tokio::test]
+async fn existing_prefers_the_log_when_both_files_exist(user: tempfile::TempDir) {
+    write_chat(user.path(), &[shown_request()]);
+    let jsonl = chat_path(user.path(), "jsonl");
+    std::fs::write(
+        &jsonl,
+        format!("{}\n", json!({ "kind": 0, "v": session_json(&[agent_request("r1", "One")]) })),
+    )
+    .unwrap();
+
+    let sessions = VscodeSessions::builder().root(user.path()).pool(pool()).build();
+    let found: Vec<_> = Sessions::existing(&sessions).unwrap().try_collect().await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id().as_ref(), SESSION);
+    assert_eq!(found[0].path, jsonl);
+}
+
+/// When both `.json` and `.jsonl` exist for the same session at startup, the listener yields only
+/// the `.jsonl` log so the older `.json` file never aborts the active log watcher.
+#[rstest]
+#[tokio::test]
+async fn the_listener_ignores_json_when_a_log_exists_beside_it(user: tempfile::TempDir) {
+    write_chat(user.path(), &[shown_request()]);
+    let jsonl = chat_path(user.path(), "jsonl");
+    std::fs::write(
+        &jsonl,
+        format!("{}\n", json!({ "kind": 0, "v": session_json(&[agent_request("r1", "One")]) })),
+    )
+    .unwrap();
+
+    let listener = VscodeListener {
+        root: user.path().to_owned(),
+        pool: pool(),
+        store_poll: Duration::from_millis(50),
+    };
+    let mut watched = Box::pin(listener.watch());
+    let first = tokio::time::timeout(Duration::from_secs(15), watched.next())
+        .await
+        .expect("the log session")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.id().as_ref(), SESSION);
+    assert!(first.path.extension().is_some_and(|ext| ext == "jsonl"), "{:?}", first.path);
+
+    let extra = tokio::time::timeout(Duration::from_millis(300), watched.next()).await;
+    assert!(extra.is_err(), "unexpected duplicate session for .json");
+}

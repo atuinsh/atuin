@@ -38,6 +38,7 @@
 //! rename it. The reader yields the title as a row of its own whenever it changes, before the rows
 //! of the requests that it reads with it, so that capture stamps those rows with the title.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -146,8 +147,14 @@ fn session_id(path: &Path) -> Option<SessionId> {
     is_plain_name(stem).then(|| SessionId::from(stem.to_owned()))
 }
 
+/// Whether `path` is a `.json` chat file that has a `.jsonl` log beside it.
+fn superseded_by_log(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "json") && path.with_extension("jsonl").is_file()
+}
+
 /// The chat files under the user data directory `user`, without reading them. A directory that
-/// can't be read is an `Err`. A store that doesn't exist holds no files.
+/// can't be read is an `Err`. A store that doesn't exist holds no files. When both `.json` and
+/// `.jsonl` exist for the same session, only the `.jsonl` log is kept.
 fn chat_files(user: &Path) -> Vec<io::Result<PathBuf>> {
     let mut found = Vec::new();
     let list = |dir: &Path, found: &mut Vec<io::Result<PathBuf>>| match std::fs::read_dir(dir) {
@@ -176,6 +183,18 @@ fn chat_files(user: &Path) -> Vec<io::Result<PathBuf>> {
     let files = list(&Store::EmptyWindow.root(user), &mut found);
     found.extend(files);
     found.retain(|path| path.as_ref().map_or(true, |path| session_id(path).is_some()));
+    let logs: HashSet<PathBuf> = found
+        .iter()
+        .filter_map(|path| path.as_ref().ok())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .cloned()
+        .collect();
+    found.retain(|path| {
+        path.as_ref().map_or(true, |path| {
+            !(path.extension().is_some_and(|ext| ext == "json")
+                && logs.contains(&path.with_extension("jsonl")))
+        })
+    });
     found
 }
 
@@ -328,7 +347,13 @@ impl Listener for VscodeListener {
                         let Some(file) = file else { break };
                         let (path, stat) = file.into_parts();
                         let (path, session_pool) = (path.to_path_buf(), pool.clone());
-                        let opened = pool.run(move || VscodeSession::open(path, session_pool)).await;
+                        let opened = pool
+                            .run(move || {
+                                (!superseded_by_log(&path))
+                                    .then(|| VscodeSession::open(path, session_pool))
+                                    .flatten()
+                            })
+                            .await;
                         if let Ok(Some(mut session)) = opened {
                             session.changes = Some(stat);
                             yield Ok(session);
