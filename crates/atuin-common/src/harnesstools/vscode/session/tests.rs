@@ -225,17 +225,18 @@ async fn an_agent_request_reads_as_the_model_made_its_calls(user: tempfile::Temp
 async fn an_older_request_reads_as_vs_code_showed_it(user: tempfile::TempDir) {
     let path = write_chat(user.path(), &[shown_request()]);
     let rows = read_all(path).await;
+    let key = request_key(&shown_request(), 1);
 
     assert_eq!(summary(&rows), vec![
-        ("request-1".into(), Role::User, vec![Content::Text("What does main do?".into())], None),
+        (key.clone(), Role::User, vec![Content::Text("What does main do?".into())], None),
         (
-            "request-1:thinking".into(),
+            format!("{key}:thinking"),
             Role::Assistant,
             vec![Content::Reasoning("Look at main.".into())],
             None
         ),
         (
-            "request-1:response".into(),
+            format!("{key}:response"),
             Role::Assistant,
             vec![
                 Content::Text("It calls `run.rs` and exits.".into()),
@@ -382,6 +383,43 @@ async fn a_read_goes_on_from_its_checkpoint(user: tempfile::TempDir) {
     assert!(over.iter().all(|(at, _)| at.generation == 1));
 }
 
+/// A title that the chat is renamed back to while no one reads it is a new row after the read
+/// goes on. The same file read again gives the same title row.
+#[rstest]
+#[tokio::test]
+async fn a_title_renamed_back_is_a_new_row(user: tempfile::TempDir) {
+    let titled = |title: &str, secs: u64| {
+        let mut session = session_json(&[agent_request("request_1", "One")]);
+        session["customTitle"] = json!(title);
+        let path = chat_path(user.path(), "json");
+        std::fs::write(&path, session.to_string()).unwrap();
+        let written = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(written).unwrap();
+        path
+    };
+    let title_ids = |rows: &[(Checkpoint, VscodeMessage)]| -> Vec<String> {
+        rows.iter()
+            .filter(|(_, row)| row.title().is_some())
+            .map(|(_, row)| row.id.clone())
+            .collect()
+    };
+
+    let session = VscodeSession::open(titled("A", 1_000), pool()).unwrap();
+    let first: Vec<_> = session.clone().messages_from(None).try_collect().await.unwrap();
+    let again: Vec<_> = session.clone().messages_from(None).try_collect().await.unwrap();
+    assert_eq!(title_ids(&first), title_ids(&again));
+    let resume = first.last().unwrap().0;
+
+    titled("B", 2_000);
+    let renamed: Vec<_> = session.clone().messages_from(Some(resume)).try_collect().await.unwrap();
+    titled("A", 3_000);
+    let back: Vec<_> = session.messages_from(Some(resume)).try_collect().await.unwrap();
+
+    let ids = [title_ids(&first), title_ids(&renamed), title_ids(&back)].concat();
+    assert_eq!(ids.len(), 3);
+    assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2], "{ids:?}");
+}
+
 #[rstest]
 #[tokio::test]
 async fn sessions_are_found_in_both_stores(user: tempfile::TempDir) {
@@ -437,6 +475,76 @@ fn missing_stores_are_not_found() {
 #[cfg_attr(windows, ignore = "Unix paths")]
 fn a_workspace_names_its_folder(#[case] workspace: Value, #[case] want: Option<&str>) {
     assert_eq!(workspace_folder(&workspace), want.map(PathBuf::from));
+}
+
+/// A store that VS Code makes after the listener starts is watched once it appears.
+#[rstest]
+#[tokio::test]
+async fn the_listener_watches_a_store_made_later(user: tempfile::TempDir) {
+    let listener = VscodeListener {
+        root: user.path().to_owned(),
+        pool: pool(),
+        store_poll: Duration::from_millis(50),
+    };
+    let mut watched = Box::pin(listener.watch());
+    let empty = empty_window_dir(user.path());
+    assert!(!empty.exists());
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::write(empty.join(format!("{SESSION}.json")), session_json(&[]).to_string()).unwrap();
+
+    let found = tokio::time::timeout(Duration::from_secs(15), watched.next())
+        .await
+        .expect("the new store's chat")
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.id().as_ref(), SESSION);
+    assert!(found.path.parent().is_some_and(|dir| dir.ends_with("emptyWindowChatSessions")));
+}
+
+#[rstest]
+#[case::created("The following files were successfully edited:\n/work/notes.md", false)]
+#[case::linted(
+    "The edit to /work/a.sh was applied successfully.\nThe edit resulted in the following lint \
+     errors:\nerror: x already exists",
+    false
+)]
+#[case::exists("File already exists. You must use an edit tool to modify it.", true)]
+#[case::thrown("ERROR while calling tool: invalid path", true)]
+#[case::empty("", false)]
+fn a_write_fails_by_its_first_line(#[case] output: &str, #[case] failed: bool) {
+    assert_eq!(write_failed(output), failed);
+}
+
+/// A request too old to have an id is keyed by its position and by what was asked.
+#[rstest]
+fn a_request_without_an_id_is_keyed_by_what_was_asked() {
+    let first = shown_request();
+    let mut edited = first.clone();
+    edited["message"]["text"] = json!("What does run do?");
+
+    assert!(request_key(&first, 1).starts_with("request-1-"));
+    assert_eq!(request_key(&first, 1), request_key(&shown_request(), 1));
+    assert_ne!(request_key(&first, 1), request_key(&edited, 1));
+    assert_ne!(request_key(&first, 1), request_key(&first, 2));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_failed_write_has_no_patch(user: tempfile::TempDir) {
+    let mut request = agent_request("request_1", "Fix the build");
+    request["result"]["metadata"]["toolCallResults"]["call_b"] = json!({
+        "content": [{ "value": "ERROR while calling tool: File already exists." }],
+    });
+    let rows = read_all(write_chat(user.path(), &[request])).await;
+
+    let written = rows.iter().find(|row| row.id.ends_with(":call_b")).unwrap();
+    assert_eq!(written.content(), vec![Content::ToolResult(ToolResult {
+        call: ToolCallId::from("call_b".to_owned()),
+        output: Value::String("ERROR while calling tool: File already exists.".to_owned()),
+        error: true,
+    })]);
 }
 
 #[rstest]

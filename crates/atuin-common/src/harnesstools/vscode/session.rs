@@ -41,7 +41,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use futures::stream::{BoxStream, SelectAll};
 use futures::{Stream, StreamExt};
@@ -53,7 +53,7 @@ use typed_builder::TypedBuilder;
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::{Vscode, user_dir};
-use crate::fs::tree_watcher::{FileStat, TreeWatcher, WatchedFile};
+use crate::fs::tree_watcher::{FileStat, TreeWatcher, TreeWatcherError, WatchedFile};
 use crate::harnesstools::resume::is_plain_name;
 use crate::harnesstools::session::model::{
     Content, MessageId, Role, StopReason, TitleChange, TitleSource, ToolCallId, ToolResult, ToolUse,
@@ -79,8 +79,14 @@ const WORKSPACE_FILE: &str = "workspace.json";
 /// The role of the reader's own title rows, which no VS Code request has.
 const TITLE_ROW: &str = "atuin-title";
 
+/// How often the listener looks for a chat store that VS Code hasn't made yet.
+const STORE_POLL: Duration = Duration::from_secs(30);
+
 /// The tool that runs a command in VS Code's terminal.
 const TERMINAL_TOOL: &str = "run_in_terminal";
+
+/// The tool that writes a new file.
+const CREATE_FILE_TOOL: &str = "create_file";
 
 /// The directory under the user data directory that holds the chats of windows with no folder.
 fn empty_window_dir(user: &Path) -> PathBuf {
@@ -104,6 +110,14 @@ impl Store {
             Self::Workspace => user.join(WORKSPACE_STORAGE),
             Self::EmptyWindow => empty_window_dir(user),
         }
+    }
+
+    /// A watcher over the chat files of this store under the user data directory `user`.
+    fn watch(self, user: &Path) -> Result<TreeWatcher, TreeWatcherError> {
+        let dir = self.root(user);
+        // The watcher reports paths under the canonical root.
+        let canonical = AbsPathBuf::canonicalize(&dir).map_or_else(|_| dir.clone(), PathBuf::from);
+        TreeWatcher::builder().filter(move |path| self.holds(&canonical, path)).watch(&dir)
     }
 
     /// Whether `path`, under this store's `root`, is a chat file.
@@ -221,6 +235,7 @@ impl Sessions for VscodeSessions {
         Ok(VscodeListener {
             root,
             pool: self.pool.clone(),
+            store_poll: STORE_POLL,
         })
     }
 
@@ -271,42 +286,54 @@ impl Observable for Vscode {
 pub struct VscodeListener {
     root: PathBuf,
     pool: BlockingPool,
+    /// How often to look for a chat store that VS Code hasn't made yet.
+    store_poll: Duration,
 }
 
 impl Listener for VscodeListener {
     type Session = VscodeSession;
 
     /// Every chat file as the watcher first reports it, in both stores, each followed as it
-    /// changes. A store that doesn't exist yet is watched once the listener starts again.
+    /// changes. A store that VS Code makes later is watched within 30 seconds of it appearing.
     fn watch(self) -> impl Stream<Item = Result<VscodeSession, WatchError>> + Send + 'static {
-        let (root, pool) = (self.root, self.pool);
+        let Self {
+            root,
+            pool,
+            store_poll,
+        } = self;
         async_stream::stream! {
             let mut files: SelectAll<BoxStream<'static, WatchedFile>> = SelectAll::new();
-            for store in Store::ALL {
-                let dir = store.root(&root);
-                if !dir.is_dir() {
-                    continue;
-                }
-                // The watcher reports paths under the canonical root.
-                let canonical = AbsPathBuf::canonicalize(&dir).map_or_else(|_| dir.clone(), PathBuf::from);
-                let watcher = TreeWatcher::builder()
-                    .filter(move |path| store.holds(&canonical, path))
-                    .watch(&dir);
-                match watcher {
-                    Ok(watcher) => files.push(watcher.boxed()),
-                    Err(err) => {
-                        yield Err(WatchError::from(err));
-                        return;
+            let mut missing = Store::ALL.to_vec();
+            let mut look = tokio::time::interval(store_poll);
+            loop {
+                tokio::select! {
+                    _ = look.tick(), if !missing.is_empty() => {
+                        let found: Vec<Store> = missing
+                            .iter()
+                            .copied()
+                            .filter(|store| store.root(&root).is_dir())
+                            .collect();
+                        for store in found {
+                            match store.watch(&root) {
+                                Ok(watcher) => files.push(watcher.boxed()),
+                                Err(err) => {
+                                    yield Err(WatchError::from(err));
+                                    return;
+                                }
+                            }
+                            missing.retain(|other| *other != store);
+                        }
                     }
-                }
-            }
-            while let Some(file) = files.next().await {
-                let (path, stat) = file.into_parts();
-                let (path, session_pool) = (path.to_path_buf(), pool.clone());
-                let opened = pool.run(move || VscodeSession::open(path, session_pool)).await;
-                if let Ok(Some(mut session)) = opened {
-                    session.changes = Some(stat);
-                    yield Ok(session);
+                    file = files.next(), if !files.is_empty() => {
+                        let Some(file) = file else { break };
+                        let (path, stat) = file.into_parts();
+                        let (path, session_pool) = (path.to_path_buf(), pool.clone());
+                        let opened = pool.run(move || VscodeSession::open(path, session_pool)).await;
+                        if let Ok(Some(mut session)) = opened {
+                            session.changes = Some(stat);
+                            yield Ok(session);
+                        }
+                    }
                 }
             }
         }
@@ -360,18 +387,26 @@ struct Snapshot {
     created: Option<Timestamp>,
     /// When the session last changed.
     updated: Option<Timestamp>,
+    /// When the chat file was last written.
+    written: Option<SystemTime>,
 }
 
 impl Snapshot {
     /// Read the chat file at `path`.
     fn load(path: &Path) -> io::Result<Self> {
-        let bytes = std::fs::read(path)?;
+        let mut file = std::fs::File::open(path)?;
+        let written = file.metadata()?.modified().ok();
+        let mut bytes = Vec::new();
+        io::Read::read_to_end(&mut file, &mut bytes)?;
         let session = if path.extension().is_some_and(|ext| ext == "jsonl") {
             replay(&bytes)
         } else {
             crate::json::js::from_slice(&bytes).map_err(io::Error::from)?
         };
-        Ok(Self::of(session))
+        Ok(Self {
+            written,
+            ..Self::of(session)
+        })
     }
 
     fn of(mut session: Value) -> Self {
@@ -388,6 +423,7 @@ impl Snapshot {
             title,
             created: time_of(&session["creationDate"]),
             updated: time_of(&session["lastMessageDate"]),
+            written: None,
         }
     }
 
@@ -529,10 +565,17 @@ fn set(parent: &mut Value, key: &Value, value: Value) {
     }
 }
 
-/// The id that a request's rows are keyed by: its `requestId`, else its position (counted from 1)
-/// in a session too old to give one.
+/// The id that a request's rows are keyed by: its `requestId`. A session too old to give one keys
+/// a request by its position (counted from 1) and by what was asked, so a request edited in place
+/// gets a new key.
 fn request_key(request: &Value, position: usize) -> String {
-    request["requestId"].as_str().map_or_else(|| format!("request-{position}"), str::to_owned)
+    request["requestId"].as_str().map_or_else(
+        || {
+            let asked = [&request["message"], &request["timestamp"]].map(Value::to_string);
+            format!("request-{position}-{:016x}", xxh3_64(asked.concat().as_bytes()))
+        },
+        str::to_owned,
+    )
 }
 
 /// The checkpoint just past the request at `position` (counted from 1) with the key `key`.
@@ -680,13 +723,18 @@ fn round_rows(
                 continue;
             };
             let output = result_text(result);
-            let error = call.name == TERMINAL_TOOL && command_failed(&output);
+            let error = match call.name.as_str() {
+                TERMINAL_TOOL => command_failed(&output),
+                CREATE_FILE_TOOL => write_failed(&output),
+                _ => false,
+            };
+            let patch = patch_of(call).filter(|_| !error);
             let content = std::iter::once(Content::ToolResult(ToolResult {
                 call: call.id.clone(),
                 output: Value::String(output),
                 error,
             }))
-            .chain(patch_of(call).map(Content::Patch))
+            .chain(patch.map(Content::Patch))
             .collect();
             rows.push(answer.row(format!("{}:{}", answer.key, call.id), Role::Tool, content));
         }
@@ -830,9 +878,18 @@ fn command_failed(output: &str) -> bool {
     skipped || code.is_some_and(|code| code != 0)
 }
 
+/// Whether a `create_file` call's output says that it wrote nothing. For example, the tool
+/// refuses to write over a file that already exists. Only the first line counts, because the
+/// lint errors that follow a successful write can say anything.
+fn write_failed(output: &str) -> bool {
+    let first = output.lines().next().unwrap_or_default();
+    first.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("error"))
+        || first.contains("already exists")
+}
+
 /// The file that a `create_file` call wrote, as a patch.
 fn patch_of(call: &ToolUse) -> Option<Patch> {
-    if call.name != "create_file" {
+    if call.name != CREATE_FILE_TOOL {
         return None;
     }
     let input: &Map<String, Value> = call.input.as_object()?;
@@ -928,7 +985,8 @@ impl VscodeSession {
                             // session over too, and forgets it.
                             let when = snapshot.updated.or(snapshot.created).or(latest);
                             let at = last.unwrap_or(start(starts));
-                            yield Ok((at, VscodeMessage::title_row(change, titled, when, &self.context)));
+                            let written = snapshot.written.ok_or(titled);
+                            yield Ok((at, VscodeMessage::title_row(change, written, when, &self.context)));
                             titled += 1;
                             title = snapshot.title.clone();
                         }
@@ -1036,14 +1094,24 @@ impl VscodeMessage {
         self
     }
 
+    /// A row that gives the chat the title `change`, which the chat file had when it was
+    /// `written`, else as the `nth` title row of its read. Each write of the file is a new row, so
+    /// a title that the chat is renamed back to is a new row. The same write read again is the
+    /// same row.
     fn title_row(
         change: TitleChange,
-        nth: u32,
+        written: Result<SystemTime, u32>,
         at: Option<Timestamp>,
         context: &Arc<Context>,
     ) -> Self {
         let mut keyed = change.text.as_deref().unwrap_or_default().as_bytes().to_vec();
-        keyed.extend_from_slice(&nth.to_le_bytes());
+        match written {
+            Ok(written) => {
+                let since = written.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+                keyed.extend_from_slice(&since.as_nanos().to_le_bytes());
+            }
+            Err(nth) => keyed.extend_from_slice(&nth.to_le_bytes()),
+        }
         Self {
             id: format!("{SYNTHETIC}title-{:016x}", xxh3_64(&keyed)),
             at,
