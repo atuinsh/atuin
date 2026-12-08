@@ -191,9 +191,10 @@ xxhash-rust = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-bash = { workspace = true }
 tree-sitter-fish = { workspace = true }
-tree-sitter-powershell = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+# Only Windows highlights PowerShell: the grammar is ~1.1 MB of the binary.
+tree-sitter-powershell = { workspace = true }
 windows-sys = { workspace = true }
 
 [dev-dependencies]
