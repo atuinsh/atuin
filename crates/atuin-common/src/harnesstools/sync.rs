@@ -46,6 +46,7 @@ pub mod liveness;
 mod opencode;
 mod pi;
 mod vibe;
+mod vscode;
 
 pub use liveness::{Dirs, Liveness, ProcessInfo, Processes, RECENT, Seen, TableEntry};
 

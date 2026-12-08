@@ -15,7 +15,8 @@ off, and `atuin setup --only --no-threads` turns it off again.
 
 With `enabled = true` under `[threads]`, the Atuin daemon records the
 sessions of your AI coding agents (Claude Code, Codex, Copilot, Grok Build,
-Hermes Agent, Kiro, Mistral Vibe, opencode, Pi, Amp and Antigravity) as threads
+Hermes Agent, Kiro, Mistral Vibe, opencode, Pi, Amp, Antigravity and the chat
+in VS Code) as threads
 into the encrypted record store, and syncs them like your history.
 `atuin threads` lists, shows, searches and follows them.
 
@@ -184,6 +185,34 @@ behind, or gone another way, forks.
 agy's store isn't documented, and Atuin writes it as agy 1.5 does. If a later
 agy can't open a conversation Atuin wrote, `agy --conversation` starts a new
 one instead, and the thread is still in Atuin.
+
+### VS Code
+
+Atuin reads the chats of VS Code's chat view (GitHub Copilot Chat) from VS
+Code's user data directory: `~/.config/Code/User` on Linux,
+`~/Library/Application Support/Code/User` on macOS, and `%APPDATA%\Code\User`
+on Windows. `VSCODE_APPDATA` moves it, as it moves VS Code's own. A chat in a
+window with a folder open is in `workspaceStorage/<workspace>/chatSessions/`,
+and its thread's directory is that folder. A chat in a window with no folder
+is in `globalStorage/emptyWindowChatSessions/`, and its thread has no
+directory. VS Code Insiders, VSCodium and Cursor aren't read.
+
+Atuin reads a request in agent mode from the model's own record of its calls,
+so its tool calls carry their arguments and output. An older request has only
+what the chat view showed, so its tool calls have neither, unless the call ran
+a command. Atuin captures a request once it's done. When you edit a request and
+send it again, VS Code drops the requests after it, and the thread keeps them
+as a branch the chat left.
+
+VS Code reopens a chat only from its own chat view, so `atuin resume` can't
+reopen a VS Code thread, and Atuin never writes VS Code's chats. To carry a
+VS Code chat on in a terminal, continue it in another agent with
+`atuin resume --in <agent>`. Its terminal commands, file reads, writes and
+edits become that agent's own calls.
+
+VS Code has no hooks that record the commands its agent runs, but Atuin
+captures its threads all the same. Its chat files aren't documented, and Atuin reads
+them as VS Code 1.10x writes them.
 
 ## What's captured
 

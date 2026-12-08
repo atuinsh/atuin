@@ -194,7 +194,8 @@ impl AnyHarness {
             | Self::Grok(_)
             | Self::Hermes(_)
             | Self::Kiro(_)
-            | Self::Vibe(_) => None,
+            | Self::Vibe(_)
+            | Self::Vscode(_) => None,
         }
     }
 }

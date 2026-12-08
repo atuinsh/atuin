@@ -27,6 +27,8 @@ use crate::harnesstools::rehydrate::testing;
 use crate::harnesstools::session::{Session, SessionId, ToolCallId, ToolResult, ToolUse};
 use crate::harnesstools::vibe::Vibe;
 use crate::harnesstools::vibe::session::VibeSession;
+use crate::harnesstools::vscode::Vscode;
+use crate::harnesstools::vscode::session::VscodeSession;
 use crate::harnesstools::{
     antigravity, ccode, codex, copilot, grok, hermes, kiro, opencode, pi, vibe,
 };
@@ -43,6 +45,7 @@ pub const KIRO: AnyHarness = AnyHarness::Kiro(Kiro);
 pub const OPENCODE: AnyHarness = AnyHarness::Opencode(Opencode);
 pub const PI: AnyHarness = AnyHarness::Pi(Pi::PI);
 pub const VIBE: AnyHarness = AnyHarness::Vibe(Vibe);
+pub const VSCODE: AnyHarness = AnyHarness::Vscode(Vscode);
 /// The original's atuin id, as the picker passes it.
 const ATUIN_ID: &str = "01a0d147e7457ae280000123456789ab";
 
@@ -101,6 +104,15 @@ pub async fn recorded(source: AnyHarness) -> RehydrateSession {
 async fn read(source: AnyHarness) -> RehydrateSession {
     match source {
         AnyHarness::Amp(_) => unreachable!("Amp keeps no transcript to read"),
+        AnyHarness::Vscode(_) => {
+            let id = "9b2f4c1e-5d6a-4e7b-8c9d-0e1f2a3b4c5d";
+            let path = fixture(&format!(
+                "vscode/workspaceStorage/7f3c2a9d0b1e4f5a6c7d8e9f0a1b2c3d/chatSessions/{id}.json"
+            ));
+            let lines: Vec<_> =
+                VscodeSession::open(path, pool()).unwrap().read().try_collect().await.unwrap();
+            session_of(id, rows_of(&lines))
+        }
         AnyHarness::Antigravity(_) => {
             let id = "c5efc5c4-6406-4ebd-9d32-2f4e90314063";
             let lines: Vec<_> = AntigravitySession::open(
@@ -247,6 +259,7 @@ fn assert_ids(target: AnyHarness, session: &RehydrateSession) {
     let uuid = |s: &str| Uuid::parse_str(s).is_ok();
     match target {
         AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+        AnyHarness::Vscode(_) => unreachable!("atuin writes no VS Code chats"),
         // `YYYYMMDD_HHMMSS_<6 hex>`, as Hermes names a session it starts.
         AnyHarness::Hermes(_) => {
             let parts: Vec<&str> = id.split('_').collect();
@@ -284,6 +297,7 @@ fn assert_ids(target: AnyHarness, session: &RehydrateSession) {
         assert!(seen.insert(id), "{id} is used twice");
         match target {
             AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+            AnyHarness::Vscode(_) => unreachable!("atuin writes no VS Code chats"),
             AnyHarness::Hermes(_) => {
                 assert!(id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
             }
@@ -406,6 +420,7 @@ fn assert_shape(target: AnyHarness, source: AnyHarness, original: &str, s: &Rehy
         }
         let answered: Vec<String> = match target {
             AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+            AnyHarness::Vscode(_) => unreachable!("atuin writes no VS Code chats"),
             // A message of calls, then one of their results.
             AnyHarness::ClaudeCode(_) => ids(&rows[n + 1], true),
             // A message of calls, then a result each.
@@ -448,7 +463,7 @@ fn assert_shape(target: AnyHarness, source: AnyHarness, original: &str, s: &Rehy
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_pair_continues_in_the_targets_shape(
-    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
+    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE, VSCODE)]
     source: AnyHarness,
     #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
     target: AnyHarness,
@@ -516,6 +531,7 @@ async fn written(target: AnyHarness, session: &RehydrateSession) -> Vec<Rehydrat
     let id = SessionId::from(session.id.clone());
     match target {
         AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+        AnyHarness::Vscode(_) => unreachable!("atuin writes no VS Code chats"),
         AnyHarness::Antigravity(_) => {
             let lines = antigravity::rehydrate::tests::written(root, session).await;
             // The title row is the session's, no row of the continuation.
@@ -667,7 +683,7 @@ fn conversation(rows: &[RehydrateMessage]) -> Vec<(Role, String)> {
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_target_reads_back_the_conversation_and_its_parent(
-    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
+    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE, VSCODE)]
     source: AnyHarness,
     #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
     target: AnyHarness,

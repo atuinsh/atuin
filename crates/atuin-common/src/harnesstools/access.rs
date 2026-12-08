@@ -99,6 +99,7 @@ impl Access {
                 | "execute_pwsh"
                 | "powershell"
                 | "terminal"
+                | "run_in_terminal"
         ) {
             let command = match ["command", "cmd", "CommandLine"].iter().find_map(|k| input.get(*k))
             {
@@ -163,6 +164,11 @@ impl Access {
                 | "replace_file_content"
                 | "multi_replace_file_content"
                 | "sed_file"
+                // VS Code's, which name their file `filePath`.
+                | "replace_string_in_file"
+                | "multi_replace_string_in_file"
+                | "insert_edit_into_file"
+                | "edit_notebook_file"
         );
         if writes {
             access.writes = paths;
@@ -286,6 +292,10 @@ mod tests {
     #[case::antigravity_multi_replace("multi_replace_file_content", json!({"TargetFile": "/work/.env", "ReplacementChunks": []}), writes(&["/work/.env"]))]
     #[case::antigravity_sed("sed_file", json!({"TargetFile": "/work/.env", "Script": "s/A=1/A=2/"}), writes(&["/work/.env"]))]
     #[case::opencode_read("read", json!({"filePath": "/w/.env"}), reads(&["/w/.env"]))]
+    #[case::vscode_shell("run_in_terminal", json!({"command": "cat .env", "explanation": "x", "isBackground": false}), shell("cat .env", None))]
+    #[case::vscode_read("read_file", json!({"filePath": "/w/.env", "startLine": 1, "endLine": 5}), reads(&["/w/.env"]))]
+    #[case::vscode_edit("replace_string_in_file", json!({"filePath": "/w/.env", "oldString": "A=1", "newString": "A=2"}), writes(&["/w/.env"]))]
+    #[case::vscode_create("create_file", json!({"filePath": "/w/.env", "content": "A=1"}), writes(&["/w/.env"]))]
     #[case::grep("Grep", json!({"pattern": "x", "path": "/w"}), reads(&["/w"]))]
     #[case::claude_write("Write", json!({"file_path": "/w/.env", "content": "A=1"}), writes(&["/w/.env"]))]
     #[case::pi_edit("edit", json!({"path": "a.rs", "edits": []}), writes(&["a.rs"]))]

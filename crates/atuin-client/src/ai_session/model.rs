@@ -49,6 +49,7 @@ pub enum HarnessKind {
     Hermes = 10,
     Vibe = 11,
     Antigravity = 12,
+    Vscode = 13,
     /// No harness atuin knows: unstated, or one a newer atuin added, whose records name it.
     #[serde(other)]
     Unknown = 0,
@@ -67,6 +68,7 @@ impl From<&AnyHarness> for HarnessKind {
             AnyHarness::Kiro(_) => Self::Kiro,
             AnyHarness::Opencode(_) => Self::Opencode,
             AnyHarness::Vibe(_) => Self::Vibe,
+            AnyHarness::Vscode(_) => Self::Vscode,
             AnyHarness::Pi(pi) => match pi.flavour() {
                 Flavour::Pi => Self::Pi,
                 Flavour::Omp => Self::Omp,
@@ -81,7 +83,7 @@ impl HarnessKind {
     #[must_use]
     pub fn harness(self) -> Option<AnyHarness> {
         use atuin_common::harnesstools::{
-            amp, antigravity, ccode, codex, copilot, grok, hermes, kiro, opencode, pi, vibe,
+            amp, antigravity, ccode, codex, copilot, grok, hermes, kiro, opencode, pi, vibe, vscode,
         };
         match self {
             Self::Amp => Some(AnyHarness::Amp(amp::Amp)),
@@ -96,6 +98,7 @@ impl HarnessKind {
             Self::Pi => Some(AnyHarness::Pi(pi::Pi::PI)),
             Self::Omp => Some(AnyHarness::Pi(pi::Pi::OMP)),
             Self::Vibe => Some(AnyHarness::Vibe(vibe::Vibe)),
+            Self::Vscode => Some(AnyHarness::Vscode(vscode::Vscode)),
             Self::Unknown => None,
         }
     }
@@ -753,6 +756,7 @@ mod tests {
     #[case::hermes(HarnessKind::Hermes, true)]
     #[case::vibe(HarnessKind::Vibe, true)]
     #[case::antigravity(HarnessKind::Antigravity, true)]
+    #[case::vscode(HarnessKind::Vscode, true)]
     #[case::unknown(HarnessKind::Unknown, false)]
     fn a_kind_has_harness_tools_only_when_atuin_knows_the_harness(
         #[case] kind: HarnessKind,

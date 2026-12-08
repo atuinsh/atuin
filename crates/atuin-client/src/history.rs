@@ -40,6 +40,7 @@ pub const KNOWN_AGENTS: &[&str] = &[
     "opencode",
     "pi",
     "vibe",
+    "vscode",
 ];
 
 /// The spelling of [`AuthorPattern::AllUser`] on the command line and in the MCP tool schema.

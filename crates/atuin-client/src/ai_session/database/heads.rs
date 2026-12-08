@@ -122,7 +122,8 @@ impl Model {
             | HarnessKind::Omp
             | HarnessKind::Hermes
             | HarnessKind::Vibe
-            | HarnessKind::Antigravity => Self::Tree {
+            | HarnessKind::Antigravity
+            | HarnessKind::Vscode => Self::Tree {
                 chained: false,
                 beside: true,
             },

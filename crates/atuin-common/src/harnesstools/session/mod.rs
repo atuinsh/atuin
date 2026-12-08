@@ -568,6 +568,7 @@ use crate::harnesstools::opencode::session::OpencodeMessage;
 use crate::harnesstools::pi::session::PiMessage;
 use crate::harnesstools::session::pushed::PushedMessage;
 use crate::harnesstools::vibe::session::VibeMessage;
+use crate::harnesstools::vscode::session::VscodeMessage;
 
 #[enum_dispatch(Message)]
 #[derive(Debug, Clone)]
@@ -582,6 +583,7 @@ pub enum AnyMessage {
     Opencode(OpencodeMessage),
     Pi(PiMessage),
     Vibe(VibeMessage),
+    Vscode(VscodeMessage),
     /// A message an agent pushed (`atuin threads push`).
     Pushed(PushedMessage),
 }

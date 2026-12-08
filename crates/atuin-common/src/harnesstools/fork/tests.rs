@@ -62,6 +62,7 @@ async fn written(
     let id = SessionId::from(session.id.clone());
     match harness {
         AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+        AnyHarness::Vscode(_) => unreachable!("atuin writes no VS Code chats"),
         AnyHarness::Antigravity(_) => {
             let lines = antigravity::rehydrate::tests::written(root, session).await;
             (rows_of(&lines), links(&session.id, &lines))
