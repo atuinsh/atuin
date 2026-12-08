@@ -7,7 +7,9 @@
 //!
 //! A Rex server documents the protocol used here at `/llms.txt`.
 
+use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -17,6 +19,7 @@ use atuin_common::path::PathBufExt as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::{SinkExt as _, StreamExt as _};
+use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
@@ -91,10 +94,18 @@ impl Address {
         let var = |name| var(name).filter(|value| !value.is_empty());
         let block = var("REX_BLOCK")?;
         let server = if let Some(server) = var("REX_SERVER") {
-            // The value is the socket's path, with or without the scheme. A server that listens
-            // on anything but a Unix socket is another machine's.
-            let path = server.strip_prefix("unix://").unwrap_or(&server);
-            path.starts_with('/').then(|| PathBuf::from(path))?
+            // The value is the socket's path, either bare or as a `unix://` URL. A URL
+            // percent-encodes the path, so a space in it arrives as `%20`. The path must start
+            // with a literal `/` before it is decoded, because the `rex` command rejects a URL
+            // whose host is encoded. A server that listens on anything but a Unix socket is
+            // another machine's.
+            let path = match server.strip_prefix("unix://") {
+                Some(path) => path
+                    .starts_with('/')
+                    .then(|| OsString::from_vec(percent_decode_str(path).collect())),
+                None => server.starts_with('/').then(|| OsString::from(server)),
+            };
+            PathBuf::from(path?)
         } else if let Some(dir) = var("REX_RUNTIME_DIR") {
             PathBuf::from(dir).joined("server.sock")
         } else {
@@ -830,6 +841,20 @@ mod tests {
     #[rstest]
     #[case::named_by_url(&[("REX_SERVER", "unix:///run/rex.sock")], Some("/run/rex.sock"))]
     #[case::named_by_path(&[("REX_SERVER", "/run/rex.sock")], Some("/run/rex.sock"))]
+    #[case::named_by_encoded_url(
+        &[("REX_SERVER", "unix:///Library/Application%20Support/rex/server.sock")],
+        Some("/Library/Application Support/rex/server.sock")
+    )]
+    #[case::named_by_path_with_a_space(
+        &[("REX_SERVER", "/Library/Application Support/rex/server.sock")],
+        Some("/Library/Application Support/rex/server.sock")
+    )]
+    #[case::named_by_relative_url(&[("REX_SERVER", "unix://run/rex.sock")], None)]
+    #[case::named_by_url_with_an_encoded_host(&[("REX_SERVER", "unix://%2Frun/rex.sock")], None)]
+    #[case::named_by_path_with_a_percent_sign(
+        &[("REX_SERVER", "/run/a%20b/rex.sock")],
+        Some("/run/a%20b/rex.sock")
+    )]
     #[case::on_another_machine(&[("REX_SERVER", "https://rex.example.ts.net")], None)]
     #[case::its_own_runtime_dir(
         &[("REX_SERVER", ""), ("REX_RUNTIME_DIR", "/rex"), ("XDG_RUNTIME_DIR", "/run/user/7")],
@@ -869,6 +894,17 @@ mod tests {
         let tty = TtyId { dev: 24, rdev: 12 };
 
         assert_eq!(is_socket_of(Path::new(path), "block:01a23e03-a2cb-06d3d6fe", tty), is_readers);
+    }
+
+    #[rstest]
+    fn an_encoded_byte_that_is_not_utf8_is_kept() {
+        let var = |name: &str| match name {
+            "REX_SERVER" => Some("unix:///run/%FF.sock".to_owned()),
+            "REX_BLOCK" => Some("block:1".to_owned()),
+            _ => None,
+        };
+        let found = Address::from_vars(var).map(|address| address.server);
+        assert_eq!(found, Some(PathBuf::from(OsString::from_vec(b"/run/\xFF.sock".to_vec()))));
     }
 
     #[rstest]
