@@ -19,7 +19,9 @@
 #
 # Queues: light jobs use the cluster's default queue (linux-small, 2 vCPU).
 # Compile-bound jobs use linux-large (8 vCPU), a default queue in every
-# Buildkite cluster. macOS jobs use atuin-mac-small. Windows jobs
+# Buildkite cluster. macOS jobs use atuin-mac-small, our own Mac minis,
+# except the aarch64-darwin Nix build that pushes to Cachix: it holds the
+# Cachix token, so it runs on the hosted macos-large queue. Windows jobs
 # use windows-large (8 vCPU), a hosted Windows queue made for this pipeline.
 # The aarch64-linux Nix builds use linux-arm64-large (8 vCPU), a hosted arm64
 # Linux queue also made for this pipeline.
@@ -68,6 +70,8 @@ common:
     BUILDKITE_TEST_ENGINE_RESULT_PATH: test-results/test-engine.json
   - &macos
     queue: atuin-mac-small
+  - &macos-large
+    queue: macos-large
   - &windows-large
     queue: windows-large
 
@@ -459,7 +463,7 @@ steps:
   - <<: *nix-build
     label: ":nix: Nix build (aarch64-darwin)"
     key: nix-build-aarch64-darwin
-    agents: *macos
+    agents: *macos-large
 
   - &nix-build-no-push
     label: ":nix: Nix build (x86_64-linux)"
