@@ -13,7 +13,7 @@ version.workspace = true
 
 [features]
 # Enables `atuin_common::harnesstools`.
-ai = ["fs-watcher", "jsonl", "dep:flate2", "dep:imara-diff", "dep:prost", "dep:sha2", "dep:toml_edit", "dep:xxhash-rust", "dep:yaml-rust2", "dep:zstd", "sqlite"]
+ai = ["fs-watcher", "jsonl", "dep:flate2", "dep:imara-diff", "dep:jsonc-parser", "dep:prost", "dep:sha2", "dep:toml_edit", "dep:xxhash-rust", "dep:yaml-rust2", "dep:zstd", "sqlite"]
 # Enables `atuin_common::cli_reference`.
 cli-reference = ["dep:clap"]
 # Enables `atuin_common::clipboard`.
@@ -65,6 +65,7 @@ i18n-embed-fl = { workspace = true }
 imara-diff = { workspace = true, optional = true }
 itertools = { workspace = true }
 jiff = { workspace = true }
+jsonc-parser = { workspace = true, optional = true }
 libsqlite3-sys = { workspace = true, optional = true }
 memchr = { workspace = true }
 notify = { workspace = true }

@@ -4,6 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use enum_dispatch::enum_dispatch;
+use jsonc_parser::ParseOptions;
+use jsonc_parser::cst::{CstInputValue, CstObjectProp, CstRootNode};
+use jsonc_parser::errors::ParseError;
 use serde_json::{Value, json};
 use toml_edit::{DocumentMut, Item};
 
@@ -40,7 +43,7 @@ pub enum InstallMcpError {
     Executable(#[from] crate::atuin_exe::LaunchPathError),
 
     #[error("could not parse {} as JSON", .0.display())]
-    Json(PathBuf, #[source] serde_json::Error),
+    Json(PathBuf, #[source] ParseError),
 
     #[error("{} has an unexpected shape: `{}` is not an object", .0.display(), .1)]
     Malformed(PathBuf, &'static str),
@@ -489,14 +492,46 @@ fn rewrite_config(path: &Path, read: &[u8], text: &str) -> Result<(), InstallMcp
     }
 }
 
+/// The JSON config read from `path`, which may have comments and trailing commas as VS Code's
+/// and opencode's do.
+fn parse_json(path: &Path, read: &[u8]) -> Result<CstRootNode, InstallMcpError> {
+    CstRootNode::parse(&String::from_utf8_lossy(read), &ParseOptions::default())
+        .map_err(|err| InstallMcpError::Json(path.to_owned(), err))
+}
+
+/// The `atuin` server in the `key` object of the JSON config `root`.
+fn atuin_server(root: &CstRootNode, key: &str) -> Option<CstObjectProp> {
+    root.object_value()?.object_value(key)?.get("atuin")
+}
+
+/// The text of the JSON config `root`, ending with a newline.
+fn json_text(root: &CstRootNode) -> String {
+    let mut text = root.to_string();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+fn cst_value(value: Value) -> CstInputValue {
+    match value {
+        Value::Null => CstInputValue::Null,
+        Value::Bool(value) => value.into(),
+        Value::Number(number) => CstInputValue::Number(number.to_string()),
+        Value::String(text) => text.into(),
+        Value::Array(items) => CstInputValue::Array(items.into_iter().map(cst_value).collect()),
+        Value::Object(fields) => CstInputValue::Object(
+            fields.into_iter().map(|(name, value)| (name, cst_value(value))).collect(),
+        ),
+    }
+}
+
 /// Whether the JSON config at `path` has an `atuin` server in its `key` object.
 async fn json_has_server(path: &Path, key: &str) -> Result<bool, InstallMcpError> {
     let Some((path, read)) = read_config(path).await? else {
         return Ok(false);
     };
-    let root: Value =
-        serde_json::from_slice(&read).map_err(|err| InstallMcpError::Json(path, err))?;
-    Ok(root.get(key).and_then(|servers| servers.get("atuin")).is_some())
+    Ok(atuin_server(&parse_json(&path, &read)?, key).is_some())
 }
 
 /// Take the `atuin` server out of the `key` object of the JSON config at `path`, as
@@ -505,16 +540,12 @@ async fn remove_from_config(path: &Path, key: &str) -> Result<bool, InstallMcpEr
     let Some((path, read)) = read_config(path).await? else {
         return Ok(false);
     };
-    let mut root: Value =
-        serde_json::from_slice(&read).map_err(|err| InstallMcpError::Json(path.clone(), err))?;
-    let servers = root.get_mut(key).and_then(Value::as_object_mut);
-    if servers.and_then(|servers| servers.remove("atuin")).is_none() {
+    let root = parse_json(&path, &read)?;
+    let Some(server) = atuin_server(&root, key) else {
         return Ok(false);
-    }
-    let text = serde_json::to_string_pretty(&root)
-        .map_err(|err| InstallMcpError::Json(path.clone(), err))?
-        + "\n";
-    rewrite_config(&path, &read, &text)?;
+    };
+    server.remove();
+    rewrite_config(&path, &read, &json_text(&root))?;
     crate::userio::log::info!("mcp-server-removed", path = path.display().to_string());
     Ok(true)
 }
@@ -597,6 +628,32 @@ async fn install_kiro(path: &Path, atuin: &str) -> Result<(), InstallMcpError> {
     add_to_config(path, json!({}), "mcpServers", server).await
 }
 
+/// The text of the JSON config at `path` that read `read` (`new` when there was none yet), with
+/// `server` as `atuin` in its `key` object.
+fn with_server(
+    path: &Path,
+    read: Option<&[u8]>,
+    new: Value,
+    key: &'static str,
+    server: Value,
+) -> Result<String, InstallMcpError> {
+    let root = parse_json(path, read.unwrap_or_default())?;
+    if read.is_none() {
+        root.set_value(cst_value(new));
+    }
+    let servers = root
+        .object_value_or_create()
+        .and_then(|root| root.object_value_or_create(key))
+        .ok_or_else(|| InstallMcpError::Malformed(path.to_owned(), key))?;
+    match servers.get("atuin") {
+        Some(atuin) => atuin.set_value(cst_value(server)),
+        None => {
+            servers.append("atuin", cst_value(server));
+        }
+    }
+    Ok(json_text(&root))
+}
+
 /// Add `server` as `atuin` to the `key` object of the JSON config at `path`, `new` when there is
 /// none yet.
 async fn add_to_config(
@@ -613,19 +670,7 @@ async fn add_to_config(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(err.into()),
     };
-    let mut root: Value = match &read {
-        Some(read) => serde_json::from_slice(read)
-            .map_err(|err| InstallMcpError::Json(path.to_owned(), err))?,
-        None => new,
-    };
-    root.as_object_mut()
-        .and_then(|root| root.entry(key).or_insert_with(|| json!({})).as_object_mut())
-        .ok_or_else(|| InstallMcpError::Malformed(path.to_owned(), key))?
-        .insert("atuin".to_owned(), server);
-
-    let text = serde_json::to_string_pretty(&root)
-        .map_err(|err| InstallMcpError::Json(path.to_owned(), err))?
-        + "\n";
+    let text = with_server(path, read.as_deref(), new, key, server)?;
     // Never written in place, so a failed write can't lose the rest of the config.
     match &read {
         // Only over the config read, not one opencode rewrote meanwhile.
@@ -728,6 +773,40 @@ mod tests {
         assert!(harness.uninstall_mcp().await.unwrap());
         let left: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(left, json!({key: {"other": other}}));
+    }
+
+    /// A JSON config with comments and trailing commas, as VS Code and opencode accept, keeps
+    /// them through registering and unregistering atuin's server.
+    #[rstest]
+    #[case("vscode", VSCODE_CONFIG, "servers")]
+    #[case("opencode", ".config/opencode/opencode.json", "mcp")]
+    #[tokio::test]
+    async fn a_json_config_keeps_its_comments(
+        agent_home: (tempfile::TempDir, MockEnv),
+        #[case] name: &str,
+        #[case] relative: &str,
+        #[case] key: &str,
+    ) {
+        let (dir, _env) = agent_home;
+        let path = dir.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let config = format!(
+            "{{\n  // mine\n  \"{key}\": {{\n    \"other\": {{ \"command\": \"other\" }}, // \
+             kept\n  }},\n}}\n"
+        );
+        std::fs::write(&path, &config).unwrap();
+        let harness = AnyHarness::from_name(name).unwrap();
+
+        harness.install_mcp().await.unwrap();
+        let installed = std::fs::read_to_string(&path).unwrap();
+        assert!(installed.contains("// mine") && installed.contains("// kept"), "{installed}");
+        assert!(harness.has_mcp().await.unwrap());
+
+        assert!(harness.uninstall_mcp().await.unwrap());
+        let left = std::fs::read_to_string(&path).unwrap();
+        assert!(left.contains("// mine") && left.contains("// kept"), "{left}");
+        assert!(!left.contains("atuin"), "{left}");
+        assert!(left.contains(r#""other": { "command": "other" }"#), "{left}");
     }
 
     /// Codex's and Grok's TOML keeps its comments and other servers.

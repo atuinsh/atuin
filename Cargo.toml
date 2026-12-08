@@ -84,6 +84,7 @@ interim = { version = "0.2", features = ["time_0_3"] }
 ipnet = { version = "2.12", features = ["serde"] }
 itertools = "0.15"
 jiff = { version = "1.0.1", features = ["serde"] }
+jsonc-parser = { version = "0.34", features = ["cst", "serde"] }
 lasso = "0.7"
 libc = "0.2"
 # Version range mirrors sqlx-sqlite's so cargo unifies both to a single
