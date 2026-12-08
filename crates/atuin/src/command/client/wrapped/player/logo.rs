@@ -205,19 +205,27 @@ impl Logo {
     }
 }
 
-/// Whether the terminal names itself iTerm2.
+/// The terminals that the logo handles in their own way, as their environment names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Terminal {
     ITerm2,
+    VsCode,
     Other,
 }
 
 impl Terminal {
-    /// Reads the environment that iTerm2 sets. `$LC_TERMINAL` is also forwarded over SSH.
+    /// Reads the environment that iTerm2 and VS Code set. `$LC_TERMINAL` is also forwarded over
+    /// SSH.
+    ///
+    /// VS Code passes on the `$LC_TERMINAL` of an iTerm2 that launched it, so a `$TERM_PROGRAM`
+    /// that names VS Code comes first.
     fn from_env() -> Self {
-        let names_iterm =
-            |name| atuin_common::env::var(name).is_ok_and(|value| value.contains("iTerm"));
-        if names_iterm("LC_TERMINAL") || names_iterm("TERM_PROGRAM") {
+        let names = |variable: &str, terminal: &str| {
+            atuin_common::env::var(variable).is_ok_and(|value| value.contains(terminal))
+        };
+        if names("TERM_PROGRAM", "vscode") {
+            Self::VsCode
+        } else if names("LC_TERMINAL", "iTerm") || names("TERM_PROGRAM", "iTerm") {
             Self::ITerm2
         } else {
             Self::Other
@@ -230,6 +238,9 @@ impl Terminal {
 fn protocol(picked: ProtocolType, terminal: Terminal) -> Option<ImageProtocol> {
     Some(match picked {
         ProtocolType::Halfblocks => return None,
+        // VS Code reports sixel and Kitty support if its images are on. Otherwise the picker
+        // guesses iTerm2's protocol from `$TERM_PROGRAM`, and VS Code drops the image.
+        ProtocolType::Iterm2 if terminal == Terminal::VsCode => return None,
         // iTerm2 advertises sixel, but its own protocol is sharper on Retina screens.
         ProtocolType::Sixel if terminal == Terminal::ITerm2 => ImageProtocol::Iterm2,
         ProtocolType::Sixel => ImageProtocol::Sixel,
@@ -321,6 +332,7 @@ fn on_backdrop(image: &RgbaImage, clear: Rgba<u8>) -> RgbaImage {
 
 #[cfg(test)]
 mod tests {
+    use atuin_common::env::MockEnv;
     use base64::Engine as _;
     use image::{Rgba, RgbaImage};
     use ratatui::buffer::{Buffer, CellDiffOption};
@@ -614,6 +626,9 @@ mod tests {
     #[case::other_sixel(ProtocolType::Sixel, Terminal::Other, Some(ImageProtocol::Sixel))]
     #[case::other_iterm2(ProtocolType::Iterm2, Terminal::Other, Some(ImageProtocol::Iterm2))]
     #[case::other_halfblocks(ProtocolType::Halfblocks, Terminal::Other, None)]
+    #[case::vscode_sixel(ProtocolType::Sixel, Terminal::VsCode, Some(ImageProtocol::Sixel))]
+    #[case::vscode_iterm2(ProtocolType::Iterm2, Terminal::VsCode, None)]
+    #[case::vscode_halfblocks(ProtocolType::Halfblocks, Terminal::VsCode, None)]
     fn protocol_follows_the_picker_and_the_terminal(
         #[case] picked: ProtocolType,
         #[case] terminal: Terminal,
@@ -623,11 +638,31 @@ mod tests {
     }
 
     #[rstest]
-    fn kitty_stays_kitty_in_iterm2(
-        #[values(Terminal::ITerm2, Terminal::Other)] terminal: Terminal,
+    fn kitty_stays_kitty_in_every_terminal(
+        #[values(Terminal::ITerm2, Terminal::VsCode, Terminal::Other)] terminal: Terminal,
     ) {
         let chosen = protocol(ProtocolType::Kitty, terminal);
         assert!(matches!(chosen, Some(ImageProtocol::Kitty { image_id }) if image_id != 0));
+    }
+
+    #[rstest]
+    #[case::vscode(Some("vscode"), None, Terminal::VsCode)]
+    #[case::vscode_launched_from_iterm2(Some("vscode"), Some("iTerm2"), Terminal::VsCode)]
+    #[case::iterm2(Some("iTerm.app"), Some("iTerm2"), Terminal::ITerm2)]
+    #[case::iterm2_over_ssh(None, Some("iTerm2"), Terminal::ITerm2)]
+    #[case::other(Some("Apple_Terminal"), None, Terminal::Other)]
+    fn terminal_is_named_by_its_environment(
+        #[case] term_program: Option<&str>,
+        #[case] lc_terminal: Option<&str>,
+        #[case] expected: Terminal,
+    ) {
+        let env = MockEnv::install();
+        for (name, value) in [("TERM_PROGRAM", term_program), ("LC_TERMINAL", lc_terminal)] {
+            if let Some(value) = value {
+                env.set(name, value);
+            }
+        }
+        assert_eq!(Terminal::from_env(), expected);
     }
 
     #[rstest]
