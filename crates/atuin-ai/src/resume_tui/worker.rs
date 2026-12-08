@@ -207,13 +207,17 @@ async fn searches(
 
 /// `rows` with the forks grouped under each listed beneath it, as a tree.
 async fn with_forks(source: &dyn SessionSource, rows: Vec<SessionRow>) -> Vec<SessionRow> {
+    let parents: Vec<HarnessSession> =
+        rows.iter().filter(|r| r.children > 0).map(|r| r.handle.clone()).collect();
+    let mut by_parent = if parents.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        source.children_of_many(&parents).await.unwrap_or_default()
+    };
+
     let mut out = Vec::with_capacity(rows.len());
     for mut row in rows {
-        let children = if row.children > 0 {
-            source.children(&row.handle).await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let children = by_parent.remove(&row.handle).unwrap_or_default();
         let order = panel::tree_order(&row.handle, &children);
         row.forks_at = children.iter().map(|c| c.active_at).max();
         out.push(row);

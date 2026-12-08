@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,15 +24,16 @@ use uuid::Uuid;
 
 use super::model::MaybeToolBlock;
 use super::{
-    AtuinSessionId, ContentBlocks, HarnessKind, HarnessSession, MatchedSession, Message,
-    MessageRole, NativeSessionId, PreviewParts, SearchTerms, Session, SessionFilter, SessionMatch,
-    SourceId, ToolTraffic, UserPrompt,
+    AtuinSessionId, ContentBlocks, HarnessKind, HarnessSession, Message, MessageRole,
+    NativeSessionId, PreviewParts, SearchTerms, Session, SessionFilter, SessionMatch, SourceId,
+    ToolTraffic, UserPrompt,
 };
 
 mod heads;
 mod watermark;
 
 pub use heads::{Analysis, FastForward, Head};
+use search::Reader;
 pub use watermark::{Generation, Watermark};
 use write::{Interned, Writer};
 pub use write::{NewRow, PreparedMessage};
@@ -43,7 +44,7 @@ const SNIPPET_TOKENS: usize = 32;
 
 /// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
 /// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 /// How much more a title match weighs than a body match in bm25.
 const TITLE_WEIGHT: f64 = 5.0;
@@ -189,6 +190,7 @@ macro_rules! no_group_columns {
 
 // After the macros, which they use.
 mod query;
+mod search;
 mod write;
 
 #[derive(Debug, Clone)]
@@ -202,6 +204,9 @@ pub struct AiSessionDatabase {
     /// Every write that projects rows goes through this connection (see [`mod@write`]). None when
     /// opened read-only.
     writer: Option<Writer>,
+    /// Fast read-only `rusqlite` reader pool for full-text search and batched lookups (see
+    /// [`mod@search`]).
+    reader: Reader,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,6 +419,9 @@ struct SessionKey {
     parent_harness: Option<i64>,
     parent_session_id: Option<String>,
     title: Option<String>,
+    cwd: Option<String>,
+    git_branch: Option<String>,
+    model: Option<String>,
 }
 
 impl SessionKey {
@@ -479,20 +487,6 @@ impl CallRow {
     }
 }
 
-#[derive(sqlx::FromRow)]
-struct SearchRow {
-    #[sqlx(flatten)]
-    session: SessionRow,
-    match_content: String,
-    match_content_z: Option<Vec<u8>>,
-    match_index: i64,
-    /// The session holding the best-matching message.
-    match_harness: i64,
-    match_session_id: String,
-    match_title: Option<String>,
-    score: f64,
-}
-
 impl AiSessionDatabase {
     /// Open the sidecar at `path` to write, creating and migrating it as needed.
     ///
@@ -502,8 +496,10 @@ impl AiSessionDatabase {
         let path = path.as_ref();
         let db = Sqlite::builder(path.as_os_str()).restrict_permissions().open().await?;
         // The pool opening it checked the path is UTF-8, and created the file.
-        let writer = Writer::open(&path.to_string_lossy())?;
-        let db = Self::from_sqlite(db, Some(writer));
+        let location = path.to_string_lossy().into_owned();
+        let writer = Writer::open(&location)?;
+        let reader = Reader::new(location, false);
+        let db = Self::from_sqlite(db, Some(writer), reader);
         db.migrate().await.map_err(|err| match err {
             DbError::Migrate(
                 source @ (MigrateError::VersionMismatch(_)
@@ -523,32 +519,36 @@ impl AiSessionDatabase {
     /// [`DbError::Uninitialized`], [`DbError::OutdatedSchema`] or [`DbError::UnknownSchema`]
     /// unless it is at exactly the schema this build reads.
     pub async fn open_read_only(path: impl AsRef<Path>) -> Result<Self, DbError> {
-        let db = Sqlite::builder(path.as_ref().as_os_str()).access(Access::ReadOnly).open().await?;
-        let db = Self::from_sqlite(db, None);
+        let path = path.as_ref();
+        let db = Sqlite::builder(path.as_os_str()).access(Access::ReadOnly).open().await?;
+        let reader = Reader::new(path.to_string_lossy().into_owned(), false);
+        let db = Self::from_sqlite(db, None, reader);
         db.check_schema().await?;
         Ok(db)
     }
 
     pub async fn in_memory() -> Result<Self, DbError> {
-        let (db, writer) = Self::memory().await?;
-        let db = Self::from_sqlite(db, Some(writer));
+        let (db, writer, reader) = Self::memory().await?;
+        let db = Self::from_sqlite(db, Some(writer), reader);
         db.migrate().await?;
         Ok(db)
     }
 
     /// A fresh in-memory database, unmigrated, and a writer on it: named and shared-cache, so
     /// the writer opens the same database as the pool.
-    async fn memory() -> Result<(Sqlite, Writer), DbError> {
+    async fn memory() -> Result<(Sqlite, Writer, Reader), DbError> {
         let location = format!("file:ai-session-{}?mode=memory&cache=shared", Uuid::now_v7());
         let db = Sqlite::builder(OsStr::new(&location)).open().await?;
         let writer = Writer::open(&location)?;
-        Ok((db, writer))
+        let reader = Reader::new(location, true);
+        Ok((db, writer, reader))
     }
 
-    fn from_sqlite(db: Sqlite, writer: Option<Writer>) -> Self {
+    fn from_sqlite(db: Sqlite, writer: Option<Writer>, reader: Reader) -> Self {
         Self {
             db,
             writer,
+            reader,
             local_projection: Arc::default(),
             reprojection: Arc::default(),
         }
@@ -910,6 +910,17 @@ impl AiSessionDatabase {
         .fetch_all(self.db.pool())
         .await?;
         rows.into_iter().map(Self::session_from_row).collect()
+    }
+
+    /// [`Self::children`] for many roots in one reader pass, keyed by root handle.
+    pub async fn children_of_many(
+        &self,
+        roots: Vec<HarnessSession>,
+    ) -> Result<HashMap<HarnessSession, Vec<Session>>, DbError> {
+        if roots.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.reader.run(move |conn| Self::children_of_many_sync(conn, &roots)).await
     }
 
     /// Session `session` with every message it holds, in transcript order, as its harness can
@@ -1379,21 +1390,44 @@ impl AiSessionDatabase {
         filter: &SessionFilter,
         limit: u32,
     ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static + use<> {
+        self.search_with_detail_limit(terms, filter, limit, None)
+    }
+
+    /// [`Self::search`], hydrating match snippets and exact `message_index` only for the top
+    /// `detail_limit` hits (remaining rows keep full session metadata and highlighted titles).
+    /// Used by the interactive resume picker so 500-row searches never decompress or count message
+    /// indices for hundreds of off-screen rows on every keystroke.
+    pub fn search_for_picker(
+        &self,
+        terms: SearchTerms,
+        filter: &SessionFilter,
+        limit: u32,
+        detail_limit: usize,
+    ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static + use<> {
+        self.search_with_detail_limit(terms, filter, limit, Some(detail_limit))
+    }
+
+    fn search_with_detail_limit(
+        &self,
+        terms: SearchTerms,
+        filter: &SessionFilter,
+        limit: u32,
+        detail_limit: Option<usize>,
+    ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static + use<> {
         let this = self.clone();
-        let pool = self.db.pool().clone();
         let filter = filter.clone();
 
         async_stream::try_stream! {
             let highlighter = TextHighlighter::default();
-            let expr = match &terms {
-                SearchTerms::All(terms) => match_expression(terms),
+            let has_terms = match &terms {
+                SearchTerms::All(terms) => match_expression(terms).is_some(),
                 SearchTerms::Typed(line) if QueryTerms::prefixes_last(line) => {
-                    prefix_match_expression(line)
+                    prefix_match_expression(line).is_some()
                 }
-                SearchTerms::Typed(line) => match_expression(line.split_whitespace()),
-                SearchTerms::Any(terms) => match_any_expression(terms),
+                SearchTerms::Typed(line) => match_expression(line.split_whitespace()).is_some(),
+                SearchTerms::Any(terms) => match_any_expression(terms).is_some(),
             };
-            let Some(expr) = expr else {
+            if !has_terms {
                 for session in this.recent_sessions(&filter, limit).await? {
                     let title = session.title.clone().unwrap_or_default();
                     let preview = session.preview.clone().unwrap_or_default();
@@ -1408,122 +1442,59 @@ impl AiSessionDatabase {
                     };
                 }
                 return;
-            };
-
-            let (mut filter_clause, mut binds) = Self::filter_clause(&filter);
-            let (roles_clause, role_binds) = Self::roles_clause(&filter.roles)?;
-            filter_clause.push_str(&roles_clause);
-            binds.extend(role_binds);
-            let (group_harness, group_session) = if filter.roots_only {
-                ("s.root_harness", "s.root_session_id")
-            } else {
-                ("s.harness", "s.session_id")
-            };
-            let (group_select, recency) = if filter.roots_only {
-                (
-                    group_columns!(),
-                    "(SELECT max(c.updated_at) FROM sessions c WHERE c.root_harness = g.harness \
-                     AND c.root_session_id = g.session_id)",
-                )
-            } else {
-                (no_group_columns!(), "g.updated_at")
-            };
-            let limit_clause = if limit == 0 { "" } else { " LIMIT ?" };
-
-            // messages_fts is contentless: it can rank (bm25) but cannot render highlight() or
-            // snippet(), so the query returns the best message's stored content and the marking
-            // happens in Rust below. `best` takes the rowid of each group's top-scoring message
-            // (SQLite fills bare columns from the max() row).
-            let sql = format!(
-                "WITH ranked AS MATERIALIZED (\
-                 SELECT messages_fts.rowid AS rowid, {group_harness} AS gh, {group_session} AS gs, \
-                 -bm25(messages_fts, {TITLE_WEIGHT:?}, 1.0) AS score \
-                 FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid \
-                 JOIN sessions s ON s.id = m.session \
-                 WHERE messages_fts MATCH ?{filter_clause}), \
-                 best AS (SELECT rowid, gh, gs, max(score) AS score FROM ranked GROUP BY gh, gs), \
-                 scored AS (SELECT best.rowid AS rowid, best.gh AS gh, best.gs AS gs, \
-                 best.score / (1.0 + max(0, ? - {recency}) / {DAY_MILLIS:?} / {RECENCY_DAYS:?}) \
-                 AS score FROM best JOIN sessions g ON g.harness = best.gh AND g.session_id = \
-                 best.gs ORDER BY score DESC, g.updated_at DESC, g.session_id{limit_clause}) \
-                 SELECT {}, {group_select}, m.content AS match_content, \
-                 m.content_z AS match_content_z, \
-                 (SELECT count(*) FROM messages p WHERE p.session = m.session \
-                 AND (p.timestamp < m.timestamp \
-                 OR (p.timestamp = m.timestamp AND p.id < m.id))) AS match_index, \
-                 ms.harness AS match_harness, ms.session_id AS match_session_id, \
-                 ms.title AS match_title, scored.score AS score FROM scored \
-                 JOIN messages m ON m.rowid = scored.rowid \
-                 JOIN sessions ms ON ms.id = m.session \
-                 JOIN sessions s ON s.harness = scored.gh AND s.session_id = scored.gs \
-                 ORDER BY scored.score DESC, s.updated_at DESC, s.session_id",
-                session_columns!(),
-            );
-
-            let mut stmt = db::query_as::<_, SearchRow>(sqlx::AssertSqlSafe(sql)).bind(expr);
-            for bind in binds {
-                stmt = bind.apply_as(stmt);
-            }
-            stmt = stmt.bind(Self::millis(Timestamp::now()));
-            if limit != 0 {
-                stmt = stmt.bind(i64::from(limit));
             }
 
-            let terms = QueryTerms::parse(&terms);
-            let mut rows = stmt.fetch(&pool);
-            while let Some(row) = rows.try_next().await? {
-                let session = Self::session_from_row(row.session)?;
-                let title = session.title.clone().unwrap_or_default();
-                // Index the metadata (cwd, branch, model) but leave it out of the preview: callers
-                // show it separately, and appended it only reads as noise at the end of a snippet.
-                let body = Self::body_from_parts(row.match_content, row.match_content_z, None, None, None)
-                .unwrap_or_else(|err| {
-                    warn!(?err, "failed to decode matched ai-session message; empty preview");
-                    String::new()
-                });
-                let preview = Self::preview_snippet(&body, &terms, SNIPPET_TOKENS);
-
-                // A match in a session grouped under the root returned: the root's title is
-                // highlighted only when it matches the query itself, and the matched session's
-                // title is given with what matched in it.
-                let matched_handle = HarnessSession {
-                    harness: Self::harness_from_repr(row.match_harness)?,
-                    session: NativeSessionId::from(row.match_session_id),
-                };
-                let (title, matched) = if matched_handle == session.handle {
-                    (terms.highlight(highlighter, &title), None)
-                } else {
-                    let title = if terms.matched_by(&title) {
-                        terms.highlight(highlighter, &title)
-                    } else {
-                        highlighter.as_highlighted(highlighter.sanitize(&title).into_owned())
-                    };
-                    let matched_title = row.match_title.unwrap_or_default();
-                    (title, Some(MatchedSession {
-                        handle: matched_handle,
-                        title: terms.highlight(highlighter, &matched_title),
-                    }))
-                };
-
-                yield SessionMatch {
-                    session,
-                    title,
-                    preview: terms.highlight(highlighter, &preview),
-                    message_index: u64::try_from(row.match_index).unwrap_or(0),
-                    matched,
-                    score: row.score,
-                };
+            let matches = this
+                .reader
+                .run(move |conn| Self::search_sync(conn, &terms, &filter, limit, detail_limit))
+                .await?;
+            for hit in matches {
+                yield hit;
             }
         }
     }
 
     /// The index of the first whitespace word where a query term matches the way the FTS index
-    /// matched it (see [`QueryTerms`]).
+    /// matched it (see [`QueryTerms`]). Streams folded tokens lazily with a tiny sliding window so
+    /// early matches never normalize or allocate the rest of a long message.
     fn preview_hit(words: &[&str], terms: &QueryTerms) -> Option<usize> {
-        // (word index, folded token) stream over the whole body.
-        let (word_of, tokens): (Vec<usize>, Vec<String>) =
-            words.iter().enumerate().flat_map(|(i, w)| fts_tokens(w).map(move |t| (i, t))).unzip();
-        terms.matches(&tokens).map(|(at, _)| at).min().map(|at| word_of[at])
+        let max_len = terms.phrases.iter().map(|(p, _)| p.len()).max().unwrap_or(0);
+        if max_len == 0 {
+            return None;
+        }
+        let mut window: VecDeque<(usize, String)> = VecDeque::with_capacity(max_len + 1);
+        let matches_head = |window: &VecDeque<(usize, String)>| -> bool {
+            terms.phrases.iter().any(|(phrase, prefix)| {
+                window.len() >= phrase.len()
+                    && phrase.iter().enumerate().all(|(i, p)| {
+                        let tok = window[i].1.as_str();
+                        if *prefix && i + 1 == phrase.len() {
+                            tok.starts_with(p.as_str())
+                        } else {
+                            tok == p.as_str()
+                        }
+                    })
+            })
+        };
+
+        for (word_idx, word) in words.iter().enumerate() {
+            for tok in fts_tokens(word) {
+                window.push_back((word_idx, tok));
+                if window.len() == max_len {
+                    if matches_head(&window) {
+                        return Some(window[0].0);
+                    }
+                    window.pop_front();
+                }
+            }
+        }
+        while !window.is_empty() {
+            if matches_head(&window) {
+                return Some(window[0].0);
+            }
+            window.pop_front();
+        }
+        None
     }
 
     /// `s` cut to at most `max` bytes on a char boundary.
@@ -1665,22 +1636,26 @@ impl AiSessionDatabase {
         }
     }
 
+    /// Session-level metadata indexed once per session in `sessions_fts.meta`.
+    pub(super) fn session_meta_text(
+        cwd: Option<&str>,
+        git_branch: Option<&str>,
+        model: Option<&str>,
+    ) -> String {
+        let mut out = String::new();
+        for extra in [cwd, git_branch, model].into_iter().flatten() {
+            if !extra.is_empty() {
+                out.push_str(extra);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     fn searchable_body(msg: &Message) -> String {
         let mut out = String::new();
         for content in &msg.content {
             Self::push_content_text(&mut out, content);
-        }
-        if let Some(cwd) = &msg.cwd {
-            out.push_str(&cwd.to_string_lossy());
-            out.push('\n');
-        }
-        if let Some(branch) = &msg.git_branch {
-            out.push_str(branch);
-            out.push('\n');
-        }
-        if let Some(model) = &msg.model {
-            out.push_str(model);
-            out.push('\n');
         }
         out
     }
@@ -2052,6 +2027,9 @@ fn prefix_successor(prefix: &str) -> Option<String> {
 /// stripped — so preview placement and highlights agree with what FTS5 actually matched (e.g. a
 /// query for `cafe` matches a stored `café`).
 fn fts_fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     use unicode_normalization::UnicodeNormalization as _;
     use unicode_normalization::char::is_combining_mark;
     text.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
@@ -2130,11 +2108,23 @@ impl QueryTerms {
         }
     }
 
+    fn from_parts<'a>(parts: impl IntoIterator<Item = (&'a str, bool)>, any: bool) -> Self {
+        let phrases = parts
+            .into_iter()
+            .map(|(term, prefix)| (fts_tokens(term).collect::<Vec<_>>(), prefix))
+            .filter(|(phrase, _)| !phrase.is_empty())
+            .collect();
+        Self { phrases, any }
+    }
+
     /// Whether the last word of a typed `line` matches as a prefix: it is still being typed (no
-    /// whitespace after it), and is at least [`MIN_PREFIX_CHARS`] long.
+    /// whitespace after it), and its trailing FTS token is at least [`MIN_PREFIX_CHARS`] long
+    /// (so `crates/a` and `gpt-5` don't trigger a 1-character wildcard expansion).
     fn prefixes_last(line: &str) -> bool {
         !line.ends_with(char::is_whitespace)
-            && line.split_whitespace().last().is_some_and(|t| t.chars().count() >= MIN_PREFIX_CHARS)
+            && line.split_whitespace().last().is_some_and(|w| {
+                fts_tokens(w).last().is_some_and(|t| t.chars().count() >= MIN_PREFIX_CHARS)
+            })
     }
 
     /// Where a phrase matches in `tokens`: its first token's index and its length.
@@ -2201,6 +2191,16 @@ impl QueryTerms {
         out.push_str(&text[copied..]);
         highlighter.as_highlighted(out)
     }
+}
+
+/// Whether `text` matches a typed search query using the same `unicode61` folding (diacritics
+/// stripped, punctuation split, prefix on the trailing word when still being typed) as the FTS
+/// index. When `require_all` is `false`, any term matching suffices.
+#[must_use]
+pub fn matches_typed_query(query: &str, text: &str, require_all: bool) -> bool {
+    let mut terms = QueryTerms::parse(&SearchTerms::Typed(query.to_owned()));
+    terms.any = !require_all;
+    terms.matched_by(text)
 }
 
 #[cfg(test)]
@@ -3746,8 +3746,7 @@ mod tests {
         assert!(search(&db, "GammaTitle").await.is_empty(), "the cleared title no longer matches");
     }
 
-    /// A title reaches the rows indexed before it arrived, and an unchanged title on later rows
-    /// leaves the index as it is.
+    /// A session's title is indexed once in `sessions_fts`, updated only when it changes.
     #[rstest]
     #[tokio::test]
     async fn a_title_propagates_to_earlier_rows_only_when_it_changes() {
@@ -3757,7 +3756,7 @@ mod tests {
             let pool = db.db.pool().clone();
             async move {
                 atuin_common::db::query_scalar::<_, i64>(
-                    "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH ?",
+                    "SELECT count(*) FROM sessions_fts WHERE sessions_fts MATCH ?",
                 )
                 .bind(format!("title:{title}"))
                 .fetch_one(&pool)
@@ -3772,12 +3771,12 @@ mod tests {
         let mut titled = message_in(&session, 1, "first titled row");
         titled.session_title = Some("GammaTitle".to_owned());
         db.append(&titled).await.unwrap();
-        assert_eq!(indexed_with_title("GammaTitle").await, 2, "the opener is re-indexed");
+        assert_eq!(indexed_with_title("GammaTitle").await, 1, "the session row is indexed");
 
         let mut again = message_in(&session, 2, "same title again");
         again.session_title = Some("GammaTitle".to_owned());
         db.append(&again).await.unwrap();
-        assert_eq!(indexed_with_title("GammaTitle").await, 3);
+        assert_eq!(indexed_with_title("GammaTitle").await, 1);
         assert_eq!(search(&db, "GammaTitle").await.len(), 1);
     }
 
@@ -5819,6 +5818,486 @@ mod tests {
         let session = db.get_session(&s).await.unwrap().unwrap();
         assert_eq!(session.usage.input, Some(3 << 40));
         assert_eq!(db.list_sessions(&SessionFilter::default()).await.unwrap().len(), 1);
+    }
+
+    /// Empty and tool-result-only messages are skipped from `msg_meta` and `messages_fts`, while
+    /// session metadata still indexes once in `sessions_fts`.
+    #[rstest]
+    #[tokio::test]
+    async fn empty_and_tool_result_messages_are_not_indexed_in_messages_fts() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let s = sample_handle();
+        let mut empty = message_with(&s, 0, Role::Assistant, Vec::new());
+        empty.cwd = Some(PathBuf::from("/work/only-meta"));
+        let tool_res = message_with(&s, 1, Role::Tool, vec![Content::ToolResult(ToolResult {
+            call: ToolCallId::from("c1".to_owned()),
+            output: serde_json::json!("noisy tool output"),
+            error: false,
+        })]);
+        let spoken = message_in(&s, 2, "actual message body");
+        for m in [&empty, &tool_res, &spoken] {
+            db.append(m).await.unwrap();
+        }
+
+        let indexed: i64 = db::query_scalar("SELECT count(*) FROM msg_meta")
+            .fetch_one(db.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(indexed, 1, "only the non-empty spoken message is indexed in msg_meta");
+        assert_eq!(search(&db, "only-meta").await.len(), 1, "session metadata is still searchable");
+        assert_eq!(search(&db, "actual").await.len(), 1);
+        assert!(search(&db, "noisy").await.is_empty());
+    }
+
+    /// `SearchTerms::Any` ranks a rare-term match ahead of a common-term match via estimated IDF.
+    #[rstest]
+    #[tokio::test]
+    async fn any_term_ranks_rare_terms_above_common_terms() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let now = Timestamp::now().as_second();
+        for i in 0..20 {
+            let mut m = message_in(
+                &handle(HarnessKind::ClaudeCode, &format!("common-{i}")),
+                0,
+                "commonword",
+            );
+            m.timestamp = Timestamp::from_second(now - 60 + i).unwrap();
+            db.append(&m).await.unwrap();
+        }
+        let mut rare = message_in(&handle(HarnessKind::ClaudeCode, "rare-one"), 0, "quokkaburst");
+        rare.timestamp = Timestamp::from_second(now - 120).unwrap();
+        db.append(&rare).await.unwrap();
+
+        let hits: Vec<SessionMatch> = db
+            .search(SearchTerms::Any(words("quokkaburst commonword")), &SessionFilter::default(), 5)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(hits[0].session.handle.session.as_ref(), "rare-one");
+    }
+
+    /// `search_for_picker` hydrates snippets and exact `message_index` for the top `detail_limit`
+    /// hits and keeps full session metadata + highlighted titles for the rest.
+    #[rstest]
+    #[tokio::test]
+    async fn search_for_picker_hydrates_only_top_detail_limit_snippets() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let now = Timestamp::now().as_second();
+        for i in 0..4 {
+            let s = handle(HarnessKind::ClaudeCode, &format!("sess-{i}"));
+            let mut m0 = message_in(&s, 0, "opener");
+            m0.timestamp = Timestamp::from_second(now - 1000 + i * 10).unwrap();
+            let mut m1 = message_in(&s, 1, "needle in body");
+            m1.timestamp = Timestamp::from_second(now - 1000 + i * 10 + 1).unwrap();
+            m1.session_title = Some(format!("Needle title {i}"));
+            db.append(&m0).await.unwrap();
+            db.append(&m1).await.unwrap();
+        }
+
+        let hits: Vec<SessionMatch> = db
+            .search_for_picker(
+                SearchTerms::Typed("needle".into()),
+                &SessionFilter::default(),
+                10,
+                2,
+            )
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 4);
+        for (i, hit) in hits.iter().enumerate() {
+            assert!(hit.title.has_match(), "row {i} title stays highlighted");
+            if i < 2 {
+                assert!(!hit.preview.to_plain().text.is_empty(), "row {i} has snippet");
+                assert_eq!(hit.message_index, 1, "row {i} has exact message_index");
+            } else {
+                assert!(hit.preview.to_plain().text.is_empty(), "row {i} defers snippet");
+                assert_eq!(hit.message_index, 0);
+            }
+        }
+    }
+
+    /// `children_of_many` returns the same grouped children as `children` for each root.
+    #[rstest]
+    #[tokio::test]
+    async fn children_of_many_matches_per_root_children() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        for m in [
+            tree_row("root-a", None, 0, "a"),
+            tree_row("fork-a", Some("root-a"), 1, "a1"),
+            tree_row("root-b", None, 2, "b"),
+            tree_row("fork-b", Some("root-b"), 3, "b1"),
+            tree_row("solo", None, 4, "s"),
+        ] {
+            db.append(&m).await.unwrap();
+        }
+        let roots = vec![
+            handle(HarnessKind::ClaudeCode, "root-a"),
+            handle(HarnessKind::ClaudeCode, "root-b"),
+            handle(HarnessKind::ClaudeCode, "solo"),
+        ];
+        let batched = db.children_of_many(roots.clone()).await.unwrap();
+        assert_eq!(batched.len(), 2);
+        for root in &roots[..2] {
+            let single = db.children(root).await.unwrap();
+            assert_eq!(batched[root].len(), single.len());
+            assert_eq!(batched[root][0].handle, single[0].handle);
+        }
+        assert!(!batched.contains_key(&roots[2]));
+    }
+
+    /// `reset` and `forget_host` clear `sessions_fts` and `msg_meta` along with `messages_fts`.
+    #[rstest]
+    #[tokio::test]
+    async fn reset_and_forget_host_clear_split_search_indexes() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let mut m = message_in(&sample_handle(), 0, "unique body token");
+        m.session_title = Some("UniqueTitleToken".to_owned());
+        m.host = Some(host(42));
+        db.append(&m).await.unwrap();
+
+        assert_eq!(search(&db, "UniqueTitleToken").await.len(), 1);
+        assert_eq!(search(&db, "unique").await.len(), 1);
+
+        db.forget_host(host(42)).await.unwrap();
+        assert!(search(&db, "UniqueTitleToken").await.is_empty());
+        assert!(search(&db, "unique").await.is_empty());
+        let meta_left: i64 = db::query_scalar("SELECT count(*) FROM msg_meta")
+            .fetch_one(db.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(meta_left, 0);
+
+        db.append(&m).await.unwrap();
+        assert_eq!(search(&db, "UniqueTitleToken").await.len(), 1);
+        db.reset().await.unwrap();
+        assert!(search(&db, "UniqueTitleToken").await.is_empty());
+        assert!(search(&db, "unique").await.is_empty());
+    }
+
+    /// Compound typed words only prefix-expand when their trailing FTS token is at least
+    /// `MIN_PREFIX_CHARS` long, avoiding unindexed 1-character wildcard scans for inputs like
+    /// `crates/a` or `gpt-5`.
+    #[rstest]
+    #[case::single_char("a", false)]
+    #[case::two_chars("at", true)]
+    #[case::compound_trailing_one_char("crates/a", false)]
+    #[case::compound_trailing_digit("gpt-5", false)]
+    #[case::punct_after_one_char("a.", false)]
+    #[case::compound_trailing_two_chars("crates/at", true)]
+    #[case::trailing_space("crates/at ", false)]
+    fn typed_prefix_checks_trailing_fts_token_length(#[case] line: &str, #[case] expected: bool) {
+        assert_eq!(QueryTerms::prefixes_last(line), expected);
+    }
+
+    /// Mixed queries with one term in `title` and another in session metadata (`cwd`,
+    /// `git_branch`, `model`) still find the session.
+    #[rstest]
+    #[tokio::test]
+    async fn mixed_title_and_metadata_terms_match_the_session() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let mut m = message_in(&sample_handle(), 0, "unrelated body");
+        m.session_title = Some("tokenizer".to_owned());
+        m.cwd = Some(PathBuf::from("/work/orchard"));
+        db.append(&m).await.unwrap();
+
+        let hits = search(&db, "tokenizer orchard").await;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session.handle, sample_handle());
+    }
+
+    /// Cross-(title, prefix-body) queries like `orchid dep` still find a rare-title session even
+    /// when many newer unrelated sessions match the prefix `dep*`.
+    #[rstest]
+    #[tokio::test]
+    async fn cross_title_and_prefix_body_match_is_not_hidden_by_newer_noise() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let now = Timestamp::now().as_second();
+
+        let target = handle(HarnessKind::ClaudeCode, "target-orchid");
+        let mut t_msg = message_in(&target, 0, "deployment pipeline checklist");
+        t_msg.session_title = Some("orchid cleanup".to_owned());
+        t_msg.timestamp = Timestamp::from_second(now - 10_000).unwrap();
+        db.append(&t_msg).await.unwrap();
+
+        for i in 0..40 {
+            let mut noise = message_in(
+                &handle(HarnessKind::ClaudeCode, &format!("noise-{i}")),
+                0,
+                "dependency update deployed",
+            );
+            noise.timestamp = Timestamp::from_second(now - 100 + i).unwrap();
+            db.append(&noise).await.unwrap();
+        }
+
+        let hits: Vec<SessionMatch> = db
+            .search(SearchTerms::Typed("orchid dep".into()), &SessionFilter::default(), 10)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session.handle, target);
+    }
+
+    /// Switching `model`, `git_branch`, or `cwd` mid-session keeps earlier recorded values
+    /// searchable in `sessions_fts`.
+    #[rstest]
+    #[tokio::test]
+    async fn earlier_metadata_remains_searchable_after_session_switches() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let s = sample_handle();
+        let mut m0 = message_in(&s, 0, "first message");
+        m0.model = Some("model-alpha".to_owned());
+        m0.git_branch = Some("branch-alpha".to_owned());
+        m0.cwd = Some(PathBuf::from("/work/alpha"));
+        db.append(&m0).await.unwrap();
+
+        let mut m1 = message_in(&s, 1, "second message");
+        m1.model = Some("model-beta".to_owned());
+        m1.git_branch = Some("branch-beta".to_owned());
+        m1.cwd = Some(PathBuf::from("/work/beta"));
+        db.append(&m1).await.unwrap();
+
+        for term in ["model-alpha", "model-beta", "branch-alpha", "branch-beta", "alpha", "beta"] {
+            let hits = search(&db, term).await;
+            assert_eq!(hits.len(), 1, "expected session to match {term}");
+        }
+    }
+
+    /// Title-only hits with a role filter report the real transcript position of the quoted
+    /// message rather than hardcoding 0.
+    #[rstest]
+    #[tokio::test]
+    async fn role_filtered_title_match_reports_real_message_index() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let s = sample_handle();
+        let mut m0 = message_in(&s, 0, "first user prompt");
+        m0.role = Role::User;
+        m0.session_title = Some("UniqueTitleOnly".to_owned());
+        let mut m1 = message_in(&s, 1, "first assistant reply");
+        m1.role = Role::Assistant;
+        m1.session_title = Some("UniqueTitleOnly".to_owned());
+        db.append(&m0).await.unwrap();
+        db.append(&m1).await.unwrap();
+
+        let filter = SessionFilter {
+            roles: vec![MessageRole::Assistant],
+            ..Default::default()
+        };
+        let hits: Vec<SessionMatch> = db
+            .search(SearchTerms::All(words("UniqueTitleOnly")), &filter, 10)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_index, 1);
+    }
+
+    /// Migration 10 preserves `sessions`, `messages`, `calls`, and `reproject_watermark` in place
+    /// and sets `search_index_ready = 0` when rows exist; `backfill_search_indexes` then builds
+    /// `sessions_fts`, `msg_meta`, and `messages_fts` directly from `threads.db` (skipping
+    /// tool-result-only rows, decompressing `content_z`, and preserving earlier session metadata).
+    #[rstest]
+    #[tokio::test]
+    async fn fast_search_migration_preserves_projection_and_backfills_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+
+        // Build a schema-9 database on disk with real sessions, messages (including zstd body,
+        // earlier model/branch, and a tool-result-only row), and watermarks.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let v1_to_9: [(i64, &str, &str); 9] = [
+                (1, "init", include_str!("migrations/0001_init.sql")),
+                (2, "message blocks", include_str!("migrations/0002_message_blocks.sql")),
+                (3, "message provider", include_str!("migrations/0003_message_provider.sql")),
+                (
+                    4,
+                    "drop api request blobs",
+                    include_str!("migrations/0004_drop_api_request_blobs.sql"),
+                ),
+                (5, "reproject for kiro", include_str!("migrations/0005_reproject_for_kiro.sql")),
+                (
+                    6,
+                    "reproject for hermes",
+                    include_str!("migrations/0006_reproject_for_hermes.sql"),
+                ),
+                (7, "reproject for vibe", include_str!("migrations/0007_reproject_for_vibe.sql")),
+                (
+                    8,
+                    "reproject for antigravity",
+                    include_str!("migrations/0008_reproject_for_antigravity.sql"),
+                ),
+                (
+                    9,
+                    "reproject for synthetic rows",
+                    include_str!("migrations/0009_reproject_for_synthetic_rows.sql"),
+                ),
+            ];
+            conn.execute_batch(
+                "CREATE TABLE _sqlx_migrations (
+                    version BIGINT PRIMARY KEY,
+                    description TEXT NOT NULL,
+                    installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    success BOOLEAN NOT NULL,
+                    checksum BLOB NOT NULL,
+                    execution_time BIGINT NOT NULL
+                );",
+            )
+            .unwrap();
+            #[allow(clippy::disallowed_macros)]
+            let migrator = sqlx::migrate!("./src/ai_session/migrations");
+            for (ver, desc, sql) in v1_to_9 {
+                conn.execute_batch(sql).unwrap();
+                let checksum =
+                    migrator.iter().find(|m| m.version == ver).unwrap().checksum.as_ref();
+                conn.execute(
+                    "INSERT INTO _sqlx_migrations (version, description, success, checksum, \
+                     execution_time) VALUES (?1, ?2, 1, ?3, 1)",
+                    rusqlite::params![ver, desc, checksum],
+                )
+                .unwrap();
+            }
+
+            let zstd_json = serde_json::to_string(&vec![Content::Text(
+                "compressed quantum giraffe payload".to_owned(),
+            )])
+            .unwrap();
+            let zstd_blob = zstd::bulk::compress(zstd_json.as_bytes(), 3).unwrap();
+            let tool_res_json = serde_json::to_string(&vec![Content::ToolResult(
+                atuin_common::harnesstools::session::ToolResult {
+                    call: "c1".to_owned().into(),
+                    output: serde_json::Value::String("ignored tool output noise".to_owned()),
+                    error: false,
+                },
+            )])
+            .unwrap();
+            let text_json =
+                serde_json::to_string(&vec![Content::Text("plain hello world".to_owned())])
+                    .unwrap();
+
+            conn.execute_batch(
+                "INSERT INTO interned (id, value) VALUES
+                    (1, '\"User\"'),
+                    (2, '\"Assistant\"'),
+                    (3, 'model-old'),
+                    (4, 'model-new'),
+                    (5, 'branch-old'),
+                    (6, '/work/repo');
+                 INSERT INTO sessions (id, harness, session_id, atuin_id, root_harness, \
+                 root_session_id, cwd, git_branch, model, title, started_at, updated_at, \
+                 message_count)
+                 VALUES (1, 1, 'sess-v9', x'0102030405060708090a0b0c0d0e0f10', 1, 'sess-v9', \
+                 '/work/repo', 'branch-new', 'model-new', 'MigratedTitle', 1000, 3000, 3);
+                 INSERT INTO reproject_watermark (host, tag, idx, record_id)
+                 VALUES ('0190aaaa-0000-7000-8000-0000000000aa', 'ai-session', 42, \
+                 '0190aaaa-0000-7000-8000-0000000000bb');",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (seq, id, harness, session, source_id, timestamp, role, \
+                 blocks, content, content_z, cwd, git_branch, model)
+                 VALUES (1, x'01', 1, 1, 'm1', 1000, 1, ?1, ?2, NULL, 6, 5, 3)",
+                rusqlite::params![ContentBlocks::TEXT, text_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (seq, id, harness, session, source_id, timestamp, role, \
+                 blocks, content, content_z, cwd, git_branch, model)
+                 VALUES (2, x'02', 1, 1, 'm2', 2000, 1, ?1, ?2, NULL, 6, 5, 3)",
+                rusqlite::params![ContentBlocks::TOOL_RESULT, tool_res_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (seq, id, harness, session, source_id, timestamp, role, \
+                 blocks, content, content_z, cwd, git_branch, model)
+                 VALUES (3, x'03', 1, 1, 'm3', 3000, 2, ?1, '', ?2, 6, NULL, 4)",
+                rusqlite::params![ContentBlocks::TEXT, zstd_blob],
+            )
+            .unwrap();
+        }
+
+        // Opening with the new build runs migration 10 without wiping sessions/messages/watermarks.
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let preserved_sessions: i64 = db::query_scalar("SELECT count(*) FROM sessions")
+            .fetch_one(db.db.pool())
+            .await
+            .unwrap();
+        let preserved_messages: i64 = db::query_scalar("SELECT count(*) FROM messages")
+            .fetch_one(db.db.pool())
+            .await
+            .unwrap();
+        let preserved_watermarks: i64 =
+            db::query_scalar("SELECT count(*) FROM reproject_watermark")
+                .fetch_one(db.db.pool())
+                .await
+                .unwrap();
+        let ready_before: i64 =
+            db::query_scalar("SELECT search_index_ready FROM projection_state WHERE id = 0")
+                .fetch_one(db.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(preserved_sessions, 1);
+        assert_eq!(preserved_messages, 3);
+        assert_eq!(preserved_watermarks, 1);
+        assert_eq!(ready_before, 0);
+
+        let progress = crate::ai_session::ReprojectProgress::default();
+        let indexed = db.backfill_search_indexes(&progress).await.unwrap();
+        assert_eq!(indexed, 2, "only the 2 searchable messages (not tool-result-only) are indexed");
+        assert_eq!(progress.get(), (3, 3));
+
+        let ready_after: i64 =
+            db::query_scalar("SELECT search_index_ready FROM projection_state WHERE id = 0")
+                .fetch_one(db.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(ready_after, 1);
+
+        // Second call is an immediate no-op.
+        assert_eq!(db.backfill_search_indexes(&progress).await.unwrap(), 0);
+
+        // Search finds plain text, zstd-compressed text, title, and both old & new metadata,
+        // while ignoring tool-result-only output.
+        for term in ["hello", "giraffe", "MigratedTitle", "model-old", "model-new", "branch-old"] {
+            assert_eq!(search(&db, term).await.len(), 1, "expected backfilled match for {term}");
+        }
+        assert!(search(&db, "ignored").await.is_empty());
+    }
+
+    /// One very chatty session with >4,000 matching rows cannot exhaust the scan budget and hide
+    /// an earlier matching session, because only `PER_GROUP_BUDGET_CAP` rows per group count
+    /// toward `max_rows`.
+    #[rstest]
+    #[tokio::test]
+    async fn single_chatty_session_does_not_hide_other_matches() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let now = Timestamp::now().as_second();
+
+        let earlier = handle(HarnessKind::ClaudeCode, "earlier-match");
+        let mut first = message_in(&earlier, 0, "chattyneedle in earlier thread");
+        first.timestamp = Timestamp::from_second(now - 5_000).unwrap();
+        db.append(&first).await.unwrap();
+
+        let chatty = handle(HarnessKind::ClaudeCode, "chatty-session");
+        let generation = db.projection_generation().await.unwrap();
+        let batch: Vec<crate::ai_session::PreparedMessage> = (1..=4_500i64)
+            .map(|i| {
+                let mut m = message_in(&chatty, i, "chattyneedle repeated");
+                m.timestamp = Timestamp::from_second(now - 4_500 + i).unwrap();
+                crate::ai_session::PreparedMessage::new(m).unwrap()
+            })
+            .collect();
+        db.append_all(batch, generation).await.unwrap().unwrap();
+
+        let hits: Vec<SessionMatch> = db
+            .search(SearchTerms::Typed("chattyneedle".into()), &SessionFilter::default(), 50)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2, "chatty session must not hide earlier matching session");
+        assert_eq!(hits[0].session.handle, chatty, "chatty session still ranks first");
+        assert_eq!(hits[1].session.handle, earlier, "earlier matching session is still found");
     }
 
     /// The person's prompts, talking time and message count of [`copies`], with each line that a
