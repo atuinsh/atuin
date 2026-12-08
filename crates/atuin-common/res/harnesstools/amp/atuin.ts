@@ -33,22 +33,57 @@ function withoutImageBytes(output: unknown): unknown {
 	return output.map((b) => (b?.type === "image" ? { ...b, data: undefined } : b));
 }
 
+// `atuin threads push` validates these block types with a strict schema.
+const KNOWN_TYPES = new Set([
+	"text",
+	"reasoning",
+	"summary",
+	"error",
+	"tool_use",
+	"tool_result",
+	"patch",
+]);
+
 function block(b: Block): Block {
-	switch (b.type) {
+	switch (b?.type) {
 		case "text":
-			return { type: "text", text: b.text };
+			return { type: "text", text: typeof b.text === "string" ? b.text : "" };
 		case "thinking":
-			return { type: "reasoning", text: b.thinking };
+			return typeof b.thinking === "string"
+				? { type: "reasoning", text: b.thinking }
+				: { type: "reasoning" };
+		case "redacted_thinking":
+			return { type: "reasoning" };
+		case "summary": {
+			const text =
+				typeof b.summary === "string"
+					? b.summary
+					: typeof b.summary?.summary === "string"
+						? b.summary.summary
+						: typeof b.text === "string"
+							? b.text
+							: "";
+			return { type: "summary", text };
+		}
 		case "tool_use":
-			return { type: "tool_use", id: b.id, name: b.name, input: b.input };
+			return {
+				type: "tool_use",
+				id: typeof b.id === "string" ? b.id : "",
+				name: typeof b.name === "string" ? b.name : "",
+				input: b.input,
+			};
 		case "tool_result":
 			return {
 				type: "tool_result",
-				id: b.toolUseID,
+				id: typeof b.toolUseID === "string" ? b.toolUseID : "",
 				output: withoutImageBytes(b.output),
 				error: b.status !== "done" || failed(b.output),
 			};
 		default:
+			// Rename an unmapped block whose type collides with Atuin's schema so it is stored as `Other`.
+			if (typeof b?.type === "string" && KNOWN_TYPES.has(b.type)) {
+				return { ...b, type: `amp:${b.type}` };
+			}
 			return b;
 	}
 }
