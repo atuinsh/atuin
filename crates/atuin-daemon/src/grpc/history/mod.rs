@@ -113,7 +113,20 @@ impl GrpcService for Service {
         &self,
         request: Request<StartHistoryRequest>,
     ) -> Result<Response<StartHistoryReply>, Status> {
-        let history: History = request.into_inner().try_into()?;
+        let req = request.into_inner();
+        let secrets_filter = req.secrets_filter;
+        let strip_trailing_whitespace = req.strip_trailing_whitespace;
+        let mut history: History = req.try_into()?;
+
+        let settings = self.daemon_handle.settings().await;
+        if !history.prepare_for_storage_with(
+            &settings,
+            secrets_filter.unwrap_or(settings.secrets_filter),
+            strip_trailing_whitespace.unwrap_or(settings.strip_trailing_whitespace),
+        ) {
+            return Ok(Response::new(StartHistoryReply { id: None }));
+        }
+        drop(settings);
 
         let id = self.journal.start_cmd(history);
 

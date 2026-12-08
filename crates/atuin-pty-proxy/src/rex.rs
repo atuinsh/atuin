@@ -1,13 +1,17 @@
 //! Reading a Rex terminal's output from Rex.
 //!
 //! Rex runs each terminal on a server, and the server streams everything the terminal's program
-//! prints to any client that asks. Inside a Rex terminal, `atuin pty-proxy` starts a reader of that
-//! stream and hands the shell the terminal itself. Rex then sees the user's programs where it would
-//! otherwise see the proxy.
+//! prints to any client that asks. Inside a Rex terminal, the shell's startup code runs `atuin
+//! pty-proxy rex-start`, which starts a reader of that stream, and the shell keeps running on the
+//! terminal itself. Rex then sees the user's programs where it would otherwise see the proxy, and
+//! the shell still does what Rex started it to do, such as running a program again after a
+//! restart.
 //!
 //! A Rex server documents the protocol used here at `/llms.txt`.
 
+use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -17,6 +21,7 @@ use atuin_common::path::PathBufExt as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::{SinkExt as _, StreamExt as _};
+use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
@@ -44,12 +49,17 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
 /// What the reader writes to its standard output once it follows the terminal.
 const READY: &str = "ready";
 
+/// What the reader writes to its standard output if Rex doesn't run the reader's terminal.
+const ELSEWHERE: &str = "elsewhere";
+
 type Socket = WebSocketStream<UnixStream>;
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
     #[error("this terminal is not a Rex terminal")]
     NotRex,
+    #[error("no Rex server listens at the address in the environment")]
+    NoServer,
     #[error("Rex has no terminal by the name in the environment")]
     NoBlock,
     #[error("the Rex terminal that the environment names is not this terminal")]
@@ -91,10 +101,18 @@ impl Address {
         let var = |name| var(name).filter(|value| !value.is_empty());
         let block = var("REX_BLOCK")?;
         let server = if let Some(server) = var("REX_SERVER") {
-            // The value is the socket's path, with or without the scheme. A server that listens
-            // on anything but a Unix socket is another machine's.
-            let path = server.strip_prefix("unix://").unwrap_or(&server);
-            path.starts_with('/').then(|| PathBuf::from(path))?
+            // The value is the socket's path, either bare or as a `unix://` URL. A URL
+            // percent-encodes the path, so a space in it arrives as `%20`. The path must start
+            // with a literal `/` before it is decoded, because the `rex` command rejects a URL
+            // whose host is encoded. A server that listens on anything but a Unix socket is
+            // another machine's.
+            let path = match server.strip_prefix("unix://") {
+                Some(path) => path
+                    .starts_with('/')
+                    .then(|| OsString::from_vec(percent_decode_str(path).collect())),
+                None => server.starts_with('/').then(|| OsString::from(server)),
+            };
+            PathBuf::from(path?)
         } else if let Some(dir) = var("REX_RUNTIME_DIR") {
             PathBuf::from(dir).joined("server.sock")
         } else {
@@ -119,53 +137,64 @@ impl Block {
     }
 }
 
-/// Start a process that reads this terminal's output from Rex.
-///
-/// Returns the path of the socket the reader answers on. Returns [`None`] if this terminal's
-/// output can't be read from Rex. For example, a shell in a multiplexer pane inherits the
-/// environment of a Rex terminal, but Rex never sees what the shell prints.
-pub fn start_reader() -> Option<PathBuf> {
-    let address = Address::from_env()?;
-    name_terminal_on_stdin();
-    let socket_path = reader_socket_path(&address.block, TtyId::current()?).ok()?;
+/// What came of starting a reader for this process's terminal.
+enum Started {
+    /// A reader follows the terminal and answers on the socket at this path.
+    Reader(PathBuf),
+    /// No reader follows the terminal, and Rex may run it all the same: Rex did not answer, or
+    /// can't hand over a terminal's output.
+    Unread,
+    /// Rex doesn't run the terminal. For example, a shell in a multiplexer pane inherits the
+    /// environment of a Rex terminal, but Rex never sees what the shell prints.
+    NotRex,
+}
 
-    let mut reader = Command::new(std::env::current_exe().ok()?)
-        .args(["pty-proxy", "rex-reader"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    // The reader closes its end once it follows the terminal, or when it gives up.
-    let mut answer = String::new();
-    let _ = reader.stdout.take()?.read_to_string(&mut answer);
-    if answer == READY {
-        Some(socket_path)
-    } else {
-        let _ = reader.kill();
-        let _ = reader.wait();
-        None
+/// Start a reader of this terminal's output for the shell that runs this process. The shell keeps
+/// running on the terminal.
+///
+/// Prints the path of the socket that the reader answers on, if a reader follows the terminal.
+/// Returns the status to exit with. It is 1 if Rex doesn't run the terminal, where the shell
+/// starts a proxy as it does in any other terminal. It is 0 otherwise, with or without a reader:
+/// no proxy may take the place of a shell that Rex started.
+pub fn start() -> i32 {
+    match start_reader() {
+        Started::Reader(socket_path) => {
+            let mut stdout = std::io::stdout();
+            let _ = stdout.write_all(socket_path.as_os_str().as_bytes());
+            let _ = stdout.write_all(b"\n");
+            0
+        }
+        Started::Unread => 0,
+        Started::NotRex => 1,
     }
 }
 
-/// Make standard input the terminal's own device if standard input is `/dev/tty`.
-///
-/// fish runs the proxy with `/dev/tty` as standard input. Every terminal answers to that name, so
-/// a [`TtyId`] taken from it is the same in every terminal. A shell that Rex starts has the
-/// terminal's own device on standard input and standard output alike.
-fn name_terminal_on_stdin() {
-    let (stdin, stdout) = (rustix::stdio::stdin(), rustix::stdio::stdout());
-    let every_terminal = rustix::fs::stat("/dev/tty").map(|stat| stat.st_rdev);
-    let on_stdin = rustix::fs::fstat(stdin).map(|stat| stat.st_rdev);
-    let readable = rustix::fs::fcntl_getfl(stdout)
-        .is_ok_and(|flags| flags & rustix::fs::OFlags::RWMODE == rustix::fs::OFlags::RDWR);
-    if every_terminal.is_ok()
-        && on_stdin == every_terminal
-        // Standard output is this process's own terminal, which is what `/dev/tty` stands for.
-        && rustix::termios::tcgetsid(stdout).is_ok()
-        && readable
-    {
-        let _ = rustix::stdio::dup2_stdin(stdout);
-    }
+/// Start a process that reads this terminal's output from Rex. Standard input must be the
+/// terminal.
+fn start_reader() -> Started {
+    // Without a server's address in the environment, no reader can ask Rex about this terminal.
+    let (Some(address), Some(tty)) = (Address::from_env(), TtyId::current()) else {
+        return Started::NotRex;
+    };
+    let started = || {
+        let socket_path = reader_socket_path(&address.block, tty).ok()?;
+        let mut reader = Command::new(std::env::current_exe().ok()?)
+            .args(["pty-proxy", "rex-reader"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        // The reader closes its end once it follows the terminal, or when it gives up.
+        let mut answer = String::new();
+        let _ = reader.stdout.take()?.read_to_string(&mut answer);
+        if answer == READY {
+            return Some(Started::Reader(socket_path));
+        }
+        let _ = reader.kill();
+        let _ = reader.wait();
+        (answer == ELSEWHERE).then_some(Started::NotRex)
+    };
+    started().unwrap_or(Started::Unread)
 }
 
 /// Start this terminal's reader again if the reader has died.
@@ -198,8 +227,8 @@ pub fn live_socket() -> Option<PathBuf> {
 /// The path that the environment gives for the socket of the reader of the terminal `tty` of
 /// `block`.
 ///
-/// A reader names its socket in the environment of the shell that it starts, and every shell in
-/// the terminal inherits the name. A shell in another terminal may inherit the name too.
+/// The shell that starts a reader exports the name of the reader's socket, and every shell in the
+/// terminal inherits the name. A shell in another terminal may inherit the name too.
 fn named_socket_path(block: &str, tty: TtyId) -> Option<PathBuf> {
     let named = PathBuf::from(atuin_common::env::var_os("ATUIN_PTY_PROXY_SOCKET")?);
     is_socket_of(&named, block, tty).then_some(named)
@@ -236,7 +265,8 @@ fn reader_socket_path(
 ///
 /// Standard input must be the terminal. Once a reader follows the terminal, this process writes
 /// [`READY`] to standard output. It then leaves the terminal's session, unless another reader has
-/// the terminal already.
+/// the terminal already. If Rex doesn't run the terminal, this process writes [`ELSEWHERE`] and
+/// exits.
 pub fn read(options: RuntimeOptions) {
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -245,6 +275,11 @@ pub fn read(options: RuntimeOptions) {
         .map_err(Error::from)
         .and_then(|runtime| runtime.block_on(follow(options)));
     if let Err(e) = result {
+        // A terminal that Rex runs ends with its server. With no server, this terminal inherited
+        // the environment of one, as a multiplexer's pane does.
+        if matches!(e, Error::NoServer | Error::NoBlock | Error::AnotherTerminal) {
+            let _ = announce(ELSEWHERE);
+        }
         eprintln!("atuin pty-proxy: {e}");
         std::process::exit(1);
     }
@@ -293,7 +328,7 @@ async fn follow_block(
         tokio::time::timeout_at(deadline, attach).await.map_err(|_| Error::Timeout)??;
     let Some((attached, shown)) = attached else {
         // The shell can use the reader that follows this terminal already.
-        return Ok(announce()?);
+        return Ok(announce(READY)?);
     };
 
     // A reader that had this terminal before may have died without cleaning up.
@@ -303,7 +338,7 @@ async fn follow_block(
 
     // The socket is bound, so the shell can go ahead. Nothing starts before this point, because
     // a process that inherited the reader's standard output would keep the shell waiting.
-    announce()?;
+    announce(READY)?;
     // The settings may name paths relative to the directory that the shell started in.
     let command_capture = (options.command_capture)();
     leave_terminal()?;
@@ -451,10 +486,11 @@ async fn pass_pieces(
 /// for the emulator to take the reported screen while the terminal's stream is open.
 const QUIET: Duration = Duration::from_millis(50);
 
-/// Tell the process that started this one that a reader follows the terminal.
-fn announce() -> std::io::Result<()> {
+/// Tell the process that started this one what came of following the terminal: [`READY`] or
+/// [`ELSEWHERE`].
+fn announce(answer: &str) -> std::io::Result<()> {
     let mut stdout = std::io::stdout();
-    stdout.write_all(READY.as_bytes())?;
+    stdout.write_all(answer.as_bytes())?;
     stdout.flush()
 }
 
@@ -683,7 +719,8 @@ async fn open(address: &Address, path: &str, protocol: &'static str) -> Result<S
     // Over a Unix socket, the server answers to any host name.
     let mut request = format!("ws://rex{path}").into_client_request()?;
     request.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(protocol));
-    let (socket, _) = client_async(request, UnixStream::connect(&address.server).await?).await?;
+    let stream = UnixStream::connect(&address.server).await.map_err(|_| Error::NoServer)?;
+    let (socket, _) = client_async(request, stream).await?;
     Ok(socket)
 }
 
@@ -830,6 +867,20 @@ mod tests {
     #[rstest]
     #[case::named_by_url(&[("REX_SERVER", "unix:///run/rex.sock")], Some("/run/rex.sock"))]
     #[case::named_by_path(&[("REX_SERVER", "/run/rex.sock")], Some("/run/rex.sock"))]
+    #[case::named_by_encoded_url(
+        &[("REX_SERVER", "unix:///Library/Application%20Support/rex/server.sock")],
+        Some("/Library/Application Support/rex/server.sock")
+    )]
+    #[case::named_by_path_with_a_space(
+        &[("REX_SERVER", "/Library/Application Support/rex/server.sock")],
+        Some("/Library/Application Support/rex/server.sock")
+    )]
+    #[case::named_by_relative_url(&[("REX_SERVER", "unix://run/rex.sock")], None)]
+    #[case::named_by_url_with_an_encoded_host(&[("REX_SERVER", "unix://%2Frun/rex.sock")], None)]
+    #[case::named_by_path_with_a_percent_sign(
+        &[("REX_SERVER", "/run/a%20b/rex.sock")],
+        Some("/run/a%20b/rex.sock")
+    )]
     #[case::on_another_machine(&[("REX_SERVER", "https://rex.example.ts.net")], None)]
     #[case::its_own_runtime_dir(
         &[("REX_SERVER", ""), ("REX_RUNTIME_DIR", "/rex"), ("XDG_RUNTIME_DIR", "/run/user/7")],
@@ -869,6 +920,17 @@ mod tests {
         let tty = TtyId { dev: 24, rdev: 12 };
 
         assert_eq!(is_socket_of(Path::new(path), "block:01a23e03-a2cb-06d3d6fe", tty), is_readers);
+    }
+
+    #[rstest]
+    fn an_encoded_byte_that_is_not_utf8_is_kept() {
+        let var = |name: &str| match name {
+            "REX_SERVER" => Some("unix:///run/%FF.sock".to_owned()),
+            "REX_BLOCK" => Some("block:1".to_owned()),
+            _ => None,
+        };
+        let found = Address::from_vars(var).map(|address| address.server);
+        assert_eq!(found, Some(PathBuf::from(OsString::from_vec(b"/run/\xFF.sock".to_vec()))));
     }
 
     #[rstest]

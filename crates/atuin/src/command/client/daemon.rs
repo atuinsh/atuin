@@ -153,15 +153,16 @@ where
 /// 0.104), and giving up would lose a command that only exists in the daemon's memory.
 const START_HISTORY_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub async fn start_history(settings: &Settings, history: History) -> Result<HistoryId> {
+pub async fn start_history(settings: &Settings, history: History) -> Result<Option<HistoryId>> {
     // Not through `try_with_restart`: the shell hook keeps quiet, so it has no use for the daemon's
     // messages.
-    let start = async { ready_client(settings).await?.start_history(history).await };
+    let start = async {
+        ready_client(settings).await?.start_history_with_settings(history, settings).await
+    };
     let resp = tokio::time::timeout(START_HISTORY_TIMEOUT, start)
         .await
         .wrap_err("timed out waiting for the daemon")??;
-    let id = resp.id.ok_or_else(|| eyre::eyre!("daemon reply is missing the history id"))?;
-    Ok(HistoryId::try_from(id)?)
+    resp.id.map(HistoryId::try_from).transpose().map_err(Into::into)
 }
 
 /// How long `atuin hook` waits on the daemon to hear that an agent started a session. The agent

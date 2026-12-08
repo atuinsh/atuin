@@ -26,9 +26,15 @@ pub struct PtyProxy {
 pub enum Cmd {
     /// Print shell code to initialize atuin pty-proxy on shell startup
     Init(Init),
-    /// Read this terminal's output from Rex. `atuin pty-proxy` runs this in a Rex terminal.
+    /// Read this terminal's output from Rex. `atuin pty-proxy rex-start` runs this.
     #[command(hide = true)]
     RexReader,
+    /// Start reading this terminal's output from Rex, and print the path of the reader's socket.
+    ///
+    /// The shell's startup code runs this in a Rex terminal. Exits with status 1 if Rex doesn't run
+    /// the terminal, where the shell starts a proxy, and with status 0 otherwise.
+    #[command(hide = true)]
+    RexStart,
 }
 
 #[derive(Args, Debug)]
@@ -92,6 +98,9 @@ impl PtyProxy {
                 self.shell,
                 Box::new(command_capture),
             )),
+            // Marker labels are written into the output, which only a proxy can do.
+            Some(Cmd::RexStart) if env_flag("ATUIN_PTY_PROXY_DEBUG") => std::process::exit(1),
+            Some(Cmd::RexStart) => std::process::exit(crate::rex::start()),
             None => runtime::main(RuntimeOptions::new(
                 self.debug_markers,
                 self.shell,
@@ -175,6 +184,9 @@ fn env_flag(name: &str) -> bool {
 ///
 /// The script execs only once `atuin __internal pty-proxy-active` has run and answered `0`: when
 /// `atuin` can't run by name, a failed `exec` would end the shell before its first prompt.
+///
+/// In a terminal that Rex runs, the script execs nothing. It runs `atuin pty-proxy rex-start`,
+/// which starts a reader of the terminal's output, and the shell keeps running.
 #[must_use]
 pub fn init_script(shell: Shell) -> &'static str {
     match shell {
@@ -251,6 +263,16 @@ const BASH_ZSH_INIT: &str = r#"if [[ "$-" == *i* ]] && [[ -t 0 ]] && [[ -t 1 ]];
     :
   elif ! __atuin_pty_proxy_spawning_allowed; then
     :
+  elif [[ -n ${REX_BLOCK-} ]] &&
+    __atuin_pty_proxy_socket=$(atuin pty-proxy rex-start 2>/dev/null)
+  then
+    # Rex runs this terminal and hands its output to Atuin, so this shell keeps running in place
+    # of a proxy. Rex may have left work for the shell it started, such as a program to run again
+    # after a restart, and a new shell would not do it.
+    if [[ -n $__atuin_pty_proxy_socket ]]; then
+      export ATUIN_PTY_PROXY_ACTIVE=2 ATUIN_PTY_PROXY_SOCKET="$__atuin_pty_proxy_socket"
+      __atuin_pty_proxy_owns_tty=1
+    fi
   elif [[ -n "${BASH_VERSION:-}" ]]; then
     __atuin_pty_proxy_args=(--shell "$BASH")
     if shopt -q login_shell; then
@@ -279,7 +301,7 @@ const BASH_ZSH_INIT: &str = r#"if [[ "$-" == *i* ]] && [[ -t 0 ]] && [[ -t 1 ]];
     exec atuin pty-proxy
   fi
 
-  unset -v __atuin_pty_proxy_answer
+  unset -v __atuin_pty_proxy_answer __atuin_pty_proxy_socket
   unset -f __atuin_pty_proxy_spawning_allowed
 fi
 "#;
@@ -299,7 +321,18 @@ const FISH_INIT: &str = r#"if status is-interactive; and test -t 1
         set -g __atuin_pty_proxy_owns_tty -1
     end
 
-    if test "$__atuin_pty_proxy_owns_tty" = 0; and not set -q ATUIN_PTY_PROXY_FAILED
+    if test "$__atuin_pty_proxy_owns_tty" = 1; or set -q ATUIN_PTY_PROXY_FAILED
+    else if test -n "$REX_BLOCK"; and set -l __atuin_pty_proxy_socket (atuin pty-proxy rex-start 2>/dev/null)
+        # Rex runs this terminal and hands its output to Atuin, so this shell keeps running in
+        # place of a proxy. Rex may have left work for the shell it started, such as a program to
+        # run again after a restart, and a new shell would not do it. Rex gives a fish that work
+        # with `-C`, so this branch comes before the check that no proxy may replace this shell.
+        if test -n "$__atuin_pty_proxy_socket"
+            set -gx ATUIN_PTY_PROXY_ACTIVE 2
+            set -gx ATUIN_PTY_PROXY_SOCKET $__atuin_pty_proxy_socket
+            set -g __atuin_pty_proxy_owns_tty 1
+        end
+    else if test "$__atuin_pty_proxy_owns_tty" = 0
         set __atuin_pty_proxy_args --shell (status fish-path)
         if status is-login
             set -a __atuin_pty_proxy_args --shell -l
@@ -340,11 +373,26 @@ const NU_INIT: &str = r#"if (is-terminal --stdin) and (is-terminal --stdout) {
     }
 
     if $env.__atuin_pty_proxy.owns_tty == false and 'ATUIN_PTY_PROXY_FAILED' not-in $env {
-        mut pty_proxy_args = [--shell $nu.current-exe]
-        if $nu.is-login {
-            $pty_proxy_args = ($pty_proxy_args ++ [--shell -l])
+        let rex = if 'REX_BLOCK' in $env {
+            do -i { atuin pty-proxy rex-start } | complete
         }
-        exec atuin pty-proxy ...$pty_proxy_args
+        if $rex != null and $rex.exit_code == 0 {
+            # Rex runs this terminal and hands its output to Atuin, so this shell keeps running
+            # in place of a proxy. Rex may have left work for the shell it started, such as a
+            # program to run again after a restart, and a new shell would not do it.
+            let socket = ($rex.stdout | str trim)
+            if $socket != "" {
+                $env.ATUIN_PTY_PROXY_ACTIVE = "2"
+                $env.ATUIN_PTY_PROXY_SOCKET = $socket
+                $env.__atuin_pty_proxy = { owns_tty: true }
+            }
+        } else {
+            mut pty_proxy_args = [--shell $nu.current-exe]
+            if $nu.is-login {
+                $pty_proxy_args = ($pty_proxy_args ++ [--shell -l])
+            }
+            exec atuin pty-proxy ...$pty_proxy_args
+        }
     }
 }
 "#;
@@ -370,6 +418,26 @@ mod tests {
         #[values(Shell::Zsh, Shell::Bash, Shell::Fish, Shell::Nu)] shell: Shell,
     ) {
         assert!(init_script(shell).contains("exec atuin pty-proxy"));
+    }
+
+    #[rstest]
+    #[case(Shell::Bash, "export ATUIN_PTY_PROXY_ACTIVE=")]
+    #[case(Shell::Fish, "set -gx ATUIN_PTY_PROXY_ACTIVE ")]
+    #[case(Shell::Nu, "$env.ATUIN_PTY_PROXY_ACTIVE = \"")]
+    fn every_init_keeps_the_shell_beside_a_rex_reader(#[case] shell: Shell, #[case] set: &str) {
+        // The shell marks its output for the reader as it would for a proxy.
+        let script = init_script(shell);
+        assert!(script.contains("atuin pty-proxy rex-start"));
+        assert!(script.contains(&format!("{set}{}", crate::runtime::PROTOCOL_VERSION)));
+    }
+
+    #[rstest]
+    fn fish_init_starts_a_rex_reader_where_no_proxy_may_start() {
+        // Rex starts a fish with `-C` to run a program again, and no proxy may replace that fish.
+        let script = init_script(Shell::Fish);
+        let reader = script.find("atuin pty-proxy rex-start").unwrap();
+        let proxy = script.find(r#"else if test "$__atuin_pty_proxy_owns_tty" = 0"#).unwrap();
+        assert!(reader < proxy);
     }
 
     #[rstest]

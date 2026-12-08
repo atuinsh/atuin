@@ -17,6 +17,10 @@
 //! Nor may it exec the proxy unless `atuin` ran by name and said this terminal has none: an init
 //! loaded by absolute path may find no `atuin` on `PATH`, or a shim that fails, and a failed
 //! `exec` ends a Bash or Zsh still reading its rc.
+//!
+//! Nor may it exec anything in a terminal that Rex runs. Rex leaves work for the shell it starts,
+//! such as a program to run again after a restart, and the work is lost with that shell. A
+//! terminal that has a Rex terminal's environment and no Rex server is not one that Rex runs.
 
 #![cfg(all(unix, feature = "pty-proxy"))]
 
@@ -31,6 +35,7 @@ mod shell;
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -352,5 +357,54 @@ fn proxy_starts_only_when_atuin_runs_by_name(
     let pty = PtyShell::spawn(&shell, &["-i".to_string()], &env, &vars);
     pty.wait_for_prompt();
     pty.send_line(r#"test -n "$ATUIN_PTY_PROXY_ACTIVE" && echo proxy=1 || echo proxy=0"#);
+    pty.wait_for_line(expected);
+}
+
+#[rstest]
+// Rex may run the terminal, so the shell stays, though no reader follows the terminal.
+#[case::rex_does_not_answer(true, "starts=1")]
+// The shell inherited a Rex terminal's environment, as a shell in a multiplexer's pane does.
+#[case::no_rex_server(false, "starts=2")]
+fn only_a_shell_with_no_rex_server_is_replaced(
+    #[case] listening: bool,
+    #[case] expected: &str,
+    #[values("bash", "zsh", "fish")] name: &str,
+) {
+    let Some(shell) = find_shell(name) else {
+        return;
+    };
+
+    let env = FreshEnv::new();
+    let atuin = env!("CARGO_BIN_EXE_atuin");
+    let (rc, load, prompt) = match name {
+        "fish" => (
+            ".config/fish/config.fish".to_string(),
+            format!("'{atuin}' pty-proxy init fish | source\n"),
+            FISH_PROMPT.replace("{prompt}", PROMPT),
+        ),
+        _ => (
+            format!(".{name}rc"),
+            format!("eval \"$('{atuin}' pty-proxy init {name})\"\n"),
+            format!("PS1='{PROMPT} '\n"),
+        ),
+    };
+    let rc = env.home().join(rc);
+    std::fs::create_dir_all(rc.parent().unwrap()).unwrap();
+    // A shell that takes this one's place reads the file again.
+    std::fs::write(rc, format!("echo started >> ~/starts\n{load}{prompt}")).unwrap();
+
+    let server = env.home().join("rex.sock");
+    if listening {
+        // This server closes every connection without a word.
+        let listener = UnixListener::bind(&server).unwrap();
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+    }
+    let vars = BTreeMap::from([
+        ("REX_BLOCK".to_string(), "block".to_string()),
+        ("REX_SERVER".to_string(), server.display().to_string()),
+    ]);
+    let pty = PtyShell::spawn(&shell, &["-i".to_string()], &env, &vars);
+    pty.wait_for_prompt();
+    pty.send_line(r#"echo "starts=$(grep -c started ~/starts)""#);
     pty.wait_for_line(expected);
 }

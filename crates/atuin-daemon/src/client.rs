@@ -192,6 +192,28 @@ impl HistoryClient {
     }
 
     pub async fn start_history(&mut self, h: History) -> Result<StartHistoryReply> {
+        self.start_history_request(h, None, None).await
+    }
+
+    pub async fn start_history_with_settings(
+        &mut self,
+        h: History,
+        settings: &Settings,
+    ) -> Result<StartHistoryReply> {
+        self.start_history_request(
+            h,
+            Some(settings.secrets_filter),
+            Some(settings.strip_trailing_whitespace),
+        )
+        .await
+    }
+
+    async fn start_history_request(
+        &mut self,
+        h: History,
+        secrets_filter: Option<bool>,
+        strip_trailing_whitespace: Option<bool>,
+    ) -> Result<StartHistoryReply> {
         let req = StartHistoryRequest {
             command: h.command,
             cwd: h.cwd,
@@ -202,6 +224,8 @@ impl HistoryClient {
             intent: h.intent.unwrap_or_default(),
             shell: h.shell.unwrap_or_default(),
             author_kind: AuthorKind::from(h.author_kind) as i32,
+            secrets_filter,
+            strip_trailing_whitespace,
         };
 
         Ok(self.client.start_history(req).await?.into_inner())

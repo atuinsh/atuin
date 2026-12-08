@@ -15,11 +15,11 @@
 //! Every test value is a made-up credential of the right shape, split with `concat!` so this
 //! file holds no contiguous token GitHub push protection would take for a real one.
 
-use super::Pattern;
 #[cfg(test)]
 use super::REDACTED;
 #[cfg(test)]
 use super::tests::Test;
+use super::{Literals, Pattern};
 
 /// The credential formats of particular services.
 pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
@@ -28,6 +28,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Anthropic API key",
         regex: r"(?<secret>sk-ant-(?:api|admin|oat|ort)[0-9]{2}-[A-Za-z0-9_-]{60,})",
         prefilter: None,
+        literals: Literals::Exact(&["sk-ant-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -45,6 +46,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "OpenAI API key",
         regex: r"(?<secret>sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}T3BlbkFJ[A-Za-z0-9_-]{20,}|sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{60,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20})",
         prefilter: None,
+        literals: Literals::Exact(&["sk-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -66,6 +68,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "OpenRouter API key",
         regex: r"(?<secret>sk-or-v1-[a-f0-9]{64})",
         prefilter: None,
+        literals: Literals::Exact(&["sk-or-v1-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -79,6 +82,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Groq API key",
         regex: r"(?<secret>gsk_[A-Za-z0-9]{52})",
         prefilter: None,
+        literals: Literals::Exact(&["gsk_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -92,6 +96,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "xAI API key",
         regex: r"(?<secret>xai-[A-Za-z0-9]{60,})",
         prefilter: None,
+        literals: Literals::Exact(&["xai-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -105,6 +110,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Perplexity API key",
         regex: r"(?<secret>pplx-[A-Za-z0-9]{48})",
         prefilter: None,
+        literals: Literals::Exact(&["pplx-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -118,6 +124,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Pinecone API key",
         regex: r"(?<secret>pcsk_[A-Za-z0-9_]{50,})",
         prefilter: None,
+        literals: Literals::Exact(&["pcsk_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -131,6 +138,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "LangSmith API key",
         regex: r"(?<secret>lsv2_(?:pt|sk)_[a-f0-9]{32}_[a-f0-9]{10})",
         prefilter: None,
+        literals: Literals::Exact(&["lsv2_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -144,6 +152,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Google API key",
         regex: r"(?<secret>AIza[0-9A-Za-z_-]{35})",
         prefilter: None,
+        literals: Literals::Exact(&["AIza"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -157,6 +166,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Hugging Face token",
         regex: r"(?<secret>hf_[A-Za-z]{34}|api_org_[A-Za-z]{34})",
         prefilter: None,
+        literals: Literals::Exact(&["hf_", "api_org_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -174,6 +184,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "DigitalOcean token",
         regex: r"(?<secret>do[opr]_v1_[a-f0-9]{64})",
         prefilter: None,
+        literals: Literals::Exact(&["dop_v1_", "doo_v1_", "dor_v1_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -187,6 +198,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "SendGrid API key",
         regex: r"(?<secret>SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})",
         prefilter: None,
+        literals: Literals::Exact(&["SG."]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -200,6 +212,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Brevo (Sendinblue) API key",
         regex: r"(?<secret>xkeysib-[a-f0-9]{64}-[A-Za-z0-9]{16})",
         prefilter: None,
+        literals: Literals::Exact(&["xkeysib-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -213,6 +226,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Linear API key",
         regex: r"(?<secret>lin_api_[A-Za-z0-9]{40})",
         prefilter: None,
+        literals: Literals::Exact(&["lin_api_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -226,6 +240,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Doppler token",
         regex: r"(?<secret>dp\.(?:pt|st|ct|sa|scim|audit)\.[A-Za-z0-9]{40,44})",
         prefilter: None,
+        literals: Literals::Exact(&["dp."]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -239,6 +254,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Shopify token",
         regex: r"(?<secret>shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32})",
         prefilter: None,
+        literals: Literals::Exact(&["shpat_", "shpca_", "shppa_", "shpss_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -252,6 +268,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Databricks token",
         regex: r"(?<secret>dapi[a-f0-9]{32}(?:-[0-9])?)",
         prefilter: None,
+        literals: Literals::Exact(&["dapi"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -265,6 +282,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "PyPI upload token",
         regex: r"(?<secret>pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,})",
         prefilter: None,
+        literals: Literals::Exact(&["pypi-AgEIcHlwaS5vcmc"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -278,6 +296,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "RubyGems API key",
         regex: r"(?<secret>rubygems_[a-f0-9]{48})",
         prefilter: None,
+        literals: Literals::Exact(&["rubygems_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -291,6 +310,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Notion token",
         regex: r"(?<secret>ntn_[0-9]{11}[A-Za-z0-9]{35})",
         prefilter: None,
+        literals: Literals::Exact(&["ntn_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -304,6 +324,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Atlassian API token",
         regex: r"(?<secret>ATATT3[A-Za-z0-9_=-]{60,})",
         prefilter: None,
+        literals: Literals::Exact(&["ATATT3"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -317,6 +338,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "age secret key",
         regex: r"(?<secret>AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58})",
         prefilter: None,
+        literals: Literals::Exact(&["AGE-SECRET-KEY-1"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -330,6 +352,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "1Password service account token",
         regex: r"(?<secret>ops_eyJ[A-Za-z0-9+/]{60,}={0,3})",
         prefilter: None,
+        literals: Literals::Exact(&["ops_eyJ"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -343,6 +366,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Slack token",
         regex: r"(?<secret>xox[bpe](?:-[0-9]{10,13}){2,3}-[A-Za-z0-9-]{24,34}|xapp-[0-9]-[A-Z0-9]+-[0-9]+-[a-z0-9]+|xoxe(?:\.xox[bp])?-[0-9]-[A-Za-z0-9]{60,}|xox[ar]-(?:[0-9]-)?[0-9a-zA-Z]{8,48}|xox[os]-[0-9]+-[0-9]+-[0-9]+-[a-fA-F[0-9]]+)",
         prefilter: None,
+        literals: Literals::Exact(&["xox", "xapp-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -360,6 +384,10 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "GitLab token",
         regex: r"(?<secret>glpat-[A-Za-z0-9_-]{20,}(?:\.[0-9a-z]{9})?|glptt-[0-9a-f]{40}|glrt-[A-Za-z0-9_-]{20,}(?:\.[0-9a-z]{9})?|gl(?:dt|ft|soat|ffct)-[A-Za-z0-9_-]{20}|glcbt-[A-Za-z0-9]{1,5}_[A-Za-z0-9_-]{20}|glagent-[A-Za-z0-9_-]{50}|glimt-[A-Za-z0-9_-]{25}|gloas-[A-Za-z0-9_-]{64}|GR1348941[A-Za-z0-9_-]{20})",
         prefilter: None,
+        literals: Literals::Exact(&[
+            "glpat-", "glptt-", "glrt-", "gldt-", "glft-", "glsoat-", "glffct-", "glcbt-",
+            "glagent-", "glimt-", "gloas-", "GR1348941",
+        ]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -381,6 +409,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Grafana token",
         regex: r"(?<secret>glc_[A-Za-z0-9+/]{32,}={0,3}|glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}|eyJrIjoi[A-Za-z0-9]{60,}={0,3})",
         prefilter: None,
+        literals: Literals::Exact(&["glc_", "glsa_", "eyJrIjoi"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -398,6 +427,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Sentry token",
         regex: r"(?<secret>sntryu_[a-f0-9]{64}|sntrys_eyJ[A-Za-z0-9+/=_]{40,})",
         prefilter: None,
+        literals: Literals::Exact(&["sntryu_", "sntrys_eyJ"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -411,6 +441,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "HashiCorp Vault token",
         regex: r"(?<secret>hvs\.[A-Za-z0-9_-]{60,}|hvb\.[A-Za-z0-9_-]{60,})",
         prefilter: None,
+        literals: Literals::Exact(&["hvs.", "hvb."]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -428,6 +459,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
             r#"["']?(?<secret>[A-Za-z0-9][A-Za-z0-9._-]{5,})"#
         ),
         prefilter: None,
+        literals: Literals::Exact(&["NOMAD_TOKEN", "CONSUL_HTTP_TOKEN", "VAULT_TOKEN"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -457,6 +489,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
             r#"["']?(?<secret>[A-Za-z0-9][A-Za-z0-9._-]{5,})"#
         ),
         prefilter: None,
+        literals: Literals::Exact(&["nomad", "consul"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -476,6 +509,11 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
             r#"["']?(?<secret>[A-Za-z0-9][A-Za-z0-9._-]{5,})"#
         ),
         prefilter: None,
+        literals: Literals::AsciiCaseInsensitive(&[
+            "x-nomad-token",
+            "x-consul-token",
+            "x-vault-token",
+        ]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -494,6 +532,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Terraform Cloud token",
         regex: r"(?<secret>[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_=-]{60,70})",
         prefilter: None,
+        literals: Literals::Exact(&[".atlasv1."]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -507,6 +546,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "PlanetScale token",
         regex: r"(?<secret>pscale_(?:tkn|oauth|pw)_[A-Za-z0-9_=.-]{32,64})",
         prefilter: None,
+        literals: Literals::Exact(&["pscale_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -520,6 +560,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Postman API key",
         regex: r"(?<secret>PMAK-[a-fA-F0-9]{24}-[a-fA-F0-9]{34})",
         prefilter: None,
+        literals: Literals::Exact(&["PMAK-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -533,6 +574,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "ReadMe API key",
         regex: r"(?<secret>rdme_[a-z0-9]{70})",
         prefilter: None,
+        literals: Literals::Exact(&["rdme_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -546,6 +588,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Prefect API key",
         regex: r"(?<secret>pnu_[A-Za-z0-9]{36})",
         prefilter: None,
+        literals: Literals::Exact(&["pnu_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -559,6 +602,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Heroku API key",
         regex: r"(?<secret>HRKU-AA[A-Za-z0-9_-]{58})",
         prefilter: None,
+        literals: Literals::Exact(&["HRKU-AA"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -572,6 +616,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Supabase secret key",
         regex: r"(?<secret>sb_secret_[A-Za-z0-9_-]{31,}|sbp_[a-f0-9]{40})",
         prefilter: None,
+        literals: Literals::Exact(&["sb_secret_", "sbp_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -589,6 +634,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Artifactory API key",
         regex: r"(?<secret>AKCp[A-Za-z0-9]{69})",
         prefilter: None,
+        literals: Literals::Exact(&["AKCp"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -602,6 +648,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Amazon Bedrock API key",
         regex: r"(?<secret>ABSK[A-Za-z0-9+/]{60,}={0,2})",
         prefilter: None,
+        literals: Literals::Exact(&["ABSK"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -615,6 +662,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "EasyPost API key",
         regex: r"(?<secret>EZ[AT]K[A-Za-z0-9]{54})",
         prefilter: None,
+        literals: Literals::Exact(&["EZAK", "EZTK"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -628,6 +676,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Fly.io token",
         regex: r"(?<secret>fo1_[A-Za-z0-9_-]{43}|fm[12][ar]?_[A-Za-z0-9+/]{60,}={0,3})",
         prefilter: None,
+        literals: Literals::Exact(&["fo1_", "fm1_", "fm2_", "fm1a_", "fm1r_", "fm2a_", "fm2r_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -641,6 +690,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Infracost API key",
         regex: r"(?<secret>ico-[A-Za-z0-9]{32})",
         prefilter: None,
+        literals: Literals::Exact(&["ico-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -654,6 +704,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Dynatrace token",
         regex: r"(?<secret>dt0c01\.[A-Za-z0-9]{24}\.[A-Za-z0-9]{64})",
         prefilter: None,
+        literals: Literals::Exact(&["dt0c01."]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -667,6 +718,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Frame.io token",
         regex: r"(?<secret>fio-u-[A-Za-z0-9_=-]{64})",
         prefilter: None,
+        literals: Literals::Exact(&["fio-u-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -680,6 +732,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Duffel API key",
         regex: r"(?<secret>duffel_(?:test|live)_[A-Za-z0-9_=-]{43})",
         prefilter: None,
+        literals: Literals::Exact(&["duffel_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -693,6 +746,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Clojars token",
         regex: r"(?<secret>CLOJARS_[a-z0-9]{60})",
         prefilter: None,
+        literals: Literals::Exact(&["CLOJARS_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -706,6 +760,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Square token",
         regex: r"(?<secret>sq0atp-[A-Za-z0-9_-]{22,60}|sq0csp-[A-Za-z0-9_-]{43})",
         prefilter: None,
+        literals: Literals::Exact(&["sq0atp-", "sq0csp-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -719,6 +774,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Stripe restricted key",
         regex: r"(?<secret>rk_(?:live|test)_[A-Za-z0-9]{24,}|sk_prod_[A-Za-z0-9]{24,})",
         prefilter: None,
+        literals: Literals::Exact(&["rk_live_", "rk_test_", "sk_prod_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -732,6 +788,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Docker Hub token",
         regex: r"(?<secret>dckr_pat_[A-Za-z0-9_-]{27})",
         prefilter: None,
+        literals: Literals::Exact(&["dckr_pat_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -745,6 +802,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Tailscale key",
         regex: r"(?<secret>tskey-(?:api|auth|client|scim|webhook)-[A-Za-z0-9]{8,}-[A-Za-z0-9]{20,})",
         prefilter: None,
+        literals: Literals::Exact(&["tskey-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -758,6 +816,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Cloudflare origin CA key",
         regex: r"(?<secret>v1\.0-[a-f0-9]{24}-[a-f0-9]{60,})",
         prefilter: None,
+        literals: Literals::Exact(&["v1.0-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -771,6 +830,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Azure AD client secret",
         regex: r"(?<secret>[A-Za-z0-9_~.]{3}[0-9]Q~[A-Za-z0-9_~.-]{31,34})",
         prefilter: None,
+        literals: Literals::Exact(&["Q~"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -784,6 +844,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Telegram bot token",
         regex: r"(?<secret>(?-u:\b)[0-9]{8,10}:AA[A-Za-z0-9_-]{33})",
         prefilter: None,
+        literals: Literals::Exact(&[":AA"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -797,6 +858,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Discord webhook",
         regex: r"(?<secret>https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]{60,})",
         prefilter: None,
+        literals: Literals::Exact(&["/api/webhooks/"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -810,6 +872,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Microsoft Teams webhook",
         regex: r"(?<secret>https://[a-z0-9]+\.webhook\.office\.com/webhookb2/[a-z0-9@-]+/IncomingWebhook/[a-z0-9]{32}/[a-z0-9-]{36})",
         prefilter: None,
+        literals: Literals::Exact(&[".webhook.office.com/webhookb2/"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -823,6 +886,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "OpenShift token",
         regex: r"(?<secret>sha256~[A-Za-z0-9_-]{43})",
         prefilter: None,
+        literals: Literals::Exact(&["sha256~"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -837,6 +901,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Slack webhook with longer ids",
         regex: r"hooks\.slack\.com/services/(?<secret>T[a-zA-Z0-9_]{8,12}/B[a-zA-Z0-9_]{8,12}/[a-zA-Z0-9_]{24})",
         prefilter: None,
+        literals: Literals::Exact(&["hooks.slack.com/services/"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -851,6 +916,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "`sk-` prefixed API key",
         regex: r"(?-u:\b)(?<secret>sk-[A-Za-z0-9_-]{32,})",
         prefilter: None,
+        literals: Literals::Exact(&["sk-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -864,6 +930,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Atuin Hub API token",
         regex: r"(?<secret>atapi_[0-9a-f]{48})",
         prefilter: None,
+        literals: Literals::Exact(&["atapi_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -876,6 +943,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Google OAuth client secret",
         regex: r"(?<secret>GOCSPX-[A-Za-z0-9_-]{28})",
         prefilter: None,
+        literals: Literals::Exact(&["GOCSPX-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -888,6 +956,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "PostHog API key",
         regex: r"(?-u:\b)(?<secret>ph[cxsp]_[A-Za-z0-9]{40,})",
         prefilter: None,
+        literals: Literals::Exact(&["phc_", "phx_", "phs_", "php_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -900,6 +969,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Resend API key",
         regex: r"(?-u:\b)(?<secret>re_[A-Za-z0-9]{8,}_[A-Za-z0-9]{20,})",
         prefilter: None,
+        literals: Literals::Exact(&["re_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -912,6 +982,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Tigris storage key",
         regex: r"(?-u:\b)(?<secret>tid_[A-Za-z0-9_-]{32,}|tsec_[A-Za-z0-9_-]{48,})",
         prefilter: None,
+        literals: Literals::Exact(&["tid_", "tsec_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -928,6 +999,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Fireworks AI API key",
         regex: r"(?-u:\b)(?<secret>fw_[A-Za-z0-9]{20,})",
         prefilter: None,
+        literals: Literals::Exact(&["fw_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -940,6 +1012,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Firecrawl API key",
         regex: r"(?-u:\b)(?<secret>fc-[0-9a-f]{32})",
         prefilter: None,
+        literals: Literals::Exact(&["fc-"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -953,6 +1026,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
         name: "Phoenix signed token",
         regex: r"(?<secret>SFMyNTY\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})",
         prefilter: None,
+        literals: Literals::Exact(&["SFMyNTY."]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -969,6 +1043,7 @@ pub(super) static VENDOR_PATTERNS: &[Pattern] = &[
             r#"(?:[^\n]*?\s(?:-p|--patch)(?:=|[ \t]+)(?<secret>'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|[^\s"']+))?"#
         ),
         prefilter: None,
+        literals: Literals::Exact(&["kubectl"]),
         #[cfg(test)]
         tests: &[
             Test {

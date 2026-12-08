@@ -26,6 +26,7 @@ futures-util = { workspace = true }
 i18n-embed = { workspace = true }
 libc = { workspace = true }
 memchr = { workspace = true }
+percent-encoding = { workspace = true }
 portable-pty = { workspace = true }
 rust-embed = { workspace = true }
 rustix = { workspace = true }
