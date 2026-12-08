@@ -3,8 +3,9 @@ __atuin_initialized=true
 if [[ -z "${ATUIN_SESSION:-}" || "${ATUIN_SHLVL:-}" != "$SHLVL" ]]; then
     __atuin_set_session_id() {
         if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
-            local __timestamp_seconds=${EPOCHREALTIME%.*}
-            local __timestamp_microseconds=${EPOCHREALTIME#*.}
+            local __timestamp=${EPOCHREALTIME//[!0-9]}
+            local __timestamp_seconds=${__timestamp%??????}
+            local __timestamp_microseconds=${__timestamp:${#__timestamp_seconds}}
             local __timestamp_hex __rand_a_hex __variant_hex __rand_b_hex
             local -i __rand_a __rand_b __variant
 
