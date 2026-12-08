@@ -378,7 +378,13 @@ pub(crate) fn read(
                     // one past a copy of the transcript from the transcript's last line, which
                     // capture read just before, however many reads of the store later.
                     if rejoin.read.is_empty() && from > 0 && !past_copy {
-                        rejoin.link = Some(message_id(list, from - 1));
+                        let before = snapshot.messages.get(&list[from - 1]);
+                        let json = before.and_then(|b| serde_json::from_slice::<Value>(b).ok());
+                        rejoin.link = Some(
+                            json.as_ref()
+                                .and_then(written_id)
+                                .map_or_else(|| message_id(list, from - 1), str::to_owned),
+                        );
                     }
                     rejoin.compacting = false;
                     // A read starting mid-turn (past a copy of the transcript, say) takes the

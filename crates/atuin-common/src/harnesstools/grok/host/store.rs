@@ -574,7 +574,8 @@ pub async fn snapshot(
     let root_blob = blob(conn, root_id).await?;
     let root = Root::decode(&root_blob).ok_or_else(|| StoreError::Wire(hex(&root_id)))?;
     let start = from(&root).min(root.messages.len());
-    let messages = blobs(conn, root.messages[start..].iter().copied()).await?;
+    // From the message before: what follows it names it.
+    let messages = blobs(conn, root.messages[start.saturating_sub(1)..].iter().copied()).await?;
     let request = if want_request {
         request_before(conn, &root.messages, start).await?
     } else {
