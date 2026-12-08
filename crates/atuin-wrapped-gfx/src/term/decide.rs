@@ -17,7 +17,7 @@ use super::tmux::{ClientSixel, PaneFacts};
 use super::{
     Backend, BackendChoice, Caps, FenceKind, Hints, KittyMedium, KittyPlacement, ProbeOptions,
     ResizeReports, Route, SixelRegisters, Ssh, SyncOutput, TerminalName, Transient, Unsupported,
-    WindowSize, Zlib,
+    WindowSize, Zellij, Zlib,
 };
 use crate::kitty::{
     OUTER_DIRECT, OUTER_SHM, OUTER_TEMP_FILE, OUTER_TRANSIENT, PROBE_DIRECT, PROBE_SHM,
@@ -31,6 +31,9 @@ const REMOTE_ROUND_TRIP: Duration = Duration::from_millis(10);
 const SIXEL_REGISTERS: NonZeroU16 = NonZeroU16::MIN.saturating_add(255);
 /// iTerm2 refuses sixel images taller than this many text rows (sixel.md §4).
 const ITERM_MAX_ROWS: NonZeroU16 = NonZeroU16::MIN.saturating_add(254);
+/// Konsole's XTVERSION prefix and its DA2 id, the second number of `CSI > 1;115;0 c`.
+const KONSOLE: &str = "Konsole";
+const KONSOLE_DA2: u16 = 115;
 /// The oldest kitty that draws Unicode placeholders, as (major, minor).
 const KITTY_PLACEHOLDERS: (u32, u32) = (0, 28);
 /// The cell size when nothing reported one: kitty scales the frame to its cells, so it plays,
@@ -61,6 +64,7 @@ impl fmt::Display for TerminalName {
             Self::Vte | Self::Unknown => "this terminal",
             Self::Neovim => "neovim's or vim's terminal",
             Self::Tmux => "tmux",
+            Self::Zellij => "zellij",
             // The terminal wrote this text; its control characters must not reach the screen.
             Self::Other(text) => return f.write_str(&printable(text)),
         };
@@ -74,7 +78,7 @@ impl TerminalName {
         const PREFIXES: [(&str, TerminalName); 12] = [
             ("ghostty", TerminalName::Ghostty),
             ("WezTerm", TerminalName::WezTerm),
-            ("Konsole", TerminalName::Konsole),
+            (KONSOLE, TerminalName::Konsole),
             ("iTerm2", TerminalName::ITerm2),
             ("foot(", TerminalName::Foot),
             ("XTerm(", TerminalName::XTerm),
@@ -204,6 +208,13 @@ impl Unsupported {
                 "run atuin wrapped in the foreground for the animated version".to_owned()
             }
             Self::NoGraphics { terminal } => no_graphics_hint(terminal),
+            Self::BrokenGraphics {
+                terminal: TerminalName::Zellij,
+            } => "run atuin wrapped outside zellij for the animated version".to_owned(),
+            Self::BrokenGraphics { terminal } => format!(
+                "{terminal} can't play the animated version; kitty, Ghostty, WezTerm, iTerm2 or \
+                 foot can"
+            ),
             Self::TooSmall { .. } => {
                 "make the window at least 80x24 cells for the animated version".to_owned()
             }
@@ -247,6 +258,7 @@ fn no_graphics_hint(terminal: &TerminalName) -> String {
         | TerminalName::Contour
         | TerminalName::Mlterm
         | TerminalName::Tmux
+        | TerminalName::Zellij
         | TerminalName::Other(_)
         | TerminalName::Unknown => format!(
             "{terminal} can't show images; kitty, Ghostty, WezTerm, iTerm2 or foot can play the \
@@ -429,6 +441,13 @@ pub fn decide(
     options: ProbeOptions,
     size: WindowSize,
 ) -> Result<Decision, Unsupported> {
+    // zellij draws the images itself and answers DA1 before it has, so the fences can't tell
+    // how slowly the frames reach the screen.
+    if options.backend == BackendChoice::Auto && hints.zellij() == Zellij::Yes {
+        return Err(Unsupported::BrokenGraphics {
+            terminal: TerminalName::Zellij,
+        });
+    }
     if answers.da1.is_none() {
         return silent(answers, hints, options.backend, size);
     }
@@ -597,6 +616,9 @@ fn local_pick(
     match backend {
         BackendChoice::Kitty => Ok(kitty()),
         BackendChoice::Sixel => Ok(sixel),
+        BackendChoice::Auto if is_konsole(answers) => Err(Unsupported::BrokenGraphics {
+            terminal: TerminalName::Konsole,
+        }),
         BackendChoice::Auto if ok(PROBE_DIRECT) => Ok(kitty()),
         BackendChoice::Auto if answers.da1_has(4) => Ok(sixel),
         BackendChoice::Auto => Err(Unsupported::NoGraphics {
@@ -645,6 +667,14 @@ const fn transient(ok: bool) -> Transient {
 /// The tmux table, T1 to T6.
 fn tmux_pick(answers: &Answers, backend: BackendChoice) -> Result<Pick, Unsupported> {
     let outer = answers.outer.as_ref();
+    let outer_konsole = outer
+        .and_then(|outer| outer.version.as_deref())
+        .is_some_and(|text| text.starts_with(KONSOLE));
+    if backend == BackendChoice::Auto && outer_konsole {
+        return Err(Unsupported::BrokenGraphics {
+            terminal: TerminalName::Konsole,
+        });
+    }
     let placeholders = outer
         .filter(|outer| backend != BackendChoice::Sixel && !outer.is_tmux())
         .and_then(outer_media);
@@ -682,6 +712,13 @@ fn tmux_pick(answers: &Answers, backend: BackendChoice) -> Result<Pick, Unsuppor
     Err(Unsupported::TmuxNoGraphics {
         outer: TerminalName::detect(outer.version.as_deref(), None),
     })
+}
+
+/// Whether the terminal is Konsole, by its XTVERSION or, for releases that don't answer one, its
+/// DA2 id. Konsole takes kitty and sixel images, but on Linux the film doesn't play in it.
+fn is_konsole(answers: &Answers) -> bool {
+    answers.version.as_deref().is_some_and(|text| text.starts_with(KONSOLE))
+        || answers.da2.as_deref().is_some_and(|params| params.get(1) == Some(&KONSOLE_DA2))
 }
 
 /// T2 without the client count: the outer terminal loaded direct and file probes and draws

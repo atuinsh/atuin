@@ -10,9 +10,9 @@ use std::collections::VecDeque;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::time::{Duration, Instant};
 
-use super::Fps;
 use super::fence::Done;
 use super::report::{Rung, StepReason};
+use super::{Fps, MIN_FPS};
 use crate::gpu::MAX_TEXTURE_DIMENSION;
 use crate::look::AmbientRate;
 use crate::sixel::Dither;
@@ -47,8 +47,9 @@ const DOWNS_FOR_CEILING: u8 = 2;
 /// opening, and the film's busy frames cost about 1.5 times the median at native size (5.9 ms
 /// p95, 4.0 ms p50 at 3800x2032 on an M5 Pro), so this leaves room for them and the terminal.
 const BOX_SHARE: f64 = 0.4;
-/// The smallest box [`affordable`] shrinks to: below it, the frame rate is the better lever.
-const MIN_BOX_PIXELS: u32 = 518_400;
+/// The rate a kitty box is sized for: a GPU too slow for the window at a faster rung drops to
+/// this rate, as the governor would anyway, before the box shrinks.
+const BOX_FPS: Fps = Fps::THIRTY;
 /// Bytes a sixel frame through tmux may have: tmux drops DCS strings over 1 MiB silently.
 pub const TMUX_DCS_MAX_BYTES: usize = 1_000_000;
 /// Frames in flight off a remote route: the terminal parses frame n+1 while it reads n.
@@ -230,6 +231,81 @@ pub const fn too_large_for_tmux(bytes: usize) -> bool {
     bytes > TMUX_DCS_MAX_BYTES
 }
 
+/// Frames the first-frames check times. The first answered frame isn't one: it also pays for
+/// the terminal's setup.
+const TRIAL_FRAMES: usize = 8;
+/// Frames after which a terminal under half [`MIN_FPS`] fails at once, so a crawling one hands
+/// over to the cell film well inside the parent's wait for the first frame.
+const TRIAL_EARLY_FRAMES: usize = 3;
+
+/// Times the terminal over the film's first frames, to tell whether it keeps [`MIN_FPS`].
+///
+/// A frame's time is the terminal's alone: from its submit or the previous frame's answer,
+/// whichever is later, to its own answer, or to when we gave up on one it never answered. Neither
+/// frames waiting in flight nor a film that holds still count against the terminal; the pace is
+/// the frames over their total time, so one long wait isn't outvoted by quick ones.
+#[derive(Debug, Clone, Default)]
+pub struct Trial {
+    last_answer: Option<Instant>,
+    times: Vec<Duration>,
+}
+
+/// What the first frames showed, with the terminal's pace over them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrialVerdict {
+    Pending,
+    Pass {
+        fps: f64,
+    },
+    Fail {
+        fps: f64,
+    },
+}
+
+impl Trial {
+    /// A frame submitted at `submitted` and answered, or given up on, at `answered`, in submit
+    /// order.
+    pub fn on_answer(&mut self, submitted: Instant, answered: Instant) -> TrialVerdict {
+        let Some(last) = self.last_answer.replace(answered) else {
+            return TrialVerdict::Pending;
+        };
+        self.times.push(answered.saturating_duration_since(submitted.max(last)));
+        let fps = self.pace();
+        match self.times.len() {
+            n if n >= TRIAL_FRAMES => verdict(fps),
+            n if n >= TRIAL_EARLY_FRAMES && fps < MIN_FPS / 2.0 => TrialVerdict::Fail { fps },
+            _ => TrialVerdict::Pending,
+        }
+    }
+
+    /// The verdict at `now` for a film that ran out of time to time more frames, counting the
+    /// oldest unanswered frame, submitted at `waiting`, as taking until `now`; none timed passes.
+    pub fn expire(&mut self, now: Instant, waiting: Option<Instant>) -> TrialVerdict {
+        if let Some(submitted) = waiting {
+            let since = self.last_answer.map_or(submitted, |last| submitted.max(last));
+            self.times.push(now.saturating_duration_since(since));
+        }
+        verdict(self.pace())
+    }
+
+    /// Frames per second over the frames timed; infinite before any.
+    fn pace(&self) -> f64 {
+        let total: Duration = self.times.iter().sum();
+        if total.is_zero() {
+            return f64::INFINITY;
+        }
+        self.times.len() as f64 / total.as_secs_f64()
+    }
+}
+
+fn verdict(fps: f64) -> TrialVerdict {
+    if fps >= MIN_FPS {
+        TrialVerdict::Pass { fps }
+    } else {
+        TrialVerdict::Fail { fps }
+    }
+}
+
 /// What an answered frame cost: the larger of its fence latency (from submit) and its write
 /// time, since a blocking write only returns once the terminal has read most of the frame.
 #[must_use]
@@ -241,18 +317,17 @@ pub fn cost(done: &Done) -> Option<Duration> {
     Some(latency.max(write))
 }
 
-/// The pixel budget of a kitty box of `pixels` whose frame took `took` on our side: `pixels`
-/// when that fits [`BOX_SHARE`] of `interval`, else fewer in proportion, at least
-/// [`MIN_BOX_PIXELS`].
+/// The pixels a kitty frame may have on our side, from one of `pixels` that took `took`: as many
+/// as fit [`BOX_SHARE`] of `interval`, or of [`BOX_FPS`]'s if that is longer, taking the cost to
+/// grow with the pixels. Not capped at `pixels`, so a window that grows gets a bigger box.
 #[must_use]
 pub fn affordable(pixels: u32, took: Duration, interval: Duration) -> u32 {
-    let allowed = BOX_SHARE * interval.as_secs_f64();
+    let allowed = BOX_SHARE * interval.max(BOX_FPS.interval()).as_secs_f64();
     let took = took.as_secs_f64();
-    if took <= allowed {
-        return pixels;
+    if took <= 0.0 {
+        return u32::MAX;
     }
-    let scaled = crate::num::floor_u32(f64::from(pixels) * allowed / took);
-    scaled.max(MIN_BOX_PIXELS).min(pixels)
+    crate::num::floor_u32(f64::from(pixels) * allowed / took)
 }
 
 /// A tick that is due.

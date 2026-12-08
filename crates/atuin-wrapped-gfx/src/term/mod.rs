@@ -51,6 +51,15 @@ pub struct Hints {
     term_program: Option<String>,
     tmux_pane: Option<String>,
     ssh: Ssh,
+    zellij: Zellij,
+}
+
+/// Whether `ZELLIJ` is set, which zellij does in its panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Zellij {
+    #[default]
+    No,
+    Yes,
 }
 
 /// Whether any of `SSH_CONNECTION`, `SSH_CLIENT` and `SSH_TTY` is non-empty.
@@ -62,8 +71,8 @@ pub enum Ssh {
 }
 
 impl Hints {
-    /// Reads `TERM`, `TERM_PROGRAM`, `TMUX_PANE`, `SSH_CONNECTION`, `SSH_CLIENT` and
-    /// `SSH_TTY` through `get`; values that aren't UTF-8 count as unset. Pass a closure:
+    /// Reads `TERM`, `TERM_PROGRAM`, `TMUX_PANE`, `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY`
+    /// and `ZELLIJ` through `get`; values that aren't UTF-8 count as unset. Pass a closure:
     /// `|name| atuin_common::env::var_os(name)`, since the generic function item itself doesn't
     /// satisfy the bound.
     pub fn from_lookup(get: impl Fn(&str) -> Option<OsString>) -> Self {
@@ -77,6 +86,11 @@ impl Hints {
                 Ssh::Yes
             } else {
                 Ssh::No
+            },
+            zellij: if text("ZELLIJ").is_some() {
+                Zellij::Yes
+            } else {
+                Zellij::No
             },
         }
     }
@@ -95,6 +109,10 @@ impl Hints {
 
     pub(crate) const fn ssh(&self) -> Ssh {
         self.ssh
+    }
+
+    pub(crate) const fn zellij(&self) -> Zellij {
+        self.zellij
     }
 }
 
@@ -160,6 +178,10 @@ pub enum Unsupported {
     NoGraphics {
         terminal: TerminalName,
     },
+    #[display("{terminal} shows images, but not well enough to play the film")]
+    BrokenGraphics {
+        terminal: TerminalName,
+    },
     #[display("the window is {cols}x{rows} cells; the film needs at least 80x24 and 480x270 px")]
     TooSmall {
         cols: u16,
@@ -197,6 +219,7 @@ pub enum TerminalName {
     Vte,
     Neovim,
     Tmux,
+    Zellij,
     Other(String),
     Unknown,
 }

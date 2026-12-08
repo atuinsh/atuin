@@ -240,6 +240,12 @@ impl FenceLedger {
         }
     }
 
+    /// When the oldest frame still waiting for its answer was submitted, if any.
+    #[must_use]
+    pub fn oldest_submitted(&self) -> Option<Instant> {
+        self.outstanding.front().map(|entry| entry.submitted)
+    }
+
     #[must_use]
     pub fn outstanding(&self) -> u32 {
         u32::try_from(self.outstanding.len()).unwrap_or(u32::MAX)

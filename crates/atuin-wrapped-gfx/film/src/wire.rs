@@ -177,6 +177,7 @@ pub enum DeclineReason {
     LinuxConsole,
     NoAnswer,
     NoGraphics,
+    BrokenGraphics,
     TooSmall,
     TmuxPassthroughOff,
     TmuxNoGraphics,
@@ -186,6 +187,8 @@ pub enum DeclineReason {
     GpuSlow,
     GpuFailed,
     FirstFrame,
+    TooSlow,
+    SmallFrame,
     #[serde(other)]
     Other,
 }

@@ -24,6 +24,11 @@ pub(crate) use self::player::Played;
 use self::report::KittyReply;
 use crate::gpu::RenderError;
 use crate::term::ThreadRole;
+use crate::term::geometry::Unfit;
+
+/// The slowest the film plays: a terminal that takes its first frames slower than this gets the
+/// cell film instead.
+pub const MIN_FPS: f64 = 24.0;
 
 #[derive(Debug, Clone)]
 pub struct PlayOptions {
@@ -127,4 +132,10 @@ pub enum PlayError {
     },
     #[error("failed to render a frame: {0}")]
     Render(#[source] RenderError),
+    #[error("the terminal took the first frames at {fps:.1} fps; the film needs {}", MIN_FPS)]
+    TooSlow {
+        fps: f64,
+    },
+    #[error(transparent)]
+    Unfit(#[from] Unfit),
 }

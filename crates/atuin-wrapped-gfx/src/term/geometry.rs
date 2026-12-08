@@ -5,7 +5,8 @@
 //! size. Sixel shows images at their pixel size, so the image area is the grid minus the last row
 //! (a sixel reaching the last row scrolls VTE, Konsole, mlterm and tmux). For both, a budget or a
 //! cap below the window's pixels shrinks the box itself, centred at a cell origin, never the
-//! frame inside it.
+//! frame inside it, and never below [`MIN_GRID`]'s cells, which the film lays its text out on.
+//! [`check_fit`] says when that box wouldn't look right, so the film declines before it starts.
 //!
 //! [`PixelScale`] turns reported pixels into device pixels where the terminal reports points
 //! (iTerm2 on a Retina display); every other terminal is taken at its word.
@@ -43,6 +44,81 @@ const TMUX_MADE_UP_CELL: (u16, u16) = (16, 32);
 
 /// Sixel rows are drawn six pixels at a time.
 const SIXEL_ROWS: u32 = 6;
+
+/// Why a frame box wouldn't play the film the way it should.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Unfit {
+    #[error(
+        "a {cols}x{rows} cell frame needs {needed} px, and this terminal and GPU afford {budget}"
+    )]
+    Unaffordable {
+        cols: u16,
+        rows: u16,
+        needed: u32,
+        budget: u32,
+    },
+    #[error("the frame would cover {cols}x{rows} of the window's {room_cols}x{room_rows} cells")]
+    Small {
+        cols: u16,
+        rows: u16,
+        room_cols: u16,
+        room_rows: u16,
+    },
+}
+
+/// Whether `placement` plays the film the way it should: for kitty, its pixels within `budget`
+/// (a sixel budget only paces), and at least [`MIN_GRID`]'s cells and half the image area each
+/// way, so the film's text keeps a cell and the film isn't a stamp in the middle of the window.
+///
+/// # Errors
+/// The [`Unfit`] reason when it doesn't.
+pub fn check_fit(fit: Fit, grid: Grid, placement: Placement, budget: u32) -> Result<(), Unfit> {
+    let cells = placement.frame_box.cells;
+    let (cols, rows) = (cells.cols.get(), cells.rows.get());
+    let needed =
+        u32::from(placement.render.width().get()) * u32::from(placement.render.height().get());
+    if fit == Fit::Kitty && needed > budget {
+        return Err(Unfit::Unaffordable {
+            cols,
+            rows,
+            needed,
+            budget,
+        });
+    }
+    let room = image_room(fit, grid);
+    let (min_cols, min_rows) = MIN_GRID;
+    let short = |used: u16, min: u16, room: NonZeroU16| {
+        used < min.min(room.get()) || u32::from(used) * 2 < u32::from(room.get())
+    };
+    if short(cols, min_cols, room.cols) || short(rows, min_rows, room.rows) {
+        return Err(Unfit::Small {
+            cols,
+            rows,
+            room_cols: room.cols.get(),
+            room_rows: room.rows.get(),
+        });
+    }
+    Ok(())
+}
+
+/// The cells frames may cover: the whole grid for kitty, all but the last row for sixel.
+fn image_room(fit: Fit, grid: Grid) -> Grid {
+    match fit {
+        Fit::Kitty => grid,
+        Fit::Sixel(_) => Grid {
+            rows: NonZeroU16::new(grid.rows.get().saturating_sub(1)).unwrap_or(NonZeroU16::MIN),
+            ..grid
+        },
+    }
+}
+
+/// The share of `room` a box keeps at least on each side: enough for [`MIN_GRID`]'s cells, or
+/// all of a smaller room.
+fn least_share(room: Grid) -> f64 {
+    let (min_cols, min_rows) = MIN_GRID;
+    let share = |min: u16, room: NonZeroU16| (f64::from(min) / f64::from(room.get())).min(1.0);
+    share(min_cols, room.cols).max(share(min_rows, room.rows))
+}
 
 /// Placement for a pixel budget: the device pixels a kitty frame may have, or a sixel rung's
 /// pixel count in reported pixels. `None` when the window is too small, or a kitty cell is wider
@@ -115,14 +191,16 @@ fn image_area(fit: Fit, grid: Grid, cell: CellSize, scale: PixelScale) -> (u32, 
     )
 }
 
-/// The box keeps the grid's aspect within `budget`, and each side keeps at least 480x270 px and
-/// at most [`MAX_TEXTURE_DIMENSION`] on its own; the frame is the box's device pixels exactly.
+/// The box keeps the grid's aspect within `budget`, but at least [`MIN_GRID`]'s cells and
+/// 480x270 px, and each side at most [`MAX_TEXTURE_DIMENSION`] on its own; the frame is the box's
+/// device pixels exactly.
 fn place_kitty(grid: Grid, cell: CellSize, scale: PixelScale, budget: u32) -> Option<Placement> {
     let s = u32::from(scale.get().get());
     let cell_width = u32::from(cell.width.get()).saturating_mul(s);
     let cell_height = u32::from(cell.height.get()).saturating_mul(s);
     let (width, height) = image_area(Fit::Kitty, grid, cell, scale);
-    let by_budget = (f64::from(budget) / (f64::from(width) * f64::from(height))).sqrt();
+    let by_budget =
+        (f64::from(budget) / (f64::from(width) * f64::from(height))).sqrt().max(least_share(grid));
     let (min_width, min_height) = MIN_AREA;
     let cols = box_side(grid.cols, by_budget, cell_width, min_width)?;
     let rows = box_side(grid.rows, by_budget, cell_height, min_height)?;
@@ -174,7 +252,8 @@ fn place_sixel(
     ];
     let hard = caps.into_iter().flatten().fold(1.0, f64::min);
     let budget = u64::from(budget) * u64::from(s * s);
-    let (width, height) = render_size(area, hard, budget, SIXEL_ROWS)?;
+    let least = least_share(image_room(fit, grid));
+    let (width, height) = render_size(area, hard, budget, least, SIXEL_ROWS)?;
     let cols = u32::from(width).div_ceil(cell_width);
     let rows = u32::from(height).div_ceil(cell_height);
     let text_rows = u32::from(grid.rows.get()).saturating_sub(1);
@@ -195,11 +274,18 @@ fn place_sixel(
 /// `area` scaled to at most `budget` pixels, at least 480x270 (or `area` when smaller), at most
 /// `hard` (the caps the terminal can't exceed) and the renderer's [`MAX_TEXTURE_DIMENSION`] per
 /// side; the width even and the height a multiple of `height_step`.
-fn render_size(area: (u32, u32), hard: f64, budget: u64, height_step: u32) -> Option<(u16, u16)> {
+fn render_size(
+    area: (u32, u32),
+    hard: f64,
+    budget: u64,
+    least: f64,
+    height_step: u32,
+) -> Option<(u16, u16)> {
     let (width, height) = (f64::from(area.0), f64::from(area.1));
     let (min_width, min_height) = MIN_AREA;
     let by_budget = (budget as f64 / (width * height)).sqrt();
-    let at_least = ratio(u32::from(min_width), area.0).max(ratio(u32::from(min_height), area.1));
+    let at_least =
+        ratio(u32::from(min_width), area.0).max(ratio(u32::from(min_height), area.1)).max(least);
     let biggest = ratio(MAX_TEXTURE_DIMENSION, area.0).min(ratio(MAX_TEXTURE_DIMENSION, area.1));
     let k = by_budget.max(at_least).min(hard).min(biggest).min(1.0);
     // The epsilon keeps `480 / w * w` from landing on 479.99.
@@ -212,8 +298,9 @@ fn render_size(area: (u32, u32), hard: f64, budget: u64, height_step: u32) -> Op
 /// The grid the film lays out on at `placement`: the frame box's cells, but never fewer than
 /// Taylor's 80x24 where the image area has them.
 ///
-/// A box shrinks with the pixel budget, and her layout drops rows that fall off a grid below
-/// 80x24; on that grid the budget shrinks the text instead.
+/// [`place`] keeps a box at 80x24 or more, so this only differs from the box when the renderer's
+/// texture limit caps it below: her layout drops rows that fall off a smaller grid, so the text
+/// shrinks instead, and [`check_fit`] keeps such a box from starting the film.
 #[must_use]
 pub fn layout_grid(fit: Fit, grid: Grid, placement: Placement) -> Grid {
     let (min_cols, min_rows) = MIN_GRID;

@@ -56,6 +56,7 @@ const fn unsupported_reason(unsupported: &Unsupported) -> DeclineReason {
         Unsupported::LinuxConsole => DeclineReason::LinuxConsole,
         Unsupported::NoAnswer { .. } => DeclineReason::NoAnswer,
         Unsupported::NoGraphics { .. } => DeclineReason::NoGraphics,
+        Unsupported::BrokenGraphics { .. } => DeclineReason::BrokenGraphics,
         Unsupported::TooSmall { .. } => DeclineReason::TooSmall,
         Unsupported::TmuxPassthroughOff => DeclineReason::TmuxPassthroughOff,
         Unsupported::TmuxNoGraphics { .. } => DeclineReason::TmuxNoGraphics,
@@ -345,7 +346,17 @@ mod parent {
                 decline(outbox, DeclineReason::BadFilm, &fault.to_string())
             }
             (Err(err), _) if !outbox.has_started() => {
-                decline(outbox, DeclineReason::FirstFrame, &err.to_string())
+                let reason = match err {
+                    PlayError::TooSlow { .. } => DeclineReason::TooSlow,
+                    PlayError::Unfit(_) => DeclineReason::SmallFrame,
+                    PlayError::Write(_)
+                    | PlayError::Refused { .. }
+                    | PlayError::Panicked { .. }
+                    | PlayError::Interrupted
+                    | PlayError::Spawn { .. }
+                    | PlayError::Render(_) => DeclineReason::FirstFrame,
+                };
+                decline(outbox, reason, &err.to_string())
             }
             (Err(err), _) => (failed(err.to_string(), fallback), Exit::Failed.code()),
             (Ok(played), Some(fault)) => {

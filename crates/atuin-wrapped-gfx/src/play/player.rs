@@ -142,7 +142,7 @@ mod unix {
     use crate::play::{Acks, Blur, Fps, PlayError, PlayOptions};
     use crate::sixel::{self, SixelEncoder};
     use crate::size::{CellSize, FrameBox, Grid, PixelScale};
-    use crate::term::geometry::{self, Fit, Placement};
+    use crate::term::geometry::{self, Fit, Placement, Unfit};
     use crate::term::input::InputHandle;
     use crate::term::parse::{Focus, Key, KittyAnswer};
     use crate::term::restore::{RestoreState, Stop};
@@ -158,6 +158,8 @@ mod unix {
     const FENCE_TIMEOUT: Duration = Duration::from_secs(1);
     /// A remote link's round trips are longer and burstier.
     const REMOTE_FENCE_TIMEOUT: Duration = Duration::from_secs(3);
+    /// How long after the first frame the first-frames check decides on the frames it timed.
+    const TRIAL_WAIT: Duration = Duration::from_secs(2);
     /// How long the writer waits for the final DA1 at teardown (11-session-input.md §11.9).
     const FINAL_WAIT: Duration = Duration::from_millis(250);
     const REMOTE_FINAL_WAIT: Duration = Duration::from_millis(1000);
@@ -342,7 +344,15 @@ mod unix {
         /// The next draw clears and paints the margins or the layout text first.
         needs_clear: bool,
         first_sent: bool,
-        first_answered: bool,
+        first_answer: Option<Instant>,
+        /// Times the first frames; the parent hears the film started once they keep the pace.
+        /// `None` once they have, and with clock fences, which time nothing.
+        trial: Option<pacer::Trial>,
+        /// The pace of first frames that didn't keep it: playback ends at the next upkeep.
+        too_slow: Option<f64>,
+        /// Why the box placed before the first frame wouldn't look right: playback ends at the
+        /// next upkeep.
+        unfit: Option<Unfit>,
         focus_reports: bool,
         resize: Option<Resize>,
         /// While stalled: when the next barrier or retry frame goes out.
@@ -396,7 +406,10 @@ mod unix {
                 },
                 needs_clear: !is_kitty,
                 first_sent: false,
-                first_answered: false,
+                first_answer: None,
+                trial: (caps.fence != FenceKind::Clock).then(pacer::Trial::default),
+                too_slow: None,
+                unfit: None,
                 focus_reports: false,
                 resize: None,
                 stall_retry: None,
@@ -418,8 +431,8 @@ mod unix {
             player
         }
 
-        /// The pixels a frame may have: the rung's, and for kitty no more than the session's box,
-        /// which the first call with room for a frame picks by timing one.
+        /// The pixels a frame may have: the rung's, and for kitty no more than our side affords,
+        /// which the first call with room for a frame learns by timing one.
         fn budget(&mut self, now: Instant) -> u32 {
             let rung = self.pacer.rung().pixels;
             if let Some(budget) = self.kitty_budget {
@@ -618,6 +631,15 @@ mod unix {
                 (ledger.check_timeout(now), ledger.is_stalled(), ledger.take_done())
             });
             self.on_done(done, now);
+            self.expire_trial(now);
+            if let Some(fps) = self.too_slow.take() {
+                tracing::info!(fps, "the terminal is too slow for the film");
+                return Err(PlayError::TooSlow { fps });
+            }
+            if let Some(unfit) = self.unfit.take() {
+                tracing::info!(%unfit, "the frame wouldn't look right");
+                return Err(PlayError::Unfit(unfit));
+            }
             match (stall, self.stall_retry) {
                 (Some(_), _) => self.on_stall(now),
                 (None, Some(_)) if !stalled => self.on_recovered(now)?,
@@ -1010,7 +1032,8 @@ mod unix {
         }
 
         /// Places the frame for the current grid and rung; below the minimum, the size note
-        /// (design 08 §8.5).
+        /// (design 08 §8.5). Before the first frame, a box that wouldn't look right ends playback
+        /// so the parent plays the cell film.
         fn reflow(&mut self, now: Instant) {
             let budget = self.budget(now);
             let live = self.live();
@@ -1024,6 +1047,13 @@ mod unix {
                 self.enter_too_small(now);
                 return;
             };
+            if !self.first_sent
+                && let Err(unfit) = geometry::check_fit(fit, self.grid, placement, budget)
+            {
+                log_placement(placement, self.grid, self.cell, live.caps.scale);
+                self.unfit = Some(unfit);
+                return;
+            }
             // A box short of the grid needs the margins painted around it.
             let fills = placement.frame_box.cells == self.grid;
             if self.too_small
@@ -1312,11 +1342,12 @@ mod unix {
                 }
                 let Some(answered) = done.answered else {
                     self.report.abandoned_frames = self.report.abandoned_frames.saturating_add(1);
+                    self.on_abandoned(done.submitted, now);
                     continue;
                 };
                 self.latencies.push(answered.saturating_duration_since(done.submitted));
                 if !done.rejected {
-                    self.on_shown(answered);
+                    self.on_shown(done.submitted, answered);
                 }
                 if let Some(cost) = pacer::cost(&done)
                     && let Some(step) = self.pacer.on_cost(now, cost)
@@ -1326,26 +1357,84 @@ mod unix {
             }
         }
 
-        /// A frame the terminal took without a kitty error: the first tells the parent, and any
-        /// ends a run of kitty errors. A rejected frame's answer does neither, or a terminal that
-        /// takes the probe's pixel but no frame would leave a blank film retrying forever.
-        fn on_shown(&mut self, answered: Instant) {
+        /// A frame the terminal took without a kitty error: the first frames time the terminal,
+        /// and any ends a run of kitty errors. A rejected frame's answer does neither, or a
+        /// terminal that takes the probe's pixel but no frame would leave a blank film retrying
+        /// forever.
+        fn on_shown(&mut self, submitted: Instant, answered: Instant) {
             self.on_first_answer(answered);
+            if let Some(trial) = &mut self.trial {
+                let verdict = trial.on_answer(submitted, answered);
+                self.on_verdict(verdict);
+            }
             if let Encoder::Kitty(kitty) = &mut self.encoder {
                 kitty.on_answered();
             }
         }
 
-        /// `Report::first_frame`, `Parent::started`, and focus reports with `Blur::Pause`: some
-        /// terminals report the current focus as soon as the mode is on, so it waits for a frame
-        /// on screen.
-        fn on_first_answer(&mut self, answered: Instant) {
-            if self.first_answered {
+        /// A frame the fence timed out on counts against the first frames as taking until `now`,
+        /// so a terminal that stops answering fails them.
+        fn on_abandoned(&mut self, submitted: Instant, now: Instant) {
+            let Some(trial) = &mut self.trial else {
+                return;
+            };
+            let verdict = trial.on_answer(submitted, now);
+            self.on_verdict(verdict);
+        }
+
+        /// Decides on the frames timed so far once the first frame has been up for
+        /// [`TRIAL_WAIT`], so a film that sends few frames still starts, and one whose terminal
+        /// sits on a frame doesn't.
+        fn expire_trial(&mut self, now: Instant) {
+            let Some(first) = self.first_answer else {
+                return;
+            };
+            if self.trial.is_none() || now.saturating_duration_since(first) < TRIAL_WAIT {
                 return;
             }
-            self.first_answered = true;
+            let waiting = self.slot().ledger(|ledger| ledger.oldest_submitted());
+            let Some(trial) = &mut self.trial else {
+                return;
+            };
+            let verdict = trial.expire(now, waiting);
+            self.on_verdict(verdict);
+        }
+
+        /// Tells the parent the film started once the first frames keep the pace, or ends
+        /// playback when they don't, before the parent heard, so it plays the cell film.
+        fn on_verdict(&mut self, verdict: pacer::TrialVerdict) {
+            match verdict {
+                pacer::TrialVerdict::Pending => {}
+                pacer::TrialVerdict::Pass { fps } => {
+                    self.trial = None;
+                    tracing::info!(fps, "the terminal keeps the film's pace");
+                    self.tell_started();
+                }
+                pacer::TrialVerdict::Fail { fps } => {
+                    self.trial = None;
+                    self.too_slow = Some(fps);
+                }
+            }
+        }
+
+        fn tell_started(&self) {
+            if let Some(first) = self.first_answer {
+                self.parent.started(first.saturating_duration_since(self.options.spawned));
+            }
+        }
+
+        /// `Report::first_frame`, `Parent::started` without a trial, and focus reports with
+        /// `Blur::Pause`: some terminals report the current focus as soon as the mode is on, so
+        /// it waits for a frame on screen.
+        fn on_first_answer(&mut self, answered: Instant) {
+            if self.first_answer.is_some() {
+                return;
+            }
+            self.first_answer = Some(answered);
             self.report.first_frame = self.since_start(answered);
-            self.parent.started(answered.saturating_duration_since(self.options.spawned));
+            if self.trial.is_none() {
+                self.tell_started();
+            }
             if self.options.blur == Blur::Pause {
                 self.slot().control(Control::Write(vec![Segment::plain(FOCUS_ON.to_vec())]));
                 self.focus_reports = true;
