@@ -88,10 +88,11 @@ impl Meta {
 
 /// Protobuf wire format, as far as the store needs it.
 pub mod wire {
-    /// One field: its number and its value.
+    /// One field: its number and its value, and its bytes as encoded (key and value).
     pub struct Field<'a> {
         pub number: u32,
         pub value: Value<'a>,
+        pub raw: &'a [u8],
     }
 
     pub enum Value<'a> {
@@ -119,6 +120,7 @@ pub mod wire {
         let mut out = Vec::new();
         let mut at = 0;
         while at < buf.len() {
+            let start = at;
             let key = varint(buf, &mut at)?;
             let number = u32::try_from(key >> 3).ok().filter(|n| *n > 0)?;
             let value = match key & 7 {
@@ -143,7 +145,11 @@ pub mod wire {
             if at > buf.len() {
                 return None;
             }
-            out.push(Field { number, value });
+            out.push(Field {
+                number,
+                value,
+                raw: &buf[start..at],
+            });
         }
         Some(out)
     }
@@ -172,20 +178,22 @@ pub mod wire {
         std::str::from_utf8(bytes(fields, number)?).ok().map(str::to_owned)
     }
 
-    #[cfg(test)]
     pub fn put_bytes(out: &mut Vec<u8>, number: u32, bytes: &[u8]) {
         put_varint(out, (u64::from(number) << 3) | 2);
         put_varint(out, bytes.len() as u64);
         out.extend_from_slice(bytes);
     }
 
-    #[cfg(test)]
     pub fn put_uint(out: &mut Vec<u8>, number: u32, value: u64) {
         put_varint(out, u64::from(number) << 3);
         put_varint(out, value);
     }
 
-    #[cfg(test)]
+    pub fn put_double(out: &mut Vec<u8>, number: u32, value: f64) {
+        put_varint(out, (u64::from(number) << 3) | 1);
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
     #[allow(clippy::cast_possible_truncation, reason = "each byte is seven bits of it")]
     fn put_varint(out: &mut Vec<u8>, mut value: u64) {
         while value >= 0x80 {
@@ -247,6 +255,33 @@ impl Root {
         })
     }
 
+    /// Root blob `blob` with its message list cut to its first `keep` and `append` after them,
+    /// and its turns `turns`, every other field as it was; `None` when it holds fewer than
+    /// `keep` messages.
+    #[must_use]
+    pub fn edit(blob: &[u8], keep: usize, append: &[BlobId], turns: &[BlobId]) -> Option<Vec<u8>> {
+        let fields = wire::fields(blob)?;
+        let mut out = Vec::with_capacity(blob.len() + (append.len() + turns.len()) * 34);
+        let mut kept = Vec::new();
+        for field in &fields {
+            match field.number {
+                ROOT_MESSAGES => kept.push(field.raw),
+                ROOT_TURNS => {}
+                _ => out.extend_from_slice(field.raw),
+            }
+        }
+        for raw in kept.get(..keep)? {
+            out.extend_from_slice(raw);
+        }
+        for id in append {
+            wire::put_bytes(&mut out, ROOT_MESSAGES, id);
+        }
+        for id in turns {
+            wire::put_bytes(&mut out, ROOT_TURNS, id);
+        }
+        Some(out)
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn encode(messages: &[BlobId], workspace: Option<&Path>) -> Vec<u8> {
@@ -304,13 +339,18 @@ impl Timing {
 }
 
 /// `AgentConversationTurnStructure` and the messages it points to.
-mod turn {
+pub(super) mod turn {
     pub const AGENT_TURN: u32 = 1;
     pub const USER_MESSAGE: u32 = 1;
     pub const STEPS: u32 = 2;
     pub const REQUEST_ID: u32 = 3;
-    /// `UserMessage.started_at_ms`.
+    /// `AgentConversationTurnStructure.turn_id`, and the prompt's copy of it.
+    pub const TURN_ID: u32 = 10;
+    /// `UserMessage`: what was typed, the turn's id, and when it was sent.
+    pub const PROMPT_TEXT: u32 = 1;
+    pub const PROMPT_TURN_ID: u32 = 2;
     pub const PROMPT_STARTED: u32 = 25;
+    pub const PROMPT_SENT: u32 = 26;
     /// `ConversationStep` cases.
     pub const STEP_ASSISTANT: u32 = 1;
     pub const STEP_TOOL: u32 = 2;
@@ -329,7 +369,7 @@ fn ms(v: Option<u64>) -> Option<i64> {
 type TurnParts = (Option<BlobId>, Vec<BlobId>, Option<String>);
 
 /// The [`TurnParts`] of one turn's blob.
-fn turn_parts(blob: &[u8]) -> Option<TurnParts> {
+pub(super) fn turn_parts(blob: &[u8]) -> Option<TurnParts> {
     let outer = wire::fields(blob)?;
     let agent = wire::fields(wire::bytes(&outer, turn::AGENT_TURN)?)?;
     let prompt = wire::bytes(&agent, turn::USER_MESSAGE).and_then(|b| BlobId::try_from(b).ok());
@@ -409,7 +449,7 @@ pub async fn connect_read(path: &Path) -> Result<SqliteConnection, sqlx::Error> 
 }
 
 /// The `ItemTable` record `agentHost:<name>`, as JSON.
-async fn item(conn: &mut SqliteConnection, name: &str) -> Result<Option<Value>, StoreError> {
+pub async fn item(conn: &mut SqliteConnection, name: &str) -> Result<Option<Value>, StoreError> {
     let value: Option<Vec<u8>> = query_scalar("SELECT value FROM ItemTable WHERE key = ?")
         .bind(format!("agentHost:{name}"))
         .fetch_optional(&mut *conn)
@@ -464,6 +504,45 @@ pub async fn blobs(
 /// One blob; [`StoreError::Missing`] when the store doesn't hold it.
 pub async fn blob(conn: &mut SqliteConnection, id: BlobId) -> Result<Vec<u8>, StoreError> {
     blobs(conn, [id]).await?.remove(&id).ok_or_else(|| StoreError::Missing(hex(&id)))
+}
+
+/// A blob's id: the SHA-256 of `data`.
+#[must_use]
+pub fn blob_id(data: &[u8]) -> BlobId {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(data).into()
+}
+
+/// Open the store at `path` for writing; it must be there.
+pub async fn connect_write(path: &Path) -> Result<SqliteConnection, sqlx::Error> {
+    use sqlx::Connection as _;
+    let opts = SqliteConnectOptions::new().filename(path).busy_timeout(Duration::from_secs(5));
+    SqliteConnection::connect_with(&opts).await
+}
+
+/// Store `data` as a blob, returning its id.
+pub async fn put_blob(conn: &mut SqliteConnection, data: &[u8]) -> Result<BlobId, StoreError> {
+    let id = blob_id(data);
+    crate::db::query("INSERT OR IGNORE INTO cursorDiskKV (key, value) VALUES (?, ?)")
+        .bind(format!("{BLOB_KEY}{}", hex(&id)))
+        .bind(data)
+        .execute(&mut *conn)
+        .await?;
+    Ok(id)
+}
+
+/// Write the `ItemTable` record `agentHost:<name>`, as Grok Build does: JSON text.
+pub async fn write_item(
+    conn: &mut SqliteConnection,
+    name: &str,
+    value: &Value,
+) -> Result<(), StoreError> {
+    crate::db::query("INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)")
+        .bind(format!("agentHost:{name}"))
+        .bind(value.to_string())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// A session as it stands: its records and root, the message blobs from `from` on, and the
@@ -568,7 +647,6 @@ pub fn prompt_request(blob: &[u8]) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use rstest::rstest;
-    use sha2::Digest as _;
 
     use super::*;
 
@@ -579,10 +657,7 @@ pub(crate) mod tests {
         "/w"
     };
 
-    #[must_use]
-    pub fn blob_id(data: &[u8]) -> BlobId {
-        sha2::Sha256::digest(data).into()
-    }
+    pub use super::blob_id;
 
     /// A turn of request `request`, its prompt sent at `sent`, saying each text at its time: its
     /// blob, and the blobs it points at.

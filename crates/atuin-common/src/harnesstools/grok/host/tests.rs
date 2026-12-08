@@ -482,3 +482,173 @@ async fn a_symlinked_home_finds_its_sessions(dirs: Dirs) {
     let (id, _) = next.await.expect("a session").unwrap().unwrap();
     assert_eq!(id, SessionId::from(SID.to_owned()));
 }
+
+mod writing {
+    use super::*;
+    use crate::harnesstools::grok::host::store::{self, turn_parts};
+    use crate::harnesstools::grok::host::write::{self, WriteError};
+    use crate::harnesstools::rehydrate::RehydrateMessage;
+    use crate::harnesstools::session::model::{ToolResult, ToolUse};
+
+    fn row(id: &str, role: Role, at_s: i64, content: Vec<Content>) -> RehydrateMessage {
+        RehydrateMessage {
+            source_id: id.to_owned(),
+            parent_source_id: None,
+            timestamp: Timestamp::from_millisecond(STARTED_MS + at_s * 1_000).unwrap(),
+            role,
+            content,
+            model: None,
+            provider: None,
+            usage: None,
+            stop_reason: None,
+            turn_id: None,
+            cwd: None,
+            git_branch: None,
+        }
+    }
+
+    fn asked(text: &str, request: &str) -> Value {
+        let mut asked = prompt(text);
+        asked["providerOptions"] = json!({"cursor": {"requestId": request}});
+        asked
+    }
+
+    /// The session's root, and its turns: each one's request id and the steps it has.
+    async fn root_and_turns(path: &Path) -> (String, Vec<(Option<String>, usize)>) {
+        let mut conn = store::connect_read(path).await.unwrap();
+        let meta = store::read_meta(&mut conn).await.unwrap();
+        let root = store::blob(&mut conn, meta.root.unwrap()).await.unwrap();
+        let root = Root::decode(&root).unwrap();
+        let blobs = store::blobs(&mut conn, root.turns.iter().copied()).await.unwrap();
+        let turns = root
+            .turns
+            .iter()
+            .map(|id| {
+                let (_, steps, request) = turn_parts(&blobs[id]).unwrap();
+                (request, steps.len())
+            })
+            .collect();
+        (store::hex(&meta.root.unwrap()), turns)
+    }
+
+    /// A session of two turns: "one", answered "a", and "two", answered "b".
+    async fn two_turns(dirs: &Dirs) -> PathBuf {
+        let ms = |s: i64| u64::try_from(STARTED_MS + s * 1_000).unwrap();
+        write_store_with_turns(
+            &dirs.host,
+            &[asked("one", "r1"), said("a"), asked("two", "r2"), said("b")],
+            "host-native",
+            &[turn_blob("r1", ms(1), &[("a", ms(2))]), turn_blob("r2", ms(3), &[("b", ms(4))])],
+        )
+        .await
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn rows_written_into_a_session_read_back_as_themselves(dirs: Dirs) {
+        let path = two_turns(&dirs).await;
+        let (root, _) = root_and_turns(&path).await;
+        let rows = [
+            row("u1", Role::User, 10, vec![Content::Text("run it".to_owned())]),
+            row("a1", Role::Assistant, 11, vec![
+                Content::Text("calling".to_owned()),
+                Content::ToolUse(ToolUse {
+                    id: ToolCallId::from("c9".to_owned()),
+                    name: "Bash".to_owned(),
+                    input: json!({"command": "echo kiwi"}),
+                }),
+            ]),
+            row("t1", Role::Tool, 12, vec![Content::ToolResult(ToolResult {
+                call: ToolCallId::from("c9".to_owned()),
+                output: json!("kiwi"),
+                error: false,
+            })]),
+            row("a2", Role::Assistant, 13, vec![Content::Text("it said kiwi".to_owned())]),
+        ];
+        let written = write::write(&path, &root, None, &rows).await.unwrap();
+        assert_eq!(written, ["u1", "a1", "t1", "a2"]);
+
+        let records = read_all(&dirs).await;
+        let tail: Vec<_> = records.iter().rev().take(4).rev().collect();
+        let ids: Vec<_> = tail.iter().map(|r| r.id().unwrap().to_string()).collect();
+        assert_eq!(ids, ["u1", "a1", "t1", "a2"]);
+        assert_eq!(tail[0].role(), Role::User, "a prompt reads back as one");
+        assert_eq!(texts(&records)[4..], [
+            "run it",
+            "calling",
+            "call c9",
+            "result c9",
+            "it said kiwi"
+        ]);
+        let at = |s: i64| Timestamp::from_millisecond(STARTED_MS + s * 1_000).ok();
+        assert_eq!(tail[3].timestamp(), at(13));
+
+        let (_, turns) = root_and_turns(&path).await;
+        assert_eq!(turns.len(), 3, "a turn for the prompt written");
+        assert_eq!(turns[2].1, 3, "its text, its call and its reply");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn rows_before_a_prompt_go_on_the_last_turn(dirs: Dirs) {
+        let path = two_turns(&dirs).await;
+        let (root, _) = root_and_turns(&path).await;
+        let rows = [row("a1", Role::Assistant, 10, vec![Content::Text("and more".to_owned())])];
+        write::write(&path, &root, None, &rows).await.unwrap();
+        let (_, turns) = root_and_turns(&path).await;
+        assert_eq!(turns.iter().map(|t| t.1).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_cut_keeps_the_turns_of_the_messages_it_keeps(dirs: Dirs) {
+        let path = two_turns(&dirs).await;
+        let (root, _) = root_and_turns(&path).await;
+        let rows = [row("u1", Role::User, 10, vec![Content::Text("three".to_owned())])];
+        write::write(&path, &root, Some(2), &rows).await.unwrap();
+        assert_eq!(texts(&read_all(&dirs).await), ["one", "a", "three"]);
+        let (_, turns) = root_and_turns(&path).await;
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0], (Some("r1".to_owned()), 1));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_cut_inside_a_turn_drops_its_later_steps(dirs: Dirs) {
+        let ms = |s: i64| u64::try_from(STARTED_MS + s * 1_000).unwrap();
+        let path = write_store_with_turns(
+            &dirs.host,
+            &[asked("one", "r1"), said("a"), said("b")],
+            "host-native",
+            &[turn_blob("r1", ms(1), &[("a", ms(2)), ("b", ms(3))])],
+        )
+        .await;
+        let (root, _) = root_and_turns(&path).await;
+        let rows = [row("a1", Role::Assistant, 10, vec![Content::Text("c".to_owned())])];
+        write::write(&path, &root, Some(2), &rows).await.unwrap();
+        assert_eq!(texts(&read_all(&dirs).await), ["one", "a", "c"]);
+        let (_, turns) = root_and_turns(&path).await;
+        assert_eq!(turns, [(Some("r1".to_owned()), 2)], "\"a\", then \"c\" written after it");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_write_is_refused_once_the_session_moved_on(dirs: Dirs) {
+        let path = two_turns(&dirs).await;
+        let rows = [row("u1", Role::User, 10, vec![Content::Text("hi".to_owned())])];
+        let err = write::write(&path, "0000", None, &rows).await.unwrap_err();
+        assert!(matches!(err, WriteError::Changed));
+        assert_eq!(read_all(&dirs).await.len(), 5, "the header and its four messages");
+    }
+
+    #[rstest]
+    fn an_edited_root_keeps_what_it_does_not_change() {
+        let (a, b, c, t) = (blob_id(b"a"), blob_id(b"b"), blob_id(b"c"), blob_id(b"t"));
+        let blob = with_turns(Root::encode(&[a, b], Some(Path::new(WORKSPACE))), &[t]);
+        let edited = Root::decode(&Root::edit(&blob, 1, &[c], &[]).unwrap()).unwrap();
+        assert_eq!(edited.messages, [a, c]);
+        assert!(edited.turns.is_empty());
+        assert_eq!(edited.workspace.as_deref(), Some(Path::new(WORKSPACE)));
+        assert!(Root::edit(&blob, 3, &[], &[]).is_none());
+    }
+}

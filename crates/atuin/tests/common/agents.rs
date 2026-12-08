@@ -1961,4 +1961,56 @@ impl GrokHostSession {
             .into_bytes()])
             .unwrap();
     }
+    /// The messages of the session as its store now lists them, as JSON lines.
+    pub fn read(&self) -> String {
+        let db = rusqlite::Connection::open(&self.path).unwrap();
+        let blob = |key: &str| -> Vec<u8> {
+            db.query_row("SELECT value FROM cursorDiskKV WHERE key = ?1", [key], |r| r.get(0))
+                .unwrap()
+        };
+        let manifest: Vec<u8> = db
+            .query_row(
+                "SELECT CAST(value AS BLOB) FROM ItemTable WHERE key = 'agentHost:sessionManifest'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+        let root =
+            blob(&format!("agentKv:blob:{}", manifest["latestRootBlobIdHex"].as_str().unwrap()));
+        let mut lines = String::new();
+        let mut at = 0;
+        // Field 1 entries are 0x0a, 32, then the id; the rest is skipped by its wire type.
+        while at < root.len() {
+            let (key, len_at) = varint(&root, at);
+            let (len, start) = match key & 7 {
+                2 => varint(&root, len_at),
+                0 => (u64::try_from(varint(&root, len_at).1 - len_at).unwrap(), len_at),
+                1 => (8, len_at),
+                _ => (4, len_at),
+            };
+            let end = start + usize::try_from(len).unwrap();
+            if key == 0x0a {
+                let id: String = root[start..end].iter().map(|b| format!("{b:02x}")).collect();
+                lines.push_str(&String::from_utf8(blob(&format!("agentKv:blob:{id}"))).unwrap());
+                lines.push('\n');
+            }
+            at = end;
+        }
+        lines
+    }
+}
+
+/// The varint at `at` of `buf`, and where what follows it starts.
+fn varint(buf: &[u8], mut at: usize) -> (u64, usize) {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let byte = buf[at];
+        at += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            break;
+        }
+    }
+    (value, at)
 }
