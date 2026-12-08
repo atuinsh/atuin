@@ -21,6 +21,7 @@ use crate::harnesstools::session::{
     Session, SessionEvent, SessionId, Sessions, WatchError,
 };
 use crate::harnesstools::vibe::session::{VibeListener, VibeSession, VibeSessions};
+use crate::harnesstools::vscode::session::{VscodeListener, VscodeSession, VscodeSessions};
 use crate::sync::BlockingPool;
 
 /// Runtime-polymorphic version of [`Observable`]: returns "Any" types instead of concrete
@@ -91,6 +92,7 @@ pub enum AnySessions {
     Opencode(OpencodeSessions),
     Pi(PiSessions),
     Vibe(VibeSessions),
+    Vscode(VscodeSessions),
 }
 
 /// Runtime-polymorphic version of [`Listener`]: returns "Any" types instead of concrete
@@ -145,6 +147,7 @@ pub enum AnyListener {
     Opencode(OpencodeListener),
     Pi(PiListener),
     Vibe(VibeListener),
+    Vscode(VscodeListener),
 }
 
 /// Runtime-polymorphic version of [`Session`]: returns "Any" types instead of concrete
@@ -192,6 +195,7 @@ pub enum AnySession {
     Opencode(OpencodeSession),
     Pi(PiSession),
     Vibe(VibeSession),
+    Vscode(VscodeSession),
 }
 
 #[cfg(test)]

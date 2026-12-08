@@ -21,6 +21,7 @@ use super::kiro::{self, Kiro};
 use super::opencode::{self, Opencode};
 use super::pi::{Flavour, Pi};
 use super::vibe::{self, Vibe};
+use super::vscode::{self, Vscode};
 use crate::atuin_exe;
 use crate::dirs::home_dir;
 use crate::env::var_nonempty;
@@ -442,6 +443,31 @@ impl InstallMcp for Pi {
     }
 }
 
+impl InstallMcp for Vscode {
+    /// VS Code keeps the MCP servers of every workspace in the user data directory's `mcp.json`.
+    fn mcp_config_path(&self) -> PathBuf {
+        vscode::user_dir().joined("mcp.json")
+    }
+
+    /// Atuin writes VS Code's config itself, so that registering the server opens no window.
+    fn mcp_program(&self) -> Option<&'static str> {
+        None
+    }
+
+    async fn install_mcp(&self) -> Result<(), InstallMcpError> {
+        let server = json!({"type": "stdio", "command": executable().await?, "args": ["mcp"]});
+        add_to_config(&self.mcp_config_path(), json!({}), "servers", server).await
+    }
+
+    async fn has_mcp(&self) -> Result<bool, InstallMcpError> {
+        json_has_server(&self.mcp_config_path(), "servers").await
+    }
+
+    async fn uninstall_mcp(&self) -> Result<bool, InstallMcpError> {
+        remove_from_config(&self.mcp_config_path(), "servers").await
+    }
+}
+
 /// The config file at `path`, as it is and its path with its links resolved, so that a write goes
 /// where it is. `None` when there's no file.
 async fn read_config(path: &Path) -> Result<Option<(PathBuf, Vec<u8>)>, InstallMcpError> {
@@ -642,11 +668,23 @@ mod tests {
         ".hermes/config.yaml"
     };
 
+    /// VS Code's user data directory is under `%APPDATA%` on Windows (here unset, so under the
+    /// home's `AppData\\Roaming`), `~/Library/Application Support` on macOS, and `~/.config`
+    /// elsewhere.
+    const VSCODE_CONFIG: &str = if cfg!(windows) {
+        "AppData/Roaming/Code/User/mcp.json"
+    } else if cfg!(target_os = "macos") {
+        "Library/Application Support/Code/User/mcp.json"
+    } else {
+        ".config/Code/User/mcp.json"
+    };
+
     /// A server atuin writes itself is found once registered, and not once unregistered.
     #[rstest]
     #[case("kiro")]
     #[case("opencode")]
     #[case("omp")]
+    #[case("vscode")]
     #[tokio::test]
     async fn a_server_atuin_writes_comes_out_as_it_went_in(
         agent_home: (tempfile::TempDir, MockEnv),
@@ -670,6 +708,7 @@ mod tests {
     #[case("kiro", ".kiro/settings/mcp.json", "mcpServers")]
     #[case("antigravity", ".gemini/config/mcp_config.json", "mcpServers")]
     #[case("opencode", ".config/opencode/opencode.json", "mcp")]
+    #[case("vscode", VSCODE_CONFIG, "servers")]
     #[tokio::test]
     async fn unregistering_keeps_the_other_servers(
         agent_home: (tempfile::TempDir, MockEnv),

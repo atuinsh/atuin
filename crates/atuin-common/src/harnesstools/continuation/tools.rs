@@ -128,6 +128,7 @@ impl Canonical {
                 | "powershell"
                 | "terminal"
                 | "run_command"
+                | "run_in_terminal"
                 | "read"
                 | "read_file"
                 | "view"
@@ -136,6 +137,8 @@ impl Canonical {
                 | "fs_write"
                 | "edit"
                 | "edit_file"
+                | "replace_string_in_file"
+                | "create_file"
                 | "search_replace"
                 | "str_replace"
                 | "grep"
@@ -169,7 +172,8 @@ impl Canonical {
             | "execute_bash"
             | "execute_pwsh"
             | "terminal"
-            | "run_command" => {
+            | "run_command"
+            | "run_in_terminal" => {
                 let (command, workdir) = if name == "local_shell" {
                     (command(input.get("command")), string(&input, &["working_directory"]))
                 } else {
@@ -187,6 +191,23 @@ impl Canonical {
                     command = format!("cd {dir} && {command}");
                 }
                 Self::Shell { command }
+            }
+            // VS Code's `read_file` reads from `startLine` to `endLine`, 1-based, given as
+            // numbers or as their text.
+            "read_file" if input.contains_key("startLine") => {
+                let line = |key: &str| match input.get(key)? {
+                    Value::Number(n) => n.as_u64(),
+                    Value::String(text) => text.parse().ok(),
+                    _ => None,
+                };
+                let (first, last) = (line("startLine"), line("endLine"));
+                Self::Read {
+                    path: path()?,
+                    offset: first.map(|n| json!(n)),
+                    limit: first
+                        .zip(last)
+                        .map(|(first, last)| json!(last.saturating_sub(first) + 1)),
+                }
             }
             "read" | "read_file" => Self::Read {
                 path: path()?,
@@ -212,7 +233,7 @@ impl Canonical {
                         .map(|(first, last)| json!(last.saturating_sub(first) + 1)),
                 }
             }
-            "write" | "create" | "fs_write" | "write_file" => Self::Write {
+            "write" | "create" | "create_file" | "fs_write" | "write_file" => Self::Write {
                 path: path()?,
                 content: string(&input, &["content", "file_text", "text", "Content"])?,
             },
@@ -224,7 +245,12 @@ impl Canonical {
                 all: true,
             },
             // Hermes's `patch` replaces as an edit does, unless given a patch's text instead.
-            "edit" | "search_replace" | "str_replace" | "patch" | "multiedit" => {
+            "edit"
+            | "search_replace"
+            | "str_replace"
+            | "patch"
+            | "multiedit"
+            | "replace_string_in_file" => {
                 // pi's edit and Claude Code's `MultiEdit` take their replacements as `edits`.
                 let mut edits = match input.get("edits") {
                     Some(Value::Array(edits)) => edits
@@ -620,7 +646,7 @@ impl Canonical {
 const fn path_key(target: AnyHarness) -> &'static str {
     match target {
         AnyHarness::ClaudeCode(_) | AnyHarness::Grok(_) => "file_path",
-        AnyHarness::Opencode(_) => "filePath",
+        AnyHarness::Opencode(_) | AnyHarness::Vscode(_) => "filePath",
         AnyHarness::Amp(_)
         | AnyHarness::Antigravity(_)
         | AnyHarness::Codex(_)
@@ -798,6 +824,8 @@ fn native(target: AnyHarness, name: &str) -> bool {
             "cron",
             "search_tool_functions",
         ],
+        // VS Code's chats are never written, so no call is carried into one.
+        AnyHarness::Vscode(_) => &[],
         // What Copilot CLI 1.0.104 offers the model, its agent-management tools aside.
         AnyHarness::Copilot(_) => &[
             "bash",

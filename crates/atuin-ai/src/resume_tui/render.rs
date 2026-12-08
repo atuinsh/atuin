@@ -336,6 +336,7 @@ pub(super) fn harness_style(theme: &Theme, harness: HarnessKind) -> Style {
         | HarnessKind::Hermes
         | HarnessKind::Vibe
         | HarnessKind::Antigravity
+        | HarnessKind::Vscode
         | HarnessKind::Unknown => Meaning::Annotation,
     };
     style(theme, meaning).add_modifier(Modifier::BOLD)

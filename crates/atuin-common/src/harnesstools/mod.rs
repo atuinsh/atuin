@@ -27,6 +27,7 @@ pub mod resume;
 pub mod session;
 pub mod sync;
 pub mod vibe;
+pub mod vscode;
 
 use amp::Amp;
 use antigravity::Antigravity;
@@ -46,6 +47,7 @@ use sync::{
     AppendOptions, AppendOutcome, Liveness, LocalTip, ReplaceOutcome, SessionSync, SyncError,
 };
 use vibe::Vibe;
+use vscode::Vscode;
 
 use crate::sync::BlockingPool;
 
@@ -172,6 +174,7 @@ pub enum AnyHarness {
     Opencode(Opencode),
     Pi(Pi),
     Vibe(Vibe),
+    Vscode(Vscode),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -287,6 +290,7 @@ impl AnyHarness {
             Self::Pi(Pi::PI),
             Self::Pi(Pi::OMP),
             Self::Vibe(Vibe),
+            Self::Vscode(Vscode),
         ]
     }
 }
