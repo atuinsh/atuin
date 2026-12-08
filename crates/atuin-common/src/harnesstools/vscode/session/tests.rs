@@ -490,7 +490,9 @@ async fn the_listener_watches_a_store_made_later(user: tempfile::TempDir) {
     let empty = empty_window_dir(user.path());
     assert!(!empty.exists());
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The stream is lazy: polling it starts the listener, which finds only the workspace store.
+    let started = tokio::time::timeout(Duration::from_millis(200), watched.next()).await;
+    assert!(started.is_err(), "no chat yet");
     std::fs::create_dir_all(&empty).unwrap();
     std::fs::write(empty.join(format!("{SESSION}.json")), session_json(&[]).to_string()).unwrap();
 
