@@ -33,7 +33,7 @@ use crate::title::TerminalTitle;
 ///
 /// * 1: Initial version. Expects OSC 133 escape sequences.
 /// * 2: Switched from OSC 133 to OSC 18188735.
-const PROTOCOL_VERSION: &str = "2";
+pub const PROTOCOL_VERSION: &str = "2";
 
 /// How often to update the socket's modification time so it doesn't get automatically deleted by
 /// temporary file cleaners.
@@ -42,17 +42,7 @@ const SOCKET_KEEPALIVE_INTERVAL: Duration = Duration::from_mins(1);
 pub fn main(options: RuntimeOptions) {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         // Don't create a pty if stdin or stdout isn't a tty; just exec the shell.
-        let error = exec_shell(options.shell, None);
-        eprintln!("atuin pty-proxy: failed to run the shell: {error}");
-        std::process::exit(1);
-    }
-
-    // Marker labels are written into the output, which only a proxy can do.
-    if !options.debug_markers
-        && let Some(socket_path) = crate::rex::start_reader()
-    {
-        // Rex hands over the terminal's output, so the shell gets the terminal itself.
-        let error = exec_shell(options.shell, Some(&socket_path));
+        let error = exec_shell(options.shell);
         eprintln!("atuin pty-proxy: failed to run the shell: {error}");
         std::process::exit(1);
     }
@@ -85,11 +75,8 @@ pub fn main(options: RuntimeOptions) {
 
 /// Replace this process with the shell that the proxy would have spawned, outside any pty.
 ///
-/// `reader_socket` is the socket of the reader that follows this terminal's output, if there is
-/// one. The shell then marks its output as it does inside a proxy.
-///
 /// Returns only if the shell could not be run.
-fn exec_shell(shell: Vec<OsString>, reader_socket: Option<&std::path::Path>) -> std::io::Error {
+fn exec_shell(shell: Vec<OsString>) -> std::io::Error {
     let mut argv = shell.into_iter();
     let mut cmd = if let Some(program) = argv.next() {
         let mut cmd = Command::new(&program);
@@ -104,12 +91,6 @@ fn exec_shell(shell: Vec<OsString>, reader_socket: Option<&std::path::Path>) -> 
         cmd.arg0(arg0).env("SHELL", shell);
         cmd
     };
-
-    if let Some(socket_path) = reader_socket {
-        cmd.env("ATUIN_PTY_PROXY_ACTIVE", PROTOCOL_VERSION)
-            .env("ATUIN_PTY_PROXY_SOCKET", socket_path)
-            .env_remove("ATUIN_PTY_PROXY_FAILED");
-    }
 
     // The shell must not inherit Atuin's owner-only umask (#3695).
     if let Some(mask) = Umask::original() {
