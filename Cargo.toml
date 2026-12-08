@@ -165,7 +165,9 @@ thiserror = "2"
 # Only for the boundary with interim, which has no jiff 1.x support yet. Several dependencies
 # (plist, ratatui-widgets, rusty_paseto, tracing-appender) keep time in the tree regardless.
 time = "0.3"
-tiny-bip39 = "2"
+# No defaults: keys are shown and read as English mnemonics only, and the defaults embed seven
+# more wordlists and pull in rand 0.8 for generating random ones.
+tiny-bip39 = { version = "2", default-features = false }
 tracing = { version = "0.1", features = ["release_max_level_debug"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net"] }
@@ -203,7 +205,9 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # held at 0.11: 0.12 pulls hashlink 0.12 (a 2nd copy vs sqlx's 0.11) + an encoding_rs/multiversion subtree
 yaml-rust2 = "0.11"
 zeroize = "1"
-zstd = "0.14"
+# No defaults: `legacy` links decoders for pre-1.0 zstd frames, which nothing atuin reads was
+# written with, and `zdict_builder` trains dictionaries, which atuin never does.
+zstd = { version = "0.14", default-features = false }
 
 # Dependencies that are pure hot loops (the bundled SQLite, the record-store
 # crypto and the regex engines secret redaction runs on) run 10x+ slower
