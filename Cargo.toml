@@ -136,6 +136,7 @@ runtime-format = "0.1"
 rusqlite = { version = "0.39", features = ["unlock_notify"] }
 rust-embed = { version = "8", features = ["debug-embed"] }
 rustix = { version = "1", features = ["event", "fs", "net", "param", "process", "pty", "stdio", "termios"] }
+rustrict = { version = "0.7", default-features = false, features = ["censor"] }
 schemars = { version = "1", features = ["url2"] }
 secrecy = { version = "0.10", features = ["serde"] }
 rusty_paserk = { version = "0.5", default-features = false, features = ["v4", "serde"] }
@@ -154,6 +155,7 @@ shellexpand = "3"
 shlex = "2"
 sql-builder = "3"
 sqlx = { version = "0.9", features = ["runtime-tokio", "uuid"] }
+strsim = "0.11"
 strum = { version = "0.27", features = ["strum_macros"] }
 strum_macros = "0.28"
 sysinfo = "0.39"

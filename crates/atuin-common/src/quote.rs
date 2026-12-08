@@ -1,6 +1,7 @@
 //! Quoting of words for the languages that Atuin writes commands in.
 
 use std::borrow::Cow;
+use std::fmt::{self, Display, Write as _};
 
 /// Quote `word` so that Zsh, Bash, and fish all read it as that one word.
 ///
@@ -38,6 +39,71 @@ pub fn sh(word: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Quote `text` as a single-quoted Python string literal.
+///
+/// Backslashes, single quotes and control characters are escaped. For example, `it's` is
+/// `'it\'s'`.
+#[must_use]
+pub fn python(text: &str) -> impl Display {
+    fmt::from_fn(move |f| {
+        f.write_char('\'')?;
+        for c in text.chars() {
+            match c {
+                '\\' | '\'' => write!(f, "\\{c}")?,
+                // Every control character is below U+0100, which `\x` can spell.
+                c if c.is_control() => write!(f, "\\x{:02x}", u32::from(c))?,
+                c => f.write_char(c)?,
+            }
+        }
+        f.write_char('\'')
+    })
+}
+
+/// Quote `text` as a double-quoted Nushell string.
+///
+/// Backslashes, double quotes and control characters are escaped. For example, `a"b` is
+/// `"a\"b"`.
+#[must_use]
+pub fn nu(text: &str) -> impl Display {
+    fmt::from_fn(move |f| {
+        f.write_char('"')?;
+        for c in text.chars() {
+            match c {
+                '\\' | '"' => write!(f, "\\{c}")?,
+                c if c.is_control() => write!(f, "\\u{{{:x}}}", u32::from(c))?,
+                c => f.write_char(c)?,
+            }
+        }
+        f.write_char('"')
+    })
+}
+
+/// Quote `word` so that PowerShell reads it as that one word in the place of an argument.
+///
+/// A word of ASCII letters, digits, `_`, `-` and `.` that starts with a letter or `_` is left
+/// bare. Anything else goes in single quotes, inside which PowerShell expands nothing. Each quote
+/// character in the word is doubled, including the curly quotes that PowerShell also reads as
+/// single quotes. For example, `it's` is `'it''s'`.
+#[must_use]
+pub fn powershell(word: &str) -> impl Display {
+    let mut chars = word.chars();
+    let bare = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
+    fmt::from_fn(move |f| {
+        if bare {
+            return f.write_str(word);
+        }
+        f.write_char('\'')?;
+        for c in word.chars() {
+            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+                f.write_char(c)?;
+            }
+            f.write_char(c)?;
+        }
+        f.write_char('\'')
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -64,6 +130,55 @@ mod tests {
     #[case::bang("hi!", "'hi!'")]
     fn sh_words(#[case] word: &str, #[case] expected: &str) {
         assert_eq!(sh(word), expected);
+    }
+
+    #[rstest]
+    #[case::plain("git", "'git'")]
+    #[case::empty("", "''")]
+    #[case::single_quote("it's", r"'it\'s'")]
+    #[case::backslash(r"a\b", r"'a\\b'")]
+    #[case::double_quote(r#"a"b"#, r#"'a"b'"#)]
+    #[case::dollar("$HOME", "'$HOME'")]
+    #[case::newline("a\nb", r"'a\x0ab'")]
+    #[case::c1_control("a\u{85}b", r"'a\x85b'")]
+    #[case::unicode("gît ü", "'gît ü'")]
+    fn python_strings(#[case] text: &str, #[case] expected: &str) {
+        assert_eq!(python(text).to_string(), expected);
+    }
+
+    #[rstest]
+    #[case::plain("git", r#""git""#)]
+    #[case::empty("", r#""""#)]
+    #[case::double_quote(r#"a"b"#, r#""a\"b""#)]
+    #[case::backslash(r"a\b", r#""a\\b""#)]
+    #[case::single_quote("it's", r#""it's""#)]
+    #[case::dollar("$HOME", r#""$HOME""#)]
+    #[case::parentheses("(x)", r#""(x)""#)]
+    #[case::newline("a\nb", r#""a\u{a}b""#)]
+    #[case::delete("a\u{7f}b", r#""a\u{7f}b""#)]
+    #[case::unicode("gît ü", r#""gît ü""#)]
+    fn nu_strings(#[case] text: &str, #[case] expected: &str) {
+        assert_eq!(nu(text).to_string(), expected);
+    }
+
+    #[rstest]
+    #[case::bare("git", "git")]
+    #[case::bare_dash_dot("git-lfs.exe", "git-lfs.exe")]
+    #[case::bare_underscore("_x1", "_x1")]
+    #[case::empty("", "''")]
+    #[case::single_quote("it's", "'it''s'")]
+    #[case::curly_quotes("‘it’s‚‛", "'‘‘it’’s‚‚‛‛'")]
+    #[case::double_quote(r#"a"b"#, r#"'a"b'"#)]
+    #[case::dollar("$HOME", "'$HOME'")]
+    #[case::leading_digit("1kb", "'1kb'")]
+    #[case::leading_dash("-x", "'-x'")]
+    #[case::leading_dot("./x", "'./x'")]
+    #[case::space("a b", "'a b'")]
+    #[case::semicolon("a;b", "'a;b'")]
+    #[case::backtick("a`b", "'a`b'")]
+    #[case::unicode("gît", "'gît'")]
+    fn powershell_words(#[case] word: &str, #[case] expected: &str) {
+        assert_eq!(powershell(word).to_string(), expected);
     }
 
     proptest! {

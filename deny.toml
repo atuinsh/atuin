@@ -61,6 +61,9 @@ exceptions = [
     # 0BSD is a permissive, public-domain-equivalent license; it reaches us only
     # through varint-rs (a transitive dependency of fjall's lsm-tree).
     { crate = "varint-rs", allow = ["0BSD"] },
+    # Unicode-DFS-2016 is the permissive license of the Unicode data files. It
+    # reaches us only through finl_unicode, which rustrict depends on.
+    { crate = "finl_unicode", allow = ["Unicode-DFS-2016"] },
 ]
 
 [bans]

@@ -167,6 +167,19 @@ pub enum Cmd {
     Wrapped {
         #[arg(help = fl!("arg-wrapped-year"))]
         year: Option<i32>,
+
+        /// Play the film on a synthetic user's facts (debug builds only)
+        #[arg(long, hide = true)]
+        demo: Option<wrapped::DemoProfile>,
+
+        /// Print how the terminal age came about instead of playing the film (debug builds only)
+        #[arg(long, hide = true, conflicts_with = "explain_quotes")]
+        explain_age: bool,
+
+        /// Print the candidates for the manners quotes instead of playing the film (debug builds
+        /// only)
+        #[arg(long, hide = true, conflicts_with_all = ["demo", "explain_age"])]
+        explain_quotes: bool,
     },
 
     #[command(about = fl!("cmd-trick-or-treat"), hide = true)]
@@ -403,7 +416,20 @@ impl Cmd {
                 Ok(())
             }
 
-            Self::Wrapped { year } => wrapped::run(year, &db, &settings, sqlite_store, theme).await,
+            Self::Wrapped {
+                year,
+                demo,
+                explain_age,
+                explain_quotes,
+            } => {
+                if explain_quotes {
+                    wrapped::explain_quotes(year, &settings).await
+                } else if explain_age {
+                    wrapped::explain_age(year, demo, &db, Arc::new(settings)).await
+                } else {
+                    wrapped::run(year, demo, &db, Arc::new(settings)).await
+                }
+            }
 
             Self::TrickOrTreat(cmd) => cmd.run(&db, &settings).await,
 
@@ -518,6 +544,8 @@ impl Cmd {
 
             Self::Internal(cmd) => cmd.log_config(),
 
+            Self::Wrapped { .. } => Some(wrapped::log_config()),
+
             _ => Some(LogConfig::stderr_only()),
         }
     }
@@ -580,6 +608,28 @@ mod tests {
         let err = Cli::try_parse_from(std::iter::once("atuin").chain(args.iter().copied()))
             .expect_err("the flags conflict");
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    /// The debug flags of `atuin wrapped` that print instead of playing the film exclude each
+    /// other, and only `--explain-age` combines with `--demo`.
+    #[rstest]
+    #[case::explain_age(&["wrapped", "--explain-age"], None)]
+    #[case::explain_quotes(&["wrapped", "--explain-quotes"], None)]
+    #[case::age_with_demo(&["wrapped", "--explain-age", "--demo", "typical"], None)]
+    #[case::both_explanations(
+        &["wrapped", "--explain-age", "--explain-quotes"],
+        Some(clap::error::ErrorKind::ArgumentConflict)
+    )]
+    #[case::quotes_with_demo(
+        &["wrapped", "--explain-quotes", "--demo", "typical"],
+        Some(clap::error::ErrorKind::ArgumentConflict)
+    )]
+    fn wrapped_explain_flags(
+        #[case] args: &[&str],
+        #[case] expected: Option<clap::error::ErrorKind>,
+    ) {
+        let parsed = Cli::try_parse_from(std::iter::once("atuin").chain(args.iter().copied()));
+        assert_eq!(parsed.err().map(|err| err.kind()), expected);
     }
 
     /// `atuin resume`, `atuin threads resume` and (as it was) `atuin ai resume` take the same.

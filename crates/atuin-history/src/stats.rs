@@ -72,23 +72,22 @@ pub fn interesting_command<'a>(settings: &Settings, mut command: &'a str) -> &'a
         command = remainder;
     }
 
-    // Sort the common_subcommands by length so that we match the longest subcommand first
-    let mut common_subcommands = settings.stats.common_subcommands.clone();
-    common_subcommands.sort_by_key(|b| std::cmp::Reverse(b.len()));
-
-    // Check for a common subcommand
-    for p in &common_subcommands {
-        if command.starts_with(p) {
-            // if the subcommand is the same length as the command, then we just use the subcommand
-            if p.len() == command.len() {
-                return command;
-            }
-            // otherwise we need to use the subcommand + the next word
-            let non_whitespace = first_non_whitespace(&command[p.len()..]).unwrap_or(0);
-            let j =
-                p.len() + non_whitespace + first_whitespace(&command[p.len() + non_whitespace..]);
-            return &command[..j];
+    // Match the longest common subcommand
+    let subcommand = settings
+        .stats
+        .common_subcommands
+        .iter()
+        .filter(|p| command.starts_with(p.as_str()))
+        .max_by_key(|p| p.len());
+    if let Some(p) = subcommand {
+        // if the subcommand is the same length as the command, then we just use the subcommand
+        if p.len() == command.len() {
+            return command;
         }
+        // otherwise we need to use the subcommand + the next word
+        let non_whitespace = first_non_whitespace(&command[p.len()..]).unwrap_or(0);
+        let j = p.len() + non_whitespace + first_whitespace(&command[p.len() + non_whitespace..]);
+        return &command[..j];
     }
     // Return the first word if there is no subcommand
     &command[..first_whitespace(command)]
@@ -273,16 +272,22 @@ pub fn pretty_print(stats: Stats, ngram_size: usize, theme: &Theme) {
     println!("Unique commands:  {}", stats.unique_commands);
 }
 
+/// The statistics of `history`, with the `count` sequences of `ngram_size` piped commands that
+/// ran the most, or `None` if that list would be empty.
+///
+/// Sequences that ran equally often rank by their commands' names.
 #[must_use]
-pub fn compute(
+pub fn compute<'a>(
     settings: &Settings,
-    history: &[History],
+    history: impl IntoIterator<Item = &'a History>,
     count: usize,
     ngram_size: usize,
 ) -> Option<Stats> {
-    let mut commands = HashSet::<&str>::with_capacity(history.len());
+    let history = history.into_iter();
+    let capacity = history.size_hint().0;
+    let mut commands = HashSet::<&str>::with_capacity(capacity);
     let mut total_unignored = 0;
-    let mut prefixes = HashMap::<Vec<&str>, usize>::with_capacity(history.len());
+    let mut prefixes = HashMap::<Vec<&str>, usize>::with_capacity(capacity);
 
     for i in history {
         if is_ignored(settings, &i.command) {
@@ -313,7 +318,9 @@ pub fn compute(
     let unique = commands.len();
     let mut top = prefixes.into_iter().collect::<Vec<_>>();
 
-    top.sort_unstable_by_key(|x| std::cmp::Reverse(x.1));
+    top.sort_unstable_by(|(a_words, a_count), (b_words, b_count)| {
+        b_count.cmp(a_count).then_with(|| a_words.cmp(b_words))
+    });
     top.truncate(count);
 
     if top.is_empty() {
@@ -386,6 +393,23 @@ mod tests {
         // non-empty history can still leave nothing to report, so callers have
         // to handle None rather than assuming history.is_empty() covers it
         assert!(compute(&settings, &history, 10, 1).is_none());
+    }
+
+    /// Commands with equal counts rank by name, so that every run lists them in the same order.
+    #[rstest]
+    fn ties_rank_by_name() {
+        let settings = Settings::utc();
+        let commands = ["make", "ls", "git", "cargo", "ls", "vim", "pwd", "cd", "rg", "fd"];
+        let history: Vec<History> = commands
+            .iter()
+            .map(|command| History::import().timestamp(Timestamp::now()).command(*command).build())
+            .map(History::from)
+            .collect();
+
+        let stats = compute(&settings, &history, 6, 1).expect("the history has commands");
+        let top: Vec<(&str, usize)> =
+            stats.top.iter().map(|(words, count)| (words[0].as_str(), *count)).collect();
+        assert_eq!(top, [("ls", 2), ("cargo", 1), ("cd", 1), ("fd", 1), ("git", 1), ("make", 1)]);
     }
 
     #[fixture]

@@ -58,7 +58,13 @@ default = [
 client = ["atuin-client"]
 sync = ["atuin-client/sync"]
 daemon = ["dep:async-stream", "atuin-client/daemon", "atuin-daemon"]
-ai = ["atuin-ai", "atuin-client/ai", "atuin-common/ai", "atuin-daemon?/ai"]
+ai = [
+    "atuin-ai",
+    "atuin-client/ai",
+    "atuin-common/ai",
+    "atuin-daemon?/ai",
+    "dep:rustrict",
+]
 pty-proxy = ["dep:atuin-pty-proxy"]
 # Compiled in, but nothing reaches Atuin Hub until the user's own atuin.lua sets
 # `upload.threads`, which `atuin setup --hub` writes.
@@ -117,6 +123,7 @@ ansi-to-tui = { workspace = true }
 async-stream = { workspace = true, optional = true }
 async-trait = { workspace = true }
 axoupdater = { workspace = true, optional = true }
+base64 = { workspace = true }
 clap = { workspace = true }
 clap-couture = { workspace = true }
 clap_complete = { workspace = true }
@@ -133,6 +140,7 @@ frizbee = { workspace = true }
 fs-err = { workspace = true }
 futures-util = { workspace = true }
 i18n-embed = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
 indicatif = { workspace = true }
 itertools = { workspace = true }
 jiff = { workspace = true }
@@ -141,19 +149,24 @@ norm = { workspace = true }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
+parking_lot = { workspace = true }
 rand = { workspace = true }
 ratatui = { workspace = true }
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 regex = { workspace = true }
 rpassword = { workspace = true }
 runtime-format = { workspace = true }
 rust-embed = { workspace = true }
 rustix = { workspace = true }
+rustrict = { workspace = true, optional = true }
 secrecy = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 shlex = { workspace = true }
+strsim = { workspace = true }
 sysinfo = { workspace = true }
+tachyonfx = { version = "0.25", default-features = false, features = ["std", "std-duration"] }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tiny-bip39 = { workspace = true }
@@ -164,6 +177,8 @@ tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true }
+unicode-normalization = { workspace = true }
+unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
@@ -185,9 +200,6 @@ windows-sys = { workspace = true }
 atuin-common = { workspace = true, features = ["test-utils"] }
 # An in-process sync server for the AI session e2e tests (tests/e2e_ai_sessions.rs).
 atuin-server = { workspace = true }
-# The PTY e2e tests decode what programs copy with OSC 52.
-base64 = { workspace = true }
-parking_lot = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }
 # opencode keeps its sessions in SQLite: the e2e tests write one as it does.

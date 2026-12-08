@@ -1,6 +1,7 @@
 //! Extension trait for padding a string to a budget with an alignment.
 
 use std::borrow::Cow;
+use std::fmt::{self, Write as _};
 
 use super::Measure;
 
@@ -25,21 +26,23 @@ pub trait AlignExt: AsRef<str> {
         if pad == 0 {
             return Cow::Borrowed(s);
         }
-        // Split the padding across the two sides per `align`.
-        let (left, right) = match align {
-            Alignment::Start => (0, pad),
-            Alignment::End => (pad, 0),
-            Alignment::Center => (pad / 2, pad - pad / 2),
+        Cow::Owned(align.pad(s, s.len(), pad))
+    }
+}
+
+impl Alignment {
+    /// A new string of `text` with `pad` spaces split across its two sides per this alignment.
+    ///
+    /// `len` is the byte length of `text`, which sizes the string.
+    pub(super) fn pad(self, text: impl fmt::Display, len: usize, pad: usize) -> String {
+        let (before, after) = match self {
+            Self::Start => (0, pad),
+            Self::End => (pad, 0),
+            Self::Center => (pad / 2, pad - pad / 2),
         };
-        let mut out = String::with_capacity(s.len() + pad);
-        for _ in 0..left {
-            out.push(' ');
-        }
-        out.push_str(s);
-        for _ in 0..right {
-            out.push(' ');
-        }
-        Cow::Owned(out)
+        let mut out = String::with_capacity(len + pad);
+        let _ = write!(out, "{:before$}{text}{:after$}", "", "");
+        out
     }
 }
 

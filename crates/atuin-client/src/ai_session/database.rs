@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,10 +22,11 @@ use sqlx::migrate::MigrateError;
 use tracing::warn;
 use uuid::Uuid;
 
+use super::model::MaybeToolBlock;
 use super::{
     AtuinSessionId, ContentBlocks, HarnessKind, HarnessSession, MatchedSession, Message,
     MessageRole, NativeSessionId, PreviewParts, SearchTerms, Session, SessionFilter, SessionMatch,
-    SourceId,
+    SourceId, ToolTraffic, UserPrompt,
 };
 
 mod heads;
@@ -122,6 +123,18 @@ macro_rules! message_columns {
 macro_rules! subagent_like {
     () => {
         "(c.parent_session_id IS NOT NULL AND (c.parent_kind IS 0 OR c.parent_kind IS NULL))"
+    };
+}
+
+/// A window expression that ranks each message among the copies of its line, which a fork or a
+/// copy repeats under its own session with the same source id, timestamp and role. The copy in the
+/// earliest-started session (then the lowest session id) ranks first, so selecting rank 1 counts
+/// each line once. Needs `m` (messages) and `c` (the message's session).
+macro_rules! original_rank {
+    () => {
+        "ROW_NUMBER() OVER (PARTITION BY COALESCE(c.root_harness, c.harness), \
+         COALESCE(c.root_session_id, c.session_id), m.source_id, m.timestamp, m.role ORDER BY \
+         c.started_at, c.id)"
     };
 }
 
@@ -305,6 +318,14 @@ struct SessionRow {
     group_updated_at: Option<i64>,
 }
 
+/// A prompt of the person, with whether the prompt is initial.
+#[derive(sqlx::FromRow)]
+struct PromptRow {
+    #[sqlx(flatten)]
+    message: MessageRow,
+    initial: i64,
+}
+
 #[derive(sqlx::FromRow)]
 struct MessageRow {
     id: Vec<u8>,
@@ -333,6 +354,55 @@ struct MessageRow {
     title_change: Option<String>,
     host_id: Option<String>,
     provider: Option<String>,
+}
+
+/// Decompresses message content, and reuses the decoder and the output buffer between messages.
+struct Inflater {
+    decoder: zstd::stream::raw::Decoder<'static>,
+    out: Vec<u8>,
+}
+
+impl Inflater {
+    fn new() -> Self {
+        Self {
+            decoder: zstd::stream::raw::Decoder::new().expect("zstd allocates a decoder"),
+            out: Vec::new(),
+        }
+    }
+
+    fn inflate(&mut self, bytes: &[u8]) -> Result<&str, DbError> {
+        use zstd::stream::raw::{InBuffer, Operation as _, OutBuffer};
+
+        self.decoder.reinit().map_err(DbError::Decompress)?;
+        self.out.clear();
+        let mut input = InBuffer::around(bytes);
+        loop {
+            if self.out.len() == self.out.capacity() {
+                self.out.reserve(bytes.len().saturating_mul(8).max(256));
+            }
+            let (at, capacity) = (self.out.len(), self.out.capacity());
+            let mut output = OutBuffer::around_pos(&mut self.out, at);
+            let hint = self.decoder.run(&mut input, &mut output).map_err(DbError::Decompress)?;
+            let full = output.pos() == capacity;
+            if hint == 0 {
+                break;
+            }
+            if input.pos == bytes.len() && !full {
+                return Err(DbError::Decompress(std::io::ErrorKind::UnexpectedEof.into()));
+            }
+        }
+        std::str::from_utf8(&self.out).map_err(|_| DbError::InvalidContentEncoding)
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ToolTrafficRow {
+    harness: i64,
+    session_id: String,
+    timestamp: i64,
+    cwd: Option<String>,
+    content: String,
+    content_z: Option<Vec<u8>>,
 }
 
 /// Input, output, cache read, cache write, reasoning: the `usage_*` columns in order.
@@ -1142,6 +1212,155 @@ impl AiSessionDatabase {
         }
     }
 
+    /// The person's prompts sent in `since..until` to sessions that aren't subagents, oldest
+    /// first, with the text blocks of each prompt joined by newlines.
+    ///
+    /// A prompt that a fork or a copy repeats from its original is returned once.
+    pub fn user_prompts(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+    ) -> impl Stream<Item = Result<UserPrompt, DbError>> + Send + 'static + use<> {
+        let pool = self.db.pool().clone();
+
+        async_stream::try_stream! {
+            let role = serde_json::to_string(&Role::User)?;
+            let assistant = serde_json::to_string(&Role::Assistant)?;
+            let mut rows = db::query_as::<_, PromptRow>(concat!(
+                "WITH ranked AS (SELECT m.seq AS seq, ",
+                original_rank!(),
+                " AS rank FROM messages m JOIN sessions c ON c.id = m.session WHERE NOT ",
+                subagent_like!(),
+                " AND m.role IS (SELECT id FROM interned WHERE value = ?) AND (m.blocks & ?) != 0 \
+                 AND m.timestamp >= ? AND m.timestamp < ?) SELECT ",
+                message_columns!(),
+                ", NOT EXISTS (SELECT 1 FROM messages a WHERE a.session = m.session AND a.role = \
+                 (SELECT id FROM interned WHERE value = ?) AND (a.timestamp < m.timestamp OR \
+                 (a.timestamp = m.timestamp AND a.id < m.id))) AS initial FROM messages m JOIN \
+                 ranked r ON r.seq = m.seq WHERE r.rank = 1 ORDER BY m.timestamp, m.id"
+            ))
+            .bind(role)
+            .bind(ContentBlocks::TEXT)
+            .bind(since.as_millisecond())
+            .bind(until.as_millisecond())
+            .bind(assistant)
+            .fetch(&pool);
+
+            while let Some(row) = rows.try_next().await? {
+                let message = Self::message_from_row(row.message)?;
+                let text = message.text().into_owned();
+                yield UserPrompt { timestamp: message.timestamp, text, initial: row.initial != 0 };
+            }
+        }
+    }
+
+    /// The tool calls, and the tool results that report an error, in `since..until`, grouped by
+    /// session and oldest first within each session.
+    ///
+    /// A harness with an entry in `cutoffs` contributes only the messages from before its cutoff,
+    /// or from before `until` if that is earlier.
+    /// A call that a fork or a copy repeats from its original is returned once. Successful
+    /// results aren't read, and the errors don't carry their output.
+    pub fn tool_traffic(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+        cutoffs: &HashMap<HarnessKind, Timestamp>,
+    ) -> impl Stream<Item = Result<ToolTraffic, DbError>> + Send + 'static + use<> {
+        let pool = self.db.pool().clone();
+        let cutoffs: Vec<[i64; 2]> = cutoffs
+            .iter()
+            .map(|(harness, cutoff)| [*harness as i64, cutoff.as_millisecond()])
+            .collect();
+        let cases = " WHEN ? THEN ?".repeat(cutoffs.len());
+        let ranked = original_rank!();
+        let sql = format!(
+            "WITH ranked AS (SELECT m.seq AS seq, {ranked} AS rank FROM messages m JOIN sessions \
+             c ON c.id = m.session WHERE (m.blocks & ?) != 0 AND m.timestamp >= ? AND m.timestamp \
+             < CASE c.harness WHEN -1 THEN 0{cases} ELSE ? END AND m.timestamp < ?) SELECT \
+             c.harness, c.session_id, m.timestamp, i.value AS cwd, m.content, m.content_z FROM \
+             ranked r JOIN messages m ON m.seq = r.seq JOIN sessions c ON c.id = m.session LEFT \
+             JOIN interned i ON i.id = m.cwd WHERE r.rank = 1 ORDER BY c.id, m.timestamp, m.id"
+        );
+
+        async_stream::try_stream! {
+            let mut inflater = Inflater::new();
+            let mut query = db::query_as::<_, ToolTrafficRow>(sqlx::AssertSqlSafe(sql))
+                .bind(ContentBlocks::TOOL_USE | ContentBlocks::TOOL_ERROR)
+                .bind(since.as_millisecond());
+            for [harness, cutoff] in cutoffs {
+                query = query.bind(harness).bind(cutoff);
+            }
+            let mut rows =
+                query.bind(until.as_millisecond()).bind(until.as_millisecond()).fetch(&pool);
+
+            while let Some(row) = rows.try_next().await? {
+                let blocks: Vec<MaybeToolBlock> = match &row.content_z {
+                    Some(bytes) => serde_json::from_str(inflater.inflate(bytes)?)?,
+                    None => serde_json::from_str(&row.content)?,
+                };
+                yield ToolTraffic {
+                    session: HarnessSession {
+                        harness: Self::harness_from_repr(row.harness)?,
+                        session: NativeSessionId::from(row.session_id),
+                    },
+                    timestamp: Self::time_from_millis(row.timestamp),
+                    cwd: row.cwd,
+                    blocks: blocks.into_iter().filter_map(|block| block.0).collect(),
+                };
+            }
+        }
+    }
+
+    /// The time spent in sessions that aren't subagents in `since..until`: the sum of the gaps
+    /// between consecutive messages of a session, each gap capped at `gap_cap`.
+    ///
+    /// A gap that ends at a message that a fork or a copy repeats from its original is counted
+    /// once.
+    pub async fn active_time(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+        gap_cap: std::time::Duration,
+    ) -> Result<std::time::Duration, DbError> {
+        let cap = i64::try_from(gap_cap.as_millis()).unwrap_or(i64::MAX);
+        let (millis,): (i64,) = db::query_as(concat!(
+            "SELECT COALESCE(SUM(MIN(gap, ?)), 0) FROM (SELECT m.timestamp - LAG(m.timestamp) \
+             OVER (PARTITION BY m.session ORDER BY m.timestamp, m.id) AS gap, ",
+            original_rank!(),
+            " AS rank FROM messages m JOIN sessions c ON c.id = m.session WHERE NOT ",
+            subagent_like!(),
+            " AND m.blocks != 0 AND m.timestamp >= ? AND m.timestamp < ?) WHERE gap IS NOT NULL \
+             AND rank = 1"
+        ))
+        .bind(cap)
+        .bind(since.as_millisecond())
+        .bind(until.as_millisecond())
+        .fetch_one(self.db.pool())
+        .await?;
+        Ok(std::time::Duration::from_millis(u64::try_from(millis).unwrap_or(0)))
+    }
+
+    /// The messages in sessions that started in `since..until`, as [`Session::message_count`]
+    /// counts them, counting a message that a fork or a copy repeats from its original once.
+    pub async fn started_message_count(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+    ) -> Result<u64, DbError> {
+        let (count,): (i64,) = db::query_as(concat!(
+            "SELECT COUNT(*) FROM (SELECT ",
+            original_rank!(),
+            " AS rank FROM messages m JOIN sessions c ON c.id = m.session WHERE m.blocks != 0 AND \
+             c.started_at >= ? AND c.started_at < ?) WHERE rank = 1"
+        ))
+        .bind(since.as_millisecond())
+        .bind(until.as_millisecond())
+        .fetch_one(self.db.pool())
+        .await?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
     /// Sessions matching `terms` and passing `filter`, most relevant first, at most `limit` (0 is
     /// unbounded).
     ///
@@ -1634,16 +1853,18 @@ impl AiSessionDatabase {
     }
 
     fn read_content(content: String, content_z: Option<Vec<u8>>) -> Result<Vec<Content>, DbError> {
-        let json = match content_z {
+        Ok(serde_json::from_str(&Self::read_json(content, content_z)?)?)
+    }
+
+    fn read_json(content: String, content_z: Option<Vec<u8>>) -> Result<String, DbError> {
+        match content_z {
             Some(bytes) => {
                 let decompressed =
                     zstd::stream::decode_all(bytes.as_slice()).map_err(DbError::Decompress)?;
-                String::from_utf8(decompressed).map_err(|_| DbError::InvalidContentEncoding)?
+                String::from_utf8(decompressed).map_err(|_| DbError::InvalidContentEncoding)
             }
-            None => content,
-        };
-
-        Ok(serde_json::from_str(&json)?)
+            None => Ok(content),
+        }
     }
 
     fn message_from_row(row: MessageRow) -> Result<Message, DbError> {
@@ -5598,5 +5819,201 @@ mod tests {
         let session = db.get_session(&s).await.unwrap().unwrap();
         assert_eq!(session.usage.input, Some(3 << 40));
         assert_eq!(db.list_sessions(&SessionFilter::default()).await.unwrap().len(), 1);
+    }
+
+    /// The person's prompts, talking time and message count of [`copies`], with each line that a
+    /// copy repeats counted once.
+    async fn copies_db() -> AiSessionDatabase {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        for m in copies() {
+            db.append(&m).await.unwrap();
+        }
+        db
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn user_prompts_count_copied_lines_once() {
+        let db = copies_db().await;
+        assert_eq!(prompts(&db, 0, 100_000).await, [
+            (0, "words".to_owned()),
+            (2, "words".to_owned()),
+            (100, "words".to_owned()),
+        ]);
+    }
+
+    /// A prompt is initial if no assistant message comes before it in its session. The first new
+    /// prompt of a resumed or forked session follows the assistant messages that it copied.
+    #[rstest]
+    #[tokio::test]
+    async fn user_prompts_know_whether_they_are_initial() {
+        let db = copies_db().await;
+        let found: Vec<_> = db.user_prompts(at(0), at(100_000)).try_collect().await.unwrap();
+        let initial: Vec<_> = found.iter().map(|p| (p.timestamp.as_second(), p.initial)).collect();
+        assert_eq!(initial, [(0, true), (2, false), (100, false)]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn active_time_counts_copied_lines_once() {
+        let db = copies_db().await;
+        let active =
+            db.active_time(at(0), at(100_000), std::time::Duration::from_secs(600)).await.unwrap();
+        assert_eq!(active, std::time::Duration::from_secs(306));
+    }
+
+    #[rstest]
+    #[case::all(0, 100_000, 11)]
+    #[case::none(1_000, 100_000, 0)]
+    #[tokio::test]
+    async fn started_messages_count_copied_lines_once(
+        #[case] since: i64,
+        #[case] until: i64,
+        #[case] want: u64,
+    ) {
+        let db = copies_db().await;
+        assert_eq!(db.started_message_count(at(since), at(until)).await.unwrap(), want);
+    }
+
+    /// A row without content, such as a row that holds only usage, isn't a message.
+    #[rstest]
+    #[tokio::test]
+    async fn started_messages_skip_rows_without_content() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let prompt = claude_row("solo", None, "u1", 0, None, 0);
+        let mut usage = claude_row("solo", None, "a1", 1, Some("msg_A"), 10);
+        usage.content = Vec::new();
+        for message in [prompt, usage] {
+            db.append(&message).await.unwrap();
+        }
+        assert_eq!(db.started_message_count(at(0), at(100)).await.unwrap(), 1);
+    }
+
+    // --- Wrapped queries ------------------------------------------------------------------------
+
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(seconds)
+    }
+
+    async fn prompts(db: &AiSessionDatabase, since: i64, until: i64) -> Vec<(i64, String)> {
+        let found: Vec<_> = db.user_prompts(at(since), at(until)).try_collect().await.unwrap();
+        found.into_iter().map(|p| (p.timestamp.as_second(), p.text)).collect()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn user_prompts_excludes_subagents_and_tool_output() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let root = handle(HarnessKind::ClaudeCode, "root");
+        let mut spoken = message_in(&root, 1, "first");
+        spoken.content.push(Content::Text("second".to_owned()));
+        let mut assistant = message_in(&root, 2, "a reply");
+        assistant.role = Role::Assistant;
+        let mut tool_output = message_in(&root, 3, "ignored");
+        tool_output.content = vec![Content::ToolResult(ToolResult {
+            call: ToolCallId::from("c".to_owned()),
+            output: serde_json::json!("out"),
+            error: false,
+        })];
+        let tool_input = {
+            let mut m = message_in(&root, 4, "ignored");
+            m.content = vec![Content::Reasoning("hmm".to_owned())];
+            m
+        };
+        let subagent = tree_row("agent-1", Some("root"), 5, "from a subagent");
+        let fork = tree_row("fork", Some("root"), 6, "from a fork");
+        for m in [&spoken, &assistant, &tool_output, &tool_input, &subagent, &fork] {
+            db.append(m).await.unwrap();
+        }
+
+        assert_eq!(prompts(&db, 0, 100).await, [
+            (1, "first\nsecond".to_owned()),
+            (6, "from a fork".to_owned())
+        ]);
+    }
+
+    #[rstest]
+    #[case::all(0, 100, &[1, 5, 9])]
+    #[case::inclusive_start(5, 100, &[5, 9])]
+    #[case::exclusive_end(0, 9, &[1, 5])]
+    #[case::none(10, 20, &[])]
+    #[tokio::test]
+    async fn user_prompts_respects_range(
+        #[case] since: i64,
+        #[case] until: i64,
+        #[case] want: &[i64],
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let session = sample_handle();
+        for second in [1, 5, 9] {
+            db.append(&message_in(&session, second, "hi")).await.unwrap();
+        }
+        let got: Vec<_> = prompts(&db, since, until).await.into_iter().map(|p| p.0).collect();
+        assert_eq!(got, want);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn active_time_caps_gaps() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let session = sample_handle();
+        for second in [0, 60, 60 + 1800, 60 + 1800 + 120] {
+            db.append(&message_in(&session, second, "x")).await.unwrap();
+        }
+        let active =
+            db.active_time(at(0), at(100_000), std::time::Duration::from_secs(600)).await.unwrap();
+        assert_eq!(active, std::time::Duration::from_secs(13 * 60));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn active_time_ignores_subagents() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        for m in [
+            tree_row("root", None, 0, "a"),
+            tree_row("root", None, 60, "b"),
+            tree_row("agent-1", Some("root"), 0, "c"),
+            tree_row("agent-1", Some("root"), 300, "d"),
+            tree_row("fork", Some("root"), 1000, "e"),
+            tree_row("fork", Some("root"), 1030, "f"),
+        ] {
+            db.append(&m).await.unwrap();
+        }
+        let active =
+            db.active_time(at(0), at(100_000), std::time::Duration::from_secs(600)).await.unwrap();
+        assert_eq!(active, std::time::Duration::from_secs(90));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn active_time_of_a_single_message_is_zero() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        db.append(&message_in(&sample_handle(), 5, "x")).await.unwrap();
+        let active =
+            db.active_time(at(0), at(100), std::time::Duration::from_secs(600)).await.unwrap();
+        assert_eq!(active, std::time::Duration::ZERO);
+    }
+
+    /// Messages outside the range don't take part in a gap, so a session that crosses a boundary
+    /// only counts the gaps between its messages inside the range.
+    #[rstest]
+    #[case::start(100, 10_000, 120)]
+    #[case::end(0, 70, 60)]
+    #[tokio::test]
+    async fn active_time_counts_only_gaps_in_range(
+        #[case] since: i64,
+        #[case] until: i64,
+        #[case] want: u64,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let session = sample_handle();
+        for second in [0, 60, 120, 180, 240] {
+            db.append(&message_in(&session, second, "x")).await.unwrap();
+        }
+        let active = db
+            .active_time(at(since), at(until), std::time::Duration::from_secs(600))
+            .await
+            .unwrap();
+        assert_eq!(active, std::time::Duration::from_secs(want));
     }
 }

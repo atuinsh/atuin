@@ -26,8 +26,8 @@ use super::history::History;
 use super::ordering;
 use super::settings::{Dialect, FilterMode, SearchMode, Settings};
 use crate::history::{
-    AuthorKind, AuthorPattern, CommandRuns, HistoryId, HistoryStats, KNOWN_AGENTS, ShellSession,
-    all_user_author_filter,
+    AuthorKind, AuthorPattern, CommandRuns, FirstAgentCommand, HistoryId, HistoryImported,
+    HistoryStats, KNOWN_AGENTS, ShellSession, all_agent_author_filter, all_user_author_filter,
 };
 
 #[derive(Clone)]
@@ -697,6 +697,28 @@ impl Sqlite {
         Ok(res)
     }
 
+    /// Whether a live row from `from` to `to`, inclusive, fails [`History::has_import_defaults`].
+    ///
+    /// The query stops at the first such row, so it's quick if one comes early in the range.
+    #[instrument(level = "trace", skip_all, fields(from = ?from, to = ?to), err)]
+    pub async fn has_row_without_import_defaults(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<bool> {
+        db::query_scalar(
+            "select exists (select 1 from history where timestamp >= ?1 and timestamp <= ?2 and \
+             deleted_at is null and (exit != ?3 or duration != ?4 or cwd != ?5))",
+        )
+        .bind(i64::conv(from.as_nanosecond()))
+        .bind(i64::conv(to.as_nanosecond()))
+        .bind(HistoryImported::DEFAULT_EXIT)
+        .bind(HistoryImported::DEFAULT_DURATION)
+        .bind(HistoryImported::UNKNOWN_CWD)
+        .fetch_one(self.sqlite.pool())
+        .await
+    }
+
     #[instrument(level = "trace", skip_all, err)]
     pub async fn last(&self) -> Result<Option<History>> {
         let res = db::query_as::<_, History>(sqlx::AssertSqlSafe(format!(
@@ -1037,6 +1059,27 @@ impl Sqlite {
         db::query_as::<_, History>(sqlx::AssertSqlSafe(query))
             .bind(command)
             .fetch(self.sqlite.pool())
+    }
+
+    /// The time of the first live command that each agent ran, over all of history.
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn first_agent_commands(&self) -> Result<Vec<FirstAgentCommand>> {
+        let mut sql = SqlBuilder::select_from("history");
+        sql.fields(&["author", "min(timestamp)"])
+            .and_where_is_null("deleted_at")
+            .group_by("author");
+        apply_author_filter(&mut sql, all_agent_author_filter());
+        let sql = sql.sql().expect("bug in first agent commands query. please report");
+
+        let rows: Vec<(String, i64)> =
+            db::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(self.sqlite.pool()).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(author, first)| FirstAgentCommand {
+                author,
+                at: Timestamp::from_unix_nanos_i64(first),
+            })
+            .collect())
     }
 
     /// Every command in history run by one of `authors`, with how often and when it ran.
@@ -3191,5 +3234,105 @@ mod test {
         let err = new_history_item(&db, "pwd").await.expect_err("read-only history took a write");
         let code = err.as_database_error().and_then(|e| e.code()).expect("a database error");
         assert_eq!(code.parse::<u32>().unwrap() & 0xff, SQLITE_READONLY, "{err}");
+    }
+
+    /// The start of the range in [`rows_without_import_defaults_count_in_the_range`], which ends
+    /// 100 seconds later.
+    fn range_start() -> Timestamp {
+        "2026-01-01T00:00:00Z".parse().unwrap()
+    }
+
+    /// A row `secs` seconds after [`range_start`] with the given exit code, duration and directory.
+    fn row_at(secs: i64, exit: i64, duration: i64, cwd: &str) -> History {
+        History::import()
+            .timestamp(range_start() + jiff::SignedDuration::from_secs(secs))
+            .command("ls")
+            .cwd(cwd)
+            .exit(exit)
+            .duration(duration)
+            .build()
+            .into()
+    }
+
+    fn imported_at(secs: i64) -> History {
+        row_at(secs, -1, -1, "unknown")
+    }
+
+    fn captured_at(secs: i64) -> History {
+        row_at(secs, 0, 1_000, "/home/ellie")
+    }
+
+    fn deleted(mut row: History) -> History {
+        row.deleted_at = Some(range_start());
+        row
+    }
+
+    /// Only a live row in the range, inclusive, that lacks an import default counts.
+    #[rstest]
+    #[case::no_rows(vec![], false)]
+    #[case::imported_rows(vec![imported_at(10), imported_at(20)], false)]
+    #[case::a_captured_row(vec![imported_at(10), captured_at(20)], true)]
+    #[case::a_recorded_duration(vec![row_at(10, -1, 5_000_000_000, "unknown")], true)]
+    #[case::a_deleted_row(vec![deleted(captured_at(10))], false)]
+    #[case::at_the_start(vec![captured_at(0)], true)]
+    #[case::at_the_end(vec![captured_at(100)], true)]
+    #[case::before_the_range(vec![captured_at(-1)], false)]
+    #[case::after_the_range(vec![captured_at(101)], false)]
+    #[tokio::test]
+    async fn rows_without_import_defaults_count_in_the_range(
+        #[case] rows: Vec<History>,
+        #[case] expected: bool,
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        db.save_bulk(&rows).await.unwrap();
+
+        let end = range_start() + jiff::SignedDuration::from_secs(100);
+        let found = db.has_row_without_import_defaults(range_start(), end).await.unwrap();
+        assert_eq!(found, expected);
+    }
+
+    /// The first command of each agent is found over all of history, and the commands of the
+    /// user and deleted rows are left out.
+    #[rstest]
+    #[tokio::test]
+    async fn the_first_agent_commands_cover_all_history() {
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+        let at = |seconds: i64| Timestamp::from_second(1_700_000_000 + seconds).unwrap();
+        let mut deleted: History = History::import()
+            .timestamp(at(0))
+            .command("deleted")
+            .author("codex")
+            .author_kind(Some(AuthorKind::Agent))
+            .build()
+            .into();
+        deleted.deleted_at = Some(at(50));
+        let rows = [
+            ("a", "claude-code", Some(AuthorKind::Agent), 20),
+            ("b", "claude-code", Some(AuthorKind::Agent), 10),
+            ("c", "codex", Some(AuthorKind::Agent), 30),
+            ("d", "ellie", Some(AuthorKind::User), 5),
+        ]
+        .map(|(command, author, kind, seconds)| {
+            History::import()
+                .timestamp(at(seconds))
+                .command(command)
+                .author(author)
+                .author_kind(kind)
+                .build()
+                .into()
+        });
+        db.save_bulk(&rows).await.unwrap();
+        db.save(&deleted).await.unwrap();
+
+        let mut found = db.first_agent_commands().await.unwrap();
+        found.sort_by(|a, b| a.author.cmp(&b.author));
+
+        let first = |author: &str, seconds| FirstAgentCommand {
+            author: author.to_owned(),
+            at: at(seconds),
+        };
+        assert_eq!(found, [first("claude-code", 10), first("codex", 30)]);
     }
 }
