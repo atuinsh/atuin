@@ -4,7 +4,9 @@
 //! swinging.
 
 use super::assets::Element;
-use super::{CardParams, Cutout, Depth, Edge, Moment, Side, entrance, keyed, since_rest, sway};
+use super::{
+    CardParams, Cutout, Depth, Edge, Moment, SPILL_PX, Side, entrance, keyed, since_rest, sway,
+};
 use crate::look::motion;
 
 /// The bust's height as a share of the band above her text, and at most this share of the
@@ -22,7 +24,9 @@ const SHADE_RIM: [f32; 2] = [60.0, 862.0];
 const SHADE_W: f32 = 108.0;
 /// Px between the shade's rim and the dome, as a share of the bust's height.
 const LAMP_GAP: f32 = 0.05;
-/// The light's top edge, its middle and its width, in its px.
+/// The light's top edge, its middle and its width, in its px. Its image runs 20 of its px past
+/// the bust's bottom while the lamp hangs still, so through the widest swing its end stays on
+/// her text's clear rect, under the bust.
 const LIGHT_TOP: [f32; 2] = [200.0, 0.0];
 const LIGHT_TOP_W: f32 = 100.0;
 /// The lamp's swing in radians: as it lands, and once it settles; the settling's length and the
@@ -70,7 +74,10 @@ pub(super) fn cutouts(_params: &CardParams, m: &Moment) -> Vec<Cutout> {
     let [width, _] = m.size;
     let band = m.above().y1;
     let inks = &m.inks;
-    let scale = (BUST_SHARE * band / BUST_BOTTOM[1]).min(BUST_WIDTH_SHARE * width / 512.0);
+    let tall = BUST_SHARE * band / BUST_BOTTOM[1];
+    // her text hides the bust's cut bottom edge, as it flinches too
+    let on_text = m.widest_on_text(512.0, SPILL_PX + FLINCH_PX);
+    let scale = tall.min(BUST_WIDTH_SHARE * width / 512.0).min(on_text);
     let rest = since_rest(m, BUST_DELAY);
     let flinch = flinch(rest);
     let bust = Cutout::new(Element::Bust, inks)
@@ -81,7 +88,9 @@ pub(super) fn cutouts(_params: &CardParams, m: &Moment) -> Vec<Cutout> {
     let lamp_scale = SHADE_SHARE * HEAD_W * scale / SHADE_W;
     let rim_y = dome[1] - LAMP_GAP * BUST_BOTTOM[1] * scale;
     let lamp_rest = since_rest(m, LAMP_DELAY);
-    let swing = swing(lamp_rest);
+    // a bust kept smaller than the band allows hangs under a longer cord, which swings through
+    // a smaller angle so its light sweeps no further across the bust
+    let swing = swing(lamp_rest) * (scale / tall).min(1.0);
     let pivot = [SHADE_RIM[0], SHADE_RIM[1] - rim_y / lamp_scale];
     let drop = Edge::Top.offset(m.size, entrance(m, LAMP_DELAY));
     let lamp = Cutout::new(Element::Lamp, inks)

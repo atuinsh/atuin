@@ -7,7 +7,7 @@
 use atuin_wrapped_film::wire::Rgb;
 
 use super::assets::Element;
-use super::{CardParams, Cutout, Depth, Edge, Moment, entrance, since_rest};
+use super::{CardParams, Cutout, Depth, Edge, Moment, SPILL_PX, entrance, since_rest};
 use crate::look::motion;
 use crate::spec::Lin;
 
@@ -17,6 +17,8 @@ const HEAD_BOX: [f32; 4] = [43.0, 33.0, 381.0, 426.0];
 /// the slope of the lips in radians clockwise.
 const JAW_AT: [f32; 2] = [204.0, 274.0];
 const MOUTH: [f32; 2] = [341.0, 290.0];
+/// The jaw's left edge and its lowest point, in its px.
+const JAW_EDGE: [f32; 2] = [5.0, 147.5];
 const LIPS_TURN: f32 = 0.04;
 /// The mouth's inside in the head's image px: its middle and its width, filling the jaw's
 /// notch from the upper lip down.
@@ -55,9 +57,10 @@ pub(super) fn cutouts(_params: &CardParams, m: &Moment) -> Vec<Cutout> {
     let [width, _] = m.size;
     // the top of her text holds still as her lines land, and her prompt is never above it
     let floor = m.text().y0 - FLOOR_SHARE * (m.text().y0 - EDGE_PX);
+    let mouth_x = MOUTH_X_SHARE * width;
+    let floor = floor.min(jaw_floor(m, mouth_x));
     let band = floor - EDGE_PX;
     let scale = HEAD_BAND_SHARE * band / (HEAD_BOX[3] - HEAD_BOX[1]);
-    let mouth_x = MOUTH_X_SHARE * width;
     let head_at = [mouth_x - (MOUTH[0] - HEAD_BOX[0]) * scale, floor];
     let inks = &m.inks;
     let rise = Edge::Top.offset(m.size, entrance(m, 0.0));
@@ -136,6 +139,20 @@ pub(super) fn cutouts(_params: &CardParams, m: &Moment) -> Vec<Cutout> {
         );
     }
     pieces
+}
+
+/// The lowest the head's bottom stands, its mouth at `mouth_x`, for its open jaw to clear her
+/// text, or to tuck under its top inside its clear rect, which then hides the jaw's bottom.
+fn jaw_floor(m: &Moment, mouth_x: f32) -> f32 {
+    let text = m.text();
+    // the head's scale per px of the band, and the open jaw's reach left of the mouth and under
+    // the head, in head px
+    let per_px = HEAD_BAND_SHARE / (HEAD_BOX[3] - HEAD_BOX[1]);
+    let left = MOUTH[0] - JAW_AT[0] - JAW_EDGE[0];
+    let under = JAW_AT[1] + JAW_EDGE[1] + JAW_OPEN - HEAD_BOX[3];
+    let clear = (text.y0 - SPILL_PX + under * per_px * EDGE_PX) / (1.0 + under * per_px);
+    let inside = EDGE_PX + (mouth_x - text.x0 - SPILL_PX) / (left * per_px);
+    clear.max(inside)
 }
 
 /// Pushes done at `rest` seconds from the head's rest, each eased in over `PUSH_S`.

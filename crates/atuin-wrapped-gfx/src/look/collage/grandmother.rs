@@ -5,7 +5,7 @@
 
 use super::assets::Element;
 use super::{
-    CardParams, Cutout, Depth, Edge, Moment, Side, entrance, fit, keyed, since_rest, sway,
+    CardParams, Cutout, Depth, Edge, Moment, SPILL_PX, Side, entrance, fit, keyed, since_rest, sway,
 };
 use crate::look::motion;
 
@@ -46,7 +46,10 @@ pub(super) fn cutouts(_params: &CardParams, m: &Moment) -> Vec<Cutout> {
     let [width, _] = m.size;
     let band = m.above().y1;
     let inks = &m.inks;
-    let scale = (BUST_SHARE * band / BUST_BOTTOM[1]).min(BUST_WIDTH_SHARE * width / 512.0);
+    // her text hides the bust's cut bottom edge
+    let scale = (BUST_SHARE * band / BUST_BOTTOM[1])
+        .min(BUST_WIDTH_SHARE * width / 512.0)
+        .min(m.widest_on_text(512.0, SPILL_PX));
     let bust = Cutout::new(Element::Bust, inks)
         .pinned(BUST_BOTTOM, [width / 2.0, band - 1.0], 0.0, scale)
         .depth(Depth::Middle)

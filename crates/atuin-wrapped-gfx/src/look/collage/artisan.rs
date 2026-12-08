@@ -6,7 +6,7 @@
 
 use super::assets::Element;
 use super::{
-    CardParams, Cutout, Depth, Edge, Moment, Side, entrance, fit, keyed, since_rest, sway,
+    CardParams, Cutout, Depth, Edge, Moment, SPILL_PX, Side, entrance, fit, keyed, since_rest, sway,
 };
 use crate::look::motion;
 
@@ -64,42 +64,65 @@ const HAND_DELAY: f32 = 0.16;
 pub(super) fn cutouts(_params: &CardParams, m: &Moment) -> Vec<Cutout> {
     let [width, _] = m.size;
     let band = m.above().y1;
-    let inks = &m.inks;
     let [sheet_w, sheet_h] = Element::Sheet.asset().size;
-    let sheet_scale = (SHEET_BAND_SHARE * band / sheet_h).min(SHEET_WIDTH_SHARE * width / sheet_w);
+    let middle = [SHEET_AT[0] * width, SHEET_AT[1] * band];
+    let sheet_scale = (SHEET_BAND_SHARE * band / sheet_h)
+        .min(SHEET_WIDTH_SHARE * width / sheet_w)
+        .min(blotter_fit(m, middle[1]));
     // everything on the desk is placed against the sheet at rest; each piece comes in on its own
-    let sheet = Cutout::new(Element::Sheet, inks)
-        .pinned(
-            [sheet_w / 2.0, sheet_h / 2.0],
-            [SHEET_AT[0] * width, SHEET_AT[1] * band],
-            SHEET_TURN,
-            sheet_scale,
-        )
-        .depth(Depth::Back)
-        .tone(0.25, 0.0);
+    let sheet = sheet_at(m, middle, sheet_scale);
     let rest = since_rest(m, HAND_DELAY);
     let drawn = motion::progress(rest, 0.0, DRAW_S);
     let from = sheet.point(LINE_FROM);
     let to = sheet.point(LINE_TO);
     let nib = [motion::lerp(from[0], to[0], drawn), motion::lerp(from[1], to[1], drawn)];
-    let blotter = Cutout::new(Element::Sheet, inks)
-        .pinned(
-            [sheet_w / 2.0, sheet_h / 2.0],
-            sheet.point([sheet_w / 2.0 + BLOTTER_OFFSET[0], sheet_h / 2.0 + BLOTTER_OFFSET[1]]),
-            BLOTTER_TURN,
-            BLOTTER_SHARE * sheet_scale,
-        )
-        .depth(Depth::Back)
-        .inked(inks.deep.mix(inks.ink, 0.3), inks.deep)
-        .halftone(1.0, (0.035 * sheet_scale * sheet_h).clamp(4.0, 7.0))
-        .tone(0.8, 0.3)
-        .moved(Edge::Top.offset(m.size, entrance(m, BLOTTER_DELAY)));
+    let blotter =
+        blotter_under(m, &sheet).moved(Edge::Top.offset(m.size, entrance(m, BLOTTER_DELAY)));
     let mut pieces = vec![blotter, sheet.moved(Edge::Top.offset(m.size, entrance(m, SHEET_DELAY)))];
     pieces.extend(strokes(m, from, to, drawn, sheet_scale * sheet_h));
     pieces.extend(pile(m));
     pieces.push(ink(m));
     pieces.push(hand(m, nib, rest, HAND_SHARE * sheet_scale * sheet_h));
     pieces
+}
+
+/// The sheet of writing paper, its middle at `at`.
+fn sheet_at(m: &Moment, at: [f32; 2], scale: f32) -> Cutout {
+    let [w, h] = Element::Sheet.asset().size;
+    Cutout::new(Element::Sheet, &m.inks)
+        .pinned([w / 2.0, h / 2.0], at, SHEET_TURN, scale)
+        .depth(Depth::Back)
+        .tone(0.25, 0.0)
+}
+
+/// The darker blotter under `sheet`.
+fn blotter_under(m: &Moment, sheet: &Cutout) -> Cutout {
+    let [w, h] = Element::Sheet.asset().size;
+    let inks = &m.inks;
+    Cutout::new(Element::Sheet, inks)
+        .pinned(
+            [w / 2.0, h / 2.0],
+            sheet.point([w / 2.0 + BLOTTER_OFFSET[0], h / 2.0 + BLOTTER_OFFSET[1]]),
+            BLOTTER_TURN,
+            BLOTTER_SHARE * sheet.scale,
+        )
+        .depth(Depth::Back)
+        .inked(inks.deep.mix(inks.ink, 0.3), inks.deep)
+        .halftone(1.0, (0.035 * sheet.scale * h).clamp(4.0, 7.0))
+        .tone(0.8, 0.3)
+}
+
+/// The sheet's largest scale, its middle at `middle_y` and the screen's middle, at which the
+/// blotter under it clears her text, or tucks under its top inside its clear rect, which then
+/// hides the blotter's bottom edge.
+fn blotter_fit(m: &Moment, middle_y: f32) -> f32 {
+    let [w, h] = Element::Sheet.asset().size;
+    let unit = blotter_under(m, &sheet_at(m, [0.0, 0.0], 1.0));
+    let corners = [[0.0, 0.0], [w, 0.0], [0.0, h], [w, h]].map(|pin| unit.point(pin));
+    let below = corners.iter().fold(0.0_f32, |low, corner| low.max(corner[1]));
+    let across = corners.iter().fold(0.0_f32, |far, corner| far.max(corner[0].abs()));
+    let clear = (m.above().y1 - middle_y - SPILL_PX) / below;
+    clear.max(m.widest_on_text(2.0 * across, SPILL_PX))
 }
 
 /// The line from `from` to `to`, drawn `drawn` of the way: a row of short ink strokes, each a

@@ -314,7 +314,7 @@ impl Element {
             Self::Spring => asset!("sleep", "spring", paper, [60.0, 240.0]),
             Self::Bust => asset!("torture-chamber", "bust", photo, [512.0, 304.0]),
             Self::Lamp => asset!("torture-chamber", "lamp", paper, [120.0, 864.0]),
-            Self::LampLight => asset!("torture-chamber", "cone", paper, [400.0, 400.0]),
+            Self::LampLight => asset!("torture-chamber", "cone", paper, [400.0, 276.0]),
             Self::ShoutLeft => asset!("torture-chamber", "shout-left", paper, [240.0, 150.0]),
             Self::ShoutRight => asset!("torture-chamber", "shout-right", paper, [240.0, 150.0]),
             Self::Grawlix => asset!("torture-chamber", "grawlix", paper, [130.0, 48.0]),

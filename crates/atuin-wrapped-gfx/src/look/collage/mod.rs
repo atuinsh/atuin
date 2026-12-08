@@ -65,6 +65,9 @@ const TEAR_PX: f32 = 1.6;
 const FIBRE_PX: f32 = 1.8;
 const SHADOW: f32 = 0.3;
 const DOT_PX: f32 = 4.5;
+/// Px a cut-out's tear and shadow reach past its cut line, at most: the shader drops its shadow
+/// 5 px and softens it 5 px more.
+pub(crate) const SPILL_PX: f32 = 12.0;
 
 /// The archetype cards, one per verdict Taylor's film reveals with a flood.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, clap::ValueEnum)]
@@ -311,6 +314,16 @@ impl Moment {
         } else {
             height
         }
+    }
+
+    /// The largest scale at which a piece `width` image px wide, centred on the screen, keeps
+    /// `inset_px` inside the sides of her text's clear rect: one tucked under her text's top is
+    /// hidden only where the rect spans it.
+    pub(crate) fn widest_on_text(&self, width: f32, inset_px: f32) -> f32 {
+        let text = self.text();
+        let middle = self.size[0] / 2.0;
+        let room = (middle - text.x0).min(text.x1 - middle) - inset_px;
+        (2.0 * room / width).max(0.0)
     }
 }
 
