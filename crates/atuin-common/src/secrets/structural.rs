@@ -8,11 +8,11 @@
 //! (`${TOKEN}`, `<password>`, `changeme`), a type (`token: String`), a number -- is left as it is
 //! (see [`is_placeholder`] and [`is_word`]).
 
-use super::Pattern;
 #[cfg(test)]
 use super::REDACTED;
 #[cfg(test)]
 use super::tests::Test;
+use super::{Literals, Pattern};
 
 /// Where a word starts: at a word boundary, or just past an escaped newline or tab (`\n` in JSON
 /// text), where there is none.
@@ -61,6 +61,7 @@ pub(super) static STRUCTURAL_PATTERNS: &[Pattern] = &[
         name: "Private key",
         regex: r"-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----(?<secret>(?s:.+?))(?:-----END[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----|\z)",
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[
             Test {
@@ -90,6 +91,7 @@ pub(super) static STRUCTURAL_PATTERNS: &[Pattern] = &[
             r"(?<secret>eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
         ),
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[Test {
             input: concat!(
@@ -103,6 +105,7 @@ pub(super) static STRUCTURAL_PATTERNS: &[Pattern] = &[
         name: "Bearer token",
         regex: concat!(word_start!(), r"(?i-u:bearer)[ \t]+(?<secret>[A-Za-z0-9._~+/-]{16,}=*)"),
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[Test {
             input: "Authorization: Bearer 8f2d0c1e9b7a4f6e8d2c",
@@ -113,6 +116,7 @@ pub(super) static STRUCTURAL_PATTERNS: &[Pattern] = &[
         name: "Authorization header",
         regex: r#"(?i-u:\bauthorization)["']?[ \t]*[:=][ \t]*["']?(?i-u:basic|token)[ \t]+(?<secret>[A-Za-z0-9._~+/-]{8,}=*)"#,
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[Test {
             input: "-H 'Authorization: Basic dXNlcjpodW50ZXIy'",
@@ -130,6 +134,7 @@ pub(super) static STRUCTURAL_PATTERNS: &[Pattern] = &[
             r#"[ \t\["']*(?<secret>[^\s=;"'\\]+=(?:\\?")?(?:=\\?"|\\?";|[^\r\n"'\\]){16,})"#
         ),
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[
             Test {
@@ -180,6 +185,7 @@ pub(super) static STRUCTURAL_PATTERNS: &[Pattern] = &[
         name: "Unquoted curl cookie",
         regex: r#"(?-u:\bcurl\b)[^\n]*?[ \t](?:-b|--cookie)[= \t]+(?<secret>[^\s=;"'\\]+=[^\s;"'\\]{16,})"#,
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[Test {
             input: "curl -b sid=8f2d0c1e9b7a4f6e8d2c https://x.test",
@@ -195,6 +201,7 @@ pub(super) static STRUCTURAL_PATTERNS: &[Pattern] = &[
             r#"(?<secret>[^\s"'\\${<](?:[,;][^\s"'\\]|[^\s"'\\,;]){11,})"#
         ),
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[
             Test {
@@ -227,6 +234,7 @@ pub(super) static STRUCTURAL_PATTERNS: &[Pattern] = &[
         name: "Credential URL parameter",
         regex: r#"[?&](?i-u:[a-z0-9_-]*(?:api[_-]?key|token|secret|passw(?:or)?d))=(?<secret>[^\s&"'\\<>`#${][^\s&"'\\<>`#]{11,})"#,
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[
             Test {
@@ -260,6 +268,7 @@ pub(super) static STRUCTURAL_PATTERNS: &[Pattern] = &[
         name: "curl user password",
         regex: r#"(?-u:\bcurl\b)[^\n]*?[ \t](?:-u|--user)(?:=|[ \t]+)["']?[^:\s"']*:(?<secret>[^\s"']+)"#,
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[Test {
             input: "curl -u admin:hunter2 https://example.com",
@@ -271,6 +280,7 @@ pub(super) static STRUCTURAL_PATTERNS: &[Pattern] = &[
         name: "URL password",
         regex: r#"(?-u:\b)(?i-u:[a-z][a-z0-9+.-]{1,31})://[^\s/?#@"'`<>:]*:(?<secret>[^\s/?#@"'`<>]+)@"#,
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[
             Test {
@@ -292,6 +302,7 @@ pub(super) static STRUCTURAL_PATTERNS: &[Pattern] = &[
         name: "Connection string password",
         regex: r#"(?:^|[?&;\s-])(?i-u:password|pwd)=(?<secret>"[^"\n]*"|'[^'\n]*'|[^&;\s"'`]*[^&;\s"'`,])"#,
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[
             Test {
@@ -314,6 +325,7 @@ pub(super) static STRUCTURAL_PATTERNS: &[Pattern] = &[
         name: "AWS secret access key setting",
         regex: r#"(?i-u:aws_secret_access_key)["']?(?:[ \t]*[:=][ \t]*|[ \t]+)["']?(?<secret>[A-Za-z0-9/+]{40,})"#,
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[Test {
             input: "aws configure set aws_secret_access_key \
@@ -327,6 +339,7 @@ pub(super) static STRUCTURAL_PATTERNS: &[Pattern] = &[
         name: "Twilio API key",
         regex: concat!(word_start!(), r"(?<secret>SK[0-9a-fA-F]{32})(?-u:\b)"),
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[Test {
             input: concat!("SK", "0f9e8d7c6b5a49382716051f2e3d4c5b"),
@@ -348,6 +361,7 @@ pub(super) static NAMED_PATTERNS: &[Pattern] = &[
             r#"|[^\s"'`,;)\]}{(<>]{6,})"#
         ),
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[
             Test {
@@ -388,6 +402,7 @@ pub(super) static NAMED_PATTERNS: &[Pattern] = &[
             ")"
         ),
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[
             Test {
@@ -426,6 +441,7 @@ pub(super) static NAMED_PATTERNS: &[Pattern] = &[
             r#"[^A-Za-z\s"'\\.,:;()\[\]{}<>|&`-][^\s"'\\|&;<>()`]*)(?:[\s"';&|)\\]|\z)"#
         ),
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[
             Test {
@@ -448,6 +464,7 @@ pub(super) static NAMED_PATTERNS: &[Pattern] = &[
             r#"["']?[ \t]*[:=][ \t]*(?<secret>[^\s"'#|>&*!{}\[\],=][^\n#="]*?)[ \t]*$"#
         ),
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[
             Test {
@@ -488,6 +505,7 @@ pub(super) static NAMED_PATTERNS: &[Pattern] = &[
             r#"[ \t]*(?:\\[rn]|"|$)"#
         ),
         prefilter: None,
+        literals: Literals::None,
         #[cfg(test)]
         tests: &[
             Test {

@@ -32,6 +32,8 @@ fn tame_request() -> StartHistoryRequest {
         intent: String::new(),
         shell: "bash".into(),
         author_kind: 0,
+        secrets_filter: None,
+        strip_trailing_whitespace: None,
     }
 }
 
@@ -39,7 +41,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(160))]
 
     /// Start + end for any wire request: rejected cleanly iff the origin lacks a `:` or the
-    /// duration is invalid; otherwise every field lands in the db exactly as sent.
+    /// duration is invalid; filtered commands return no id; otherwise every field lands in the db
+    /// with the command normalized per the daemon's settings.
     #[test]
     fn any_start_end_pair_round_trips_or_fails_cleanly(
         req in strategies::start_request(),
@@ -61,6 +64,14 @@ proptest! {
                 Ok(reply) => reply.into_inner(),
             };
             prop_assert!(origin.is_ok());
+            let mut expected = atuin_client::history::History::try_from(req.clone()).unwrap();
+            let settings = env.handle.settings().await;
+            let should_save = expected.prepare_for_storage(&settings);
+            drop(settings);
+            if !should_save {
+                prop_assert!(reply.id.is_none(), "filtered command must not return an id");
+                return Ok(());
+            }
             let id: HistoryId = reply.id.unwrap().try_into().unwrap();
             prop_assert!(env.journal.get(id).is_ok());
 
@@ -85,11 +96,11 @@ proptest! {
             // `an_exact_repeat_is_deduped_by_the_history_db`). Edge timestamps make that likely
             // across cases; a deduped command is still accounted for by the row it collided with.
             let Some(row) = env.history_db.load(id).await.unwrap() else {
-                let twins = env.rows_with_triple(req.timestamp, &req.cwd, &req.command).await;
+                let twins = env.rows_with_triple(req.timestamp, &req.cwd, &expected.command).await;
                 prop_assert!(twins >= 1, "accepted command is neither persisted nor deduped");
                 return Ok(());
             };
-            prop_assert_eq!(&row.command, &req.command);
+            prop_assert_eq!(&row.command, &expected.command);
             prop_assert_eq!(&row.cwd, &req.cwd);
             prop_assert_eq!(&row.session, &req.session);
             prop_assert_eq!(row.cmd_origin.as_str(), req.hostname.as_str());
@@ -394,7 +405,7 @@ async fn an_exact_repeat_is_deduped_by_the_history_db() {
     let mut req = tame_request();
     req.timestamp = 0;
     req.cwd = String::new();
-    req.command = String::new();
+    req.command = "echo repeat".into();
     let mut ids = Vec::new();
     for _ in 0..2 {
         let reply = raw.start_history(req.clone()).await.unwrap().into_inner();
@@ -411,5 +422,5 @@ async fn an_exact_repeat_is_deduped_by_the_history_db() {
     assert_ne!(ids[0], ids[1]);
     assert!(env.history_db.load(ids[0]).await.unwrap().is_some(), "first row is stored");
     assert!(env.history_db.load(ids[1]).await.unwrap().is_none(), "exact repeat is deduped");
-    assert_eq!(env.rows_with_triple(0, "", "").await, 1);
+    assert_eq!(env.rows_with_triple(0, "", "echo repeat").await, 1);
 }

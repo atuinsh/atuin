@@ -404,30 +404,13 @@ fn parse_fmt(format: &str) -> ParsedFmt<'_> {
     }
 }
 
-fn normalize_command_for_storage<'a>(command: &'a str, settings: &Settings) -> &'a str {
-    if !settings.strip_trailing_whitespace {
-        return command;
-    }
-
-    let trimmed = command.trim_end_matches([' ', '\t']);
-    if trimmed.len() == command.len() {
-        return command;
-    }
-
-    let trailing_backslashes =
-        trimmed.as_bytes().iter().rev().take_while(|&&byte| byte == b'\\').count();
-
-    if trailing_backslashes % 2 == 1 {
-        command
-    } else {
-        trimmed
-    }
-}
-
+/// Build a candidate [`History`] entry for a command about to run, dropping only commands that can
+/// never be saved regardless of settings (empty, leading space, or containing a NUL byte) so the
+/// daemon path avoids IPC for them without running settings-dependent filters on the client.
+///
 /// `cwd` is where the command runs when that isn't atuin's own directory: an agent whose hooks run
 /// elsewhere says it in its event.
-fn make_starting_history(
-    settings: &Settings,
+fn build_starting_history(
     command: &str,
     author: Option<&str>,
     author_kind: Option<AuthorKind>,
@@ -435,10 +418,9 @@ fn make_starting_history(
     cwd: Option<&Path>,
     at: Option<Timestamp>,
 ) -> Option<History> {
-    // It's better for atuin to silently fail here and attempt to
-    // store whatever is ran, than to throw an error to the terminal
-    let cwd = cwd.map_or_else(utils::get_current_dir, Path::to_path_buf);
-    let command = normalize_command_for_storage(command, settings);
+    if command.is_empty() || command.starts_with(' ') {
+        return None;
+    }
 
     // A command containing a NUL byte could never have been executed by a shell
     // (argv entries are C strings), so it can only come from a broken caller such
@@ -448,6 +430,10 @@ fn make_starting_history(
         return None;
     }
 
+    // It's better for atuin to silently fail here and attempt to
+    // store whatever is ran, than to throw an error to the terminal
+    let cwd = cwd.map_or_else(utils::get_current_dir, Path::to_path_buf);
+
     // When the flags didn't state an identity, fall back to the one the invoking integration
     // exported to the environment. The env kind only qualifies a stated author: a stray
     // ATUIN_HISTORY_AUTHOR_KIND inherited by a nested interactive shell must not stamp the
@@ -456,18 +442,18 @@ fn make_starting_history(
     let author_kind =
         author_kind.or_else(|| author.is_some().then(AuthorKind::probe_current).flatten());
 
-    let h: History = History::capture()
-        .timestamp(at.unwrap_or_else(Timestamp::now))
-        .command(command)
-        .cwd(cwd.to_string_lossy().into_owned())
-        .author_opt(author)
-        .author_kind_opt(author_kind)
-        .intent_opt(intent.map(String::from))
-        .shell_opt(atuin_common::env::var("ATUIN_SHELL").ok())
-        .build()
-        .into();
-
-    h.should_save(settings).then_some(h)
+    Some(
+        History::capture()
+            .timestamp(at.unwrap_or_else(Timestamp::now))
+            .command(command)
+            .cwd(cwd.to_string_lossy().into_owned())
+            .author_opt(author)
+            .author_kind_opt(author_kind)
+            .intent_opt(intent.map(String::from))
+            .shell_opt(atuin_common::env::var("ATUIN_SHELL").ok())
+            .build()
+            .into(),
+    )
 }
 
 #[instrument(level = "trace", skip_all)]
@@ -481,7 +467,7 @@ async fn handle_start(db: &Sqlite, h: &History) {
 
 #[cfg(feature = "daemon")]
 #[instrument(level = "trace", skip_all, err)]
-async fn handle_daemon_start(settings: &Settings, h: History) -> Result<HistoryId> {
+async fn handle_daemon_start(settings: &Settings, h: History) -> Result<Option<HistoryId>> {
     daemon::start_history(settings, h).await
 }
 
@@ -584,17 +570,24 @@ pub(super) async fn start_history_entry(
     cwd: Option<&Path>,
     at: Option<Timestamp>,
 ) -> Result<Option<HistoryId>> {
-    let Some(h) = make_starting_history(settings, command, author, author_kind, intent, cwd, at)
-    else {
+    let Some(mut h) = build_starting_history(command, author, author_kind, intent, cwd, at) else {
         return Ok(None);
     };
+
+    // Apply the invoking shell's normalization and filters locally before IPC: secret matching is
+    // literal-prefiltered so normal commands compile zero regexes, secrets never cross the socket,
+    // and per-shell env overrides (e.g. `ATUIN_SECRETS_FILTER`) are preserved even when the daemon
+    // was started with a different environment.
+    if !h.prepare_for_storage(settings) {
+        return Ok(None);
+    }
 
     // If the daemon can't take the command (e.g. it isn't running and couldn't be started), save it
     // locally rather than dropping it; `history end` falls back to the local database to match.
     #[cfg(feature = "daemon")]
     if settings.daemon.enabled {
         match handle_daemon_start(settings, h.clone()).await {
-            Ok(id) => return Ok(Some(id)),
+            Ok(id) => return Ok(id),
             Err(e) => {
                 userio::log::warn!("history-start-daemon-failed", error = format!("{e:#}"));
             }
@@ -1291,9 +1284,23 @@ impl Cmd {
 
 #[cfg(test)]
 mod tests {
+    use atuin_client::history::normalize_command_for_storage;
     use rstest::{fixture, rstest};
 
     use super::*;
+
+    fn make_starting_history(
+        settings: &Settings,
+        command: &str,
+        author: Option<&str>,
+        author_kind: Option<AuthorKind>,
+        intent: Option<&str>,
+        cwd: Option<&Path>,
+        at: Option<Timestamp>,
+    ) -> Option<History> {
+        let mut h = build_starting_history(command, author, author_kind, intent, cwd, at)?;
+        h.prepare_for_storage(settings).then_some(h)
+    }
 
     #[fixture]
     async fn db() -> Sqlite {

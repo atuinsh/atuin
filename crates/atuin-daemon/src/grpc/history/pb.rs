@@ -936,6 +936,8 @@ mod tests {
             intent: "intent".into(),
             shell: "bash".into(),
             author_kind: 0,
+            secrets_filter: None,
+            strip_trailing_whitespace: None,
         }
     }
 

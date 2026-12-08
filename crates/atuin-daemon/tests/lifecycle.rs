@@ -453,3 +453,122 @@ async fn journal_rebuild_reloads_index(#[future(awt)] env: TestEnv) {
     assert_eq!(index.search("first_cmd", &IndexFilterMode::Global, 10).unwrap().count(), 1);
     assert_eq!(index.search("second_cmd", &IndexFilterMode::Global, 10).unwrap().count(), 1);
 }
+
+/// The daemon filters and normalizes commands on `StartHistory` using its live settings,
+/// returning `id: None` for dropped commands without tracking them in the journal.
+#[rstest]
+#[case::empty("", "/tmp", false)]
+#[case::leading_space(" echo secret", "/tmp", false)]
+#[case::nul_byte("echo a\0b", "/tmp", false)]
+#[case::secret("export AWS_SECRET_ACCESS_KEY=hunter2", "/tmp", false)]
+#[case::history_filter("psql mydb", "/tmp", false)]
+#[case::cwd_filter("echo hi", "/supasecret/proj", false)]
+#[case::normal("echo ok", "/tmp", true)]
+#[tokio::test]
+async fn start_history_applies_daemon_filters(
+    #[future(awt)] env: TestEnv,
+    #[case] command: &str,
+    #[case] cwd: &str,
+    #[case] expected_saved: bool,
+) {
+    let mut settings = env.reload_settings();
+    settings.history_filter = RegexSet::new(["^psql"]).unwrap();
+    settings.cwd_filter = RegexSet::new(["^/supasecret"]).unwrap();
+    settings.secrets_filter = true;
+    env.handle.apply_settings(Arc::new(settings)).await;
+
+    let mut client = env.history_client().await;
+    let mut entry = history(command);
+    entry.cwd = cwd.to_owned();
+    let reply = client.start_history(entry).await.unwrap();
+
+    assert_eq!(reply.id.is_some(), expected_saved, "command={command:?}, cwd={cwd:?}");
+    if let Some(id) = reply.id {
+        let id: HistoryId = id.try_into().unwrap();
+        client.end_history(id, Some(Duration::from_millis(1)), 0).await.unwrap();
+        assert!(env.history_db.load(id).await.unwrap().is_some());
+    } else {
+        assert_eq!(env.active_rows().await, 0);
+    }
+}
+
+#[rstest]
+#[case::strips_by_default(true, "ls   \t", "ls")]
+#[case::keeps_when_disabled(false, "ls   \t", "ls   \t")]
+#[tokio::test]
+async fn start_history_normalizes_trailing_whitespace_from_daemon_settings(
+    #[future(awt)] env: TestEnv,
+    #[case] strip: bool,
+    #[case] input: &str,
+    #[case] expected: &str,
+) {
+    let mut settings = env.reload_settings();
+    settings.strip_trailing_whitespace = strip;
+    env.handle.apply_settings(Arc::new(settings)).await;
+
+    let mut client = env.history_client().await;
+    let id: HistoryId =
+        client.start_history(history(input)).await.unwrap().id.unwrap().try_into().unwrap();
+    client.end_history(id, Some(Duration::from_millis(1)), 0).await.unwrap();
+
+    let saved = env.history_db.load(id).await.unwrap().unwrap();
+    assert_eq!(saved.command, expected);
+}
+
+/// A caller whose shell environment sets `secrets_filter` or `strip_trailing_whitespace`
+/// differently from the daemon's own environment must have its effective settings honored.
+#[rstest]
+#[case::daemon_off_caller_on(false, true, false)]
+#[case::daemon_on_caller_off(true, false, true)]
+#[tokio::test]
+async fn start_history_honors_caller_secrets_filter_override(
+    #[future(awt)] env: TestEnv,
+    #[case] daemon_secrets_filter: bool,
+    #[case] caller_secrets_filter: bool,
+    #[case] expected_saved: bool,
+) {
+    let mut daemon_settings = env.reload_settings();
+    daemon_settings.secrets_filter = daemon_secrets_filter;
+    env.handle.apply_settings(Arc::new(daemon_settings)).await;
+
+    let mut caller_settings = env.reload_settings();
+    caller_settings.secrets_filter = caller_secrets_filter;
+
+    let mut client = env.history_client().await;
+    let reply = client
+        .start_history_with_settings(
+            history("export AWS_SECRET_ACCESS_KEY=hunter2"),
+            &caller_settings,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(reply.id.is_some(), expected_saved);
+}
+
+#[rstest]
+#[tokio::test]
+async fn start_history_honors_caller_strip_trailing_whitespace_override(
+    #[future(awt)] env: TestEnv,
+) {
+    let mut daemon_settings = env.reload_settings();
+    daemon_settings.strip_trailing_whitespace = true;
+    env.handle.apply_settings(Arc::new(daemon_settings)).await;
+
+    let mut caller_settings = env.reload_settings();
+    caller_settings.strip_trailing_whitespace = false;
+
+    let mut client = env.history_client().await;
+    let id: HistoryId = client
+        .start_history_with_settings(history("ls   \t"), &caller_settings)
+        .await
+        .unwrap()
+        .id
+        .unwrap()
+        .try_into()
+        .unwrap();
+    client.end_history(id, Some(Duration::from_millis(1)), 0).await.unwrap();
+
+    let saved = env.history_db.load(id).await.unwrap().unwrap();
+    assert_eq!(saved.command, "ls   \t");
+}
