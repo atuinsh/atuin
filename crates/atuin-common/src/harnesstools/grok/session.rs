@@ -1311,15 +1311,23 @@ impl GrokSession {
     }
 
     /// What the session's transcript says that the agent host's copy of it would say too (see
-    /// [`host::transcript_keys`]).
-    async fn transcript_keys(&self) -> Vec<String> {
+    /// [`host::transcript_keys`]), and its last message of the conversation.
+    async fn transcript_copied(&self) -> host::Copied {
         let lines: Vec<GrokMessage> = self
             .transcript_only()
             .transcript_read()
             .filter_map(|line| std::future::ready(line.ok()))
             .collect()
             .await;
-        host::transcript_keys(lines)
+        let last = lines
+            .iter()
+            .rev()
+            .filter(|line| line.role() != Role::System && line.title().is_none())
+            .find_map(|line| line.id().map(String::from));
+        host::Copied {
+            keys: host::transcript_keys(lines),
+            last,
+        }
     }
 
     async fn load_state(&self, start_offset: u64) -> ReaderState {
@@ -1358,11 +1366,11 @@ impl Session for GrokSession {
                 return;
             }
             let has_transcript = self.path.is_file();
-            let (mut keys, mut generation) = (None, 0);
+            let (mut copied, mut generation) = (None, 0);
             let mut safe = from.unwrap_or_else(|| Checkpoint::new(0, b""));
             if has_transcript {
                 let transcript = self.transcript_only();
-                keys = Some(transcript.transcript_keys().await);
+                copied = Some(transcript.transcript_copied().await);
                 for await item in transcript.transcript_messages_from(from) {
                     if let Ok((at, _)) = &item {
                         generation = generation.max(at.generation);
@@ -1376,7 +1384,7 @@ impl Session for GrokSession {
                 safe = Checkpoint { generation, ..Checkpoint::new(0, b"") };
             }
             let start = host::Start::Fresh { safe };
-            for await item in host::read(id, store, start, keys, generation) {
+            for await item in host::read(id, store, start, copied, generation) {
                 yield item;
             }
         }
@@ -1398,9 +1406,10 @@ impl Session for GrokSession {
             let Some(store) = store else {
                 return;
             };
-            let keys = if has_transcript { Some(transcript.transcript_keys().await) } else { None };
+            let copied =
+                if has_transcript { Some(transcript.transcript_copied().await) } else { None };
             let start = host::Start::Fresh { safe: Checkpoint::new(0, b"") };
-            for await item in host::read(id, store, start, keys, 0) {
+            for await item in host::read(id, store, start, copied, 0) {
                 yield item.map(|(_, record)| record);
             }
         }

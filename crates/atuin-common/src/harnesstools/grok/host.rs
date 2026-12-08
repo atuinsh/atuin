@@ -289,15 +289,23 @@ pub(crate) enum Start {
     },
 }
 
+/// What a session's transcript says that the agent host's copy of it says too (see
+/// [`transcript_keys`]), and the id of its last message, which what follows the copy follows.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Copied {
+    pub keys: Vec<String>,
+    pub last: Option<String>,
+}
+
 /// The messages of session `id` in its store, from `start`, each with the checkpoint just past
 /// it; following the store when it has changes to wait on. A read with no transcript before it
-/// (`keys` is `None`) begins with the session's metadata row. `generation` is the read of the
+/// (`copied` is `None`) begins with the session's metadata row. `generation` is the read of the
 /// session the store's messages belong to.
 pub(crate) fn read(
     id: SessionId,
     host: HostStore,
     start: Start,
-    keys: Option<Vec<String>>,
+    copied: Option<Copied>,
     mut generation: u32,
 ) -> impl Stream<Item = Result<(Checkpoint, GrokRecord), MessageError>> + Send + 'static {
     async_stream::stream! {
@@ -310,7 +318,7 @@ pub(crate) fn read(
         // The turns whose usage a reply read took.
         let mut taken = std::collections::HashSet::new();
         let mut titled: Option<String> = None;
-        let mut header = keys.is_none() && matches!(start, Start::Fresh { .. });
+        let mut header = copied.is_none() && matches!(start, Start::Fresh { .. });
         // The time of the last message read, which one with none of its own takes.
         let mut prev = None;
         // The messages read, and the one the next message not read before follows (see
@@ -339,7 +347,7 @@ pub(crate) fn read(
                         request = None;
                         past_copy = false;
                         skip = true;
-                        header = keys.is_none();
+                        header = copied.is_none();
                     }
                     let list = &snapshot.root.messages;
                     // Once it holds a message: a session opened and left before its first prompt
@@ -355,11 +363,14 @@ pub(crate) fn read(
                         };
                         yield Ok((safe, GrokRecord::Transcript(GrokMessage::session_meta(id.as_ref(), &summary))));
                     }
-                    if std::mem::take(&mut skip) && let Some(keys) = &keys {
-                        from = from.max(migrated_prefix(&snapshot, keys));
+                    if std::mem::take(&mut skip) && let Some(copied) = &copied {
+                        from = from.max(migrated_prefix(&snapshot, &copied.keys));
                         if from > 0 {
                             past_copy = true;
                             position = Some(Position { at: from, blob: Some(list[from - 1]), digest: None });
+                            if rejoin.read.is_empty() {
+                                rejoin.link.clone_from(&copied.last);
+                            }
                         }
                     }
                     // A read resumed past a checkpoint follows on from the message before it, and

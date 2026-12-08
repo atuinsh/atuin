@@ -393,8 +393,8 @@ async fn a_compacted_session_goes_on_from_where_the_read_before_ended(dirs: Dirs
 }
 
 /// A session Grok Build has just copied from its transcript holds nothing new yet. What it goes
-/// on with names no message of the copy as the one it follows, which capture knows only as the
-/// transcript's lines: it follows the transcript's last.
+/// on follows the transcript's last line, not the message of the copy that holds it, which
+/// capture knows only as that line.
 #[rstest]
 #[tokio::test]
 async fn what_follows_a_fresh_copy_follows_the_transcript(dirs: Dirs) {
@@ -417,8 +417,17 @@ async fn what_follows_a_fresh_copy_follows_the_transcript(dirs: Dirs) {
         safe: Checkpoint::new(0, b""),
     };
     let mut stream = Box::pin(
-        read(SessionId::from(SID.to_owned()), host, start, Some(keys), 0)
-            .map(|item| item.unwrap().1),
+        read(
+            SessionId::from(SID.to_owned()),
+            host,
+            start,
+            Some(Copied {
+                keys,
+                last: Some("the last line".to_owned()),
+            }),
+            0,
+        )
+        .map(|item| item.unwrap().1),
     );
     let quiet = tokio::time::timeout(Duration::from_millis(300), stream.next()).await;
     assert!(quiet.is_err(), "the copy was read again: {quiet:?}");
@@ -428,7 +437,7 @@ async fn what_follows_a_fresh_copy_follows_the_transcript(dirs: Dirs) {
     tx.send(Some(SystemTime::now())).unwrap();
     let second = stream.next().await.unwrap();
     assert_eq!(texts(std::slice::from_ref(&second)), ["second"]);
-    assert_eq!(second.follows(), None, "it follows a message of the copy");
+    assert_eq!(second.follows().as_ref().map(AsRef::as_ref), Some("the last line"));
 }
 
 /// Grok Build's agent host names a subagent only under its parent, in its daemon's records.
