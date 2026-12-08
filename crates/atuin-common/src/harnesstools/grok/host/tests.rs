@@ -392,6 +392,45 @@ async fn a_compacted_session_goes_on_from_where_the_read_before_ended(dirs: Dirs
     assert_eq!(third.follows(), summarised.id(), "the repeated prompt is passed over");
 }
 
+/// A session Grok Build has just copied from its transcript holds nothing new yet. What it goes
+/// on with names no message of the copy as the one it follows, which capture knows only as the
+/// transcript's lines: it follows the transcript's last.
+#[rstest]
+#[tokio::test]
+async fn what_follows_a_fresh_copy_follows_the_transcript(dirs: Dirs) {
+    let lines = [
+        json!({"type": "system", "content": "You are Grok."}),
+        json!({"type": "user", "content": [{"type": "text", "text": "<user_query>\nfirst\n</user_query>"}], "prompt_index": 0}),
+        json!({"type": "assistant", "content": "one"}),
+    ];
+    let keys = transcript_keys(
+        lines.iter().map(|l| GrokMessage::decode(l.to_string().as_bytes()).unwrap()),
+    );
+    let copy = [json!({"role": "system", "content": "rewritten"}), prompt("first"), said("one")];
+    let path = write_store(&dirs.host, &copy, "migrated-from-renderer-cas").await;
+    let (tx, rx) = watch::channel(None);
+    let host = HostStore {
+        path,
+        changes: Some(rx),
+    };
+    let start = Start::Fresh {
+        safe: Checkpoint::new(0, b""),
+    };
+    let mut stream = Box::pin(
+        read(SessionId::from(SID.to_owned()), host, start, Some(keys), 0)
+            .map(|item| item.unwrap().1),
+    );
+    let quiet = tokio::time::timeout(Duration::from_millis(300), stream.next()).await;
+    assert!(quiet.is_err(), "the copy was read again: {quiet:?}");
+
+    let more = [copy.as_slice(), &[prompt("second"), said("two")]].concat();
+    write_store(&dirs.host, &more, "migrated-from-renderer-cas").await;
+    tx.send(Some(SystemTime::now())).unwrap();
+    let second = stream.next().await.unwrap();
+    assert_eq!(texts(std::slice::from_ref(&second)), ["second"]);
+    assert_eq!(second.follows(), None, "it follows a message of the copy");
+}
+
 /// Grok Build's agent host names a subagent only under its parent, in its daemon's records.
 #[rstest]
 #[tokio::test]

@@ -316,6 +316,8 @@ pub(crate) fn read(
         // The messages read, and the one the next message not read before follows (see
         // [`Rejoin`]).
         let mut rejoin = Rejoin::default();
+        // Whether the read is past a copy of the transcript with nothing read after it yet.
+        let mut past_copy = false;
         // The request id of the turn being read: of the last prompt read.
         let mut request: Option<String> = None;
         loop {
@@ -335,6 +337,7 @@ pub(crate) fn read(
                         prev = None;
                         taken.clear();
                         request = None;
+                        past_copy = false;
                         skip = true;
                         header = keys.is_none();
                     }
@@ -352,18 +355,17 @@ pub(crate) fn read(
                         };
                         yield Ok((safe, GrokRecord::Transcript(GrokMessage::session_meta(id.as_ref(), &summary))));
                     }
-                    let mut copied = false;
                     if std::mem::take(&mut skip) && let Some(keys) = &keys {
                         from = from.max(migrated_prefix(&snapshot, keys));
                         if from > 0 {
-                            copied = true;
+                            past_copy = true;
                             position = Some(Position { at: from, blob: Some(list[from - 1]), digest: None });
                         }
                     }
                     // A read resumed past a checkpoint follows on from the message before it, and
                     // one past a copy of the transcript from the transcript's last line, which
-                    // capture read just before.
-                    if rejoin.read.is_empty() && from > 0 && !copied {
+                    // capture read just before, however many reads of the store later.
+                    if rejoin.read.is_empty() && from > 0 && !past_copy {
                         rejoin.link = Some(message_id(list, from - 1));
                     }
                     rejoin.compacting = false;
