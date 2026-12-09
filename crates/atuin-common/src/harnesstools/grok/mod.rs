@@ -12,6 +12,7 @@ use crate::dirs::home_dir;
 use crate::env::var_nonempty;
 use crate::path::PathBufExt as _;
 
+pub mod host;
 pub mod rehydrate;
 pub mod session;
 
@@ -83,7 +84,10 @@ impl Harness for Grok {
 
     async fn locate(&self, id: &str) -> Option<PathBuf> {
         let (root, id) = (session::default_root(), id.to_owned());
-        resume::blocking(move || session::locate(&root, &id)).await
+        resume::blocking(move || {
+            host::locate(&host::default_root(), &id).or_else(|| session::locate(&root, &id))
+        })
+        .await
     }
 
     async fn rehydrate(&self, session: &RehydrateSession) -> Result<Rehydrated, RehydrateError> {

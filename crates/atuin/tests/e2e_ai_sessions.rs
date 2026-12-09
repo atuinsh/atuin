@@ -22,7 +22,7 @@ mod ai;
 use std::path::Path;
 use std::process::Stdio;
 
-use agents::{Agent, Transcript, Turn, said, whole, word};
+use agents::{Agent, GrokHostSession, Transcript, Turn, said, whole, word};
 use ai::{Machine, SyncServer, shared_dir, succeeded};
 use atuin_common::path::PathBufExt as _;
 use atuin_common::quote;
@@ -326,6 +326,113 @@ fn capture_starts_when_the_config_turns_it_on(
 
     machine.run(&["threads", "import"]);
     machine.wait_until_said(&untouched.id, &said(&idle));
+}
+
+/// Grok Build 2.0 ("unified") keeps each session in its agent host's store, whose directory may
+/// appear only once the daemon runs: captured as its turns land, each call with what it was given
+/// and returned and its reasoning kept only as a marker, and resumed as itself where it ran.
+#[rstest]
+fn a_grok_build_2_session_is_captured_and_resumes(machine: Machine, project: TempDir) {
+    let turns = [Turn::new()];
+    let mut session = GrokHostSession::create(machine.home(), project.path(), &turns);
+    machine.wait_until_said(&session.id, &said(&turns));
+    let show = machine.show(&session.id);
+    assert_eq!(machine.session(&session.id).unwrap()["harness"], "grok");
+    let calls = ai::calls_in(&show);
+    assert_eq!(calls.len(), 1, "{calls:#?}");
+    assert_eq!(calls[0].name, "Shell");
+    assert!(calls[0].input.contains(&turns[0].command), "{calls:#?}");
+    assert!(calls[0].output.contains(&turns[0].output), "{calls:#?}");
+    assert!(!show.to_string().contains(&turns[0].thinking), "reasoning was captured: {show}");
+
+    let more = [Turn::new()];
+    session.append(&more);
+    machine.wait_until_said(&session.id, &said(&[turns, more].concat()));
+
+    let (stdout, stderr) = succeeded(&machine.resume(&[&session.id, "--print"], machine.home()));
+    let want = format!(
+        "cd -- {} && grok --resume {}",
+        quote::sh(project.path().to_str().unwrap()),
+        session.id
+    );
+    assert_eq!(stdout.trim(), want, "{stderr}");
+}
+
+/// A Grok Build 2.0 session restored on another machine and gone on with there catches up on the
+/// machine it came from: the rows are written into its agent host's store, which reads them back
+/// as the rows they are.
+#[rstest]
+fn a_grok_build_2_session_gone_on_with_elsewhere_catches_up_where_it_came_from(project: TempDir) {
+    let server = SyncServer::start();
+    let (there, here) = Machine::pair_syncing(&server, 1, "enabled = true\n");
+    let mut turns = vec![Turn::new()];
+    let original = GrokHostSession::create(there.home(), project.path(), &turns);
+    here.wait_until_said(&original.id, &said(&turns));
+    succeeded(&here.resume(&[&original.id, "--print"], here.home()));
+    let restored = Transcript::find(here.home(), Agent::Grok, &original.id).unwrap();
+
+    turns.push(Turn::new());
+    restored.append(project.path(), &turns[1..]);
+    there.wait_until_said(&original.id, &said(&turns));
+    // Refused while Grok Build holds the session's writer lock, as it does while it runs it.
+    let writers = there.home().join(".grok/agent-host/session-writers");
+    std::fs::create_dir_all(&writers).unwrap();
+    let lock = std::fs::File::create(writers.joined(format!("{}.lock", original.id))).unwrap();
+    lock.lock().unwrap();
+    let stderr = ai::failed(&there.resume(&[&original.id, "--print"], there.home()));
+    assert!(stderr.contains("running this session"), "{stderr}");
+    assert!(!ai::holds_in_order(&original.read(), &said(&turns)), "caught up while held");
+    drop(lock);
+    let (stdout, stderr) = succeeded(&there.resume(&[&original.id, "--print"], there.home()));
+    let caught_up =
+        Regex::new(&format!(r"^atuin: caught up: \d+ messages? from {}\n$", here.short_host()));
+    assert!(caught_up.unwrap().is_match(&stderr), "{stderr}");
+    assert!(stdout.contains(&format!("grok --resume {}", original.id)), "{stdout}");
+    assert!(ai::holds_in_order(&original.read(), &said(&turns)), "not caught up");
+
+    let (_, stderr) = succeeded(&there.resume(&[&original.id, "--print"], there.home()));
+    assert_eq!(stderr, "", "caught up twice");
+    let messages = there.show(&original.id)["messages"].to_string();
+    assert_eq!(messages.matches(turns[1].reply.as_str()).count(), 1, "read back twice");
+}
+
+/// A Grok Build 2.0 session that went another way than its copy on another machine switches to
+/// the copy's branch when asked: its store is cut back to where they parted and the branch
+/// written after it, the store as it was kept whole as a backup.
+#[rstest]
+fn a_diverged_grok_build_2_session_switches_to_the_other_branch(project: TempDir) {
+    let server = SyncServer::start();
+    let (there, here) = Machine::pair_syncing(&server, 1, "enabled = true\n");
+    let turns = vec![Turn::new()];
+    let mut original = GrokHostSession::create(there.home(), project.path(), &turns);
+    here.wait_until_said(&original.id, &said(&turns));
+    succeeded(&here.resume(&[&original.id, "--print"], here.home()));
+    let restored = Transcript::find(here.home(), Agent::Grok, &original.id).unwrap();
+
+    let (ours, theirs) = (Turn::new(), Turn::new());
+    original.append(std::slice::from_ref(&ours));
+    restored.append(project.path(), std::slice::from_ref(&theirs));
+    ai::wait("both branches", || {
+        let show = there.show(&original.id).to_string();
+        show.contains(&theirs.reply) && show.contains(&ours.reply)
+    });
+
+    let (_, stderr) =
+        succeeded(&there.resume(&[&original.id, "--switch", "--print"], there.home()));
+    assert!(
+        stderr.starts_with(&format!("atuin: switched to {}'s branch: ", here.short_host())),
+        "{stderr}"
+    );
+    let backup = stderr
+        .split("(your copy is at ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .unwrap_or_else(|| panic!("no backup named: {stderr}"));
+    assert!(std::fs::read(backup).unwrap().starts_with(b"SQLite format 3\0"), "{backup}");
+    let text = original.read();
+    let switched = [said(&turns), said(std::slice::from_ref(&theirs))].concat();
+    assert!(ai::holds_in_order(&text, &switched), "not switched:\n{text}");
+    assert!(!text.contains(&ours.reply), "our branch is still in it:\n{text}");
 }
 
 /// The command `atuin threads resume --print` prints to resume `transcript` in its own agent, from

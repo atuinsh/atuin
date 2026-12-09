@@ -1870,3 +1870,147 @@ pub fn install_fakes(bin: &Path, agents: &[Agent]) {
 pub fn ran(agent: Agent, args: &str, cwd: &Path) -> String {
     format!("AGENT-RAN {} {args} IN {}", agent.program(), cwd.display())
 }
+
+/// A Grok Build 2.0 ("unified") session: its agent host's store,
+/// `.grok/agent-host/sessions/<id>/session.sqlite`, each message a JSON blob keyed by its SHA-256
+/// and the conversation a protobuf root blob listing them, named by the session's manifest.
+pub struct GrokHostSession {
+    pub id: String,
+    path: PathBuf,
+    cwd: PathBuf,
+    messages: Vec<Value>,
+}
+
+impl GrokHostSession {
+    /// Write a new session under `home`, working in `cwd`.
+    pub fn create(home: &Path, cwd: &Path, turns: &[Turn]) -> Self {
+        let id = Agent::Grok.new_id();
+        let dir = home.join(".grok/agent-host/sessions").joined(&id);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.joined("session.sqlite");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        for table in ["cursorDiskKV", "ItemTable"] {
+            db.execute(
+                &format!("CREATE TABLE {table} (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)"),
+                [],
+            )
+            .unwrap();
+        }
+        let info = format!("<user_info>\nWorkspace Path: {}\n</user_info>", cwd.display());
+        let mut session = Self {
+            id,
+            path,
+            cwd: cwd.to_owned(),
+            messages: vec![
+                json!({"role": "system", "content": "You are an AI coding assistant, powered by Grok."}),
+                json!({"role": "user", "content": [{"type": "text", "text": info}]}),
+            ],
+        };
+        session.append(turns);
+        session
+    }
+
+    /// Carry the session on with `turns`, as Grok Build does: a new root listing every message.
+    pub fn append(&mut self, turns: &[Turn]) {
+        for turn in turns {
+            let call = format!("call-{}-0", short());
+            self.messages.extend([
+                json!({"role": "user", "content": [{"type": "text", "text": format!("<user_query>\n{}\n</user_query>", turn.prompt)}]}),
+                json!({"role": "assistant", "content": [
+                    {"type": "reasoning", "text": turn.thinking},
+                    {"type": "tool-call", "toolCallId": call, "toolName": "Shell", "args": {"command": turn.command}},
+                ]}),
+                json!({"role": "tool", "content": [{"type": "tool-result", "toolCallId": call, "toolName": "Shell", "result": format!("exit: 0\n{}", turn.output)}]}),
+                json!({"role": "assistant", "content": [{"type": "text", "text": turn.reply}]}),
+            ]);
+        }
+        let db = rusqlite::Connection::open(&self.path).unwrap();
+        let put = |data: &[u8]| {
+            let hash = sha256_hex(data);
+            db.execute("INSERT INTO cursorDiskKV VALUES (?1, ?2)", rusqlite::params![
+                format!("agentKv:blob:{hash}"),
+                data
+            ])
+            .unwrap();
+            hash
+        };
+        let mut root = Vec::new();
+        for message in &self.messages {
+            let hash = put(message.to_string().as_bytes());
+            root.push(0x0a);
+            root.push(32);
+            root.extend((0..32).map(|i| u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).unwrap()));
+        }
+        let uri = format!("file://{}", self.cwd.display());
+        root.push(0x4a);
+        let mut len = uri.len();
+        while len >= 0x80 {
+            root.push(u8::try_from(len & 0x7f).unwrap() | 0x80);
+            len >>= 7;
+        }
+        root.push(u8::try_from(len).unwrap());
+        root.extend(uri.bytes());
+        let manifest = json!({
+            "sessionId": self.id,
+            "origin": "host-native",
+            "createdAtMs": tick().as_millisecond(),
+            "latestRootBlobIdHex": put(&root),
+        });
+        db.execute("INSERT INTO ItemTable VALUES ('agentHost:sessionManifest', ?1)", [manifest
+            .to_string()
+            .into_bytes()])
+            .unwrap();
+    }
+    /// The messages of the session as its store now lists them, as JSON lines.
+    pub fn read(&self) -> String {
+        let db = rusqlite::Connection::open(&self.path).unwrap();
+        let blob = |key: &str| -> Vec<u8> {
+            db.query_row("SELECT value FROM cursorDiskKV WHERE key = ?1", [key], |r| r.get(0))
+                .unwrap()
+        };
+        let manifest: Vec<u8> = db
+            .query_row(
+                "SELECT CAST(value AS BLOB) FROM ItemTable WHERE key = 'agentHost:sessionManifest'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+        let root =
+            blob(&format!("agentKv:blob:{}", manifest["latestRootBlobIdHex"].as_str().unwrap()));
+        let mut lines = String::new();
+        let mut at = 0;
+        // Field 1 entries are 0x0a, 32, then the id; the rest is skipped by its wire type.
+        while at < root.len() {
+            let (key, len_at) = varint(&root, at);
+            let (len, start) = match key & 7 {
+                2 => varint(&root, len_at),
+                0 => (u64::try_from(varint(&root, len_at).1 - len_at).unwrap(), len_at),
+                1 => (8, len_at),
+                _ => (4, len_at),
+            };
+            let end = start + usize::try_from(len).unwrap();
+            if key == 0x0a {
+                let id: String = root[start..end].iter().map(|b| format!("{b:02x}")).collect();
+                lines.push_str(&String::from_utf8(blob(&format!("agentKv:blob:{id}"))).unwrap());
+                lines.push('\n');
+            }
+            at = end;
+        }
+        lines
+    }
+}
+
+/// The varint at `at` of `buf`, and where what follows it starts.
+fn varint(buf: &[u8], mut at: usize) -> (u64, usize) {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let byte = buf[at];
+        at += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            break;
+        }
+    }
+    (value, at)
+}
