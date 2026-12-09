@@ -489,6 +489,8 @@ async fn usage_and_left_out_arguments_come_from_the_journal(root: tempfile::Temp
     let usage: Vec<Option<u64>> =
         messages.iter().map(|m| m.usage().and_then(|u| u.input)).collect();
     assert_eq!(usage, [None, Some(9008 - 3584), None, None, Some(10000 - 3584)]);
+    let turns: Vec<Option<String>> = messages.iter().map(Message::turn_id).collect();
+    assert_eq!(turns, [None, Some(SEARCH.to_owned()), None, None, Some(ANSWER.to_owned())]);
     assert_eq!(messages[1].usage().unwrap().reasoning, Some(346));
     let Content::ToolUse(call) = &messages[2].content()[0] else {
         panic!("not a call")
