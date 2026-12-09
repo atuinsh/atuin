@@ -85,7 +85,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::io::{self, BufRead, Read as _};
+use std::io::{self, BufRead};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -110,7 +110,7 @@ use crate::harnesstools::session::{
     Checkpoint, Listener, Message, MessageError, Observable, RuntimeError, Session, SessionId,
     Sessions, WatchError, checkpoint_offset, modified_after, scan_sessions,
 };
-use crate::io::{FollowLines, PathLineReader, PooledReadLines};
+use crate::io::{FollowLines, LineReader, PathLineReader, PooledReadLines, ReadLines};
 use crate::json::jsonl::JsonlExt;
 use crate::path::{AbsPathBuf, PathBufExt as _};
 use crate::sync::BlockingPool;
@@ -737,9 +737,14 @@ impl Reading {
             return Ok(reading);
         }
         let context = Context::default();
-        let lines = io::BufReader::new(file.take(start));
-        for line in lines.split(b'\n') {
-            if let Ok(row) = Row::decode(&line?)
+        let mut reader = LineReader::new(file);
+        let lines = reader.lines().map_err(io::Error::other)?;
+        for line in lines {
+            let line = line?;
+            if line.end > start {
+                break;
+            }
+            if let Ok(row) = Row::decode(&line.bytes)
                 && let Some(message) = KiroMessage::of(row, &context)
             {
                 reading.last = message.row.id;
