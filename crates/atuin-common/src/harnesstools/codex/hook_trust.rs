@@ -17,7 +17,11 @@ use crate::harnesstools::InstallHookError;
 use crate::harnesstools::json_hooks::invokes_atuin_hook;
 use crate::path::{AbsPathBuf, PathBufExt as _};
 
-/// The events Codex runs atuin's hooks for, as `hooks.json` and the trust key name them.
+/// The events that Codex runs Atuin's hooks for, as `hooks.json` and the trust key name them.
+///
+/// Codex recognizes `SessionStart`, `PreToolUse`, and `PostToolUse`, and it fires `PostToolUse`
+/// for failed commands too. Codex ignores `PostToolUseFailure` in `hooks.json`, so `config.toml`
+/// only records trust entries for these three events.
 const EVENTS: &[(&str, &str)] = &[
     ("SessionStart", "session_start"),
     ("PreToolUse", "pre_tool_use"),
@@ -169,38 +173,56 @@ mod tests {
 
     const COMMAND: &str = "/opt/atuin/bin/atuin hook codex";
 
-    /// The hashes codex 0.160.1 itself gave these hooks, as its app server's `hooks/list`
-    /// reported them for a `hooks.json` holding them (`currentHash`): of the command a dev build
-    /// installed, and of [`COMMAND`].
+    /// The hashes Codex's app server reported for these hooks via `hooks/list` (`currentHash`):
+    /// tool hooks from codex 0.160.1 and `session_start` from codex 0.171.0.
     #[rstest]
     #[case::pre_dev(
         "pre_tool_use",
+        "^Bash$",
         "/home/ellie/src/mono/.claude/worktrees/agent-a6cdedcfcffbcf53a/atuin/target/debug/atuin \
          hook codex",
         "sha256:5c43193105a163fcd3fed7f209bb1b1169cece43716091bc6dac24d2a7a059ab"
     )]
     #[case::post_dev(
         "post_tool_use",
+        "^Bash$",
         "/home/ellie/src/mono/.claude/worktrees/agent-a6cdedcfcffbcf53a/atuin/target/debug/atuin \
          hook codex",
         "sha256:3621fd71768b67a9c87d2732c34f77bd5403afb7f27226388dced73e52c18c78"
     )]
     #[case::pre(
         "pre_tool_use",
+        "^Bash$",
         COMMAND,
         "sha256:3b981b43c4878ddcca45ed5c03b71b76508a73e7c8492cdb3266c0867adade82"
     )]
     #[case::post(
         "post_tool_use",
+        "^Bash$",
         COMMAND,
         "sha256:274cc2128367ee69da364e7677ebe7489cc8f29de94635225f2e40735e09e642"
     )]
-    fn hashes_are_codexs(#[case] event: &str, #[case] command: &str, #[case] expected: &str) {
-        assert_eq!(hash(event, &json!("^Bash$"), command), expected);
+    #[case::session_start(
+        "session_start",
+        ".*",
+        COMMAND,
+        "sha256:82c7e5d282027834422b12ea3bb9629b72f94727ea164ada4402acb692d64b36"
+    )]
+    fn hashes_are_codexs(
+        #[case] event: &str,
+        #[case] matcher: &str,
+        #[case] command: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(hash(event, &json!(matcher), command), expected);
+    }
+
+    fn installed_for(matcher: &str) -> Value {
+        json!({"matcher": matcher, "hooks": [{"type": "command", "command": COMMAND}]})
     }
 
     fn installed() -> Value {
-        json!({"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND}]})
+        installed_for("^Bash$")
     }
 
     /// Untrusting forgets the trust of atuin's hooks, and only theirs.
@@ -209,8 +231,12 @@ mod tests {
     async fn untrusting_forgets_atuins_hooks_alone() {
         let home = tempfile::tempdir().unwrap();
         let theirs = json!({"matcher": "", "hooks": [{"type": "command", "command": "echo hi"}]});
-        let hooks =
-            json!({"hooks": {"PreToolUse": [theirs, installed()], "PostToolUse": [installed()]}});
+        let hooks = json!({"hooks": {
+            "SessionStart": [installed_for(".*")],
+            "PreToolUse": [theirs, installed()],
+            "PostToolUse": [installed()],
+            "PostToolUseFailure": [installed()],
+        }});
         std::fs::write(home.path().join("hooks.json"), hooks.to_string()).unwrap();
         let path =
             AbsPathBuf::canonicalize(home.path()).unwrap().into_path_buf().joined("hooks.json");
@@ -241,6 +267,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let theirs = json!({"matcher": "", "hooks": [{"type": "command", "command": "echo hi"}]});
         let hooks = json!({"hooks": {
+            "SessionStart": [installed_for(".*")],
             "PreToolUse": [theirs, installed()],
             "PostToolUse": [installed()],
             "PostToolUseFailure": [installed()],
@@ -262,6 +289,10 @@ mod tests {
             .map(|(key, hook)| (key.to_owned(), hook["trusted_hash"].as_str().unwrap().to_owned()))
             .collect();
         pretty_assertions::assert_eq!(trusted, [
+            (
+                format!("{}:session_start:0:0", path.display()),
+                hash("session_start", &json!(".*"), COMMAND)
+            ),
             (
                 format!("{}:pre_tool_use:1:0", path.display()),
                 hash("pre_tool_use", &json!("^Bash$"), COMMAND)
