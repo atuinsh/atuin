@@ -115,6 +115,7 @@ impl StatefulWidget for HistoryList<'_> {
                     state,
                     inverted: self.inverted,
                     alternate_highlight: self.alternate_highlight,
+                    selected_row_background: self.selected_row_background,
                     now: &self.now,
                     tz: self.tz,
                     indicator: self.indicator,
