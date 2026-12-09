@@ -450,6 +450,18 @@ fn output(content: &str) -> &str {
     rest
 }
 
+/// Whether tool output begins with a non-zero exit status from `run_command`.
+fn command_failed(out: &str) -> bool {
+    let first_line = out.lines().next().unwrap_or_default().trim();
+    let Some(code) = first_line
+        .strip_prefix("Command exited with code ")
+        .and_then(|rest| rest.strip_suffix('.'))
+    else {
+        return false;
+    };
+    code.parse::<i32>().is_ok_and(|n| n != 0)
+}
+
 /// The background task id in a running-tool notice (`Tool is running as a background task with
 /// task id: <id>`).
 fn background_task_id(content: &str) -> Option<&str> {
@@ -562,6 +574,13 @@ fn proto_timestamp(ts: Option<pb::Timestamp>) -> Option<Timestamp> {
     Timestamp::new(ts.seconds, ts.nanos).ok()
 }
 
+/// A tool call awaiting its output, with whether it is a shell `run_command` call.
+#[derive(Debug, Clone)]
+struct PendingCall {
+    id: ToolCallId,
+    is_run_command: bool,
+}
+
 /// Turns transcript lines into rows, in order: what each row goes on from, and which calls
 /// await their output.
 #[derive(Debug, Default)]
@@ -569,9 +588,9 @@ struct Reader {
     /// The newest row of each step index, which the next step goes on from.
     latest: HashMap<u64, Option<String>>,
     /// The calls of the last model response whose output hasn't been read yet, in call order.
-    pending: VecDeque<ToolCallId>,
-    /// Background task ids awaiting their completion system message, mapped to their tool call id.
-    tasks: HashMap<String, ToolCallId>,
+    pending: VecDeque<PendingCall>,
+    /// Background task ids awaiting their completion system message, mapped to their tool call.
+    tasks: HashMap<String, PendingCall>,
 }
 
 impl Reader {
@@ -632,7 +651,11 @@ impl Reader {
                         } else {
                             call.id
                         });
-                        self.pending.push_back(call_id.clone());
+                        let is_run_command = call.name == "run_command";
+                        self.pending.push_back(PendingCall {
+                            id: call_id.clone(),
+                            is_run_command,
+                        });
                         let input = serde_json::from_str(&call.arguments_json)
                             .unwrap_or(Value::String(call.arguments_json));
                         content.push(Content::ToolUse(ToolUse {
@@ -657,9 +680,9 @@ impl Reader {
                     (
                         Role::Tool,
                         vec![Content::ToolResult(ToolResult {
-                            call,
+                            call: call.id,
                             output: Value::String(body.to_owned()),
-                            error: failed,
+                            error: failed || (call.is_run_command && command_failed(body)),
                         })],
                         None,
                     )
@@ -677,10 +700,14 @@ impl Reader {
                     .as_ref()
                     .and_then(|m| m.tool_call.as_ref())
                     .filter(|c| !c.id.is_empty())
-                    .map(|c| ToolCallId::from(c.id.clone()));
-                let matched_call = if let Some(cid) = explicit_call {
-                    if let Some(pos) = self.pending.iter().position(|p| *p == cid) {
-                        self.pending.remove(pos);
+                    .map(|c| PendingCall {
+                        id: ToolCallId::from(c.id.clone()),
+                        is_run_command: c.name == "run_command",
+                    });
+                let matched_call = if let Some(mut cid) = explicit_call {
+                    if let Some(pos) = self.pending.iter().position(|p| p.id == cid.id) {
+                        let pending = self.pending.remove(pos).expect("position in bounds");
+                        cid.is_run_command |= pending.is_run_command;
                     }
                     Some(cid)
                 } else {
@@ -692,12 +719,13 @@ impl Reader {
                             self.tasks.insert(task_id.to_owned(), call);
                             (Role::System, vec![Content::Text(output(&text).to_owned())], None)
                         } else {
+                            let out = output(&text);
                             (
                                 Role::Tool,
                                 vec![Content::ToolResult(ToolResult {
-                                    call,
-                                    output: Value::String(output(&text).to_owned()),
-                                    error: failed,
+                                    call: call.id,
+                                    output: Value::String(out.to_owned()),
+                                    error: failed || (call.is_run_command && command_failed(out)),
                                 })],
                                 None,
                             )
@@ -779,7 +807,11 @@ impl Reader {
                 self.pending.clear();
                 for (n, call) in step.tool_calls.into_iter().enumerate() {
                     let call_id = ToolCallId::from(format!("{id}:{n}"));
-                    self.pending.push_back(call_id.clone());
+                    let is_run_command = call.name == "run_command";
+                    self.pending.push_back(PendingCall {
+                        id: call_id.clone(),
+                        is_run_command,
+                    });
                     content.push(Content::ToolUse(ToolUse {
                         id: call_id,
                         name: call.name,
@@ -792,22 +824,28 @@ impl Reader {
                     StopReason::ToolUse
                 });
                 model = step.model;
-                usage = Some(Usage {
-                    input: step.input_tokens,
-                    output: step.output_tokens,
-                    cache_read: step.cache_read_tokens,
-                    cache_write: None,
-                    reasoning: None,
-                });
+                if step.input_tokens.is_some()
+                    || step.output_tokens.is_some()
+                    || step.cache_read_tokens.is_some()
+                {
+                    usage = Some(Usage {
+                        input: step.input_tokens,
+                        output: step.output_tokens,
+                        cache_read: step.cache_read_tokens,
+                        cache_write: None,
+                        reasoning: None,
+                    });
+                }
                 (Role::Assistant, content)
             }
             ("SYSTEM", _) => {
                 if let Some((task_id, body)) = task_completion(text)
                     && let Some(call) = self.tasks.remove(task_id)
                 {
-                    let failed = step.status == "ERROR";
+                    let failed =
+                        step.status == "ERROR" || (call.is_run_command && command_failed(body));
                     (Role::Tool, vec![Content::ToolResult(ToolResult {
-                        call,
+                        call: call.id,
                         output: Value::String(body.to_owned()),
                         error: failed,
                     })])
@@ -829,10 +867,11 @@ impl Reader {
                             self.tasks.insert(task_id.to_owned(), call);
                             (Role::System, vec![Content::Text(output(text).to_owned())])
                         } else {
+                            let out = output(text);
                             (Role::Tool, vec![Content::ToolResult(ToolResult {
-                                call,
-                                output: Value::String(output(text).to_owned()),
-                                error: failed,
+                                call: call.id,
+                                output: Value::String(out.to_owned()),
+                                error: failed || (call.is_run_command && command_failed(out)),
                             })])
                         }
                     }

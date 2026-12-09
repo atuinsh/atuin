@@ -623,3 +623,106 @@ async fn resuming_from_sidecar_checkpoint_skips_sidecar_and_reads_new_lines() {
     assert_eq!(rows[0].0.generation, 0);
     assert_eq!(parent(&rows[0].1), Some("u1".to_owned()));
 }
+
+#[rstest]
+#[case::zero("Command exited with code 0.\n\nCommand output:\nok\n", false)]
+#[case::nonzero("Command exited with code 7.\n\nCommand output:\nAGY_FAIL_E2E\r\n", true)]
+#[case::negative("Command exited with code -1.", true)]
+#[case::nonzero_only_in_body(
+    "Command exited with code 0.\n\nCommand output:\nCommand exited with code 7.\n",
+    false
+)]
+#[case::plain_output("1: hello", false)]
+fn command_exit_status_detects_nonzero_codes(#[case] out: &str, #[case] failed: bool) {
+    assert_eq!(command_failed(out), failed);
+}
+
+/// A shell command that exits with a non-zero code is recorded as a tool error even when agy logs
+/// the step status as `DONE`.
+#[rstest]
+#[tokio::test]
+async fn nonzero_command_exit_marks_tool_result_as_error() {
+    let calls = json!([
+        {"name": "run_command", "args": {"CommandLine": "exit 7"}},
+        {"name": "run_command", "args": {"CommandLine": "exit 0"}},
+        {"name": "read_file", "args": {"Path": "/tmp/log.txt"}},
+        {"name": "run_command", "args": {"CommandLine": "sleep 5 && exit 2"}},
+    ]);
+    let bg_running = json!({
+        "step_index": 5, "source": "MODEL", "type": "GENERIC", "status": "RUNNING",
+        "created_at": "2026-11-20T04:36:29Z",
+        "content": "Created At: 2026-11-20T04:36:29Z\nTool is running as a background task with task id: c/task-9\n"
+    });
+    let bg_failed = json!({
+        "step_index": 6, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+        "created_at": "2026-11-20T04:36:49Z",
+        "content": "<SYSTEM_MESSAGE>\n[Message] sender=c/task-9 content=Task id \"c/task-9\" finished with result:\nCommand exited with code 2.\n\nCommand output:\nboom\n</SYSTEM_MESSAGE>"
+    });
+    let (_app, path) = conversation(&[
+        prompt(0, "run commands"),
+        reply(1, "", &calls),
+        output(2, "Command exited with code 7.\n\nCommand output:\nAGY_FAIL_E2E\r\n"),
+        output(3, "Command exited with code 0.\n\nCommand output:\nok\r\n"),
+        output(4, "Command exited with code 7.\n"),
+        bg_running,
+        bg_failed,
+    ]);
+
+    let rows = read(&path).await;
+    let call = |n: usize| ToolCallId::from(format!("{}:{n}", id(&rows[1])));
+    assert_eq!(rows[2].content(), [Content::ToolResult(ToolResult {
+        call: call(0),
+        output: json!("Command exited with code 7.\n\nCommand output:\nAGY_FAIL_E2E\r\n"),
+        error: true,
+    })]);
+    assert_eq!(rows[3].content(), [Content::ToolResult(ToolResult {
+        call: call(1),
+        output: json!("Command exited with code 0.\n\nCommand output:\nok\r\n"),
+        error: false,
+    })]);
+    assert_eq!(rows[4].content(), [Content::ToolResult(ToolResult {
+        call: call(2),
+        output: json!("Command exited with code 7.\n"),
+        error: false,
+    })]);
+    assert_eq!(rows[6].content(), [Content::ToolResult(ToolResult {
+        call: call(3),
+        output: json!("Command exited with code 2.\n\nCommand output:\nboom"),
+        error: true,
+    })]);
+}
+
+/// A planner response with no token fields leaves usage and turn id unset.
+#[rstest]
+#[case::all_absent(json!({}), None)]
+#[case::only_output(
+    json!({"output_tokens": 5}),
+    Some(Usage {
+        input: None,
+        output: Some(5),
+        cache_read: None,
+        cache_write: None,
+        reasoning: None,
+    })
+)]
+#[tokio::test]
+async fn planner_response_without_tokens_has_no_usage(
+    #[case] tokens: Value,
+    #[case] expected: Option<Usage>,
+) {
+    let mut step = json!({
+        "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+        "created_at": "2026-11-20T04:35:44Z", "model": "gemini-3.8-flash-high",
+        "content": "hello", "tool_calls": []
+    });
+    if let (Some(dst), Some(src)) = (step.as_object_mut(), tokens.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    let (_app, path) = conversation(&[prompt(0, "hi"), step]);
+
+    let rows = read(&path).await;
+    assert_eq!(rows[1].usage(), expected);
+    assert_eq!(rows[1].turn_id().is_some(), expected.is_some());
+}
