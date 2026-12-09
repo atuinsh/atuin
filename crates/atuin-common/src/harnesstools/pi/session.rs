@@ -35,8 +35,9 @@ use crate::harnesstools::session::model::{
     ToolResult, ToolUse, Usage,
 };
 use crate::harnesstools::session::{
-    Checkpoint, FilePatch, Listener, Message, MessageError, Observable, Patch, RuntimeError,
-    Session, SessionId, Sessions, WatchError, checkpoint_offset, modified_after, scan_sessions,
+    Change, Checkpoint, FilePatch, Hunk, Listener, Message, MessageError, Observable, Patch,
+    RuntimeError, Session, SessionId, Sessions, WatchError, checkpoint_offset, modified_after,
+    scan_sessions,
 };
 use crate::io::{FollowLines, PathLineReader, PooledReadLines};
 use crate::json::jsonl::JsonlExt;
@@ -321,15 +322,190 @@ impl Listener for PiListener {
     }
 }
 
-/// The file pi's `edit` tool changed, from the unified diff its result keeps (`details.patch`,
-/// headed by the file's path). Older pi kept only its own line-numbered diff (`details.diff`),
-/// which names no file: no patch is read from it.
-fn edit_patch(call: &ToolCallId, details: &serde_json::Value) -> Option<Patch> {
-    let files = FilePatch::from_diff(details["patch"].as_str()?);
+/// Extracts the file patch recorded by a pi or omp `edit` tool result.
+///
+/// Pi keeps a unified diff with file headers in `details.patch`. Omp keeps a line-numbered pipe
+/// diff in `details.diff` alongside `details.path` and `details.op`, or an array of those entries
+/// in `details.perFileResults`. Older pi kept only `details.diff` without a path, so no patch is
+/// returned when both `details.patch` and `details.path` are absent.
+fn edit_patch(
+    call: &ToolCallId,
+    tool_name: Option<&str>,
+    details: &serde_json::Value,
+) -> Option<Patch> {
+    if let Some(patch) = details["patch"].as_str() {
+        let files = FilePatch::from_diff(patch);
+        return (!files.is_empty()).then(|| Patch {
+            call: call.clone(),
+            files,
+        });
+    }
+    if !matches!(tool_name, Some("edit" | "apply_patch")) {
+        return None;
+    }
+    let files = omp_edit_files(details);
     (!files.is_empty()).then(|| Patch {
         call: call.clone(),
         files,
     })
+}
+
+fn omp_edit_files(details: &serde_json::Value) -> Vec<FilePatch> {
+    if let Some(results) = details["perFileResults"].as_array() {
+        return results.iter().filter_map(omp_file_patch).collect();
+    }
+    omp_file_patch(details).into_iter().collect()
+}
+
+fn omp_file_patch(entry: &serde_json::Value) -> Option<FilePatch> {
+    let path = entry["path"].as_str().filter(|p| !p.is_empty())?;
+    let hunks = parse_omp_diff(entry["diff"].as_str()?);
+    if hunks.is_empty() {
+        return None;
+    }
+    let change = match entry["op"].as_str() {
+        Some("create" | "add") => Change::Add,
+        Some("delete") => Change::Delete,
+        _ => Change::Update,
+    };
+    let (path, moved_to) = match (
+        entry["sourcePath"].as_str().filter(|p| !p.is_empty()),
+        entry["move"].as_str().filter(|p| !p.is_empty()),
+    ) {
+        (Some(source), Some(dest)) => (source.to_owned(), Some(dest.to_owned())),
+        _ => (path.to_owned(), None),
+    };
+    Some(FilePatch {
+        path,
+        change,
+        moved_to,
+        hunks,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum DiffLineKind {
+    Context,
+    Remove,
+    Add,
+}
+
+impl DiffLineKind {
+    const fn prefix(self) -> char {
+        match self {
+            Self::Context => ' ',
+            Self::Remove => '-',
+            Self::Add => '+',
+        }
+    }
+}
+
+#[derive(Default)]
+struct OmpHunkBuilder {
+    hunks: Vec<Hunk>,
+    lines: Vec<String>,
+    old_start: Option<u64>,
+    new_start: Option<u64>,
+    old_lines: u64,
+    new_lines: u64,
+    // Cumulative `new_lines - old_lines` across hunks that have already closed.
+    delta: i128,
+}
+
+impl OmpHunkBuilder {
+    fn push(&mut self, kind: DiffLineKind, num: u64, text: &str) {
+        match kind {
+            DiffLineKind::Context => {
+                self.old_start.get_or_insert(num.saturating_sub(self.old_lines));
+                self.old_lines = self.old_lines.saturating_add(1);
+                self.new_lines = self.new_lines.saturating_add(1);
+            }
+            DiffLineKind::Remove => {
+                self.old_start.get_or_insert(num.saturating_sub(self.old_lines));
+                self.old_lines = self.old_lines.saturating_add(1);
+            }
+            DiffLineKind::Add => {
+                self.new_start.get_or_insert(num.saturating_sub(self.new_lines));
+                self.new_lines = self.new_lines.saturating_add(1);
+            }
+        }
+        let prefix = kind.prefix();
+        self.lines.push(format!("{prefix}{text}"));
+    }
+
+    fn flush(&mut self) {
+        if self.lines.is_empty() {
+            return;
+        }
+        let clamp_u64 = |value: i128| u64::try_from(value.max(0)).unwrap_or(u64::MAX);
+        let old_start = match (self.old_start, self.new_start) {
+            (Some(old), _) => old,
+            (None, Some(new)) if self.old_lines == 0 => clamp_u64(i128::from(new) - self.delta - 1),
+            (None, Some(new)) => clamp_u64(i128::from(new) - self.delta),
+            (None, None) => 0,
+        };
+        let new_start = match (self.new_start, self.old_start) {
+            (Some(new), _) => new,
+            (None, Some(old)) if self.new_lines == 0 => clamp_u64(i128::from(old) + self.delta - 1),
+            (None, Some(old)) => clamp_u64(i128::from(old) + self.delta),
+            (None, None) => 0,
+        };
+        if let (Some(old), Some(new)) = (self.old_start, self.new_start) {
+            self.delta = (i128::from(new) + i128::from(self.new_lines))
+                - (i128::from(old) + i128::from(self.old_lines));
+        } else {
+            self.delta += i128::from(self.new_lines) - i128::from(self.old_lines);
+        }
+        self.hunks.push(Hunk {
+            old_start,
+            old_lines: self.old_lines,
+            new_start,
+            new_lines: self.new_lines,
+            lines: std::mem::take(&mut self.lines),
+        });
+        self.old_start = None;
+        self.new_start = None;
+        self.old_lines = 0;
+        self.new_lines = 0;
+    }
+}
+
+/// Parses omp's line-numbered pipe diff into unified diff hunks.
+///
+/// Context lines and removed lines carry old-file line numbers, and added lines carry new-file
+/// line numbers. Any non-diff line ends the current hunk. For example, a blank line, an ellipsis,
+/// or a hunk header starts a new hunk for subsequent diff lines.
+fn parse_omp_diff(diff: &str) -> Vec<Hunk> {
+    if diff.is_empty() {
+        return Vec::new();
+    }
+    let mut builder = OmpHunkBuilder::default();
+    for raw in diff.strip_suffix('\n').unwrap_or(diff).split('\n') {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        match parse_omp_diff_line(raw) {
+            Some((kind, num, text)) => builder.push(kind, num, text),
+            None => builder.flush(),
+        }
+    }
+    builder.flush();
+    builder.hunks
+}
+
+/// Parses one line of omp's pipe diff into its kind, line number, and text.
+fn parse_omp_diff_line(line: &str) -> Option<(DiffLineKind, u64, &str)> {
+    let kind = match line.as_bytes().first()? {
+        b' ' => DiffLineKind::Context,
+        b'-' => DiffLineKind::Remove,
+        b'+' => DiffLineKind::Add,
+        _ => return None,
+    };
+    let (gutter, text) = line[1..].split_once('|')?;
+    let digits = gutter.trim_start_matches(' ');
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = digits.parse::<u64>().ok()?;
+    Some((kind, num, text))
 }
 
 /// What the first line of a would-be session file says.
@@ -805,7 +981,7 @@ impl Message for PiMessage {
             Some("toolResult") => {
                 let call =
                     ToolCallId::from(message["toolCallId"].as_str().unwrap_or_default().to_owned());
-                let patch = edit_patch(&call, &message["details"]);
+                let patch = edit_patch(&call, message["toolName"].as_str(), &message["details"]);
                 let result = Content::ToolResult(ToolResult {
                     call,
                     output: message["content"].clone(),
@@ -2245,6 +2421,265 @@ mod tests {
             }],
         });
         assert_eq!(patch, expected);
+    }
+
+    fn tool_result_patch(tool_name: &str, details: &serde_json::Value) -> Option<Patch> {
+        let line = serde_json::json!({
+            "type": "message",
+            "id": "r1",
+            "parentId": "a1",
+            "timestamp": "2026-12-08T05:12:05.495Z",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "call_edit_1",
+                "toolName": tool_name,
+                "isError": false,
+                "details": details,
+                "content": [{"type": "text", "text": "ok"}],
+            }
+        });
+        let m: PiMessage = serde_json::from_value(line).unwrap();
+        m.content().into_iter().find_map(|c| match c {
+            Content::Patch(patch) => Some(patch),
+            _ => None,
+        })
+    }
+
+    #[rstest]
+    #[case::update(
+        serde_json::json!({
+            "diff": " 1|initial line\n+2|audit line 2",
+            "firstChangedLine": 2,
+            "op": "update",
+            "path": "/repo/hello.txt",
+        }),
+        Change::Update,
+        vec![Hunk {
+            old_start: 1,
+            old_lines: 1,
+            new_start: 1,
+            new_lines: 2,
+            lines: vec![" initial line".into(), "+audit line 2".into()],
+        }],
+    )]
+    #[case::create(
+        serde_json::json!({
+            "diff": "@@ -1,0 +1,2 @@\n+1|alpha\n+2|beta",
+            "firstChangedLine": 1,
+            "op": "create",
+            "path": "/repo/created.txt",
+        }),
+        Change::Add,
+        vec![Hunk {
+            old_start: 0,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: 2,
+            lines: vec!["+alpha".into(), "+beta".into()],
+        }],
+    )]
+    #[case::add_op(
+        serde_json::json!({
+            "diff": "+1|only line",
+            "op": "add",
+            "path": "/repo/added.txt",
+        }),
+        Change::Add,
+        vec![Hunk {
+            old_start: 0,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: 1,
+            lines: vec!["+only line".into()],
+        }],
+    )]
+    #[case::delete(
+        serde_json::json!({
+            "diff": "@@ -1,2 +1,0 @@\n-1|alpha\n-2|beta",
+            "firstChangedLine": 1,
+            "op": "delete",
+            "path": "/repo/deleted.txt",
+        }),
+        Change::Delete,
+        vec![Hunk {
+            old_start: 1,
+            old_lines: 2,
+            new_start: 0,
+            new_lines: 0,
+            lines: vec!["-alpha".into(), "-beta".into()],
+        }],
+    )]
+    #[case::default_op_when_missing(
+        serde_json::json!({
+            "diff": " 9|a | b\n-10|old | pipe\n+10|new | pipe\n+11|",
+            "path": "/repo/pipes.txt",
+        }),
+        Change::Update,
+        vec![Hunk {
+            old_start: 9,
+            old_lines: 2,
+            new_start: 9,
+            new_lines: 3,
+            lines: vec![" a | b".into(), "-old | pipe".into(), "+new | pipe".into(), "+".into()],
+        }],
+    )]
+    fn omp_edit_result_extracts_patch_from_pipe_diff(
+        #[case] details: serde_json::Value,
+        #[case] change: Change,
+        #[case] hunks: Vec<Hunk>,
+    ) {
+        let path = details["path"].as_str().unwrap().to_owned();
+        let patch = tool_result_patch("edit", &details).unwrap();
+        assert_eq!(patch, Patch {
+            call: ToolCallId::from("call_edit_1".to_owned()),
+            files: vec![FilePatch {
+                path,
+                change,
+                moved_to: None,
+                hunks,
+            }],
+        });
+    }
+
+    #[rstest]
+    #[case::hunk_headers(
+        "@@ -1,5 +1,5 @@\n 1|line 1\n-2|line 2\n+2|line TWO | with pipe\n 3|line 3\n 4|line 4\n \
+         5|line 5\n@@ -12,7 +12,8 @@\n 12|line 12\n 13|line 13\n 14|line 14\n-15|line \
+         15\n+15|line 15a\n+16|line 15b\n 16|line 16\n 17|line 17\n 18|line 18",
+        vec![
+            Hunk {
+                old_start: 1,
+                old_lines: 5,
+                new_start: 1,
+                new_lines: 5,
+                lines: vec![
+                    " line 1".into(),
+                    "-line 2".into(),
+                    "+line TWO | with pipe".into(),
+                    " line 3".into(),
+                    " line 4".into(),
+                    " line 5".into(),
+                ],
+            },
+            Hunk {
+                old_start: 12,
+                old_lines: 7,
+                new_start: 12,
+                new_lines: 8,
+                lines: vec![
+                    " line 12".into(),
+                    " line 13".into(),
+                    " line 14".into(),
+                    "-line 15".into(),
+                    "+line 15a".into(),
+                    "+line 15b".into(),
+                    " line 16".into(),
+                    " line 17".into(),
+                    " line 18".into(),
+                ],
+            },
+        ],
+    )]
+    #[case::ellipsis_with_delta(
+        " 1|a\n+2|b\n+3|c\n 2|d\n    ...\n 10|x\n-11|y\n 12|z",
+        vec![
+            Hunk {
+                old_start: 1,
+                old_lines: 2,
+                new_start: 1,
+                new_lines: 4,
+                lines: vec![" a".into(), "+b".into(), "+c".into(), " d".into()],
+            },
+            Hunk {
+                old_start: 10,
+                old_lines: 3,
+                new_start: 12,
+                new_lines: 2,
+                lines: vec![" x".into(), "-y".into(), " z".into()],
+            },
+        ],
+    )]
+    fn omp_pipe_diff_splits_multi_hunk_diffs(#[case] diff: &str, #[case] expected: Vec<Hunk>) {
+        let patch = tool_result_patch(
+            "edit",
+            &serde_json::json!({"path": "/repo/multi.txt", "op": "update", "diff": diff}),
+        )
+        .unwrap();
+        assert_eq!(patch.files[0].hunks, expected);
+    }
+
+    #[rstest]
+    fn omp_apply_patch_supports_per_file_results_and_moves() {
+        let patch = tool_result_patch(
+            "apply_patch",
+            &serde_json::json!({
+                "diff": "+1|new\n 1|keep",
+                "perFileResults": [
+                    {
+                        "path": "/repo/new.txt",
+                        "op": "create",
+                        "diff": "+1|new",
+                    },
+                    {
+                        "path": "/repo/dst.txt",
+                        "sourcePath": "/repo/src.txt",
+                        "move": "/repo/dst.txt",
+                        "op": "update",
+                        "diff": " 1|keep\n+2|moved",
+                    },
+                ],
+            }),
+        )
+        .unwrap();
+        assert_eq!(patch.files, vec![
+            FilePatch {
+                path: "/repo/new.txt".to_owned(),
+                change: Change::Add,
+                moved_to: None,
+                hunks: vec![Hunk {
+                    old_start: 0,
+                    old_lines: 0,
+                    new_start: 1,
+                    new_lines: 1,
+                    lines: vec!["+new".into()],
+                }],
+            },
+            FilePatch {
+                path: "/repo/src.txt".to_owned(),
+                change: Change::Update,
+                moved_to: Some("/repo/dst.txt".to_owned()),
+                hunks: vec![Hunk {
+                    old_start: 1,
+                    old_lines: 1,
+                    new_start: 1,
+                    new_lines: 2,
+                    lines: vec![" keep".into(), "+moved".into()],
+                }],
+            },
+        ]);
+    }
+
+    #[rstest]
+    #[case::empty_diff("edit", serde_json::json!({"path": "/repo/a.txt", "op": "update", "diff": ""}))]
+    #[case::non_diff_text(
+        "edit",
+        serde_json::json!({"path": "/repo/a.txt", "op": "update", "diff": "no diff lines here"})
+    )]
+    #[case::missing_path("edit", serde_json::json!({"op": "update", "diff": " 1|a\n+2|b"}))]
+    #[case::empty_path("edit", serde_json::json!({"path": "", "op": "update", "diff": " 1|a\n+2|b"}))]
+    #[case::non_edit_tool(
+        "bash",
+        serde_json::json!({"path": "/repo/a.txt", "op": "update", "diff": " 1|a\n+2|b"})
+    )]
+    #[case::read_tool(
+        "read",
+        serde_json::json!({"path": "/repo/a.txt", "diff": " 1|a\n+2|b"})
+    )]
+    fn omp_edit_patch_ignores_invalid_or_non_edit_results(
+        #[case] tool_name: &str,
+        #[case] details: serde_json::Value,
+    ) {
+        assert_eq!(tool_result_patch(tool_name, &details), None);
     }
 
     /// omp's `$code` (`$$code` kept out of context) runs in its Python kernel, with what it
