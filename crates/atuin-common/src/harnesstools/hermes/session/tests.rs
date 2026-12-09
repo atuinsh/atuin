@@ -567,6 +567,37 @@ async fn each_models_token_counts_are_a_usage_row() {
     assert!(read(&db, FAILED).await.iter().all(|m| m.usage().is_none()));
 }
 
+/// A usage row is yielded when any token counter is non-zero, including cache write and reasoning
+/// tokens alone.
+#[rstest]
+#[case::cache_write("cache_write_tokens", 120)]
+#[case::reasoning("reasoning_tokens", 45)]
+#[tokio::test]
+async fn usage_rows_count_cache_write_and_reasoning_tokens(
+    #[case] column: &str,
+    #[case] tokens: u64,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = store_in(dir.path(), &[SCHEMA, PROBE]).await;
+    execute_in(
+        &db,
+        &format!(
+            "INSERT INTO session_model_usage (session_id, model, billing_provider, task, \
+             {column}, first_seen, last_seen) VALUES
+                 ('{RESUMED}', 'grok-4.3', 'xai', '', {tokens}, 100.0, 200.0);"
+        ),
+    )
+    .await;
+    let messages = read(&db, RESUMED).await;
+    let spent: Vec<_> = messages.iter().filter_map(|m| m.usage()).collect();
+    assert_eq!(spent.len(), 1);
+    match column {
+        "cache_write_tokens" => assert_eq!(spent[0].cache_write, Some(tokens)),
+        "reasoning_tokens" => assert_eq!(spent[0].reasoning, Some(tokens)),
+        other => panic!("unexpected column: {other}"),
+    }
+}
+
 /// Every row of a subagent, its title row too, names the session that delegated to it.
 #[rstest]
 #[tokio::test]
