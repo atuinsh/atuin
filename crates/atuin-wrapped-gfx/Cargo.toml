@@ -13,7 +13,7 @@ version.workspace = true
 
 [dependencies]
 # a path, not `workspace = true`: the workspace table gains the entry when atuin depends on it
-atuin-wrapped-film = { path = "film", version = "18.26.0" }
+atuin-wrapped-film = { path = "film", version = "18.27.0" }
 base64 = { workspace = true }
 bytemuck = { version = "1", features = ["derive"] }
 clap = { workspace = true }
