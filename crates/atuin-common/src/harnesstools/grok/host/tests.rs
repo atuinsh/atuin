@@ -508,10 +508,11 @@ async fn a_symlinked_home_finds_its_sessions(dirs: Dirs) {
 
 mod writing {
     use super::*;
-    use crate::harnesstools::grok::host::store::{self, turn_parts};
+    use crate::harnesstools::grok::host::store::{self, turn_parts, wire};
     use crate::harnesstools::grok::host::write::{self, WriteError};
     use crate::harnesstools::rehydrate::RehydrateMessage;
     use crate::harnesstools::session::model::{ToolResult, ToolUse};
+    use crate::harnesstools::session::{FilePatch, Patch};
 
     fn row(id: &str, role: Role, at_s: i64, content: Vec<Content>) -> RehydrateMessage {
         RehydrateMessage {
@@ -671,6 +672,106 @@ mod writing {
         assert_eq!(texts(&read_all(&dirs).await), ["one", "a", "c"]);
         let (_, turns) = root_and_turns(&path).await;
         assert_eq!(turns, [(Some("r1".to_owned()), 2)], "the first \"a\", then \"c\"");
+    }
+
+    /// The steps of the session's last turn: each one's tool (its `ToolCall` field; `None` for
+    /// text) and call id, and the diff of each edit.
+    async fn last_turn_tools(path: &Path) -> (Vec<(Option<u32>, String)>, Vec<String>) {
+        let mut conn = store::connect_read(path).await.unwrap();
+        let meta = store::read_meta(&mut conn).await.unwrap();
+        let root =
+            Root::decode(&store::blob(&mut conn, meta.root.unwrap()).await.unwrap()).unwrap();
+        let turn = store::blob(&mut conn, *root.turns.last().unwrap()).await.unwrap();
+        let (_, steps, _) = turn_parts(&turn).unwrap();
+        let (mut tools, mut diffs) = (Vec::new(), Vec::new());
+        for step in steps {
+            let step = store::blob(&mut conn, step).await.unwrap();
+            let Some(tool) = wire::bytes(&wire::fields(&step).unwrap(), 2) else {
+                tools.push((None, String::new()));
+                continue;
+            };
+            let tool = wire::fields(tool).unwrap();
+            let kind = tool.iter().map(|f| f.number).find(|n| *n < 50).unwrap();
+            tools.push((Some(kind), wire::string(&tool, 57).unwrap().clone()));
+            if kind == 12 {
+                let call = wire::fields(wire::bytes(&tool, 12).unwrap()).unwrap();
+                let result = wire::fields(wire::bytes(&call, 2).unwrap()).unwrap();
+                let edited = wire::fields(wire::bytes(&result, 1).unwrap()).unwrap();
+                diffs.push(wire::string(&edited, 5).unwrap().clone());
+            }
+        }
+        (tools, diffs)
+    }
+
+    fn call(id: &str, at: i64, name: &str, input: Value, said: &str) -> [RehydrateMessage; 2] {
+        let id = ToolCallId::from(id.to_owned());
+        let result = ToolResult {
+            call: id.clone(),
+            output: json!(said),
+            error: false,
+        };
+        [
+            row(&format!("a-{id}"), Role::Assistant, at, vec![Content::ToolUse(ToolUse {
+                id: id.clone(),
+                name: name.to_owned(),
+                input,
+            })]),
+            row(&format!("t-{id}"), Role::Tool, at + 1, vec![Content::ToolResult(result)]),
+        ]
+    }
+
+    /// Calls Grok Build has a tool of its own for show as its own, an edit with its diff, one
+    /// step to a file; others as MCP calls. A cut after a call keeps every file it edited.
+    #[rstest]
+    #[tokio::test]
+    async fn calls_show_as_grok_builds_own_where_it_has_the_tool(dirs: Dirs) {
+        let path = two_turns(&dirs).await;
+        let (root, _) = root_and_turns(&path).await;
+        let mut edit = call("c4", 18, "apply_patch", json!({"input": "*** Begin Patch"}), "Done");
+        edit[1].content.push(Content::Patch(Patch {
+            call: ToolCallId::from("c4".to_owned()),
+            files: vec![
+                FilePatch::between("a.txt".to_owned(), Some("hello\n"), "bye\n"),
+                FilePatch::added("b.txt".to_owned(), "new\n"),
+            ],
+        }));
+        let rows: Vec<RehydrateMessage> = [
+            vec![row("u1", Role::User, 10, vec![Content::Text("go".to_owned())])],
+            call("c1", 12, "Bash", json!({"command": "ls", "description": "List"}), "a.txt\n")
+                .into(),
+            call("c2", 14, "Read", json!({"file_path": "/w/a.txt"}), "hello\n").into(),
+            call("c3", 16, "Glob", json!({"pattern": "*.txt"}), "a.txt\nb.txt\n").into(),
+            edit.into(),
+            call("c5", 20, "web_fetch", json!({"url": "https://example.invalid"}), "page").into(),
+        ]
+        .concat();
+        write::write(&path, &root, None, &rows).await.unwrap();
+        let (tools, diffs) = last_turn_tools(&path).await;
+        let shown: Vec<(Option<u32>, &str)> =
+            tools.iter().map(|(k, id)| (*k, id.as_str())).collect();
+        assert_eq!(shown, [
+            (Some(1), "c1"),
+            (Some(8), "c2"),
+            (Some(4), "c3"),
+            (Some(12), "c4"),
+            (Some(12), "c4#1"),
+            (Some(15), "c5"),
+        ]);
+        assert!(diffs[0].contains("-hello\n+bye"), "{}", diffs[0]);
+        assert!(diffs[1].starts_with("--- /dev/null\n+++ b.txt"), "{}", diffs[1]);
+        let records = read_all(&dirs).await;
+        assert!(
+            texts(&records).contains(&"call c4".to_owned()),
+            "the model's calls are as they were"
+        );
+
+        let (root, _) = root_and_turns(&path).await;
+        let kept = records.len() - 1 - 2;
+        let more = [row("a9", Role::Assistant, 30, vec![Content::Text("then".to_owned())])];
+        write::write(&path, &root, Some(kept), &more).await.unwrap();
+        let (tools, _) = last_turn_tools(&path).await;
+        let ids: Vec<&str> = tools.iter().map(|(_, id)| id.as_str()).collect();
+        assert_eq!(ids, ["c1", "c2", "c3", "c4", "c4#1", ""]);
     }
 
     #[rstest]

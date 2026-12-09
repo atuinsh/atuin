@@ -485,8 +485,9 @@ synced messages:
   up nor switched, since they take only new sessions from Atuin: a copy behind,
   or gone another way, forks. Grok Build 2.0 ("unified") sessions catch up and
   switch in Grok Build's own database. Grok Build shows the messages Atuin adds
-  like its own, with tool calls from other agents shown as calls of an `atuin`
-  MCP server. A switch can't cut into what Grok Build copied from a session
+  like its own. Shell commands, file reads, globs and edits show as Grok
+  Build's own tools, edits with their diffs; other tool calls show as calls of
+  an `atuin` MCP server. A switch can't cut into what Grok Build copied from a session
   it kept before version 2, so a branch that leaves there forks.
 
 Atuin never merges branches, and never writes to a session its agent has open.

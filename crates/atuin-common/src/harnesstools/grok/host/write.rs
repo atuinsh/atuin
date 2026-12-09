@@ -9,9 +9,10 @@
 //! - **Each message names its row**: `providerOptions.atuin.id`, the source id it was captured
 //!   under, and `providerOptions.atuin.ts`, its time. Re-captured, it reads back as that row, so
 //!   nothing is pushed again.
-//! - **Calls show as MCP calls** of an `atuin` server: Grok Build keeps a typed record for each
-//!   tool of its own, and another agent's tools are none of them. The model sees each call and its
-//!   result as it was.
+//! - **Calls show as Grok Build's own** where it has a tool that does the same (see [`native`]):
+//!   shell commands, file reads, globs, and the edits a call made, with their diffs, from the
+//!   patches captured with it. Other calls show as MCP calls of an `atuin` server. The model sees
+//!   each call and its result as it was.
 //! - **Prompts are wrapped** in `<user_query>`, as Grok Build sends them; context rows (a
 //!   compaction's summary, a continuation's marker) are written as context it sends the same way,
 //!   and reasoning is dropped, as its provider signature can't be made up.
@@ -29,7 +30,7 @@ use super::store::{self, BlobId, Root, StoreError, turn, wire};
 use crate::harnesstools::rehydrate::{
     Flatten, RehydrateMessage, UNCAPTURED_OUTPUT, flatten_uncaptured_calls,
 };
-use crate::harnesstools::session::{Content, Role};
+use crate::harnesstools::session::{Change, Content, FilePatch, Patch, Role};
 
 /// The MCP server written calls are shown under.
 const SERVER: &str = "atuin";
@@ -47,6 +48,49 @@ mod mcp {
     pub const SERVER: u32 = 4;
     pub const TOOL: u32 = 5;
     pub const SERVER_NAME: u32 = 9;
+}
+
+/// Grok Build's own tools, as `ToolCall` fields, and the fields of their calls: each has its
+/// arguments and its result, whose `success` (or `failure`, a shell's) says what it did.
+mod native {
+    pub const SHELL: u32 = 1;
+    pub const GLOB: u32 = 4;
+    pub const READ: u32 = 8;
+    pub const EDIT: u32 = 12;
+    pub const ARGS: u32 = 1;
+    pub const RESULT: u32 = 2;
+    pub const SUCCESS: u32 = 1;
+    pub const FAILURE: u32 = 2;
+    /// `ShellToolCall.description`, and `ShellArgs`, `ShellSuccess`/`ShellFailure`.
+    pub const SHELL_LABEL: u32 = 3;
+    pub const SHELL_COMMAND: u32 = 1;
+    pub const SHELL_CALL_ID: u32 = 4;
+    pub const SHELL_DESCRIPTION: u32 = 15;
+    pub const SHELL_EXIT: u32 = 3;
+    pub const SHELL_STDOUT: u32 = 5;
+    pub const SHELL_OUTPUT: u32 = 10;
+    /// `ReadToolArgs`, `ReadToolSuccess`.
+    pub const READ_PATH: u32 = 1;
+    pub const READ_CONTENT: u32 = 1;
+    pub const READ_LINES: u32 = 4;
+    pub const READ_RESULT_PATH: u32 = 7;
+    /// `GlobToolArgs`, `GlobToolSuccess`.
+    pub const GLOB_PATTERN: u32 = 2;
+    pub const GLOB_RESULT_PATTERN: u32 = 1;
+    pub const GLOB_FILES: u32 = 3;
+    pub const GLOB_TOTAL: u32 = 4;
+    /// `EditArgs` (a `write`, or a `str_replace` of `old_string`), `EditSuccess`.
+    pub const EDIT_PATH: u32 = 1;
+    pub const EDIT_CONTENT: u32 = 6;
+    pub const EDIT_WRITE: u32 = 8;
+    pub const EDIT_REPLACE: u32 = 9;
+    pub const REPLACE_INPUT: u32 = 1;
+    pub const REPLACE_OLD: u32 = 1;
+    pub const EDITED_PATH: u32 = 1;
+    pub const EDITED_ADDED: u32 = 3;
+    pub const EDITED_REMOVED: u32 = 4;
+    pub const EDITED_DIFF: u32 = 5;
+    pub const EDITED_MESSAGE: u32 = 8;
 }
 
 /// Why a write was refused.
@@ -262,6 +306,190 @@ fn text_step(said: &str, at: u64) -> Vec<u8> {
     step
 }
 
+/// `fields` as a message: each a field number and its bytes, or a number.
+fn message_of(fields: &[(u32, Field<'_>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (number, field) in fields {
+        match field {
+            Field::Bytes(bytes) => wire::put_bytes(&mut out, *number, bytes),
+            Field::Uint(n) => wire::put_uint(&mut out, *number, *n),
+        }
+    }
+    out
+}
+
+enum Field<'a> {
+    Bytes(&'a [u8]),
+    Uint(u64),
+}
+
+/// The step of call `id`: its `ToolCall` field `tool`, holding `call`.
+fn tool_step(tool: u32, call: &[u8], id: &str, at: u64) -> Vec<u8> {
+    let tool = message_of(&[
+        (tool, Field::Bytes(call)),
+        (turn::CALL_ID, Field::Bytes(id.as_bytes())),
+        (turn::CALL_STARTED, Field::Uint(at)),
+        (turn::CALL_DONE, Field::Uint(at)),
+    ]);
+    message_of(&[(turn::STEP_TOOL, Field::Bytes(&tool))])
+}
+
+/// A call of `args` answered by `result`, as a Grok Build call holds them.
+fn native_call(args: &[u8], result: &[u8]) -> Vec<u8> {
+    message_of(&[(native::ARGS, Field::Bytes(args)), (native::RESULT, Field::Bytes(result))])
+}
+
+/// The string `args` gives under the first of `keys` it has.
+fn arg<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| args[*key].as_str()).filter(|s| !s.is_empty())
+}
+
+/// The command a shell call runs, as one line.
+fn command(args: &Value) -> Option<String> {
+    if let Some(command) = arg(args, &["command", "cmd"]) {
+        return Some(command.to_owned());
+    }
+    let words: Vec<&str> = args["cmd"].as_array()?.iter().filter_map(Value::as_str).collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// The step of a call of tool `name` with `args`, answered `result`, as Grok Build's own tool
+/// that does the same: a shell, read or glob. `None` for a call of another tool.
+fn native_step(
+    id: &str,
+    name: &str,
+    args: &Value,
+    result: &str,
+    error: bool,
+    at: u64,
+) -> Option<Vec<u8>> {
+    let tool = name.to_ascii_lowercase();
+    if tool.contains("shell") || tool.contains("bash") || tool == "exec_command" {
+        let command = command(args)?;
+        let label = arg(args, &["description"]).unwrap_or(&command);
+        // Grok Build's own results start with the command's exit status.
+        let (exit, output) = match result.strip_prefix("exit: ").and_then(|r| r.split_once('\n')) {
+            Some((code, rest)) if code.parse::<u64>().is_ok() => (code.parse().unwrap_or(0), rest),
+            _ => (u64::from(error), result),
+        };
+        let asked = message_of(&[
+            (native::SHELL_COMMAND, Field::Bytes(command.as_bytes())),
+            (native::SHELL_CALL_ID, Field::Bytes(id.as_bytes())),
+            (native::SHELL_DESCRIPTION, Field::Bytes(label.as_bytes())),
+        ]);
+        let ran = message_of(&[
+            (native::SHELL_COMMAND, Field::Bytes(command.as_bytes())),
+            (native::SHELL_EXIT, Field::Uint(exit)),
+            (native::SHELL_STDOUT, Field::Bytes(output.as_bytes())),
+            (native::SHELL_OUTPUT, Field::Bytes(output.as_bytes())),
+        ]);
+        let outcome = if exit == 0 {
+            native::SUCCESS
+        } else {
+            native::FAILURE
+        };
+        let mut call = native_call(&asked, &message_of(&[(outcome, Field::Bytes(&ran))]));
+        wire::put_bytes(&mut call, native::SHELL_LABEL, label.as_bytes());
+        return Some(tool_step(native::SHELL, &call, id, at));
+    }
+    if matches!(tool.as_str(), "read" | "read_file" | "view_file") {
+        let path = arg(args, &["path", "file_path", "filePath", "absolute_path", "target_file"])?;
+        let lines = u64::try_from(result.lines().count()).unwrap_or(u64::MAX);
+        let read = message_of(&[
+            (native::READ_CONTENT, Field::Bytes(result.as_bytes())),
+            (native::READ_LINES, Field::Uint(lines)),
+            (native::READ_RESULT_PATH, Field::Bytes(path.as_bytes())),
+        ]);
+        let call = native_call(
+            &message_of(&[(native::READ_PATH, Field::Bytes(path.as_bytes()))]),
+            &message_of(&[(native::SUCCESS, Field::Bytes(&read))]),
+        );
+        return Some(tool_step(native::READ, &call, id, at));
+    }
+    if tool.contains("glob") {
+        let pattern = arg(args, &["glob_pattern", "pattern"])?;
+        // Grok Build lists the files found as `- <file>`; other agents one to a line.
+        let listed: Vec<&str> = result.lines().filter_map(|l| l.strip_prefix("- ")).collect();
+        let files: Vec<&str> = if listed.is_empty() {
+            result.lines().map(str::trim).filter(|l| !l.is_empty()).collect()
+        } else {
+            listed
+        };
+        let mut found =
+            message_of(&[(native::GLOB_RESULT_PATTERN, Field::Bytes(pattern.as_bytes()))]);
+        for file in &files {
+            wire::put_bytes(&mut found, native::GLOB_FILES, file.as_bytes());
+        }
+        wire::put_uint(
+            &mut found,
+            native::GLOB_TOTAL,
+            u64::try_from(files.len()).unwrap_or(u64::MAX),
+        );
+        let call = native_call(
+            &message_of(&[(native::GLOB_PATTERN, Field::Bytes(pattern.as_bytes()))]),
+            &message_of(&[(native::SUCCESS, Field::Bytes(&found))]),
+        );
+        return Some(tool_step(native::GLOB, &call, id, at));
+    }
+    None
+}
+
+/// The step of an edit of `file` by call `id`, answered `result`, as Grok Build's own: a write of
+/// an added file, else a replacement of what the change removed, with the change's diff.
+fn edit_step(id: &str, file: &FilePatch, result: &str, at: u64) -> Vec<u8> {
+    let (old, new) = (file.side('-'), file.side('+'));
+    let how = if file.change == Change::Add {
+        (native::EDIT_WRITE, Vec::new())
+    } else {
+        let input = message_of(&[(native::REPLACE_OLD, Field::Bytes(old.as_bytes()))]);
+        (native::EDIT_REPLACE, message_of(&[(native::REPLACE_INPUT, Field::Bytes(&input))]))
+    };
+    let args = message_of(&[
+        (native::EDIT_PATH, Field::Bytes(file.path.as_bytes())),
+        (native::EDIT_CONTENT, Field::Bytes(new.as_bytes())),
+        (how.0, Field::Bytes(&how.1)),
+    ]);
+    let diff = file.unified();
+    let edited = message_of(&[
+        (native::EDITED_PATH, Field::Bytes(file.path.as_bytes())),
+        (native::EDITED_ADDED, Field::Uint(u64::try_from(file.additions()).unwrap_or(u64::MAX))),
+        (native::EDITED_REMOVED, Field::Uint(u64::try_from(file.deletions()).unwrap_or(u64::MAX))),
+        (native::EDITED_DIFF, Field::Bytes(diff.as_bytes())),
+        (native::EDITED_MESSAGE, Field::Bytes(result.as_bytes())),
+    ]);
+    let call = native_call(&args, &message_of(&[(native::SUCCESS, Field::Bytes(&edited))]));
+    tool_step(native::EDIT, &call, id, at)
+}
+
+/// The steps of a call of tool `name` with `args`, answered `result`, that made `patch`: Grok
+/// Build's own where it has a tool that does the same, each file it edited as an edit of its own
+/// (the second and later under `<id>#<n>`), else an MCP call of [`SERVER`].
+fn call_steps(
+    id: &str,
+    name: &str,
+    args: &Value,
+    (result, error): (&str, bool),
+    patch: Option<&Patch>,
+    at: u64,
+) -> Vec<Vec<u8>> {
+    let files = patch.map_or(&[][..], |p| p.files.as_slice());
+    let mut steps: Vec<Vec<u8>> =
+        native_step(id, name, args, result, error, at).into_iter().collect();
+    if steps.is_empty() && files.is_empty() {
+        steps.push(call_step(id, name, args, result, at));
+    }
+    let shown = steps.len();
+    for (n, file) in files.iter().enumerate() {
+        let id = if n + shown == 0 {
+            id.to_owned()
+        } else {
+            format!("{id}#{}", n + shown)
+        };
+        steps.push(edit_step(&id, file, result, at));
+    }
+    steps
+}
+
 /// The step of a call of tool `name` with `args`, answered `result`, as an MCP call of
 /// [`SERVER`].
 fn call_step(id: &str, name: &str, args: &Value, result: &str, at: u64) -> Vec<u8> {
@@ -307,12 +535,20 @@ fn call_step(id: &str, name: &str, args: &Value, result: &str, at: u64) -> Vec<u
 /// the session's last turn, and a turn per prompt. Each prompt is given its turn's request id,
 /// which is how a reader finds its turn.
 fn turns(messages: &mut [(String, Value)]) -> (Vec<Vec<u8>>, Vec<NewTurn>) {
-    let results: HashMap<String, String> = messages
-        .iter()
-        .filter(|(_, m)| m["role"] == "tool")
+    let answers = messages.iter().filter(|(_, m)| m["role"] == "tool");
+    let results: HashMap<String, (String, bool)> = answers
+        .clone()
         .flat_map(|(_, m)| m["content"].as_array().into_iter().flatten())
         .filter_map(|part| {
-            Some((part["toolCallId"].as_str()?.to_owned(), part["result"].as_str()?.to_owned()))
+            let said = part["result"].as_str()?.to_owned();
+            Some((part["toolCallId"].as_str()?.to_owned(), (said, part["isError"] == true)))
+        })
+        .collect();
+    let patches: HashMap<String, Patch> = answers
+        .filter_map(|(_, m)| m["providerOptions"]["atuin"]["patches"].as_object())
+        .flatten()
+        .filter_map(|(call, patch)| {
+            Some((call.clone(), serde_json::from_value(patch.clone()).ok()?))
         })
         .collect();
     let (mut leading, mut new): (Vec<Vec<u8>>, Vec<NewTurn>) = (Vec::new(), Vec::new());
@@ -339,14 +575,23 @@ fn turns(messages: &mut [(String, Value)]) -> (Vec<Vec<u8>>, Vec<NewTurn>) {
                 });
             }
             Some("assistant") => {
-                let steps = parts.iter().filter_map(|p| match p["type"].as_str()? {
-                    "text" => Some(text_step(p["text"].as_str()?, at)),
-                    "tool-call" => {
-                        let id = p["toolCallId"].as_str()?;
-                        let result = results.get(id).map_or(UNCAPTURED_OUTPUT, String::as_str);
-                        Some(call_step(id, p["toolName"].as_str()?, &p["args"], result, at))
+                let steps = parts.iter().flat_map(|p| match p["type"].as_str() {
+                    Some("text") => {
+                        p["text"].as_str().map(|said| text_step(said, at)).into_iter().collect()
                     }
-                    _ => None,
+                    Some("tool-call") => {
+                        let (Some(id), Some(name)) =
+                            (p["toolCallId"].as_str(), p["toolName"].as_str())
+                        else {
+                            return Vec::new();
+                        };
+                        let result =
+                            results.get(id).map_or((UNCAPTURED_OUTPUT, false), |(said, error)| {
+                                (said.as_str(), *error)
+                            });
+                        call_steps(id, name, &p["args"], result, patches.get(id), at)
+                    }
+                    _ => Vec::new(),
                 });
                 match new.last_mut() {
                     Some(turn) => turn.steps.extend(steps),
@@ -461,6 +706,15 @@ async fn kept_turns(
         for key in jsons[*at..].iter().flat_map(message_keys) {
             if let Some(off) = step_keys[upto..].iter().position(|k| k.as_ref() == Some(&key)) {
                 upto += off + 1;
+                // The other files a call edited: `<id>#<n>` (see [`call_steps`]).
+                let more = format!("{key}#");
+                while step_keys
+                    .get(upto)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|k| k.starts_with(&more))
+                {
+                    upto += 1;
+                }
             }
         }
         if upto == steps.len() {
