@@ -33,6 +33,8 @@ use std::{
     time::Instant,
 };
 
+pub use atuin_wrapped_film::Terminals;
+
 use self::geometry::Fit;
 #[cfg(unix)]
 use self::{
@@ -52,6 +54,15 @@ pub struct Hints {
     tmux_pane: Option<String>,
     ssh: Ssh,
     zellij: Zellij,
+    rex: Rex,
+}
+
+/// Whether `REX_BLOCK` is non-empty, which Rex does in its terminals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rex {
+    #[default]
+    No,
+    Yes,
 }
 
 /// Whether `ZELLIJ` is set, which zellij does in its panes.
@@ -71,8 +82,8 @@ pub enum Ssh {
 }
 
 impl Hints {
-    /// Reads `TERM`, `TERM_PROGRAM`, `TMUX_PANE`, `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY`
-    /// and `ZELLIJ` through `get`; values that aren't UTF-8 count as unset. Pass a closure:
+    /// Reads `TERM`, `TERM_PROGRAM`, `TMUX_PANE`, `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY`,
+    /// `ZELLIJ` and `REX_BLOCK` through `get`; values that aren't UTF-8 count as unset. Pass a closure:
     /// `|name| atuin_common::env::var_os(name)`, since the generic function item itself doesn't
     /// satisfy the bound.
     pub fn from_lookup(get: impl Fn(&str) -> Option<OsString>) -> Self {
@@ -91,6 +102,11 @@ impl Hints {
                 Zellij::Yes
             } else {
                 Zellij::No
+            },
+            rex: if set("REX_BLOCK") {
+                Rex::Yes
+            } else {
+                Rex::No
             },
         }
     }
@@ -113,6 +129,10 @@ impl Hints {
 
     pub(crate) const fn zellij(&self) -> Zellij {
         self.zellij
+    }
+
+    pub(crate) const fn rex(&self) -> Rex {
+        self.rex
     }
 }
 
@@ -141,6 +161,8 @@ pub enum TmuxPassthrough {
 pub struct ProbeOptions {
     pub backend: BackendChoice,
     pub tmux: TmuxPassthrough,
+    /// The terminals that an automatic backend choice plays in.
+    pub terminals: Terminals,
 }
 
 #[derive(Debug)]
@@ -180,6 +202,13 @@ pub enum Unsupported {
     },
     #[display("{terminal} shows images, but not well enough to play the film")]
     BrokenGraphics {
+        terminal: TerminalName,
+    },
+    #[display(
+        "{terminal} isn't one of the terminals that the film is known to play well in: kitty, \
+         Ghostty, iTerm2 and Rex"
+    )]
+    Unproven {
         terminal: TerminalName,
     },
     #[display("the window is {cols}x{rows} cells; the film needs at least 80x24 and 480x270 px")]

@@ -12,12 +12,24 @@ pub use locate::{Locate, Located, locate};
 
 /// The hidden atuin subcommand that plays the film, before `--protocol`.
 pub const COMMAND: [&str; 2] = ["wrapped-gfx", "play"];
+/// The side-car's flag for [`Terminals::Any`].
+pub const ANY_TERMINAL: &str = "--any-terminal";
 /// The protocol a parent of this version speaks.
 pub const PROTOCOL: u16 = 1;
 /// The protocols a side-car of this version accepts.
 pub const PROTOCOLS: RangeInclusive<u16> = 1..=1;
 /// The exit status of a panic in the side-car.
 pub const PANIC_EXIT: u8 = 101;
+
+/// The terminals that the side-car plays the film in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Terminals {
+    /// The terminals in which the film is known to play well: kitty, Ghostty, iTerm2 and Rex.
+    #[default]
+    Proven,
+    /// Any terminal that can show the film's images.
+    Any,
+}
 
 /// How the side-car ended, as its exit status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

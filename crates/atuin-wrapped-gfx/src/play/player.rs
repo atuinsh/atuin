@@ -139,7 +139,7 @@ mod unix {
         EndReason, FrameTiming, KittyReply, Latency, MediumChange, QualityStep, Report, SceneReport,
     };
     use crate::play::slot::{Control, Slot};
-    use crate::play::{Acks, Blur, Fps, PlayError, PlayOptions};
+    use crate::play::{Acks, Blur, FirstFrames, Fps, PlayError, PlayOptions};
     use crate::sixel::{self, SixelEncoder};
     use crate::size::{CellSize, FrameBox, Grid, PixelScale};
     use crate::term::geometry::{self, Fit, Placement, Unfit};
@@ -407,7 +407,9 @@ mod unix {
                 needs_clear: !is_kitty,
                 first_sent: false,
                 first_answer: None,
-                trial: (caps.fence != FenceKind::Clock).then(pacer::Trial::default),
+                trial: (caps.fence != FenceKind::Clock
+                    && options.first_frames == FirstFrames::Checked)
+                    .then(pacer::Trial::default),
                 too_slow: None,
                 unfit: None,
                 focus_reports: false,
@@ -1048,6 +1050,7 @@ mod unix {
                 return;
             };
             if !self.first_sent
+                && self.options.first_frames == FirstFrames::Checked
                 && let Err(unfit) = geometry::check_fit(fit, self.grid, placement, budget)
             {
                 log_placement(placement, self.grid, self.cell, live.caps.scale);

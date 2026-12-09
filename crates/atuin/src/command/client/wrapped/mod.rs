@@ -5,6 +5,7 @@ use std::sync::Arc;
 use atuin_client::database::Sqlite;
 use atuin_client::settings::Settings;
 use atuin_common::logs::LogConfig;
+use atuin_wrapped_film::Terminals;
 use eyre::{Result, ensure};
 use futures_util::future::Either;
 use jiff::Timestamp;
@@ -42,20 +43,33 @@ mod summary;
 mod verdict;
 mod wording;
 
+/// Which version of the film plays on a terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum Mode {
+    /// The gfx version in the terminals where it's known to play well, and the TUI version elsewhere
+    #[default]
+    Auto,
+    /// The gfx version in any terminal that can show it, or an error
+    Gfx,
+    /// The TUI version
+    Tui,
+}
+
 /// Plays the year in the terminal full screen, or prints the year's summary card when stdout isn't
 /// a terminal.
 ///
-/// `demo` plays the film on a synthetic user's facts, and only debug builds accept it. An action
+/// `mode` picks the version of the film. `demo` plays the film on a synthetic user's facts, and only debug builds accept it. An action
 /// that the viewer picks in a demo, such as adding an alias or copying the card, changes nothing.
 /// For a year in which the film wouldn't show any scene, both paths print a message that says so.
 #[instrument(level = "trace", skip_all, err)]
 pub async fn run(
     year: Option<i32>,
+    mode: Mode,
     demo: Option<DemoProfile>,
     db: &Sqlite,
     settings: Arc<Settings>,
 ) -> Result<()> {
-    run_on(StdoutTarget::detect(), year, demo, db, settings).await
+    run_on(StdoutTarget::detect(), year, mode, demo, db, settings).await
 }
 
 /// Plays the year in the terminal full screen if `stdout` is a terminal, or prints the year's
@@ -63,6 +77,7 @@ pub async fn run(
 async fn run_on(
     stdout: StdoutTarget,
     year: Option<i32>,
+    mode: Mode,
     demo: Option<DemoProfile>,
     db: &Sqlite,
     settings: Arc<Settings>,
@@ -90,10 +105,16 @@ async fn run_on(
     let effects = effects(demo);
     let build = |facts: &Facts| feature(facts, &env, effects);
     let perform = |action: &Action| perform_action(action, effects, &env);
+    let facts: sidecar::LoadFacts<'_> = Box::pin(facts);
+    let terminals = match mode {
+        Mode::Auto => Terminals::Proven,
+        Mode::Gfx => Terminals::Any,
+        Mode::Tui => return play(opening, facts, build, perform).await,
+    };
     // The shader film plays when the terminal and the GPU can; otherwise the facts, maybe still
     // loading, go on to the cell film.
-    let facts: sidecar::LoadFacts<'_> = Box::pin(facts);
-    let facts = match sidecar::play(number, demo.is_some(), facts, &build, &perform).await? {
+    let played = sidecar::play(number, demo.is_some(), facts, terminals, &build, &perform).await?;
+    let facts = match played {
         sidecar::Outcome::Played => return Ok(()),
         sidecar::Outcome::Declined(facts) => facts,
     };
@@ -478,7 +499,7 @@ mod tests {
         let settings = settings_in(&home);
         let db = database(&settings, &[]).await;
 
-        let result = run_on(StdoutTarget::Other, Some(9999), None, &db, settings).await;
+        let result = run_on(StdoutTarget::Other, Some(9999), Mode::Auto, None, &db, settings).await;
         assert_eq!(
             result.map_err(|err| err.to_string()),
             Err("9999 hasn't started yet".to_owned())

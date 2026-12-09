@@ -28,7 +28,12 @@ pub(crate) fn play(args: &PlayArgs) -> u8 {
         return Exit::Declined.code();
     }
     parent::log_to_file();
-    parent::play(spawned)
+    let terminals = if args.any_terminal {
+        atuin_wrapped_film::Terminals::Any
+    } else {
+        atuin_wrapped_film::Terminals::Proven
+    };
+    parent::play(spawned, terminals)
 }
 
 /// The parent speaks only protocols newer or older than ours: `declined protocol` with our range.
@@ -57,6 +62,7 @@ const fn unsupported_reason(unsupported: &Unsupported) -> DeclineReason {
         Unsupported::NoAnswer { .. } => DeclineReason::NoAnswer,
         Unsupported::NoGraphics { .. } => DeclineReason::NoGraphics,
         Unsupported::BrokenGraphics { .. } => DeclineReason::BrokenGraphics,
+        Unsupported::Unproven { .. } => DeclineReason::Unproven,
         Unsupported::TooSmall { .. } => DeclineReason::TooSmall,
         Unsupported::TmuxPassthroughOff => DeclineReason::TmuxPassthroughOff,
         Unsupported::TmuxNoGraphics { .. } => DeclineReason::TmuxNoGraphics,
@@ -101,7 +107,7 @@ mod parent {
         DeclineReason, Declined, EndReason as WireEndReason, Ended, FilmStart, FromSidecar, Hello,
         Ready, Stats, ToSidecar,
     };
-    use atuin_wrapped_film::{Exit, PROTOCOL};
+    use atuin_wrapped_film::{Exit, PROTOCOL, Terminals};
     use base64::Engine as _;
 
     use super::inbox::{self, ProtocolError};
@@ -112,7 +118,7 @@ mod parent {
     use crate::look::Look;
     use crate::play::event::{Event, EventChannel};
     use crate::play::report::{EndReason, Report, Signal};
-    use crate::play::{self, PlayError, PlayOptions, Played};
+    use crate::play::{self, FirstFrames, PlayError, PlayOptions, Played};
     use crate::reel::Reel;
     use crate::shaded::ShaderFilm;
     use crate::term::restore::thread_name;
@@ -124,6 +130,9 @@ mod parent {
     /// The GPU thread's time from spawn: adapter, device, atlas, pipelines and the self-test
     /// (design 01 §1.7). The `film` line has until the same instant.
     const GPU_BUDGET: Duration = Duration::from_millis(1000);
+    /// The GPU's time from spawn with [`Terminals::Any`], which plays on a slow GPU too. The
+    /// driver's backstop for that case allows for it.
+    const ANY_TERMINAL_GPU_BUDGET: Duration = Duration::from_secs(10);
 
     /// `ATUIN_WRAPPED_GFX_LOG=<path>`: tracing to that file, appended; nothing logs otherwise,
     /// since stderr is the parent's terminal.
@@ -140,23 +149,27 @@ mod parent {
         let _ = tracing::subscriber::set_global_default(subscriber);
     }
 
-    pub(super) fn play(spawned: Instant) -> u8 {
+    pub(super) fn play(spawned: Instant, terminals: Terminals) -> u8 {
         let channel = EventChannel::new();
         let outbox = Outbox::new(channel.sender.clone());
         outbox.send(&FromSidecar::Hello(Hello {
             protocol: PROTOCOL,
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }));
-        let deadline = spawned.checked_add(GPU_BUDGET).unwrap_or(spawned);
+        let budget = match terminals {
+            Terminals::Proven => GPU_BUDGET,
+            Terminals::Any => ANY_TERMINAL_GPU_BUDGET,
+        };
+        let deadline = spawned.checked_add(budget).unwrap_or(spawned);
         let fault = Arc::new(OnceLock::new());
         if let Err(err) = start_inbox(&channel, &fault) {
             decline(&outbox, DeclineReason::Other, &format!("failed to read stdin: {err}"));
         }
-        let gpu = match start_gpu(deadline) {
+        let gpu = match start_gpu(deadline, terminals) {
             Ok(gpu) => gpu,
             Err(err) => decline(&outbox, DeclineReason::GpuFailed, &err.to_string()),
         };
-        let session = probe(&outbox);
+        let session = probe(&outbox, terminals);
         let gpu = match gpu.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(gpu)) => gpu,
             Ok(Err(err)) => {
@@ -182,7 +195,11 @@ mod parent {
                 decline(&outbox, DeclineReason::BadFilm, &detail)
             }
         };
-        let options = PlayOptions::new(spawned, start.strings.size_note.clone());
+        let mut options = PlayOptions::new(spawned, start.strings.size_note.clone());
+        options.first_frames = match terminals {
+            Terminals::Proven => FirstFrames::Checked,
+            Terminals::Any => FirstFrames::Unchecked,
+        };
         let ready = ready(&session, &gpu, &options);
         let fallback = Stats {
             backend: ready.backend.clone(),
@@ -205,14 +222,18 @@ mod parent {
         Ok(())
     }
 
-    /// `awg-gpu`: the GPU's start-up, in parallel with the probe.
-    fn start_gpu(deadline: Instant) -> io::Result<Receiver<Result<Gpu, GpuError>>> {
+    /// `awg-gpu`: the GPU's start-up, in parallel with the probe. [`Terminals::Any`] accepts a
+    /// software rasterizer.
+    fn start_gpu(
+        deadline: Instant,
+        terminals: Terminals,
+    ) -> io::Result<Receiver<Result<Gpu, GpuError>>> {
         let (sender, receiver) = mpsc::sync_channel(1);
         #[expect(clippy::disallowed_methods, reason = "a debugging switch, read once at start")]
         let debug = std::env::var_os("ATUIN_WRAPPED_GFX_DEBUG").is_some_and(|value| value == "gpu");
         let options = GpuOptions {
             deadline,
-            allow_software: false,
+            allow_software: terminals == Terminals::Any,
             debug,
         };
         // Never joined: a GPU later than the deadline is declined without waiting for it.
@@ -225,11 +246,12 @@ mod parent {
     }
 
     /// The checks that touch nothing, `probing`, then the probe on fd 2's terminal.
-    fn probe(outbox: &Outbox) -> Session {
+    fn probe(outbox: &Outbox, terminals: Terminals) -> Session {
         #[expect(clippy::disallowed_methods, reason = "the side-car has no settings to carry it")]
         let hints = Hints::from_lookup(|name| std::env::var_os(name));
-        // Settled for v1: tmux viewers get the cell film, as they do from Taylor's player.
-        if hints.tmux_pane().is_some() {
+        // Settled for v1: tmux viewers get the cell film, as they do from Taylor's player, unless
+        // they insist on the shader film.
+        if terminals == Terminals::Proven && hints.tmux_pane().is_some() {
             decline(outbox, DeclineReason::Other, "tmux: the shader film doesn't play in tmux yet");
         }
         // stdout is the pipe to the parent; stderr is the parent's terminal (design 01 §1.4).
@@ -243,7 +265,11 @@ mod parent {
             Err(err) => decline(outbox, DeclineReason::Other, &err.to_string()),
         }
         outbox.send(&FromSidecar::Probing);
-        match Session::probe_with(terminal, &hints, &ProbeOptions::default(), env) {
+        let options = ProbeOptions {
+            terminals,
+            ..ProbeOptions::default()
+        };
+        match Session::probe_with(terminal, &hints, &options, env) {
             Ok(Probe::Ready(session)) => session,
             Ok(Probe::Unsupported(unsupported)) => {
                 decline(outbox, unsupported_reason(&unsupported), &unsupported.to_string())
@@ -271,7 +297,7 @@ mod parent {
             )),
             Ok(other) => Err(format!("{other:?} came before `film`")),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                Err(format!("no `film` within {GPU_BUDGET:?} of the start"))
+                Err("no `film` by the GPU's deadline".to_owned())
             }
         }
     }

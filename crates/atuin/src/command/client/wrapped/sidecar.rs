@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use atuin_client::history::HistoryImported;
 use atuin_common::path::DisplayRichExt as _;
-use atuin_wrapped_film::wire;
+use atuin_wrapped_film::{Terminals, wire};
 use eyre::Result;
 use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
@@ -69,18 +69,20 @@ struct Performs {
     card: Option<CardCopy>,
 }
 
-/// Plays the film with the shader side-car if it can play here.
+/// Plays the film with the shader side-car if it can play here, in one of `terminals`.
 ///
 /// `build` and `perform` are the cell film's: the feature after the intro, and the line that
 /// tells the viewer how an action went.
 ///
 /// # Errors
-/// The facts failed to load, or the side-car failed after its first frame.
+/// The facts failed to load, or the side-car failed after its first frame. With
+/// [`Terminals::Any`], the shader film couldn't play.
 #[cfg(all(unix, feature = "wrapped-gfx"))]
 pub async fn play<'a>(
     year: i16,
     demo: bool,
     facts: LoadFacts<'a>,
+    terminals: Terminals,
     build: &'a (dyn Fn(&Facts) -> Feature + Sync),
     perform: &'a (dyn Fn(&Action) -> Prose + Sync),
 ) -> Result<Outcome<'a>> {
@@ -89,12 +91,13 @@ pub async fn play<'a>(
     use atuin_wrapped_film::{Locate, Located};
 
     let located = atuin_wrapped_film::locate(&Locate {
-        env_override: env::var_os("ATUIN_WRAPPED_GFX"),
         current_exe: atuin_common::os::process::current_exe().ok(),
     });
     let binary = match located {
         Located::Found(binary) => binary,
-        Located::Off | Located::Missing => return Ok(Outcome::Declined(facts)),
+        Located::Missing => {
+            return declined(facts, terminals, "Atuin couldn't find its own executable");
+        }
     };
     let home = atuin_common::dirs::try_home_dir().ok();
     let mut intro = Vec::new();
@@ -129,6 +132,7 @@ pub async fn play<'a>(
         film,
         load: facts,
         remote: ["SSH_CONNECTION", "SSH_TTY"].into_iter().any(|name| env::var_os(name).is_some()),
+        terminals,
     };
     match driver::play(launch, &scenes, &mut report).await {
         Ok(driver::Outcome::Played { exit, .. }) => {
@@ -141,12 +145,14 @@ pub async fn play<'a>(
         }
         Ok(driver::Outcome::Declined { load, reason }) => {
             tracing::debug!(?reason, "the shader film declined");
-            Ok(Outcome::Declined(load))
+            match reason {
+                Some(reason) => declined(load, terminals, reason.detail),
+                None => declined(load, terminals, "the side-car stopped before it played"),
+            }
         }
         Ok(driver::Outcome::LoadFailed(err)) => Err(err),
         Err(err @ (DriverError::Failed(_) | DriverError::Crashed(_))) => {
-            Err(eyre::Report::new(err)
-                .wrap_err("`ATUIN_WRAPPED_GFX=off atuin wrapped` plays the cell version"))
+            Err(eyre::Report::new(err).wrap_err(TUI_INSTEAD))
         }
         Err(err @ (DriverError::Spawn { .. } | DriverError::Io(_))) => Err(err.into()),
     }
@@ -159,10 +165,28 @@ pub async fn play<'a>(
     _year: i16,
     _demo: bool,
     facts: LoadFacts<'a>,
+    terminals: Terminals,
     _build: &'a (dyn Fn(&Facts) -> Feature + Sync),
     _perform: &'a (dyn Fn(&Action) -> Prose + Sync),
 ) -> Result<Outcome<'a>> {
-    Ok(Outcome::Declined(facts))
+    declined(facts, terminals, "this build of Atuin can't play the gfx version")
+}
+
+/// The advice for a viewer whose terminal can't play the gfx version.
+const TUI_INSTEAD: &str = "`atuin wrapped --mode tui` plays the TUI version";
+
+/// The facts for the cell film after the shader film declined for `detail`, or an error with
+/// [`Terminals::Any`], which insists on the shader film.
+fn declined<D>(facts: LoadFacts<'_>, terminals: Terminals, detail: D) -> Result<Outcome<'_>>
+where
+    D: std::fmt::Display + std::fmt::Debug + Send + Sync + 'static,
+{
+    match terminals {
+        Terminals::Proven => Ok(Outcome::Declined(facts)),
+        Terminals::Any => Err(eyre::Report::msg(detail).wrap_err(
+            "the gfx version can't play here; `atuin wrapped --mode tui` plays the TUI version",
+        )),
+    }
 }
 
 /// Her notice of how the copy went, as the report's line.

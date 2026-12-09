@@ -121,6 +121,7 @@ cmd-hook = Record the commands an AI agent runs, from its hooks
 cmd-mcp = Start an MCP server exposing history search to AI tools (stdio)
 cmd-wrapped = Watch a fun, year-in-review film of your commands and agent threads, or pipe it for a text card
 arg-wrapped-year = Year to recap (defaults to last year, or this year in December)
+arg-wrapped-mode = Which version of the film to play
 cmd-trick-or-treat = Dig a forgotten command, or a ghost, out of your history
 cmd-default-config = Print the default atuin configuration (config.toml)
 cmd-info = Information about Atuin data locations and ENV vars

@@ -42,10 +42,22 @@ pub struct PlayOptions {
     pub spawned: Instant,
     /// Taylor's `strings.size_note`, shown while the window is too small.
     pub size_note: String,
+    pub first_frames: FirstFrames,
+}
+
+/// What the player checks before the viewer sees the first frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FirstFrames {
+    /// Playback ends before the viewer sees the film if the first frames come slower than
+    /// [`MIN_FPS`], or if the frame wouldn't look right in the window.
+    #[default]
+    Checked,
+    /// The film plays at any pace and in any frame.
+    Unchecked,
 }
 
 impl PlayOptions {
-    /// Up to 60 fps, kitty errors only, focus ignored, no time limit.
+    /// Up to 60 fps, kitty errors only, focus ignored, no time limit, first frames checked.
     #[must_use]
     pub const fn new(spawned: Instant, size_note: String) -> Self {
         Self {
@@ -55,6 +67,7 @@ impl PlayOptions {
             stop_after: None,
             spawned,
             size_note,
+            first_frames: FirstFrames::Checked,
         }
     }
 }

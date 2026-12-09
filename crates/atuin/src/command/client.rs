@@ -168,6 +168,9 @@ pub enum Cmd {
         #[arg(help = fl!("arg-wrapped-year"))]
         year: Option<i32>,
 
+        #[arg(long, value_enum, default_value_t, help = fl!("arg-wrapped-mode"))]
+        mode: wrapped::Mode,
+
         /// Play the film on a synthetic user's facts (debug builds only)
         #[arg(long, hide = true)]
         demo: Option<wrapped::DemoProfile>,
@@ -418,6 +421,7 @@ impl Cmd {
 
             Self::Wrapped {
                 year,
+                mode,
                 demo,
                 explain_age,
                 explain_quotes,
@@ -427,7 +431,7 @@ impl Cmd {
                 } else if explain_age {
                     wrapped::explain_age(year, demo, &db, Arc::new(settings)).await
                 } else {
-                    wrapped::run(year, demo, &db, Arc::new(settings)).await
+                    wrapped::run(year, mode, demo, &db, Arc::new(settings)).await
                 }
             }
 
@@ -556,7 +560,7 @@ mod tests {
     use clap::Parser;
     use rstest::rstest;
 
-    use super::Cmd;
+    use super::{Cmd, wrapped};
 
     const SECRET: &str = "hunter2-s3cr3t";
 
@@ -630,6 +634,23 @@ mod tests {
     ) {
         let parsed = Cli::try_parse_from(std::iter::once("atuin").chain(args.iter().copied()));
         assert_eq!(parsed.err().map(|err| err.kind()), expected);
+    }
+
+    #[rstest]
+    #[case::auto(&["wrapped"], Ok(wrapped::Mode::Auto))]
+    #[case::gfx(&["wrapped", "--mode", "gfx"], Ok(wrapped::Mode::Gfx))]
+    #[case::tui(&["wrapped", "--mode", "tui"], Ok(wrapped::Mode::Tui))]
+    #[case::unknown(&["wrapped", "--mode", "cells"], Err(clap::error::ErrorKind::InvalidValue))]
+    fn wrapped_mode(
+        #[case] args: &[&str],
+        #[case] expected: Result<wrapped::Mode, clap::error::ErrorKind>,
+    ) {
+        let parsed = Cli::try_parse_from(std::iter::once("atuin").chain(args.iter().copied()));
+        let mode = parsed.map_err(|err| err.kind()).map(|cli| match cli.cmd {
+            Cmd::Wrapped { mode, .. } => mode,
+            _ => panic!("`atuin wrapped` parses as the wrapped command"),
+        });
+        assert_eq!(mode, expected);
     }
 
     /// `atuin resume`, `atuin threads resume` and (as it was) `atuin ai resume` take the same.

@@ -16,8 +16,8 @@ use super::parse::{Answer, mode_supported};
 use super::tmux::{ClientSixel, PaneFacts};
 use super::{
     Backend, BackendChoice, Caps, FenceKind, Hints, KittyMedium, KittyPlacement, ProbeOptions,
-    ResizeReports, Route, SixelRegisters, Ssh, SyncOutput, TerminalName, Transient, Unsupported,
-    WindowSize, Zellij, Zlib,
+    ResizeReports, Rex, Route, SixelRegisters, Ssh, SyncOutput, TerminalName, Terminals, Transient,
+    Unsupported, WindowSize, Zellij, Zlib,
 };
 use crate::kitty::{
     OUTER_DIRECT, OUTER_SHM, OUTER_TEMP_FILE, OUTER_TRANSIENT, PROBE_DIRECT, PROBE_SHM,
@@ -212,9 +212,11 @@ impl Unsupported {
                 terminal: TerminalName::Zellij,
             } => "run atuin wrapped outside zellij for the animated version".to_owned(),
             Self::BrokenGraphics { terminal } => format!(
-                "{terminal} can't play the animated version; kitty, Ghostty, WezTerm, iTerm2 or \
-                 foot can"
+                "{terminal} can't play the animated version; kitty, Ghostty, iTerm2 or Rex can"
             ),
+            Self::Unproven { terminal } => {
+                format!("atuin wrapped --mode gfx tries the animated version in {terminal}")
+            }
             Self::TooSmall { .. } => {
                 "make the window at least 80x24 cells for the animated version".to_owned()
             }
@@ -245,8 +247,8 @@ fn no_graphics_hint(terminal: &TerminalName) -> String {
         TerminalName::TerminalApp => "Terminal.app can't show images; kitty, Ghostty or iTerm2 \
                                       can play the animated version"
             .to_owned(),
-        TerminalName::Vte => "this terminal ships with sixel images off; kitty, Ghostty or foot \
-                              can play the animated version"
+        TerminalName::Vte => "this terminal ships with sixel images off; kitty or Ghostty can \
+                              play the animated version"
             .to_owned(),
         TerminalName::Kitty { .. }
         | TerminalName::Ghostty
@@ -261,8 +263,8 @@ fn no_graphics_hint(terminal: &TerminalName) -> String {
         | TerminalName::Zellij
         | TerminalName::Other(_)
         | TerminalName::Unknown => format!(
-            "{terminal} can't show images; kitty, Ghostty, WezTerm, iTerm2 or foot can play the \
-             animated version"
+            "{terminal} can't show images; kitty, Ghostty, iTerm2 or Rex can play the animated \
+             version"
         ),
     }
 }
@@ -441,13 +443,6 @@ pub fn decide(
     options: ProbeOptions,
     size: WindowSize,
 ) -> Result<Decision, Unsupported> {
-    // zellij draws the images itself and answers DA1 before it has, so the fences can't tell
-    // how slowly the frames reach the screen.
-    if options.backend == BackendChoice::Auto && hints.zellij() == Zellij::Yes {
-        return Err(Unsupported::BrokenGraphics {
-            terminal: TerminalName::Zellij,
-        });
-    }
     if answers.da1.is_none() {
         return silent(answers, hints, options.backend, size);
     }
@@ -466,8 +461,11 @@ pub fn decide(
     } else {
         Route::Local
     };
+    if options.backend == BackendChoice::Auto && options.terminals == Terminals::Proven {
+        proven(answers, hints, tmux)?;
+    }
     let pick = if tmux {
-        tmux_pick(answers, options.backend)?
+        tmux_pick(answers, options)?
     } else {
         local_pick(answers, hints, options.backend, route)?
     };
@@ -616,9 +614,6 @@ fn local_pick(
     match backend {
         BackendChoice::Kitty => Ok(kitty()),
         BackendChoice::Sixel => Ok(sixel),
-        BackendChoice::Auto if is_konsole(answers) => Err(Unsupported::BrokenGraphics {
-            terminal: TerminalName::Konsole,
-        }),
         BackendChoice::Auto if ok(PROBE_DIRECT) => Ok(kitty()),
         BackendChoice::Auto if answers.da1_has(4) => Ok(sixel),
         BackendChoice::Auto => Err(Unsupported::NoGraphics {
@@ -665,29 +660,25 @@ const fn transient(ok: bool) -> Transient {
 }
 
 /// The tmux table, T1 to T6.
-fn tmux_pick(answers: &Answers, backend: BackendChoice) -> Result<Pick, Unsupported> {
+///
+/// With [`Terminals::Any`], placeholders play in a pane that several clients show.
+fn tmux_pick(answers: &Answers, options: ProbeOptions) -> Result<Pick, Unsupported> {
+    let backend = options.backend;
     let outer = answers.outer.as_ref();
-    let outer_konsole = outer
-        .and_then(|outer| outer.version.as_deref())
-        .is_some_and(|text| text.starts_with(KONSOLE));
-    if backend == BackendChoice::Auto && outer_konsole {
-        return Err(Unsupported::BrokenGraphics {
-            terminal: TerminalName::Konsole,
-        });
-    }
     let placeholders = outer
         .filter(|outer| backend != BackendChoice::Sixel && !outer.is_tmux())
         .and_then(outer_media);
-    let several = match (placeholders, answers.pane.clients) {
-        (Some(media), None | Some(0 | 1)) => {
+    let one_client = matches!(answers.pane.clients, None | Some(0 | 1));
+    let several = match placeholders {
+        Some(media) if one_client || options.terminals == Terminals::Any => {
             return Ok(Pick::Kitty {
                 media,
                 placement: KittyPlacement::Placeholders,
                 fence: FenceKind::FileRead,
             });
         }
-        (Some(_), Some(clients)) => Some(clients),
-        (None, _) => None,
+        Some(_) => answers.pane.clients,
+        None => None,
     };
     let tmux_sixel = answers.da1_has(4) && answers.pane.sixel == Some(ClientSixel::Yes);
     match backend {
@@ -714,10 +705,12 @@ fn tmux_pick(answers: &Answers, backend: BackendChoice) -> Result<Pick, Unsuppor
     })
 }
 
-/// Whether the terminal is Konsole, by its XTVERSION or, for releases that don't answer one, its
-/// DA2 id. Konsole takes kitty and sixel images, but on Linux the film doesn't play in it.
+/// Whether the terminal, or the outer terminal under tmux, is Konsole, by its XTVERSION or, for
+/// releases that don't answer one, its DA2 id. Konsole takes kitty and sixel images, but on Linux
+/// the film doesn't play well in it.
 fn is_konsole(answers: &Answers) -> bool {
-    answers.version.as_deref().is_some_and(|text| text.starts_with(KONSOLE))
+    let outer = answers.outer.as_ref().and_then(|outer| outer.version.as_deref());
+    [answers.version.as_deref(), outer].into_iter().flatten().any(|text| text.starts_with(KONSOLE))
         || answers.da2.as_deref().is_some_and(|params| params.get(1) == Some(&KONSOLE_DA2))
 }
 
@@ -783,6 +776,30 @@ fn terminal_name(answers: &Answers, hints: &Hints, tmux: bool) -> TerminalName {
     }
 }
 
+/// Refuses a terminal outside the ones in which the film is known to play well.
+///
+/// Rex is known by `REX_BLOCK`, which a terminal started from a Rex shell inherits. That terminal's
+/// XTVERSION names it, so a variable from Rex counts only when XTVERSION names no other terminal.
+fn proven(answers: &Answers, hints: &Hints, tmux: bool) -> Result<(), Unsupported> {
+    // zellij draws the images itself and answers DA1 before it has, so the fences can't tell
+    // how slowly the frames reach the screen.
+    if hints.zellij() == Zellij::Yes {
+        return Err(Unsupported::BrokenGraphics {
+            terminal: TerminalName::Zellij,
+        });
+    }
+    if is_konsole(answers) {
+        return Err(Unsupported::BrokenGraphics {
+            terminal: TerminalName::Konsole,
+        });
+    }
+    match terminal_name(answers, hints, tmux) {
+        TerminalName::Kitty { .. } | TerminalName::Ghostty | TerminalName::ITerm2 => Ok(()),
+        TerminalName::Other(_) | TerminalName::Unknown if hints.rex() == Rex::Yes => Ok(()),
+        terminal => Err(Unsupported::Unproven { terminal }),
+    }
+}
+
 fn terminal_version(answers: &Answers) -> Option<&str> {
     answers.outer.as_ref().map_or(answers.version.as_deref(), |outer| outer.version.as_deref())
 }
@@ -824,4 +841,110 @@ fn sixel_registers(answers: &[(u16, Option<u16>)]) -> (NonZeroU16, SixelRegister
         SixelRegisters::Untouched
     };
     (count, registers)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use rstest::{fixture, rstest};
+
+    use super::*;
+
+    /// A 120x40 window of 10x20 px cells.
+    #[fixture]
+    fn size() -> WindowSize {
+        WindowSize {
+            grid: Grid {
+                cols: NonZeroU16::MIN.saturating_add(119),
+                rows: NonZeroU16::MIN.saturating_add(39),
+            },
+            px: PixelSize::new(1200, 800).ok(),
+        }
+    }
+
+    /// A terminal that answers XTVERSION with `version` and takes sixel images.
+    fn sixel_terminal(version: Option<&str>) -> Answers {
+        Answers {
+            da1: Some(vec![62, 4]),
+            version: version.map(str::to_owned),
+            ..Answers::default()
+        }
+    }
+
+    fn hints(vars: &[(&str, &str)]) -> Hints {
+        Hints::from_lookup(|name| {
+            vars.iter().find(|(key, _)| *key == name).map(|(_, value)| OsString::from(value))
+        })
+    }
+
+    const REX: &[(&str, &str)] = &[("REX_BLOCK", "block-1")];
+
+    #[rstest]
+    #[case::kitty(Some("kitty(0.40.1)"), &[], None)]
+    #[case::ghostty(Some("ghostty 1.2.0"), &[], None)]
+    #[case::iterm(Some("iTerm2 3.5.0"), &[], None)]
+    #[case::iterm_by_term_program(None, &[("TERM_PROGRAM", "iTerm.app")], None)]
+    #[case::rex(None, REX, None)]
+    #[case::rex_with_its_own_version(Some("rex 0.1.0"), REX, None)]
+    #[case::foot(Some("foot(1.20.0)"), &[], Some(TerminalName::Foot))]
+    #[case::foot_started_from_rex(Some("foot(1.20.0)"), REX, Some(TerminalName::Foot))]
+    #[case::wezterm(Some("WezTerm 20240203"), &[], Some(TerminalName::WezTerm))]
+    #[case::unknown(None, &[], Some(TerminalName::Unknown))]
+    fn plays_by_default_only_in_proven_terminals(
+        size: WindowSize,
+        #[case] version: Option<&str>,
+        #[case] vars: &[(&str, &str)],
+        #[case] refused: Option<TerminalName>,
+    ) {
+        let decision =
+            decide(&sixel_terminal(version), &hints(vars), ProbeOptions::default(), size);
+        assert_eq!(decision.err(), refused.map(|terminal| Unsupported::Unproven { terminal }));
+    }
+
+    /// Konsole and zellij show images, but the film plays badly in them.
+    #[rstest]
+    #[case::konsole(Some("Konsole 23.08.5"), &[], TerminalName::Konsole)]
+    #[case::zellij_in_kitty(Some("kitty(0.40.1)"), &[("ZELLIJ", "0")], TerminalName::Zellij)]
+    fn plays_by_default_where_it_plays_well(
+        size: WindowSize,
+        #[case] version: Option<&str>,
+        #[case] vars: &[(&str, &str)],
+        #[case] terminal: TerminalName,
+    ) {
+        let decision =
+            decide(&sixel_terminal(version), &hints(vars), ProbeOptions::default(), size);
+        assert_eq!(decision.err(), Some(Unsupported::BrokenGraphics { terminal }));
+    }
+
+    #[rstest]
+    #[case::foot(sixel_terminal(Some("foot(1.20.0)")), &[], None)]
+    #[case::konsole(sixel_terminal(Some("Konsole 23.08.5")), &[], None)]
+    #[case::zellij(sixel_terminal(Some("kitty(0.40.1)")), &[("ZELLIJ", "0")], None)]
+    #[case::xterm_without_images(
+        Answers {
+            da1: Some(vec![62]),
+            version: Some("XTerm(390)".to_owned()),
+            ..Answers::default()
+        },
+        &[],
+        Some(Unsupported::NoGraphics { terminal: TerminalName::XTerm })
+    )]
+    #[case::no_answer(
+        Answers::default(),
+        &[],
+        Some(Unsupported::NoAnswer { waited: Duration::ZERO })
+    )]
+    fn any_terminal_plays_where_images_show(
+        size: WindowSize,
+        #[case] answers: Answers,
+        #[case] vars: &[(&str, &str)],
+        #[case] refused: Option<Unsupported>,
+    ) {
+        let options = ProbeOptions {
+            terminals: Terminals::Any,
+            ..ProbeOptions::default()
+        };
+        assert_eq!(decide(&answers, &hints(vars), options, size).err(), refused);
+    }
 }

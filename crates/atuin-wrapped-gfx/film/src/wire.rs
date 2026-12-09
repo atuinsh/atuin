@@ -178,6 +178,8 @@ pub enum DeclineReason {
     NoAnswer,
     NoGraphics,
     BrokenGraphics,
+    /// The film isn't known to play well in the terminal.
+    Unproven,
     TooSmall,
     TmuxPassthroughOff,
     TmuxNoGraphics,

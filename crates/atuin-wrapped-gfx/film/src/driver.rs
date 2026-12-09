@@ -28,7 +28,7 @@ use tokio::time::Instant;
 use crate::wire::{
     ActionId, Declined, Ended, FilmScenes, FilmStart, FromSidecar, Prose, Report, Stop, ToSidecar,
 };
-use crate::{COMMAND, Exit, PROTOCOL};
+use crate::{ANY_TERMINAL, COMMAND, Exit, PROTOCOL, Terminals};
 
 /// The facts, loading.
 pub type Load<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
@@ -41,6 +41,7 @@ pub struct Launch<'a, T, E> {
     pub load: Load<'a, T, E>,
     /// The session runs over SSH: the longer backstops of design 01 §1.7.
     pub remote: bool,
+    pub terminals: Terminals,
 }
 
 pub enum Outcome<'a, T, E> {
@@ -88,7 +89,11 @@ pub async fn play<'a, T: Send + 'a, E: Send + 'a>(
     perform: &mut (dyn FnMut(ActionId) -> Prose + Send + 'a),
 ) -> Result<Outcome<'a, T, E>, DriverError> {
     let mut terminal = StdoutTerminal::save();
-    drive(launch, scenes, perform, &Backstops::DEFAULT, &mut terminal).await
+    let backstops = match launch.terminals {
+        Terminals::Proven => Backstops::DEFAULT,
+        Terminals::Any => Backstops::ANY_TERMINAL,
+    };
+    drive(launch, scenes, perform, &backstops, &mut terminal).await
 }
 
 /// How long the driver waits on the side-car in each phase (design 01 §1.7).
@@ -116,6 +121,13 @@ impl Backstops {
         stop: Duration::from_secs(3),
         exit: Duration::from_secs(1),
         kill: Duration::from_secs(1),
+    };
+
+    /// [`Self::DEFAULT`] with the side-car's 10 s for a slow GPU under [`Terminals::Any`].
+    const ANY_TERMINAL: Self = Self {
+        answer: Duration::from_secs(12),
+        answer_remote: Duration::from_secs(14),
+        ..Self::DEFAULT
     };
 }
 
@@ -474,12 +486,14 @@ async fn drive<'a, T: Send + 'a, E: Send + 'a>(
         film,
         load,
         remote,
+        terminals,
     } = launch;
     let mut facts = Facts::Loading(load);
     let spawned = Instant::now();
     let child = Command::new(&binary)
         .args(COMMAND)
         .args(["--protocol", &PROTOCOL.to_string()])
+        .args((terminals == Terminals::Any).then_some(ANY_TERMINAL))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(terminal.stderr())

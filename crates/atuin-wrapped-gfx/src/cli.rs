@@ -71,6 +71,9 @@ enum StudioCommand {
 pub(crate) struct PlayArgs {
     #[arg(long)]
     pub protocol: u16,
+    /// Plays in any terminal that can show the film's images.
+    #[arg(long)]
+    pub any_terminal: bool,
 }
 
 #[derive(Debug, clap::Args)]
