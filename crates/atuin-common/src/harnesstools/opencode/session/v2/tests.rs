@@ -942,8 +942,7 @@ async fn an_untouched_session_is_left_alone_until_it_is_updated(#[future] db: Db
     let mut later = user("two");
     later["time"]["created"] = json!(2_000_000);
     db.append("ses_1", "msg_u2", "user", later).await;
-    assert_eq!(lines(&next_n(&mut stream, &stored, 3).await), [
-        "System ses_1:session: ",
+    assert_eq!(lines(&next_n(&mut stream, &stored, 2).await), [
         "User msg_u1: one",
         "User msg_u2: two",
     ]);
@@ -963,8 +962,7 @@ async fn rows_that_settle_out_of_order_are_all_delivered_across_a_restart(#[futu
     db.append("ses_1", "msg_u2", "user", user("steered")).await;
 
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(lines(&next_n(&mut stream, &stored, 3).await), [
-        "System ses_1:session: ",
+    assert_eq!(lines(&next_n(&mut stream, &stored, 2).await), [
         "User msg_u1: one",
         "User msg_u2: steered",
     ]);
@@ -975,10 +973,7 @@ async fn rows_that_settle_out_of_order_are_all_delivered_across_a_restart(#[futu
     // the capture restarts from what it stored: nothing before the call again, the prompt
     // after it again (a duplicate the consumer drops), and the call once it settles
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(lines(&next_n(&mut stream, &stored, 2).await), [
-        "System ses_1:session: ",
-        "User msg_u2: steered",
-    ]);
+    assert_eq!(lines(&next_n(&mut stream, &stored, 1).await), ["User msg_u2: steered"]);
     db.rewrite("ses_1", "msg_a", assistant("answer", true)).await;
     assert_eq!(lines(&next_n(&mut stream, &stored, 1).await), ["Assistant msg_a: answer"]);
     // the call's checkpoint is past the prompt delivered before it
@@ -987,7 +982,6 @@ async fn rows_that_settle_out_of_order_are_all_delivered_across_a_restart(#[futu
     drop(stream);
 
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(lines(&next_n(&mut stream, &stored, 1).await), ["System ses_1:session: "]);
     quiet(&mut stream).await;
 }
 
@@ -1004,16 +998,13 @@ async fn a_revert_of_the_checkpoint_s_row_goes_on_past_it(#[future] db: Db) {
     db.append("ses_1", "msg_a2", "assistant", assistant("answer two", true)).await;
 
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(next_n(&mut stream, &stored, 4).await.len(), 4);
+    assert_eq!(next_n(&mut stream, &stored, 3).await.len(), 3);
     drop(stream);
 
     db.revert("ses_1", boundary).await;
     db.append("ses_1", "msg_u3", "user", user("three")).await;
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(lines(&next_n(&mut stream, &stored, 2).await), [
-        "System ses_1:session: ",
-        "User msg_u3: three",
-    ]);
+    assert_eq!(lines(&next_n(&mut stream, &stored, 1).await), ["User msg_u3: three"]);
     // and live, a revert of the row just delivered
     db.revert("ses_1", boundary).await;
     db.append("ses_1", "msg_u4", "user", user("four")).await;
@@ -1032,16 +1023,13 @@ async fn a_restored_backup_is_read_again_from_the_start(#[future] db: Db) {
     db.append("ses_1", "msg_u1", "user", user("one")).await;
     db.append("ses_1", "msg_u2", "user", user("two")).await;
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(next_n(&mut stream, &stored, 3).await.len(), 3);
+    assert_eq!(next_n(&mut stream, &stored, 2).await.len(), 2);
     drop(stream);
 
     db.execute("DELETE FROM session_message WHERE id = 'msg_u2'").await;
     db.execute("UPDATE event_sequence SET seq = 1").await;
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(lines(&next_n(&mut stream, &stored, 2).await), [
-        "System ses_1:session: ",
-        "User msg_u1: one",
-    ]);
+    assert_eq!(lines(&next_n(&mut stream, &stored, 1).await), ["User msg_u1: one"]);
 }
 
 /// A fork's copies are messages of the fork, whose calls are the parent's.
@@ -1095,14 +1083,9 @@ async fn replay_from_now_skips_preexisting_rows(#[future] db: Db) {
     db.append("ses_1", "msg_u2", "user", user("new")).await;
     db.session("ses_2", None, None).await;
     db.append("ses_2", "msg_x", "user", user("brand new")).await;
-    let mut got = lines(&next_n(&mut stream, &stored, 4).await);
+    let mut got = lines(&next_n(&mut stream, &stored, 2).await);
     got.sort();
-    assert_eq!(got, [
-        "System ses_1:session: ",
-        "System ses_2:session: ",
-        "User msg_u2: new",
-        "User msg_x: brand new",
-    ]);
+    assert_eq!(got, ["User msg_u2: new", "User msg_x: brand new"]);
 }
 
 /// A session opencode 2.0 renames is delivered its new title, stamped when it was renamed: after
@@ -1114,7 +1097,7 @@ async fn a_rename_is_delivered(#[future] db: Db) {
     let stored = Stored::default();
     db.session("ses_1", None, None).await;
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(lines(&next_n(&mut stream, &stored, 1).await), ["System ses_1:session: "]);
+    quiet(&mut stream).await;
     // opencode bumps `time_updated` on every prompt, which says nothing new of the session
     db.execute("UPDATE session_v2 SET time_updated = 2000").await;
     db.bump("ses_1").await;
@@ -1232,8 +1215,8 @@ async fn a_database_being_written_is_captured_row_for_row(#[future] db: Db) {
             }
         })
     };
-    // two infos, and per session three prompts and three calls, and the steered prompt
-    let got = next_n(&mut stream, &stored, 2 + 2 * 6 + 1).await;
+    // per session three prompts and three calls, and the steered prompt
+    let got = next_n(&mut stream, &stored, 2 * 6 + 1).await;
     writer.await.unwrap();
     quiet(&mut stream).await;
     let ids: Vec<String> = got.iter().filter_map(|(_, m)| m.id()).map(String::from).collect();
@@ -1550,4 +1533,59 @@ async fn a_row_at_the_last_seq_is_read(#[future] db: Db) {
         "User msg_u: hi",
         "User msg_max: last",
     ]);
+}
+
+/// Live capture and cold import deliver the same rows when a session starts untitled and receives
+/// its title after messages have already been captured.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_capture_and_cold_import_agree_when_a_session_is_titled_later(#[future] db: Db) {
+    let db = db.await;
+    let stored = Stored::default();
+    db.session("ses_1", None, None).await;
+    let mut stream = events(&db.path, ReplayBehavior::All, &stored);
+    quiet(&mut stream).await;
+
+    db.append("ses_1", "msg_u1", "user", user("hello")).await;
+    db.append("ses_1", "msg_a1", "assistant", assistant("world", true)).await;
+    let mut live = lines(&next_n(&mut stream, &stored, 2).await);
+
+    db.execute("UPDATE session_v2 SET title = 'Generated Title', time_updated = 4000").await;
+    db.bump("ses_1").await;
+    live.extend(lines(&next_n(&mut stream, &stored, 1).await));
+    quiet(&mut stream).await;
+    drop(stream);
+
+    let mut imported = lines(&read_all(&db.path).await);
+    live.sort();
+    imported.sort();
+    assert_eq!(live, imported);
+    assert_eq!(live, [
+        "Assistant msg_a1: world",
+        "System ses_1:title:Generated Title: ",
+        "User msg_u1: hello",
+    ]);
+}
+
+/// An untitled session still carries its working directory and parent relationship on its rows.
+#[rstest]
+#[case::subagent(Some("ses_p"), None, ParentKind::Subagent)]
+#[case::fork(None, Some("ses_p"), ParentKind::Fork)]
+#[tokio::test]
+async fn an_untitled_session_keeps_its_cwd_and_parent(
+    #[future] db: Db,
+    #[case] parent: Option<&str>,
+    #[case] fork: Option<&str>,
+    #[case] kind: ParentKind,
+) {
+    let db = db.await;
+    db.forked("ses_child", None, parent, fork).await;
+    db.append("ses_child", "msg_u", "user", user("task")).await;
+
+    let read = read_all(&db.path).await;
+    assert_eq!(read.len(), 1);
+    let (_, message) = &read[0];
+    assert_eq!(message.cwd(), Some(PathBuf::from("/work/proj")));
+    assert_eq!(message.parent_session().map(String::from).as_deref(), Some("ses_p"));
+    assert_eq!(message.parent_kind(), Some(kind));
 }
