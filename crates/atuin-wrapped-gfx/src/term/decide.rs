@@ -465,7 +465,7 @@ pub fn decide(
         proven(answers, hints, tmux)?;
     }
     let pick = if tmux {
-        tmux_pick(answers, options)?
+        tmux_pick(answers, options.backend)?
     } else {
         local_pick(answers, hints, options.backend, route)?
     };
@@ -660,25 +660,24 @@ const fn transient(ok: bool) -> Transient {
 }
 
 /// The tmux table, T1 to T6.
-///
-/// With [`Terminals::Any`], placeholders play in a pane that several clients show.
-fn tmux_pick(answers: &Answers, options: ProbeOptions) -> Result<Pick, Unsupported> {
-    let backend = options.backend;
+fn tmux_pick(answers: &Answers, backend: BackendChoice) -> Result<Pick, Unsupported> {
     let outer = answers.outer.as_ref();
     let placeholders = outer
         .filter(|outer| backend != BackendChoice::Sixel && !outer.is_tmux())
         .and_then(outer_media);
-    let one_client = matches!(answers.pane.clients, None | Some(0 | 1));
-    let several = match placeholders {
-        Some(media) if one_client || options.terminals == Terminals::Any => {
+    let several = match (placeholders, answers.pane.clients) {
+        (Some(media), None | Some(0 | 1)) => {
             return Ok(Pick::Kitty {
                 media,
                 placement: KittyPlacement::Placeholders,
                 fence: FenceKind::FileRead,
             });
         }
-        Some(_) => answers.pane.clients,
-        None => None,
+        // Each frame goes out as a shared-memory object or a temp file, and every client's
+        // terminal gets the same name. The first terminal to load a frame deletes it, so the
+        // others miss the frame.
+        (Some(_), Some(clients)) => Some(clients),
+        (None, _) => None,
     };
     let tmux_sixel = answers.da1_has(4) && answers.pane.sixel == Some(ClientSixel::Yes);
     match backend {
@@ -946,5 +945,41 @@ mod tests {
             ..ProbeOptions::default()
         };
         assert_eq!(decide(&answers, &hints(vars), options, size).err(), refused);
+    }
+
+    /// tmux placeholders through a kitty that loads shared memory, in a pane that `clients`
+    /// clients show.
+    fn tmux_in_kitty(clients: u16) -> Answers {
+        Answers {
+            da1: Some(vec![62]),
+            version: Some("tmux 3.4".to_owned()),
+            outer: Some(Outer {
+                kitty_ok: vec![OUTER_DIRECT, OUTER_SHM],
+                version: Some("kitty(0.40.1)".to_owned()),
+                cell: None,
+            }),
+            pane: PaneFacts {
+                clients: Some(clients),
+                sixel: None,
+            },
+            ..Answers::default()
+        }
+    }
+
+    /// Every client's terminal loads the same frame files, so a pane that several clients show
+    /// can't play even when the viewer insists.
+    #[rstest]
+    #[case::one_client(1, None)]
+    #[case::two_clients(2, Some(Unsupported::TmuxSeveralClients { clients: 2 }))]
+    fn any_terminal_plays_in_tmux_with_one_client(
+        size: WindowSize,
+        #[case] clients: u16,
+        #[case] refused: Option<Unsupported>,
+    ) {
+        let options = ProbeOptions {
+            terminals: Terminals::Any,
+            ..ProbeOptions::default()
+        };
+        assert_eq!(decide(&tmux_in_kitty(clients), &hints(&[]), options, size).err(), refused);
     }
 }
