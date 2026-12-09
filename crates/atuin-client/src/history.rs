@@ -134,6 +134,14 @@ pub fn all_user_author_filter() -> OrFilter<&'static [AuthorPattern]> {
     FILTER.as_slice_filter()
 }
 
+/// An author filter that only allows agent commands (i.e., [`AuthorPattern::AllAgent`]).
+pub fn all_agent_author_filter() -> OrFilter<&'static [AuthorPattern]> {
+    static FILTER: LazyLock<OrFilter<Vec<AuthorPattern>>> = LazyLock::new(|| {
+        OrFilter::from_list(vec![AuthorPattern::AllAgent]).expect("the vector is not empty")
+    });
+    FILTER.as_slice_filter()
+}
+
 const HISTORY_AUTHOR_ENV: &str = "ATUIN_HISTORY_AUTHOR";
 const HISTORY_AUTHOR_KIND_ENV: &str = "ATUIN_HISTORY_AUTHOR_KIND";
 const HISTORY_INTENT_ENV: &str = "ATUIN_HISTORY_INTENT";
@@ -412,6 +420,13 @@ pub struct HistoryStats {
     pub duration_over_time: Vec<(String, i64)>,
 }
 
+/// The first command that an agent ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstAgentCommand {
+    pub author: String,
+    pub at: Timestamp,
+}
+
 /// How often a command ran, and when it first and last did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandRuns {
@@ -495,6 +510,15 @@ impl History {
             shell,
             author_kind,
         }
+    }
+
+    /// Whether the exit code, duration and directory all have the defaults that an importer gives
+    /// a command whose shell history didn't record them.
+    #[must_use]
+    pub fn has_import_defaults(&self) -> bool {
+        self.exit == HistoryImported::DEFAULT_EXIT
+            && self.duration == HistoryImported::DEFAULT_DURATION
+            && self.cwd == HistoryImported::UNKNOWN_CWD
     }
 
     /// Whether an AI agent, rather than a human, ran this command.
@@ -1296,5 +1320,29 @@ mod tests {
     )]
     fn serializes_to_json(#[case] history: History, #[case] expected: serde_json::Value) {
         assert_eq!(serde_json::to_value(&history).unwrap(), expected);
+    }
+
+    /// A command has the import defaults only if its exit code, duration and directory all have
+    /// them.
+    #[rstest]
+    #[case::imported(-1, -1, "unknown", true)]
+    #[case::recorded_exit(0, -1, "unknown", false)]
+    #[case::recorded_duration(-1, 5_000_000_000, "unknown", false)]
+    #[case::known_directory(-1, -1, "/home/u", false)]
+    fn import_defaults(
+        #[case] exit: i64,
+        #[case] duration: i64,
+        #[case] cwd: &str,
+        #[case] expected: bool,
+    ) {
+        let history: History = History::import()
+            .timestamp(Timestamp::now())
+            .command("ls")
+            .cwd(cwd)
+            .exit(exit)
+            .duration(duration)
+            .build()
+            .into();
+        assert_eq!(history.has_import_defaults(), expected);
     }
 }

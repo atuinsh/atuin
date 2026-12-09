@@ -7,19 +7,30 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use atuin_domain::record::{HostId, RecordTag};
 use parking_lot::Mutex;
 use rusqlite::{Connection, Row, TransactionBehavior};
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::query::{FromRow, query, query_as, query_scalar};
 use super::watermark::BUMP_GENERATION;
 use super::{
     AiSessionDatabase, Appended, CallRow, Claimant, DbError, Generation, SessionKey, Tokens,
 };
-use crate::ai_session::{AtuinSessionId, ContentBlocks, Message};
+use crate::ai_session::{AtuinSessionId, ContentBlocks, Message, ReprojectProgress};
+
+/// Content block kinds that [`AiSessionDatabase::searchable_body`] indexes: messages carrying only
+/// other bits (e.g. `TOOL_RESULT`, `REASONING_SUMMARY`) have empty searchable bodies and can be
+/// skipped without reading or decompressing their `content_z` overflow blobs during backfill.
+const SEARCHABLE_BLOCKS: i64 = ContentBlocks::TEXT
+    | ContentBlocks::REASONING
+    | ContentBlocks::TOOL_USE
+    | ContentBlocks::PATCH
+    | ContentBlocks::SUMMARY
+    | ContentBlocks::ERROR
+    | ContentBlocks::OTHER;
 
 /// Long enough to wait out the other connection's write, as sqlx's default is.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -138,6 +149,9 @@ impl FromRow for SessionKey {
             parent_harness: row.get("parent_harness")?,
             parent_session_id: row.get("parent_session_id")?,
             title: row.get("title")?,
+            cwd: row.get("cwd")?,
+            git_branch: row.get("git_branch")?,
+            model: row.get("model")?,
         })
     }
 }
@@ -217,6 +231,214 @@ pub struct NewRow {
 }
 
 impl AiSessionDatabase {
+    /// If migration 10 left `search_index_ready = 0` on an upgraded schema-9 sidecar, populate
+    /// `sessions_fts`, `msg_meta`, and `messages_fts` in place directly from the preserved
+    /// `sessions`, `messages`, and `interned` tables in one atomic WAL transaction.
+    ///
+    /// Returns the number of indexed message bodies written (`0` when already ready).
+    pub async fn backfill_search_indexes(
+        &self,
+        progress: &ReprojectProgress,
+    ) -> Result<u64, DbError> {
+        let ready: i64 = atuin_common::db::query_scalar(
+            "SELECT search_index_ready FROM projection_state WHERE id = 0",
+        )
+        .fetch_one(self.db.pool())
+        .await?;
+        if ready != 0 {
+            return Ok(0);
+        }
+        let progress = progress.clone();
+        self.write(move |conn| Self::backfill_search_indexes_sync(conn, &progress)).await
+    }
+
+    fn backfill_search_indexes_sync(
+        conn: &mut Connection,
+        progress: &ReprojectProgress,
+    ) -> Result<u64, DbError> {
+        let started = Instant::now();
+        // Temporarily widen the page cache so FTS5's segment merges stay in memory during backfill,
+        // then restore SQLite's default afterwards so the idle daemon does not retain 64 MiB.
+        let prev_cache: i64 = conn.pragma_query_value(None, "cache_size", |r| r.get(0))?;
+        let _ = conn.pragma_update(None, "cache_size", -65_536i64);
+        let result = Self::backfill_search_indexes_tx(conn, progress, started);
+        let _ = conn.pragma_update(None, "cache_size", prev_cache);
+        result
+    }
+
+    fn backfill_search_indexes_tx(
+        conn: &mut Connection,
+        progress: &ReprojectProgress,
+        started: Instant,
+    ) -> Result<u64, DbError> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ready: i64 =
+            query_scalar("SELECT search_index_ready FROM projection_state WHERE id = 0")
+                .fetch_one(&tx)?;
+        if ready != 0 {
+            return Ok(0);
+        }
+
+        let total_messages: i64 = query_scalar("SELECT count(*) FROM messages").fetch_one(&tx)?;
+        progress.start(u64::try_from(total_messages).unwrap_or(0));
+        info!(total_messages, "backfilling ai-session search indexes in place");
+
+        // Clear any partial state before populating cleanly inside this atomic transaction.
+        tx.execute("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')", [])?;
+        tx.execute("INSERT INTO sessions_fts (sessions_fts) VALUES ('delete-all')", [])?;
+        tx.execute("DELETE FROM msg_meta", [])?;
+
+        let interned: HashMap<i64, String> = {
+            let mut stmt = tx.prepare("SELECT id, value FROM interned")?;
+            let mut map = HashMap::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                map.insert(row.get(0)?, row.get(1)?);
+            }
+            map
+        };
+
+        struct BackfillSession {
+            id: i64,
+            title: Option<String>,
+            cwd: Option<String>,
+            git_branch: Option<String>,
+            model: Option<String>,
+        }
+
+        let sessions: Vec<BackfillSession> = {
+            let mut stmt =
+                tx.prepare("SELECT id, title, cwd, git_branch, model FROM sessions ORDER BY id")?;
+            let mut list = Vec::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                list.push(BackfillSession {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    cwd: row.get(2)?,
+                    git_branch: row.get(3)?,
+                    model: row.get(4)?,
+                });
+            }
+            list
+        };
+
+        let mut session_meta_ids: HashMap<i64, HashSet<i64>> =
+            HashMap::with_capacity(sessions.len());
+        let mut indexed_messages = 0u64;
+        let mut seen = 0u64;
+
+        {
+            let mut read_stmt = tx.prepare(
+                "SELECT seq, session, role, blocks, CASE WHEN (blocks & ?1) != 0 OR (blocks = 0 \
+                 AND content != '[]') THEN content ELSE '' END, CASE WHEN (blocks & ?1) != 0 OR \
+                 (blocks = 0 AND content_z IS NOT NULL) THEN content_z ELSE NULL END, cwd, \
+                 git_branch, model FROM messages ORDER BY seq",
+            )?;
+            let mut insert_meta = tx.prepare(
+                "INSERT INTO msg_meta (seq, session, role, blocks) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut insert_fts =
+                tx.prepare("INSERT INTO messages_fts (rowid, body) VALUES (?1, ?2)")?;
+
+            let mut rows = read_stmt.query([SEARCHABLE_BLOCKS])?;
+            while let Some(row) = rows.next()? {
+                let seq: i64 = row.get(0)?;
+                let session: i64 = row.get(1)?;
+                let role: i64 = row.get(2)?;
+                let blocks: i64 = row.get(3)?;
+                let content: String = row.get(4)?;
+                let content_z: Option<Vec<u8>> = row.get(5)?;
+                let cwd: Option<i64> = row.get(6)?;
+                let git_branch: Option<i64> = row.get(7)?;
+                let model: Option<i64> = row.get(8)?;
+
+                if cwd.is_some() || git_branch.is_some() || model.is_some() {
+                    let entry = session_meta_ids.entry(session).or_default();
+                    if let Some(id) = cwd {
+                        entry.insert(id);
+                    }
+                    if let Some(id) = git_branch {
+                        entry.insert(id);
+                    }
+                    if let Some(id) = model {
+                        entry.insert(id);
+                    }
+                }
+
+                if !content.is_empty() || content_z.is_some() {
+                    match Self::body_from_parts(content, content_z, None, None, None) {
+                        Ok(body) if !body.trim().is_empty() => {
+                            insert_meta.execute(rusqlite::params![seq, session, role, blocks])?;
+                            insert_fts.execute(rusqlite::params![seq, &body])?;
+                            indexed_messages += 1;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(
+                                ?err,
+                                seq,
+                                "skipping undecodable ai-session message during search backfill"
+                            );
+                        }
+                    }
+                }
+
+                seen += 1;
+                if seen.is_multiple_of(1_000) {
+                    progress.advance(1_000);
+                }
+            }
+            let rem = seen % 1_000;
+            if rem != 0 {
+                progress.advance(rem);
+            }
+        }
+
+        let mut indexed_sessions = 0u64;
+        {
+            let mut insert_session_fts =
+                tx.prepare("INSERT INTO sessions_fts (rowid, title, meta) VALUES (?1, ?2, ?3)")?;
+            for s in &sessions {
+                let mut meta_vals = BTreeSet::new();
+                if let Some(ids) = session_meta_ids.get(&s.id) {
+                    for id in ids {
+                        if let Some(val) = interned.get(id)
+                            && !val.is_empty()
+                        {
+                            meta_vals.insert(val.as_str());
+                        }
+                    }
+                }
+                for val in [s.cwd.as_deref(), s.git_branch.as_deref(), s.model.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !val.is_empty() {
+                        meta_vals.insert(val);
+                    }
+                }
+                let title_str = s.title.as_deref().unwrap_or("");
+                let meta_str = meta_vals.into_iter().collect::<Vec<_>>().join("\n");
+                if !title_str.is_empty() || !meta_str.is_empty() {
+                    insert_session_fts.execute(rusqlite::params![s.id, title_str, &meta_str])?;
+                    indexed_sessions += 1;
+                }
+            }
+        }
+
+        tx.execute("UPDATE projection_state SET search_index_ready = 1 WHERE id = 0", [])?;
+        tx.commit()?;
+        info!(
+            indexed_sessions,
+            indexed_messages,
+            total_messages,
+            elapsed = ?started.elapsed(),
+            "ai-session search indexes backfilled in place"
+        );
+        Ok(indexed_messages)
+    }
+
     /// Append each of `msgs` in order, in one transaction, unless an invalidation since
     /// `generation`: see [`Self::append_all`].
     pub(super) fn append_page(
@@ -309,6 +531,7 @@ impl AiSessionDatabase {
             .last_insert_rowid(),
         };
 
+        let role_id = interned.id(conn, Some(&prepared.role))?;
         let inserted = query(
             "INSERT INTO messages (
                 id, harness, session, source_id, parent_harness, parent_session_id,
@@ -327,7 +550,7 @@ impl AiSessionDatabase {
         .bind(parent_session_id.clone())
         .bind(msg.parent_source_id.as_ref().map(|s| s.as_ref()))
         .bind(timestamp)
-        .bind(interned.id(conn, Some(&prepared.role))?)
+        .bind(role_id)
         .bind(&prepared.content)
         .bind(prepared.content_z.as_deref())
         .bind(interned.id(conn, cwd.as_deref())?)
@@ -362,11 +585,18 @@ impl AiSessionDatabase {
         }
 
         let rowid = inserted.last_insert_rowid();
-        query("INSERT INTO messages_fts(rowid, title, body) VALUES (?, ?, ?)")
-            .bind(rowid)
-            .bind(msg.session_title.as_deref().unwrap_or(""))
-            .bind(&prepared.body)
-            .execute(conn)?;
+        if !prepared.body.trim().is_empty() {
+            query("INSERT INTO msg_meta (seq, session, role, blocks) VALUES (?, ?, ?, ?)")
+                .bind(rowid)
+                .bind(session)
+                .bind(role_id)
+                .bind(prepared.blocks.0)
+                .execute(conn)?;
+            query("INSERT INTO messages_fts(rowid, body) VALUES (?, ?)")
+                .bind(rowid)
+                .bind(&prepared.body)
+                .execute(conn)?;
+        }
 
         // Session title denormalised onto the message so it survives a reproject from records
         // (which carry messages only). The session upsert below takes the newest row's, so a
@@ -433,11 +663,9 @@ impl AiSessionDatabase {
             Self::refresh_session_host(conn, session)?;
         }
 
-        // The session as this row left it. Nothing below moves its start, parent or title.
-        let after = match &before {
-            Some(_) => Self::session_key(conn, harness, session_id)?,
-            None => None,
-        };
+        // The session as this row left it. Nothing below moves its start, parent, title or
+        // indexed metadata.
+        let after = Self::session_key(conn, harness, session_id)?;
 
         // A session is placed in its group when it first appears and when it learns its parent
         // (the parent link only ever goes from absent to present).
@@ -497,58 +725,61 @@ impl AiSessionDatabase {
         // Which session owns a call shared with others depends on each claimant's start and
         // ancestry: when either moves, every call this session claims is attributed afresh.
         let existed = before.is_some();
-        let previous_title = match before {
-            Some(before) => {
-                if after.as_ref().map(SessionKey::rank) != Some(before.rank()) {
-                    let turns: Vec<String> = query_scalar(
-                        "SELECT DISTINCT turn_id FROM messages WHERE session = ? AND \
-                         usage_present = 1 AND turn_id IS NOT NULL",
-                    )
-                    .bind(session)
-                    .fetch_all(conn)?;
-                    recount.extend(turns.into_iter().map(|turn| (harness, turn)));
-                }
-                before.title
+        let msg_cwd = msg.cwd.as_ref().map(|p| p.to_string_lossy());
+        let meta_introduced = before.as_ref().is_some_and(|b| {
+            (msg_cwd.is_some() && msg_cwd.as_deref() != b.cwd.as_deref())
+                || (msg.git_branch.is_some() && msg.git_branch != b.git_branch)
+                || (msg.model.is_some() && msg.model != b.model)
+        });
+        let meta_changed = match (&before, &after) {
+            (None, Some(_)) => true,
+            (Some(b), Some(a)) => {
+                b.title != a.title
+                    || b.cwd != a.cwd
+                    || b.git_branch != a.git_branch
+                    || b.model != a.model
             }
-            None => None,
+            _ => false,
         };
+        if let Some(before) = &before
+            && after.as_ref().map(SessionKey::rank) != Some(before.rank())
+        {
+            let turns: Vec<String> = query_scalar(
+                "SELECT DISTINCT turn_id FROM messages WHERE session = ? AND usage_present = 1 \
+                 AND turn_id IS NOT NULL",
+            )
+            .bind(session)
+            .fetch_all(conn)?;
+            recount.extend(turns.into_iter().map(|turn| (harness, turn)));
+        }
         for (harness, turn) in &recount {
             Self::attribute_call(conn, *harness, turn)?;
         }
 
-        // A changed (or cleared) title has to reach the rows indexed before it. messages_fts is
-        // contentless, so a single-column UPDATE is not supported: rewrite each of the session's
-        // index rows, re-deriving the body from the stored content. Gated on the session's title
-        // actually changing, since every replayed line of a titled session carries it.
-        let current_title = after.and_then(|a| a.title);
-        if existed && current_title != previous_title {
-            let title = current_title.as_deref().unwrap_or("");
-            type BodyRow =
-                (i64, String, Option<Vec<u8>>, Option<String>, Option<String>, Option<String>);
-            let rows: Vec<BodyRow> = query_as(
-                "SELECT rowid, content, content_z, (SELECT value FROM interned WHERE id = cwd), \
-                 (SELECT value FROM interned WHERE id = git_branch), (SELECT value FROM interned \
-                 WHERE id = model) FROM messages WHERE session = ?",
-            )
-            .bind(session)
-            .fetch_all(conn)?;
-
-            for (rowid, content, content_z, cwd, git_branch, model) in rows {
-                let body = Self::body_from_parts(
-                    content,
-                    content_z,
-                    cwd.as_deref(),
-                    git_branch.as_deref(),
-                    model.as_deref(),
+        // Session title and metadata live in `sessions_fts` (one row per session), so creating or
+        // renaming a session updates a single row instead of re-indexing every message. When an
+        // existing session gains a new model, branch, or directory, gather all distinct values
+        // recorded on its messages so earlier metadata remains searchable.
+        if (meta_changed || meta_introduced)
+            && let Some(after) = &after
+        {
+            let title = after.title.as_deref().unwrap_or("");
+            let meta = if existed {
+                Self::all_session_meta_text(conn, session, after)?
+            } else {
+                Self::session_meta_text(
+                    after.cwd.as_deref(),
+                    after.git_branch.as_deref(),
+                    after.model.as_deref(),
                 )
-                .unwrap_or_else(|err| {
-                    warn!(?err, rowid, "failed to decode ai-session message; indexing empty");
-                    String::new()
-                });
-                query("INSERT OR REPLACE INTO messages_fts(rowid, title, body) VALUES (?, ?, ?)")
-                    .bind(rowid)
+            };
+            if title.is_empty() && meta.is_empty() {
+                query("DELETE FROM sessions_fts WHERE rowid = ?").bind(session).execute(conn)?;
+            } else {
+                query("INSERT OR REPLACE INTO sessions_fts(rowid, title, meta) VALUES (?, ?, ?)")
+                    .bind(session)
                     .bind(title)
-                    .bind(&body)
+                    .bind(&meta)
                     .execute(conn)?;
             }
         }
@@ -556,16 +787,44 @@ impl AiSessionDatabase {
         Ok((Appended::New, !existed))
     }
 
+    /// Every distinct `cwd`, `git_branch`, and `model` recorded across `session`'s messages (plus
+    /// its current `sessions` row), joined for `sessions_fts.meta`.
+    fn all_session_meta_text(
+        conn: &Connection,
+        session: i64,
+        after: &SessionKey,
+    ) -> Result<String, DbError> {
+        let mut values: BTreeSet<String> = query_scalar(
+            "SELECT i.value FROM interned i WHERE i.id IN (SELECT cwd FROM messages WHERE session \
+             = ?1 AND cwd IS NOT NULL UNION SELECT git_branch FROM messages WHERE session = ?1 \
+             AND git_branch IS NOT NULL UNION SELECT model FROM messages WHERE session = ?1 AND \
+             model IS NOT NULL)",
+        )
+        .bind(session)
+        .fetch_all(conn)?
+        .into_iter()
+        .collect();
+        for s in [after.cwd.as_deref(), after.git_branch.as_deref(), after.model.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if !s.is_empty() {
+                values.insert(s.to_owned());
+            }
+        }
+        Ok(values.into_iter().collect::<Vec<_>>().join("\n"))
+    }
+
     /// What decides a session's claim on a shared model call (see [`Self::attribute_call`]),
-    /// plus its title, read before and after an append.
+    /// plus its indexed title and metadata, read before and after an append.
     fn session_key(
         conn: &Connection,
         harness: i64,
         session_id: &str,
     ) -> Result<Option<SessionKey>, DbError> {
         Ok(query_as(
-            "SELECT id, started_at, parent_harness, parent_session_id, title FROM sessions WHERE \
-             harness = ? AND session_id = ?",
+            "SELECT id, started_at, parent_harness, parent_session_id, title, cwd, git_branch, \
+             model FROM sessions WHERE harness = ? AND session_id = ?",
         )
         .bind(harness)
         .bind(session_id)
@@ -1136,8 +1395,10 @@ impl AiSessionDatabase {
         // The sessions left below those going lose part of their ancestry.
         Self::mark_descendants(&tx, &going)?;
         for sql in [
-            "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE session IN \
+            "DELETE FROM messages_fts WHERE rowid IN (SELECT seq FROM msg_meta WHERE session IN \
              (SELECT value FROM json_each(?)))",
+            "DELETE FROM msg_meta WHERE session IN (SELECT value FROM json_each(?))",
+            "DELETE FROM sessions_fts WHERE rowid IN (SELECT value FROM json_each(?))",
             "DELETE FROM messages WHERE session IN (SELECT value FROM json_each(?))",
             "DELETE FROM calls WHERE (harness, session_id) IN (SELECT harness, session_id FROM \
              sessions WHERE id IN (SELECT value FROM json_each(?)))",

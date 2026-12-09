@@ -1,9 +1,9 @@
 //! Shell syntax highlighting for the interactive history list, via
 //! tree-sitter. On platforms where tree-sitter's bundled C doesn't
 //! build (see the note in Cargo.toml), commands are left unhighlighted.
+//! PowerShell commands are highlighted on Windows only.
 
 use atuin_client::theme::Meaning;
-use easy_cast::Conv;
 
 /// Style every byte of `cmd` with a `Syntax*` meaning, parsing with the
 /// grammar for the entry's shell. Anything unrecognized (plain arguments,
@@ -32,15 +32,21 @@ pub fn classify(cmd: &str, shell: Option<&str>) -> Vec<Meaning> {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "illumos"))]
 fn parse(cmd: &str, shell: Option<&str>) -> Vec<Meaning> {
+    type Highlight = fn(tree_sitter::Node<'_>, &[u8], &mut [Meaning]);
+
     let mut meanings = vec![Meaning::Base; cmd.len()];
 
-    let language: tree_sitter::Language = match shell {
-        Some("fish") => tree_sitter_fish::language(),
-        Some("powershell" | "pwsh") => tree_sitter_powershell::LANGUAGE.into(),
+    let (language, highlight): (tree_sitter::Language, Highlight) = match shell {
+        Some("fish") => (tree_sitter_fish::language(), walk),
+        // Windows only, where PowerShell is the usual shell: the grammar is ~1.1 MB.
+        #[cfg(windows)]
+        Some("powershell" | "pwsh") => {
+            (tree_sitter_powershell::LANGUAGE.into(), highlight_powershell)
+        }
         // POSIX-ish shells; entries from before the shell was recorded
         // get bash as the best guess
-        None | Some("bash" | "zsh" | "sh") => tree_sitter_bash::LANGUAGE.into(),
-        // nu, xonsh, ...: no grammar available
+        None | Some("bash" | "zsh" | "sh") => (tree_sitter_bash::LANGUAGE.into(), walk),
+        // nu, xonsh, PowerShell off Windows, ...: no grammar available
         Some(_) => return meanings,
     };
 
@@ -48,11 +54,7 @@ fn parse(cmd: &str, shell: Option<&str>) -> Vec<Meaning> {
     if parser.set_language(&language).is_ok()
         && let Some(tree) = parser.parse(cmd, None)
     {
-        if language.name() == Some("powershell") {
-            highlight_powershell(tree.root_node(), cmd.as_bytes(), &mut meanings);
-        } else {
-            walk(tree.root_node(), cmd.as_bytes(), &mut meanings);
-        }
+        highlight(tree.root_node(), cmd.as_bytes(), &mut meanings);
     }
     meanings
 }
@@ -120,7 +122,7 @@ fn walk(node: tree_sitter::Node, src: &[u8], meanings: &mut [Meaning]) {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "illumos"))]
+#[cfg(windows)]
 fn highlight_powershell(node: tree_sitter::Node, src: &[u8], meanings: &mut [Meaning]) {
     // PowerShell has a different syntax than most shells, so it's handled separately.
 
@@ -131,6 +133,7 @@ fn highlight_powershell(node: tree_sitter::Node, src: &[u8], meanings: &mut [Mea
                 .expect("invalid PowerShell highlights query")
         });
 
+    use easy_cast::Conv;
     use tree_sitter::StreamingIterator;
 
     let mut cursor = tree_sitter::QueryCursor::new();
@@ -194,7 +197,18 @@ mod tests {
     #[case::fish_set("set -x PATH $PATH", Some("fish"), "cccaffaaaaaavvvvv")]
     #[case::fish_subshell("echo (date) | grep foo", Some("fish"), "ccccaoccccoaoaccccaaaa")]
     #[case::fish_string(r#"echo "hi $name""#, Some("fish"), "ccccassssvvvvvs")]
-    #[case::powershell("$v = rg -i 'foo' $f", Some("powershell"), "vvaoaccaffasssssavv")]
+    #[cfg_attr(
+        windows,
+        case::powershell("$v = rg -i 'foo' $f", Some("powershell"), "vvaoaccaffasssssavv")
+    )]
+    #[cfg_attr(
+        not(windows),
+        case::powershell_plain_off_windows(
+            "$v = rg -i 'foo' $f",
+            Some("powershell"),
+            "aaaaaaaaaaaaaaaaaaa"
+        )
+    )]
     #[case::zsh_uses_bash("ls -la", Some("zsh"), "ccafff")]
     #[case::nu_plain("ls -la", Some("nu"), "aaaaaa")]
     fn classify_renders(#[case] cmd: &str, #[case] shell: Option<&str>, #[case] expected: &str) {

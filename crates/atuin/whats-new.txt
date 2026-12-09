@@ -2,10 +2,10 @@
 # Written by a person, never generated. Two items is plenty; leave it empty and nothing shows.
 # First line is the version. Then items separated by a blank line, a sentence or two each.
 # `Backticks` pick out commands and **asterisks** bold. Lines starting with # are ignored.
-18.24.8
+18.27.0
 
-**Atuin Threads**: sync, search and store agent sessions just like your shell history. Resume sessions across harnesses, search them via MCP. Try it with `atuin resume`.
+**Atuin Wrapped** is here! Your year, in the terminal. Try it with `atuin wrapped`.
 
-**Workspace search** is now on by default, and supports jj.
+**Threads search** is much faster. Try it with `atuin resume`.
 
-**History search via the daemon** is now much faster. Try it with `atuin setup --only --daemon`.
+**Import your McFly history** with `atuin import mcfly`.

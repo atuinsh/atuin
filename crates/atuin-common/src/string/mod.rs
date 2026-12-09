@@ -16,6 +16,8 @@ pub mod ellipsis;
 pub mod highlighted;
 pub mod trim;
 #[cfg(feature = "unicode")]
+mod width;
+#[cfg(feature = "unicode")]
 mod wrap;
 
 mod auto_os_string;
@@ -25,6 +27,7 @@ mod excerpt;
 mod non_blank;
 mod non_nul_str;
 mod one_line;
+mod uppercase;
 
 #[allow(clippy::manual_range_contains, clippy::must_use_candidate, reason = "vendored file")]
 mod normalize;
@@ -43,6 +46,9 @@ pub use non_nul_str::{ContainsNul, NonNulStr};
 pub use normalize::normalize;
 pub use one_line::OneLine;
 pub use trim::TrimExt;
+pub use uppercase::Uppercase;
+#[cfg(feature = "unicode")]
+pub use width::display_width;
 #[cfg(feature = "unicode")]
 pub use wrap::{Wrap, wrap};
 

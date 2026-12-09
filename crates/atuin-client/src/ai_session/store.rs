@@ -551,6 +551,7 @@ impl AiSessionStore {
             // Also the first time, on a fresh sidecar or one from before key tracking.
             tracing::info!("ai-session watermarks were not made with this key: replaying all");
         }
+        db.backfill_search_indexes(progress).await?;
 
         let mut stats = Reprojected::default();
         let mut result = None;
@@ -851,9 +852,14 @@ pub struct ReprojectProgress {
 
 impl ReprojectProgress {
     /// A pass begins, with `pending` records to read: counting starts again from none.
-    fn start(&self, pending: u64) {
+    pub(super) fn start(&self, pending: u64) {
         self.replayed.store(0, Ordering::Relaxed);
         self.pending.store(pending, Ordering::Relaxed);
+    }
+
+    /// Record `count` items processed in the current pass.
+    pub(super) fn advance(&self, count: u64) {
+        self.replayed.fetch_add(count, Ordering::Relaxed);
     }
 
     /// Count from none again, before a reprojection that has yet to start its first pass.

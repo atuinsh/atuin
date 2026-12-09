@@ -7,6 +7,7 @@ pub mod cli_reference;
 #[cfg(feature = "clipboard")]
 pub mod clipboard;
 pub mod collections;
+pub mod color;
 #[cfg(feature = "config")]
 pub mod config;
 #[cfg(feature = "db")]
@@ -33,6 +34,7 @@ pub mod num;
 pub mod os;
 pub mod panic;
 pub mod path;
+pub mod process;
 pub mod quote;
 pub mod range;
 pub mod rmp;

@@ -120,8 +120,9 @@ cmd-doctor = Run the doctor to check for common issues
 cmd-update = Update atuin to the latest version on your release channel
 cmd-hook = Record the commands an AI agent runs, from its hooks
 cmd-mcp = Start an MCP server exposing history search to AI tools (stdio)
-cmd-wrapped = Show a fun, year-in-review recap of your shell history
+cmd-wrapped = Watch a fun, year-in-review film of your commands and agent threads, or pipe it for a text card
 arg-wrapped-year = Year to recap (defaults to last year, or this year in December)
+arg-wrapped-mode = Which version of the film to play
 cmd-trick-or-treat = Dig a forgotten command, or a ghost, out of your history
 cmd-default-config = Print the default atuin configuration (config.toml)
 cmd-info = Information about Atuin data locations and ENV vars
@@ -552,9 +553,8 @@ init-pty-proxy-unsupported-shell = pty_proxy.enabled is set, but atuin pty-proxy
 init-pty-proxy-not-built = pty_proxy.enabled is set, but this build of atuin does not include pty-proxy support
 init-paths-broken = settings paths are broken, so atuin shell hooks are disabled; run `atuin doctor` to diagnose
 wrapped-history-empty =
-    Your history for { $year } is empty!
+    Atuin didn't find any history from { $year }.
     Maybe 'atuin import' could help you import your previous history 🪄
-wrapped-no-commands = No commands found in your { $year } history. Run a command or check your config for commands ignored by stats.ignored_commands.
 stats-witching-hour =
     { $count ->
         [one] 🕒 Witching hour: 1 command between 3 and 4am

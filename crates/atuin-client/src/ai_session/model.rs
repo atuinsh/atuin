@@ -1,16 +1,20 @@
+use std::borrow::Cow;
+use std::fmt;
 use std::path::PathBuf;
 
 use atuin_common::harnesstools::AnyHarness;
 use atuin_common::harnesstools::pi::Flavour;
 use atuin_common::harnesstools::rehydrate::{RehydrateMessage, RehydrateSession, parent_order};
 use atuin_common::harnesstools::session::{
-    Content, ParentKind, Role, StopReason, TitleChange, TitleSource, Usage, is_tool_output,
+    Content, ParentKind, Role, StopReason, TitleChange, TitleSource, ToolCallId, ToolUse, Usage,
+    is_tool_output,
 };
 use atuin_common::string::highlighted::HighlightedString;
 use atuin_common::time::OffsetDateTimeTuple;
 use atuin_domain::record::{HostId, RecordId};
 use derive_more::{AsRef, Display, From, Into};
 use jiff::Timestamp;
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use typed_builder::TypedBuilder;
@@ -291,6 +295,28 @@ impl Message {
     pub(crate) const EARLIEST_SECOND: i64 = -377_704_944_000;
     /// `9999-12-30T00:00:00Z`, [`Self::LATEST`] in seconds since the Unix epoch.
     pub(crate) const LATEST_SECOND: i64 = 253_402_128_000;
+
+    /// The message's text blocks, joined with newlines.
+    #[must_use]
+    pub fn text(&self) -> Cow<'_, str> {
+        let mut texts = self.content.iter().filter_map(|content| match content {
+            Content::Text(text) => Some(text.as_str()),
+            _ => None,
+        });
+        let Some(first) = texts.next() else {
+            return Cow::Borrowed("");
+        };
+        let mut rest = texts.peekable();
+        if rest.peek().is_none() {
+            return Cow::Borrowed(first);
+        }
+        let mut joined = first.to_owned();
+        for text in rest {
+            joined.push('\n');
+            joined.push_str(text);
+        }
+        Cow::Owned(joined)
+    }
 }
 
 /// [`Message::parent_kind`] as a record holds it: `None` for a kind this build does not know,
@@ -461,6 +487,81 @@ impl Session {
             Some(_) => self.parent_kind,
             None => self.copy_of.as_ref().map(|_| ParentKind::Fork),
         }
+    }
+}
+
+/// What the person typed to an agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserPrompt {
+    pub timestamp: Timestamp,
+    /// The text blocks of the prompt, one per line.
+    pub text: String,
+    /// Whether the prompt is initial: no assistant message comes before it in its session. A fork's
+    /// first new prompt follows the assistant messages that the fork copied, so it isn't initial.
+    pub initial: bool,
+}
+
+/// The tool calls and results of a message, read without the rest of its content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolTraffic {
+    pub session: HarnessSession,
+    pub timestamp: Timestamp,
+    /// The directory that the message was written in.
+    pub cwd: Option<String>,
+    pub blocks: Vec<ToolBlock>,
+}
+
+/// A tool call or the outcome of one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolBlock {
+    Use(ToolUse),
+    /// A tool result that reports an error, without its output.
+    Result(ToolOutcome),
+}
+
+/// Whether a tool call failed.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ToolOutcome {
+    pub call: ToolCallId,
+    pub error: bool,
+}
+
+/// A content block that [`ToolBlock`] keeps, or nothing for any other block.
+pub(super) struct MaybeToolBlock(pub Option<ToolBlock>);
+
+impl<'de> Deserialize<'de> for MaybeToolBlock {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BlockVisitor;
+
+        impl<'de> Visitor<'de> for BlockVisitor {
+            type Value = MaybeToolBlock;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a content block")
+            }
+
+            fn visit_str<E: de::Error>(self, _kind: &str) -> Result<MaybeToolBlock, E> {
+                Ok(MaybeToolBlock(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<MaybeToolBlock, A::Error> {
+                let Some(kind) = map.next_key::<std::borrow::Cow<str>>()? else {
+                    return Ok(MaybeToolBlock(None));
+                };
+                let block = match &*kind {
+                    "ToolUse" => Some(ToolBlock::Use(map.next_value()?)),
+                    "ToolResult" => Some(ToolBlock::Result(map.next_value()?)),
+                    _ => {
+                        map.next_value::<de::IgnoredAny>()?;
+                        None
+                    }
+                };
+                map.next_key::<de::IgnoredAny>()?;
+                Ok(MaybeToolBlock(block))
+            }
+        }
+
+        deserializer.deserialize_any(BlockVisitor)
     }
 }
 
@@ -678,6 +779,35 @@ mod tests {
             .turn_id(Some("t".to_owned()))
             .atuin_id(Some(AtuinSessionId::from(Uuid::from_u128(2))))
             .build()
+    }
+
+    /// A message's text joins its text blocks with newlines, and borrows a single block.
+    #[rstest]
+    #[case::one_block(vec![Content::Text("hi".to_owned())], Cow::Borrowed("hi"))]
+    #[case::two_blocks(
+        vec![Content::Text("first".to_owned()), Content::Text("second".to_owned())],
+        Cow::Owned("first\nsecond".to_owned())
+    )]
+    #[case::other_blocks_left_out(
+        vec![
+            Content::Reasoning("hmm".to_owned()),
+            Content::Text("asked".to_owned()),
+            Content::Summary("summed up".to_owned()),
+        ],
+        Cow::Borrowed("asked")
+    )]
+    #[case::no_text(vec![Content::Reasoning("hmm".to_owned())], Cow::Borrowed(""))]
+    fn text_joins_the_text_blocks(
+        #[case] content: Vec<Content>,
+        #[case] expected: Cow<'static, str>,
+    ) {
+        let message = Message {
+            content,
+            ..record_message()
+        };
+        let text = message.text();
+        assert_eq!(text, expected);
+        assert_eq!(matches!(text, Cow::Borrowed(_)), matches!(expected, Cow::Borrowed(_)));
     }
 
     /// Changing `Message`'s fields breaks v1 and v2 records: bump the record version instead.

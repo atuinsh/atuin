@@ -939,6 +939,16 @@ impl Redactor {
         }
     }
 
+    /// [`Self::redact`] for an owned string, which keeps the string's allocation when nothing in
+    /// it needs redacting.
+    #[must_use]
+    pub fn redact_owned(&self, s: String) -> String {
+        match self.redact(&s) {
+            Cow::Borrowed(_) => s,
+            Cow::Owned(redacted) => redacted,
+        }
+    }
+
     /// [`Self::redact`], or `None` once it has taken `budget`: text that can't be redacted
     /// quickly (a hostile line, a pathological pattern of the user's) is better not kept than
     /// kept slowly. Checked between patterns, so it can overrun by the scans of up to 16
@@ -1980,6 +1990,24 @@ mod tests {
 
     fn users_patterns_only() -> Redactor {
         Redactor::new(vec![regex::Regex::new(r"ACME-[0-9]{6}").unwrap()], BuiltinSecrets::Off)
+    }
+
+    /// Owned text redacts as borrowed text does, and keeps its allocation when nothing in it
+    /// needs redacting.
+    #[rstest]
+    #[case::redacted("id ACME-123456", "id ****", false)]
+    #[case::clean("nothing to see", "nothing to see", true)]
+    fn owned_redaction_keeps_clean_text(
+        #[case] text: &str,
+        #[case] expected: &str,
+        #[case] kept: bool,
+    ) {
+        let owned = text.to_owned();
+        let pointer = owned.as_ptr();
+
+        let redacted = users_patterns_only().redact_owned(owned);
+        assert_eq!(redacted, expected);
+        assert_eq!(redacted.as_ptr() == pointer, kept);
     }
 
     /// A zero budget gives up before the first pattern runs, on short text as on long text.

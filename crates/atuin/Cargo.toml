@@ -73,11 +73,18 @@ default = [
     "ai",
     "pty-proxy",
     "octavo",
+    "wrapped-gfx",
 ]
 client = ["atuin-client"]
 sync = ["atuin-client/sync"]
 daemon = ["dep:async-stream", "atuin-client/daemon", "atuin-daemon"]
-ai = ["atuin-ai", "atuin-client/ai", "atuin-common/ai", "atuin-daemon?/ai"]
+ai = [
+    "atuin-ai",
+    "atuin-client/ai",
+    "atuin-common/ai",
+    "atuin-daemon?/ai",
+    "dep:rustrict",
+]
 pty-proxy = ["dep:atuin-pty-proxy"]
 # Desktop capture: the `atuin-desktop-capture` helper, the daemon that runs it, the
 # `desktop-capture` subcommand, its parts of `atuin setup` and `atuin doctor`, the prompt hook in
@@ -94,6 +101,9 @@ desktop-capture = [
     "dep:tokio-util",
     "dep:toml",
 ]
+# `atuin wrapped` plays the shader film when the terminal and the GPU can, running atuin itself as
+# the side-car (`atuin wrapped-gfx`); without it, the cell film always plays.
+wrapped-gfx = ["client", "dep:atuin-wrapped-gfx"]
 # Compiled in, but nothing reaches Atuin Hub until the user's own atuin.lua sets
 # `upload.threads`, which `atuin setup --hub` writes.
 octavo = [
@@ -135,7 +145,7 @@ atuin-ai = { workspace = true, optional = true }
 # TODO(taylordotfish): in Rust 1.99 we can change this to `workspace = true`
 # Keep inline tables on one line: i18n-embed-fl's `fl!` parses this manifest
 # with a TOML 1.0 parser (find-crate -> toml 0.5).
-atuin-client = { path = "../atuin-client", version = "18.26.0", optional = true, default-features = false }
+atuin-client = { path = "../atuin-client", version = "18.27.0", optional = true, default-features = false }
 atuin-common = { workspace = true, features = ["cli-reference", "clipboard", "db", "os", "unicode"] }
 atuin-daemon = { workspace = true, optional = true }
 atuin-desktop-capture = { workspace = true, optional = true, features = ["link"] }
@@ -147,11 +157,15 @@ atuin-kv = { workspace = true }
 atuin-octavo = { workspace = true, optional = true }
 atuin-pty-proxy = { workspace = true, optional = true }
 atuin-scripts = { workspace = true }
+# the parent side of the shader film: starts and talks to the side-car
+atuin-wrapped-film = { workspace = true, features = ["driver"] }
+atuin-wrapped-gfx = { workspace = true, optional = true }
 
 ansi-to-tui = { workspace = true }
 async-stream = { workspace = true, optional = true }
 async-trait = { workspace = true }
 axoupdater = { workspace = true, optional = true }
+base64 = { workspace = true }
 clap = { workspace = true }
 clap-couture = { workspace = true }
 clap_complete = { workspace = true }
@@ -168,6 +182,7 @@ frizbee = { workspace = true }
 fs-err = { workspace = true }
 futures-util = { workspace = true }
 i18n-embed = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
 indicatif = { workspace = true }
 itertools = { workspace = true }
 jiff = { workspace = true }
@@ -176,19 +191,24 @@ norm = { workspace = true }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
+parking_lot = { workspace = true }
 rand = { workspace = true }
 ratatui = { workspace = true }
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 regex = { workspace = true }
 rpassword = { workspace = true }
 runtime-format = { workspace = true }
 rust-embed = { workspace = true }
 rustix = { workspace = true }
+rustrict = { workspace = true, optional = true }
 secrecy = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 shlex = { workspace = true }
+strsim = { workspace = true }
 sysinfo = { workspace = true }
+tachyonfx = { version = "0.25", default-features = false, features = ["std", "std-duration"] }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tiny-bip39 = { workspace = true }
@@ -201,6 +221,8 @@ tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true }
+unicode-normalization = { workspace = true }
+unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
@@ -213,9 +235,10 @@ xxhash-rust = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-bash = { workspace = true }
 tree-sitter-fish = { workspace = true }
-tree-sitter-powershell = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+# Only Windows highlights PowerShell: the grammar is ~1.1 MB of the binary.
+tree-sitter-powershell = { workspace = true }
 windows-sys = { workspace = true }
 
 [dev-dependencies]
@@ -223,9 +246,6 @@ atuin-common = { workspace = true, features = ["test-utils"] }
 atuin-desktop-capture = { workspace = true, features = ["test-support"] }
 # An in-process sync server for the AI session e2e tests (tests/e2e_ai_sessions.rs).
 atuin-server = { workspace = true }
-# The PTY e2e tests decode what programs copy with OSC 52.
-base64 = { workspace = true }
-parking_lot = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }
 # opencode keeps its sessions in SQLite: the e2e tests write one as it does.

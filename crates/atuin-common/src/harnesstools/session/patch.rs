@@ -405,8 +405,16 @@ pub fn parse_files(diff: &str) -> Vec<DiffFile> {
             let new = header_path(path);
             let old = old_path.take();
             let (path, change) = match (old, new.as_str()) {
-                // A deleted file: named by its `---` header.
-                (old, "/dev/null") => (old, Change::Delete),
+                // A deleted file: named by its `---` header, without git's `a/` prefix.
+                (Some(old), "/dev/null") => {
+                    let path = if git {
+                        old.strip_prefix("a/").unwrap_or(&old)
+                    } else {
+                        &old
+                    };
+                    (Some(path.to_owned()), Change::Delete)
+                }
+                (None, "/dev/null") => (None, Change::Delete),
                 (Some(old), new) if old == "/dev/null" => {
                     (Some(git_path(git, &old, new).to_owned()), Change::Add)
                 }
@@ -791,5 +799,28 @@ mod tests {
         assert_eq!((hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines), counts);
         assert_eq!(patch.side('-'), old.unwrap_or_default());
         assert_eq!(patch.side('+'), new);
+    }
+
+    #[rstest]
+    #[case::root_file(
+        "diff --git a/foo.txt b/foo.txt\n--- a/foo.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-gone\n",
+        "foo.txt"
+    )]
+    #[case::file_under_dir_a(
+        "diff --git a/a/foo.txt b/a/foo.txt\n--- a/a/foo.txt\n+++ /dev/null\n@@ -1,1 +0,0 \
+         @@\n-gone\n",
+        "a/foo.txt"
+    )]
+    #[case::non_git_keeps_dir_a(
+        "--- a/foo.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-gone\n",
+        "a/foo.txt"
+    )]
+    fn git_delete_strips_only_the_git_prefix(#[case] diff: &str, #[case] expected: &str) {
+        let files = FilePatch::from_diff(diff);
+        let [file] = files.as_slice() else {
+            panic!("{files:#?}")
+        };
+        assert_eq!(file.path, expected);
+        assert_eq!(file.change, Change::Delete);
     }
 }

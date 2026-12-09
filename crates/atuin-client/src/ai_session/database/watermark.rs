@@ -225,12 +225,16 @@ impl AiSessionDatabase {
     /// hold [`Self::lock_local_projection`] so no capture is midway.
     pub async fn reset(&self) -> Result<(), DbError> {
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
-        // Contentless: its rows cannot be read back to delete, but can be dropped at once.
+        // Contentless: their rows cannot be read back to delete, but can be dropped at once.
         db::query("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')")
+            .execute(&mut *tx)
+            .await?;
+        db::query("INSERT INTO sessions_fts (sessions_fts) VALUES ('delete-all')")
             .execute(&mut *tx)
             .await?;
         // Messages first: they reference their sessions.
         for sql in [
+            "DELETE FROM msg_meta",
             "DELETE FROM messages",
             "DELETE FROM calls",
             "DELETE FROM sessions",
@@ -238,6 +242,9 @@ impl AiSessionDatabase {
         ] {
             db::query(sql).execute(&mut *tx).await?;
         }
+        db::query("UPDATE projection_state SET search_index_ready = 1 WHERE id = 0")
+            .execute(&mut *tx)
+            .await?;
         Self::bump_generation(&mut tx).await?;
         tx.commit().await?;
         Ok(())

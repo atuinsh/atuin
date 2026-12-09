@@ -2,6 +2,81 @@
 
 All notable changes to this project will be documented in this file.
 
+## 18.27.0
+
+### Bug Fixes
+
+- *(amp)* Map summary and redacted thinking blocks in push plugin ([#4919](https://github.com/atuinsh/atuin/issues/4919))
+- *(common)* Split FTS5 match terms at NUL bytes ([#4871](https://github.com/atuinsh/atuin/issues/4871))
+- *(copilot)* Keep interleaved call usage and match patches by path ([#4920](https://github.com/atuinsh/atuin/issues/4920))
+- *(daemon)* Recognize `sh.brew.` Homebrew service labels ([#4872](https://github.com/atuinsh/atuin/issues/4872))
+- *(daemon)* Retry loading the search index on failure ([#4884](https://github.com/atuinsh/atuin/issues/4884))
+- *(hooks)* Support Claude Code PowerShell tool ([#4828](https://github.com/atuinsh/atuin/issues/4828))
+- *(nu)* Avoid multiline keybinding commands ([#3880](https://github.com/atuinsh/atuin/issues/3880))
+- *(pty-proxy)* Skip fish pty-proxy exec when invoked with -c, -C, or script ([#4879](https://github.com/atuinsh/atuin/issues/4879))
+- *(pty-proxy)* Percent-decode a `unix://` REX_SERVER path ([#4903](https://github.com/atuinsh/atuin/issues/4903))
+- *(pty-proxy)* Never replace the shell in a Rex terminal ([#4911](https://github.com/atuinsh/atuin/issues/4911))
+- *(search)* Show ultracompact prompt for empty results ([#3588](https://github.com/atuinsh/atuin/issues/3588))
+- *(wrapped)* Show the logotype in VS Code with its images off
+- *(wrapped-gfx)* Match the cell film's top command titles and Escape in the game
+- *(wrapped-gfx)* Keep collage art whole on big grids
+- *(wrapped-gfx)* Play the cell film where the shader film would look or play badly
+- *(wrapped-gfx)* Play the gfx film only in known-good terminals
+- *(wrapped-gfx)* Refuse a tmux pane with several clients in gfx mode
+- *(xonsh)* Ignore empty $ATUIN_HISTORY_ID in postcommand ([#3562](https://github.com/atuinsh/atuin/issues/3562))
+- Retry transient record upload failures ([#3956](https://github.com/atuinsh/atuin/issues/3956))
+- Create output dir (if not exists) for `gen_completions` command ([#3519](https://github.com/atuinsh/atuin/issues/3519))
+- Honour store_failed for negative exit codes and daemon mode ([#3495](https://github.com/atuinsh/atuin/issues/3495))
+
+
+### Documentation
+
+- *(search)* What's new notes for 18.27.0 ([#4922](https://github.com/atuinsh/atuin/issues/4922))
+- *(threads)* Fix statement about Vibe's hooks ([#4890](https://github.com/atuinsh/atuin/issues/4890))
+- Require screenshots in pull requests that change the UI
+
+
+### Features
+
+- *(pty-proxy)* Read a Rex tab's output from Rex instead of proxying ([#4885](https://github.com/atuinsh/atuin/issues/4885))
+- *(threads)* Interpret `since` durations in `atuin_threads_list` as "ago" ([#4873](https://github.com/atuinsh/atuin/issues/4873))
+- *(wrapped-gfx)* Play atuin wrapped with GPU shaders over kitty graphics and sixel
+- *(wrapped-gfx)* Draw kitty frames at the window's own pixels
+- Add native mcfly import support ([#2847](https://github.com/atuinsh/atuin/issues/2847))
+- Revamped end-of-year summary ([#4915](https://github.com/atuinsh/atuin/issues/4915))
+
+
+### Miscellaneous Tasks
+
+- Remove dead dotfiles, AI-agent, and unused helper code ([#4894](https://github.com/atuinsh/atuin/issues/4894))
+- Run macOS jobs on the atuin-mac-small queue ([#4910](https://github.com/atuinsh/atuin/issues/4910))
+- Build the Cachix-pushing macOS Nix build on hosted macos-large ([#4913](https://github.com/atuinsh/atuin/issues/4913))
+
+
+### Performance
+
+- *(deps)* Drop zstd's and tiny-bip39's unused default features
+- *(history)* Lazily compile secret regexes and filter start in daemon ([#4907](https://github.com/atuinsh/atuin/issues/4907))
+- *(search)* Highlight PowerShell on Windows only
+- *(threads)* Speed up thread search and resume picker
+
+
+### Refactor
+
+- *(ai)* Make tool argument errors generic across tool definitions ([#4892](https://github.com/atuinsh/atuin/issues/4892))
+- *(common)* Move shared helpers into atuin-common ([#4875](https://github.com/atuinsh/atuin/issues/4875))
+- *(common)* Replace `duration_schema` bool with enum ([#4891](https://github.com/atuinsh/atuin/issues/4891))
+- *(common)* Add `process::is_alive_u32` ([#4893](https://github.com/atuinsh/atuin/issues/4893))
+- *(daemon)* Group services into a struct, and stop components when startup fails ([#4880](https://github.com/atuinsh/atuin/issues/4880))
+- *(daemon)* Move output capture's GC and flusher into modules ([#4881](https://github.com/atuinsh/atuin/issues/4881))
+- *(deps)* Bump palette from 0.7.6 to 0.7.7 ([#4900](https://github.com/atuinsh/atuin/issues/4900))
+- *(hooks)* Split JSON hook edits into reusable steps ([#4877](https://github.com/atuinsh/atuin/issues/4877))
+- *(hooks)* Replace string harness name with `AnyHarness` ([#4878](https://github.com/atuinsh/atuin/issues/4878))
+- *(secrets)* Add `BuiltinSecrets` enum and read the clock less ([#4876](https://github.com/atuinsh/atuin/issues/4876))
+- *(setup)* Split code into separate modules/functions, replace bool params with enums ([#4882](https://github.com/atuinsh/atuin/issues/4882))
+- *(test)* Fix macOS clippy warning in `e2e_ai_resume_picker` ([#4889](https://github.com/atuinsh/atuin/issues/4889))
+
+
 ## 18.26.0
 
 ### Bug Fixes
