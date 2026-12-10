@@ -5960,7 +5960,7 @@ mod tests {
     }
 
     /// The newest schema. Only a packed database runs migrations 14 and 15 on the way there.
-    const SCHEMA_VERSION: i64 = 16;
+    const SCHEMA_VERSION: i64 = 17;
 
     #[rstest]
     #[case::per_row(ContentFormat::PerRow)]
