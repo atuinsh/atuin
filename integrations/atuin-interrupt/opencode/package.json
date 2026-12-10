@@ -1,0 +1,12 @@
+{
+  "name": "atuin-interrupt",
+  "version": "0.1.0",
+  "description": "Non-blocking Atuin background context interrupts for OpenCode powered by the shared Atuin Interrupt sidecar",
+  "type": "module",
+  "author": "Atuin",
+  "exports": {
+    ".": "./server.ts",
+    "./tui": "./tui.tsx",
+    "./rpc": "./rpc.ts"
+  }
+}
