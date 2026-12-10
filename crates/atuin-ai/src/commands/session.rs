@@ -871,9 +871,39 @@ async fn print_import(
 
 // --- selector resolution ------------------------------------------------------------------------
 
-/// Turn a `latest`/id selector into a full session handle by matching it against the session list
-/// (the harness is only known from the listing, so an id alone cannot address a session).
+/// The sessions whose harness session id is exactly `selector`, newest first.
+///
+/// A harness gives each of its sessions an id of its own, so this finds the session a full id
+/// names without listing every captured session, which takes seconds once a store holds tens of
+/// thousands and the harness integrations resolve an id on every turn.
+async fn by_session_id(client: &mut AiClient, selector: &str) -> Result<Vec<Session>> {
+    let filter = SessionFilter {
+        session_id: Some(selector.to_owned()),
+        ..SessionFilter::default()
+    };
+    client
+        .list_sessions(&filter)
+        .await?
+        .map(|session| Ok::<_, eyre::Report>(Session::try_from(session?)?))
+        .try_collect()
+        .await
+}
+
+/// The session `selector` names when it is a full harness session id: [`None`] when no session
+/// has that id, or when several harnesses share it, so that `select_session` words that error.
+async fn one_by_session_id(client: &mut AiClient, selector: &str) -> Result<Option<Session>> {
+    if selector.eq_ignore_ascii_case("latest") {
+        return Ok(None);
+    }
+    let mut sessions = by_session_id(client, selector).await?;
+    Ok(if sessions.len() == 1 { sessions.pop() } else { None })
+}
+
+/// Turn a `latest`/id selector into a full session handle by matching it against the session list.
 pub(super) async fn resolve(client: &mut AiClient, selector: &str) -> Result<HarnessSession> {
+    if let Some(session) = one_by_session_id(client, selector).await? {
+        return Ok(session.handle);
+    }
     let mut stream = client
         .list_sessions(&SessionFilter::default())
         .await?
@@ -894,6 +924,14 @@ pub(super) async fn resolve(client: &mut AiClient, selector: &str) -> Result<Har
 
 /// Find the session matching `selector`, or [`None`] if no captured session matches.
 pub(super) async fn find(client: &mut AiClient, selector: &str) -> Result<Option<Session>> {
+    if selector.eq_ignore_ascii_case("latest") {
+        // The daemon streams newest first, so one item is the answer.
+        let newest = client.list_sessions(&SessionFilter::default()).await?.next().await;
+        return Ok(newest.transpose()?.map(Session::try_from).transpose()?);
+    }
+    if let Some(session) = one_by_session_id(client, selector).await? {
+        return Ok(Some(session));
+    }
     let sessions: Vec<Session> = client
         .list_sessions(&SessionFilter::default())
         .await?

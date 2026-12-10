@@ -666,6 +666,8 @@ pub struct SessionFilter {
     /// On this git branch, exactly.
     pub branch: Option<String>,
     pub harness: Option<HarnessKind>,
+    /// Exactly this harness session id, the one the harness gives its session.
+    pub session_id: Option<String>,
     /// Model name containing this, ignoring ASCII case (`opus` finds `claude-opus-4-5`).
     pub model: Option<String>,
     /// Return only roots, each carrying its [`Session::child_count`], with the sessions grouped
