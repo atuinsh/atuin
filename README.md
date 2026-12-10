@@ -31,7 +31,6 @@ Atuin is an open-source (MIT), local-first Rust CLI that gives you — and your 
 - **Atuin Threads (coding agent session search, sync &amp; resume):** Captures prompts, replies, and tool calls from **12 AI coding agents** — Claude Code, Codex, opencode, Antigravity (`agy`), GitHub Copilot CLI, Grok Build, Hermes Agent, Kiro, Pi, oh-my-pi (`omp`), Mistral Vibe, and Amp. Search all sessions from the terminal (`atuin threads search`), resume on another machine (`atuin resume`), fork safely (`--fork`), or hand off across agents (`--in codex`, `--in antigravity`, `--in claude-code`).
 - **Built-in MCP server (`atuin mcp`):** Lets any MCP-compatible coding agent search your past agent threads, shell history, and command output without pasting summaries.
 - **Atuin Sync (end-to-end encrypted, or 100% offline):** Client-side PASETO v4 / PASERK v4 envelope encryption for both shell history and Threads — the sync server only sees ciphertext. Use free hosted Atuin Sync, self-host the MIT Rust server (PostgreSQL, SQLite, or MySQL), or run completely offline.
-- **Atuin Hub (not E2EE; personal + Teams early access):** Opt-in server-indexed web threads, link sharing, hosted MCP search (`mcp.atuin.sh`), and repo-scoped org collaboration via `.atuin.lua`, with fail-closed secret redaction on ingest and clean org ownership on offboarding. **Atuin for Teams** is in early access — email [ellie@atuin.sh](mailto:ellie@atuin.sh) or [book a call](https://cal.com/ellieh/atuin-chat).
 
 # Quick Start
 
