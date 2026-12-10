@@ -1,7 +1,7 @@
 /**
  * Shared local Unix Domain Socket (UDS) NDJSON sidecar server.
  *
- * Listens on `~/.atuin/interrupt-sidecar.sock` (mode `0600`, overrideable via
+ * Listens on `~/.atuin/interrupt-sidecar.sock` (mode `0600`, overridable via
  * `ATUIN_INTERRUPT_SOCKET`) — zero TCP ports, zero HTTP server, owner-only
  * filesystem permissions, sub-millisecond local IPC.
  */
