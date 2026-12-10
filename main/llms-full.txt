@@ -101,7 +101,7 @@ atuin setup --only --threads --daemon
 
 That sets `enabled = true` under `[threads]`, and turns on the daemon that capture needs if it isn't on already. `atuin setup` without `--only` offers the same, and then offers to import the sessions your agents already have. `atuin resume` offers to turn capture on each time it runs while capture is off, and `atuin setup --only --no-threads` turns it off again.
 
-With `enabled = true` under `[threads]`, the Atuin daemon records the sessions of your AI coding agents (Claude Code, Codex, Copilot, Grok Build, Hermes Agent, Kiro, Mistral Vibe, opencode, Pi, Amp and Antigravity) as threads into the encrypted record store, and syncs them like your history. `atuin threads` lists, shows, searches and follows them.
+With `enabled = true` under `[threads]`, the Atuin daemon records the sessions of your AI coding agents across **12 supported harnesses** (Claude Code, Codex, opencode, GitHub Copilot CLI, Antigravity (`agy`), Grok Build, Hermes Agent, Kiro, Pi, oh-my-pi (`omp`), Mistral Vibe, and Amp) as threads into the encrypted record store, and syncs them end-to-end encrypted like your shell history. `atuin threads` lists, shows, searches, imports, and follows them; `atuin resume` picks and resumes them across machines or agents; and `atuin mcp` exposes them to any MCP-compatible agent.
 
 The daemon keeps a local search index of these threads beside the record store, and brings it up to date as threads are captured, synced in from your other machines, or imported.
 
@@ -112,6 +112,32 @@ atuin threads import
 ```
 
 That imports every session the agents have on this machine (or just one agent's, with `--harness`), and running it again imports only what's new.
+
+## Supported agents and capabilities
+
+- **Supported coding agents:** 12 harnesses (11 locally stored agents with full cross-machine restore, `--fork`, and `--in` continue-in handoff, plus Amp with capture, native resume, and continue-out).
+- **End-to-end encrypted sync:** **Yes** — opt-in client-side E2EE via Atuin Cloud (free for personal use) or a self-hosted MIT-licensed sync server.
+- **MCP server (`atuin mcp`):** **Yes** — run `atuin setup --only --mcp` to register Atuin's local stdio MCP server (`atuin_threads_search`, `atuin_threads_list`, `atuin_threads_read`, `atuin_history`, `atuin_output`, `atuin_output_search`) with any of the 12 supported agents.
+- **Atuin Hub for teams:** Opt-in web UI and organization-wide MCP search via `atuin setup --hub` (configured per repository with `.atuin.lua`).
+
+| Agent                   | `--harness` / alias      | Capture & search                      | Native resume                | E2EE sync & cross-machine restore     | Fork & `--in` target                        | Agent command hooks | MCP (`atuin mcp`) |
+| ----------------------- | ------------------------ | ------------------------------------- | ---------------------------- | ------------------------------------- | ------------------------------------------- | ------------------- | ----------------- |
+| **Claude Code**         | `claude-code`, `claude`  | Yes                                   | Yes                          | Yes                                   | Yes                                         | Yes                 | Yes               |
+| **Codex**               | `codex`                  | Yes                                   | Yes                          | Yes                                   | Yes                                         | Yes                 | Yes               |
+| **opencode**            | `opencode`               | Yes                                   | Yes                          | Yes                                   | Yes                                         | Yes                 | Yes               |
+| **GitHub Copilot CLI**  | `copilot`                | Yes                                   | Yes                          | Yes                                   | Yes                                         | Yes                 | Yes               |
+| **Antigravity (`agy`)** | `antigravity`, `agy`     | Yes (CLI only)                        | Yes                          | Yes                                   | Yes                                         | No                  | Yes               |
+| **Grok Build**          | `grok`, `grok-build`     | Yes                                   | Yes                          | Yes                                   | Yes                                         | Yes                 | Yes               |
+| **Hermes Agent**        | `hermes`, `hermes-agent` | Yes                                   | Yes                          | Yes (via plugin)                      | Yes (via plugin)                            | Yes                 | Yes               |
+| **Kiro**                | `kiro`, `kiro-cli`       | Yes                                   | Yes                          | Yes                                   | Yes                                         | Yes                 | Yes               |
+| **Pi**                  | `pi`                     | Yes                                   | Yes                          | Yes                                   | Yes                                         | Yes                 | Yes               |
+| **oh-my-pi (`omp`)**    | `omp`                    | Yes                                   | Yes                          | Yes                                   | Yes                                         | Yes                 | Yes               |
+| **Mistral Vibe**        | `vibe`, `mistral-vibe`   | Yes (local only)                      | Yes                          | Yes                                   | Yes                                         | No                  | Yes               |
+| **Amp**                 | `amp`                    | Yes (plugin + `import --harness amp`) | Yes (`amp threads continue`) | Yes (E2EE sync; server-hosted resume) | Continue-out only (no fork / `--in` target) | Yes                 | Yes               |
+
+Not currently supported
+
+**Gemini CLI**, **Cursor IDE sidebar** (editor UI), **Cline**, and **Aider** are **not currently supported** for Atuin Threads capture or resume. MCP-capable clients — including Cursor and Gemini CLI — can still connect manually to `atuin mcp` to search your shell history and threads captured from the 12 supported agents; see [MCP Server](https://docs.atuin.sh/latest/ai/mcp/index.md).
 
 ### Amp
 
@@ -325,7 +351,7 @@ resume_chooser = false
 
 The chooser still opens for a session its own agent can't resume.
 
-From the command line, `atuin resume <id>` resumes a session in its own agent directly (an id prefix works too), writing it out from sync first when it isn't on this machine, and `atuin resume <id> --in codex` continues it in another (`claude-code`, `codex`, `copilot`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp` or `vibe`; `claude` is short for `claude-code` wherever Atuin takes an agent's name, and `kiro-cli` for `kiro`). `atuin resume <id> --fork` forks it. It catches the session up with sync as the picker does, and fails when that needs a choice, saying which: `--as-is` resumes this copy unchanged, `--switch` switches it to another branch, and `--fork` forks it from its newest branch. `--branch` picks the branch to catch up to, to switch to, to fork from, or to continue with `--in`: `this`, `@<host id>`, or the start of the id the error lists. A session that went different ways on several machines needs `--branch` with `--in`, and with `--switch` when more than one branch could be switched to; without it, Atuin lists the branches to choose from. `--as-is`, `--switch` and `--branch` need an id that names a single session: when it names several, Atuin lists them and asks you to be more specific. `--print` prints the command instead of running it.
+From the command line, `atuin resume <id>` resumes a session in its own agent directly (an id prefix works too), writing it out from sync first when it isn't on this machine, and `atuin resume <id> --in codex` continues it in another (`claude-code`, `codex`, `copilot`, `antigravity`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp` or `vibe`; `claude` is short for `claude-code` wherever Atuin takes an agent's name, `agy` for `antigravity`, and `kiro-cli` for `kiro`). `atuin resume <id> --fork` forks it. It catches the session up with sync as the picker does, and fails when that needs a choice, saying which: `--as-is` resumes this copy unchanged, `--switch` switches it to another branch, and `--fork` forks it from its newest branch. `--branch` picks the branch to catch up to, to switch to, to fork from, or to continue with `--in`: `this`, `@<host id>`, or the start of the id the error lists. A session that went different ways on several machines needs `--branch` with `--in`, and with `--switch` when more than one branch could be switched to; without it, Atuin lists the branches to choose from. `--as-is`, `--switch` and `--branch` need an id that names a single session: when it names several, Atuin lists them and asks you to be more specific. `--print` prints the command instead of running it.
 
 The id can be the agent's own, or the thread's Atuin id, which Inspect and the MCP threads tools show. An Atuin id is a UUIDv7, written as 32 hex digits like a history id. It's fixed when Atuin first records the session, and is the same for every agent and on every machine. Its first 12 digits are when the session started, so a prefix needs more digits than that to name a single session.
 
@@ -350,7 +376,7 @@ inline_height = 40
 mouse = true
 ```
 
-To resume an agent's sessions with a command of your own in place of the built-in one, give a template per agent under `[threads.resume]` (`claude`, `codex`, `copilot`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp`, `amp` or `antigravity`). It runs after `cd -- <cwd> &&`, with these substituted:
+To resume an agent's sessions with a command of your own in place of the built-in one, give a template per agent under `[threads.resume]` (`claude`, `codex`, `copilot`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp`, `vibe`, `amp` or `antigravity`). It runs after `cd -- <cwd> &&`, with these substituted:
 
 - `{id}`: the agent's own id for the session;
 - `{path}`: the session's transcript on this machine (for a session written back out from sync, the one Atuin wrote);
