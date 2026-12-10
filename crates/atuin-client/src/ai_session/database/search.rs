@@ -239,6 +239,7 @@ fn has_session_filter(filter: &SessionFilter) -> bool {
         || filter.directory.is_some()
         || filter.branch.is_some()
         || filter.harness.is_some()
+        || filter.session_id.is_some()
         || filter.model.is_some()
         || filter.updated_since.is_some()
         || filter.exclude_subagents
