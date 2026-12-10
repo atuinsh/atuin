@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-<em>making your terminal magical — local-first Rust CLI for shell history &amp; AI coding agent sessions</em>
+<em>local-first Rust CLI for shell history &amp; AI coding agent sessions</em>
 </p>
 
 <hr/>
