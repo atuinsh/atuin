@@ -48,16 +48,18 @@ brew install atuin
 cargo install atuin --locked
 ```
 
-Then **restart your shell** and configure Threads, MCP, and optional sync:
+Then **restart your shell** to start recording shell history (press <kbd>Ctrl</kbd>+<kbd>R</kbd> to search it), and run `atuin setup` to configure shell history, Threads, MCP, and optional sync:
 
 ```bash
 # Interactive setup for shell history, Threads, MCP, and optional E2EE sync
 atuin setup
 
-# Import existing local sessions from all 12 supported coding agents
+# Import existing shell history and local sessions from all 12 supported coding agents
+atuin import auto
 atuin threads import
 
-# Search past agent conversations or launch the interactive resume picker
+# Search shell history, search past agent conversations, or launch the resume picker
+atuin search --exit 0 "cargo test"
 atuin threads search "migration flaky test"
 atuin resume
 ```
@@ -138,7 +140,7 @@ Atuin ships a local stdio MCP server (`atuin mcp`) so coding agents can search p
 atuin setup --mcp
 ```
 
-**Local / E2EE-only MCP tools** (read-only over your local SQLite store):
+**Built-in MCP tools** (read-only over your local SQLite store):
 
 | Tool | What it does |
 | --- | --- |
@@ -149,7 +151,7 @@ atuin setup --mcp
 | `atuin_output` | Read captured terminal output for a past command ID (supports negative tail line ranges) |
 | `atuin_output_search` | Full-text search across captured command output to locate an error message or test failure |
 
-When opt-in **Atuin Hub** is enabled (`atuin setup --hub`), `atuin mcp` also proxies personal and org-scoped Hub thread tools (`list_orgs`, `search_threads`, `tally_threads`, `list_recent_threads`, `get_thread`, `find_in_thread`, `get_activity`) from `https://mcp.atuin.sh` alongside local shell history and output tools. See the [MCP documentation](https://docs.atuin.sh/latest/ai/mcp/).
+See the [MCP documentation](https://docs.atuin.sh/latest/ai/mcp/).
 
 ## Shell History
 
@@ -170,7 +172,7 @@ atuin search --exit 0 --after "yesterday 3pm" make
 
 # Filter by current directory or by commands executed by coding agents
 atuin search --cwd . --exit 0
-atuin search --author all-agent
+atuin search --author '$all-agent'
 ```
 
 Atuin supports
@@ -193,14 +195,6 @@ Atuin supports
 # Point any machine at your self-hosted sync server
 atuin setup --sync https://atuin.example.com
 ```
-
-## Atuin Hub &amp; Atuin for Teams (Not E2EE)
-
-Unlike Atuin Sync, **Atuin Hub is not end-to-end encrypted** — both personal Atuin Hub and **Atuin for Teams** index uploaded threads server-side (with fail-closed secret redaction) to power web browsing, link sharing, and hosted MCP search (`mcp.atuin.sh`). **Atuin for Teams** is currently in **early access** — email [ellie@atuin.sh](mailto:ellie@atuin.sh) or [book a call](https://cal.com/ellieh/atuin-chat) to onboard your engineering team.
-
-- **Repo-scoped org sharing via `atuin workspace init`:** Run `atuin workspace init --org <slug>` at a repo root and commit the `.atuin.lua` it writes (verify any directory with `atuin workspace orgs`). Only work in linked repos routes to your organization; unlinked directories stay private to you.
-- **Secret redaction &amp; privacy controls:** Team uploads are redacted for secrets on ingest (failing closed if redaction errors), and any thread can be made private (`atuin hub unshare <id>`), shared by link (`atuin hub share <id>`), or labeled (`atuin hub label <id> <label>`).
-- **Org-owned threads for offboarding:** Shared threads are owned by the organization, not the individual author — removing a departing member immediately revokes their access while keeping the team's searchable thread archive intact.
 
 Atuin does so much more — see the [full documentation](https://docs.atuin.sh/), [guides on atuin.sh/resources](https://atuin.sh/resources/), or reach out through our [communities](#community).
 
