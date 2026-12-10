@@ -132,27 +132,6 @@ atuin resume 5d02b9f4 --in opencode
 >   --features client,sync,check-update,daemon,pty-proxy
 > ```
 
-## Built-in MCP Server (`atuin mcp`)
-
-Atuin ships a local stdio MCP server (`atuin mcp`) so coding agents can search past sessions, shell commands, and terminal output directly. Wire it into every installed agent in one command:
-
-```bash
-atuin setup --mcp
-```
-
-**Built-in MCP tools** (read-only over your local SQLite store):
-
-| Tool | What it does |
-| --- | --- |
-| `atuin_threads_search` | Full-text search across captured prompts, replies, titles, and tool names |
-| `atuin_threads_list` | List recent agent sessions filtered by harness, directory (`cwd`), or time (`since`) |
-| `atuin_threads_read` | Page through or search inside a captured thread transcript (`start`, `limit`, `query`, `roles`) |
-| `atuin_history` | Search shell history by query, scope (`global`, `workspace`, `directory`, `host`), exit status (`only_failed`), or `authors` |
-| `atuin_output` | Read captured terminal output for a past command ID (supports negative tail line ranges) |
-| `atuin_output_search` | Full-text search across captured command output to locate an error message or test failure |
-
-See the [MCP documentation](https://docs.atuin.sh/latest/ai/mcp/).
-
 ## Shell History
 
 Atuin captures everything you do in the terminal into a local SQLite database. Hitting <kbd>Ctrl</kbd>+<kbd>R</kbd> opens an interactive search pane with *exit codes*, *working directories*, *hostnames*, *command duration*, and *author* (human vs agent). Press <kbd>Enter</kbd> to execute a command or <kbd>Tab</kbd> to edit it.
@@ -182,6 +161,27 @@ Atuin supports
 [<img src="assets/icons/nushell.svg" height="16" align="absmiddle" alt=""> Nushell](https://www.nushell.sh/),
 [<img src="assets/icons/xonsh.svg" height="16" align="absmiddle" alt=""> Xonsh](https://xon.sh/) and
 [<img src="assets/icons/powershell.svg" height="16" align="absmiddle" alt=""> PowerShell](https://learn.microsoft.com/en-us/powershell/).
+
+## Built-in MCP Server (`atuin mcp`)
+
+Atuin ships a local stdio MCP server (`atuin mcp`) so coding agents can search past sessions, shell commands, and terminal output directly. Wire it into every installed agent in one command:
+
+```bash
+atuin setup --mcp
+```
+
+**Built-in MCP tools** (read-only over your local SQLite store):
+
+| Tool | What it does |
+| --- | --- |
+| `atuin_threads_search` | Full-text search across captured prompts, replies, titles, and tool names |
+| `atuin_threads_list` | List recent agent sessions filtered by harness, directory (`cwd`), or time (`since`) |
+| `atuin_threads_read` | Page through or search inside a captured thread transcript (`start`, `limit`, `query`, `roles`) |
+| `atuin_history` | Search shell history by query, scope (`global`, `workspace`, `directory`, `host`), exit status (`only_failed`), or `authors` |
+| `atuin_output` | Read captured terminal output for a past command ID (supports negative tail line ranges) |
+| `atuin_output_search` | Full-text search across captured command output to locate an error message or test failure |
+
+See the [MCP documentation](https://docs.atuin.sh/latest/ai/mcp/).
 
 ## Atuin Sync (End-to-End Encrypted) &amp; Self-Hosting
 
