@@ -463,13 +463,479 @@ fn rewrite_config(path: &Path, read: &[u8], text: &str) -> Result<(), InstallMcp
     }
 }
 
+/// Parse a JSON or JSONC config file.
+///
+/// Comments and trailing commas are stripped only when strict JSON parsing fails, so valid JSON
+/// takes the direct path and malformed inputs keep their original error.
+fn parse_json(bytes: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice(bytes).or_else(|err| {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return Err(err);
+        };
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let stripped = strip_jsonc(text);
+        serde_json::from_str(&stripped).map_err(|_| err)
+    })
+}
+
+/// Remove line comments, block comments, and trailing commas outside string literals.
+fn strip_jsonc(input: &str) -> String {
+    let without_comments = strip_json_comments(input);
+    strip_trailing_commas(&without_comments)
+}
+
+/// Remove `//` and `/* ... */` comments outside JSON string literals while keeping newlines.
+fn strip_json_comments(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            let ch = input[i..].chars().next().expect("index stays on a UTF-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/'
+            && bytes.get(i + 1) == Some(&b'*')
+            && let Some(end) = input[i + 2..].find("*/")
+        {
+            for ch in input[i..i + 2 + end + 2].chars() {
+                if ch == '\n' {
+                    out.push('\n');
+                }
+            }
+            i += 2 + end + 2;
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("index stays on a UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Remove commas outside string literals that are followed only by whitespace before `}` or `]`.
+fn strip_trailing_commas(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            let ch = input[i..].chars().next().expect("index stays on a UTF-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            let next = bytes[i + 1..].iter().find(|byte| !byte.is_ascii_whitespace());
+            if matches!(next, Some(b'}' | b']')) {
+                i += 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().expect("index stays on a UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Insert or replace `root[key]["atuin"] = server` in a JSONC document while preserving comments
+/// and surrounding formatting. Returns `None` if the JSONC structure cannot be edited in place
+/// with the same parsed result as `expected`.
+fn jsonc_set_server(input: &str, key: &str, server: &Value, expected: &Value) -> Option<String> {
+    let (bom, body) = match input.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", input),
+    };
+    let mut cursor = JsoncCursor::new(body);
+    let root = cursor.parse_object()?;
+    let edited = if let Some(section) = root.entries.iter().rfind(|e| e.key == key) {
+        let mut sub = JsoncCursor::at(body, section.val_start);
+        let servers = sub.parse_object()?;
+        jsonc_upsert_entry(body, &servers, "atuin", server)
+    } else {
+        let wrapped = json!({ "atuin": server });
+        jsonc_upsert_entry(body, &root, key, &wrapped)
+    };
+    let out = format!("{bom}{edited}");
+    // Verify the edited document parses identically to `expected` (catches duplicate keys).
+    (parse_json(out.as_bytes()).ok().as_ref() == Some(expected)).then_some(out)
+}
+
+/// Remove `root[key]["atuin"]` from a JSONC document while preserving comments and surrounding
+/// formatting. Returns `None` if the entry was absent or the edit would not match `expected`.
+fn jsonc_remove_server(input: &str, key: &str, expected: &Value) -> Option<String> {
+    let (bom, body) = match input.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", input),
+    };
+    let mut cursor = JsoncCursor::new(body);
+    let root = cursor.parse_object()?;
+    let section = root.entries.iter().rfind(|e| e.key == key)?;
+    let mut sub = JsoncCursor::at(body, section.val_start);
+    let servers = sub.parse_object()?;
+    let idx = servers.entries.iter().rposition(|e| e.key == "atuin")?;
+    let entry = &servers.entries[idx];
+
+    let line_start = body[..entry.key_start].rfind('\n').map_or(0, |n| n + 1);
+    let del_start = if body[line_start..entry.key_start].bytes().all(|b| matches!(b, b' ' | b'\t'))
+    {
+        line_start
+    } else {
+        entry.key_start
+    };
+    let after = entry.comma_after.map_or(entry.val_end, |c| c + 1);
+    let del_end = consume_blank_line_tail(body, after);
+
+    // If this was the last entry without a trailing comma, also drop the previous entry's comma.
+    let drop_prev_comma = entry
+        .comma_after
+        .is_none()
+        .then(|| idx.checked_sub(1))
+        .flatten()
+        .and_then(|prev_idx| servers.entries[prev_idx].comma_after);
+
+    let mut edited = String::with_capacity(body.len());
+    if let Some(comma) = drop_prev_comma {
+        edited.push_str(&body[..comma]);
+        edited.push_str(&body[comma + 1..del_start]);
+    } else {
+        edited.push_str(&body[..del_start]);
+    }
+    edited.push_str(&body[del_end..]);
+
+    let out = format!("{bom}{edited}");
+    (parse_json(out.as_bytes()).ok().as_ref() == Some(expected)).then_some(out)
+}
+
+/// Consume trailing spaces/tabs through the line ending when nothing else (such as an inline
+/// comment) follows `pos` on the same line.
+fn consume_blank_line_tail(src: &str, pos: usize) -> usize {
+    let rest = &src[pos..];
+    let ws_len = rest.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+    match rest.as_bytes().get(ws_len) {
+        Some(b'\n') => pos + ws_len + 1,
+        Some(b'\r') if rest.as_bytes().get(ws_len + 1) == Some(&b'\n') => pos + ws_len + 2,
+        _ => pos,
+    }
+}
+
+/// Insert or replace `entry_key` in `obj`, preserving comments elsewhere in `src`.
+fn jsonc_upsert_entry(src: &str, obj: &ObjectSpan, entry_key: &str, value: &Value) -> String {
+    let pretty = serde_json::to_string_pretty(value).expect("serde_json::Value always serializes");
+    if let Some(existing) = obj.entries.iter().rfind(|e| e.key == entry_key) {
+        let indent = line_indent(src, existing.key_start);
+        let formatted = indent_multiline(&pretty, indent);
+        let mut out = String::with_capacity(src.len() + formatted.len());
+        out.push_str(&src[..existing.val_start]);
+        out.push_str(&formatted);
+        out.push_str(&src[existing.val_end..]);
+        return out;
+    }
+
+    let close_line_start = src[..obj.close_brace].rfind('\n').map_or(0, |n| n + 1);
+    let close_own_line =
+        src[close_line_start..obj.close_brace].bytes().all(|b| matches!(b, b' ' | b'\t'));
+    let close_indent = if close_own_line {
+        &src[close_line_start..obj.close_brace]
+    } else {
+        line_indent(src, obj.open_brace)
+    };
+    let entry_indent = obj
+        .entries
+        .last()
+        .map(|e| line_indent(src, e.key_start).to_owned())
+        .unwrap_or_else(|| format!("{close_indent}  "));
+    let quoted_key = serde_json::to_string(entry_key).expect("string always serializes");
+    let formatted = indent_multiline(&pretty, &entry_indent);
+
+    let need_comma_at =
+        obj.entries.last().filter(|last| last.comma_after.is_none()).map(|last| last.val_end);
+    let trailing_comma = if obj.entries.last().is_some_and(|last| last.comma_after.is_some()) {
+        ","
+    } else {
+        ""
+    };
+
+    let insert_at = if close_own_line {
+        close_line_start
+    } else {
+        obj.close_brace
+    };
+
+    let mut out = String::with_capacity(src.len() + formatted.len() + 32);
+    if let Some(comma_pos) = need_comma_at {
+        out.push_str(&src[..comma_pos]);
+        out.push(',');
+        out.push_str(&src[comma_pos..insert_at]);
+    } else {
+        out.push_str(&src[..insert_at]);
+    }
+
+    if close_own_line {
+        out.push_str(&entry_indent);
+        out.push_str(&quoted_key);
+        out.push_str(": ");
+        out.push_str(&formatted);
+        out.push_str(trailing_comma);
+        out.push('\n');
+    } else {
+        out.push('\n');
+        out.push_str(&entry_indent);
+        out.push_str(&quoted_key);
+        out.push_str(": ");
+        out.push_str(&formatted);
+        out.push_str(trailing_comma);
+        out.push('\n');
+        out.push_str(close_indent);
+    }
+    out.push_str(&src[insert_at..]);
+    out
+}
+
+fn line_indent(src: &str, pos: usize) -> &str {
+    let start = src[..pos].rfind('\n').map_or(0, |n| n + 1);
+    let len = src[start..pos].bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+    &src[start..start + len]
+}
+
+fn indent_multiline(pretty: &str, indent: &str) -> String {
+    let mut out = String::with_capacity(pretty.len() + indent.len() * 4);
+    for (idx, line) in pretty.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+            out.push_str(indent);
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+struct ObjectSpan {
+    open_brace: usize,
+    close_brace: usize,
+    entries: Vec<EntrySpan>,
+}
+
+struct EntrySpan {
+    key: String,
+    key_start: usize,
+    val_start: usize,
+    val_end: usize,
+    comma_after: Option<usize>,
+}
+
+struct JsoncCursor<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> JsoncCursor<'a> {
+    const fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    const fn at(src: &'a str, pos: usize) -> Self {
+        Self { src, pos }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    fn skip_ws_and_comments(&mut self) -> Option<()> {
+        let bytes = self.src.as_bytes();
+        loop {
+            while self.pos < bytes.len() && bytes[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+            if bytes.get(self.pos) == Some(&b'/') && bytes.get(self.pos + 1) == Some(&b'/') {
+                self.pos += 2;
+                while self.pos < bytes.len() && bytes[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            if bytes.get(self.pos) == Some(&b'/') && bytes.get(self.pos + 1) == Some(&b'*') {
+                let end = self.src[self.pos + 2..].find("*/")?;
+                self.pos += 2 + end + 2;
+                continue;
+            }
+            return Some(());
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<(usize, usize, String)> {
+        self.skip_ws_and_comments()?;
+        let start = self.pos;
+        if self.peek()? != b'"' {
+            return None;
+        }
+        self.pos += 1;
+        let bytes = self.src.as_bytes();
+        let mut escaped = false;
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            self.pos += 1;
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                let decoded: String = serde_json::from_str(&self.src[start..self.pos]).ok()?;
+                return Some((start, self.pos, decoded));
+            }
+        }
+        None
+    }
+
+    fn skip_value(&mut self) -> Option<(usize, usize)> {
+        self.skip_ws_and_comments()?;
+        let start = self.pos;
+        match self.peek()? {
+            b'"' => {
+                let (_, end, _) = self.parse_string()?;
+                Some((start, end))
+            }
+            b'{' => {
+                let obj = self.parse_object()?;
+                Some((start, obj.close_brace + 1))
+            }
+            b'[' => {
+                self.pos += 1;
+                loop {
+                    self.skip_ws_and_comments()?;
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Some((start, self.pos));
+                    }
+                    self.skip_value()?;
+                    self.skip_ws_and_comments()?;
+                    if self.peek() == Some(b',') {
+                        self.pos += 1;
+                        continue;
+                    }
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Some((start, self.pos));
+                    }
+                    return None;
+                }
+            }
+            _ => {
+                let bytes = self.src.as_bytes();
+                while self.pos < bytes.len() {
+                    let b = bytes[self.pos];
+                    if b.is_ascii_whitespace() || matches!(b, b',' | b'}' | b']' | b'/') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                (self.pos > start).then_some((start, self.pos))
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Option<ObjectSpan> {
+        self.skip_ws_and_comments()?;
+        if self.peek()? != b'{' {
+            return None;
+        }
+        let open_brace = self.pos;
+        self.pos += 1;
+        let mut entries = Vec::new();
+        loop {
+            self.skip_ws_and_comments()?;
+            if self.peek() == Some(b'}') {
+                let close_brace = self.pos;
+                self.pos += 1;
+                return Some(ObjectSpan {
+                    open_brace,
+                    close_brace,
+                    entries,
+                });
+            }
+            let (key_start, _, key) = self.parse_string()?;
+            self.skip_ws_and_comments()?;
+            if self.peek() != Some(b':') {
+                return None;
+            }
+            self.pos += 1;
+            let (val_start, val_end) = self.skip_value()?;
+            self.skip_ws_and_comments()?;
+            let comma_after = if self.peek() == Some(b',') {
+                let c = self.pos;
+                self.pos += 1;
+                Some(c)
+            } else {
+                None
+            };
+            entries.push(EntrySpan {
+                key,
+                key_start,
+                val_start,
+                val_end,
+                comma_after,
+            });
+            if comma_after.is_none() {
+                self.skip_ws_and_comments()?;
+                if self.peek() != Some(b'}') {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// Whether the JSON config at `path` has an `atuin` server in its `key` object.
 async fn json_has_server(path: &Path, key: &str) -> Result<bool, InstallMcpError> {
     let Some((path, read)) = read_config(path).await? else {
         return Ok(false);
     };
-    let root: Value =
-        serde_json::from_slice(&read).map_err(|err| InstallMcpError::Json(path, err))?;
+    let root: Value = parse_json(&read).map_err(|err| InstallMcpError::Json(path, err))?;
     Ok(root.get(key).and_then(|servers| servers.get("atuin")).is_some())
 }
 
@@ -480,14 +946,21 @@ async fn remove_from_config(path: &Path, key: &str) -> Result<bool, InstallMcpEr
         return Ok(false);
     };
     let mut root: Value =
-        serde_json::from_slice(&read).map_err(|err| InstallMcpError::Json(path.clone(), err))?;
+        parse_json(&read).map_err(|err| InstallMcpError::Json(path.clone(), err))?;
     let servers = root.get_mut(key).and_then(Value::as_object_mut);
     if servers.and_then(|servers| servers.remove("atuin")).is_none() {
         return Ok(false);
     }
-    let text = serde_json::to_string_pretty(&root)
-        .map_err(|err| InstallMcpError::Json(path.clone(), err))?
-        + "\n";
+    let text = if serde_json::from_slice::<Value>(&read).is_err()
+        && let Ok(raw) = std::str::from_utf8(&read)
+        && let Some(edited) = jsonc_remove_server(raw, key, &root)
+    {
+        edited
+    } else {
+        serde_json::to_string_pretty(&root)
+            .map_err(|err| InstallMcpError::Json(path.clone(), err))?
+            + "\n"
+    };
     rewrite_config(&path, &read, &text)?;
     crate::userio::log::info!("mcp-server-removed", path = path.display().to_string());
     Ok(true)
@@ -588,18 +1061,27 @@ async fn add_to_config(
         Err(err) => return Err(err.into()),
     };
     let mut root: Value = match &read {
-        Some(read) => serde_json::from_slice(read)
-            .map_err(|err| InstallMcpError::Json(path.to_owned(), err))?,
+        Some(read) => {
+            parse_json(read).map_err(|err| InstallMcpError::Json(path.to_owned(), err))?
+        }
         None => new,
     };
     root.as_object_mut()
         .and_then(|root| root.entry(key).or_insert_with(|| json!({})).as_object_mut())
         .ok_or_else(|| InstallMcpError::Malformed(path.to_owned(), key))?
-        .insert("atuin".to_owned(), server);
+        .insert("atuin".to_owned(), server.clone());
 
-    let text = serde_json::to_string_pretty(&root)
-        .map_err(|err| InstallMcpError::Json(path.to_owned(), err))?
-        + "\n";
+    let text = if let Some(read) = &read
+        && serde_json::from_slice::<Value>(read).is_err()
+        && let Ok(raw) = std::str::from_utf8(read)
+        && let Some(edited) = jsonc_set_server(raw, key, &server, &root)
+    {
+        edited
+    } else {
+        serde_json::to_string_pretty(&root)
+            .map_err(|err| InstallMcpError::Json(path.to_owned(), err))?
+            + "\n"
+    };
     // Never written in place, so a failed write can't lose the rest of the config.
     match &read {
         // Only over the config read, not one opencode rewrote meanwhile.
@@ -888,5 +1370,157 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[rstest]
+    #[case::line_comment(
+        "// comment\n{\"a\": 1}\n",
+        json!({"a": 1})
+    )]
+    #[case::block_comment(
+        "/* first\nsecond */ {\"a\": /* inline */ 2}",
+        json!({"a": 2})
+    )]
+    #[case::trailing_commas(
+        "{\"a\": [1, 2, ], \"b\": {\"c\": 3,},}",
+        json!({"a": [1, 2], "b": {"c": 3}})
+    )]
+    #[case::comment_after_trailing_comma(
+        "{\"a\": 1, // trailing\n}",
+        json!({"a": 1})
+    )]
+    #[case::comment_tokens_inside_strings(
+        r#"{"url": "https://example.com//x/*y*/", "esc": "a\"//b\\",}"#,
+        json!({"url": "https://example.com//x/*y*/", "esc": "a\"//b\\"})
+    )]
+    fn parse_json_accepts_jsonc(#[case] raw: &str, #[case] expected: Value) {
+        assert_eq!(parse_json(raw.as_bytes()).unwrap(), expected);
+    }
+
+    #[rstest]
+    #[case::unterminated_block_comment("{\"a\": 1} /* unterminated")]
+    #[case::double_comma("[1, , ]")]
+    #[case::invalid_syntax("{not_json}")]
+    fn parse_json_rejects_malformed_jsonc(#[case] raw: &str) {
+        assert!(parse_json(raw.as_bytes()).is_err());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn opencode_jsonc_config_supports_install_check_and_uninstall() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.json");
+        std::fs::write(
+            &path,
+            "// opencode config\n{\n  \"theme\": \"dark\",\n  // \"autoupdate\": false,\n  \
+             /* keep this */\n  \"mcp\": {\n    \"other\": {\"type\": \"remote\", \"url\": \
+             \"https://example.com//mcp\",}, // keep inline\n  },\n}\n",
+        )
+        .unwrap();
+
+        assert!(!json_has_server(&path, "mcp").await.unwrap());
+        install_opencode(&path, "/bin/atuin").await.unwrap();
+        assert!(json_has_server(&path, "mcp").await.unwrap());
+
+        // Comments survive install, update, and uninstall.
+        let after_install = std::fs::read_to_string(&path).unwrap();
+        assert!(after_install.contains("// opencode config"));
+        assert!(after_install.contains("// \"autoupdate\": false,"));
+        assert!(after_install.contains("/* keep this */"));
+        assert!(after_install.contains("// keep inline"));
+        assert_eq!(
+            parse_json(after_install.as_bytes()).unwrap(),
+            json!({
+                "theme": "dark",
+                "mcp": {
+                    "other": {"type": "remote", "url": "https://example.com//mcp"},
+                    "atuin": {"type": "local", "command": ["/bin/atuin", "mcp"], "enabled": true},
+                },
+            })
+        );
+
+        install_opencode(&path, "/opt/atuin").await.unwrap();
+        let after_update = std::fs::read_to_string(&path).unwrap();
+        assert!(after_update.contains("// opencode config"));
+        assert!(after_update.contains("/* keep this */"));
+        assert_eq!(
+            parse_json(after_update.as_bytes()).unwrap()["mcp"]["atuin"]["command"],
+            json!(["/opt/atuin", "mcp"])
+        );
+
+        assert!(remove_from_config(&path, "mcp").await.unwrap());
+        assert!(!json_has_server(&path, "mcp").await.unwrap());
+        let after_remove = std::fs::read_to_string(&path).unwrap();
+        assert!(after_remove.contains("// opencode config"));
+        assert!(after_remove.contains("// \"autoupdate\": false,"));
+        assert!(after_remove.contains("/* keep this */"));
+        assert!(after_remove.contains("// keep inline"));
+        assert_eq!(
+            parse_json(after_remove.as_bytes()).unwrap(),
+            json!({
+                "theme": "dark",
+                "mcp": {
+                    "other": {"type": "remote", "url": "https://example.com//mcp"},
+                },
+            })
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn opencode_jsonc_without_mcp_key_preserves_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.json");
+        std::fs::write(&path, "{\n  // keep header\n  \"theme\": \"dark\" // keep inline\n}\n")
+            .unwrap();
+
+        install_opencode(&path, "/bin/atuin").await.unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("// keep header"));
+        assert!(after.contains("// keep inline"));
+        assert_eq!(
+            parse_json(after.as_bytes()).unwrap(),
+            json!({
+                "theme": "dark",
+                "mcp": {
+                    "atuin": {"type": "local", "command": ["/bin/atuin", "mcp"], "enabled": true},
+                },
+            })
+        );
+
+        assert!(remove_from_config(&path, "mcp").await.unwrap());
+        let after_remove = std::fs::read_to_string(&path).unwrap();
+        assert!(after_remove.contains("// keep header"));
+        assert!(after_remove.contains("// keep inline"));
+        assert_eq!(
+            parse_json(after_remove.as_bytes()).unwrap(),
+            json!({"theme": "dark", "mcp": {}})
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn opencode_jsonc_with_duplicate_keys_updates_the_effective_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.json");
+        std::fs::write(&path, "// config\n{\"mcp\": {}, \"mcp\": {}}\n").unwrap();
+
+        install_opencode(&path, "/bin/atuin").await.unwrap();
+        assert!(json_has_server(&path, "mcp").await.unwrap());
+        let after_install = std::fs::read_to_string(&path).unwrap();
+        assert!(after_install.contains("// config"));
+        assert_eq!(
+            parse_json(after_install.as_bytes()).unwrap()["mcp"]["atuin"]["command"],
+            json!(["/bin/atuin", "mcp"])
+        );
+
+        std::fs::write(
+            &path,
+            "// dup atuin\n{\"mcp\": {\"atuin\": {\"type\": \"local\"}, \"atuin\": {\"type\": \
+             \"local\"}}}\n",
+        )
+        .unwrap();
+        assert!(remove_from_config(&path, "mcp").await.unwrap());
+        assert!(!json_has_server(&path, "mcp").await.unwrap());
     }
 }

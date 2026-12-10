@@ -87,9 +87,9 @@ use crate::db::sqlite::TransientResultCode;
 use crate::db::sqlite::observe::{ObserveError, ReplayBehavior};
 use crate::db::{query_as, query_scalar};
 use crate::harnesstools::session::model::{
-    Content, Role, StopReason, ToolCallId, ToolResult, ToolUse,
+    Content, ParentKind, Role, StopReason, ToolCallId, ToolResult, ToolUse,
 };
-use crate::harnesstools::session::{Checkpoint, Message as _, MessageError};
+use crate::harnesstools::session::{Checkpoint, Message as _, MessageError, SessionId};
 use crate::os::fs::FdIdentity;
 
 /// Light rows a pass reads at a time.
@@ -305,9 +305,13 @@ impl Pass<'_> {
                             Some(said) => said.title != info.title,
                             None => reader.mark.is_some(),
                         };
-                        let message = info.message(renamed);
+                        // Emit a session row only when a title exists so live capture and cold
+                        // import agree when a session starts untitled and receives a title later.
+                        let message = info.title.is_some().then(|| info.message(renamed));
                         reader.info = Some(info);
-                        return Some((reader.mark, Ok(message)));
+                        if let Some(message) = message {
+                            return Some((reader.mark, Ok(message)));
+                        }
                     }
                 }
                 Stage::Rows => {
@@ -462,6 +466,15 @@ impl SessionInfo {
             == (&other.title, &other.parent, &other.fork, &other.directory)
     }
 
+    /// The parent session and relationship recorded on this session row.
+    fn parent_link(&self) -> Option<(SessionId, ParentKind)> {
+        if let Some(parent) = &self.parent {
+            Some((SessionId::from(parent.clone()), ParentKind::Subagent))
+        } else {
+            self.fork.as_ref().map(|fork| (SessionId::from(fork.clone()), ParentKind::Fork))
+        }
+    }
+
     /// The session info as the message a 1.x `session.updated.1` row would be: its title, its
     /// directory, and the session it came from -- a subagent's parent, or the session a fork
     /// copied. Stamped when the session was last updated if it was `renamed` since it was last
@@ -598,6 +611,7 @@ impl Full {
             }
         };
         let session = info.id.as_str();
+        let parent = info.parent_link();
         let time = epoch_millis(&data["time"]["created"]).or(self.created);
         let said = |role: Role, content: Vec<Content>| Next {
             role,
@@ -605,6 +619,8 @@ impl Full {
             content,
             usage: None,
             stop: None,
+            cwd: None,
+            parent: None,
         };
         let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();
         let (mut next, info) = match self.kind.as_str() {
@@ -666,6 +682,8 @@ impl Full {
         if let Some(source) = written_from(&data, session)["source"].as_str() {
             source.clone_into(&mut next.id);
         }
+        next.cwd = state.cwd_at(self.seq);
+        next.parent = parent;
         Some(Ok(OpencodeMessage {
             role: next.role.clone(),
             body: Body::Next(next),
@@ -742,6 +760,8 @@ impl Full {
             content,
             usage: usage_of(&data["tokens"]),
             stop,
+            cwd: None,
+            parent: None,
         };
         (next, self.learned(data, &data["model"], "assistant", state))
     }
@@ -760,6 +780,8 @@ impl Full {
             content,
             usage: usage_of(&data["tokens"]),
             stop,
+            cwd: None,
+            parent: None,
         };
         (next, self.learned(data, &data["model"], "compaction", state))
     }

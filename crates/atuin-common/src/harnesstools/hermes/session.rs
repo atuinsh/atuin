@@ -745,9 +745,15 @@ impl HermesSession {
                         reading.title = title;
                     }
                     for spent in &page.usage {
-                        let counted = [spent.usage.input, spent.usage.output, spent.usage.cache_read]
-                            .into_iter()
-                            .any(|count| count.unwrap_or(0) > 0);
+                        let counted = [
+                            spent.usage.input,
+                            spent.usage.output,
+                            spent.usage.cache_read,
+                            spent.usage.cache_write,
+                            spent.usage.reasoning,
+                        ]
+                        .into_iter()
+                        .any(|count| count.unwrap_or(0) > 0);
                         let Some(at) = last.filter(|_| counted) else { continue };
                         let row = HermesMessage::usage_row(&session.id, spent, &context);
                         if let Kind::Usage { id, .. } = &row.kind

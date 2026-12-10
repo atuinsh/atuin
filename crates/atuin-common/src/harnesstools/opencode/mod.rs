@@ -44,6 +44,32 @@ const fn plugin_for(major: Option<u64>) -> &'static str {
     }
 }
 
+impl Opencode {
+    async fn install_hooks_with(program: &Path) -> Result<PathBuf, InstallHookError> {
+        const PLUGIN_NAME: &str = "atuin.ts";
+        let plugin = plugin_for(rehydrate::major_version(program).await.ok());
+        let plugin = plugin_with_executable(plugin, TS_ATUIN_LINE, launch_path().await?)?;
+
+        let plugins_dir = config_dir().joined("plugins");
+
+        tokio::fs::create_dir_all(&plugins_dir).await?;
+
+        let extension_path = plugins_dir.joined(PLUGIN_NAME);
+
+        let already_installed = tokio::fs::read_to_string(&extension_path)
+            .await
+            .is_ok_and(|existing| existing == plugin);
+
+        if already_installed {
+            return Err(InstallHookError::AlreadyInstalled);
+        }
+
+        tokio::fs::write(&extension_path, plugin).await?;
+
+        Ok(extension_path)
+    }
+}
+
 impl Harness for Opencode {
     fn name(&self) -> &'static str {
         "opencode"
@@ -71,27 +97,7 @@ impl Harness for Opencode {
 
     /// Install the hooks on the current active user's machine
     async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        const PLUGIN_NAME: &str = "atuin.ts";
-        let plugin = plugin_for(rehydrate::major_version(Path::new("opencode")).await.ok());
-        let plugin = plugin_with_executable(plugin, TS_ATUIN_LINE, launch_path().await?)?;
-
-        let plugins_dir = config_dir().joined("plugins");
-
-        tokio::fs::create_dir_all(&plugins_dir).await?;
-
-        let extension_path = plugins_dir.joined(PLUGIN_NAME);
-
-        let already_installed = tokio::fs::read_to_string(&extension_path)
-            .await
-            .is_ok_and(|existing| existing == plugin);
-
-        if already_installed {
-            return Err(InstallHookError::AlreadyInstalled);
-        }
-
-        tokio::fs::write(&extension_path, plugin).await?;
-
-        Ok(extension_path)
+        Self::install_hooks_with(Path::new(self.program())).await
     }
 
     async fn has_hooks(&self) -> Result<bool, InstallHookError> {
@@ -239,5 +245,51 @@ await fire("tool.execute.after", { tool: "read", id: "c6", status: "completed", 
             start("c3", "sleep 999"),
             end(124),
         ]);
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[tokio::test]
+    async fn install_hooks_upgrades_stale_major_version_while_has_hooks_keeps_it_removable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::env::mock::MockEnv;
+
+        const PLUGIN_1_EXPORT: &str = "export const AtuinPlugin";
+        const PLUGIN_2_EXPORT: &str = r#"export default { id: "atuin", setup };"#;
+
+        let exe = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let env = MockEnv::install();
+        env.set("XDG_CONFIG_HOME", dir.path().join("config"));
+
+        let stub = dir.path().join("opencode");
+        let write_stub = |version: &str| {
+            std::fs::write(&stub, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        write_stub("1.18.32");
+        assert!(!Opencode.has_hooks().await.unwrap());
+        let installed = Opencode::install_hooks_with(&stub).await.unwrap();
+        assert!(Opencode.has_hooks().await.unwrap());
+        assert!(std::fs::read_to_string(&installed).unwrap().contains(PLUGIN_1_EXPORT));
+
+        // Upgrading opencode to 2.x leaves the 1.x plugin detectable for removal while
+        // reinstalling replaces it with the 2.x plugin shape.
+        write_stub("opencode v2.4.3");
+        assert!(Opencode.has_hooks().await.unwrap());
+        Opencode::install_hooks_with(&stub).await.unwrap();
+        assert!(Opencode.has_hooks().await.unwrap());
+        assert!(std::fs::read_to_string(&installed).unwrap().contains(PLUGIN_2_EXPORT));
+        assert!(matches!(
+            Opencode::install_hooks_with(&stub).await,
+            Err(InstallHookError::AlreadyInstalled)
+        ));
+
+        // Removing the plugin leaves no hooks behind.
+        assert!(Opencode.uninstall_hooks().await.unwrap());
+        assert!(!Opencode.has_hooks().await.unwrap());
+        assert!(!Opencode.uninstall_hooks().await.unwrap());
     }
 }

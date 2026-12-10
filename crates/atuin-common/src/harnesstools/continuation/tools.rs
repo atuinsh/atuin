@@ -138,6 +138,7 @@ impl Canonical {
                 | "edit_file"
                 | "search_replace"
                 | "str_replace"
+                | "strreplace"
                 | "grep"
                 | "grep_search"
                 | "glob"
@@ -224,7 +225,7 @@ impl Canonical {
                 all: true,
             },
             // Hermes's `patch` replaces as an edit does, unless given a patch's text instead.
-            "edit" | "search_replace" | "str_replace" | "patch" | "multiedit" => {
+            "edit" | "search_replace" | "str_replace" | "strreplace" | "patch" | "multiedit" => {
                 // pi's edit and Claude Code's `MultiEdit` take their replacements as `edits`.
                 let mut edits = match input.get("edits") {
                     Some(Value::Array(edits)) => edits

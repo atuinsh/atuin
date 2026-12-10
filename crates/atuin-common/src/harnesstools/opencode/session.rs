@@ -884,6 +884,8 @@ impl Reader {
                 content: Vec::new(),
                 usage: usage_of(&data["tokens"]),
                 stop: data["finish"].as_str().map(OpencodeMessage::stop_reason_of),
+                cwd: None,
+                parent: None,
             }),
             "session.next.step.failed.2" => assistant.as_ref().map(|message| Next {
                 role: Role::Assistant,
@@ -893,6 +895,8 @@ impl Reader {
                 )],
                 usage: None,
                 stop: Some(StopReason::Error),
+                cwd: None,
+                parent: None,
             }),
             _ => None,
         };
@@ -1458,14 +1462,21 @@ impl Reads {
                 if !projected(conn, &["session", "message", "part"]).await? {
                     return Ok(Backlog::default());
                 }
-                let (created, updated) = query_as::<Sqlite, (bool, bool)>(
-                    "SELECT EXISTS (SELECT 1 FROM event WHERE aggregate_id = CAST(?1 AS TEXT) AND \
-                     type LIKE 'session.created.%'), EXISTS (SELECT 1 FROM event WHERE \
-                     aggregate_id = CAST(?1 AS TEXT) AND type LIKE 'session.updated.%')",
-                )
-                .bind(bytes.clone())
-                .fetch_one(&mut *conn)
-                .await?;
+                // Databases from opencode releases before 1.3 have no event log, so every
+                // projected session and message belongs to the backlog.
+                let has_log = logged(conn).await?;
+                let (created, updated) = if has_log {
+                    query_as::<Sqlite, (bool, bool)>(
+                        "SELECT EXISTS (SELECT 1 FROM event WHERE aggregate_id = CAST(?1 AS TEXT) \
+                         AND type LIKE 'session.created.%'), EXISTS (SELECT 1 FROM event WHERE \
+                         aggregate_id = CAST(?1 AS TEXT) AND type LIKE 'session.updated.%')",
+                    )
+                    .bind(bytes.clone())
+                    .fetch_one(&mut *conn)
+                    .await?
+                } else {
+                    (false, false)
+                };
                 if created {
                     return Ok(Backlog::default());
                 }
@@ -1486,17 +1497,21 @@ impl Reads {
                 };
                 // `json_valid` first: one malformed payload would fail `json_extract`, and with it
                 // the whole statement
-                let logged: HashSet<String> = query_as::<Sqlite, IdRow>(
-                    "SELECT DISTINCT CASE WHEN json_valid(data) THEN json_extract(data, \
-                     '$.info.id') END AS id FROM event WHERE aggregate_id = CAST(?1 AS TEXT) AND \
-                     type LIKE 'message.updated.%'",
-                )
-                .bind(bytes.clone())
-                .fetch_all(&mut *conn)
-                .await?
-                .into_iter()
-                .filter_map(|row| row.id)
-                .collect();
+                let logged: HashSet<String> = if has_log {
+                    query_as::<Sqlite, IdRow>(
+                        "SELECT DISTINCT CASE WHEN json_valid(data) THEN json_extract(data, \
+                         '$.info.id') END AS id FROM event WHERE aggregate_id = CAST(?1 AS TEXT) \
+                         AND type LIKE 'message.updated.%'",
+                    )
+                    .bind(bytes.clone())
+                    .fetch_all(&mut *conn)
+                    .await?
+                    .into_iter()
+                    .filter_map(|row| row.id)
+                    .collect()
+                } else {
+                    HashSet::new()
+                };
                 let messages = query_as::<Sqlite, IdRow>(
                     "SELECT id FROM message WHERE session_id = CAST(?1 AS TEXT) ORDER BY \
                      time_created, id",
@@ -2158,6 +2173,8 @@ struct Next {
     content: Vec<Content>,
     usage: Option<Usage>,
     stop: Option<StopReason>,
+    cwd: Option<String>,
+    parent: Option<(SessionId, ParentKind)>,
 }
 
 impl Next {
@@ -2168,6 +2185,8 @@ impl Next {
             content: vec![content],
             usage: None,
             stop: None,
+            cwd: None,
+            parent: None,
         }
     }
 }
@@ -2497,15 +2516,18 @@ impl OpencodeMessage {
     /// (a `task` child); `forkedFrom`, which the 2.x reader sets from `fork_session_id`, the
     /// session a fork copied.
     fn parent(&self) -> Option<(SessionId, ParentKind)> {
-        let Body::Session(info) = &self.body else {
-            return None;
-        };
-        let (id, kind) = match (info["parentID"].as_str(), info["forkedFrom"].as_str()) {
-            (Some(parent), _) => (parent, ParentKind::Subagent),
-            (None, Some(fork)) => (fork, ParentKind::Fork),
-            (None, None) => return None,
-        };
-        Some((SessionId::from(id.to_owned()), kind))
+        match &self.body {
+            Body::Session(info) => {
+                let (id, kind) = match (info["parentID"].as_str(), info["forkedFrom"].as_str()) {
+                    (Some(parent), _) => (parent, ParentKind::Subagent),
+                    (None, Some(fork)) => (fork, ParentKind::Fork),
+                    (None, None) => return None,
+                };
+                Some((SessionId::from(id.to_owned()), kind))
+            }
+            Body::Next(next) => next.parent.clone(),
+            _ => None,
+        }
     }
 }
 
@@ -2587,6 +2609,9 @@ impl Message for OpencodeMessage {
     fn cwd(&self) -> Option<PathBuf> {
         match &self.body {
             Body::Session(info) => info["directory"].as_str().map(PathBuf::from),
+            Body::Next(next) => {
+                next.cwd.as_deref().or_else(|| self.assistant()?.cwd.as_deref()).map(PathBuf::from)
+            }
             _ => self.assistant()?.cwd.as_deref().map(PathBuf::from),
         }
     }
@@ -5180,5 +5205,53 @@ mod tests {
             (Some("msg_sh".into()), Role::User, vec![Content::Text("! ls -la".into())]),
             (Some("evt_2".into()), Role::System, vec![Content::Error("overloaded".into())]),
         ]);
+    }
+
+    /// A pre-1.3 database has `session`, `message`, and `part` tables without an `event` table.
+    /// Every projected session and message imports cleanly from the backlog.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pre_1_3_database_without_an_event_table_reads_its_projected_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        let db = Sqlite::builder(path.as_os_str()).open().await.unwrap();
+        for ddl in [
+            "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, parent_id TEXT, directory \
+             TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created \
+             INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL)",
+            "CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT \
+             NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT \
+             NOT NULL)",
+        ] {
+            execute(&db, ddl).await;
+        }
+        execute(
+            &db,
+            "INSERT INTO session VALUES ('ses_old', 'Legacy Title', NULL, '/work/proj', 1000, \
+             2000)",
+        )
+        .await;
+        execute(
+            &db,
+            r#"INSERT INTO message VALUES ('msg_u', 'ses_old', 1001, 1001, '{"role":"user","time":{"created":1001}}')"#,
+        )
+        .await;
+        execute(
+            &db,
+            r#"INSERT INTO part VALUES ('prt_u', 'msg_u', 'ses_old', 1001, 1001, '{"type":"text","text":"hello legacy","time":{"start":1001,"end":1001}}')"#,
+        )
+        .await;
+
+        let messages = read_all(&path).await;
+        let summary: Vec<(Option<String>, Role, Vec<Content>)> = messages
+            .iter()
+            .map(|(_, m)| (m.id().map(String::from), m.role(), m.content()))
+            .collect();
+        assert_eq!(summary, [
+            (Some(title_id("ses_old", "Legacy Title")), Role::System, vec![]),
+            (Some("prt_u".into()), Role::User, vec![Content::Text("hello legacy".into())]),
+        ]);
+        assert_eq!(messages[0].1.cwd(), Some(PathBuf::from("/work/proj")));
     }
 }
