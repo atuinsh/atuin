@@ -61,7 +61,7 @@ and how far continuous integration (CI) exercises it.
     <tr>
       <td rowspan="2"><code>macOS</code></td>
       <td><code>arm64</code></td><td class="support-yes">✓</td><td>tested</td>
-      <td rowspan="2">Replaying a result with <kbd>alt</kbd>+<kbd>#</kbd> isn't available.</td>
+      <td rowspan="2">Needs macOS 12 or later. Replaying a result with <kbd>alt</kbd>+<kbd>#</kbd> isn't available.</td>
     </tr>
     <tr><td><code>x86_64</code></td><td class="support-yes">✓</td><td>build-only</td></tr>
     <tr>

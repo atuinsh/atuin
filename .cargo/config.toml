@@ -4,3 +4,7 @@ build-traced = "build -p atuin --profile profiling-traced --features profiling-t
 [env]
 # https://www.sqlite.org/compile.html#recommended_compile_time_options
 LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"
+# The oldest macOS that atuin supports. From macOS 12, the kernel fixes up the pointers in a page
+# when the page is first used. For an older target, dyld fixes up all of them on every start, which
+# takes about 0.5 ms.
+MACOSX_DEPLOYMENT_TARGET = "12.0"

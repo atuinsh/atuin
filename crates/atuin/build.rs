@@ -37,6 +37,19 @@ fn main() {
 
     println!("cargo:rustc-env=ATUIN_FEATURES={}", features.join(","));
 
+    // When an executable exports weak symbols, dyld looks each one up in every loaded image at
+    // start. The frameworks that atuin links load about 600 images, and Luau's C++ has a few
+    // hundred weak symbols, so exporting them costs about 0.7 ms on every run. Nothing looks up
+    // symbols in the atuin executable, so it exports none.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a build script reads the environment that Cargo gives it, which no test mocks"
+    )]
+    let target_os = env::var_os("CARGO_CFG_TARGET_OS");
+    if target_os.is_some_and(|os| os == "macos") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-no_exported_symbols");
+    }
+
     if features.contains(&"ai-harness") {
         embed_ai_harness();
     }
