@@ -246,6 +246,7 @@ mod tests {
             directory: Some(PathBuf::from("/work/atuin/crates")),
             branch: Some("main".to_owned()),
             harness: Some(HarnessKind::Codex),
+            session_id: Some("session-7".to_owned()),
             model: Some("opus".to_owned()),
             roots_only: true,
             exclude_subagents: true,
