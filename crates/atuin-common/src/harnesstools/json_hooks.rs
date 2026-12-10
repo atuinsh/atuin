@@ -218,10 +218,9 @@ pub(super) fn hook_command(executable: &Path, harness: &str) -> Result<String, I
         .to_str()
         .ok_or_else(|| InstallHookError::NonUtf8Executable(executable.to_owned()))?;
 
-    // shlex quotes for POSIX shells, but a Windows harness may run the hook through cmd.exe, which
-    // only understands double quotes.
+    // shlex quotes for POSIX shells. Windows commands are built in `windows_hook_command`.
     #[cfg(windows)]
-    let command = format!(r#""{executable_str}" hook {harness}"#);
+    let command = windows_hook_command(executable_str, harness);
 
     #[cfg(not(windows))]
     let command = shlex::try_join([executable_str, "hook", harness]).map_err(|source| {
@@ -232,6 +231,33 @@ pub(super) fn hook_command(executable: &Path, harness: &str) -> Result<String, I
     })?;
 
     Ok(command)
+}
+
+/// Shell command that runs `atuin hook <harness>` on Windows.
+///
+/// cmd.exe and PowerShell both start a path that is one word when it uses forward slashes.
+/// Codex runs the hook in the session shell. A path with a space is quoted for cmd.exe. Codex
+/// prefixes PowerShell's call operator so that quoted path runs there too.
+#[cfg(any(windows, test))]
+fn windows_hook_command(executable: &str, harness: &str) -> String {
+    let slashed = executable.replace('\\', "/");
+    if windows_exe_is_one_word(&slashed) {
+        return format!("{slashed} hook {harness}");
+    }
+    if harness == "codex" {
+        return format!("& \"{slashed}\" hook {harness}");
+    }
+    format!("\"{executable}\" hook {harness}")
+}
+
+/// Whether `executable` can be the first word of a cmd.exe or PowerShell command.
+#[cfg(any(windows, test))]
+fn windows_exe_is_one_word(executable: &str) -> bool {
+    !executable.is_empty()
+        && executable.chars().all(|character| {
+            character.is_ascii_alphanumeric()
+                || matches!(character, '/' | ':' | '.' | '_' | '-' | '+' | '@')
+        })
 }
 
 /// Whether the JSON hook config at `config_path` runs `atuin hook <harness>` at any stage.
@@ -402,8 +428,10 @@ pub fn invokes_atuin_hook(command: &str, harness: &str) -> bool {
     let Some(parts) = shlex::split(command) else {
         return false;
     };
+    // Codex prefixes PowerShell's call operator when the executable path contains a space.
+    let parts = parts.iter().map(String::as_str).skip_while(|part| *part == "&");
 
-    is_atuin_hook_argv(parts.iter().map(String::as_str), harness)
+    is_atuin_hook_argv(parts, harness)
 }
 
 /// Whether the hook entry runs `atuin hook <harness>`, as a `command` string or as `exec` and
@@ -733,14 +761,51 @@ mod tests {
         let command =
             hook_command(Path::new(r"C:\Program Files\Atuin\atuin.exe"), "codex").unwrap();
 
-        assert_eq!(command, r#""C:\Program Files\Atuin\atuin.exe" hook codex"#);
+        assert_eq!(command, r#"& "C:/Program Files/Atuin/atuin.exe" hook codex"#);
         assert!(invokes_atuin_hook(&command, "codex"));
+    }
+
+    /// Codex on Windows runs this string in PowerShell or in cmd.exe. A WinGet path is one word.
+    /// A path with a space uses PowerShell's call operator. Other harnesses keep cmd.exe quotes.
+    #[rstest]
+    #[case::winget(
+        r"C:\Users\me\AppData\Local\Microsoft\WinGet\Links\atuin.exe",
+        "codex",
+        "C:/Users/me/AppData/Local/Microsoft/WinGet/Links/atuin.exe hook codex"
+    )]
+    #[case::spaces(
+        r"C:\Program Files\Atuin\atuin.exe",
+        "codex",
+        r#"& "C:/Program Files/Atuin/atuin.exe" hook codex"#
+    )]
+    #[case::claude_bare(
+        r"C:\Users\me\atuin.exe",
+        "claude-code",
+        "C:/Users/me/atuin.exe hook claude-code"
+    )]
+    #[case::claude_spaces(
+        r"C:\Program Files\Atuin\atuin.exe",
+        "claude-code",
+        r#""C:\Program Files\Atuin\atuin.exe" hook claude-code"#
+    )]
+    fn windows_hook_command_runs_in_powershell_and_cmd(
+        #[case] executable: &str,
+        #[case] harness: &str,
+        #[case] expected: &str,
+    ) {
+        let command = windows_hook_command(executable, harness);
+
+        assert_eq!(command, expected);
+        assert!(invokes_atuin_hook(&command, harness));
     }
 
     #[rstest]
     #[case::bare("atuin hook codex", true)]
     #[case::absolute("'/opt/atuin/bin/atuin' hook codex", true)]
     #[case::windows_suffix("'/opt/atuin/bin/atuin.exe' hook codex", true)]
+    #[case::windows_quoted(r#""C:\Program Files\Atuin\atuin.exe" hook codex"#, true)]
+    #[case::windows_bare("C:/Users/me/atuin.exe hook codex", true)]
+    #[case::powershell_call(r#"& "C:/Program Files/Atuin/atuin.exe" hook codex"#, true)]
     #[case::wrapper("'/opt/atuin/bin/atuin.sh' hook codex", false)]
     #[case::backup("'/opt/atuin/bin/atuin.backup' hook codex", false)]
     #[case::different_harness("atuin hook claude-code", false)]
