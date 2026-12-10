@@ -123,6 +123,34 @@ async fn a_compressed_rollout_is_made_plain_to_resume(dir: TempDir) {
     assert_eq!(tip.stamp, plain.stamp);
 }
 
+/// The copy as it is has the same tip as the copy that resuming reads, and a thread that has a
+/// compressed rollout has none, with the rollout left compressed.
+#[rstest]
+#[case::plain(false)]
+#[case::compressed(true)]
+#[tokio::test]
+async fn the_copy_as_is_is_read_without_unpacking(dir: TempDir, #[case] compress: bool) {
+    let text = fixture(PAGINATED);
+    let thread = thread(&text);
+    let path = rollout(dir.path(), &thread, &text, 20);
+    let compressed = path.with_extension("jsonl.zst");
+    if compress {
+        std::fs::write(
+            &compressed,
+            zstd::encode_all(std::fs::read(&path).unwrap().as_slice(), 3).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    let as_is = local_tip_as_is_in(dir.path(), &thread).await.unwrap();
+    assert_eq!(compressed.exists(), compress);
+    assert_eq!(path.exists(), !compress);
+    let resumed = local_tip_in(dir.path(), &thread).await.unwrap().unwrap();
+    let want = (!compress).then_some(resumed.tip_source_id);
+    assert_eq!(as_is.map(|tip| tip.tip_source_id), want);
+}
+
 /// Appending the rows past the tip numbers each new line on from the rollout's last; Codex
 /// resumes from the last row, and capture reads back nothing it did not sync. The thread's
 /// writer lock is taken while writing, where Codex keeps them, and let go after.

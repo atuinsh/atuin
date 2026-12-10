@@ -79,6 +79,21 @@ pub struct WireHookEvent {
     /// The subagent that a Codex event belongs to. Events of the main agent have none.
     #[serde(default)]
     pub agent_id: Option<String>,
+    /// How a session started. Present on `SessionStart`; absent elsewhere.
+    #[serde(default)]
+    pub source: Option<WireStartSource>,
+}
+
+/// How a session started, as Claude Code and Codex name it in `SessionStart`'s `source`.
+/// Unrecognized values map to [`WireStartSource::Other`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WireStartSource {
+    /// An earlier session was resumed, for example with `claude --resume` or `codex resume`.
+    Resume,
+    /// A new session, a session started over, or a session compacted.
+    #[serde(other)]
+    Other,
 }
 
 /// The lifecycle stage an event represents.

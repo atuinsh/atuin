@@ -96,6 +96,7 @@ fn resolve_hook_author_with(
 }
 
 #[instrument(level = "trace", skip_all, err(level = "debug"))]
+#[expect(clippy::too_many_lines, reason = "one match handles every hook event")]
 async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
     let harness = AnyHarness::from_name(agent_name)?;
 
@@ -129,6 +130,7 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
     let event = HookEvent::from_json_str(&input, harness)?;
     let asks = Asks::of(harness, event.as_ref(), &input);
     let mut prompt_session = None;
+    let mut start_note = None;
     match event {
         Some(HookEvent::Start {
             command,
@@ -178,8 +180,12 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
                 tracing::error!(error = %e);
             }
         }
-        Some(HookEvent::SessionStart { session_id, cwd }) => {
-            session_started(settings, author, session_id, &cwd).await;
+        Some(HookEvent::SessionStart {
+            session_id,
+            cwd,
+            resumed,
+        }) => {
+            start_note = session_start(settings, author, session_id, &cwd, resumed).await;
         }
         // Grok Build runs Claude Code's hooks too, and Grok Build's handling of prompt output is
         // undocumented, so only the invoked harness itself receives prompt context.
@@ -202,8 +208,9 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
     };
     #[cfg(not(feature = "daemon"))]
     let interrupt = None;
+    let answer = with_resume_note(interrupt, start_note);
 
-    write_answer(harness, settings, prompt_session.as_deref(), interrupt).await;
+    write_answer(harness, settings, prompt_session.as_deref(), answer).await;
     Ok(())
 }
 
@@ -314,6 +321,67 @@ async fn session_started(settings: &Settings, author: &str, id: String, dir: &Pa
 #[cfg(not(feature = "daemon"))]
 async fn session_started(_settings: &Settings, _author: &str, _id: String, _dir: &Path) {}
 
+/// The note that tells `author`'s resumed session `id` how `dir` differs from where the session
+/// last ran, when the session moved. Only Claude Code and Codex read `SessionStart` context, so
+/// other agents get no note.
+async fn resume_note(settings: &Settings, author: &str, id: &str, dir: &Path) -> Option<String> {
+    let harness = AnyHarness::from_name(author).ok()?;
+    if !matches!(harness, AnyHarness::ClaudeCode(_) | AnyHarness::Codex(_)) {
+        return None;
+    }
+    atuin_ai::resume_note::for_resume(settings, harness, id, dir).await
+}
+
+/// Tells the daemon that `author`'s session `id` started in `dir`, and returns the note for the
+/// agent when the session was `resumed` and has moved since it last ran.
+async fn session_start(
+    settings: &Settings,
+    author: &str,
+    id: String,
+    dir: &Path,
+    resumed: bool,
+) -> Option<String> {
+    // The note's lookups make a large future, so it is boxed to keep every hook's future small.
+    let note = Box::pin(async {
+        if resumed {
+            resume_note(settings, author, &id, dir).await
+        } else {
+            None
+        }
+    });
+    let (note, ()) = tokio::join!(note, session_started(settings, author, id.clone(), dir));
+    note
+}
+
+/// Atuin Interrupt's `answer` with `note` added as `SessionStart` context for the agent, after
+/// any context that the answer already gives. The agent reads one JSON answer from the hook, so
+/// the note can't be written on its own.
+fn with_resume_note(
+    answer: Option<serde_json::Value>,
+    note: Option<String>,
+) -> Option<serde_json::Value> {
+    let Some(note) = note else {
+        return answer;
+    };
+    let mut answer = answer.unwrap_or_else(|| serde_json::json!({}));
+    let specific = answer.as_object_mut().map(|answer| {
+        answer
+            .entry("hookSpecificOutput")
+            .or_insert_with(|| serde_json::json!({"hookEventName": "SessionStart"}))
+    });
+    if let Some(specific) = specific.and_then(serde_json::Value::as_object_mut) {
+        let mut context = specific
+            .get("additionalContext")
+            .and_then(serde_json::Value::as_str)
+            .filter(|theirs| !theirs.is_empty())
+            .map(|theirs| format!("{theirs}\n\n"))
+            .unwrap_or_default();
+        context.push_str(&note);
+        specific.insert("additionalContext".to_owned(), serde_json::Value::String(context));
+    }
+    Some(answer)
+}
+
 #[cfg(test)]
 mod tests {
     use atuin_client::history::is_known_agent;
@@ -394,5 +462,39 @@ mod tests {
             resolve_hook_author_with(harness_name, inside_grok, grok_hook_installed),
             expected
         );
+    }
+
+    /// The note is `SessionStart` context, the shape that Claude Code and Codex read it from, and
+    /// follows any context that Atuin Interrupt's answer already gives.
+    #[rstest]
+    #[case::alone(None, "moved")]
+    #[case::after_an_empty_answer(Some(serde_json::json!({})), "moved")]
+    #[case::after_interrupt(
+        Some(serde_json::json!({
+            "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "hi"},
+        })),
+        "hi\n\nmoved"
+    )]
+    fn the_resume_note_is_session_start_context(
+        #[case] answer: Option<serde_json::Value>,
+        #[case] context: &str,
+    ) {
+        assert_eq!(
+            with_resume_note(answer, Some("moved".to_owned())),
+            Some(serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": context,
+                },
+            })),
+        );
+    }
+
+    /// Without a note, Atuin Interrupt's answer goes out as it is.
+    #[rstest]
+    #[case::no_answer(None)]
+    #[case::an_answer(Some(serde_json::json!({})))]
+    fn no_note_leaves_the_answer_alone(#[case] answer: Option<serde_json::Value>) {
+        assert_eq!(with_resume_note(answer.clone(), None), answer);
     }
 }

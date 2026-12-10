@@ -962,6 +962,73 @@ impl AiSessionDatabase {
         row.map(Self::message_from_row).transpose().checked(&self.damage)
     }
 
+    /// The message that capture stored as `source_id` in `session`, if the session holds one.
+    pub async fn message(
+        &self,
+        session: &HarnessSession,
+        source_id: &SourceId,
+    ) -> Result<Option<Message>, DbError> {
+        let row: Option<MessageRow> = db::query_as(concat!(
+            "SELECT ",
+            message_columns!(),
+            " FROM messages m WHERE m.session = (SELECT id FROM sessions WHERE harness = ? AND \
+             session_id = ?) AND m.source_key = ? LIMIT 1"
+        ))
+        .bind(session.harness as i64)
+        .bind(session.session.as_ref())
+        .bind(IdKey::from(source_id))
+        .fetch_optional(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+
+        row.map(Self::message_from_row).transpose().checked(&self.damage)
+    }
+
+    /// The source ids of the newest messages of `session`, newest first, at most `limit` of them.
+    pub async fn newest_source_ids(
+        &self,
+        session: &HarnessSession,
+        limit: u32,
+    ) -> Result<Vec<SourceId>, DbError> {
+        let ids: Vec<String> = db::query_scalar(
+            "SELECT m.source_id FROM messages m WHERE m.session = (SELECT id FROM sessions WHERE \
+             harness = ? AND session_id = ?) ORDER BY m.timestamp DESC, m.id DESC LIMIT ?",
+        )
+        .bind(session.harness as i64)
+        .bind(session.session.as_ref())
+        .bind(i64::from(limit))
+        .fetch_all(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+        Ok(ids.into_iter().map(SourceId::from).collect())
+    }
+
+    /// The newest messages of `session` at or before `at` that name a working directory, newest
+    /// first, at most `limit` of them.
+    pub async fn messages_with_cwd_until(
+        &self,
+        session: &HarnessSession,
+        at: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<Message>, DbError> {
+        let rows: Vec<MessageRow> = db::query_as(concat!(
+            "SELECT ",
+            message_columns!(),
+            " FROM messages m WHERE m.session = (SELECT id FROM sessions WHERE harness = ? AND \
+             session_id = ?) AND m.cwd IS NOT NULL AND m.timestamp <= ? ORDER BY m.timestamp \
+             DESC, m.id DESC LIMIT ?"
+        ))
+        .bind(session.harness as i64)
+        .bind(session.session.as_ref())
+        .bind(Self::millis(at))
+        .bind(i64::from(limit))
+        .fetch_all(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+
+        rows.into_iter().map(Self::message_from_row).collect::<Result<_, _>>().checked(&self.damage)
+    }
+
     pub async fn get_session(&self, session: &HarnessSession) -> Result<Option<Session>, DbError> {
         let row: Option<SessionRow> = db::query_as(concat!(
             "SELECT ",
@@ -2545,6 +2612,52 @@ mod tests {
         }
         let last = db.last_message(&session).await.unwrap().unwrap();
         assert_eq!(last.source_id, SourceId::from("source-2".to_owned()));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn messages_with_a_cwd_are_found_newest_first_up_to_a_time() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let session = sample_handle();
+        for (index, cwd) in [(0, Some("/a")), (1, None), (2, Some("/b")), (3, Some("/c"))] {
+            let mut message = message_in(&session, index, "x");
+            message.cwd = cwd.map(PathBuf::from);
+            db.append(&message).await.unwrap();
+        }
+        let until = Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(2);
+        let found = db.messages_with_cwd_until(&session, until, 10).await.unwrap();
+        let ids: Vec<&str> = found.iter().map(|m| m.source_id.as_ref()).collect();
+        assert_eq!(ids, ["source-2", "source-0"]);
+        let one = db.messages_with_cwd_until(&session, until, 1).await.unwrap();
+        assert_eq!(one.len(), 1);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn source_ids_are_found_newest_first() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let session = sample_handle();
+        for index in 0..3 {
+            db.append(&message_in(&session, index, "x")).await.unwrap();
+        }
+        let ids = db.newest_source_ids(&session, 2).await.unwrap();
+        let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
+        assert_eq!(ids, ["source-2", "source-1"]);
+    }
+
+    #[rstest]
+    #[case::held("source-1", Some("one"))]
+    #[case::not_held("source-9", None)]
+    #[tokio::test]
+    async fn a_message_is_found_by_its_source_id(#[case] id: &str, #[case] want: Option<&str>) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let session = sample_handle();
+        for (index, text) in [(0, "zero"), (1, "one")] {
+            db.append(&message_in(&session, index, text)).await.unwrap();
+        }
+        let found = db.message(&session, &SourceId::from(id.to_owned())).await.unwrap();
+        let text = found.map(|m| m.content);
+        assert_eq!(text, want.map(|t| vec![Content::Text(t.to_owned())]));
     }
 
     pub(super) fn message_in(session: &HarnessSession, index: i64, text: &str) -> Message {

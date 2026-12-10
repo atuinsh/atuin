@@ -56,6 +56,15 @@ use crate::harnesstools::session::Session;
 use crate::path::PathBufExt as _;
 use crate::sync::BlockingPool;
 
+impl Codex {
+    /// [`SessionSync::local_tip`] without changing any of Codex's files, for a reader that runs
+    /// while Codex may be starting. A thread that has a compressed rollout has no tip here,
+    /// because reading that rollout needs it unpacked.
+    pub async fn local_tip_as_is(&self, id: &str) -> Result<Option<LocalTip>, SyncError> {
+        local_tip_as_is_in(&crate::harnesstools::codex::home(), id).await
+    }
+}
+
 impl SessionSync for Codex {
     async fn local_tip(&self, id: &str) -> Result<Option<LocalTip>, SyncError> {
         local_tip_in(&crate::harnesstools::codex::home(), id).await
@@ -230,15 +239,7 @@ fn files_under(root: &Path) -> impl Iterator<Item = PathBuf> + use<> {
 /// into plain ones, as Codex does before it appends to one (codex-rs `rollout/compression.rs`),
 /// keeping when each was last written: one whose plain sibling is there is Codex's to finish.
 fn decompress_rollouts(home: &Path, thread: &str) -> Result<(), SyncError> {
-    let compressed: Vec<(PathBuf, PathBuf)> = ["sessions", "archived_sessions"]
-        .into_iter()
-        .flat_map(|root| files_under(&home.join(root)))
-        .filter_map(|path| {
-            let plain = PathBuf::from(path.to_str()?.strip_suffix(".zst")?);
-            let of_thread = thread_of(&plain).is_some_and(|(t, _)| t == thread);
-            (of_thread && !plain.exists()).then_some((path, plain))
-        })
-        .collect();
+    let compressed = compressed_rollouts(home, thread);
     if compressed.is_empty() {
         return Ok(());
     }
@@ -251,6 +252,20 @@ fn decompress_rollouts(home: &Path, thread: &str) -> Result<(), SyncError> {
         std::fs::remove_file(&path)?;
     }
     Ok(())
+}
+
+/// The compressed rollouts of thread `thread` under Codex home `home` that have no plain sibling,
+/// each with the path of the plain rollout that it unpacks to.
+fn compressed_rollouts(home: &Path, thread: &str) -> Vec<(PathBuf, PathBuf)> {
+    ["sessions", "archived_sessions"]
+        .into_iter()
+        .flat_map(|root| files_under(&home.join(root)))
+        .filter_map(|path| {
+            let plain = PathBuf::from(path.to_str()?.strip_suffix(".zst")?);
+            let of_thread = thread_of(&plain).is_some_and(|(t, _)| t == thread);
+            (of_thread && !plain.exists()).then_some((path, plain))
+        })
+        .collect()
 }
 
 /// The thread a rollout file is of, and its own rollout id (the thread's, for its first).
@@ -381,6 +396,24 @@ pub(super) async fn local_tip_in(home: &Path, id: &str) -> Result<Option<LocalTi
         return Ok(None);
     }
     decompress_rollouts(home, thread)?;
+    plain_tip_in(home, id).await
+}
+
+/// [`Codex::local_tip_as_is`] of session `id` under Codex home `home`.
+pub(super) async fn local_tip_as_is_in(
+    home: &Path,
+    id: &str,
+) -> Result<Option<LocalTip>, SyncError> {
+    let thread = resume_id(id);
+    if !is_plain_name(thread) || !compressed_rollouts(home, thread).is_empty() {
+        return Ok(None);
+    }
+    plain_tip_in(home, id).await
+}
+
+/// The tip of session `id` under Codex home `home`, from the thread's plain rollouts.
+async fn plain_tip_in(home: &Path, id: &str) -> Result<Option<LocalTip>, SyncError> {
+    let thread = resume_id(id);
     let Some(path) = rollouts_of(&home.join("sessions"), thread).pop() else {
         return Ok(None);
     };
