@@ -512,6 +512,16 @@ impl AiSessionDatabase {
         let atuin_id = msg.atuin_id.unwrap_or_else(|| AtuinSessionId::mint(msg.timestamp));
         let atuin_id = atuin_id.as_bytes().as_slice();
         let before = Self::session_key(conn, harness, session_id)?;
+        // Capture keeps no row that repeats a title (see `MessageEnricher::capture` in the
+        // daemon), but records from older builds hold one for every repeat, and a reprojection or
+        // another host's sync replays them.
+        if let Some(before) = &before
+            && let Some(change) = prepared.title_change.as_deref()
+            && msg.is_bare_title()
+            && Self::has_title(conn, before.id, timestamp, change)?
+        {
+            return Ok((Appended::Duplicate, false));
+        }
 
         // Messages reference their session by id, so it has to exist first. The upsert below
         // folds this row in exactly as it would a fresh insert: same timestamps, nothing counted.
@@ -817,6 +827,26 @@ impl AiSessionDatabase {
 
     /// What decides a session's claim on a shared model call (see [`Self::attribute_call`]),
     /// plus its indexed title and metadata, read before and after an append.
+    /// Whether the newest title change that `session` stores from the source of `change`, as of
+    /// `timestamp`, is `change` itself.
+    fn has_title(
+        conn: &Connection,
+        session: i64,
+        timestamp: i64,
+        change: &str,
+    ) -> rusqlite::Result<bool> {
+        let newest: Option<bool> = query_scalar(
+            "SELECT title_change = ?3 FROM messages WHERE session = ?1 AND timestamp <= ?2 AND \
+             title_change ->> 'source' = ?3 ->> 'source' ORDER BY timestamp DESC, rowid DESC \
+             LIMIT 1",
+        )
+        .bind(session)
+        .bind(timestamp)
+        .bind(change)
+        .fetch_optional(conn)?;
+        Ok(newest == Some(true))
+    }
+
     fn session_key(
         conn: &Connection,
         harness: i64,

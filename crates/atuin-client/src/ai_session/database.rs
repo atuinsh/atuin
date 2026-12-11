@@ -44,7 +44,7 @@ const SNIPPET_TOKENS: usize = 32;
 
 /// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
 /// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 /// How much more a title match weighs than a body match in bm25.
 const TITLE_WEIGHT: f64 = 5.0;
@@ -2211,7 +2211,8 @@ mod tests {
     use atuin_common::db::sqlite::fts::TextHighlighter;
     use atuin_common::db::sqlite::{Access, Sqlite};
     use atuin_common::harnesstools::session::{
-        Checkpoint, Content, ParentKind, Role, ToolCallId, ToolResult, ToolUse, UnknownBlock, Usage,
+        Checkpoint, Content, ParentKind, Role, TitleChange, ToolCallId, ToolResult, ToolUse,
+        UnknownBlock, Usage,
     };
     use atuin_domain::record::{HostId, RecordId};
     use futures::TryStreamExt;
@@ -3778,6 +3779,177 @@ mod tests {
         db.append(&again).await.unwrap();
         assert_eq!(indexed_with_title("GammaTitle").await, 1);
         assert_eq!(search(&db, "GammaTitle").await.len(), 1);
+    }
+
+    /// A row of `harness`'s session `s`, at second `at`, that only changes the title. Its line
+    /// had `id` as its own, or no id when `None`, which makes the row's id synthetic.
+    fn title_row(
+        harness: HarnessKind,
+        index: usize,
+        at: i64,
+        (source, text): (TitleSource, Option<&str>),
+        id: Option<&str>,
+    ) -> Message {
+        let source_id = id.map_or_else(|| format!("syn-{index:016x}"), str::to_owned);
+        Message::builder()
+            .id(RecordId(atuin_common::utils::uuid_v7()))
+            .session(handle(harness, "s"))
+            .source_id(SourceId::from(source_id))
+            .timestamp(Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(at))
+            .role(Role::Other("ai-title".to_owned()))
+            .content(vec![])
+            .title_change(Some(TitleChange {
+                source,
+                text: text.map(str::to_owned),
+            }))
+            .build()
+    }
+
+    /// The sidecar stores no row that only sets the title its source already has as of the
+    /// row's time.
+    #[rstest]
+    #[case::first(&[], (TitleSource::Generated, Some("a"), 1), Appended::New)]
+    #[case::repeat(
+        &[(TitleSource::Generated, Some("a"), 1)],
+        (TitleSource::Generated, Some("a"), 2),
+        Appended::Duplicate
+    )]
+    #[case::change(
+        &[(TitleSource::Generated, Some("a"), 1)],
+        (TitleSource::Generated, Some("b"), 2),
+        Appended::New
+    )]
+    #[case::change_back(
+        &[(TitleSource::Generated, Some("a"), 1), (TitleSource::Generated, Some("b"), 2)],
+        (TitleSource::Generated, Some("a"), 3),
+        Appended::New
+    )]
+    #[case::other_source(
+        &[(TitleSource::Generated, Some("a"), 1)],
+        (TitleSource::Named, Some("a"), 2),
+        Appended::New
+    )]
+    #[case::repeated_clear(
+        &[(TitleSource::Generated, Some("a"), 1), (TitleSource::Generated, None, 2)],
+        (TitleSource::Generated, None, 3),
+        Appended::Duplicate
+    )]
+    #[case::as_of_its_time(
+        &[(TitleSource::Generated, Some("a"), 1), (TitleSource::Generated, Some("b"), 3)],
+        (TitleSource::Generated, Some("a"), 2),
+        Appended::Duplicate
+    )]
+    #[tokio::test]
+    async fn a_title_its_source_already_has_is_not_stored(
+        #[case] stored: &[(TitleSource, Option<&str>, i64)],
+        #[case] (source, text, at): (TitleSource, Option<&str>, i64),
+        #[case] expected: Appended,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        for (index, &(source, text, at)) in stored.iter().enumerate() {
+            let row = title_row(HarnessKind::ClaudeCode, index, at, (source, text), None);
+            assert_eq!(db.append(&row).await.unwrap(), Appended::New);
+        }
+        let row = title_row(HarnessKind::ClaudeCode, stored.len(), at, (source, text), None);
+        assert_eq!(db.append(&row).await.unwrap(), expected);
+    }
+
+    /// A repeated title is stored when its line had an id of its own, or when its harness chains
+    /// its rows, which makes it the parent of the next row.
+    #[rstest]
+    #[case::its_own_id(HarnessKind::ClaudeCode, Some("u1"))]
+    #[case::codex(HarnessKind::Codex, None)]
+    #[case::grok(HarnessKind::Grok, None)]
+    #[tokio::test]
+    async fn a_repeated_title_is_stored_when_it_is_no_bare_title(
+        #[case] harness: HarnessKind,
+        #[case] id: Option<&str>,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let title = (TitleSource::Generated, Some("a"));
+        db.append(&title_row(harness, 0, 1, title, None)).await.unwrap();
+        let repeat = title_row(harness, 1, 2, title, id);
+        assert_eq!(db.append(&repeat).await.unwrap(), Appended::New);
+    }
+
+    /// Migration 11 deletes from the stored rows exactly the ones that the sidecar leaves out as
+    /// they're appended in order, which keeps its SQL and [`Message::is_bare_title`] in agreement.
+    #[rstest]
+    fn migration_11_deletes_what_appending_leaves_out() {
+        use proptest::prelude::{Strategy as _, any, prop};
+
+        const SOURCES: [TitleSource; 3] =
+            [TitleSource::Generated, TitleSource::Named, TitleSource::Agent];
+        const TEXTS: [Option<&str>; 3] = [Some("a"), Some("b"), None];
+        let line = (0..SOURCES.len(), 0..TEXTS.len(), any::<bool>(), 0..2i64);
+        let harness = prop::sample::select(vec![HarnessKind::ClaudeCode, HarnessKind::Codex]);
+        let lines = prop::collection::vec(line, 0..12).prop_map(|lines| {
+            let mut at = 0;
+            lines
+                .into_iter()
+                .map(|(source, text, own_id, step)| {
+                    at += step;
+                    (SOURCES[source], TEXTS[text], own_id, at)
+                })
+                .collect::<Vec<_>>()
+        });
+        let migration = include_str!("migrations/0011_drop_repeated_titles.sql");
+        proptest::proptest!(|(lines in lines, harness in harness)| {
+            let rows: Vec<_> = lines
+                .iter()
+                .enumerate()
+                .map(|(index, &(source, text, own_id, at))| {
+                    let id = own_id.then(|| format!("u{index}"));
+                    title_row(harness, index, at, (source, text), id.as_deref())
+                })
+                .collect();
+            let (appended, migrated) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let appended = AiSessionDatabase::in_memory().await.unwrap();
+                    for row in &rows {
+                        appended.append(row).await.unwrap();
+                    }
+                    let migrated = AiSessionDatabase::in_memory().await.unwrap();
+                    let stored = rows.clone();
+                    migrated
+                        .write(move |conn| {
+                            conn.execute_batch(
+                                "INSERT INTO interned (id, value) VALUES (1, '\"ai-title\"');
+                                 INSERT INTO sessions (id, harness, session_id, atuin_id, \
+                                 started_at, updated_at) VALUES (1, 1, 's', x'01', 0, 0);",
+                            )?;
+                            for row in &stored {
+                                conn.execute(
+                                    "INSERT INTO messages (id, harness, session, source_id, \
+                                     timestamp, role, content, title_change) \
+                                     VALUES (?1, ?2, 1, ?3, ?4, 1, '[]', ?5)",
+                                    rusqlite::params![
+                                        row.id.0.as_bytes().as_slice(),
+                                        row.session.harness as i64,
+                                        row.source_id.as_ref(),
+                                        row.timestamp.as_millisecond(),
+                                        serde_json::to_string(&row.title_change).unwrap(),
+                                    ],
+                                )?;
+                            }
+                            conn.execute_batch(migration)?;
+                            Ok(())
+                        })
+                        .await
+                        .unwrap();
+                    let ids = async |db: &AiSessionDatabase| -> Vec<String> {
+                        db::query_scalar("SELECT source_id FROM messages ORDER BY source_id")
+                            .fetch_all(db.db.pool())
+                            .await
+                            .unwrap()
+                    };
+                    (ids(&appended).await, ids(&migrated).await)
+                });
+            proptest::prop_assert_eq!(appended, migrated);
+        });
     }
 
     // --- search as you type, highlights, ranking -----------------------------------------------

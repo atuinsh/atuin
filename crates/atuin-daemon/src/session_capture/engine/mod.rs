@@ -781,8 +781,9 @@ mod tests {
     }
 
     /// A line whose capture panics before its resumed session is warmed up leaves the session to
-    /// be warmed up by the next: an id-less line identical to one stored before the restart is
-    /// stored under the next ordinal, not taken for that one and dropped.
+    /// be warmed up by the next: an id-less line identical to one stored before the restart (a
+    /// change back to an earlier title) is stored under the next ordinal, not taken for that one
+    /// and dropped.
     #[rstest]
     #[tokio::test]
     async fn a_session_whose_line_panicked_before_warming_up_is_warmed_up_by_the_next(
@@ -792,9 +793,9 @@ mod tests {
         let session = SessionId::from("s1".to_owned());
         let handle = handle_of(HarnessKind::ClaudeCode, &session);
         let line = |raw: &str| AnyMessage::Ccode(serde_json::from_str(raw).unwrap());
-        // Captured before the restart: a turn, then a title line.
+        // Captured before the restart: a turn, then two title lines.
         let mut before = MessageEnricher::new(HarnessKind::ClaudeCode);
-        for raw in [turn("u1", None, 1), title("mine")] {
+        for raw in [turn("u1", None, 1), title("mine"), title("theirs")] {
             for row in
                 before.capture(&session, &line(&raw)).into_iter().chain(before.finish(&session))
             {
@@ -826,7 +827,7 @@ mod tests {
 
         let ids = stored(&sink).await;
         let titles = ids.iter().filter(|id| id.starts_with(SYNTHETIC)).count();
-        assert_eq!(titles, 2, "the title line after the panic is a new row: {ids:?}");
+        assert_eq!(titles, 3, "the title line after the panic is a new row: {ids:?}");
     }
 
     /// A harness's listener is started again, after a backoff, however it stopped: panicked,
