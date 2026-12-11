@@ -6,7 +6,7 @@ use std::sync::Arc;
 use atuin_common::db::sqlite::fts::{
     TextHighlighter, match_any_expression, match_expression, prefix_match_expression,
 };
-use atuin_common::db::sqlite::{Access, Sqlite, SqliteOpenOrCreateError};
+use atuin_common::db::sqlite::{Access, PageSize, Sqlite, SqliteOpenOrCreateError};
 use atuin_common::db::{self};
 use atuin_common::harnesstools::continuation;
 use atuin_common::harnesstools::rehydrate::RehydrateSession;
@@ -39,6 +39,12 @@ use write::{Interned, Writer};
 pub use write::{NewRow, PreparedMessage};
 
 const COMPRESS_THRESHOLD: usize = 256;
+
+/// The page size of a sidecar this creates. A row that holds a zstd blob of a few KiB fills a
+/// 4 KiB page on its own and leaves the rest of the page empty. On a real sidecar, 16 KiB pages
+/// took 3.7% less space, and reads and appends took as long. Larger pages packed the rows tighter,
+/// but made each row committed alone slower to write.
+const PAGE_SIZE: PageSize = PageSize::Kib16;
 const ZSTD_LEVEL: i32 = 3;
 const SNIPPET_TOKENS: usize = 32;
 
@@ -494,7 +500,11 @@ impl AiSessionDatabase {
     /// history is not one this build can bring up to date.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
         let path = path.as_ref();
-        let db = Sqlite::builder(path.as_os_str()).restrict_permissions().open().await?;
+        let db = Sqlite::builder(path.as_os_str())
+            .restrict_permissions()
+            .page_size(PAGE_SIZE)
+            .open()
+            .await?;
         // The pool opening it checked the path is UTF-8, and created the file.
         let location = path.to_string_lossy().into_owned();
         let writer = Writer::open(&location)?;
@@ -2219,8 +2229,8 @@ mod tests {
     use rstest::{fixture, rstest};
 
     use super::{
-        AiSessionDatabase, Appended, AtuinSessionId, COMPRESS_THRESHOLD, DbError, QueryTerms,
-        SCHEMA_VERSION, TitleSource, Uuid, prefix_successor,
+        AiSessionDatabase, Appended, AtuinSessionId, COMPRESS_THRESHOLD, DbError, PAGE_SIZE,
+        QueryTerms, SCHEMA_VERSION, TitleSource, Uuid, prefix_successor,
     };
     use crate::ai_session::{
         ContentBlocks, HarnessKind, HarnessSession, Message, MessageRole, NativeSessionId,
@@ -5577,6 +5587,16 @@ mod tests {
     }
 
     // --- schema ---------------------------------------------------------------------------------
+
+    /// A sidecar this creates is stored in pages of [`PAGE_SIZE`].
+    #[rstest]
+    #[tokio::test]
+    async fn a_new_sidecar_takes_the_page_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = AiSessionDatabase::open(dir.path().join("threads.db")).await.unwrap();
+        let page: i64 = db::query_scalar("PRAGMA page_size").fetch_one(db.db.pool()).await.unwrap();
+        assert_eq!(page, i64::from(PAGE_SIZE.bytes()));
+    }
 
     /// [`SCHEMA_VERSION`] is the newest migration's version.
     #[rstest]
