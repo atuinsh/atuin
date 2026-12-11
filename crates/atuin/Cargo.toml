@@ -204,6 +204,9 @@ tree-sitter-fish = { workspace = true }
 tree-sitter-powershell = { workspace = true }
 windows-sys = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 atuin-common = { workspace = true, features = ["test-utils"] }
 # An in-process sync server for the AI session e2e tests (tests/e2e_ai_sessions.rs).
