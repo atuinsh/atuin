@@ -17,13 +17,14 @@ use tracing::{info, warn};
 use super::query::{FromRow, query, query_as, query_scalar};
 use super::watermark::BUMP_GENERATION;
 use super::{
-    AiSessionDatabase, Appended, CallRow, Claimant, DbError, Generation, SessionKey, Tokens,
+    AiSessionDatabase, Appended, CallRow, Claimant, DbError, Generation, Inflater, SessionKey,
+    Tokens,
 };
 use crate::ai_session::{AtuinSessionId, ContentBlocks, Message, ReprojectProgress};
 
 /// Content block kinds that [`AiSessionDatabase::searchable_body`] indexes: messages carrying only
 /// other bits (e.g. `TOOL_RESULT`, `REASONING_SUMMARY`) have empty searchable bodies and can be
-/// skipped without reading or decompressing their `content_z` overflow blobs during backfill.
+/// skipped without reading their content during backfill.
 const SEARCHABLE_BLOCKS: i64 = ContentBlocks::TEXT
     | ContentBlocks::REASONING
     | ContentBlocks::TOOL_USE
@@ -37,6 +38,10 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Prepared statements kept per connection: more than the write path has.
 const STATEMENT_CACHE: usize = 64;
+
+/// Legacy rows [`AiSessionDatabase::inflate_legacy_content`] rewrites per transaction: a few MiB of
+/// content, so the WAL stays small and an interrupted upgrade keeps most of its work.
+const INFLATE_BATCH_ROWS: i64 = 4096;
 
 /// The sidecar's writing connection, shared by clones. Writes take turns on it.
 #[derive(Debug, Clone)]
@@ -188,13 +193,12 @@ impl FromRow for CallRow {
 }
 
 /// A message made ready to append: what storing it derives from the message alone (its
-/// encodings, compressed content and search text), worked out ahead of the writer, on any thread.
+/// encodings and search text), worked out ahead of the writer, on any thread.
 #[derive(Debug, Clone)]
 pub struct PreparedMessage {
     msg: Message,
     role: String,
     content: String,
-    content_z: Option<Vec<u8>>,
     blocks: ContentBlocks,
     stop_reason: Option<String>,
     title_change: Option<String>,
@@ -205,12 +209,9 @@ pub struct PreparedMessage {
 
 impl PreparedMessage {
     pub fn new(msg: Message) -> Result<Self, DbError> {
-        let (content, content_z) =
-            AiSessionDatabase::split_content(serde_json::to_string(&msg.content)?)?;
         Ok(Self {
             role: serde_json::to_string(&msg.role)?,
-            content,
-            content_z,
+            content: serde_json::to_string(&msg.content)?,
             blocks: ContentBlocks::of(&msg.content),
             stop_reason: msg.stop_reason.as_ref().map(serde_json::to_string).transpose()?,
             title_change: msg.title_change.as_ref().map(serde_json::to_string).transpose()?,
@@ -231,6 +232,69 @@ pub struct NewRow {
 }
 
 impl AiSessionDatabase {
+    /// Inflate the content that builds before migration 11 compressed one row at a time into
+    /// `content_z`, back into `content`, so that migration 11 can drop the column and hand `content`
+    /// to smolqlite. Does nothing on a sidecar without the column.
+    ///
+    /// Each batch of rows commits on its own and leaves the sidecar as schema 10 reads it, so a
+    /// reader beside it never sees a half-converted row, and an interrupted run resumes.
+    pub(super) async fn inflate_legacy_content(&self) -> Result<(), DbError> {
+        self.write(Self::inflate_legacy_content_sync).await
+    }
+
+    fn inflate_legacy_content_sync(conn: &mut Connection) -> Result<(), DbError> {
+        let legacy: bool = query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('messages') WHERE name = 'content_z')",
+        )
+        .fetch_one(conn)?;
+        if !legacy {
+            return Ok(());
+        }
+
+        let started = Instant::now();
+        let mut inflater = Inflater::new();
+        let (mut after, mut inflated, mut damaged) = (0_i64, 0_u64, 0_u64);
+        loop {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let rows: Vec<(i64, Vec<u8>)> = query_as(
+                "SELECT seq, content_z FROM messages WHERE seq > ? AND content_z IS NOT NULL \
+                 ORDER BY seq LIMIT ?",
+            )
+            .bind(after)
+            .bind(INFLATE_BATCH_ROWS)
+            .fetch_all(&tx)?;
+            let Some(&(last, _)) = rows.last() else {
+                break;
+            };
+            for (seq, bytes) in &rows {
+                // A row that does not inflate is left for readers to skip, as they skipped it
+                // before: its `content` is empty, which no reader decodes.
+                let content = match inflater.inflate(bytes) {
+                    Ok(content) => content,
+                    Err(err) => {
+                        warn!(?err, seq, "skipping thread content that does not inflate");
+                        damaged += 1;
+                        continue;
+                    }
+                };
+                query("UPDATE messages SET content = ?, content_z = NULL WHERE seq = ?")
+                    .bind(content)
+                    .bind(seq)
+                    .execute(&tx)?;
+                inflated += 1;
+            }
+            tx.commit()?;
+            after = last;
+        }
+        info!(
+            inflated,
+            damaged,
+            elapsed = ?started.elapsed(),
+            "inflated per-row compressed thread content for smolqlite"
+        );
+        Ok(())
+    }
+
     /// If migration 10 left `search_index_ready = 0` on an upgraded schema-9 sidecar, populate
     /// `sessions_fts`, `msg_meta`, and `messages_fts` in place directly from the preserved
     /// `sessions`, `messages`, and `interned` tables in one atomic WAL transaction.
@@ -331,9 +395,8 @@ impl AiSessionDatabase {
         {
             let mut read_stmt = tx.prepare(
                 "SELECT seq, session, role, blocks, CASE WHEN (blocks & ?1) != 0 OR (blocks = 0 \
-                 AND content != '[]') THEN content ELSE '' END, CASE WHEN (blocks & ?1) != 0 OR \
-                 (blocks = 0 AND content_z IS NOT NULL) THEN content_z ELSE NULL END, cwd, \
-                 git_branch, model FROM messages ORDER BY seq",
+                 AND content != '[]') THEN content ELSE '' END, cwd, git_branch, model FROM \
+                 messages ORDER BY seq",
             )?;
             let mut insert_meta = tx.prepare(
                 "INSERT INTO msg_meta (seq, session, role, blocks) VALUES (?1, ?2, ?3, ?4)",
@@ -348,10 +411,9 @@ impl AiSessionDatabase {
                 let role: i64 = row.get(2)?;
                 let blocks: i64 = row.get(3)?;
                 let content: String = row.get(4)?;
-                let content_z: Option<Vec<u8>> = row.get(5)?;
-                let cwd: Option<i64> = row.get(6)?;
-                let git_branch: Option<i64> = row.get(7)?;
-                let model: Option<i64> = row.get(8)?;
+                let cwd: Option<i64> = row.get(5)?;
+                let git_branch: Option<i64> = row.get(6)?;
+                let model: Option<i64> = row.get(7)?;
 
                 if cwd.is_some() || git_branch.is_some() || model.is_some() {
                     let entry = session_meta_ids.entry(session).or_default();
@@ -366,8 +428,8 @@ impl AiSessionDatabase {
                     }
                 }
 
-                if !content.is_empty() || content_z.is_some() {
-                    match Self::body_from_parts(content, content_z, None, None, None) {
+                if !content.is_empty() {
+                    match Self::body_from_parts(&content, None, None, None) {
                         Ok(body) if !body.trim().is_empty() => {
                             insert_meta.execute(rusqlite::params![seq, session, role, blocks])?;
                             insert_fts.execute(rusqlite::params![seq, &body])?;
@@ -535,11 +597,11 @@ impl AiSessionDatabase {
         let inserted = query(
             "INSERT INTO messages (
                 id, harness, session, source_id, parent_harness, parent_session_id,
-                parent_source_id, timestamp, role, content, content_z, cwd, git_branch, model,
+                parent_source_id, timestamp, role, content_inline, cwd, git_branch, model,
                 usage_input, usage_output, usage_cache_read, usage_cache_write,
                 usage_reasoning, stop_reason, usage_present, turn_id, title_change, host, blocks,
                 provider
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(session, source_id) DO NOTHING",
         )
         .bind(id)
@@ -552,7 +614,6 @@ impl AiSessionDatabase {
         .bind(timestamp)
         .bind(role_id)
         .bind(&prepared.content)
-        .bind(prepared.content_z.as_deref())
         .bind(interned.id(conn, cwd.as_deref())?)
         .bind(interned.id(conn, msg.git_branch.as_deref())?)
         .bind(interned.id(conn, msg.model.as_deref())?)

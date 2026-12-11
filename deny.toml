@@ -84,3 +84,5 @@ skip-tree = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# smolqlite is not published to crates.io yet.
+allow-git = ["https://github.com/atuinsh/smolqlite"]
