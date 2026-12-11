@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use atuin_common::harnesstools::AnyHarness;
 use atuin_common::harnesstools::pi::Flavour;
 use atuin_common::harnesstools::rehydrate::{RehydrateMessage, RehydrateSession, parent_order};
+use atuin_common::harnesstools::session::synthetic::SYNTHETIC;
 use atuin_common::harnesstools::session::{
     Content, ParentKind, Role, StopReason, TitleChange, TitleSource, ToolCallId, ToolUse, Usage,
     is_tool_output,
@@ -98,6 +99,13 @@ impl HarnessKind {
             Self::Vibe => Some(AnyHarness::Vibe(vibe::Vibe)),
             Self::Unknown => None,
         }
+    }
+
+    /// Whether capture links each of the harness's rows to the row captured before it, because
+    /// its lines name no parent.
+    #[must_use]
+    pub const fn chains_rows(self) -> bool {
+        matches!(self, Self::Codex | Self::Grok)
     }
 }
 
@@ -316,6 +324,28 @@ impl Message {
             joined.push_str(text);
         }
         Cow::Owned(joined)
+    }
+
+    /// Whether the row only sets or clears its session's title, from a line its harness gave no
+    /// id. Capture and the sidecar keep no such row when the title it sets is the one its source
+    /// already has.
+    ///
+    /// Never true of a row whose harness chains its rows (see [`HarnessKind::chains_rows`]), since
+    /// the next row names it as its parent.
+    #[must_use]
+    pub fn is_bare_title(&self) -> bool {
+        self.title_change.is_some()
+            && self.source_id.as_ref().starts_with(SYNTHETIC)
+            && !self.session.harness.chains_rows()
+            && self.content.is_empty()
+            && self.parent_source_id.is_none()
+            && self.turn_id.is_none()
+            && self.usage.is_none()
+            && self.stop_reason.is_none()
+            && self.model.is_none()
+            && self.provider.is_none()
+            && self.cwd.is_none()
+            && self.git_branch.is_none()
     }
 }
 

@@ -121,15 +121,17 @@ impl MessageEnricher {
         });
     }
 
-    /// Observe a line and return the rows now ready: none for a bookkeeping line, and none yet
-    /// for a row with no timestamp to take (see [`SessionState::untimed`]), which comes out
-    /// with the next timestamped line.
+    /// Observe a line and return the rows now ready: none for a bookkeeping line or for a title
+    /// its source already has (see [`Message::is_bare_title`]), and none yet for a row with no
+    /// timestamp to take (see [`SessionState::untimed`]), which comes out with the next
+    /// timestamped line.
     pub fn capture(&mut self, session: &SessionId, m: &AnyMessage) -> Vec<Message> {
         let handle = self.handle(session);
         let state = self.sessions.entry(session.to_string()).or_default();
         if let Some(ts) = m.timestamp() {
             state.last_ts = Some(ts);
         }
+        let repeats_title = m.title().is_some_and(|change| state.has_title(&change));
         if let Some(change) = m.title() {
             apply(&mut state.titles, change);
         }
@@ -176,7 +178,11 @@ impl MessageEnricher {
             }
         }
 
-        let row = build(handle, session, m, state, self.patches);
+        // The line of a dropped row still took its ordinal in `build`. Older builds stored a row
+        // for every repeat, so the kept lines keep the ids those builds gave them, and a read of a
+        // whole transcript still finds its rows stored.
+        let row = build(handle, session, m, state, self.patches)
+            .filter(|row| !(repeats_title && row.is_bare_title()));
         let Some(ts) = state.last_ts else {
             state.untimed.extend(row);
             return Vec::new();
@@ -278,7 +284,7 @@ fn build(
     let patch_only = !content.is_empty() && content.iter().all(|c| matches!(c, Content::Patch(_)));
     // A pushed message names its own parent, whatever the harness's transcripts do.
     let pushed = matches!(m, AnyMessage::Pushed(_));
-    let chained = !pushed && matches!(handle.harness, HarnessKind::Codex | HarnessKind::Grok);
+    let chained = !pushed && handle.harness.chains_rows();
     let beside_chain = !pushed
         && ((handle.harness == HarnessKind::Codex && patch_only)
             || (handle.harness == HarnessKind::Grok && m.parent_id().is_some()));
@@ -370,6 +376,11 @@ impl SessionState {
     /// The title the session shows: the newest from its highest-ranked source.
     fn title(&self) -> Option<(TitleSource, &str)> {
         self.titles.iter().next_back().map(|(source, text)| (*source, text.as_str()))
+    }
+
+    /// Whether `change` sets the title its source already has, or clears one it has none of.
+    fn has_title(&self, change: &TitleChange) -> bool {
+        self.titles.get(&change.source) == change.text.as_ref()
     }
 }
 
@@ -822,13 +833,63 @@ mod tests {
     #[rstest]
     fn a_stored_synthetic_id_at_the_last_ordinal_is_passed_over() {
         let mut n = MessageEnricher::new(HarnessKind::ClaudeCode);
-        let untimed = ccode(&serde_json::json!({"type": "ai-title", "aiTitle": "Renamed"}));
-        let (hash, _) = parse_synthetic(&MessageEnricher::source_id(&session(), &untimed)).unwrap();
+        let id_less = scripted_message_without_id();
+        let (hash, _) = parse_synthetic(&MessageEnricher::source_id(&session(), &id_less)).unwrap();
         n.resume(&session(), None, &[], None, &[synthetic_id(hash, u32::MAX)]);
 
-        let rows = rows(&mut n, &session(), &[untimed.clone(), untimed]);
+        let rows = rows(&mut n, &session(), &[id_less.clone(), id_less]);
         let ids: Vec<_> = rows.into_iter().map(|m| m.source_id).collect();
         assert_eq!(ids, [synthetic_id(hash, 0), synthetic_id(hash, 1)]);
+    }
+
+    fn generated(title: &str) -> AnyMessage {
+        ccode(&serde_json::json!({"type": "ai-title", "aiTitle": title}))
+    }
+
+    fn named(title: &str) -> AnyMessage {
+        ccode(&serde_json::json!({"type": "custom-title", "customTitle": title}))
+    }
+
+    /// The id of the `ordinal`th line identical to `m`.
+    fn nth(m: &AnyMessage, ordinal: u32) -> SourceId {
+        let (hash, _) = parse_synthetic(&MessageEnricher::source_id(&session(), m)).unwrap();
+        synthetic_id(hash, ordinal)
+    }
+
+    /// A title line makes no row when its source already has that title. A dropped line still
+    /// counts toward its ordinal, so a change back to an earlier title keeps the id it would have
+    /// had if every repeat made a row.
+    #[rstest]
+    fn a_title_its_source_already_has_makes_no_row() {
+        let lines = [
+            generated("a"),
+            generated("a"),
+            named("a"),
+            generated("b"),
+            generated("b"),
+            generated("a"),
+        ];
+        let rows = rows(&mut MessageEnricher::new(HarnessKind::ClaudeCode), &session(), &lines);
+        let ids: Vec<_> = rows.into_iter().map(|m| m.source_id).collect();
+        assert_eq!(ids, [
+            nth(&lines[0], 0),
+            nth(&lines[2], 0),
+            nth(&lines[3], 0),
+            nth(&lines[5], 2)
+        ]);
+    }
+
+    /// A resumed read knows each source's title from the title changes stored, so a repeat of
+    /// it makes no row, and a change does.
+    #[rstest]
+    fn a_resumed_read_makes_no_row_for_a_stored_title() {
+        let mut n = MessageEnricher::new(HarnessKind::ClaudeCode);
+        let stored = TitleChange::new(TitleSource::Generated, "a");
+        n.resume(&session(), None, &[stored], None, &[nth(&generated("a"), 0)]);
+
+        let rows = rows(&mut n, &session(), &[generated("a"), generated("b")]);
+        let ids: Vec<_> = rows.into_iter().map(|m| m.source_id).collect();
+        assert_eq!(ids, [nth(&generated("b"), 0)]);
     }
 
     /// Codex lines name no parent: each row names the row captured before it, a content-keyed
