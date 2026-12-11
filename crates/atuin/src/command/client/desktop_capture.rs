@@ -20,7 +20,9 @@ use std::iter;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use atuin_client::settings::{GivenEnd, GivenRange, Settings, TimeRange, TimeRangeError};
+use atuin_client::settings::{
+    GivenEnd, GivenRange, RangeStart, Settings, TimeRange, TimeRangeError,
+};
 use atuin_common::json::JsonFraming;
 use atuin_common::time::SystemTimeExt as _;
 use atuin_daemon::grpc::desktop_capture::pb::SegmentKind;
@@ -543,15 +545,16 @@ fn flag_range(
     settings: &Settings,
 ) -> Result<TimeRange> {
     let given = GivenRange {
-        after: after.map(|text| GivenEnd {
-            name: "--after",
-            text,
+        after: after.map_or(RangeStart::Default(Timestamp::UNIX_EPOCH), |text| {
+            RangeStart::Given(GivenEnd {
+                name: "--after",
+                text,
+            })
         }),
         before: before.map(|text| GivenEnd {
             name: "--before",
             text,
         }),
-        default_start: Timestamp::UNIX_EPOCH,
     };
     settings.dialect.parse_range(given, now).map_err(|err| {
         let message = match err {

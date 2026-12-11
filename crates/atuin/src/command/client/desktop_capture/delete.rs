@@ -90,7 +90,7 @@ impl Delete {
         // then includes what capture stores while the question waits for an answer.
         let app = self.app.take();
         let tally = TallyFilter {
-            from_ms: range.start_ms(),
+            from_ms: range.from_ms(),
             to_ms: range.to_ms(),
             app: app.clone(),
         };
@@ -99,7 +99,7 @@ impl Delete {
         } else {
             Deletion::Matching(DeleteFilter {
                 app,
-                from_ms: self.after.is_some().then(|| range.start_ms()),
+                from_ms: self.after.is_some().then(|| range.from_ms()),
                 to_ms: range.to_ms(),
             })
         };

@@ -69,7 +69,7 @@ pub use shells::Shells;
 pub use sync::SyncMode;
 pub use threads::{AiSessionFilterMode, AiSessionResume, Threads};
 pub use time_range::{
-    GivenEnd, GivenRange, ParseRangeEndError, RangeEnd, TimeRange, TimeRangeError,
+    GivenEnd, GivenRange, ParseRangeEndError, RangeEnd, RangeStart, TimeRange, TimeRangeError,
 };
 
 /// Default sync address for Atuin's hosted service, parsed once.

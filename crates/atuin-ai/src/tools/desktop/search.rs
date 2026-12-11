@@ -3,7 +3,9 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
-use atuin_client::settings::{GivenEnd, GivenRange, Settings, TimeRange, TimeRangeError};
+use atuin_client::settings::{
+    GivenEnd, GivenRange, RangeStart, Settings, TimeRange, TimeRangeError,
+};
 use atuin_common::range::Clamped;
 use atuin_common::string::{NonBlankString, OneLine};
 use atuin_common::time::UnixMillisDisplay;
@@ -80,7 +82,7 @@ impl AtuinDesktopSearchToolCall {
             limit: NonZeroU32::new(self.limit.get()),
             app: self.app,
             kinds: segment_kinds(self.kinds),
-            from_ms: range.start_ms(),
+            from_ms: range.from_ms(),
             to_ms: range.to_ms(),
         })
     }
@@ -91,15 +93,19 @@ impl AtuinDesktopSearchToolCall {
         settings: &Settings,
     ) -> Result<TimeRange, TimeRangeError<'_>> {
         let given = GivenRange {
-            after: self.after.as_deref().map(|text| GivenEnd {
-                name: "after",
-                text,
-            }),
+            after: self.after.as_deref().map_or(
+                RangeStart::Default(Timestamp::UNIX_EPOCH),
+                |text| {
+                    RangeStart::Given(GivenEnd {
+                        name: "after",
+                        text,
+                    })
+                },
+            ),
             before: self.before.as_deref().map(|text| GivenEnd {
                 name: "before",
                 text,
             }),
-            default_start: Timestamp::UNIX_EPOCH,
         };
         settings.dialect.parse_range(given, now)
     }
@@ -230,7 +236,7 @@ mod tests {
         };
         let now = Timestamp::now().to_zoned_datetime(TimeZone::UTC);
         let range = call.range(&now, &Settings::utc()).map(|range| Bounds {
-            from_ms: range.start_ms(),
+            from_ms: range.from_ms(),
             to_ms: range.to_ms(),
         });
         assert_eq!(range.map_err(|_| ()), expected);

@@ -87,7 +87,7 @@ impl Search {
                     limit: Some(limit),
                     app: self.app,
                     kinds: self.kind.into_iter().map(SegmentKind::from).collect(),
-                    from_ms: range.start_ms(),
+                    from_ms: range.from_ms(),
                     to_ms: range.to_ms(),
                 };
                 with_daemon(settings, async |client| client.search(query).await).await?.hits

@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use atuin_client::settings::{GivenEnd, GivenRange, Settings, TimeRange, TimeRangeError};
+use atuin_client::settings::{
+    GivenEnd, GivenRange, RangeStart, Settings, TimeRange, TimeRangeError,
+};
 use atuin_daemon::grpc::desktop_capture::pb::{Segment, SegmentKind};
 use atuin_daemon::{DesktopCaptureClient, SegmentsFilter};
 use jiff::tz::TimeZone;
@@ -70,7 +72,7 @@ impl AtuinDesktopActivityToolCall {
             segment_kinds(self.kinds)
         };
         Ok(PreparedActivity {
-            from_ms: range.start_ms(),
+            from_ms: range.from_ms(),
             to_ms: range.to_ms(),
             app: self.app,
             kinds,
@@ -83,15 +85,19 @@ impl AtuinDesktopActivityToolCall {
         settings: &Settings,
     ) -> Result<TimeRange, TimeRangeError<'_>> {
         let given = GivenRange {
-            after: self.after.as_deref().map(|text| GivenEnd {
-                name: "after",
-                text,
-            }),
+            after: self.after.as_deref().map_or(
+                RangeStart::Default(now.timestamp() - DEFAULT_LOOK_BACK),
+                |text| {
+                    RangeStart::Given(GivenEnd {
+                        name: "after",
+                        text,
+                    })
+                },
+            ),
             before: self.before.as_deref().map(|text| GivenEnd {
                 name: "before",
                 text,
             }),
-            default_start: now.timestamp() - DEFAULT_LOOK_BACK,
         };
         settings.dialect.parse_range(given, now)
     }
