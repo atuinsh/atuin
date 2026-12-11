@@ -356,7 +356,8 @@ impl Keyed<'_> {
         // The first record the remote *doesn't* have.
         let first_missing_remote = remote.map_or(0, |n| n + 1);
         let expected = local + 1 - first_missing_remote;
-        let mut progress = 0;
+        let mut next_idx = first_missing_remote;
+        let mut uploaded = 0;
 
         let pb = ProgressBar::new(expected);
         pb.set_style(
@@ -378,21 +379,19 @@ impl Keyed<'_> {
             tag = series.tag.to_string()
         );
 
-        while progress < expected {
-            let page = store
-                .next(series, first_missing_remote + progress, page_size)
-                .await
-                .map_err(|e| {
-                    error!("failed to read upload page: {e:?}");
+        while next_idx <= local {
+            let page = store.next(series, next_idx, page_size).await.map_err(|e| {
+                error!("failed to read upload page: {e:?}");
 
-                    SyncError::LocalStoreError {
-                        msg: format!("{e:#}"),
-                    }
-                })?;
+                SyncError::LocalStoreError {
+                    msg: format!("{e:#}"),
+                }
+            })?;
 
-            if page.is_empty() {
+            let Some(last) = page.last() else {
                 break;
-            }
+            };
+            next_idx = last.idx + 1;
 
             if series.tag == RecordTag::Packfile {
                 let key = self.key.clone();
@@ -438,13 +437,13 @@ impl Keyed<'_> {
                 }
             })?;
 
-            progress += u64::conv(page.len());
-            pb.set_position(progress);
+            uploaded += u64::conv(page.len());
+            pb.set_position(next_idx - first_missing_remote);
         }
 
         pb.finish_with_message("Uploaded records");
 
-        Ok(progress)
+        Ok(uploaded)
     }
 
     // TODO(markovejnovic): Seriously revisit the syncing logic and coupling.
@@ -1323,6 +1322,65 @@ mod packfile_sync_tests {
                 && r.url.query_pairs().any(|(k, v)| k == "start" && v == "0")
         });
         assert!(!requested_history_start_0, "packed history range must not be re-requested loose");
+    }
+
+    #[rstest]
+    #[case::one_record_after_a_hole(&[100_000])]
+    #[case::records_on_both_sides_of_a_hole(&[0, 1, 5_000, 5_001])]
+    #[tokio::test]
+    async fn sync_upload_sends_each_record_once_across_holes(
+        key: paseto_v4::Key,
+        #[future] server: MockServer,
+        #[case] indices: &[u64],
+        #[values(1, 2, 3, 100)] page_size: u64,
+    ) {
+        let host = HostId(uuid_v7());
+        let store = memory_store().await;
+        for &idx in indices {
+            let record = Record::builder()
+                .host(Host::new(host))
+                .version("v1".into())
+                .tag(RecordTag::History)
+                .idx(idx)
+                .data(DecryptedData(format!("cmd {idx}").into_bytes()))
+                .build()
+                .encrypt(&key);
+            store.push(&record).await.unwrap();
+        }
+
+        let server = server.await;
+        Mock::given(method("POST"))
+            .and(path("/api/v0/record"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let addr: url::Url = server.uri().parse().unwrap();
+        let client = mock_client(&addr);
+
+        let local = *indices.last().unwrap();
+        let uploaded = build_session(client, store)
+            .await
+            .with_page_size(NonZeroU64::new(page_size).unwrap())
+            .keyed(&key)
+            .sync_upload(&RecordSeriesKey::new(host, RecordTag::History), local, None)
+            .await
+            .unwrap();
+        assert_eq!(uploaded, u64::conv(indices.len()));
+
+        let posted: Vec<u64> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.method.as_str() == "POST" && request.url.path() == "/api/v0/record"
+            })
+            .flat_map(|request| {
+                request.body_json::<Vec<Record<EncryptedData>>>().unwrap().into_iter()
+            })
+            .map(|record| record.idx)
+            .collect();
+        assert_eq!(posted, indices);
     }
 
     #[rstest]
