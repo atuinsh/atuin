@@ -44,7 +44,7 @@ const SNIPPET_TOKENS: usize = 32;
 
 /// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
 /// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 /// How much more a title match weighs than a body match in bm25.
 const TITLE_WEIGHT: f64 = 5.0;
@@ -1100,6 +1100,10 @@ impl AiSessionDatabase {
         if let Some(harness) = filter.harness {
             sql.push_str(" AND s.harness = ?");
             binds.push(Bind::Int(harness as i64));
+        }
+        if let Some(session_id) = &filter.session_id {
+            sql.push_str(" AND s.session_id = ?");
+            binds.push(Bind::Text(session_id.clone()));
         }
         if let Some(model) = &filter.model {
             sql.push_str(" AND instr(lower(s.model), lower(?)) > 0");
@@ -2428,6 +2432,25 @@ mod tests {
             .unwrap();
         let ids: Vec<_> = sessions.iter().map(|s| s.handle.session.as_ref()).collect();
         assert_eq!(ids, want);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn list_filters_by_session_id() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        for m in three_sessions_oldest_first() {
+            db.append(&m).await.unwrap();
+        }
+
+        let sessions = db
+            .list_sessions(&SessionFilter {
+                session_id: Some("session-1".to_owned()),
+                ..SessionFilter::default()
+            })
+            .await
+            .unwrap();
+        let ids: Vec<_> = sessions.iter().map(|s| s.handle.session.as_ref()).collect();
+        assert_eq!(ids, ["session-1"]);
     }
 
     #[rstest]
