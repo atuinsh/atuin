@@ -17,9 +17,9 @@ use tracing::{info, warn};
 use super::query::{FromRow, query, query_as, query_scalar};
 use super::watermark::BUMP_GENERATION;
 use super::{
-    AiSessionDatabase, Appended, CallRow, Claimant, DbError, Generation, SessionKey, Tokens,
+    AiSessionDatabase, Appended, CallRow, Claimant, DbError, Generation, IdKey, SessionKey, Tokens,
 };
-use crate::ai_session::{AtuinSessionId, ContentBlocks, Message, ReprojectProgress};
+use crate::ai_session::{AtuinSessionId, ContentBlocks, Message, ReprojectProgress, SourceId};
 
 /// Content block kinds that [`AiSessionDatabase::searchable_body`] indexes: messages carrying only
 /// other bits (e.g. `TOOL_RESULT`, `REASONING_SUMMARY`) have empty searchable bodies and can be
@@ -490,7 +490,6 @@ impl AiSessionDatabase {
         let msg = &prepared.msg;
         let harness = msg.session.harness as i64;
         let session_id = msg.session.session.as_ref();
-        let source_id = msg.source_id.as_ref();
         let id = msg.id.0.as_bytes().as_slice();
 
         let (parent_harness, parent_session_id) = match &msg.parent {
@@ -534,21 +533,21 @@ impl AiSessionDatabase {
         let role_id = interned.id(conn, Some(&prepared.role))?;
         let inserted = query(
             "INSERT INTO messages (
-                id, harness, session, source_id, parent_harness, parent_session_id,
-                parent_source_id, timestamp, role, content, content_z, cwd, git_branch, model,
+                id, harness, session, source_key, parent_harness, parent_session_key,
+                parent_source_key, timestamp, role, content, content_z, cwd, git_branch, model,
                 usage_input, usage_output, usage_cache_read, usage_cache_write,
                 usage_reasoning, stop_reason, usage_present, turn_id, title_change, host, blocks,
                 provider
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(session, source_id) DO NOTHING",
+            ON CONFLICT(session, source_key) DO NOTHING",
         )
         .bind(id)
         .bind(harness)
         .bind(session)
-        .bind(source_id)
+        .bind(IdKey::from(&msg.source_id))
         .bind(parent_harness)
-        .bind(parent_session_id.clone())
-        .bind(msg.parent_source_id.as_ref().map(|s| s.as_ref()))
+        .bind(msg.parent.as_ref().map(|parent| IdKey::from(&parent.session)))
+        .bind(msg.parent_source_id.as_ref().map(IdKey::from))
         .bind(timestamp)
         .bind(role_id)
         .bind(&prepared.content)
@@ -574,7 +573,7 @@ impl AiSessionDatabase {
             // A row stored without a host learns it when the reproject replays its record.
             if let Some(host) = &host {
                 let host = interned.id(conn, Some(host))?;
-                Self::backfill_host(conn, session, source_id, host)?;
+                Self::backfill_host(conn, session, &msg.source_id, host)?;
             }
             // Another host may have captured this row under another id.
             query("UPDATE sessions SET atuin_id = MIN(atuin_id, ?) WHERE id = ?")
@@ -1049,15 +1048,15 @@ impl AiSessionDatabase {
     fn backfill_host(
         conn: &Connection,
         session: i64,
-        source_id: &str,
+        source_id: &SourceId,
         host: Option<i64>,
     ) -> Result<(), DbError> {
         let filled = query(
-            "UPDATE messages SET host = ? WHERE session = ? AND source_id = ? AND host IS NULL",
+            "UPDATE messages SET host = ? WHERE session = ? AND source_key = ? AND host IS NULL",
         )
         .bind(host)
         .bind(session)
-        .bind(source_id)
+        .bind(IdKey::from(source_id))
         .execute(conn)?
         .rows_affected()
             > 0;
