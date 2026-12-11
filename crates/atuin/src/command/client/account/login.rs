@@ -271,7 +271,7 @@ impl Cmd {
         loop {
             let key = match flag_key.take() {
                 Some(key) => key,
-                None => match read_user_input::<SecretString>(&key_prompt(key_path)) {
+                None => match read_key(&key_prompt(key_path)) {
                     Some(key) => key,
                     // Stdin is exhausted, so re-prompting would spin forever.
                     None => bail!(fl!("login-no-key-provided")),
@@ -474,7 +474,7 @@ async fn verify_key_against_remote(
         userio::log::warn!("login-key-mismatch");
         userio::log::info!("login-key-find-correct");
 
-        match read_user_input::<SecretString>(&fl!("prompt-key-or-logout")) {
+        match read_key(&fl!("prompt-key-or-logout")) {
             Some(input) if !input.expose_secret().is_empty() => {
                 match paseto_v4::Key::try_from_mnemonic(input.expose_secret()) {
                     Ok(candidate) => typed_key = Some(candidate),
@@ -542,6 +542,17 @@ pub(super) fn read_secret(prompt: &str) -> SecretString {
         Zeroizing::new(prompt_password(format!("{prompt}: ")).expect("Failed to read from input"));
     // `From<&str>` copies; `From<String>` would shrink the buffer and free the old one unwiped.
     SecretString::from(secret.as_str())
+}
+
+/// Read the key without echo at a terminal; piped stdin is read as is, for scripts.
+fn read_key(prompt: &str) -> Option<SecretString> {
+    if io::stdin().is_terminal() {
+        // Ctrl-D on an empty line is an error here, not an empty key.
+        let key = Zeroizing::new(prompt_password(format!("{prompt}: ")).ok()?);
+        Some(SecretString::from(key.as_str()))
+    } else {
+        read_user_input(prompt)
+    }
 }
 
 /// Returns `None` if stdin reached end of input before a line was read.
