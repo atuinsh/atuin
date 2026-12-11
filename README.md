@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-<em>making your terminal magical</em>
+<em>local-first Rust CLI for shell history &amp; AI coding agent sessions</em>
 </p>
 
 <hr/>
@@ -25,40 +25,116 @@
   <a href="https://twitter.com/atuinsh"><img src="https://img.shields.io/badge/follow%20%40atuinsh-000000?style=flat-square&logo=x&logoColor=white" /></a>
 </p>
 
-Atuin gives you, and your agents, a history of everything that happened in your
-terminal.
+Atuin is an open-source (MIT), local-first Rust CLI that gives you — and your coding agents — a fast, indexed SQLite history of everything that happened in your terminal.
 
-**Shell history:** Atuin replaces your shell history with a SQLite database
-that records exit codes, working directories, hosts and durations. Hit
-<kbd>Ctrl</kbd>+<kbd>R</kbd> and find any command you've ever run, on any
-machine.
-
-**Agent threads:** Atuin captures your Claude Code, Codex, OpenCode and other
-agent sessions. Start a thread on your laptop, then `atuin resume` it on a
-different machine, in a different harness.
-
-Your agents can, optionally, search everything that's ever happened through the
-built-in MCP server.
-
-Atuin can also sync both history and threads across all of your machines,
-end-to-end encrypted. Or it can work totally offline!
+- **Shell history:** Replaces flat shell history files with an indexed SQLite database recording exit codes, working directories, hostnames, durations, and author (human vs AI agent). Hit <kbd>Ctrl</kbd>+<kbd>R</kbd> to search any command across every machine.
+- **Atuin Threads (coding agent session search, sync &amp; resume):** Captures prompts, replies, and tool calls from **12 AI coding agents** — Claude Code, Codex, opencode, Antigravity (`agy`), GitHub Copilot CLI, Grok Build, Hermes Agent, Kiro, Pi, oh-my-pi (`omp`), Mistral Vibe, and Amp. Search all sessions from the terminal (`atuin threads search`), resume on another machine (`atuin resume`), fork safely (`--fork`), or hand off across agents (`--in codex`, `--in antigravity`, `--in claude-code`).
+- **Built-in MCP server (`atuin mcp`):** Lets any MCP-compatible coding agent search your past agent threads, shell history, and command output without pasting summaries.
+- **Atuin Sync (end-to-end encrypted, or 100% offline):** Client-side PASETO v4 / PASERK v4 envelope encryption for both shell history and Threads — the sync server only sees ciphertext. Use free hosted Atuin Sync, self-host the MIT Rust server (PostgreSQL, SQLite, or MySQL), or run completely offline.
 
 # Quick Start
+
+Install Atuin (runs `atuin setup` interactively for shell history, Threads, MCP, and optional sync):
 
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf https://setup.atuin.sh | sh
 ```
 
-Then, **restart your shell**.
+Or install via Homebrew or Cargo:
 
-## History
+```bash
+brew install atuin
+# or
+cargo install atuin --locked
+```
 
-Atuin captures everything you do in the terminal, storing it into a SQLite
-database. Hitting <kbd>Ctrl</kbd>+<kbd>R</kbd> opens a pretty pane with all
-your bash history. Atuin logs your *exit codes*, *working directories*,
-*hostnames*, *command duration* and much much more. You can hit
-<kbd>Enter</kbd> to execute a command, <kbd>Tab</kbd> to edit any highlighted
-command.
+Then **restart your shell** to start recording shell history (press <kbd>Ctrl</kbd>+<kbd>R</kbd> to search it), and run `atuin setup` to configure shell history, Threads, MCP, and optional sync:
+
+```bash
+# Interactive setup for shell history, Threads, MCP, and optional E2EE sync
+atuin setup
+
+# Import existing shell history and local sessions from all 12 supported coding agents
+atuin import auto
+atuin threads import
+
+# Search shell history, search past agent conversations, or launch the resume picker
+atuin search --exit 0 "cargo test"
+atuin threads search "migration flaky test"
+atuin resume
+```
+
+## Atuin Threads (AI Coding Agent Sessions)
+
+Atuin Threads captures what your coding agents do into a local indexed SQLite database — surviving Claude Code's 30-day transcript cleanup (`cleanupPeriodDays`) and working offline at native Rust speed.
+
+Start a session in Claude Code on your workstation, then `atuin resume` it on your laptop — or continue it natively in Codex, Antigravity (`agy`), or opencode with tool calls mapped over.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://atuin-demos.pages.dev/threads-dark.webp">
+    <img src="https://atuin-demos.pages.dev/threads-light.webp" alt="A Claude Code thread on a laptop, resumed in Codex over ssh on another machine" width="100%" />
+  </picture>
+</p>
+
+### Common CLI Commands
+
+```bash
+# Full-text search across prompts, replies, titles, and tool calls
+atuin threads search "oauth refresh token"
+atuin threads search --harness claude-code "deadlock"
+atuin threads search --style json "migration"      # machine-readable JSON for scripts/agents
+
+# List and inspect captured sessions
+atuin threads list --workspace . --limit 20
+atuin threads show latest
+atuin threads tail                                 # stream new agent messages live
+
+# Interactive picker (reads local SQLite directly; ctrl-r scopes, ctrl-t filters agent)
+atuin resume
+
+# Resume on another machine (decrypts and restores native transcript automatically)
+atuin resume 5d02b9f4
+
+# Fork a session safely without changing the original
+atuin resume 5d02b9f4 --fork
+
+# Hand off a session natively into another coding agent (maps shell/read/write/edit tool calls)
+atuin resume 5d02b9f4 --in codex
+atuin resume 5d02b9f4 --in antigravity             # alias: --in agy
+atuin resume 5d02b9f4 --in claude-code
+atuin resume 5d02b9f4 --in opencode
+```
+
+### Supported Coding Agents (12 Harnesses)
+
+| Coding Agent | CLI / Alias | Capture &amp; Search | Native Resume &amp; Restore | Fork (`--fork`) | Continue-In (`--in`) | MCP Auto-Setup |
+| --- | --- | :---: | :---: | :---: | :---: | :---: |
+| [<img src="assets/icons/claude-code.svg" height="16" align="absmiddle" alt=""> Claude Code](https://claude.com/product/claude-code) | `claude-code` (`claude`) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| [<img src="assets/icons/codex.svg" height="16" align="absmiddle" alt=""> Codex](https://openai.com/codex/) | `codex` | ✓ | ✓ | ✓ | ✓ | ✓ |
+| [<picture><source media="(prefers-color-scheme: dark)" srcset="assets/icons/opencode-dark.svg"><img src="assets/icons/opencode.svg" height="16" align="absmiddle" alt=""></picture> opencode](https://opencode.ai/) | `opencode` | ✓ | ✓ | ✓ | ✓ | ✓ |
+| **Antigravity** (`agy`) | `antigravity` (`agy`) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| [<picture><source media="(prefers-color-scheme: dark)" srcset="assets/icons/copilot-dark.svg"><img src="assets/icons/copilot.svg" height="16" align="absmiddle" alt=""></picture> GitHub Copilot CLI](https://github.com/features/copilot) | `copilot` | ✓ | ✓ | ✓ | ✓ | ✓ |
+| [<picture><source media="(prefers-color-scheme: dark)" srcset="assets/icons/grok-dark.svg"><img src="assets/icons/grok.svg" height="16" align="absmiddle" alt=""></picture> Grok Build](https://x.ai/build) | `grok` (`grok-build`) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| [<picture><source media="(prefers-color-scheme: dark)" srcset="assets/icons/hermes-dark.svg"><img src="assets/icons/hermes.svg" height="16" align="absmiddle" alt=""></picture> Hermes Agent](https://hermes-agent.nousresearch.com/) | `hermes` (`hermes-agent`) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| **Kiro** | `kiro` (`kiro-cli`) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| **Pi** | `pi` | ✓ | ✓ | ✓ | ✓ | ✓ |
+| **oh-my-pi** | `omp` | ✓ | ✓ | ✓ | ✓ | ✓ |
+| **Mistral Vibe** | `vibe` (`mistral-vibe`) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| **Amp** | `amp` | ✓ | Via Amp | — | Continue-out only | ✓ |
+
+> [!TIP]
+>
+> AI functionality is completely opt-in: `atuin setup` asks whether you want Threads or MCP, or you can compile a binary with zero AI features by disabling the `ai` feature flag:
+>
+> ```bash
+> cargo install atuin --locked --no-default-features \
+>   --features client,sync,check-update,daemon,pty-proxy
+> ```
+
+## Shell History
+
+Atuin captures everything you do in the terminal into a local SQLite database. Hitting <kbd>Ctrl</kbd>+<kbd>R</kbd> opens an interactive search pane with *exit codes*, *working directories*, *hostnames*, *command duration*, and *author* (human vs agent). Press <kbd>Enter</kbd> to execute a command or <kbd>Tab</kbd> to edit it.
 
 <p align="center">
   <picture>
@@ -67,16 +143,16 @@ command.
   </picture>
 </p>
 
-
-As well as the search UI, `atuin` has a CLI interface for searching commands:
+Search shell history from the CLI as well:
 
 ```bash
-# search for all successful `make` commands, recorded after 3pm yesterday
+# Search for all successful `make` commands recorded after 3pm yesterday
 atuin search --exit 0 --after "yesterday 3pm" make
-```
 
-Finally, agents can search your history too, through our
-[MCP](https://docs.atuin.sh/latest/ai/mcp/).
+# Filter by current directory or by commands executed by coding agents
+atuin search --cwd . --exit 0
+atuin search --author '$all-agent'
+```
 
 Atuin supports
 [<img src="assets/icons/zsh.svg" height="16" align="absmiddle" alt=""> Zsh](https://www.zsh.org/),
@@ -86,60 +162,41 @@ Atuin supports
 [<img src="assets/icons/xonsh.svg" height="16" align="absmiddle" alt=""> Xonsh](https://xon.sh/) and
 [<img src="assets/icons/powershell.svg" height="16" align="absmiddle" alt=""> PowerShell](https://learn.microsoft.com/en-us/powershell/).
 
-### Sync
+## Built-in MCP Server (`atuin mcp`)
 
-Atuin can sync all your shell activity, across all your machines (even
-ephemeral ones). You can either use the official [Atuin Hub](https://atuin.sh)
-or you can self-host the sync server. **Everything
-it syncs is end-to-end encrypted.**
-
-## Threads
-
-Atuin captures what your agents do. Automatically move your context and thread
-history from one machine to another, or from one harness to another.
-
-With *Atuin Threads*, your agent has access to your full history, and the
-built-in Atuin MCP gives your agent context on everything you've ever done.
-
-You can take a session you started on your personal computer in Claude Code,
-and `$ atuin resume` it in a remote machine inside Codex.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://atuin-demos.pages.dev/threads-dark.webp">
-    <img src="https://atuin-demos.pages.dev/threads-light.webp" alt="A Claude Code thread on a laptop, resumed in Codex over ssh on another machine" width="100%" />
-  </picture>
-</p>
-
-Similarly to the history index, you can search through your *threads*:
+Atuin ships a local stdio MCP server (`atuin mcp`) so coding agents can search past sessions, shell commands, and terminal output directly. Wire it into every installed agent in one command:
 
 ```bash
-atuin threads search 'c++'
+atuin setup --mcp
 ```
 
-> [!TIP]
->
-> AI functionality is completely opt-in: `atuin setup` will ask you if you want
-> threads support, or, if you want your binary to have zero AI features,
-> disable the `ai` feature flag during compilation:
->
-> ```bash
-> cargo install atuin --locked --no-default-features \
->   --features client,sync,check-update,daemon,pty-proxy
-> ```
+**Built-in MCP tools** (read-only over your local SQLite store):
 
-Supported harnesses are
-[<img src="assets/icons/claude-code.svg" height="16" align="absmiddle" alt=""> Claude Code](https://claude.com/product/claude-code),
-[<img src="assets/icons/codex.svg" height="16" align="absmiddle" alt=""> Codex](https://openai.com/codex/),
-[<picture><source media="(prefers-color-scheme: dark)" srcset="assets/icons/opencode-dark.svg"><img src="assets/icons/opencode.svg" height="16" align="absmiddle" alt=""></picture> Opencode](https://opencode.ai/),
-[<picture><source media="(prefers-color-scheme: dark)" srcset="assets/icons/copilot-dark.svg"><img src="assets/icons/copilot.svg" height="16" align="absmiddle" alt=""></picture> Copilot](https://github.com/features/copilot),
-[<picture><source media="(prefers-color-scheme: dark)" srcset="assets/icons/grok-dark.svg"><img src="assets/icons/grok.svg" height="16" align="absmiddle" alt=""></picture> Grok](https://x.ai/build),
-[<picture><source media="(prefers-color-scheme: dark)" srcset="assets/icons/hermes-dark.svg"><img src="assets/icons/hermes.svg" height="16" align="absmiddle" alt=""></picture> Hermes](https://hermes-agent.nousresearch.com/),
-and many more.
+| Tool | What it does |
+| --- | --- |
+| `atuin_threads_search` | Full-text search across captured prompts, replies, titles, and tool names |
+| `atuin_threads_list` | List recent agent sessions filtered by harness, directory (`cwd`), or time (`since`) |
+| `atuin_threads_read` | Page through or search inside a captured thread transcript (`start`, `limit`, `query`, `roles`) |
+| `atuin_history` | Search shell history by query, scope (`global`, `workspace`, `directory`, `host`), exit status (`only_failed`), or `authors` |
+| `atuin_output` | Read captured terminal output for a past command ID (supports negative tail line ranges) |
+| `atuin_output_search` | Full-text search across captured command output to locate an error message or test failure |
 
-Atuin does so much more and we have [extensive
-documentation](https://docs.atuin.sh/)! If you ever need help, reach out to us
-through our [communities](#community).
+See the [MCP documentation](https://docs.atuin.sh/latest/ai/mcp/).
+
+## Atuin Sync (End-to-End Encrypted) &amp; Self-Hosting
+
+**Atuin Sync** syncs both shell history and agent threads across all your machines (including ephemeral boxes) — or works completely offline. **Everything sent through Atuin Sync is end-to-end encrypted.**
+
+- **Envelope encryption (`PASETO v4` / `PASERK v4`):** Every record is encrypted client-side with a fresh random 32-byte content encryption key (CEK) and nonce (`v4.local`), wrapped with your 32-byte master key via PASERK v4 PIE (`k4.local-wrap.pie`). Record metadata (`id`, `idx`, `version`, `tag`, `host`) is bound as a PASETO implicit assertion to prevent tampering or reordering.
+- **Client-only keys:** Your key stays in a `0600` local file (zeroized in memory on drop) and exports as a 24-word BIP39 mnemonic via `atuin key` when setting up another machine.
+- **Free hosted or MIT self-hosted:** Use free hosted Atuin Sync or [self-host `atuin-server`](https://docs.atuin.sh/latest/self-hosting/server-setup/) backed by **PostgreSQL**, **SQLite**, or **MySQL**:
+
+```bash
+# Point any machine at your self-hosted sync server
+atuin setup --sync https://atuin.example.com
+```
+
+Atuin does so much more — see the [full documentation](https://docs.atuin.sh/), [guides on atuin.sh/resources](https://atuin.sh/resources/), or reach out through our [communities](#community).
 
 ## Related projects
 
