@@ -177,25 +177,29 @@ cmd-config-types = Print the Luau types of atuin.lua and .atuin.lua config files
         Print the Luau types of atuin.lua and .atuin.lua config files, for your editor. The types
         are for files that start with `-- atuin:version=1`.
 
-        Save the output, say as ~/.atuin/atuin.d.luau, and list it in luau-lsp's
-        `luau-lsp.types.definitionFiles` setting. The table a config file assigns to
-        `atuin.config` then checks and completes as you write it.
+        Given a directory, write the types there instead, with those of the modules a config file
+        may require, such as `@atuinsh/git`. Then print the luau-lsp settings that read them, so
+        that a config file checks and completes as you write it.
+arg-config-types-dir = The directory to write the types to, which is created if it's missing
+config-types-written = Wrote the types to { $dir }: { $files }.
+config-types-settings = For luau-lsp, add the definitions to your editor's settings:
+config-types-luaurc = Then add this alias to a .luaurc at or above your config files, such as one in your home directory, so that `require("@atuinsh/git")` resolves:
 cmd-workspace = Set up the .atuin.lua config file of a project
 cmd-workspace-init = Create a .atuin.lua workspace config file in the current directory
     .long =
         Create a .atuin.lua config file in the current directory.
 
-        Pass --org to name organizations that own this workspace without being asked. It won't
+        Pass --org to name the organization that owns this workspace without being asked. It won't
         replace an atuin.lua or .atuin.lua that's already there.
-arg-workspace-init-org = An organization to share the threads with, by slug. Repeat it to name more than one. Without it, you're asked.
-prompt-workspace-org = An organization that owns this project, by slug:
+arg-workspace-init-org = The organization to share the threads with, by slug. Without it, you're asked, and an empty answer shares them with none.
+prompt-workspace-org = The organization that owns this project, by slug, or nothing for none:
 workspace-init-created = Created { $path }
-cmd-workspace-orgs = Show which organizations the threads in a directory are shared with, and the config file that decides it
-arg-workspace-orgs-dir = The directory to look up, the current one by default
-arg-workspace-orgs-style = How the answer is printed
-workspace-orgs-none = No config file shares the threads in { $dir }.
-workspace-orgs-nobody = { $path } keeps the threads in { $dir } to you.
-workspace-orgs-shared = { $path } shares the threads in { $dir } with { $orgs }.
+cmd-workspace-org = Show which organization the threads in a directory are shared with, and the config file that decides it
+arg-workspace-org-dir = The directory to look up, the current one by default
+arg-workspace-org-style = How the answer is printed
+workspace-org-none = No config file shares the threads in { $dir }.
+workspace-org-nobody = { $path } keeps the threads in { $dir } to you.
+workspace-org-shared = { $path } shares the threads in { $dir } with { $org }.
 arg-config-get-key = The configuration key to get
 arg-config-get-resolved = Print the value after defaults and overrides are applied
 arg-config-get-verbose = Print both the config file value and the resolved value

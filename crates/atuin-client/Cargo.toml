@@ -111,6 +111,8 @@ rstest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
+# Collects the warnings atuin shows the user, to check them.
+tracing-subscriber = { workspace = true }
 wiremock = { workspace = true }
 
 [lints]

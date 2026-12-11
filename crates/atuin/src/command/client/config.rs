@@ -19,6 +19,9 @@ use comment::enable_example;
 mod unquoted;
 use unquoted::Unquoted;
 
+#[cfg(feature = "octavo")]
+mod types;
+
 #[derive(Subcommand, Debug)]
 #[command(infer_subcommands = true)]
 pub enum Cmd {
@@ -36,7 +39,7 @@ pub enum Cmd {
 
     #[cfg(feature = "octavo")]
     #[command(about = fl!("cmd-config-types"), long_about = fl!("cmd-config-types", "long"))]
-    Types,
+    Types(types::TypesCmd),
 
     /// What `atuin config enable` and `disable` did before setup did it, kept so that the scripts
     /// still running them say what to run instead.
@@ -86,10 +89,7 @@ impl Cmd {
             Self::Print(print) => print.run(settings).await,
             Self::Check => check(),
             #[cfg(feature = "octavo")]
-            Self::Types => {
-                print!("{}", atuin_client::lua_config::TYPES);
-                Ok(())
-            }
+            Self::Types(types) => types.run(),
             Self::Enable { feature } => {
                 Err(super::setup::moved_here("atuin config enable", feature.flags(true)))
             }

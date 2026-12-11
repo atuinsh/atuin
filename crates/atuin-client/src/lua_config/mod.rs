@@ -3,17 +3,25 @@
 //!
 //! A file starts with the version of the config it's written for, as `-- atuin:version=1`.
 //!
-//! A file sets its config, as `atuin.config = { orgs = { "acme" } }`, which [`Config`] reads and
+//! A file sets its config, as `atuin.config = { org = "acme" }`, which [`Config`] reads and
 //! [`TYPES`] declares for an editor. A key it doesn't know fails the file, as a typo may be what
-//! keeps a project's threads to itself. Its `upload` may hold functions, which serde can't read, so
-//! [`Upload`] reads it apart, and runs them in the file's VM.
+//! keeps a project's threads to itself. Its `upload` may hold functions, and its `org` may be one,
+//! which serde can't read. So they're read apart, and run in the file's VM: by [`Upload`] and by
+//! [`SharedWith`].
+//!
+//! A file may still set the deprecated `orgs`, a list from when a project could belong to several
+//! organizations. Atuin reads it as `org` set to the first of them, or to `false` for an empty
+//! list, and warns the user.
 //!
 //! A project's file comes with whatever repository the user cloned, and runs with no prompt, so
-//! each file runs in a Luau VM of its own that can build a table and nothing else: no files, no
-//! clock, no `require`, a few megabytes and half a second.
+//! each file runs in a Luau VM of its own that can build a table and little else: no files, no
+//! clock, a few megabytes and half a second. Its `require` returns atuin's own modules and reads no
+//! file. The one module, `@atuinsh/git`, tells the file what git checkout a directory is in.
 
+mod git;
 mod header;
 mod orgs;
+mod sharing;
 mod upload;
 mod vm;
 
@@ -21,12 +29,17 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use atuin_common::userio;
 use serde::Deserialize;
 use thiserror::Error;
 
+use self::git::Git;
 use self::header::Header;
 pub use self::header::HeaderError;
-pub use self::orgs::{OrgSlug, OrgSlugError, Orgs, TooManyOrgs};
+use self::orgs::Orgs;
+pub use self::orgs::{Org, OrgSlug, OrgSlugError};
+use self::sharing::OrgFunction;
+pub use self::sharing::SharedWith;
 pub use self::upload::{RuleName, Subject, Thread, Upload};
 use self::vm::Vm;
 
@@ -36,36 +49,101 @@ const FILE_NAMES: [&str; 2] = ["atuin.lua", ".atuin.lua"];
 /// The longest file read: a config is a few tables, and the file is read whole before it runs.
 const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
 
+/// The longest path a file may hand atuin to look up. Looking a path up walks its ancestors and
+/// copies each one, which a Lua time limit can't stop, so this bounds the walk. It's Linux's
+/// `PATH_MAX`, past which the OS resolves no path, so no real directory is longer.
+const MAX_PATH_BYTES: usize = 4096;
+
 /// The Luau types of a config file, for an editor's language server: `atuin config types` prints
 /// them.
 pub const TYPES: &str = include_str!("atuin.d.luau");
 
+/// The alias a config file requires atuin's modules by: the `atuinsh` of `@atuinsh/git`.
+pub const MODULE_ALIAS: &str = "atuinsh";
+
+/// The Luau types of each module a config file may require, for an editor's language server.
+/// `atuin config types DIR` writes them to `DIR`, which a `.luaurc` then names as [`MODULE_ALIAS`].
+pub const MODULE_TYPES: [ModuleTypes; 1] = [Git::TYPES];
+
+/// The Luau types of a module a config file may require.
+#[derive(Debug, Clone, Copy)]
+pub struct ModuleTypes {
+    /// The module's name under [`MODULE_ALIAS`], as `git`.
+    pub name: &'static str,
+    /// A Luau module that declares the module's types.
+    pub source: &'static str,
+}
+
+impl ModuleTypes {
+    /// The file an editor reads the types from, in the directory [`MODULE_ALIAS`] names: `git.luau`.
+    #[must_use]
+    pub fn file_name(&self) -> String {
+        format!("{}.luau", self.name)
+    }
+}
+
 /// The configuration a user can set.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// The organizations that own the project, with whose members the threads started at or under
-    /// the file's directory are shared.
+    /// The organization that owns the project, with whose members the threads started at or under
+    /// the file's directory are shared, if the file says. A file that doesn't leaves it to the
+    /// next.
     ///
-    /// If a user is not a member of an org, atuin will skip uploading anything.
-    pub orgs: Option<Orgs>,
+    /// If a user is not a member of the org, atuin will skip uploading anything. A file whose `org`
+    /// is a function has none here, or the first of its deprecated `orgs`, as
+    /// [`SharedWith::lookup`] runs the function.
+    pub org: Option<Org>,
 }
 
 impl Config {
     /// The source of a config file that sets this config.
     fn to_source(&self) -> String {
-        let Self { orgs } = self;
-        let orgs = orgs.as_ref().map_or_else(String::new, |orgs| {
-            // A slug holds only letters, digits, `-` and `_`, so it needs no escaping in a string.
-            let slugs: Vec<String> = orgs.iter().map(|org| format!("\"{org}\"")).collect();
-            let list = if slugs.is_empty() {
-                "{}".to_owned()
-            } else {
-                format!("{{ {} }}", slugs.join(", "))
-            };
-            format!("  -- Organizations that own this project.\n  orgs = {list},\n")
-        });
-        format!("-- atuin:version=1\n\natuin.config = {{\n{orgs}}}\n")
+        let Self { org } = self;
+        let org = match org {
+            None => String::new(),
+            Some(org) => format!(
+                "  -- The organization that owns this project, or false for none.\n  {},\n",
+                org.assignment()
+            ),
+        };
+        format!("-- atuin:version=1\n\natuin.config = {{\n{org}}}\n")
+    }
+}
+
+/// The keys of `atuin.config` as a file sets them, the deprecated `orgs` among them.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Keys {
+    org: Option<Org>,
+    /// Deprecated for `org`, as a project belongs to one organization.
+    orgs: Option<Orgs>,
+}
+
+impl Keys {
+    /// The config of the file at `path`: its `org`, or the first of its `orgs`. Warns the user of
+    /// a file that sets `orgs`, and logs it.
+    fn into_config(self, path: &Path) -> Config {
+        let Self { org, orgs } = self;
+        let from_orgs = orgs.map(Orgs::into_org);
+        if let Some(read_as) = &from_orgs {
+            let (path, org) = (path.display().to_string(), read_as.assignment());
+            userio::log::warn!(
+                "lua-config-orgs-deprecated",
+                path = path.clone(),
+                org = org.clone()
+            );
+            // A daemon a client spawned shows the user nothing, so its log keeps this. Info is a log
+            // file's default level, and below the warnings a command prints, so the command that
+            // just warned the user doesn't print it twice.
+            tracing::info!(
+                path,
+                org,
+                "a config file sets the deprecated `orgs`; it reads as `org`"
+            );
+        }
+        Config {
+            org: org.or(from_orgs),
+        }
     }
 }
 
@@ -108,29 +186,13 @@ impl ConfigFile {
     /// **Blocks** on the disk, for as long as a network mount under `dir` hangs, and runs the file,
     /// so call it off the async runtime.
     pub fn in_dir(dir: &Path) -> Result<Option<Self>, LoadError> {
-        Ok(run(dir)?.map(|(file, _)| file))
+        Ok(Evaluated::in_dir(dir)?.map(|evaluated| evaluated.file))
     }
 
     /// The config files of the projects at and above `dir`, the nearest first, each run as it's
     /// reached. Blocks as [`ConfigFile::in_dir`] does.
     pub fn projects(dir: &Path) -> impl Iterator<Item = Result<Self, LoadError>> {
         dir.ancestors().filter_map(|ancestor| Self::in_dir(ancestor).transpose())
-    }
-
-    /// Find the nearest config file that sets `orgs` for `dir`.
-    ///
-    /// Searches `dir`, its ancestors, and then `atuin_home`, returning [`None`] if none sets
-    /// `orgs`. Fails if any config encountered cannot be loaded. **Blocks** on disk I/O like
-    /// [`ConfigFile::in_dir`].
-    pub fn sharing(dir: &Path, atuin_home: Option<&Path>) -> Result<Option<Self>, LoadError> {
-        let users = atuin_home.into_iter().filter_map(|home| Self::in_dir(home).transpose());
-        for file in Self::projects(dir).chain(users) {
-            let file = file?;
-            if file.config.orgs.is_some() {
-                return Ok(Some(file));
-            }
-        }
-        Ok(None)
     }
 
     #[must_use]
@@ -149,12 +211,30 @@ impl ConfigFile {
     }
 }
 
-/// Runs the config file in `dir`, if it has one.
-fn run(dir: &Path) -> Result<Option<(ConfigFile, Upload)>, LoadError> {
-    let Some(source) = Source::in_dir(dir)? else {
-        return Ok(None);
-    };
-    Vm::load(source.into_script()?)?.eval().map(Some)
+/// A config file once it has run: the config it sets, and its functions with the VM they run in.
+///
+/// It holds the VM, which can't leave the thread it was made on.
+#[derive(Debug)]
+struct Evaluated {
+    file: ConfigFile,
+    upload: Upload,
+    org: Option<OrgFunction>,
+}
+
+impl Evaluated {
+    /// Runs the config file in `dir`, if it has one.
+    fn in_dir(dir: &Path) -> Result<Option<Self>, LoadError> {
+        let Some(source) = Source::in_dir(dir)? else {
+            return Ok(None);
+        };
+        Vm::load(source.into_script()?)?.eval().map(Some)
+    }
+
+    /// Runs the config files of the projects at and above `dir`, the nearest first, each as it's
+    /// reached.
+    fn projects(dir: &Path) -> impl Iterator<Item = Result<Self, LoadError>> {
+        dir.ancestors().filter_map(|ancestor| Self::in_dir(ancestor).transpose())
+    }
 }
 
 #[derive(Debug, Error)]
@@ -198,6 +278,12 @@ pub enum LoadError {
         #[source]
         source: mlua::Error,
     },
+    #[error("`org` of {} failed", path.display())]
+    Org {
+        path: PathBuf,
+        #[source]
+        source: mlua::Error,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -227,7 +313,8 @@ impl LoadError {
             | Self::Header { path, .. }
             | Self::Run { path, .. }
             | Self::Invalid { path, .. }
-            | Self::Rule { path, .. } => path,
+            | Self::Rule { path, .. }
+            | Self::Org { path, .. } => path,
         }
     }
 }
@@ -299,10 +386,15 @@ struct Script {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
 
+    use atuin_common::userio::log::{Held, SinkStack, UserFilterExt as _, UserLayer};
+    use parking_lot::Mutex;
     use proptest::prelude::*;
     use rstest::{fixture, rstest};
     use tempfile::TempDir;
+    use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
     use super::*;
 
@@ -310,7 +402,7 @@ mod tests {
     const V1: &str = "-- atuin:version=1\n";
 
     const ACME: &str = r#"-- atuin:version=1
-atuin.config = { orgs = { "acme" } }"#;
+atuin.config = { org = "acme" }"#;
 
     #[fixture]
     fn root() -> TempDir {
@@ -324,58 +416,75 @@ atuin.config = { orgs = { "acme" } }"#;
         path
     }
 
-    fn orgs(body: &str) -> Result<Option<Vec<String>>, LoadError> {
+    fn org(body: &str) -> Result<Option<Org>, LoadError> {
         let root = root();
         write(root.path(), "atuin.lua", &format!("{V1}{body}"));
         let file = ConfigFile::in_dir(root.path())?.expect("a config file");
-        let orgs = file.into_config().orgs;
-        Ok(orgs.map(|orgs| orgs.iter().map(ToString::to_string).collect()))
+        Ok(file.into_config().org)
+    }
+
+    fn named(slug: &str) -> Org {
+        Org::Slug(slug.parse().expect("a slug"))
     }
 
     #[rstest]
-    #[case::assigned(r#"atuin.config = { orgs = { "acme" } }"#, Some(&["acme"][..]))]
+    #[case::assigned(r#"atuin.config = { org = "acme" }"#, Some(named("acme")))]
     #[case::assigned_field_by_field(
-        r#"atuin.config = {} atuin.config.orgs = { "acme" }"#,
-        Some(&["acme"][..])
+        r#"atuin.config = {} atuin.config.org = "acme""#,
+        Some(named("acme"))
     )]
     #[case::computed(
-        r#"local orgs = {} for _, org in ipairs({ "acme", "globex" }) do table.insert(orgs, org) end atuin.config = { orgs = orgs }"#,
-        Some(&["acme", "globex"][..])
+        r#"atuin.config = { org = table.concat({ "ac", "me" }) }"#,
+        Some(named("acme"))
     )]
-    #[case::an_empty_list_is_set_to_none(r"atuin.config = { orgs = {} }", Some(&[][..]))]
+    #[case::none(r"atuin.config = { org = false }", Some(Org::Nobody))]
     #[case::unset(r"atuin.config = {}", None)]
     #[case::beside_upload(
-        r#"atuin.config = { orgs = { "acme" }, upload = { threads = function() return true end } }"#,
-        Some(&["acme"][..])
+        r#"atuin.config = { org = "acme", upload = { threads = function() return true end } }"#,
+        Some(named("acme"))
     )]
-    fn a_file_sets_its_config(#[case] source: &str, #[case] expected: Option<&[&str]>) {
-        let orgs = orgs(source).expect("a config");
-
-        let orgs: Option<Vec<&str>> =
-            orgs.as_ref().map(|orgs| orgs.iter().map(String::as_str).collect());
-        assert_eq!(orgs.as_deref(), expected);
+    #[case::deprecated_orgs(r#"atuin.config = { orgs = { "acme" } }"#, Some(named("acme")))]
+    #[case::deprecated_orgs_are_their_first(
+        r#"atuin.config = { orgs = { "acme", "globex" } }"#,
+        Some(named("acme"))
+    )]
+    #[case::deprecated_orgs_without_one_are_none(
+        r"atuin.config = { orgs = {} }",
+        Some(Org::Nobody)
+    )]
+    #[case::org_decides_over_deprecated_orgs(
+        r#"atuin.config = { org = "globex", orgs = { "acme" } }"#,
+        Some(named("globex"))
+    )]
+    fn a_file_sets_its_config(#[case] source: &str, #[case] expected: Option<Org>) {
+        assert_eq!(org(source).expect("a config"), expected);
     }
 
     /// A typo could be what keeps a project's threads to itself, so it fails the file rather than
     /// leaving the setting to a file further up.
     #[rstest]
-    #[case::unknown_key(r#"atuin.config = { org = { "acme" } }"#)]
+    #[case::unknown_key(r#"atuin.config = { organization = "acme" }"#)]
     #[case::switches_config_toml_had(r"atuin.config = { enabled = true, upload_output = true }")]
-    #[case::nested_under_sharing(r#"atuin.config = { sharing = { orgs = { "acme" } } }"#)]
-    #[case::wrong_type(r#"atuin.config = { orgs = "acme" }"#)]
+    #[case::nested_under_sharing(r#"atuin.config = { sharing = { org = "acme" } }"#)]
+    #[case::a_list(r#"atuin.config = { org = { "acme" } }"#)]
+    #[case::true_names_no_org(r"atuin.config = { org = true }")]
     #[case::not_a_table(r"atuin.config = 5")]
     #[case::sets_nothing(r"local x = 1")]
     #[case::misspells_config(r"atuin.confg = {}")] // codespell:ignore confg
-    #[case::returns_its_config(r#"return { orgs = { "acme" } }"#)]
-    #[case::not_a_slug(r#"atuin.config = { orgs = { "ac me" } }"#)]
-    #[case::an_empty_slug(r#"atuin.config = { orgs = { "" } }"#)]
+    #[case::returns_its_config(r#"return { org = "acme" }"#)]
+    #[case::not_a_slug(r#"atuin.config = { org = "ac me" }"#)]
+    #[case::an_empty_slug(r#"atuin.config = { org = "" }"#)]
+    #[case::deprecated_orgs_of_one_slug(r#"atuin.config = { orgs = "acme" }"#)]
+    #[case::deprecated_orgs_not_a_slug(r#"atuin.config = { orgs = { "ac me" } }"#)]
+    #[case::deprecated_orgs_as_a_function(r"atuin.config = { orgs = function() return nil end }")]
     fn a_file_that_says_something_else_is_invalid(#[case] source: &str) {
-        assert!(matches!(orgs(source), Err(LoadError::Invalid { .. })), "{source}");
+        assert!(matches!(org(source), Err(LoadError::Invalid { .. })), "{source}");
     }
 
     /// Lua shares one string between the entries that hold it, but Rust copies it into each, so
     /// atuin must stop before it copies far more than the VM's memory limit lets a file hold.
     #[rstest]
+    #[case::a_long_org(r#"atuin.config = { org = string.rep("x", 1024 * 1024) }"#)]
     #[case::a_long_string_repeated(
         r#"local s = string.rep("x", 1024 * 1024) local orgs = {} for i = 1, 64 do orgs[i] = s end atuin.config = { orgs = orgs }"#
     )]
@@ -383,7 +492,67 @@ atuin.config = { orgs = { "acme" } }"#;
         r#"local orgs = {} for i = 1, 100000 do orgs[i] = "acme" end atuin.config = { orgs = orgs }"#
     )]
     fn a_file_cant_make_atuin_copy_more_than_the_vm_holds(#[case] source: &str) {
-        assert!(matches!(orgs(source), Err(LoadError::Invalid { .. })), "{source}");
+        assert!(matches!(org(source), Err(LoadError::Invalid { .. })), "{source}");
+    }
+
+    /// The user is told what to write instead of the deprecated `orgs`, as atuin reads it.
+    #[rstest]
+    #[case::org(r#"atuin.config = { org = "acme" }"#, &[])]
+    #[case::deprecated_orgs(
+        r#"atuin.config = { orgs = { "acme", "globex" } }"#,
+        &[r#"PATH sets `orgs`, which is deprecated, as a project belongs to one organization. Atuin reads it as `org = "acme"`, so write that instead."#]
+    )]
+    #[case::deprecated_orgs_without_one(
+        r"atuin.config = { orgs = {} }",
+        &["PATH sets `orgs`, which is deprecated, as a project belongs to one organization. Atuin reads it as `org = false`, so write that instead."]
+    )]
+    fn a_file_that_sets_orgs_warns_the_user(
+        root: TempDir,
+        #[case] source: &str,
+        #[case] expected: &[&str],
+    ) {
+        let path = write(root.path(), "atuin.lua", &format!("{V1}{source}"));
+        // A stack of the test's own, as tests on other threads may push to the process's.
+        let stack: &'static SinkStack = Box::leak(Box::new(SinkStack::new()));
+        let held = Held::default();
+        let _sink = stack.push(held.clone());
+        let subscriber = tracing_subscriber::registry().with(UserLayer::new(stack));
+
+        tracing::subscriber::with_default(subscriber, || ConfigFile::in_dir(root.path()))
+            .expect("a config file");
+
+        let warnings: Vec<String> = held.take().into_iter().map(|message| message.text).collect();
+        let path = path.display().to_string();
+        let expected: Vec<String> =
+            expected.iter().map(|text| text.replace("PATH", &path)).collect();
+        assert_eq!(warnings, expected);
+    }
+
+    /// A daemon that a client spawned shows the user nothing, so its log must say what it read. It
+    /// logs at info, which a command doesn't print, as the command already warned the user.
+    #[rstest]
+    #[case::org(r#"atuin.config = { org = "acme" }"#, 0)]
+    #[case::deprecated_orgs(r#"atuin.config = { orgs = { "acme" } }"#, 1)]
+    fn a_file_that_sets_orgs_is_logged(root: TempDir, #[case] source: &str, #[case] count: usize) {
+        write(root.path(), "atuin.lua", &format!("{V1}{source}"));
+        let logged = Logged::default();
+        let filter = EnvFilter::new("info").without_user_messages();
+        let subscriber = tracing_subscriber::registry().with(logged.clone().with_filter(filter));
+
+        tracing::subscriber::with_default(subscriber, || ConfigFile::in_dir(root.path()))
+            .expect("a config file");
+
+        assert_eq!(*logged.0.lock(), vec![tracing::Level::INFO; count]);
+    }
+
+    /// The events a log records, by level.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<tracing::Level>>>);
+
+    impl<S: tracing::Subscriber> Layer<S> for Logged {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            self.0.lock().push(*event.metadata().level());
+        }
     }
 
     /// The header decides what a file runs against, so a file whose header doesn't name a version
@@ -472,11 +641,8 @@ atuin.config = { orgs = { "acme" } }"#;
     }
 
     fn config() -> impl Strategy<Value = Config> {
-        proptest::option::of(proptest::collection::vec(slug(), 0..=Orgs::MAX)).prop_map(|orgs| {
-            Config {
-                orgs: orgs.map(|orgs| Orgs::try_from(orgs).expect("orgs within the limit")),
-            }
-        })
+        let org = prop_oneof![slug().prop_map(Org::Slug), Just(Org::Nobody)];
+        proptest::option::of(org).prop_map(|org| Config { org })
     }
 
     proptest! {
@@ -494,24 +660,27 @@ atuin.config = { orgs = { "acme" } }"#;
     }
 
     #[rstest]
-    fn a_created_file_reads_as_one_written_by_hand(root: TempDir) {
-        let orgs = ["acme", "globex"].map(|slug| slug.parse().expect("a slug"));
-        let config = Config {
-            orgs: Some(Orgs::try_from(orgs.to_vec()).expect("orgs")),
-        };
-
-        let file = ConfigFile::create(root.path(), config).expect("a created file");
+    #[case::an_org(Some(named("acme")), r#"org = "acme""#)]
+    #[case::none(Some(Org::Nobody), "org = false")]
+    fn a_created_file_reads_as_one_written_by_hand(
+        root: TempDir,
+        #[case] org: Option<Org>,
+        #[case] assignment: &str,
+    ) {
+        let file = ConfigFile::create(root.path(), Config { org }).expect("a created file");
 
         assert_eq!(file.path(), root.path().join(".atuin.lua"));
         assert_eq!(
             fs::read_to_string(file.path()).expect("the file"),
-            r#"-- atuin:version=1
+            format!(
+                "-- atuin:version=1
 
-atuin.config = {
-  -- Organizations that own this project.
-  orgs = { "acme", "globex" },
-}
-"#
+atuin.config = {{
+  -- The organization that owns this project, or false for none.
+  {assignment},
+}}
+"
+            )
         );
     }
 

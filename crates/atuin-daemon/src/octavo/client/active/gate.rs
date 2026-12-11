@@ -183,8 +183,8 @@ impl<'a> Rows<'a> {
             if queued.knows_dir(dir).await? {
                 continue;
             }
-            match configs.orgs_of_dir(dir.clone()).await {
-                Ok(orgs) => queued.record_dir(dir, &orgs).await?,
+            match configs.org_of_dir(dir.clone()).await {
+                Ok(org) => queued.record_dir(dir, org.as_slice()).await?,
                 Err(LookupError::Config(err)) => {
                     tracing::warn!(
                         ?err,
@@ -289,8 +289,8 @@ impl<'a> Opening<'a> {
         for thread in &self.threads {
             let queued = self.queue.thread(self.login.user_id(), thread);
             for dir in queued.dirs().await? {
-                match configs.orgs_of_dir(dir.clone()).await {
-                    Ok(orgs) => queued.refresh_dir(&dir, &orgs).await?,
+                match configs.org_of_dir(dir.clone()).await {
+                    Ok(org) => queued.refresh_dir(&dir, org.as_slice()).await?,
                     Err(err) => {
                         tracing::warn!(
                             ?err,
@@ -382,9 +382,9 @@ mod tests {
             .build()
     }
 
-    fn write(dir: &Path, orgs: &str) {
+    fn write(dir: &Path, org: &str) {
         fs::create_dir_all(dir).expect("mkdir");
-        let source = format!("-- atuin:version=1\natuin.config = {{ orgs = {orgs} }}");
+        let source = format!("-- atuin:version=1\natuin.config = {{ org = {org} }}");
         fs::write(dir.join("atuin.lua"), source).expect("write");
     }
 
@@ -396,8 +396,8 @@ mod tests {
         let root = tempfile::tempdir().expect("a temp dir");
         let queue = UploadQueue::open(root.path().join("octavo.db")).await.expect("a queue");
         let (work, private) = (root.path().join("work"), root.path().join("private"));
-        write(&work, r#"{ "acme" }"#);
-        write(&private, "{}");
+        write(&work, r#""acme""#);
+        write(&private, "false");
         let configs = Configs::new(None);
         let user = UserId::new("alice");
         let acme: Vec<OrgSlug> = vec!["acme".parse().expect("a slug")];
