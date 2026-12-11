@@ -856,7 +856,8 @@ pub struct Age {
     pub age: u8,
     pub same_age_as: String,
     pub range: AgeRange,
-    pub habits: Habits,
+    /// Up to 2 lists, in the order that the age scene shows them.
+    pub habits: Vec<Habits>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,5 +1,6 @@
-#[cfg(all(unix, any(feature = "os", test)))]
 use std::ffi::OsStr;
+#[cfg(all(feature = "os", unix))]
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 
@@ -99,36 +100,10 @@ impl Shell {
         }
 
         #[cfg(unix)]
-        {
-            Self::login_shell_name().map(|name| Self::from_string(&name))
-        }
+        return login_shell();
 
-        #[cfg(not(unix))]
+        #[allow(unreachable_code, reason = "unused only on unix")]
         Ok(Self::Unknown)
-    }
-
-    /// The file name of the user's login shell in the password database, such as `dash`.
-    ///
-    /// The name can belong to a shell that Atuin does not know. [`Self::default_shell`] reports
-    /// such a shell as [`Shell::Unknown`].
-    #[cfg(all(feature = "os", unix))]
-    pub fn login_shell_name() -> Result<String, ShellLookupError> {
-        if cfg!(target_os = "macos") {
-            let user = crate::env::var_os("USER").ok_or(ShellLookupError::MissingEnv("USER"))?;
-            let path = PathBuf::from("/Local/Default/Users").joined(user);
-            shell_name_from_command(
-                "dscl".as_ref(),
-                &["localhost".as_ref(), "-read".as_ref(), path.as_ref(), "shell".as_ref()],
-                parse_dscl,
-            )
-        } else {
-            let uid = crate::os::unix::uid().to_string();
-            shell_name_from_command(
-                "getent".as_ref(),
-                &["passwd".as_ref(), uid.as_ref()],
-                parse_getent,
-            )
-        }
     }
 
     #[must_use]
@@ -161,6 +136,14 @@ impl Shell {
     }
 }
 
+/// Same as [`Shell::from_string`], with the additional property that non-UTF-8 strings are mapped
+/// to [`Shell::Unknown`].
+impl From<&OsStr> for Shell {
+    fn from(name: &OsStr) -> Self {
+        name.to_str().map_or(Self::Unknown, Self::from_string)
+    }
+}
+
 #[must_use]
 pub fn shell_name(parent: Option<&Process>) -> String {
     let sys = System::new_all();
@@ -182,18 +165,50 @@ pub fn shell_name(parent: Option<&Process>) -> String {
     shell.to_string()
 }
 
-/// Runs `command` with `args` and returns the file name of the shell at the path that `parse`
-/// extracts from the command's output.
+/// The filename of the user's login shell.
+#[cfg(all(feature = "os", unix))]
+pub fn login_shell_name() -> Result<OsString, ShellLookupError> {
+    login_shell()
+}
+
+/// Get the user's login shell.
+///
+/// `S` is any type that can be converted from the shell's filename. `S = OsString` will return
+/// the filename itself.
+#[cfg(all(feature = "os", unix))]
+fn login_shell<S>() -> Result<S, ShellLookupError>
+where
+    S: for<'a> From<&'a OsStr>,
+{
+    if cfg!(target_os = "macos") {
+        let user = crate::env::var_os("USER").ok_or(ShellLookupError::MissingEnv("USER"))?;
+        let path = PathBuf::from("/Local/Default/Users").joined(user);
+        shell_from_command(
+            "dscl".as_ref(),
+            &["localhost".as_ref(), "-read".as_ref(), path.as_ref(), "shell".as_ref()],
+            parse_dscl,
+        )
+    } else {
+        let uid = crate::os::unix::uid().to_string();
+        shell_from_command("getent".as_ref(), &["passwd".as_ref(), uid.as_ref()], parse_getent)
+    }
+}
+
+/// Get the shell at the path in a command's output, read as `S` from the shell's file name.
 ///
 /// `parse` is fed the full output of the command and should return just the portion that
 /// represents the path to the shell.
+///
+/// `S` is any type that can be converted from the shell's filename. `S = OsString` will return the
+/// filename itself.
 #[cfg(all(unix, any(feature = "os", test)))]
-fn shell_name_from_command<F>(
+fn shell_from_command<S, F>(
     command: &OsStr,
     args: &[&OsStr],
     parse: F,
-) -> Result<String, ShellLookupError>
+) -> Result<S, ShellLookupError>
 where
+    S: for<'a> From<&'a OsStr>,
     F: FnOnce(&[u8]) -> Option<&[u8]>,
 {
     use std::os::unix::ffi::OsStrExt;
@@ -227,7 +242,7 @@ where
         command: command_string(),
     })?;
 
-    Ok(shell.to_string_lossy().into_owned())
+    Ok(S::from(shell))
 }
 
 /// Extract the shell from the output of `dscl localhost -read <user> shell`.
@@ -263,7 +278,7 @@ mod tests {
     use proptest::prelude::*;
     use rstest::rstest;
 
-    use super::{Shell, ShellLookupError, parse_dscl, parse_getent, shell_name_from_command};
+    use super::{Shell, ShellLookupError, parse_dscl, parse_getent, shell_from_command};
 
     #[rstest]
     #[case::simple(b"you:x:1000:1000:You Nix:/home/you:/bin/zsh\n", Some(&b"/bin/zsh"[..]))]
@@ -302,11 +317,10 @@ mod tests {
         }
     }
 
-    /// Run `printf '%s' <output>` through [`shell_name_from_command`] with the getent parser.
+    /// Run `printf '%s' <output>` through [`shell_from_command`] with the getent parser.
     fn from_printf(output: &[u8]) -> Result<Shell, ShellLookupError> {
         let output = OsStr::from_bytes(output);
-        shell_name_from_command("printf".as_ref(), &["%s".as_ref(), output], parse_getent)
-            .map(|name| Shell::from_string(&name))
+        shell_from_command("printf".as_ref(), &["%s".as_ref(), output], parse_getent)
     }
 
     #[rstest]
@@ -332,13 +346,13 @@ mod tests {
 
     #[rstest]
     fn command_failed() {
-        let err = shell_name_from_command("false".as_ref(), &[], parse_getent).unwrap_err();
+        let err = shell_from_command::<Shell, _>("false".as_ref(), &[], parse_getent).unwrap_err();
         assert!(matches!(err, ShellLookupError::CommandFailed { .. }), "{err:?}");
     }
 
     #[rstest]
     fn command_missing() {
-        let err = shell_name_from_command(
+        let err = shell_from_command::<Shell, _>(
             "atuin-definitely-not-a-real-command".as_ref(),
             &["arg".as_ref()],
             parse_getent,

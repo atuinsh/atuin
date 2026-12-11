@@ -22,18 +22,18 @@ pub fn of_path(path: &Path) -> io::Result<Disk> {
         #[cfg(target_os = "macos")]
         let block_size = u64::from(stat.f_bsize);
 
-        Ok(Disk::new(
-            ByteSize::b(block_size.saturating_mul(stat.f_blocks)),
-            ByteSize::b(block_size.saturating_mul(stat.f_bavail)),
-        ))
+        Ok(Disk {
+            total: ByteSize::b(block_size.saturating_mul(stat.f_blocks)),
+            available: ByteSize::b(block_size.saturating_mul(stat.f_bavail)),
+        })
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let stat = fs::statvfs(path)?;
-        Ok(Disk::new(
-            ByteSize::b(stat.f_frsize.saturating_mul(stat.f_blocks)),
-            ByteSize::b(stat.f_frsize.saturating_mul(stat.f_bavail)),
-        ))
+        Ok(Disk {
+            total: ByteSize::b(stat.f_frsize.saturating_mul(stat.f_blocks)),
+            available: ByteSize::b(stat.f_frsize.saturating_mul(stat.f_bavail)),
+        })
     }
 }

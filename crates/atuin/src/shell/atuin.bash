@@ -5,7 +5,9 @@ if [[ -z "${ATUIN_SESSION:-}" || "${ATUIN_SHLVL:-}" != "$SHLVL" ]]; then
     export ATUIN_SESSION
     export ATUIN_SHLVL=$SHLVL
 fi
-ATUIN_STTY=$(stty -g)
+# Silenced: an interactive bash can run without a terminal on stdin (e.g. `bash -i -c ...`
+# from a script), where stty fails with "Inappropriate ioctl for device".
+ATUIN_STTY=$(stty -g 2>/dev/null)
 ATUIN_HISTORY_ID=""
 
 if [[ -z ${__atuin_pty_proxy_owns_tty-} ]] && [[ -n ${ATUIN_PTY_PROXY_ACTIVE-} ]]; then

@@ -22,5 +22,8 @@ pub fn of_path(path: &Path) -> io::Result<Disk> {
         GetDiskFreeSpaceExW(directory.as_ptr(), &mut available, &mut total, std::ptr::null_mut())
     })?;
 
-    Ok(Disk::new(ByteSize::b(total), ByteSize::b(available)))
+    Ok(Disk {
+        total: ByteSize::b(total),
+        available: ByteSize::b(available),
+    })
 }

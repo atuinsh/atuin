@@ -93,7 +93,7 @@ fn resolve_hook_author_with(
     Some(harness_name)
 }
 
-#[instrument(level = "trace", skip_all, err)]
+#[instrument(level = "trace", skip_all, err(level = "debug"))]
 async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
     let harness = AnyHarness::from_name(agent_name)?;
 
@@ -143,13 +143,18 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
                     codex::session::command_exit_code(&transcript, &tool_use_id)
                 })
                 .unwrap_or(0);
-            if let Some(history_id) = take_history_id(&tool_use_id) {
-                let _ = history::end_history_entry(settings, history_id, exit, duration).await;
+            if let Some(history_id) = take_history_id(&tool_use_id)
+                && let Err(e) =
+                    history::end_history_entry(settings, history_id, exit, duration).await
+            {
+                tracing::error!(error = %e);
             }
         }
         Some(HookEvent::Cancel { tool_use_id }) => {
-            if let Some(history_id) = take_history_id(&tool_use_id) {
-                let _ = history::cancel_history_entry(settings, history_id).await;
+            if let Some(history_id) = take_history_id(&tool_use_id)
+                && let Err(e) = history::cancel_history_entry(settings, history_id).await
+            {
+                tracing::error!(error = %e);
             }
         }
         Some(HookEvent::SessionStart { session_id, cwd }) => {

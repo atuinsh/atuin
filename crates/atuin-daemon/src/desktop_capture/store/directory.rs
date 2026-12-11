@@ -117,7 +117,7 @@ impl StoreDir {
 
     /// The bytes that the disk of the store directory has free for this process.
     pub fn available_space(&self) -> io::Result<ByteSize> {
-        Ok(Disk::of_path(&self.dir)?.available_space())
+        Ok(Disk::of_path(&self.dir)?.available)
     }
 
     /// The directory of `generation`, with `suffix` after the directory's name.

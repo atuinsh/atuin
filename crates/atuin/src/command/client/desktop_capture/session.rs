@@ -8,6 +8,7 @@ mod marked;
 mod syntax;
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,8 +18,6 @@ use atuin_common::dirs::{HomeError, try_home_dir};
 use atuin_common::fs::{ReplaceError, follow_links, same_file};
 use atuin_common::path::{AbsPathBuf, NotAbsoluteError, PathBufExt as _};
 use atuin_common::quote::sh;
-#[cfg(all(unix, not(target_os = "macos")))]
-use atuin_common::shell::Shell;
 use atuin_desktop_capture::{Desktop, Platform as _};
 use thiserror::Error;
 
@@ -355,8 +354,8 @@ impl LoginFiles {
                 // in time, so removal looks there as well as in the `ZDOTDIR`.
                 ShellKind::Zsh => {
                     let home_zprofile = places.home.join(".zprofile");
-                    let asks_zsh =
-                        sets_zdotdir(&places.home) || login_shell_name().as_deref() == Some("zsh");
+                    let asks_zsh = sets_zdotdir(&places.home)
+                        || login_shell_name().as_deref() == Some(OsStr::new("zsh"));
                     if asks_zsh
                         && let Some(dir) = zdotdir(&places.home).await
                         && dir != places.home
@@ -730,9 +729,9 @@ impl ShellKind {
 
 /// The file name of the user's login shell, from the user's entry in the password database,
 /// because `$SHELL` describes only the current session.
-fn login_shell_name() -> Option<String> {
+fn login_shell_name() -> Option<OsString> {
     #[cfg(all(unix, not(target_os = "macos")))]
-    return Shell::login_shell_name().ok();
+    return atuin_common::shell::login_shell_name().ok();
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     None
 }
@@ -755,7 +754,7 @@ enum LoginShellFile {
 
 impl LoginShellFile {
     async fn find(places: &Places) -> Self {
-        match login_shell_name().as_deref().and_then(ShellKind::named) {
+        match login_shell_name().as_deref().and_then(OsStr::to_str).and_then(ShellKind::named) {
             Some(ShellKind::Posix) => Self::Profile,
             // Bash reads the first of these that exists, and `~/.profile` when neither does.
             Some(ShellKind::Bash) => BASH_FILES

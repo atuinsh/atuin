@@ -7,10 +7,14 @@ use crate::os::unix;
 use crate::os::windows;
 use crate::units::ByteSize;
 
+/// Total and available space in a disk.
 #[derive(Debug, Clone, Copy)]
 pub struct Disk {
-    total: ByteSize,
-    available: ByteSize,
+    /// The total size of the disk.
+    pub total: ByteSize,
+    /// The amount of free space that the current user can use (e.g., excluding reserved ext4 root
+    /// blocks).
+    pub available: ByteSize,
 }
 
 impl Disk {
@@ -25,21 +29,5 @@ impl Disk {
         {
             windows::disk::of_path(path)
         }
-    }
-
-    pub(crate) const fn new(total: ByteSize, available: ByteSize) -> Self {
-        Self { total, available }
-    }
-
-    #[must_use]
-    /// How much total space does the disk behind `path` have.
-    pub fn total_space(&self) -> ByteSize {
-        self.total
-    }
-
-    /// How much space the disk behind `path` has free for the current user.
-    #[must_use]
-    pub fn available_space(&self) -> ByteSize {
-        self.available
     }
 }

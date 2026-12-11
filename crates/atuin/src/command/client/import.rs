@@ -64,7 +64,7 @@ const BATCH_SIZE: usize = 100;
 
 impl Cmd {
     #[allow(clippy::cognitive_complexity)]
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(&self, db: &Sqlite) -> Result<()> {
         userio::log::info!("import-banner");
         userio::log::info!("import-start");
