@@ -18,7 +18,8 @@ use crate::command::client::wrapped::verdict::age::{
 /// age, or `None` if the user's tools don't give an age.
 ///
 /// The age's flood engulfs the guess once the viewer has answered and the reaction has held, and the age lands on a screen of its own, with something as
-/// old as the age. The user's own habits that explain the age follow, if the user has any.
+/// old as the age. The user's own habits that explain the age follow, if the user has any, with
+/// a paragraph for each list of habits.
 pub fn scene(_facts: &Facts, verdicts: &Verdicts) -> Option<Scene> {
     let age = verdicts.age.as_ref()?;
     let mut steps = vec![
@@ -34,7 +35,7 @@ pub fn scene(_facts: &Facts, verdicts: &Verdicts) -> Option<Scene> {
         Step::Blank,
         Step::Line(prose!("||That's the same age as {thing}.", thing = age.same_age_as)),
     ]);
-    if let Some(habits) = habits_line(&age.habits) {
+    for habits in age.habits.iter().filter_map(habits_line) {
         steps.extend([Step::Blank, Step::Line(habits)]);
     }
     Some(Scene {
@@ -167,19 +168,25 @@ mod tests {
         WrappedYear::resolve(Some(2026), &now).unwrap()
     }
 
-    /// A terminal age of `age` whose habits are `tools`, in the direction that the age implies.
+    /// A terminal age of `age` whose only list of habits is `tools`, in the direction that the age
+    /// implies.
     fn aged(age: u8, tools: &[ToolYear]) -> TerminalAge {
         let direction = if age >= 50 {
             HabitDirection::Oldest
         } else {
             HabitDirection::Youngest
         };
+        let habits = Habits {
+            direction,
+            tools: tools.to_vec(),
+        };
         TerminalAge {
             age,
             same_age_as: "the World Wide Web",
-            habits: Habits {
-                direction,
-                tools: tools.to_vec(),
+            habits: if tools.is_empty() {
+                Vec::new()
+            } else {
+                vec![habits]
             },
             range: AgeRange::of(age),
         }
@@ -299,6 +306,49 @@ mod tests {
 
         let texts = texts(&scene.steps);
         assert_eq!(texts.last().map(String::as_str), Some(expected), "{texts:#?}");
+    }
+
+    /// A middle-aged user sees both lists of habits, each in a paragraph of its own, in the order
+    /// of the verdict.
+    #[rstest]
+    #[case::young_first(
+        35,
+        [HabitDirection::Youngest, HabitDirection::Oldest],
+        ["Your youngest habits: uv (2024), bun (2021)", "Your oldest habits: sed (1974), make (1976)"]
+    )]
+    #[case::old_first(
+        45,
+        [HabitDirection::Oldest, HabitDirection::Youngest],
+        ["Your oldest habits: sed (1974), make (1976)", "Your youngest habits: uv (2024), bun (2021)"]
+    )]
+    fn both_habit_lines(
+        year: WrappedYear,
+        #[case] age: u8,
+        #[case] directions: [HabitDirection; 2],
+        #[case] expected: [&str; 2],
+    ) {
+        let list = |direction: HabitDirection| Habits {
+            direction,
+            tools: match direction {
+                HabitDirection::Oldest => vec![SED, MAKE],
+                HabitDirection::Youngest => vec![UV, BUN],
+            },
+        };
+        let mut age = aged(age, &[]);
+        age.habits = directions.map(list).into();
+
+        let scene = scene_of(age, year);
+
+        let texts = texts(&scene.steps);
+        assert_eq!(texts[texts.len() - 2..], expected, "{texts:#?}");
+        let ends_in_paragraphs = matches!(scene.steps.as_slice(), [
+            ..,
+            Step::Blank,
+            Step::Line(_),
+            Step::Blank,
+            Step::Line(_)
+        ]);
+        assert!(ends_in_paragraphs, "{:#?}", scene.steps);
     }
 
     /// Without any habits of the user's own, the scene ends on the thing that is as old as the

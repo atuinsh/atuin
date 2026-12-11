@@ -44,7 +44,7 @@ use super::player::terminal::Feature;
 use super::player::{draw, ticker, timing};
 use super::scenes::intro::intro;
 use super::summary::{CARD_HEIGHT, CARD_WIDTH, SummaryCard};
-use super::verdict::age::{AgeRange, HabitDirection, TerminalAge};
+use super::verdict::age::{AgeRange, HabitDirection, Habits, TerminalAge};
 use super::verdict::{
     CommandsArchetype, Comparison, FailuresArchetype, MannersArchetype, Rival, SleepSchedule,
     Verdicts,
@@ -882,21 +882,24 @@ fn age(age: &TerminalAge) -> wire::Age {
             AgeRange::From45To64 => wire::AgeRange::From45To64,
             AgeRange::Over65 => wire::AgeRange::Over65,
         },
-        habits: wire::Habits {
-            direction: match age.habits.direction {
-                HabitDirection::Oldest => wire::HabitDirection::Oldest,
-                HabitDirection::Youngest => wire::HabitDirection::Youngest,
-            },
-            tools: age
-                .habits
-                .tools
-                .iter()
-                .map(|it| wire::ToolYear {
-                    tool: it.tool.to_owned(),
-                    year: i32::from(it.year),
-                })
-                .collect(),
+        habits: age.habits.iter().map(habits).collect(),
+    }
+}
+
+fn habits(habits: &Habits) -> wire::Habits {
+    wire::Habits {
+        direction: match habits.direction {
+            HabitDirection::Oldest => wire::HabitDirection::Oldest,
+            HabitDirection::Youngest => wire::HabitDirection::Youngest,
         },
+        tools: habits
+            .tools
+            .iter()
+            .map(|it| wire::ToolYear {
+                tool: it.tool.to_owned(),
+                year: i32::from(it.year),
+            })
+            .collect(),
     }
 }
 
