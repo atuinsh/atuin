@@ -1061,8 +1061,12 @@ pub struct Settings {
     pub style: Style,
     /// Sync automatically while logged in, every `sync_frequency`.
     pub auto_sync: bool,
-    /// Check for a new release at most once an hour, and say so when one is out.
+    /// Check for a new release at most once per `update_check_frequency`, and say so when one is out.
     pub update_check: bool,
+    /// How long to wait between update checks, such as `1d`. `0` checks every time search opens.
+    #[serde_as(as = "AsDuration<Seconds>")]
+    #[schemars(with = "DurationSchema<Seconds>")]
+    pub update_check_frequency: Duration,
     /// Which releases the update check reports: `stable`, or `nightly` for prereleases as well.
     pub update_channel: UpdateChannel,
 
@@ -1578,8 +1582,7 @@ impl Settings {
         let last_check = self.last_version_check().await?;
         let diff = Timestamp::now() - last_check;
 
-        // Check a max of once per hour
-        Ok(diff.as_hours() >= 1)
+        Ok(diff >= jiff::SignedDuration::try_from(self.update_check_frequency)?)
     }
 
     #[cfg(feature = "check-update")]
@@ -1760,6 +1763,7 @@ impl Settings {
             .set_default("timezone", "local")?
             .set_default("auto_sync", true)?
             .set_default("update_check", cfg!(feature = "check-update"))?
+            .set_default("update_check_frequency", "1h")?
             .set_default("update_channel", "stable")?
             .set_default("sync_address", DEFAULT_SYNC_URL.as_str())?
             .set_default("sync_frequency", "5m")?
@@ -3024,6 +3028,16 @@ mod tests {
     #[rstest]
     fn redact_patterns_reject_an_invalid_expression() {
         assert!(Settings::validate_str("[security]\nredact_patterns = [\"(\"]\n").is_err());
+    }
+
+    #[rstest]
+    #[case::default("", 3600)]
+    #[case::humantime("update_check_frequency = \"1d\"\n", 86400)]
+    #[case::bare_seconds("update_check_frequency = 600\n", 600)]
+    #[case::zero("update_check_frequency = 0\n", 0)]
+    fn update_check_frequency_is_read(#[case] toml: &str, #[case] expected: u64) {
+        let expected = std::time::Duration::from_secs(expected);
+        assert_eq!(parse_settings(toml).update_check_frequency, expected);
     }
 
     #[rstest]
