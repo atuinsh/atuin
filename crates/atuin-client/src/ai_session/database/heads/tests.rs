@@ -283,6 +283,134 @@ fn copilot_and_kiro_heads(
     assert_eq!(rows, branch);
 }
 
+/// Rows from Grok Build 2.0's session store without turn timing all take the session's start
+/// time, and their ids are hashes. The meta row doesn't have a parent, so it starts the line
+/// regardless of where its id sorts.
+#[rstest]
+#[case::meta_sorts_mid_line("ff")]
+#[case::meta_sorts_after_the_reply("a0")]
+fn grok_rows_at_one_time_keep_one_line(#[case] reply: &str) {
+    let rows: &[Row<'_>] = &[
+        ("atuin-meta-s", None, 1, 0, Title),
+        ("05", Some("atuin-meta-s"), 1, 0, Tool),
+        ("76", Some("05"), 1, 0, Tool),
+        ("19", Some("76"), 1, 0, Prompt),
+        ("27", Some("19"), 1, 0, Tool),
+        ("d8", Some("27"), 1, 0, Tool),
+        (reply, Some("d8"), 1, 0, Reply),
+    ];
+    let analysis = analyse(HarnessKind::Grok, rows);
+    assert_eq!(tips(&analysis), [(reply.to_owned(), 2)]);
+    assert!(!analysis.diverged());
+    assert_eq!(path(&analysis, reply), ["atuin-meta-s", "05", "76", "19", "27", "d8", reply]);
+}
+
+/// Two hosts' rows that share a timestamp still part where the hosts went different ways.
+#[rstest]
+fn two_hosts_at_one_time() {
+    let rows: &[Row<'_>] = &[
+        ("atuin-meta-s", None, 1, 0, Title),
+        ("05", Some("atuin-meta-s"), 1, 0, Tool),
+        ("19", Some("05"), 1, 0, Prompt),
+        ("b8", Some("19"), 1, 0, Reply),
+        ("30", Some("b8"), 1, 0, Prompt),
+        ("aa", Some("30"), 1, 0, Reply),
+        ("gk-1", Some("b8"), 2, 0, Prompt),
+        ("gk-2", Some("gk-1"), 2, 0, Reply),
+    ];
+    let analysis = analyse(HarnessKind::Grok, rows);
+    assert_eq!(tips(&analysis), [("gk-2".to_owned(), 4), ("aa".to_owned(), 4)]);
+    assert!(analysis.diverged());
+}
+
+/// A row whose parent isn't stored goes on from a tied row of the line before it, regardless of
+/// their ids.
+#[rstest]
+fn a_row_with_an_unstored_parent_follows_its_tied_line(
+    #[values(CC, CODEX)] harness: HarnessKind,
+    #[values("a", "z")] reply: &str,
+) {
+    let rows: &[Row<'_>] = &[
+        ("u1", None, 1, 0, Prompt),
+        (reply, Some("u1"), 1, 1, Reply),
+        ("q", Some("skipped"), 1, 1, Prompt),
+        ("q2", Some("q"), 1, 2, Reply),
+    ];
+    let analysis = analyse(harness, rows);
+    assert_eq!(tips(&analysis), [("q2".to_owned(), 4)]);
+    assert_eq!(path(&analysis, "q2"), ["u1", reply, "q", "q2"]);
+}
+
+/// opencode and linear sessions don't build their tree from parent links, so rows that share a
+/// timestamp stay in source id order. A prompt that ties with the reply before it still comes
+/// after that reply.
+#[rstest]
+fn opencode_and_linear_rows_at_one_time_keep_their_id_order(
+    #[values(OPENCODE, HarnessKind::Unknown)] harness: HarnessKind,
+) {
+    let rows: &[Row<'_>] = &[
+        ("msg_1", None, 1, 0, Prompt),
+        ("msg_2", Some("msg_1"), 1, 1, Reply),
+        ("msg_3", None, 1, 1, Prompt),
+    ];
+    let analysis = analyse(harness, rows);
+    assert_eq!(tips(&analysis), [("msg_3".to_owned(), 3)]);
+    assert_eq!(path(&analysis, "msg_3"), ["msg_1", "msg_2", "msg_3"]);
+}
+
+/// A row that isn't a node of the tree goes after the tied rows of the tree, so the row goes with
+/// the branch of its host's row before it.
+#[rstest]
+fn a_row_off_the_tree_goes_after_its_tied_rows(
+    #[values(CC, HarnessKind::Pi)] harness: HarnessKind,
+) {
+    let rows: &[Row<'_>] = &[
+        ("a", None, 1, 0, Prompt),
+        ("b", Some("a"), 1, 1, Reply),
+        ("c", Some("b"), 2, 2, Prompt),
+        ("syn-1", None, 2, 2, Custom),
+        ("d", Some("c"), 2, 3, Reply),
+    ];
+    let analysis = analyse(harness, rows);
+    let rows: Vec<String> = analysis
+        .rows_for(&SourceId::from("d".to_owned()))
+        .iter()
+        .map(|m| m.source_id.to_string())
+        .collect();
+    assert_eq!(rows, ["a", "b", "c", "syn-1", "d"]);
+}
+
+/// A long line whose rows all share one timestamp is still one line.
+#[rstest]
+fn a_long_line_at_one_time_has_one_head() {
+    let ids: Vec<String> = (0..20_000_u64)
+        .map(|i| format!("{:016x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+        .collect();
+    let rows: Vec<Message> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let parent = i.checked_sub(1).map(|p| ids[p].as_str());
+            message(
+                CODEX,
+                (
+                    id.as_str(),
+                    parent,
+                    1,
+                    0,
+                    if i % 2 == 0 {
+                        Prompt
+                    } else {
+                        Reply
+                    },
+                ),
+            )
+        })
+        .collect();
+    let analysis = Analysis::new(CODEX, rows);
+    assert_eq!(tips(&analysis), [(ids[19_999].clone(), 20_000)]);
+}
+
 /// opencode is linear: one host carrying on from another continues it, a host coming back after
 /// another's rows is interleaving, parting where it left off. Rows are `r0`, `r1`, ... in time
 /// order, given as (host, kind); the path checked is the newest head's.
@@ -351,6 +479,11 @@ fn opencode_parts_where_hosts_interleave(
 #[case::cycle(
     CC,
     &[("a", Some("c"), 1, 0, Prompt), ("b", Some("a"), 1, 1, Reply), ("c", Some("b"), 1, 2, Prompt)],
+    "c"
+)]
+#[case::cycle_at_one_time(
+    CC,
+    &[("a", Some("c"), 1, 0, Prompt), ("b", Some("a"), 1, 0, Reply), ("c", Some("b"), 1, 0, Prompt)],
     "c"
 )]
 fn odd_sessions_keep_one_head(
@@ -424,10 +557,11 @@ async fn a_stored_sessions_branches_and_their_paths() {
 }
 
 /// An arbitrary forest of rows: each row's parent is an earlier one (or none, or one not
-/// stored), on one of three hosts, of any kind.
+/// stored), on one of three hosts, of any kind. With a coarse clock, rows share timestamps.
 fn arb_rows() -> impl Strategy<Value = Vec<(String, Option<String>, u8, i64, Kind)>> {
     let kind = prop_oneof![Just(Prompt), Just(Reply), Just(Tool)];
-    prop::collection::vec((0..8_usize, 1..4_u8, kind, 0..4_i64, 0..6_u8), 1..24).prop_map(|specs| {
+    let specs = prop::collection::vec((0..8_usize, 1..4_u8, kind, 0..4_i64, 0..6_u8), 1..24);
+    (specs, 1..=16_i64).prop_map(|(specs, tick)| {
         specs
             .into_iter()
             .enumerate()
@@ -437,7 +571,7 @@ fn arb_rows() -> impl Strategy<Value = Vec<(String, Option<String>, u8, i64, Kin
                     1 => Some("missing".to_owned()),
                     _ => i.checked_sub(up + 1).map(|p| format!("n{p:02}")),
                 };
-                let at = i64::try_from(i).unwrap() * 4 + jitter;
+                let at = (i64::try_from(i).unwrap() * 4 + jitter) / tick;
                 (format!("n{i:02}"), parent, on, at, kind)
             })
             .collect()
@@ -445,7 +579,15 @@ fn arb_rows() -> impl Strategy<Value = Vec<(String, Option<String>, u8, i64, Kin
 }
 
 fn arb_harness() -> impl Strategy<Value = HarnessKind> {
-    prop_oneof![Just(CC), Just(CODEX), Just(OPENCODE), Just(HarnessKind::Copilot)]
+    prop_oneof![
+        Just(CC),
+        Just(CODEX),
+        Just(OPENCODE),
+        Just(HarnessKind::Copilot),
+        Just(HarnessKind::Grok),
+        Just(HarnessKind::Kiro),
+        Just(HarnessKind::Amp),
+    ]
 }
 
 fn messages(
@@ -457,6 +599,24 @@ fn messages(
             message(harness, (id.as_str(), parent.as_deref(), *on, *at, *kind))
         })
         .collect()
+}
+
+/// `rows` in an order that `seed` picks.
+fn shuffled(mut rows: Vec<Message>, mut seed: u64) -> Vec<Message> {
+    for i in (1..rows.len()).rev() {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        rows.swap(i, usize::try_from((seed >> 33) % (i as u64 + 1)).unwrap());
+    }
+    rows
+}
+
+/// Ten distinct hex ids, like the hashes that Grok Build 2.0's session store uses as ids.
+fn arb_hex_ids() -> impl Strategy<Value = Vec<String>> {
+    prop::collection::vec(any::<u64>(), 10)
+        .prop_filter("distinct ids", |ids| {
+            ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len()
+        })
+        .prop_map(|ids| ids.into_iter().map(|id| format!("{id:016x}")).collect())
 }
 
 proptest! {
@@ -471,21 +631,15 @@ proptest! {
     ) {
         let rows = messages(harness, &rows);
         let analysis = Analysis::new(harness, rows.clone());
-        let mut shuffled = rows;
-        let mut seed = seed;
-        for i in (1..shuffled.len()).rev() {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            shuffled.swap(i, usize::try_from((seed >> 33) % (i as u64 + 1)).unwrap());
-        }
-        let again = Analysis::new(harness, shuffled);
+        let again = Analysis::new(harness, shuffled(rows, seed));
         prop_assert_eq!(analysis.heads(), again.heads());
         prop_assert_eq!(analysis.diverged(), again.diverged());
 
         prop_assert!(!analysis.heads().is_empty());
+        // Newest first: in reverse of the rows' time order.
+        let at = |head: &super::Head| analysis.rows.iter().position(|m| m.source_id == head.source_id);
         for pair in analysis.heads().windows(2) {
-            prop_assert!(
-                (pair[0].last_at, pair[0].source_id.as_ref()) >= (pair[1].last_at, pair[1].source_id.as_ref())
-            );
+            prop_assert!(at(&pair[0]) > at(&pair[1]), "{:?}", analysis.heads());
         }
         for head in analysis.heads() {
             let path = analysis.path_to(&head.source_id);
@@ -509,6 +663,34 @@ proptest! {
         if analysis.diverged() {
             prop_assert!(analysis.heads().len() > 1, "{:?}", analysis.heads());
         }
+    }
+
+    /// A chained session's line whose rows all share one timestamp has one head, at its last row,
+    /// regardless of the rows' ids and of the order that they arrive in.
+    #[rstest]
+    fn a_chained_line_at_one_time_has_one_head(
+        ids in arb_hex_ids(),
+        harness in prop_oneof![
+            Just(HarnessKind::Grok), Just(CODEX), Just(HarnessKind::Copilot), Just(HarnessKind::Kiro)
+        ],
+        seed in any::<u64>(),
+    ) {
+        // A system prompt and context, then two turns: a prompt, a call, its result and a reply.
+        let kinds = [Tool, Tool, Prompt, Tool, Tool, Reply, Prompt, Tool, Tool, Reply];
+        let mut rows = vec![("atuin-meta-s".to_owned(), None, 1, 0, Title)];
+        let mut parent = "atuin-meta-s".to_owned();
+        for (id, kind) in ids.iter().zip(kinds) {
+            rows.push((id.clone(), Some(parent), 1, 0, kind));
+            parent = id.clone();
+        }
+        let rows = messages(harness, &rows);
+        let analysis = Analysis::new(harness, rows.clone());
+        prop_assert_eq!(tips(&analysis), [(ids[9].clone(), 4)]);
+        let want: Vec<&str> =
+            std::iter::once("atuin-meta-s").chain(ids.iter().map(String::as_str)).collect();
+        prop_assert_eq!(path(&analysis, &ids[9]), want);
+        let again = Analysis::new(harness, shuffled(rows, seed));
+        prop_assert_eq!(analysis.heads(), again.heads());
     }
 }
 

@@ -34,8 +34,24 @@
 //! A row whose parent is not stored (a line capture keeps no row of, or one not synced yet)
 //! follows on from the row before it from its own host, or from the row before it at all when its
 //! host has none (a host's first row carries on what other hosts left). Codex rows captured
-//! before capture linked them follow on the same way. Time order is by timestamp, then source id; nothing
-//! depends on the order rows arrived in.
+//! before capture linked them follow on the same way.
+//!
+//! Rows are put in time order before the tree is built. A row whose parent isn't stored, or a row
+//! with no parent in a harness whose rows chain, gets the row before it in that order as its
+//! parent. A row from the same host is chosen unless none exist. Time order is by timestamp. In
+//! opencode and linear sessions, source id orders rows that share a timestamp. In the other
+//! sessions, rows that share a timestamp are ordered in three steps:
+//!
+//! 1. A row whose chain of stored parents ends at a row with no parent comes first. A row whose
+//!    chain ends at a parent that isn't stored, or loops, comes after, so that the chain goes on
+//!    from the tied rows that came first. A row that isn't a node of the tree comes last, so that
+//!    the row goes with the tied rows of the tree before it.
+//! 2. A row with fewer stored rows above it comes first, so a parent comes before its child.
+//! 3. Source id decides the rest.
+//!
+//! Ties are common when a harness doesn't time each row. For example, Grok Build rows with no
+//! timing of their own all take the session's start time. The order depends only on the rows and
+//! not on the order that they arrived in.
 //!
 //! Most forks are nothing: parallel tool calls, attachments and compaction branch the tree too.
 //! A fork counts only when at least two of the subtrees below it hold a
@@ -139,21 +155,26 @@ impl Model {
             HarnessKind::Unknown => Self::Linear,
         }
     }
+
+    /// Whether `row` is a node of the tree in a session of this model (see [`Model::Tree`]).
+    fn makes_a_node_of(self, row: &Message) -> bool {
+        !matches!(self, Self::Tree { beside: true, .. })
+            || !row.source_id.as_ref().starts_with(SYNTHETIC)
+    }
 }
 
 impl Analysis {
     /// Work out the branches of a session of `harness` holding `rows`, in any order.
-    fn new(harness: HarnessKind, mut rows: Vec<Message>) -> Self {
-        let key = |m: &Message| (m.timestamp, m.source_id.as_ref().to_owned());
-        rows.sort_by_cached_key(key);
+    fn new(harness: HarnessKind, rows: Vec<Message>) -> Self {
+        let mut model = Model::of(harness);
+        let rows = time_order(model, rows);
         let substantive: Vec<bool> =
             rows.iter().map(|m| is_substantive(&m.role, &m.content)).collect();
 
-        let mut model = Model::of(harness);
         let mut in_tree = vec![true; rows.len()];
         if matches!(model, Model::Tree { beside: true, .. }) {
             for (i, row) in rows.iter().enumerate() {
-                in_tree[i] = !row.source_id.as_ref().starts_with(SYNTHETIC);
+                in_tree[i] = model.makes_a_node_of(row);
             }
             // Nothing but content-addressed rows (a Pi session from before ids): linear.
             if !in_tree.contains(&true) {
@@ -495,6 +516,120 @@ impl Analysis {
         local.known_source_ids.iter().all(|id| synced.contains(id.as_str()))
             && local.tip_source_id.as_deref().is_none_or(|tip| synced.contains(tip))
     }
+}
+
+/// `rows` in time order for a session of `model` (see the module docs).
+fn time_order(model: Model, mut rows: Vec<Message>) -> Vec<Message> {
+    match model {
+        Model::Tree { .. } => {
+            let lineage = lineages(model, &rows);
+            let mut ordered: Vec<(Lineage, Message)> = lineage.into_iter().zip(rows).collect();
+            ordered.sort_by(|(la, a), (lb, b)| {
+                (a.timestamp, la, a.source_id.as_ref()).cmp(&(
+                    b.timestamp,
+                    lb,
+                    b.source_id.as_ref(),
+                ))
+            });
+            ordered.into_iter().map(|(_, m)| m).collect()
+        }
+        Model::Interleaving | Model::Linear => {
+            rows.sort_by(|a, b| {
+                (a.timestamp, a.source_id.as_ref()).cmp(&(b.timestamp, b.source_id.as_ref()))
+            });
+            rows
+        }
+    }
+}
+
+/// Where the line of stored rows above a row starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Anchor {
+    /// At a row with no parent.
+    Root,
+    /// At a row whose parent isn't stored, or on a parent cycle.
+    Detached,
+    /// Off the tree: the row isn't a node of the tree.
+    Beside,
+}
+
+/// Where a row stands on the line of stored rows above it. Rows that share a timestamp are ordered
+/// by their lineage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Lineage {
+    anchor: Anchor,
+    /// How many stored rows lie above the row. The depth of a row on a parent cycle is 0.
+    depth: usize,
+}
+
+/// The [`Lineage`] of each row of `rows`, by index, in a session of `model`. A parent link counts
+/// only when it names a node of the tree.
+fn lineages(model: Model, rows: &[Message]) -> Vec<Lineage> {
+    /// What lies above a row.
+    enum Up {
+        Row(usize),
+        Top(Anchor),
+    }
+    let by_id: HashMap<&SourceId, usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| model.makes_a_node_of(m))
+        .map(|(i, m)| (&m.source_id, i))
+        .collect();
+    let up = |i: usize| match rows[i].parent_source_id.as_ref() {
+        None => Up::Top(Anchor::Root),
+        Some(pointer) => match by_id.get(pointer) {
+            Some(&p) if p != i => Up::Row(p),
+            _ => Up::Top(Anchor::Detached),
+        },
+    };
+    let cycle = Lineage {
+        anchor: Anchor::Detached,
+        depth: 0,
+    };
+    let beside = Lineage {
+        anchor: Anchor::Beside,
+        depth: 0,
+    };
+    let mut lineage: Vec<Option<Lineage>> =
+        rows.iter().map(|m| (!model.makes_a_node_of(m)).then_some(beside)).collect();
+    let mut on_walk = vec![false; rows.len()];
+    let mut walk = Vec::new();
+    for start in 0..rows.len() {
+        let mut at = start;
+        // The lineage of the walk's last row.
+        let mut next = loop {
+            if let Some(known) = lineage[at] {
+                break Lineage {
+                    depth: known.depth + 1,
+                    ..known
+                };
+            }
+            if on_walk[at] {
+                // Back at a row of this walk: every row from it on is the cycle.
+                while let Some(j) = walk.pop() {
+                    on_walk[j] = false;
+                    lineage[j] = Some(cycle);
+                    if j == at {
+                        break;
+                    }
+                }
+                break Lineage { depth: 1, ..cycle };
+            }
+            on_walk[at] = true;
+            walk.push(at);
+            match up(at) {
+                Up::Row(parent) => at = parent,
+                Up::Top(anchor) => break Lineage { anchor, depth: 0 },
+            }
+        };
+        while let Some(j) = walk.pop() {
+            on_walk[j] = false;
+            lineage[j] = Some(next);
+            next.depth += 1;
+        }
+    }
+    lineage.into_iter().map(|l| l.expect("every row's walk sets its lineage")).collect()
 }
 
 /// Parent pointers resolved to rows (see [`Model::Tree`]).
