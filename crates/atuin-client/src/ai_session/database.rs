@@ -47,6 +47,12 @@ const COMPRESS_THRESHOLD: usize = 256;
 /// took 3.7% less space, and reads and appends took as long. Larger pages packed the rows tighter,
 /// but made each row committed alone slower to write.
 const PAGE_SIZE: PageSize = PageSize::Kib16;
+
+/// The WAL size after which a commit on the writer checkpoints the WAL into the sidecar: SQLite's
+/// default of 1000 pages, at 4 KiB a page. SQLite counts the threshold in pages, so the writer
+/// divides this by the sidecar's page size, and larger pages keep the same bound.
+const WAL_CHECKPOINT_BYTES: u32 = 1000 * 4096;
+
 const ZSTD_LEVEL: i32 = 3;
 const SNIPPET_TOKENS: usize = 32;
 
@@ -2224,7 +2230,7 @@ mod tests {
 
     use atuin_common::db;
     use atuin_common::db::sqlite::fts::TextHighlighter;
-    use atuin_common::db::sqlite::{Access, Sqlite};
+    use atuin_common::db::sqlite::{Access, PageSize, Sqlite};
     use atuin_common::harnesstools::session::{
         Checkpoint, Content, ParentKind, Role, ToolCallId, ToolResult, ToolUse, UnknownBlock, Usage,
     };
@@ -2235,7 +2241,7 @@ mod tests {
 
     use super::{
         AiSessionDatabase, Appended, AtuinSessionId, COMPRESS_THRESHOLD, DbError, IdKey, PAGE_SIZE,
-        QueryTerms, SCHEMA_VERSION, TitleSource, Uuid, prefix_successor,
+        QueryTerms, SCHEMA_VERSION, TitleSource, Uuid, WAL_CHECKPOINT_BYTES, prefix_successor,
     };
     use crate::ai_session::{
         ContentBlocks, HarnessKind, HarnessSession, Message, MessageRole, NativeSessionId,
@@ -5746,6 +5752,57 @@ mod tests {
         let db = AiSessionDatabase::open(dir.path().join("threads.db")).await.unwrap();
         let page: i64 = db::query_scalar("PRAGMA page_size").fetch_one(db.db.pool()).await.unwrap();
         assert_eq!(page, i64::from(PAGE_SIZE.bytes()));
+    }
+
+    /// The writer checkpoints a sidecar's WAL once it holds [`WAL_CHECKPOINT_BYTES`], whatever the
+    /// sidecar's page size: one this build creates, or one with the 4 KiB pages of older builds.
+    #[rstest]
+    #[case::new(None)]
+    #[case::older(Some(PageSize::Kib4))]
+    #[tokio::test]
+    async fn the_wal_is_checkpointed_at_the_same_size_at_any_page_size(
+        #[case] older: Option<PageSize>,
+    ) {
+        /// Enough appends to write the WAL several times over at either page size.
+        const APPENDS: i64 = 300;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        if let Some(page_size) = older {
+            let db = Sqlite::builder(path.as_os_str()).page_size(page_size).open().await.unwrap();
+            db::query("CREATE TABLE older (n INTEGER)").execute(db.pool()).await.unwrap();
+            db.close().await;
+        }
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let page: u32 = db::query_scalar("PRAGMA page_size").fetch_one(db.db.pool()).await.unwrap();
+        assert_eq!(page, older.unwrap_or(PAGE_SIZE).bytes());
+
+        // Hex words, which neither compress nor repeat, so that each append writes many pages.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut words = || {
+            (0..1000)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    format!("{state:016x}")
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let wal = dir.path().join("threads.db-wal");
+        let session = sample_handle();
+        let mut largest = 0;
+        for i in 0..APPENDS {
+            db.append(&message_in(&session, i, &words())).await.unwrap();
+            largest = largest.max(std::fs::metadata(&wal).unwrap().len());
+        }
+
+        // The WAL grows past the threshold by the commit that crosses it, and no further.
+        let threshold = u64::from(WAL_CHECKPOINT_BYTES);
+        assert!(
+            (threshold..threshold * 3 / 2).contains(&largest),
+            "the WAL reached {largest} bytes"
+        );
     }
 
     /// [`SCHEMA_VERSION`] is the newest migration's version.
