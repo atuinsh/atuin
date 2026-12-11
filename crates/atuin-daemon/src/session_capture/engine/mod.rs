@@ -1121,6 +1121,81 @@ mod tests {
         }
     }
 
+    /// More sessions with nothing stored than the sidecar pool has connections are all captured:
+    /// reading the checkpoint of one that has just changed doesn't keep a connection while
+    /// capture warms another up (#4917).
+    #[rstest]
+    #[tokio::test]
+    async fn more_new_sessions_than_pool_connections_are_all_captured() {
+        use atuin_common::harnesstools::ccode::session::CcodeSessions;
+        use atuin_common::harnesstools::session::{Listener, Sessions};
+
+        const SESSIONS: usize = 24;
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("-work-proj");
+        std::fs::create_dir(&project).unwrap();
+        let ids: Vec<SessionId> = (0..SESSIONS).map(|n| SessionId::from(format!("s{n}"))).collect();
+        for id in &ids {
+            let line = serde_json::json!({
+                "type": "user", "uuid": format!("{id}-u1"), "parentUuid": null,
+                "sessionId": id.to_string(), "timestamp": "2026-09-18T10:00:01Z",
+                "message": {"role": "user", "content": "hi"},
+            });
+            std::fs::write(project.join(format!("{id}.jsonl")), format!("{line}\n")).unwrap();
+        }
+
+        let sink = Arc::new(sink().await);
+        let sessions = CcodeSessions::builder()
+            .root(root.path().to_path_buf())
+            .pool(BlockingPool::new(std::num::NonZeroUsize::MIN))
+            .build();
+        let listener = Sessions::listener(&sessions).unwrap();
+        let opened: Opened = Arc::default();
+        let checkpoint = {
+            let (sink, opened) = (sink.clone(), opened.clone());
+            move |id: &SessionId| {
+                let (sink, opened, id) = (sink.clone(), opened.clone(), id.clone());
+                async move {
+                    let from = checkpoint_of(&sink, HarnessKind::ClaudeCode, &id).await;
+                    opened.lock().insert(id, from);
+                    from
+                }
+            }
+        };
+        let events = Listener::events(listener, SystemTime::UNIX_EPOCH, checkpoint).map(|ev| {
+            ev.map(|ev| SessionEvent {
+                session: ev.session,
+                checkpoint: ev.checkpoint,
+                message: AnyMessage::Ccode(ev.message),
+            })
+        });
+        let run = capture(HarnessKind::ClaudeCode, &sink, events, &opened, UNTIMED_GRACE);
+        let check = async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let mut stored = 0;
+                    for id in &ids {
+                        let handle = handle_of(HarnessKind::ClaudeCode, id);
+                        // Pool timeouts too, while it is wedged.
+                        if let Ok(Some(_)) = sink.sidecar.checkpoint(&handle).await {
+                            stored += 1;
+                        }
+                    }
+                    if stored == SESSIONS {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("capture never stored every session");
+        };
+        tokio::select! {
+            () = run => panic!("capture ended"),
+            () = check => {}
+        }
+    }
+
     /// Against a real transcript: a checkpoint that still names its line resumes; one the file
     /// was rewritten under, whatever the length of its first line, reads from the beginning.
     #[rstest]
