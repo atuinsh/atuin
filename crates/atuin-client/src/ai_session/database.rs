@@ -44,7 +44,7 @@ const SNIPPET_TOKENS: usize = 32;
 
 /// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
 /// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 /// How much more a title match weighs than a body match in bm25.
 const TITLE_WEIGHT: f64 = 5.0;
@@ -6091,6 +6091,72 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].message_index, 1);
+    }
+
+    /// A sidecar at `path` migrated only as far as `version`, as an older build left it.
+    fn sidecar_at(path: &Path, version: i64) -> rusqlite::Connection {
+        #[allow(clippy::disallowed_macros)]
+        let migrator = sqlx::migrate!("./src/ai_session/migrations");
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _sqlx_migrations (
+                version BIGINT PRIMARY KEY,
+                description TEXT NOT NULL,
+                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                success BOOLEAN NOT NULL,
+                checksum BLOB NOT NULL,
+                execution_time BIGINT NOT NULL
+            );",
+        )
+        .unwrap();
+        for m in migrator.iter().filter(|m| m.version <= version) {
+            conn.execute_batch(m.sql.as_str()).unwrap();
+            conn.execute(
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, \
+                 execution_time) VALUES (?1, ?2, 1, ?3, 1)",
+                rusqlite::params![m.version, m.description.as_ref(), m.checksum.as_ref()],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    /// The messages an older sidecar indexed are found again once its message index is rebuilt
+    /// with the new prefixes, by a prefix that has its own index and by one that doesn't.
+    #[rstest]
+    #[case::indexed_prefix("gi")]
+    #[case::other_prefix("gir")]
+    #[tokio::test]
+    async fn an_older_sidecar_is_indexed_again(#[case] typed: &str) {
+        /// The newest schema whose message index keeps three-character prefixes.
+        const BEFORE_PREFIX_CHANGE: i64 = 10;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        {
+            let conn = sidecar_at(&path, BEFORE_PREFIX_CHANGE);
+            let content =
+                serde_json::to_string(&vec![Content::Text("a giraffe".to_owned())]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO interned (id, value) VALUES (1, '\"User\"');
+                 INSERT INTO sessions (id, harness, session_id, atuin_id, root_harness, \
+                 root_session_id, started_at, updated_at, message_count)
+                 VALUES (1, 1, 'sess', x'0102030405060708090a0b0c0d0e0f10', 1, 'sess', 0, 0, 1);
+                 INSERT INTO msg_meta (seq, session, role, blocks) VALUES (1, 1, 1, 1);
+                 INSERT INTO messages_fts (rowid, body) VALUES (1, 'a giraffe');",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (seq, id, harness, session, source_id, timestamp, role, \
+                 blocks, content) VALUES (1, x'01', 1, 1, 'm1', 0, 1, ?1, ?2)",
+                rusqlite::params![ContentBlocks::TEXT, content],
+            )
+            .unwrap();
+        }
+
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let progress = crate::ai_session::ReprojectProgress::default();
+        assert_eq!(db.backfill_search_indexes(&progress).await.unwrap(), 1);
+        assert_eq!(search(&db, typed).await.len(), 1);
     }
 
     /// Migration 10 preserves `sessions`, `messages`, `calls`, and `reproject_watermark` in place
