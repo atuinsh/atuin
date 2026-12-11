@@ -420,6 +420,7 @@ dependencies = [
  "atuin-domain",
  "atuin-vt100",
  "base64 0.22.1",
+ "bytesize",
  "clap",
  "config",
  "crossterm",

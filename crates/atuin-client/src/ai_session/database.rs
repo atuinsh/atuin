@@ -2196,6 +2196,7 @@ mod tests {
         Checkpoint, Content, ParentKind, Role, ToolCallId, ToolResult, ToolUse, UnknownBlock, Usage,
     };
     use atuin_domain::record::{HostId, RecordId};
+    use bytesize::ByteSize;
     use futures::TryStreamExt;
     use jiff::Timestamp;
     use rstest::{fixture, rstest};
@@ -2513,10 +2514,11 @@ mod tests {
         };
         let packed = measure(false).await.unwrap();
         let vacuumed = measure(true).await.unwrap();
-        assert!(packed.reclaimable_bytes > 1024 * 1024, "{packed:?}");
-        let returned = packed.file_bytes - vacuumed.file_bytes;
-        assert!(returned >= packed.reclaimable_bytes * 3 / 4, "{packed:?} then {vacuumed:?}");
-        assert!(vacuumed.reclaimable_bytes < packed.reclaimable_bytes / 10, "{vacuumed:?}");
+        assert!(packed.reclaimable > ByteSize::mib(1), "{packed:?}");
+        let returned = (packed.file - vacuumed.file).as_u64();
+        let reclaimable = packed.reclaimable.as_u64();
+        assert!(returned >= reclaimable * 3 / 4, "{packed:?} then {vacuumed:?}");
+        assert!(vacuumed.reclaimable.as_u64() < reclaimable / 10, "{vacuumed:?}");
     }
 
     /// Messages read back the same from smolqlite chunks as they were written, through every

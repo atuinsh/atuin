@@ -14,6 +14,7 @@
 
 use std::time::{Duration, Instant};
 
+use bytesize::ByteSize;
 use rusqlite::Connection;
 use tokio::time::{Interval, MissedTickBehavior};
 use tokio_util::task::AbortOnDropHandle;
@@ -39,7 +40,11 @@ impl Packer {
     const VACUUM_PERIOD: Duration = Duration::from_hours(1);
 
     /// The longest one pass holds the writer, so an append waits at most this long for it.
-    const PASS_BUDGET: Duration = Duration::from_millis(250);
+    const PASS_BUDGET: Duration = Duration::from_millis(Self::PASS_BUDGET_MS as u64);
+
+    /// [`Self::PASS_BUDGET`] as `smolqlite_service` takes it: whole milliseconds, at most
+    /// `u16::MAX` of them.
+    const PASS_BUDGET_MS: u16 = 250;
 
     pub(super) fn spawn(writer: Writer) -> Self {
         Self {
@@ -86,9 +91,8 @@ impl Packer {
 
     /// One `smolqlite_service` call, and how long it took.
     fn pass(conn: &mut Connection) -> Result<Duration, DbError> {
-        let budget_ms = u16::try_from(Self::PASS_BUDGET.as_millis()).unwrap_or(u16::MAX);
         let started = Instant::now();
-        conn.query_row("SELECT smolqlite_service(?)", [budget_ms], |_| Ok(()))?;
+        conn.query_row("SELECT smolqlite_service(?)", [Self::PASS_BUDGET_MS], |_| Ok(()))?;
         Ok(started.elapsed())
     }
 
@@ -110,61 +114,60 @@ impl Packer {
 /// How much of the sidecar's file a `VACUUM` would give back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Space {
-    pub(super) file_bytes: i64,
-    pub(super) reclaimable_bytes: i64,
+    pub(super) file: ByteSize,
+    pub(super) reclaimable: ByteSize,
 }
 
 impl Space {
     /// Reclaimable space below which a `VACUUM`, which rewrites the whole file, is not worth it.
-    const MIN_RECLAIMABLE_BYTES: i64 = 64 * 1024 * 1024;
+    const MIN_RECLAIMABLE: ByteSize = ByteSize::mib(64);
 
     /// Count free pages, and the unused bytes left inside `messages`' pages.
     ///
     /// Reads every page of `messages`: about 0.3 s for a 1.2 GB table.
     pub(super) fn measure(conn: &Connection) -> Result<Self, DbError> {
-        let page_size: i64 = query_scalar("PRAGMA page_size").fetch_one(conn)?;
-        let pages: i64 = query_scalar("PRAGMA page_count").fetch_one(conn)?;
-        let free_pages: i64 = query_scalar("PRAGMA freelist_count").fetch_one(conn)?;
-        let unused_bytes: i64 =
+        // SQLite caps a page at 64 KiB and a database at 4294967294 pages, so each fits a u32.
+        let page_size: u32 = query_scalar("PRAGMA page_size").fetch_one(conn)?;
+        let pages: u32 = query_scalar("PRAGMA page_count").fetch_one(conn)?;
+        let free_pages: u32 = query_scalar("PRAGMA freelist_count").fetch_one(conn)?;
+        let unused: i64 =
             query_scalar("SELECT coalesce(sum(unused), 0) FROM dbstat WHERE name = 'messages'")
                 .fetch_one(conn)?;
+        let unused = u64::try_from(unused)
+            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, unused))?;
+        let page_size = u64::from(page_size);
         Ok(Self {
-            file_bytes: pages.saturating_mul(page_size),
-            reclaimable_bytes: free_pages.saturating_mul(page_size).saturating_add(unused_bytes),
+            file: ByteSize::b(u64::from(pages) * page_size),
+            reclaimable: ByteSize::b(u64::from(free_pages) * page_size) + unused,
         })
     }
 
-    /// Whether at least a quarter of the file, and [`Self::MIN_RECLAIMABLE_BYTES`], is
-    /// reclaimable.
-    const fn worth_vacuuming(self) -> bool {
-        self.reclaimable_bytes >= Self::MIN_RECLAIMABLE_BYTES
-            && self.reclaimable_bytes.saturating_mul(4) >= self.file_bytes
+    /// Whether at least a quarter of the file, and [`Self::MIN_RECLAIMABLE`], is reclaimable.
+    fn worth_vacuuming(self) -> bool {
+        self.reclaimable >= Self::MIN_RECLAIMABLE
+            && self.reclaimable.as_u64().saturating_mul(4) >= self.file.as_u64()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use bytesize::ByteSize;
     use rstest::rstest;
 
     use super::Space;
 
-    const MIB: i64 = 1024 * 1024;
-
     #[rstest]
-    #[case::upgraded_sidecar(2596 * MIB, 1332 * MIB, true)]
-    #[case::exactly_a_quarter(1024 * MIB, 256 * MIB, true)]
-    #[case::under_a_quarter(1024 * MIB, 255 * MIB, false)]
-    #[case::small_file_mostly_free(100 * MIB, 63 * MIB, false)]
-    #[case::fresh_file(0, 0, false)]
+    #[case::upgraded_sidecar(ByteSize::mib(2596), ByteSize::mib(1332), true)]
+    #[case::exactly_a_quarter(ByteSize::gib(1), ByteSize::mib(256), true)]
+    #[case::under_a_quarter(ByteSize::gib(1), ByteSize::mib(255), false)]
+    #[case::small_file_mostly_free(ByteSize::mib(100), ByteSize::mib(63), false)]
+    #[case::fresh_file(ByteSize::b(0), ByteSize::b(0), false)]
     fn vacuums_when_a_quarter_and_64_mib_are_reclaimable(
-        #[case] file_bytes: i64,
-        #[case] reclaimable_bytes: i64,
+        #[case] file: ByteSize,
+        #[case] reclaimable: ByteSize,
         #[case] expected: bool,
     ) {
-        let space = Space {
-            file_bytes,
-            reclaimable_bytes,
-        };
+        let space = Space { file, reclaimable };
         assert_eq!(space.worth_vacuuming(), expected);
     }
 }
