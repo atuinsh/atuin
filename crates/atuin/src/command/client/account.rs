@@ -20,6 +20,7 @@ pub mod link;
 pub mod login;
 pub mod logout;
 pub mod register;
+mod reset_store;
 
 const PASSWORD_ENV: &str = "ATUIN_PASSWORD";
 
