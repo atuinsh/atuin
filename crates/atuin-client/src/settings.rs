@@ -744,6 +744,19 @@ pub struct Tmux {
     pub height: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+pub struct Mcp {
+    /// Let agents send feedback to the Atuin team when this machine syncs automatically
+    /// with Atuin Hub. Set this to `false` to disable the tool and its prompts.
+    pub feedback: bool,
+}
+
+impl Default for Mcp {
+    fn default() -> Self {
+        Self { feedback: true }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RetiredAi {}
 
@@ -1289,6 +1302,10 @@ pub struct Settings {
     #[serde(default)]
     pub threads: Threads,
 
+    /// The MCP server behind `atuin mcp`.
+    #[serde(default)]
+    pub mcp: Mcp,
+
     /// Credentials of your own for Atuin to redact.
     #[serde(default)]
     pub security: Security,
@@ -1451,6 +1468,21 @@ impl Settings {
             SyncProtocol::Legacy => false,
             SyncProtocol::Auto => Self::is_official_address(&self.sync_address),
         }
+    }
+
+    /// A self-hosted server can also use the Hub protocol.
+    fn allows_mcp_feedback(&self) -> bool {
+        self.mcp.feedback
+            && self.is_hub_sync()
+            && Self::is_official_address(&self.sync_address)
+            && self.auto_sync
+            && self.sync.mode != SyncMode::Off
+            && (!self.daemon.enabled || self.daemon.sync_frequency.is_some())
+    }
+
+    /// Check the session on each request because the user can log out while `atuin mcp` runs.
+    pub async fn mcp_feedback_enabled(&self) -> bool {
+        self.allows_mcp_feedback() && self.logged_in().await.unwrap_or(false)
     }
 
     /// The base URL for the Hub endpoint.
@@ -1820,7 +1852,8 @@ impl Settings {
                 atuin_common::env::var_os("NO_MOTION").is_some(),
             )?
             .set_default("no_mouse", false)?
-            .set_default("pty_proxy.enabled", false)?;
+            .set_default("pty_proxy.enabled", false)?
+            .set_default("mcp.feedback", true)?;
 
         Ok(builder)
     }
@@ -3375,6 +3408,43 @@ secret_token = \"SENTINEL_SECRET_VALUE\"
         let Checked { value, unknown } = load_file(toml);
         assert_unknown(&unknown, &[]);
         assert_eq!(value.sync.mode, expected);
+    }
+
+    #[rstest]
+    #[case::default("", true)]
+    #[case::empty_table("[mcp]\n", true)]
+    #[case::on("[mcp]\nfeedback = true\n", true)]
+    #[case::off("[mcp]\nfeedback = false\n", false)]
+    fn mcp_feedback_parses(#[case] toml: &str, #[case] expected: bool) {
+        let Checked { value, unknown } = load_file(toml);
+        assert_unknown(&unknown, &[]);
+        assert_eq!(value.mcp.feedback, expected);
+    }
+
+    #[rstest]
+    #[case::hosted("", true)]
+    #[case::hub("sync_address = 'https://hub.atuin.sh'", true)]
+    #[case::self_hosted("sync_address = 'https://sync.example.com'", false)]
+    #[case::self_hosted_hub(
+        "sync_address = 'https://sync.example.com'\nsync_protocol = 'hub'",
+        false
+    )]
+    #[case::legacy("sync_protocol = 'legacy'", false)]
+    #[case::manual("auto_sync = false", false)]
+    #[case::no_sync("[sync]\nmode = 'off'", false)]
+    #[case::upload("[sync]\nmode = 'upload'", true)]
+    #[case::download("[sync]\nmode = 'download'", true)]
+    #[case::daemon_sync_off("[daemon]\nenabled = true\nsync_frequency = 0", false)]
+    #[case::opt_out("[mcp]\nfeedback = false", false)]
+    fn mcp_feedback_requires_automatic_hosted_sync(#[case] toml: &str, #[case] expected: bool) {
+        assert_eq!(load_file(toml).value.allows_mcp_feedback(), expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn mcp_feedback_stays_off_when_signed_out() {
+        let settings = load_file("[meta]\ndb_path = ':memory:'\n[mcp]\nfeedback = true").value;
+        assert!(!settings.mcp_feedback_enabled().await);
     }
 
     #[rstest]

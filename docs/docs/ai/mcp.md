@@ -2,7 +2,7 @@
 
 Atuin ships with a built-in [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server, giving AI agents like Claude Code, Codex, Hermes Agent, Kiro CLI, Mistral Vibe, opencode, pi and Cursor access to your shell history. Your agent can look up commands you've run before, check whether they succeeded, and — with [output capture](../guide/output-capture.md) set up — read what they printed, or search that output for something it remembers seeing.
 
-The server exposes history search, command output and output search, and search over your agent [threads](./threads.md). All tools are read-only: nothing can modify or delete your history, and all data stays on your machine.
+The history, output and [thread](./threads.md) tools are read-only. Your agent can read their results, but it can't use these tools to change or delete your history. The optional [feedback tool](#atuin_submit_feedback) sends a message to the Atuin team.
 
 ## Quick start
 
@@ -148,6 +148,10 @@ Searches can be narrowed down in a few ways:
 
 History search reads the Atuin database directly, so it works without any extra setup.
 
+!!! note "Session scope"
+
+    The `session` filter mode only works when the MCP server is launched from inside an Atuin-enabled shell session. Clients like editors usually launch it outside of one, in which case the other filter modes still work as normal.
+
 ### `atuin_output`
 
 Fetches the captured terminal output of a previous command, identified by a history ID from `atuin_history` results. The agent can fetch specific line ranges, so it doesn't need to read a huge log to find the error at the end.
@@ -168,6 +172,21 @@ Search, list and read your [threads](./threads.md): the sessions of your coding 
 
 These need thread capture, which `atuin setup --only --threads --daemon` turns on.
 
-!!! note "Session scope"
+If you upload threads to Atuin Hub, `atuin mcp` can offer Hub's thread tools in place of the local ones. It forwards calls to those tools, including the agent's arguments, to Hub. The feedback setting doesn't affect these calls.
 
-    The `session` filter mode only works when the MCP server is launched from inside an Atuin-enabled shell session. Clients like editors usually launch it outside of one, in which case the other filter modes still work as normal.
+### `atuin_submit_feedback`
+
+Feedback is on by default only when you're signed in and this machine syncs automatically with Atuin Hub. It's off if you self-host, sign out, set `auto_sync = false` or set `[sync]` mode to `"off"`. If you use the daemon, setting `daemon.sync_frequency = 0` also turns feedback off.
+
+Other tool results prompt your agent to report repeated failures or unhelpful results. When the agent calls `atuin_submit_feedback`, Atuin sends the agent's message (up to 2,000 characters) to `https://hub.atuin.sh/api/v0/mcp/feedback`. Atuin includes the tool name and MCP client name when available and uses your Hub token if you have one.
+
+The Atuin team can read the message. The tool tells the agent to leave out secrets, command output and thread content, but it doesn't filter the text the agent writes.
+
+To disable feedback, set this in `config.toml` and restart `atuin mcp`:
+
+```toml
+[mcp]
+feedback = false
+```
+
+With feedback off, the server omits the tool from its list, rejects direct calls to it and stops asking for feedback in both local and forwarded results.

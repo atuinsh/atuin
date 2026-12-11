@@ -23,11 +23,12 @@ enum Moved {
 }
 
 impl Cmd {
-    pub async fn run(self, db: &Sqlite, settings: Settings) -> Result<()> {
+    pub async fn run(self, db: &Sqlite, mut settings: Settings) -> Result<()> {
         if let Some(Moved::Install { agent }) = self.moved {
             let agents = agent.map_or_else(String::new, |agent| format!(" --agents {agent}"));
             return Err(super::setup::moved_here("atuin mcp install", &format!("--mcp{agents}")));
         }
+        settings.mcp.feedback &= cfg!(feature = "sync");
         let octavo = octavo(&settings).await;
         Box::pin(atuin_ai::mcp::run(db, Arc::new(settings), octavo)).await
     }
