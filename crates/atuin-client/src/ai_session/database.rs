@@ -6124,8 +6124,8 @@ mod tests {
     /// The messages an older sidecar indexed are found again once its message index is rebuilt
     /// with the new prefixes, by a prefix that has its own index and by one that doesn't.
     #[rstest]
-    #[case::indexed_prefix("gi")]
-    #[case::other_prefix("gir")]
+    #[case::indexed_prefix("pe")]
+    #[case::other_prefix("pen")]
     #[tokio::test]
     async fn an_older_sidecar_is_indexed_again(#[case] typed: &str) {
         /// The newest schema whose message index keeps three-character prefixes.
@@ -6135,14 +6135,14 @@ mod tests {
         {
             let conn = sidecar_at(&path, BEFORE_PREFIX_CHANGE);
             let content =
-                serde_json::to_string(&vec![Content::Text("a giraffe".to_owned())]).unwrap();
+                serde_json::to_string(&vec![Content::Text("a penguin".to_owned())]).unwrap();
             conn.execute_batch(
                 "INSERT INTO interned (id, value) VALUES (1, '\"User\"');
                  INSERT INTO sessions (id, harness, session_id, atuin_id, root_harness, \
                  root_session_id, started_at, updated_at, message_count)
                  VALUES (1, 1, 'sess', x'0102030405060708090a0b0c0d0e0f10', 1, 'sess', 0, 0, 1);
                  INSERT INTO msg_meta (seq, session, role, blocks) VALUES (1, 1, 1, 1);
-                 INSERT INTO messages_fts (rowid, body) VALUES (1, 'a giraffe');",
+                 INSERT INTO messages_fts (rowid, body) VALUES (1, 'a penguin');",
             )
             .unwrap();
             conn.execute(
