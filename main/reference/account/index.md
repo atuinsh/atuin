@@ -34,12 +34,13 @@ Log in on another machine.
 atuin account login -u <USERNAME>
 ```
 
-| Flag               | Description                                                  |
-| ------------------ | ------------------------------------------------------------ |
-| `--username`/`-u`  | Your username                                                |
-| `--password`/`-p`  | Omit and Atuin asks for it. Pass `-` to read it from `stdin` |
-| `--key`/`-k`       | Your encryption key. Omit and Atuin asks for it              |
-| `--totp-code`/`-t` | Your two-factor authentication code, if your account has 2FA |
+| Flag               | Description                                                                                                                                          |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--username`/`-u`  | Your username                                                                                                                                        |
+| `--password`/`-p`  | Omit and Atuin asks for it. Pass `-` to read it from `stdin`                                                                                         |
+| `--key`/`-k`       | Your encryption key. Omit and Atuin asks for it                                                                                                      |
+| `--totp-code`/`-t` | Your two-factor authentication code, if your account has 2FA                                                                                         |
+| `--reset-store`    | Delete all of your synced data and start over with a new key. Use this only if you've completely lost your key and can't recover it from any machine |
 
 Omitting `--password` and `--key` is recommended: Atuin asks for both, so neither ends up in your shell history.
 
