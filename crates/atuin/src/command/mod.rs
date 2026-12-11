@@ -125,10 +125,10 @@ impl AtuinCmd {
 #[cfg(all(feature = "pty-proxy", unix))]
 fn run_pty_proxy(proxy: atuin_pty_proxy::PtyProxy) {
     #[cfg(feature = "daemon")]
-    proxy.run(semantic_command_capture_config);
+    proxy.run(semantic_command_capture_config, None);
 
     #[cfg(not(feature = "daemon"))]
-    proxy.run(|| None);
+    proxy.run(|| None, None);
 }
 
 /// Capture command output and forward it to the daemon.

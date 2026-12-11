@@ -13,6 +13,8 @@ mod parser;
 #[cfg(unix)]
 mod pty_proxy;
 #[cfg(unix)]
+mod question;
+#[cfg(unix)]
 mod rex;
 #[cfg(unix)]
 mod runtime;
@@ -25,6 +27,8 @@ mod title;
 pub use capture::{CaptureConfig, CommandCapture, CommandCaptureSink};
 #[cfg(unix)]
 pub use pty_proxy::{PtyProxy, Shell, current_shell_is_exempt, init_script};
+#[cfg(unix)]
+pub use question::{Answer, Asker, Question};
 #[cfg(unix)]
 pub use rex::revive_reader;
 #[cfg(unix)]

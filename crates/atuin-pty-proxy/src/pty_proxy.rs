@@ -2,7 +2,7 @@ use std::ffi::OsString;
 
 use clap::{Args, Subcommand, ValueEnum};
 
-use crate::{CaptureConfig, runtime};
+use crate::{Asker, CaptureConfig, runtime};
 
 #[derive(Args, Debug)]
 pub struct PtyProxy {
@@ -62,6 +62,8 @@ pub struct RuntimeOptions {
     pub(crate) debug_markers: bool,
     pub(crate) shell: Vec<OsString>,
     pub(crate) command_capture: Box<dyn FnOnce() -> Option<CaptureConfig>>,
+    /// What asks the user questions between commands, if anything does.
+    pub(crate) asker: Option<Box<dyn Asker>>,
 }
 
 impl RuntimeOptions {
@@ -69,19 +71,26 @@ impl RuntimeOptions {
         debug_markers: bool,
         shell: Vec<OsString>,
         command_capture: Box<dyn FnOnce() -> Option<CaptureConfig>>,
+        asker: Option<Box<dyn Asker>>,
     ) -> Self {
         Self {
             debug_markers: debug_markers || env_flag("ATUIN_PTY_PROXY_DEBUG"),
             shell,
             command_capture,
+            asker,
         }
     }
 }
 
 impl PtyProxy {
     /// `command_capture` is called on the proxy's runtime, so it can spawn the task that drains
-    /// what its sink is handed.
-    pub fn run(self, command_capture: impl FnOnce() -> Option<CaptureConfig> + 'static) {
+    /// what its sink is handed. `asker` asks the user its questions between commands, in a
+    /// terminal the proxy runs.
+    pub fn run(
+        self,
+        command_capture: impl FnOnce() -> Option<CaptureConfig> + 'static,
+        asker: Option<Box<dyn Asker>>,
+    ) {
         if self.cmd.is_some() && !self.shell.is_empty() {
             eprintln!("atuin pty-proxy: --shell only applies when no subcommand is given");
             std::process::exit(2);
@@ -93,10 +102,12 @@ impl PtyProxy {
                     std::process::exit(1);
                 }
             }
+            // Rex's terminal runs the shell, so a reader of its output can't take the user's keys.
             Some(Cmd::RexReader) => crate::rex::read(RuntimeOptions::new(
                 self.debug_markers,
                 self.shell,
                 Box::new(command_capture),
+                None,
             )),
             // Marker labels are written into the output, which only a proxy can do.
             Some(Cmd::RexStart) if env_flag("ATUIN_PTY_PROXY_DEBUG") => std::process::exit(1),
@@ -105,6 +116,7 @@ impl PtyProxy {
                 self.debug_markers,
                 self.shell,
                 Box::new(command_capture),
+                asker,
             )),
         }
     }

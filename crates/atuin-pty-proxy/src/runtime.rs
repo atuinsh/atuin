@@ -5,6 +5,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use atuin_common::os::umask::Umask;
@@ -20,8 +21,9 @@ use tokio::sync::{mpsc, watch};
 
 use crate::debug::RESET;
 use crate::foreground::{ForegroundUpdater, pty_parent_fd};
-use crate::parser::Parser;
+use crate::parser::{Output, Parser};
 use crate::pty_proxy::RuntimeOptions;
+use crate::question::{Keyed, Questions};
 use crate::screen::{self, Msg, SocketServer};
 use crate::title::TerminalTitle;
 
@@ -230,7 +232,7 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
         Ok(tty) => Stdin::Reopened(tty),
         Err(_) => Stdin::Inherited(Arc::new(std::io::stdin().as_fd().try_clone_to_owned()?)),
     };
-    let mut stdout = match AsyncTty::reopen(rustix::stdio::stdout(), Access::Write) {
+    let stdout = match AsyncTty::reopen(rustix::stdio::stdout(), Access::Write) {
         Ok(tty) => Stdout::Reopened(tty),
         Err(_) => Stdout::Inherited(Arc::new(std::io::stdout().as_fd().try_clone_to_owned()?)),
     };
@@ -242,46 +244,77 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
     // otherwise name the proxy, so the updater also names the child's foreground for the title.
     let (leaders_tx, mut leaders) = watch::channel(None);
     let foreground_updater = ForegroundUpdater::new(pair.master.as_ref(), child_pid, leaders_tx);
-    let mut title = TerminalTitle::new();
+    let title = TerminalTitle::new();
     let mut sigchld = signal(SignalKind::child())?;
-    spawn_resize_handler(pair.master, msg_tx.clone())?;
+    let (resized_tx, mut resized) = watch::channel(());
+    spawn_resize_handler(pair.master, msg_tx.clone(), resized_tx)?;
     terminal::enable_raw_mode()?;
 
-    let debug_markers = options.debug_markers;
+    // While a question is up, the user's keys go to it rather than to the shell.
+    let asking = Arc::new(AtomicBool::new(false));
+    let (keys_tx, mut keys) = mpsc::unbounded_channel::<Vec<u8>>();
+    let mut questions = options.asker.map(|asker| Questions::new(asker, Arc::clone(&asking)));
+
+    let mut sink = Sink {
+        stdout,
+        title,
+        msg_tx,
+        foreground_updater,
+        debug_markers: options.debug_markers,
+    };
     let output = tokio::spawn(async move {
         // The one parser of the child's output. Everything that follows the output takes what it
         // found from here.
         let mut parser = Parser::new();
         let mut buf = [0u8; 8192];
+        let full =
+            |questions: &Option<Questions>| questions.as_ref().is_some_and(Questions::is_full);
 
         loop {
             tokio::select! {
-                read = pty_reader.read(&mut buf) => match read {
+                read = pty_reader.read(&mut buf), if !full(&questions) => match read {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let output = parser.read(buf[..n].to_vec());
-                        let labelled = debug_markers.then(|| output.with_marker_labels());
-                        if stdout.write_all(labelled.as_deref().unwrap_or(output.data())).await.is_err() {
+                        if let Some(questions) = questions.as_mut().filter(|questions| questions.is_up()) {
+                            questions.hold(output);
+                            continue;
+                        }
+                        let asked = questions
+                            .as_mut()
+                            .and_then(|questions| questions.ask_after(&output, screen_size()));
+                        if sink.deliver(output).await.is_err() {
                             break;
                         }
-                        // The labels sit between escape codes, so the terminal ends up where
-                        // the output does.
-                        title.track(&output);
-
-                        // Only after the terminal has the chunk: handing it to the emulator wakes
-                        // the emulator's thread, a syscall that would otherwise delay every echoed
-                        // keystroke.
-                        let _ = msg_tx.send(Msg::Data(output)).await;
-                        foreground_updater.update();
+                        if let Some(asked) = asked
+                            && sink.stdout.write_all(&asked).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                },
+                Some(input) = keys.recv() => {
+                    let Some(keyed) = questions.as_mut().and_then(|questions| questions.key(&input, screen_size())) else {
+                        continue;
+                    };
+                    if sink.answered(keyed).await.is_err() {
+                        break;
+                    }
+                },
+                Ok(()) = resized.changed() => {
+                    if let Some(drawn) = questions.as_ref().and_then(|questions| questions.redraw(screen_size()))
+                        && sink.stdout.write_all(&drawn).await.is_err()
+                    {
+                        break;
                     }
                 },
                 Ok(()) = leaders.changed() => {
                     let sequence = leaders
                         .borrow_and_update()
                         .as_ref()
-                        .and_then(|leader| title.retitle(leader));
+                        .and_then(|leader| sink.title.retitle(leader));
                     if let Some(sequence) = sequence
-                        && stdout.write_all(&sequence).await.is_err()
+                        && sink.stdout.write_all(&sequence).await.is_err()
                     {
                         break;
                     }
@@ -289,8 +322,12 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
             }
         }
 
-        if debug_markers {
-            let _ = stdout.write_all(RESET).await;
+        // The user's screen comes back before the shell's last words.
+        if let Some(closed) = questions.as_mut().and_then(Questions::close) {
+            let _ = sink.answered(closed).await;
+        }
+        if sink.debug_markers {
+            let _ = sink.stdout.write_all(RESET).await;
         }
     });
 
@@ -299,6 +336,9 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
         loop {
             match stdin.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
+                Ok(n) if asking.load(Ordering::Acquire) => {
+                    let _ = keys_tx.send(buf[..n].to_vec());
+                }
                 Ok(n) => {
                     if pty_writer.write_all(&buf[..n]).await.is_err() {
                         break;
@@ -330,6 +370,51 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
     let _ = terminal::disable_raw_mode();
     drop(socket_path); // delete the socket
     Ok(process_exit_code(status.exit_code()))
+}
+
+/// Where the child's output goes once it's read: the user's terminal, its title, and the
+/// emulator.
+struct Sink {
+    stdout: Stdout,
+    title: TerminalTitle,
+    msg_tx: mpsc::Sender<Msg>,
+    foreground_updater: ForegroundUpdater,
+    debug_markers: bool,
+}
+
+impl Sink {
+    async fn deliver(&mut self, output: Output) -> std::io::Result<()> {
+        let labelled = self.debug_markers.then(|| output.with_marker_labels());
+        self.stdout.write_all(labelled.as_deref().unwrap_or(output.data())).await?;
+        // The labels sit between escape codes, so the terminal ends up where the output does.
+        self.title.track(&output);
+
+        // Only after the terminal has the chunk: handing it to the emulator wakes the emulator's
+        // thread, a syscall that would otherwise delay every echoed keystroke.
+        let _ = self.msg_tx.send(Msg::Data(output)).await;
+        self.foreground_updater.update();
+        Ok(())
+    }
+
+    /// Shows what the user's keys did to a question: the banner drawn anew, or the screen it
+    /// covered with the output held while it was up.
+    async fn answered(&mut self, keyed: Keyed) -> std::io::Result<()> {
+        match keyed {
+            Keyed::Drawn(drawn) => self.stdout.write_all(&drawn).await,
+            Keyed::Closed(leave, held) => {
+                self.stdout.write_all(leave).await?;
+                for output in held {
+                    self.deliver(output).await?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The size of the user's terminal, as columns and rows.
+fn screen_size() -> (u16, u16) {
+    terminal::size().unwrap_or((80, 24))
 }
 
 /// Where the user's input comes from.
@@ -410,6 +495,7 @@ pub fn spawn_socket_updater(path: PathBuf) -> tokio::task::JoinHandle<()> {
 fn spawn_resize_handler(
     master: Box<dyn MasterPty + Send>,
     resize_tx: mpsc::Sender<Msg>,
+    resized: watch::Sender<()>,
 ) -> std::io::Result<()> {
     let mut signals = signal(SignalKind::window_change())?;
 
@@ -429,6 +515,7 @@ fn spawn_resize_handler(
                     pixel_height,
                 });
                 let _ = resize_tx.send(Msg::Resize { rows, cols }).await;
+                resized.send_replace(());
             }
         }
     });
