@@ -9,14 +9,13 @@ use std::fmt::{self, Write as _};
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use atuin_client::settings::{GivenEnd, Settings, TimeRange, TimeRangeError, UpperEnd};
+use atuin_client::settings::Settings;
 use atuin_common::time::UnixMillisDisplay;
 use atuin_daemon::client::FromSettingsError;
 use atuin_daemon::grpc::desktop_capture::pb::{Segment, SegmentKind};
 use atuin_daemon::service::ActiveService;
 use atuin_daemon::{DaemonStatusError, DesktopCaptureClient};
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, ZonedDateTime};
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use schemars::JsonSchema;
@@ -418,25 +417,6 @@ fn rendered_with_capacity(capacity: usize, value: impl fmt::Display) -> String {
     text
 }
 
-/// Reads the `from` and `to` arguments of a tool. A day as `to` reaches to the end of the day.
-/// An absent `from` is `default_from`, and an absent `to` is now.
-fn tool_range(
-    from: Option<&str>,
-    to: Option<&str>,
-    default_from: Timestamp,
-    now: &ZonedDateTime,
-    settings: &Settings,
-) -> Result<TimeRange, TimeRangeError> {
-    TimeRange::parse(
-        from.map(|text| GivenEnd { name: "from", text }),
-        to.map(|text| GivenEnd { name: "to", text }),
-        UpperEnd::Through,
-        default_from,
-        now,
-        settings.dialect,
-    )
-}
-
 /// Writes one line that names the segment: its id, application, kind, title, URL, and times.
 struct SegmentLine<'a> {
     segment: &'a Segment,
@@ -537,8 +517,15 @@ mod tests {
     /// Invalid arguments fail before any daemon RPC runs and never evict a healthy cached client.
     #[cfg(unix)]
     #[rstest]
-    #[case::bad_time("atuin_desktop_activity", json!({"from": "soon"}))]
-    #[case::backwards_range("atuin_desktop_search", json!({"query": "x", "from": "1h", "to": "2h"}))]
+    #[case::bad_time("atuin_desktop_activity", json!({"after": "soon"}))]
+    #[case::backwards_range(
+        "atuin_desktop_search",
+        json!({"query": "x", "after": "1h", "before": "2h"})
+    )]
+    #[case::empty_range(
+        "atuin_desktop_activity",
+        json!({"after": "yesterday", "before": "yesterday"})
+    )]
     #[case::unknown_field("atuin_desktop_read", json!({"id": RECORD, "extra": 1}))]
     #[tokio::test]
     async fn invalid_arguments_keep_the_cached_client(#[case] tool: &str, #[case] args: Value) {
@@ -665,43 +652,6 @@ mod tests {
     }
 
     const RECORD: &str = "018f0000-0000-7000-8000-000000000000";
-
-    fn noon() -> ZonedDateTime {
-        "2026-11-14T12:00:00Z".parse::<Timestamp>().unwrap().to_zoned_datetime(TimeZone::UTC)
-    }
-
-    /// A day as `to` reaches to the day's end, and errors name the tool's arguments.
-    #[rstest]
-    #[case::a_day_as_the_end(
-        Some("yesterday"),
-        Some("yesterday"),
-        Ok(("2026-11-13T00:00:00Z", "2026-11-14T00:00:00Z"))
-    )]
-    #[case::a_date_as_the_end(
-        None,
-        Some("2026-11-01"),
-        Ok(("1970-01-01T00:00:00Z", "2026-11-02T00:00:00Z"))
-    )]
-    #[case::an_unknown_time(None, Some("soon"), Err("to \"soon\": give an RFC 3339 time"))]
-    #[case::backwards(Some("1h"), Some("2h"), Err("from is later than to"))]
-    fn ranges_parse(
-        #[case] from: Option<&str>,
-        #[case] to: Option<&str>,
-        #[case] expected: Result<(&str, &str), &str>,
-    ) {
-        let mut settings = Settings::utc();
-        settings.dialect = atuin_client::settings::Dialect::Uk;
-        let range = tool_range(from, to, Timestamp::UNIX_EPOCH, &noon(), &settings);
-        match (range, expected) {
-            (Ok(range), Ok((from, to))) => {
-                assert_eq!(range.from, from.parse::<Timestamp>().unwrap());
-                assert_eq!(range.to, Some(to.parse::<Timestamp>().unwrap()));
-            }
-            (Err(err), Err(start)) => assert!(err.to_string().starts_with(start), "{err}"),
-            (Ok(range), Err(_)) => panic!("{range:?}"),
-            (Err(err), Ok(_)) => panic!("{err}"),
-        }
-    }
 
     /// The kinds that the tools take have the names that the tools' own output gives them.
     #[rstest]

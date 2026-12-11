@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use atuin_client::settings::{Settings, TimeRange, TimeRangeError};
+use atuin_client::settings::{GivenEnd, GivenRange, Settings, TimeRange, TimeRangeError};
 use atuin_daemon::grpc::desktop_capture::pb::{Segment, SegmentKind};
 use atuin_daemon::{DesktopCaptureClient, SegmentsFilter};
 use jiff::tz::TimeZone;
@@ -10,11 +10,11 @@ use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::{Kind, RpcError, SegmentLine, rendered_with_capacity, segment_kinds, tool_range};
+use super::{Kind, RpcError, SegmentLine, rendered_with_capacity, segment_kinds};
 
 /// The most segments that one reply lists. The newest are kept.
 const MAX_SEGMENTS: usize = 200;
-/// How far back the listing reaches when `from` is absent.
+/// How far back the listing reaches when `after` is absent.
 const DEFAULT_LOOK_BACK: SignedDuration = SignedDuration::from_hours(24);
 /// Rough output size per segment line, used to pre-size the response buffer.
 const BYTES_PER_SEGMENT: usize = 128;
@@ -25,13 +25,15 @@ const BYTES_PER_SEGMENT: usize = 128;
 #[serde(deny_unknown_fields)]
 pub(super) struct AtuinDesktopActivityToolCall {
     /// The start of the range: an RFC 3339 time, a duration back from now, or a day. For
-    /// example, '2h', '1d 12h', 'today', 'yesterday', or '3 days ago'. Defaults to 24 hours ago.
+    /// example, '2h', '1d 12h', 'today', 'yesterday', or '3 days ago'. A day starts the range at
+    /// the day's first moment. Defaults to 24 hours ago.
     #[serde(default)]
-    from: Option<String>,
-    /// The end of the range, in the same forms as from. A day, such as 'yesterday', reaches to
-    /// the end of that day. Defaults to now.
+    after: Option<String>,
+    /// The end of the range, in the same forms as after. The range stops before this time, and a
+    /// day stops the range at the day's first moment. For example, after 'yesterday' and before
+    /// 'today' cover all of yesterday. Defaults to now.
     #[serde(default)]
-    to: Option<String>,
+    before: Option<String>,
     /// Only the segments of this application, as the listing names it, ignoring case.
     #[serde(default)]
     app: Option<String>,
@@ -75,9 +77,23 @@ impl AtuinDesktopActivityToolCall {
         })
     }
 
-    fn range(&self, now: &ZonedDateTime, settings: &Settings) -> Result<TimeRange, TimeRangeError> {
-        let default_from = now.timestamp() - DEFAULT_LOOK_BACK;
-        tool_range(self.from.as_deref(), self.to.as_deref(), default_from, now, settings)
+    fn range(
+        &self,
+        now: &ZonedDateTime,
+        settings: &Settings,
+    ) -> Result<TimeRange, TimeRangeError<'_>> {
+        let given = GivenRange {
+            after: self.after.as_deref().map(|text| GivenEnd {
+                name: "after",
+                text,
+            }),
+            before: self.before.as_deref().map(|text| GivenEnd {
+                name: "before",
+                text,
+            }),
+            default_start: now.timestamp() - DEFAULT_LOOK_BACK,
+        };
+        settings.dialect.parse_range(given, now)
     }
 }
 
@@ -138,7 +154,9 @@ impl fmt::Display for Activity<'_> {
         let Self { segments, tz, .. } = *self;
         let omitted = segments.len().saturating_sub(self.max_segments);
         if omitted > 0 {
-            f.write_str("Older segments are not shown. Narrow from, to, or app to see them.\n")?;
+            f.write_str(
+                "Older segments are not shown. Narrow after, before, or app to see them.\n",
+            )?;
         }
         for segment in &segments[omitted..] {
             writeln!(f, "{}", SegmentLine { segment, tz })?;
@@ -204,7 +222,10 @@ mod tests {
         let segments: Vec<_> = (0..4).map(segment).collect();
         let out = text(&segments, 2);
         let lines: Vec<_> = out.lines().collect();
-        assert_eq!(lines[0], "Older segments are not shown. Narrow from, to, or app to see them.");
+        assert_eq!(
+            lines[0],
+            "Older segments are not shown. Narrow after, before, or app to see them."
+        );
         assert!(lines[1].starts_with("id-2 | app | active | \"title 2\""), "{out}");
         assert!(lines[2].starts_with("id-3 "), "{out}");
         assert_eq!(lines.len(), 5, "{out}");
@@ -221,18 +242,21 @@ mod tests {
         assert!(!out.contains("Notifications:"), "{out}");
     }
 
+    /// A day as `before` stops at the day's start, and an empty or backwards range is refused.
     #[rstest]
     #[case::backwards(Some("1h"), Some("2h"), false)]
     #[case::forwards(Some("2h"), Some("1h"), true)]
     #[case::open_end(Some("2h"), None, true)]
     #[case::words(Some("yesterday"), Some("3 hours ago"), true)]
+    #[case::a_whole_day(Some("yesterday"), Some("today"), true)]
+    #[case::empty(Some("yesterday"), Some("yesterday"), false)]
     #[case::bad_time(Some("soon"), None, false)]
     #[case::an_end_before_the_default_start(None, Some("3 days ago"), false)]
     #[case::an_end_after_the_default_start(None, Some("3 hours ago"), true)]
-    fn ranges(#[case] from: Option<&str>, #[case] to: Option<&str>, #[case] ok: bool) {
+    fn ranges(#[case] after: Option<&str>, #[case] before: Option<&str>, #[case] ok: bool) {
         let call = AtuinDesktopActivityToolCall {
-            from: from.map(str::to_owned),
-            to: to.map(str::to_owned),
+            after: after.map(str::to_owned),
+            before: before.map(str::to_owned),
             app: None,
             kinds: Vec::new(),
         };
@@ -245,7 +269,7 @@ mod tests {
     #[rstest]
     #[case::empty(json!({}), true)]
     #[case::everything(
-        json!({"from": "2h", "to": "2026-11-14T09:30:00Z", "app": "Settings", "kinds": ["background"]}),
+        json!({"after": "2h", "before": "2026-11-14T09:30:00Z", "app": "Settings", "kinds": ["background"]}),
         true
     )]
     #[case::unknown_argument(json!({"since": "2h"}), false)]
@@ -263,8 +287,8 @@ mod tests {
         #[case] expected: Vec<SegmentKind>,
     ) {
         let call = AtuinDesktopActivityToolCall {
-            from: None,
-            to: None,
+            after: None,
+            before: None,
             app: None,
             kinds: input,
         };

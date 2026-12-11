@@ -68,7 +68,9 @@ pub use security::Security;
 pub use shells::Shells;
 pub use sync::SyncMode;
 pub use threads::{AiSessionFilterMode, AiSessionResume, Threads};
-pub use time_range::{GivenEnd, ParseRangeEndError, RangeEnd, TimeRange, TimeRangeError, UpperEnd};
+pub use time_range::{
+    GivenEnd, GivenRange, ParseRangeEndError, RangeEnd, TimeRange, TimeRangeError,
+};
 
 /// Default sync address for Atuin's hosted service, parsed once.
 pub static DEFAULT_SYNC_URL: LazyLock<Url> =

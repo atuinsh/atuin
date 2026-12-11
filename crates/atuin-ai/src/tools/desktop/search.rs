@@ -3,7 +3,7 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
-use atuin_client::settings::{Settings, TimeRange, TimeRangeError};
+use atuin_client::settings::{GivenEnd, GivenRange, Settings, TimeRange, TimeRangeError};
 use atuin_common::range::Clamped;
 use atuin_common::string::{NonBlankString, OneLine};
 use atuin_common::time::UnixMillisDisplay;
@@ -15,7 +15,7 @@ use jiff::{Timestamp, ZonedDateTime};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::{Kind, RpcError, rendered_with_capacity, segment_kinds, tool_range};
+use super::{Kind, RpcError, rendered_with_capacity, segment_kinds};
 
 /// Rough output size per search hit, used to pre-size the response buffer.
 const BYTES_PER_HIT: usize = 256;
@@ -40,13 +40,14 @@ pub(super) struct AtuinDesktopSearchToolCall {
     /// oldest capture.
     ///
     /// The time is an RFC 3339 time, a duration back from now, or a day. For example, '2h',
-    /// '1d 12h', 'today', 'yesterday', or '3 days ago'.
+    /// '1d 12h', 'today', 'yesterday', or '3 days ago'. A day stands for the day's first moment.
     #[serde(default)]
-    from: Option<String>,
-    /// Only the segments that started at this time or earlier, in the same forms as from. A day,
-    /// such as 'yesterday', reaches to the end of that day. Defaults to now.
+    after: Option<String>,
+    /// Only the segments that started before this time, in the same forms as after. A day stands
+    /// for the day's first moment. For example, after 'yesterday' and before 'today' cover all of
+    /// yesterday. Defaults to now.
     #[serde(default)]
-    to: Option<String>,
+    before: Option<String>,
     /// Only the segments of this application, as atuin_desktop_activity names it, ignoring case.
     #[serde(default)]
     app: Option<String>,
@@ -84,9 +85,23 @@ impl AtuinDesktopSearchToolCall {
         })
     }
 
-    fn range(&self, now: &ZonedDateTime, settings: &Settings) -> Result<TimeRange, TimeRangeError> {
-        let from = self.from.as_deref();
-        tool_range(from, self.to.as_deref(), Timestamp::UNIX_EPOCH, now, settings)
+    fn range(
+        &self,
+        now: &ZonedDateTime,
+        settings: &Settings,
+    ) -> Result<TimeRange, TimeRangeError<'_>> {
+        let given = GivenRange {
+            after: self.after.as_deref().map(|text| GivenEnd {
+                name: "after",
+                text,
+            }),
+            before: self.before.as_deref().map(|text| GivenEnd {
+                name: "before",
+                text,
+            }),
+            default_start: Timestamp::UNIX_EPOCH,
+        };
+        settings.dialect.parse_range(given, now)
     }
 }
 
@@ -188,7 +203,8 @@ mod tests {
         );
     }
 
-    /// An absent `from` reaches back to the oldest capture, and an absent `to` is now.
+    /// An absent `after` reaches back to the oldest capture, and an absent `before` is now. An
+    /// empty or backwards range is refused.
     #[rstest]
     #[case::open(None, None, Ok(Bounds { from_ms: 0, to_ms: None }))]
     #[case::closed(
@@ -197,17 +213,18 @@ mod tests {
         Ok(Bounds { from_ms: 1_794_648_600_000, to_ms: Some(1_794_652_200_000) })
     )]
     #[case::backwards(Some("1h"), Some("2h"), Err(()))]
+    #[case::empty(Some("2026-11-14T09:30:00Z"), Some("2026-11-14T09:30:00Z"), Err(()))]
     #[case::bad_time(None, Some("soon"), Err(()))]
     fn ranges(
-        #[case] from: Option<&str>,
-        #[case] to: Option<&str>,
+        #[case] after: Option<&str>,
+        #[case] before: Option<&str>,
         #[case] expected: Result<Bounds, ()>,
     ) {
         let call = AtuinDesktopSearchToolCall {
             query: NonBlankString::new("x".to_owned()).unwrap(),
             limit: Clamped::default(),
-            from: from.map(str::to_owned),
-            to: to.map(str::to_owned),
+            after: after.map(str::to_owned),
+            before: before.map(str::to_owned),
             app: None,
             kinds: Vec::new(),
         };
@@ -232,7 +249,7 @@ mod tests {
     #[case::no_query(json!({"limit": 5}), None)]
     #[case::blank_query(json!({"query": "  "}), None)]
     #[case::filters(
-        json!({"query": "x", "from": "2h", "to": "1h", "app": "kate", "kinds": ["active", "dialog"]}),
+        json!({"query": "x", "after": "2h", "before": "1h", "app": "kate", "kinds": ["active", "dialog"]}),
         Some(20)
     )]
     #[case::unknown_kind(json!({"query": "x", "kinds": ["window"]}), None)]

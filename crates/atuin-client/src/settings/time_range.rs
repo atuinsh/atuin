@@ -1,5 +1,6 @@
-//! A time range that a user gave as two optional ends, such as a command's `--after` and
-//! `--before` flags.
+//! Reading a time range, or one end of a time range, from the text that a user gave.
+//!
+//! For example, the ends of a range can come from a command's `--after` and `--before` flags.
 
 use jiff::{Timestamp, ZonedDateTime};
 
@@ -18,24 +19,6 @@ pub enum RangeEnd {
     Before,
 }
 
-/// How the upper end of a [`TimeRange`] treats a named day.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpperEnd {
-    /// Include the named day by resolving the end to the next day's first moment.
-    Through,
-    /// Stop before the named day by resolving the end to the named day's first moment.
-    Before,
-}
-
-impl From<UpperEnd> for RangeEnd {
-    fn from(end: UpperEnd) -> Self {
-        match end {
-            UpperEnd::Through => Self::Through,
-            UpperEnd::Before => Self::Before,
-        }
-    }
-}
-
 /// Errors returned by [`Dialect::parse_range_end`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ParseRangeEndError {
@@ -51,6 +34,51 @@ pub enum ParseRangeEndError {
 }
 
 impl Dialect {
+    /// Read the time range that `given` describes, with each end in a form that
+    /// [`Self::parse_range_end`] accepts.
+    ///
+    /// The range starts at `given.default_start` if `after` is absent, and it reaches to now if
+    /// `before` is absent.
+    ///
+    /// # Errors
+    ///
+    /// Fails when either end cannot be parsed, or when the range is empty because `before` is not
+    /// later than its start.
+    pub fn parse_range<'a>(
+        self,
+        given: GivenRange<'a>,
+        now: &ZonedDateTime,
+    ) -> Result<TimeRange, TimeRangeError<'a>> {
+        let parse = |given_end: GivenEnd<'a>, end: RangeEnd| {
+            self.parse_range_end(given_end.text, now, end).map_err(|source| TimeRangeError::Time {
+                name: given_end.name,
+                text: given_end.text,
+                source,
+            })
+        };
+        let start = given.after.map(|after| parse(after, RangeEnd::Start)).transpose()?;
+        let end = given.before.map(|before| parse(before, RangeEnd::Before)).transpose()?;
+        let range = TimeRange {
+            from: start.unwrap_or(given.default_start),
+            to: end,
+        };
+        if let (Some(before), Some(end)) = (given.before, end)
+            && range.from >= end
+        {
+            return Err(match given.after {
+                Some(after) => TimeRangeError::Empty {
+                    after: after.name,
+                    before: before.name,
+                },
+                None => TimeRangeError::EmptyFromDefaultStart {
+                    before: before.name,
+                    default_start: given.default_start,
+                },
+            });
+        }
+        Ok(range)
+    }
+
     /// Read `text` as one end of a time range: an RFC 3339 time, how long ago the time was, or a
     /// date as [`Self::parse_date`] reads it. For example, `2h` and `1d 12h` say how long ago.
     ///
@@ -144,32 +172,46 @@ fn day_boundary(day: &ZonedDateTime, end: RangeEnd) -> Result<Timestamp, ParseRa
 pub struct GivenEnd<'a> {
     /// The name of the argument that supplied this end. Errors include this name.
     pub name: &'static str,
+    /// The text that the user gave for this end.
     pub text: &'a str,
 }
 
-/// Describes why the ends of a range could not be read.
-#[derive(Debug, thiserror::Error)]
-pub enum TimeRangeError {
+/// A time range as a user gave it, and the start of the range if the user left out the start.
+#[derive(Debug, Clone, Copy)]
+pub struct GivenRange<'a> {
+    /// The inclusive start of the range. A named day as `after` starts at the day's first moment.
+    pub after: Option<GivenEnd<'a>>,
+    /// The exclusive end of the range. A named day as `before` stops at the day's first moment.
+    pub before: Option<GivenEnd<'a>>,
+    /// The start of the range when `after` is absent.
+    pub default_start: Timestamp,
+}
+
+/// Errors returned by [`Dialect::parse_range`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TimeRangeError<'a> {
     #[error("{name} {text:?}: {source}")]
     Time {
         /// The name of the argument that gave the end.
         name: &'static str,
-        text: String,
+        /// The text that the user gave for the end.
+        text: &'a str,
         #[source]
         source: ParseRangeEndError,
     },
-    #[error("{from} is later than {to}")]
-    Backwards {
+    #[error("{before} must be later than {after}")]
+    Empty {
         /// The name of the argument that gave the start.
-        from: &'static str,
+        after: &'static str,
         /// The name of the argument that gave the end.
-        to: &'static str,
+        before: &'static str,
     },
-    #[error("{to} is earlier than {default_from}, where the range starts by default")]
-    BeforeDefaultStart {
+    #[error("{before} must be later than {default_start}, where the range starts by default")]
+    EmptyFromDefaultStart {
         /// The name of the argument that gave the end.
-        to: &'static str,
-        default_from: Timestamp,
+        before: &'static str,
+        /// The start of the range when the user left out the start.
+        default_start: Timestamp,
     },
 }
 
@@ -182,52 +224,6 @@ pub struct TimeRange {
 }
 
 impl TimeRange {
-    /// Reads `from` and `to` with [`Dialect::parse_range_end`], using `to_end` for `to`.
-    ///
-    /// An absent `from` defaults to `default_from`, and an absent `to` reaches to now.
-    ///
-    /// # Errors
-    ///
-    /// Fails when either end cannot be parsed, or when the start of the range is later than `to`.
-    pub fn parse(
-        from: Option<GivenEnd<'_>>,
-        to: Option<GivenEnd<'_>>,
-        to_end: UpperEnd,
-        default_from: Timestamp,
-        now: &ZonedDateTime,
-        dialect: Dialect,
-    ) -> Result<Self, TimeRangeError> {
-        let to_end = RangeEnd::from(to_end);
-        let parse = |given: GivenEnd<'_>, end| {
-            dialect.parse_range_end(given.text, now, end).map_err(|source| TimeRangeError::Time {
-                name: given.name,
-                text: given.text.to_owned(),
-                source,
-            })
-        };
-        let start = from.map(|from| parse(from, RangeEnd::Start)).transpose()?;
-        let end = to.map(|to| parse(to, to_end)).transpose()?;
-        let range = Self {
-            from: start.unwrap_or(default_from),
-            to: end,
-        };
-        if let (Some(to), Some(end)) = (to, end)
-            && range.from > end
-        {
-            return Err(match from {
-                Some(from) => TimeRangeError::Backwards {
-                    from: from.name,
-                    to: to.name,
-                },
-                None => TimeRangeError::BeforeDefaultStart {
-                    to: to.name,
-                    default_from,
-                },
-            });
-        }
-        Ok(range)
-    }
-
     /// The start of the range, in milliseconds since the Unix epoch, clamped to `0` before the
     /// epoch.
     #[must_use]
@@ -413,62 +409,66 @@ mod tests {
         Ok(())
     }
 
-    /// A named day as the end reaches to the day's end or stops at its start, according to
-    /// `to_end`. A start that is later than now or later than the end is refused.
+    /// The range from `from` to `to`, both in RFC 3339.
+    fn range(from: &str, to: Option<&str>) -> TimeRange {
+        TimeRange {
+            from: from.parse().unwrap(),
+            to: to.map(|to| to.parse().unwrap()),
+        }
+    }
+
+    /// A named day as `after` starts at the day's first moment, and a named day as `before`
+    /// stops there. A range that is empty or backwards is refused, as is a start later than now.
     ///
     /// The range starts 24 hours ago by default.
     #[rstest]
-    #[case::a_day_through_its_end(
+    #[case::a_day(
         Some("yesterday"),
-        Some("yesterday"),
-        UpperEnd::Through,
-        Ok(("2026-11-13T00:00:00Z", Some("2026-11-14T00:00:00Z")))
+        Some("today"),
+        Ok(range("2026-11-13T00:00:00Z", Some("2026-11-14T00:00:00Z")))
     )]
-    #[case::a_day_before_its_start(
+    #[case::from_the_default_start(
         None,
         Some("today"),
-        UpperEnd::Before,
-        Ok(("2026-11-13T12:00:00Z", Some("2026-11-14T00:00:00Z")))
+        Ok(range("2026-11-13T12:00:00Z", Some("2026-11-14T00:00:00Z")))
     )]
-    #[case::open_ended(Some("2h"), None, UpperEnd::Through, Ok(("2026-11-14T10:00:00Z", None)))]
+    #[case::open_ended(Some("2h"), None, Ok(range("2026-11-14T10:00:00Z", None)))]
     #[case::a_later_start(
         Some("tomorrow"),
         None,
-        UpperEnd::Through,
-        Err("from \"tomorrow\": the start of the range is later than now")
+        Err("after \"tomorrow\": the start of the range is later than now")
     )]
-    #[case::an_unknown_time(
+    #[case::an_unknown_time(None, Some("soon"), Err("before \"soon\": give an RFC 3339 time"))]
+    #[case::backwards(Some("1h"), Some("2h"), Err("before must be later than after"))]
+    #[case::empty(Some("yesterday"), Some("yesterday"), Err("before must be later than after"))]
+    #[case::empty_from_the_default_start(
         None,
-        Some("soon"),
-        UpperEnd::Through,
-        Err("to \"soon\": give an RFC 3339 time")
+        Some("24h"),
+        Err("before must be later than 2026-11-13T12:00:00Z, where the range starts by default")
     )]
-    #[case::backwards(Some("1h"), Some("2h"), UpperEnd::Before, Err("from is later than to"))]
-    #[case::an_end_before_the_default_start(
+    #[case::before_the_default_start(
         None,
         Some("3 days ago"),
-        UpperEnd::Through,
-        Err("to is earlier than 2026-11-13T12:00:00Z, where the range starts by default")
+        Err("before must be later than 2026-11-13T12:00:00Z, where the range starts by default")
     )]
     fn ranges_parse(
-        #[case] from: Option<&'static str>,
-        #[case] to: Option<&'static str>,
-        #[case] to_end: UpperEnd,
-        #[case] expected: Result<(&str, Option<&str>), &str>,
+        #[case] after: Option<&str>,
+        #[case] before: Option<&str>,
+        #[case] expected: Result<TimeRange, &str>,
     ) {
-        let range = TimeRange::parse(
-            from.map(|text| GivenEnd { name: "from", text }),
-            to.map(|text| GivenEnd { name: "to", text }),
-            to_end,
-            noon().timestamp() - SignedDuration::from_hours(24),
-            &noon(),
-            Dialect::Uk,
-        );
-        match (range, expected) {
-            (Ok(range), Ok((from, to))) => assert_eq!(range, TimeRange {
-                from: from.parse().unwrap(),
-                to: to.map(|to| to.parse().unwrap()),
+        let given = GivenRange {
+            after: after.map(|text| GivenEnd {
+                name: "after",
+                text,
             }),
+            before: before.map(|text| GivenEnd {
+                name: "before",
+                text,
+            }),
+            default_start: noon().timestamp() - SignedDuration::from_hours(24),
+        };
+        match (Dialect::Uk.parse_range(given, &noon()), expected) {
+            (Ok(range), Ok(expected)) => assert_eq!(range, expected),
             (Err(err), Err(start)) => assert!(err.to_string().starts_with(start), "{err}"),
             (Ok(range), Err(_)) => panic!("{range:?}"),
             (Err(err), Ok(_)) => panic!("{err}"),
@@ -489,18 +489,15 @@ mod tests {
 
     #[rstest]
     fn start_ms_clamps_long_ago_duration_to_zero() {
-        let range = TimeRange::parse(
-            Some(GivenEnd {
-                name: "from",
+        let given = GivenRange {
+            after: Some(GivenEnd {
+                name: "after",
                 text: "100y",
             }),
-            None,
-            UpperEnd::Through,
-            Timestamp::UNIX_EPOCH,
-            &noon(),
-            Dialect::Uk,
-        )
-        .unwrap();
+            before: None,
+            default_start: Timestamp::UNIX_EPOCH,
+        };
+        let range = Dialect::Uk.parse_range(given, &noon()).unwrap();
         assert_eq!(range.start_ms(), 0);
     }
 

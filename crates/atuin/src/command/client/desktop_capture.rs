@@ -20,7 +20,7 @@ use std::iter;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use atuin_client::settings::{GivenEnd, Settings, TimeRange, TimeRangeError, UpperEnd};
+use atuin_client::settings::{GivenEnd, GivenRange, Settings, TimeRange, TimeRangeError};
 use atuin_common::json::JsonFraming;
 use atuin_common::time::SystemTimeExt as _;
 use atuin_daemon::grpc::desktop_capture::pb::SegmentKind;
@@ -542,21 +542,18 @@ fn flag_range(
     now: &ZonedDateTime,
     settings: &Settings,
 ) -> Result<TimeRange> {
-    TimeRange::parse(
-        after.map(|text| GivenEnd {
+    let given = GivenRange {
+        after: after.map(|text| GivenEnd {
             name: "--after",
             text,
         }),
-        before.map(|text| GivenEnd {
+        before: before.map(|text| GivenEnd {
             name: "--before",
             text,
         }),
-        UpperEnd::Before,
-        Timestamp::UNIX_EPOCH,
-        now,
-        settings.dialect,
-    )
-    .map_err(|err| {
+        default_start: Timestamp::UNIX_EPOCH,
+    };
+    settings.dialect.parse_range(given, now).map_err(|err| {
         let message = match err {
             TimeRangeError::Time { name, text, source } => fl!(
                 "desktop-capture-bad-time",
@@ -564,9 +561,9 @@ fn flag_range(
                 time = text,
                 error = source.to_string()
             ),
-            TimeRangeError::Backwards { .. } => fl!("desktop-capture-backwards-range"),
-            TimeRangeError::BeforeDefaultStart { default_from, .. } => {
-                fl!("desktop-capture-before-default-start", start = default_from.to_string())
+            TimeRangeError::Empty { .. } => fl!("desktop-capture-empty-range"),
+            TimeRangeError::EmptyFromDefaultStart { default_start, .. } => {
+                fl!("desktop-capture-empty-from-default-start", start = default_start.to_string())
             }
         };
         Refusal(message).into()
@@ -763,10 +760,12 @@ mod tests {
         assert_eq!(kind, [Kind::Active, Kind::Dialog]);
     }
 
-    /// The flags of a range fail with a refusal that names the flag, or the order of the flags.
+    /// The flags of a range fail with a refusal that names the flag, or that names both flags of
+    /// an empty or backwards range.
     #[rstest]
     #[case::bad_time(Some("soon"), None, "--after")]
-    #[case::backwards(Some("1h"), Some("2h"), "is later than")]
+    #[case::backwards(Some("1h"), Some("2h"), "`--before` must be later than `--after`")]
+    #[case::empty(Some("yesterday"), Some("yesterday"), "`--before` must be later than `--after`")]
     fn flag_ranges_refuse_bad_flags(
         #[case] after: Option<&str>,
         #[case] before: Option<&str>,
