@@ -155,6 +155,8 @@ service-manager = { package = "atuin-service-manager", version = "0.12", default
 sha2 = "0.10"
 shellexpand = "3"
 shlex = "2"
+# Packs threads.db message content into zstd chunks. Not on crates.io yet, so pinned to a commit.
+smolqlite = { git = "https://github.com/atuinsh/smolqlite", rev = "014934741c060e34c68611fe4ed842fec03290e0" }
 sql-builder = "3"
 sqlx = { version = "0.9", features = ["runtime-tokio", "uuid"] }
 strsim = "0.11"

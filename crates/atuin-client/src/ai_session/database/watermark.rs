@@ -205,6 +205,7 @@ impl AiSessionDatabase {
             return Ok(());
         }
 
+        smolqlite::register_auto_extension()?;
         let sqlite = Sqlite::builder(path.as_os_str()).restrict_permissions().open().await?;
         let result = Self::invalidate_tables(&sqlite).await;
         sqlite.pool().close().await;
