@@ -456,7 +456,7 @@ fn checks(info: &DoctorDump, settings: &Settings) {
     }
 }
 
-#[instrument(level = "trace", skip_all, err)]
+#[instrument(level = "trace", skip_all, err(level = "debug"))]
 pub async fn run(settings: &Settings) -> Result<()> {
     println!("{}", "Atuin Doctor".bold());
     println!("Checking for diagnostics");

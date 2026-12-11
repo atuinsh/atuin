@@ -61,7 +61,7 @@ pub enum Mode {
 /// `mode` picks the version of the film. `demo` plays the film on a synthetic user's facts, and only debug builds accept it. An action
 /// that the viewer picks in a demo, such as adding an alias or copying the card, changes nothing.
 /// For a year in which the film wouldn't show any scene, both paths print a message that says so.
-#[instrument(level = "trace", skip_all, err)]
+#[instrument(level = "trace", skip_all, err(level = "debug"))]
 pub async fn run(
     year: Option<i32>,
     mode: Mode,
