@@ -189,6 +189,7 @@ unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+which = { workspace = true }
 xxhash-rust = { workspace = true }
 
 # Enable tree-sitter shell parsing on platforms where tree-sitter's bundled C
