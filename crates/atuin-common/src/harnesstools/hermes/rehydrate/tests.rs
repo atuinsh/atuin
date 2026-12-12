@@ -711,7 +711,7 @@ async fn no_hermes_says_so() {
     let session =
         session(cwd.path(), vec![msg("u1", Role::User, vec![Content::Text("go".into())])]);
     let err = rehydrate_with(home.path(), &session, &FakeHermes::missing()).await.unwrap_err();
-    assert!(err.to_string().contains("not on your PATH"), "{err}");
+    assert!(err.to_string().contains("not in your PATH"), "{err}");
 }
 
 /// A session row of a prompt, then a `terminal` call per entry of `sizes` answered by a result

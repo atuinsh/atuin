@@ -1,7 +1,7 @@
 //! Machines running atuin with AI session capture on, and a sync server between them.
 //!
 //! A [`Machine`] is a temporary home with its own daemon, data and host id, the agents of
-//! [`agents`](crate::agents) laid out in it and stand-ins for their executables on its `PATH`.
+//! [`agents`](crate::agents) laid out in it and stand-ins for their executables in its `PATH`.
 //! Two machines given the same [`SyncServer`] share one account, so what one captures the other's
 //! daemon syncs down, as on two computers.
 
@@ -254,7 +254,7 @@ impl Machine {
         format!("{}:{}", self.bin.path().display(), self.env.path_var())
     }
 
-    /// `atuin args` on this machine, finding the agents' stand-ins on its `PATH`.
+    /// `atuin args` on this machine, finding the agents' stand-ins in its `PATH`.
     pub fn atuin(&self, args: &[&str]) -> Command {
         let mut command = self.env.atuin(args);
         command.env("PATH", self.path_var());

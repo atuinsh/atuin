@@ -267,7 +267,7 @@ pub struct Found {
     hooked: bool,
     /// The shells whose rc file loads Atuin.
     inits: Vec<Shell>,
-    /// The shells here setup can hook into: those on `PATH`, or with an rc file.
+    /// The shells here setup can hook into: those in `PATH`, or with an rc file.
     shells: Vec<Shell>,
     /// The keys that the config and the `atuin init` flags turn on, which the key rows of the
     /// form start from. `atuin init` binds ctrl-t only while threads are on as well.
@@ -1541,7 +1541,7 @@ async fn connect_agents(changes: &Changes<AnyHarness>, tx: &Updates) {
         match McpAction::for_agent(agent, now, &pool).await {
             McpAction::Connect => connect.push(agent),
             McpAction::ReportMissing { command, ago } => failed.push(format!(
-                "{} (`{command}` isn't on your PATH, though it was used here {})",
+                "{} (`{command}` isn't in your PATH, though it was used here {})",
                 agent.display_name(),
                 ago.display().days_ago(),
             )),
@@ -1609,12 +1609,12 @@ const STILL_USED: Duration = Duration::from_hours(14 * 24);
 enum McpAction {
     /// Setup connects the agent.
     Connect,
-    /// Setup reports that the agent's command isn't on `PATH`. The agent was used here `ago`.
+    /// Setup reports that the agent's command isn't in `PATH`. The agent was used here `ago`.
     ReportMissing {
         command: &'static str,
         ago: Duration,
     },
-    /// Setup leaves the agent alone and doesn't mention it. The agent's command isn't on `PATH`,
+    /// Setup leaves the agent alone and doesn't mention it. The agent's command isn't in `PATH`,
     /// and the agent hasn't been used here recently.
     Skip,
 }
@@ -1638,7 +1638,7 @@ impl McpAction {
         )
     }
 
-    /// The action for an agent whose `command` isn't on `PATH`. The agent was last used here
+    /// The action for an agent whose `command` isn't in `PATH`. The agent was last used here
     /// `ago`.
     fn without_command(command: &'static str, ago: Option<Duration>) -> Self {
         match ago {
@@ -1963,7 +1963,7 @@ async fn shell_history() -> Option<(&'static str, usize)> {
 }
 
 /// The agents on this machine, with the threads each has here: those that have kept any, and
-/// those on `PATH`.
+/// those in `PATH`.
 #[cfg(feature = "ai")]
 async fn detect_agents() -> Vec<(AnyHarness, u64)> {
     use futures_util::StreamExt;

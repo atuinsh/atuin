@@ -645,7 +645,7 @@ mod tests {
         Fails,
     }
 
-    /// When the running executable is gone, for example after an upgrade, the first `atuin` on
+    /// When the running executable is gone, for example after an upgrade, the first `atuin` in
     /// `PATH` says which executable is new, and the result is what that executable would calculate
     /// for itself. `later/atuin` is a shim that runs the new version. Every probe appends a line
     /// to `probes`, and each `atuin` is probed at most once.

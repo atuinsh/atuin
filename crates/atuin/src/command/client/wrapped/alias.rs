@@ -273,7 +273,7 @@ fn ends_mid_line(file: &mut File) -> io::Result<bool> {
 
 /// Whether one of the directories in `search_path`, which has the form of `$PATH`, has an
 /// executable named `name`.
-pub fn is_on_path(name: &str, search_path: &OsStr) -> bool {
+pub fn is_in_path(name: &str, search_path: &OsStr) -> bool {
     resolve_in_dirs(env::split_paths(search_path), Path::new(name)).is_some()
 }
 
@@ -749,7 +749,7 @@ mod tests {
     #[case::not_executable(Entry::NotExecutable, false)]
     #[case::directory(Entry::Directory, false)]
     #[case::missing(Entry::Missing, false)]
-    fn is_on_path_cases(bin_dir: TempDir, #[case] entry: Entry, #[case] expected: bool) {
+    fn is_in_path_cases(bin_dir: TempDir, #[case] entry: Entry, #[case] expected: bool) {
         use std::os::unix::fs::PermissionsExt as _;
 
         let path = bin_dir.path().join("gti");
@@ -769,7 +769,7 @@ mod tests {
         let search_path =
             std::env::join_paths([Path::new("/nonexistent"), bin_dir.path()]).unwrap();
 
-        assert_eq!(is_on_path("gti", &search_path), expected);
+        assert_eq!(is_in_path("gti", &search_path), expected);
     }
 
     #[rstest]

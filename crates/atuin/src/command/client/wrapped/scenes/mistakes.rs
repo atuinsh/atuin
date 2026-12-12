@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthStr as _;
 
 use super::SceneEnv;
 use crate::command::client::wrapped::alias::{
-    ActionError, AliasPlan, AliasTarget, Performed, alias_plan, is_on_path,
+    ActionError, AliasPlan, AliasTarget, Performed, alias_plan, is_in_path,
 };
 use crate::command::client::wrapped::facts::Facts;
 use crate::command::client::wrapped::facts::typo::Typo;
@@ -27,7 +27,7 @@ use crate::command::client::wrapped::verdict::Verdicts;
 /// alone.
 pub fn scene(facts: &Facts, _verdicts: &Verdicts, env: &SceneEnv) -> Option<Scene> {
     let typo = facts.history.typo.as_ref()?;
-    if is_on_path(&typo.typo, &env.search_path) {
+    if is_in_path(&typo.typo, &env.search_path) {
         return None;
     }
     let offer = Offer::new(typo, env);

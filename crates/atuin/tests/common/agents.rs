@@ -1840,7 +1840,7 @@ except sqlite3.IntegrityError:
 print(json.dumps({"ok": True, "receipt": {"imported": 1, "skipped": 0}}))
 "#;
 
-/// Stand-ins for the agents' executables, on `PATH` ahead of anything installed: each prints how
+/// Stand-ins for the agents' executables, in `PATH` ahead of anything installed: each prints how
 /// it was run and where, and exits. `hermes atuin import` imports too, as [`HERMES_IMPORT`] says.
 pub fn install_fakes(bin: &Path, agents: &[Agent]) {
     use std::os::unix::fs::PermissionsExt as _;

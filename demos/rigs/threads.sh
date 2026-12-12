@@ -6,7 +6,7 @@
 #
 # The agents are real: claude on the laptop, codex on the devbox, on
 # ANTHROPIC_API_KEY and OPENAI_API_KEY.
-#   CLAUDE_BIN, CODEX_BIN  (default: claude and codex on PATH)
+#   CLAUDE_BIN, CODEX_BIN  (default: claude and codex in PATH)
 #   SYNC_PORT, SSH_PORT    (default: 18888 and 2222)
 
 # shellcheck source=common.sh disable=SC1091

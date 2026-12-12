@@ -68,7 +68,7 @@ pub trait HermesCli {
 
 #[derive(Debug, thiserror::Error)]
 pub enum HermesCliError {
-    #[error("`hermes` is not on your PATH")]
+    #[error("`hermes` is not in your PATH")]
     NotFound,
 
     /// The command exited non-zero, with the last line it printed.
@@ -86,7 +86,7 @@ pub enum HermesCliError {
     ),
 }
 
-/// The `hermes` on `PATH`, aimed at the home atuin wrote to: `HERMES_HOME` set to it, and `-p`
+/// The `hermes` in `PATH`, aimed at the home atuin wrote to: `HERMES_HOME` set to it, and `-p`
 /// naming its profile (`default` for a root). Without `-p`, Hermes would follow a root's sticky
 /// `active_profile` instead, and from a root that isn't `~/.hermes` too.
 #[derive(Debug, Clone)]

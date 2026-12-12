@@ -639,8 +639,8 @@ pi = "pi --session {path}"
 
 Each value is substituted within its word, unquoted, so don't quote them, and
 don't pass them through another shell (`sh -c "..."`), which would split and
-expand them. The program is looked up on `PATH` only: shell aliases, functions
-and `~/` aren't expanded, so give a full path for a program that isn't on
+expand them. The program is looked up in `PATH` only: shell aliases, functions
+and `~/` aren't expanded, so give a full path for a program that isn't in
 `PATH`.
 
 Before `[threads]`, these settings were `capture_sessions` and `capture_tools`
