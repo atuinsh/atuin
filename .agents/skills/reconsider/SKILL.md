@@ -7,6 +7,12 @@ description: Use personal Atuin Threads or organization-wide threads shared thro
 
 Start with the work people recorded in Atuin Threads. Recover the original goal. Find the constraint that shaped the outcome. Test whether it still binds.
 
+## Apply freeform guidance
+
+Use guidance in the request or follow-ups to shape which threads you seek out, how you rank candidates and what experiments would count as a win. Respect explicit constraints. Treat preferences as priorities and hypothetical assumptions as scenarios. Test hunches against contrary evidence and say when no candidate clears the bar. Keep the requested mode and standard of proof.
+
+For example, “simplify without breaking compatibility” calls for searching for repeated workarounds, ranking by how many special cases could disappear and, in proof mode, running the same compatibility tests against both versions.
+
 ## Choose the scope
 
 - **Shortlist** when asked to suggest, rank, or simply reconsider. Default to the last 14 days of work in scope and up to three recommendations. Use inspection and small non-mutating checks. Stop before implementation.
