@@ -45,6 +45,8 @@ pub mod userio;
 pub mod versioning;
 
 #[cfg(feature = "ai")]
+pub use ai::interrupt::Service as InterruptService;
+#[cfg(feature = "ai")]
 pub use ai::session::Service as AiSessionService;
 pub use history::Service as HistoryService;
 #[cfg(feature = "octavo")]

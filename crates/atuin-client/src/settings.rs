@@ -41,6 +41,7 @@ mod aliases;
 pub mod daemon;
 mod db_location;
 pub mod disk_usage_limit;
+pub mod interrupt;
 mod kv;
 mod logs;
 pub mod meta;
@@ -56,6 +57,7 @@ pub mod watcher;
 pub use daemon::Daemon;
 pub use db_location::DbLocation;
 pub use disk_usage_limit::{DiskUsageLimit, DiskUsageLimitParseError};
+pub use interrupt::Interrupt;
 pub use logs::{LogConfig, Logs};
 use output::OutputCaptureConfig;
 pub use output::{CaptureLimits, CommandFilter, OutputCapture};
@@ -1299,6 +1301,10 @@ pub struct Settings {
     /// AI agent threads, which `atuin threads` lists and resumes.
     #[serde(default)]
     pub threads: Threads,
+
+    /// Background context interrupts across AI coding harnesses (`atuin interrupt`).
+    #[serde(default)]
+    pub interrupt: Interrupt,
 
     /// The MCP server behind `atuin mcp`.
     #[serde(default)]

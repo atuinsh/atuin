@@ -1,12 +1,27 @@
 use std::path::PathBuf;
 
-use super::json_hooks::SessionStarts;
+use super::json_hooks::HookStyle;
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
 use super::{Harness, InstallHookError, json_hooks};
 use crate::dirs::home_dir;
 use crate::env::var_nonempty;
 use crate::path::PathBufExt as _;
+
+/// Codex lifecycle hooks installed by `atuin setup`:
+/// - `SessionStart` (`.*`): thread sharing + interrupt session registration
+/// - `UserPromptSubmit` (no matcher): interrupt prompt capture + drain
+/// - `PreToolUse` / `PostToolUse` (`.*`): Bash shell history + interrupt edit/error tracking & drain
+/// - `PostToolUseFailure` (`^Bash$`): Bash failure exit codes + interrupt error context
+/// - `Stop` (no matcher): turn completion + single-shot interrupt delivery
+const CODEX_HOOK_EVENTS: &[(&str, Option<&str>)] = &[
+    ("SessionStart", Some(".*")),
+    ("UserPromptSubmit", None),
+    ("PreToolUse", Some(".*")),
+    ("PostToolUse", Some(".*")),
+    ("PostToolUseFailure", Some("^Bash$")),
+    ("Stop", None),
+];
 
 mod hook_trust;
 pub mod rehydrate;
@@ -51,14 +66,19 @@ impl Harness for Codex {
         let home = home();
         let config_path = home.join("hooks.json");
         let config = hook_trust::config(&home).await?;
-        let installed =
-            match json_hooks::install(&config_path, "^Bash$", self.name(), SessionStarts::Heard)
-                .await
-            {
-                Ok(()) => true,
-                Err(InstallHookError::AlreadyInstalled) => false,
-                Err(err) => return Err(err),
-            };
+        let installed = match json_hooks::install_events(
+            &config_path,
+            CODEX_HOOK_EVENTS,
+            self.name(),
+            HookStyle::Shell,
+            serde_json::json!({}),
+        )
+        .await
+        {
+            Ok(()) => true,
+            Err(InstallHookError::AlreadyInstalled) => false,
+            Err(err) => return Err(err),
+        };
         // Hooks installed before atuin trusted them are trusted on installing them again.
         let trusted = hook_trust::trust(&home, self.name(), config).await?;
         if !installed && !trusted {

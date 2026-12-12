@@ -158,13 +158,77 @@ mod tests {
             .is_ok_and(|status| status.success())
     }
 
+    #[cfg(unix)]
+    #[rstest]
+    fn both_plugins_deliver_interrupts_only_for_opted_in_sessions() {
+        use std::os::unix::fs::PermissionsExt;
+        if !node_runs_typescript() {
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let stub = dir.path().join("atuin");
+        std::fs::write(
+            &stub,
+            r#"#!/bin/sh
+[ "$*" = "hook opencode" ] || exit 1
+read -r payload || :
+echo "$payload" >> calls
+case "$payload" in
+  *disabled*) exit 0 ;;
+  *UserPromptSubmit*private-canary*) echo '{}' ;;
+  *PreToolUse*) echo '{"hookSpecificOutput":{"additionalContext":"related"}}' ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.path().join("v1.ts"), PLUGIN_1).unwrap();
+        std::fs::write(dir.path().join("v2.ts"), PLUGIN_2).unwrap();
+        std::fs::write(dir.path().join("driver.mts"), r#"import assert from "node:assert/strict";
+import { AtuinPlugin } from "./v1.ts";
+import v2 from "./v2.ts";
+const directory = process.cwd();
+const one = await AtuinPlugin({ directory });
+const hooks = {};
+const add = (kind) => (name, fn) => { (hooks[kind + name] ??= []).push(fn); };
+v2.setup({
+  session: { get: async () => ({location: {directory}}), hook: add("session") },
+  tool: { hook: add("tool") }, shell: { hook: add("shell") }
+});
+for (const sessionID of ["active","disabled"]) {
+  const parts = [{ type: "text", text: "private-canary" }];
+  await one["chat.message"]({sessionID}, {parts});
+  const output = {output: "tool"};
+  await one["tool.execute.after"]({sessionID,tool:"read"}, output);
+  assert.equal(output.output, sessionID === "active" ? "tool\n\nrelated" : "tool");
+  const prompt = {text: "private-canary"};
+  await hooks.sessionprompt[0]({sessionID, prompt});
+  const result = {content: []};
+  for (const fn of hooks["toolexecute.after"]) await fn({sessionID,tool:"read",status:"completed",result});
+  assert.deepEqual(result.content, sessionID === "active" ? [{type:"text",text:"related"}] : []);
+}
+"#).unwrap();
+        let path = crate::env::var("PATH").unwrap_or_default();
+        let ran = std::process::Command::new("node")
+            .arg("driver.mts")
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:{path}", dir.path().display()))
+            .env_remove("ATUIN_INTERRUPT_EVALUATOR")
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 6);
+    }
+
     /// A fake opencode 2 driving the plugin through its hooks as opencode calls them for a shell
     /// call (`execute.before`, `create.before`, `execute.after`): one call per way a call ends.
     const DRIVER: &str = r#"
 import plugin from "./atuin.ts";
 const hooks = {};
 const add = (kind) => (name, fn) => { (hooks[`${kind}.${name}`] ??= []).push(fn); };
-plugin.setup({ tool: { hook: add("tool") }, shell: { hook: add("shell") } });
+plugin.setup({ session: { hook: add("session") }, tool: { hook: add("tool") }, shell: { hook: add("shell") } });
 const fire = async (name, payload) => { for (const fn of hooks[name] ?? []) await fn(payload); };
 async function call(id, command, after) {
     await fire("tool.execute.before", { tool: "shell", id, input: { command, description: `about ${id}` } });

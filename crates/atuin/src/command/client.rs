@@ -41,6 +41,8 @@ mod import;
 mod info;
 mod init;
 mod internal;
+#[cfg(all(feature = "ai", feature = "daemon"))]
+mod interrupt;
 mod kv;
 #[cfg(feature = "ai")]
 mod mcp;
@@ -162,6 +164,12 @@ pub enum Cmd {
     #[command(about = fl!("cmd-mcp"))]
     #[couture(category = "ai")]
     Mcp(mcp::Cmd),
+
+    /// Control daemon-native background interrupts across AI coding agents
+    #[cfg(all(feature = "ai", feature = "daemon"))]
+    #[command(subcommand)]
+    #[couture(category = "ai")]
+    Interrupt(interrupt::Cmd),
 
     #[command(about = fl!("cmd-wrapped"))]
     Wrapped {
@@ -352,6 +360,8 @@ impl Cmd {
             Self::History(history) => return history.run(&Arc::new(settings)).await,
             #[cfg(feature = "ai")]
             Self::Hook(hook) => return hook.run(&Arc::new(settings)).await,
+            #[cfg(all(feature = "ai", feature = "daemon"))]
+            Self::Interrupt(cmd) => return cmd.run(&Arc::new(settings)).await,
             Self::Init(init) => return init.run(&settings).await,
             Self::Doctor => return doctor::run(&settings).await,
             #[cfg(feature = "self-update")]
@@ -457,6 +467,9 @@ impl Cmd {
 
             #[cfg(feature = "ai")]
             Self::Hook(_) | Self::Threads(_) | Self::Resume(_) => unreachable!(),
+
+            #[cfg(all(feature = "ai", feature = "daemon"))]
+            Self::Interrupt(_) => unreachable!(),
 
             #[cfg(feature = "ai")]
             Self::Ai(cli) => {

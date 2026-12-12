@@ -283,6 +283,127 @@ impl HubLogin {
             Err(status) => Err(status.into()),
         }
     }
+
+    /// Search the calling user's personal threads on Atuin Hub by relevance.
+    pub async fn search_threads(
+        &self,
+        terms: Vec<String>,
+        page_size: u32,
+    ) -> Result<Vec<pb::ThreadHit>, HubCallError> {
+        let request = self.caller.request(pb::SearchThreadsRequest {
+            query: Some(pb::ThreadQuery {
+                filter: Some(pb::ThreadFilter {
+                    include_subagents: false,
+                    ..pb::ThreadFilter::default()
+                }),
+                terms,
+                prefix_last_term: false,
+                roles: Vec::new(),
+                active_after: None,
+                active_before: None,
+            }),
+            order: pb::ThreadOrder::Relevance as i32,
+            page_size: page_size.min(50),
+            page_token: String::new(),
+        });
+        let resp = self
+            .caller
+            .service
+            .clone()
+            .search_threads(request)
+            .await
+            .map_err(HubCallError::from)?
+            .into_inner();
+        Ok(resp.hits)
+    }
+
+    /// Search threads owned by `org_slug` on Atuin Hub by relevance.
+    pub async fn search_org_threads(
+        &self,
+        org_slug: &str,
+        terms: Vec<String>,
+        page_size: u32,
+    ) -> Result<Vec<pb::ThreadHit>, HubCallError> {
+        let request = self.caller.request(pb::SearchOrgThreadsRequest {
+            org_slug: org_slug.to_owned(),
+            query: Some(pb::ThreadQuery {
+                filter: Some(pb::ThreadFilter {
+                    include_subagents: false,
+                    ..pb::ThreadFilter::default()
+                }),
+                terms,
+                prefix_last_term: false,
+                roles: Vec::new(),
+                active_after: None,
+                active_before: None,
+            }),
+            order: pb::ThreadOrder::Relevance as i32,
+            page_size: page_size.min(50),
+            page_token: String::new(),
+        });
+        let resp = self
+            .caller
+            .service
+            .clone()
+            .search_org_threads(request)
+            .await
+            .map_err(HubCallError::from)?
+            .into_inner();
+        Ok(resp.hits)
+    }
+
+    /// Page through `thread_id` (optionally scoped to `org_slug`) up to `max_pages`, retaining
+    /// only the last `keep_tail` messages in memory.
+    ///
+    /// Returns `(tail_messages, reached_end)` where `reached_end` is `true` iff pagination reached
+    /// the actual end of the thread (no remaining `next_page_token`). Callers should preserve the
+    /// thread's `last_reply` when `reached_end` is `false` instead of replacing it with mid-thread
+    /// messages.
+    pub async fn list_thread_messages(
+        &self,
+        thread_id: pb::UuidV7,
+        org_slug: Option<String>,
+        page_size: u32,
+        max_pages: usize,
+        keep_tail: usize,
+    ) -> Result<(Vec<pb::ThreadMessage>, bool), HubCallError> {
+        use std::collections::VecDeque;
+
+        let tail_cap = keep_tail.max(1);
+        let mut tail: VecDeque<pb::ThreadMessage> = VecDeque::with_capacity(tail_cap);
+        let mut page_token = String::new();
+        let mut reached_end = false;
+
+        for _ in 0..max_pages.max(1) {
+            let request = self.caller.request(pb::ListThreadMessagesRequest {
+                thread_id: Some(thread_id.clone()),
+                page_size: page_size.min(200),
+                page_token,
+                share: None,
+                org_slug: org_slug.clone(),
+            });
+            let resp = self
+                .caller
+                .service
+                .clone()
+                .list_thread_messages(request)
+                .await
+                .map_err(HubCallError::from)?
+                .into_inner();
+            for msg in resp.messages {
+                if tail.len() >= tail_cap {
+                    tail.pop_front();
+                }
+                tail.push_back(msg);
+            }
+            if resp.next_page_token.is_empty() {
+                reached_end = true;
+                break;
+            }
+            page_token = resp.next_page_token;
+        }
+        Ok((tail.into_iter().collect(), reached_end))
+    }
 }
 
 /// Which of a thread's shares [`HubLogin::thread_shares`] lists.

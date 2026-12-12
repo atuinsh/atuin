@@ -17,6 +17,8 @@ use atuin_scripts::database::Database as ScriptsDatabase;
 use eyre::{Context, Result};
 
 #[cfg(feature = "ai")]
+use crate::grpc::ai::interrupt::pb::interrupt_server::InterruptServer;
+#[cfg(feature = "ai")]
 use crate::grpc::ai::session::pb::ai_session_server::AiSessionServer;
 use crate::grpc::history::pb::history_server::HistoryServer;
 use crate::grpc::userio::pb::user_io_server::UserIoServer;
@@ -32,6 +34,8 @@ pub mod events;
 mod flusher;
 pub mod grpc;
 pub(crate) mod history_journal;
+#[cfg(feature = "ai")]
+pub mod interrupt;
 #[cfg(feature = "octavo")]
 mod octavo;
 mod output_capture;
@@ -46,7 +50,7 @@ mod sync;
 // Re-export client helpers
 pub use client::HistoryClient;
 #[cfg(feature = "ai")]
-pub use client::{AiClient, ThreadsClient};
+pub use client::{AiClient, InterruptClient, ThreadsClient};
 // Re-export components
 pub use components::SearchComponent;
 pub use daemon::{AnyComponent, Daemon, DaemonBuilder, DaemonHandle};
@@ -179,6 +183,18 @@ pub async fn boot(
     });
 
     #[cfg(feature = "ai")]
+    let interrupt_engine = {
+        let retriever = Arc::new(interrupt::retrieve::DaemonRetriever::new(
+            ai_session_db.clone(),
+            handle.history_db().clone(),
+            handle.clone(),
+        ));
+        let engine = interrupt::InterruptEngine::new(&settings, retriever);
+        engine.spawn_sweep();
+        engine
+    };
+
+    #[cfg(feature = "ai")]
     let ai_session_projector =
         ai_session_db.map(|db| ai_session_capture.recovery().spawn_projector(records, db));
     #[cfg(not(feature = "ai"))]
@@ -202,6 +218,9 @@ pub async fn boot(
         grpc::AiSessionService::new(ai_session_capture.clone()).with_daemon(handle.clone()),
     )
     .max_decoding_message_size(usize::MAX);
+    #[cfg(feature = "ai")]
+    let interrupt_service =
+        InterruptServer::new(grpc::InterruptService::new(interrupt_engine.clone()));
 
     // Start all components first (so gRPC services can work)
     daemon.start_components().await?;
@@ -212,6 +231,8 @@ pub async fn boot(
         let watcher_handle = handle.clone();
         #[cfg(feature = "ai")]
         let ai_session_capture = ai_session_capture.clone();
+        #[cfg(feature = "ai")]
+        let interrupt_watcher = interrupt_engine.clone();
         tokio::spawn(async move {
             tracing::info!("config file watcher started");
             while settings_rx.changed().await.is_ok() {
@@ -220,6 +241,8 @@ pub async fn boot(
                 let new_settings = (*settings_rx.borrow()).clone();
                 #[cfg(feature = "ai")]
                 ai_session_capture.set_capture(new_settings.threads.enabled);
+                #[cfg(feature = "ai")]
+                interrupt_watcher.apply_settings(&new_settings);
                 watcher_handle.apply_settings(new_settings).await;
             }
             tracing::debug!("config file watcher stopped");
@@ -244,6 +267,8 @@ pub async fn boot(
         search: search_service.build(handle.clone()),
         #[cfg(feature = "ai")]
         ai_session: ai_session_service,
+        #[cfg(feature = "ai")]
+        interrupt: interrupt_service,
         userio: UserIoServer::new(userio),
         #[cfg(feature = "octavo")]
         octavo: grpc::octavo::pb::threads_server::ThreadsServer::new(grpc::OctavoService::new(
@@ -256,6 +281,8 @@ pub async fn boot(
     };
 
     // Stop all components on shutdown, even when starting the server or running the loop failed.
+    #[cfg(feature = "ai")]
+    interrupt_engine.stop();
     daemon.stop_components().await;
 
     run_result?;

@@ -51,11 +51,12 @@ interface AtuinResult {
 // What opencode hands its tool hooks: the call (`id`) and its input, and after
 // it ran, how it ended.
 interface ToolCall {
+	sessionID: string;
 	tool: string;
 	id: string;
 	input: unknown;
 	status?: "completed" | "error";
-	result?: { metadata?: { exit?: unknown; status?: unknown; timeout?: unknown } };
+	result?: { content?: unknown[]; metadata?: { exit?: unknown; status?: unknown; timeout?: unknown } };
 }
 
 // What opencode hands `create.before`: the shell it is about to start. Its
@@ -73,6 +74,13 @@ interface OpencodeEvent {
 }
 
 interface Hooks {
+	session: {
+		get(input: { sessionID: string }): Promise<{ location: { directory: string } }>;
+		hook(name: "prompt", fn: (event: {
+			sessionID: string;
+			prompt: { text: string };
+		}) => Promise<void>): unknown;
+	};
 	event: {
 		subscribe(): AsyncIterable<OpencodeEvent>;
 	};
@@ -90,7 +98,7 @@ interface Hooks {
  * Spawned without a shell: a recorded command is arbitrary text that has to
  * reach Atuin as a single argv entry unmangled.
  */
-function atuin(args: string[], cwd: string, input?: string): Promise<AtuinResult> {
+function atuin(args: string[], cwd: string, input?: string, timeout = ATUIN_TIMEOUT_MS): Promise<AtuinResult> {
 	return new Promise((resolve) => {
 		let child: ReturnType<typeof spawn>;
 		try {
@@ -105,7 +113,7 @@ function atuin(args: string[], cwd: string, input?: string): Promise<AtuinResult
 
 		let stdout = "";
 		let settled = false;
-		const timer = setTimeout(() => child.kill("SIGKILL"), ATUIN_TIMEOUT_MS);
+		const timer = setTimeout(() => child.kill("SIGKILL"), timeout);
 
 		const settle = (result: AtuinResult) => {
 			if (settled) return;
@@ -128,6 +136,38 @@ function atuin(args: string[], cwd: string, input?: string): Promise<AtuinResult
 async function sessionStarted(sessionId: string, cwd: string): Promise<void> {
 	const event = { hook_event_name: "SessionStart", session_id: sessionId, cwd };
 	await atuin(["hook", ATUIN_AUTHOR], cwd, JSON.stringify(event));
+}
+
+// Only poll tools for sessions where the prompt hook returned an opt-in response.
+const interruptSessions = new Set<string>();
+
+// Prompts stay on stdin. The daemon judges in the background, so a later
+// prompt or tool completion can pick up a result without waiting for a model.
+async function interrupt(sessionID: string, cwd: string, prompt?: string) {
+	if (!sessionID || process.env.ATUIN_INTERRUPT_EVALUATOR === "1") return;
+	if (prompt === undefined && !interruptSessions.has(sessionID)) return;
+	const event = {
+		hook_event_name: prompt === undefined ? "PreToolUse" : "UserPromptSubmit",
+		session_id: sessionID,
+		cwd,
+		prompt,
+	};
+	const result = await atuin(["hook", ATUIN_AUTHOR], cwd, JSON.stringify(event), 500);
+	if (result.code !== 0) return;
+	if (!result.stdout.trim()) {
+		interruptSessions.delete(sessionID);
+		return;
+	}
+	if (prompt !== undefined) {
+		interruptSessions.delete(sessionID);
+		if (interruptSessions.size >= MAX_PROPOSED) {
+			const oldest = interruptSessions.values().next().value;
+			if (oldest !== undefined) interruptSessions.delete(oldest);
+		}
+		interruptSessions.add(sessionID);
+	}
+	const context = JSON.parse(result.stdout)?.hookSpecificOutput?.additionalContext;
+	if (typeof context === "string" && context.length > 0) return context;
 }
 
 async function startHistory(
@@ -183,6 +223,24 @@ function exitCodeOf(call: ToolCall): number {
 // not recorded.
 function setup(ctx: Hooks) {
 	void followSessions(ctx);
+
+	ctx.session.hook("prompt", ({ sessionID, prompt }) =>
+		swallowFailures(async () => {
+			if (!prompt.text?.trim()) return;
+			const { location } = await ctx.session.get({ sessionID });
+			const context = await interrupt(sessionID, location.directory, prompt.text);
+			if (context) prompt.text += "\n\n" + context;
+		}),
+	);
+
+	ctx.tool.hook("execute.after", (call) =>
+		swallowFailures(async () => {
+			if (!interruptSessions.has(call.sessionID) || call.status !== "completed" || !Array.isArray(call.result?.content)) return;
+			const { location } = await ctx.session.get({ sessionID: call.sessionID });
+			const context = await interrupt(call.sessionID, location.directory);
+			if (context) call.result.content.push({ type: "text", text: context });
+		}),
+	);
 
 	// Commands proposed, keyed by tool call ID.
 	const proposed = new Map<string, Proposal>();

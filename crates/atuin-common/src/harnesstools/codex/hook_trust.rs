@@ -20,8 +20,10 @@ use crate::path::{AbsPathBuf, PathBufExt as _};
 /// The events Codex runs atuin's hooks for, as `hooks.json` and the trust key name them.
 const EVENTS: &[(&str, &str)] = &[
     ("SessionStart", "session_start"),
+    ("UserPromptSubmit", "user_prompt_submit"),
     ("PreToolUse", "pre_tool_use"),
     ("PostToolUse", "post_tool_use"),
+    ("Stop", "stop"),
 ];
 
 /// Codex's `config.toml`, read before anything is installed, so a config atuin can't record
@@ -150,15 +152,20 @@ fn atuin_hooks(hooks: &Value, harness: &str) -> Vec<(&'static str, usize, usize,
     found
 }
 
-/// What Codex trusts a hook by: the SHA-256 of the JSON of its event, matcher and handler (its
-/// defaults filled in), keys sorted.
+/// What Codex trusts a hook by: the SHA-256 of the JSON of its event, optional matcher, and
+/// handler (its defaults filled in), keys sorted. Events without a matcher (`UserPromptSubmit`,
+/// `Stop`) omit `"matcher"` from the hashed object, matching Codex >= 0.160.
 fn hash(event: &str, matcher: &Value, command: &str) -> String {
-    let hook = json!({
-        "event_name": event,
-        "hooks": [{"async": false, "command": command, "timeout": 600, "type": "command"}],
-        "matcher": matcher,
-    });
-    format!("sha256:{:x}", Sha256::digest(hook.to_string()))
+    let mut hook = serde_json::Map::new();
+    hook.insert("event_name".to_owned(), json!(event));
+    hook.insert(
+        "hooks".to_owned(),
+        json!([{"async": false, "command": command, "timeout": 600, "type": "command"}]),
+    );
+    if !matcher.is_null() {
+        hook.insert("matcher".to_owned(), matcher.clone());
+    }
+    format!("sha256:{:x}", Sha256::digest(Value::Object(hook).to_string()))
 }
 
 #[cfg(test)]
@@ -197,6 +204,43 @@ mod tests {
     )]
     fn hashes_are_codexs(#[case] event: &str, #[case] command: &str, #[case] expected: &str) {
         assert_eq!(hash(event, &json!("^Bash$"), command), expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn trusts_and_untrusts_matcherless_user_prompt_and_stop_hooks() {
+        let home = tempfile::tempdir().unwrap();
+        let hooks = json!({
+            "hooks": {
+                "SessionStart": [{"matcher": ".*", "hooks": [{"type": "command", "command": COMMAND}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": COMMAND}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": COMMAND}]}],
+            }
+        });
+        std::fs::write(home.path().join("hooks.json"), hooks.to_string()).unwrap();
+
+        let config_of = || config(home.path());
+        assert!(trust(home.path(), "codex", config_of().await.unwrap()).await.unwrap());
+
+        let path =
+            AbsPathBuf::canonicalize(home.path()).unwrap().into_path_buf().joined("hooks.json");
+        let text = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+        let doc: toml_edit::DocumentMut = text.parse().unwrap();
+        let state = doc["hooks"]["state"].as_table_like().unwrap();
+        assert_eq!(
+            state.get(&format!("{}:user_prompt_submit:0:0", path.display())).unwrap()
+                ["trusted_hash"]
+                .as_str()
+                .unwrap(),
+            hash("user_prompt_submit", &Value::Null, COMMAND)
+        );
+        assert_eq!(
+            state.get(&format!("{}:stop:0:0", path.display())).unwrap()["trusted_hash"]
+                .as_str()
+                .unwrap(),
+            hash("stop", &Value::Null, COMMAND)
+        );
+        assert!(untrust(home.path(), "codex", config_of().await.unwrap()).await.unwrap());
     }
 
     fn installed() -> Value {

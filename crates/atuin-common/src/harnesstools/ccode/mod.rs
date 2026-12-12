@@ -1,13 +1,26 @@
 //! Integrations and utilities for interacting with claude code.
 use std::path::PathBuf;
 
-use super::json_hooks::SessionStarts;
+use super::json_hooks::HookStyle;
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
 use super::{Harness, InstallHookError, json_hooks};
 use crate::dirs::home_dir;
 use crate::env::var_nonempty;
 use crate::path::PathBufExt as _;
+
+/// Claude Code lifecycle hooks installed by `atuin setup`:
+/// - `PreToolUse` / `PostToolUse` on shell & edit tools (shell history + interrupt drain/edit tracking)
+/// - `PostToolUseFailure` on shell tools (shell failure exit code + interrupt error context)
+/// - `SessionStart`, `UserPromptSubmit`, `Stop` (thread sharing + interrupt prompt/turn lifecycle)
+const CLAUDE_HOOK_EVENTS: &[(&str, Option<&str>)] = &[
+    ("PreToolUse", Some("^(Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit)$")),
+    ("PostToolUse", Some("^(Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit)$")),
+    ("PostToolUseFailure", Some("^(Bash|PowerShell)$")),
+    ("SessionStart", Some(".*")),
+    ("UserPromptSubmit", None),
+    ("Stop", None),
+];
 
 pub mod rehydrate;
 pub mod session;
@@ -56,8 +69,14 @@ impl Harness for Ccode {
     /// Install the hooks on the current active user's machine
     async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
         let config_path = settings_path();
-        json_hooks::install(&config_path, "^(Bash|PowerShell)$", self.name(), SessionStarts::Heard)
-            .await?;
+        json_hooks::install_events(
+            &config_path,
+            CLAUDE_HOOK_EVENTS,
+            self.name(),
+            HookStyle::Shell,
+            serde_json::json!({}),
+        )
+        .await?;
         Ok(config_path)
     }
 
@@ -134,7 +153,12 @@ mod tests {
         let settings: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(settings["hooks"]["PreToolUse"].is_array(), "{settings}");
-        assert_eq!(settings["hooks"]["PreToolUse"][0]["matcher"], "^(Bash|PowerShell)$");
+        assert_eq!(
+            settings["hooks"]["PreToolUse"][0]["matcher"],
+            "^(Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit)$"
+        );
+        assert!(settings["hooks"]["UserPromptSubmit"].is_array(), "{settings}");
+        assert!(settings["hooks"]["Stop"].is_array(), "{settings}");
         assert!(!dir.path().join(".claude").exists());
     }
 
@@ -161,10 +185,16 @@ mod tests {
 
         let settings: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        for stage in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
+        for (stage, expected) in [
+            ("PreToolUse", "^(Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit)$"),
+            ("PostToolUse", "^(Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit)$"),
+            ("PostToolUseFailure", "^(Bash|PowerShell)$"),
+        ] {
             let entries = settings["hooks"][stage].as_array().unwrap();
             assert_eq!(entries.len(), 1, "{settings}");
-            assert_eq!(entries[0]["matcher"], "^(Bash|PowerShell)$", "{settings}");
+            assert_eq!(entries[0]["matcher"], expected, "{settings}");
         }
+        assert!(settings["hooks"]["UserPromptSubmit"].is_array(), "{settings}");
+        assert!(settings["hooks"]["Stop"].is_array(), "{settings}");
     }
 }

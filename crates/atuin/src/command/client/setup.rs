@@ -3414,9 +3414,9 @@ mod tests {
     #[cfg(feature = "ai")]
     #[rstest]
     fn hookless_agents_are_left_out_of_hook_changes(mut found: Found) {
-        use atuin_common::harnesstools::antigravity::Antigravity;
+        use atuin_common::harnesstools::vibe::Vibe;
 
-        found.connections = vec![(AnyHarness::Antigravity(Antigravity), Connection {
+        found.connections = vec![(AnyHarness::Vibe(Vibe), Connection {
             hooks: false,
             mcp: false,
             plugin: false,
@@ -3428,7 +3428,7 @@ mod tests {
             c.map(|c| c.add.iter().map(Harness::name).collect::<Vec<_>>())
         };
         assert_eq!(names(changes.hooks), Some(vec![]));
-        assert_eq!(names(changes.mcp), Some(vec!["antigravity"]));
+        assert_eq!(names(changes.mcp), Some(vec!["vibe"]));
     }
 
     /// Atuin's mod goes only in an agent with Atuin's hooks, and comes out with them. Here Claude

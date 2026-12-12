@@ -1219,6 +1219,37 @@ impl AiSessionDatabase {
         Ok(out)
     }
 
+    /// Read and decode only the last `limit` messages of `session` (oldest first within the tail),
+    /// avoiding loading or decompressing the entire transcript for long sessions.
+    pub async fn conversation_tail(
+        &self,
+        session: &HarnessSession,
+        limit: usize,
+    ) -> Result<Vec<(u64, Role, Vec<Content>)>, DbError> {
+        let cap = i64::try_from(limit.max(1)).unwrap_or(20);
+        let mut rows: Vec<(Option<String>, String, Option<Vec<u8>>)> = db::query_as(
+            "SELECT (SELECT value FROM interned WHERE id = m.role), m.content, m.content_z FROM \
+             messages m WHERE m.session = (SELECT id FROM sessions WHERE harness = ? AND \
+             session_id = ?) ORDER BY m.timestamp DESC, m.id DESC LIMIT ?",
+        )
+        .bind(session.harness as i64)
+        .bind(session.session.as_ref())
+        .bind(cap)
+        .fetch_all(self.db.pool())
+        .await?;
+        rows.reverse();
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (index, (role, content, content_z)) in (0u64..).zip(rows) {
+            let role = role.as_deref().map(serde_json::from_str::<Role>);
+            let content = Self::read_content(content, content_z);
+            if let (Some(Ok(role)), Ok(content)) = (role, content) {
+                out.push((index, role, content));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn messages(
         &self,
         session: &HarnessSession,

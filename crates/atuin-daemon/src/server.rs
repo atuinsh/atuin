@@ -4,6 +4,8 @@ use crate::components::search::SearchGrpcService;
 use crate::daemon::DaemonHandle;
 use crate::grpc;
 #[cfg(feature = "ai")]
+use crate::grpc::ai::interrupt::pb::interrupt_server::InterruptServer;
+#[cfg(feature = "ai")]
 use crate::grpc::ai::session::pb::ai_session_server::AiSessionServer;
 use crate::grpc::history::pb::history_server::HistoryServer;
 #[cfg(feature = "octavo")]
@@ -25,6 +27,8 @@ pub struct Services {
     pub search: SearchServer<SearchGrpcService>,
     #[cfg(feature = "ai")]
     pub ai_session: AiSessionServer<grpc::AiSessionService>,
+    #[cfg(feature = "ai")]
+    pub interrupt: InterruptServer<grpc::InterruptService>,
     pub userio: UserIoServer<grpc::UserIoService>,
     #[cfg(feature = "octavo")]
     pub octavo: ThreadsServer<grpc::OctavoService>,
@@ -64,7 +68,7 @@ pub fn run_grpc_server(
         .add_service(services.history)
         .add_service(services.search);
     #[cfg(feature = "ai")]
-    let router = router.add_service(services.ai_session);
+    let router = router.add_service(services.ai_session).add_service(services.interrupt);
     let router = router.add_service(services.userio);
     #[cfg(feature = "octavo")]
     let router = router.add_service(services.octavo);

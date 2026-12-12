@@ -44,6 +44,10 @@ mod ai;
 #[cfg(feature = "ai")]
 pub use ai::AiClient;
 #[cfg(feature = "ai")]
+mod interrupt;
+#[cfg(feature = "ai")]
+pub use interrupt::InterruptClient;
+#[cfg(feature = "ai")]
 mod threads;
 #[cfg(feature = "ai")]
 pub use threads::ThreadsClient;

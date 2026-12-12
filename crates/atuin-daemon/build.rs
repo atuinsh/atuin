@@ -37,6 +37,7 @@ fn main() -> std::io::Result<()> {
     if cfg!(feature = "ai") {
         proto_paths.extend([
             "proto/ai/agent.proto",
+            "proto/ai/interrupt.proto",
             "proto/ai/session.proto",
             "proto/octavo.proto",
         ]);

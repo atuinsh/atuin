@@ -306,6 +306,7 @@ mod tests {
     /// and opencode's its version, so their own tests have them.
     #[rstest]
     #[case("amp")]
+    #[case("antigravity")]
     #[case("claude-code")]
     #[case("codex")]
     #[case("copilot")]

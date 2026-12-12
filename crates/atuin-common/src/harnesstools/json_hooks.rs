@@ -17,6 +17,10 @@ const HOOK_EVENT_TYPES: &[&str] = &["PreToolUse", "PostToolUse", "PostToolUseFai
 /// to tell who the session's thread will be shared with before then.
 const SESSION_START: &str = "SessionStart";
 
+/// Additional lifecycle events hooked for harnesses that support Atuin Interrupt (prompt capture,
+/// turn-end delivery).
+const EXTRA_LIFECYCLE_EVENTS: &[&str] = &["UserPromptSubmit", "Stop"];
+
 /// What Atuin's `SessionStart` hook matches: each way a session starts (`startup`, `resume`,
 /// `clear`, `compact`), as a regex both Claude Code and Codex take. A matcher at all, rather than
 /// none, as Codex hashes the hooks it trusts with their matcher.
@@ -32,15 +36,19 @@ pub enum SessionStarts {
 }
 
 /// The events that Atuin hooks, each with the matcher its entry runs under.
-fn hooked_events(matcher: &str, starts: SessionStarts) -> Vec<(&'static str, &str)> {
-    let tools = HOOK_EVENT_TYPES.iter().map(|event| (*event, matcher));
-    let start = (starts == SessionStarts::Heard).then_some((SESSION_START, EVERY_START));
+fn hooked_events(matcher: &str, starts: SessionStarts) -> Vec<(&'static str, Option<&str>)> {
+    let tools = HOOK_EVENT_TYPES.iter().map(|event| (*event, Some(matcher)));
+    let start = (starts == SessionStarts::Heard).then_some((SESSION_START, Some(EVERY_START)));
     tools.chain(start).collect()
 }
 
 /// Every event that an Atuin hook can sit in, which taking Atuin's hooks out looks through.
 fn every_event() -> impl Iterator<Item = &'static str> {
-    HOOK_EVENT_TYPES.iter().copied().chain([SESSION_START])
+    HOOK_EVENT_TYPES
+        .iter()
+        .copied()
+        .chain([SESSION_START])
+        .chain(EXTRA_LIFECYCLE_EVENTS.iter().copied())
 }
 
 /// How a hook entry tells the harness to run `atuin`.
@@ -79,11 +87,24 @@ pub async fn install_in(
     style: HookStyle,
     skeleton: Value,
 ) -> Result<(), InstallHookError> {
+    let events = hooked_events(matcher, starts);
+    install_events(config_path, &events, harness, style, skeleton).await
+}
+
+/// Install an explicit list of `(event_type, optional_matcher)` entries into a Claude-Code-style
+/// JSON hook config at `config_path`.
+///
+/// Entries with `None` matcher omit the `"matcher"` key (matching `UserPromptSubmit` / `Stop` in
+/// Claude Code and Codex >= 0.160 hook trust hashing).
+pub async fn install_events(
+    config_path: &Path,
+    events: &[(&str, Option<&str>)],
+    harness: &str,
+    style: HookStyle,
+    skeleton: Value,
+) -> Result<(), InstallHookError> {
     let hook = hook_entry(crate::atuin_exe::launch_path().await?, harness, style)?;
-    edit_hooks(config_path, skeleton, |hooks| {
-        add_hook_entries(hooks, &hooked_events(matcher, starts), harness, &hook)
-    })
-    .await
+    edit_hooks(config_path, skeleton, |hooks| add_hook_entries(hooks, events, harness, &hook)).await
 }
 
 /// Applies `edit` to the `hooks` object of the JSON config at `config_path`, or of `skeleton`
@@ -131,16 +152,21 @@ async fn edit_hooks(
 /// it and leave them untrusted.
 fn add_hook_entries(
     hooks: &mut Map<String, Value>,
-    events: &[(&str, &str)],
+    events: &[(&str, Option<&str>)],
     harness: &str,
     hook: &Value,
 ) -> Result<bool, InstallHookError> {
     let mut changed = false;
     for (event_type, matcher) in events {
-        let installed = json!({
-            "matcher": matcher,
-            "hooks": [hook],
-        });
+        let installed = match matcher {
+            Some(m) => json!({
+                "matcher": m,
+                "hooks": [hook],
+            }),
+            None => json!({
+                "hooks": [hook],
+            }),
+        };
         changed |= add_hook_entry(hooks, event_type, installed, harness)?;
     }
 

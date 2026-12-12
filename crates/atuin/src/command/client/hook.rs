@@ -14,6 +14,8 @@ use tracing::instrument;
 use super::history;
 
 mod event;
+#[cfg(feature = "daemon")]
+mod interrupt;
 mod wire;
 
 use event::HookEvent;
@@ -98,11 +100,27 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
     // Read whatever the hook is skipped for, so the agent's write of the event never fails.
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
+
+    // Never recurse or pollute history when invoked inside a background judge subprocess!
+    #[cfg(feature = "daemon")]
+    if interrupt::is_evaluator_subprocess() {
+        if interrupt::InterruptHarness::from_any(harness).is_some() {
+            print!("{{}}");
+        }
+        return Ok(());
+    }
+
     let Some(author) = resolve_hook_author(harness.name()) else {
         return Ok(());
     };
 
     if input.trim().is_empty() {
+        #[cfg(feature = "daemon")]
+        if interrupt::InterruptHarness::from_any(harness).is_some()
+            && interrupt::is_interrupt_opted_in(settings)
+        {
+            print!("{{}}");
+        }
         return Ok(());
     }
 
@@ -159,6 +177,14 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
             session_started(settings, author, session_id, &cwd).await;
         }
         None => {}
+    }
+
+    #[cfg(feature = "daemon")]
+    if let Some(irq_harness) = interrupt::InterruptHarness::from_any(harness)
+        && interrupt::is_interrupt_opted_in(settings)
+    {
+        let output = interrupt::handle_hook(irq_harness, &input, settings).await;
+        print!("{output}");
     }
 
     Ok(())
