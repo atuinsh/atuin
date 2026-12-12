@@ -1824,7 +1824,7 @@ async fn a_written_continuation_resumes_or_edits_its_new_session() {
     let failed = Err(NotResumable::NotInstalled("pi".to_owned()));
     assert!(finish_continuation(&mut state, id, failed).is_none());
     let (status, _) = state.status.clone().unwrap();
-    assert_eq!(status, "can't continue in Pi: `pi` isn't installed here (not found on PATH)");
+    assert_eq!(status, "can't continue in Pi: `pi` isn't installed here (not found in PATH)");
     // An answer for a continuation nobody is waiting on changes nothing.
     let stray = Err(NotResumable::Unsupported("x"));
     assert!(finish_continuation(&mut state, id, stray).is_none());

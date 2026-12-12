@@ -18,7 +18,7 @@ steps:
    Atuin's hooks and MCP server out of your agents.
 
    Setup takes Atuin's MCP server and plugin out of Hermes through the `hermes`
-   command. If `hermes` isn't on your `PATH`, remove the `atuin` entry under
+   command. If `hermes` isn't in your `PATH`, remove the `atuin` entry under
    `mcp_servers` in Hermes's `config.yaml` yourself. By default, Hermes keeps
    that file in `~/.hermes`.
 

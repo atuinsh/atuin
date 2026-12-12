@@ -350,7 +350,7 @@ fn remove_from_stages<'a>(
 /// The hook entries that this `atuin` writes for `harness`, in each style.
 ///
 /// Install writes [`crate::atuin_exe::launch_path`], which is either the running executable or an
-/// `atuin` on `PATH`. [`is_atuins`] already matches an executable named `atuin`, so the running
+/// `atuin` in `PATH`. [`is_atuins`] already matches an executable named `atuin`, so the running
 /// executable is the only one to list. Using it also saves `launch_path`'s probes.
 fn this_atuins(harness: &str) -> Vec<Value> {
     let Ok(exe) = crate::os::process::current_exe() else {

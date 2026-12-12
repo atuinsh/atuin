@@ -50,7 +50,7 @@ ENV HOME=/home/dev
 # Binary only. Credentials are NEVER baked in: this image is published to a
 # shared registry, so anything in a layer is readable by anyone who can pull it.
 # Auth arrives at runtime via CLAUDE_CODE_OAUTH_TOKEN (see the sandbox template).
-# The native installer puts the launcher in ~/.local/bin, so it needs to be on
+# The native installer puts the launcher in ~/.local/bin, so it needs to be in
 # PATH for non-login shells (kubectl exec).
 RUN curl -fsSL https://claude.ai/install.sh | bash
 ENV PATH="/home/dev/.local/bin:${PATH}"

@@ -14,7 +14,7 @@
 # Usage: demos/render.sh [tape...]
 #   ATUIN_BIN         the atuin to record (default: target/debug/atuin)
 #   ATUIN_SERVER_BIN  the sync server rigs run (default: target/debug/atuin-server)
-#   BETAMAX           the betamax to run (default: betamax on PATH)
+#   BETAMAX           the betamax to run (default: betamax in PATH)
 #   ANTHROPIC_API_KEY, OPENAI_API_KEY  for the agents the threads demo runs
 set -euo pipefail
 
@@ -53,7 +53,7 @@ history_exits() {
 }
 
 # A HOME seeded from fixtures/home, plus fixtures/<overlay> when given, with
-# atuin on its PATH, the fonts betamax needs, and the fixture history
+# atuin in its PATH, the fonts betamax needs, and the fixture history
 # imported.
 make_home() {
   local home=$1 overlay=${2:-}

@@ -29,7 +29,7 @@ macOS, with Homebrew Bash on macOS.
   `ATUIN_E2E_REQUIRE_SHELLS=1` is set.
 
 The AI session tests write transcripts the way Claude Code, Codex, opencode and
-Pi do (`common/agents.rs`), and put stand-ins for those agents on `PATH` that
+Pi do (`common/agents.rs`), and put stand-ins for those agents in `PATH` that
 print how they were run. Set `ATUIN_E2E_LOG` (an `ATUIN_LOG` filter) to have
 their daemons log more for a failure to show.
 
@@ -48,7 +48,7 @@ Atuin itself detects workspace roots from the filesystem. It doesn't run `jj`.
 Copy a file in [shells/](shells/). `rstest` runs every PTY test against each
 `shells/*.toml` file.
 
-- `shell`: executable on PATH; override with `ATUIN_E2E_<SHELL>`.
+- `shell`: executable in PATH; override with `ATUIN_E2E_<SHELL>`.
 - `args`: optional shell arguments.
 - `rc`: path relative to the temporary home.
 - `script`: `rc` contents. Set the prompt to `E2E_PROMPT> ` with no right prompt.

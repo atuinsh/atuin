@@ -13,7 +13,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 pub const LOCAL_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SESSION: &str = "b9c063b7b7204f81a50e3e0d51031f01";
 
-/// A temporary home with the built binary on PATH and isolated Atuin data.
+/// A temporary home with the built binary in PATH and isolated Atuin data.
 pub struct FreshEnv {
     home: TempDir,
 }
