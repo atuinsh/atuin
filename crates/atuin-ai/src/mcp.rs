@@ -21,13 +21,16 @@ use atuin_client::ai_session::HarnessSession;
 use atuin_client::database::Sqlite;
 use atuin_client::history::{AUTHOR_FILTER_ALL_AGENT, AUTHOR_FILTER_ALL_USER, KNOWN_AGENTS};
 use atuin_client::settings::Settings;
+use atuin_daemon::grpc::versioning::{BUILD_STR, VersionMatchError};
+use atuin_daemon::service::ActiveService;
 use eyre::Result;
 use http::{HeaderName, HeaderValue};
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
-    Implementation, JsonObject, ListToolsResult, MetaObject, PaginatedRequestParams,
-    ProtocolVersion, ResultType, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ClientConfig,
+    ContentBlock, ErrorData, Implementation, JsonObject, ListToolsResult, MetaObject,
+    PaginatedRequestParams, ProtocolVersion, ResultType, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
 };
 use rmcp::service::{Peer, RequestContext, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
@@ -55,7 +58,126 @@ struct AtuinMcp {
     db: Sqlite,
     settings: Arc<Settings>,
     own_session: OwnSession,
+    replacement: Option<Mutex<Option<Replacement>>>,
     octavo: Option<Arc<Remote>>,
+}
+
+/// The builds at each end of a mismatched connection, and the original MCP session start.
+#[derive(Debug, clap::Args)]
+pub struct LocalWorker {
+    daemon: String,
+    parent: String,
+    started: jiff::Timestamp,
+}
+
+impl LocalWorker {
+    fn check_build(&self, installed: &str) -> Result<()> {
+        eyre::ensure!(
+            installed == self.daemon || installed == self.parent,
+            "installed Atuin build {installed} does not match daemon {} or MCP {}",
+            self.daemon,
+            self.parent
+        );
+        Ok(())
+    }
+}
+
+/// Keep the original stdio session alive across an upgrade. A fresh server handles
+/// daemon calls over its own initialized connection, including the call that found the upgrade.
+struct Replacement {
+    build: String,
+    server: RunningService<RoleClient, ClientConfig>,
+    _child: tokio::process::Child,
+}
+
+impl Replacement {
+    async fn start(
+        build: String,
+        started: jiff::Timestamp,
+        client: Option<Implementation>,
+    ) -> Result<Self> {
+        use std::process::Stdio;
+
+        let mut child = tokio::process::Command::new(atuin_common::atuin_exe::launch_path().await?)
+            .args(["mcp", "serve-local", &build, BUILD_STR, &started.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let reader = child.stdout.take().expect("piped stdout");
+        let writer = child.stdin.take().expect("piped stdin");
+        let config = ClientConfig::new(
+            Default::default(),
+            client.unwrap_or_else(Implementation::from_build_env),
+        );
+        let server =
+            tokio::time::timeout(CONNECT_TIMEOUT, config.serve((reader, writer))).await??;
+        Ok(Self {
+            build,
+            server,
+            _child: child,
+        })
+    }
+}
+
+fn daemon_error(error: impl std::fmt::Display) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(format!(
+        "Atuin daemon tool unavailable: {error:#}. History search still works."
+    ))])
+}
+
+fn needs_daemon(tool: &str) -> bool {
+    matches!(
+        tool,
+        "atuin_output"
+            | "atuin_output_search"
+            | "atuin_threads_search"
+            | "atuin_threads_list"
+            | "atuin_threads_read"
+            | "atuin_ai_session_search"
+            | "atuin_ai_session_list"
+            | "atuin_ai_session_read"
+    )
+}
+
+impl AtuinMcp {
+    async fn daemon_peer(
+        &self,
+        client: Option<Implementation>,
+    ) -> Result<Option<Peer<RoleClient>>> {
+        // Git builds can have the same release version and different SHAs. Let the
+        // installed executable decide whether to replace a mismatched daemon. The
+        // long-running parent may itself have been replaced on disk.
+        let Some(slot) = &self.replacement else {
+            ActiveService::ready(&self.settings).await?;
+            return Ok(None);
+        };
+        let build = match ActiveService::find(&self.settings).await {
+            Ok(Some(service)) => match service.ensure_our_build() {
+                Ok(()) => return Ok(None),
+                Err(VersionMatchError::Mismatched { theirs, .. }) => theirs,
+                Err(_) => {
+                    ActiveService::ready(&self.settings).await?;
+                    return Ok(None);
+                }
+            },
+            _ => {
+                ActiveService::ready(&self.settings).await?;
+                return Ok(None);
+            }
+        };
+        let mut slot = slot.lock().await;
+        if let Some(open) =
+            slot.as_ref().filter(|r| r.build == build && !r.server.is_transport_closed())
+        {
+            return Ok(Some(open.server.peer().clone()));
+        }
+        let replacement = Replacement::start(build, self.own_session.started, client).await?;
+        let peer = replacement.server.peer().clone();
+        *slot = Some(replacement);
+        drop(slot);
+        Ok(Some(peer))
+    }
 }
 
 /// This says where Octavo's MCP server is. It is given while the user uploads threads to it.
@@ -301,6 +423,16 @@ impl ServerHandler for AtuinMcp {
             let result = remote.call(request, caller.env_session().as_ref()).await;
             return Ok(client_result(result, feedback).into());
         }
+        if needs_daemon(&request.name) {
+            match self.daemon_peer(client.clone()).await {
+                Ok(None) => {}
+                Ok(Some(peer)) => match peer.call_tool(request).await {
+                    Ok(result) => return Ok(client_result(result, false).into()),
+                    Err(e) => return Ok(client_result(daemon_error(e), feedback).into()),
+                },
+                Err(e) => return Ok(client_result(daemon_error(e), feedback).into()),
+            }
+        }
         let arguments = request.arguments.unwrap_or_default();
         // Bad arguments come back as a tool error, not a JSON-RPC one, so the model sees what was
         // wrong and can retry (MCP SEP-1303); many clients never show protocol errors to it.
@@ -444,7 +576,22 @@ pub async fn cache_tools(settings: &Settings, octavo: Octavo) -> Result<()> {
 /// With `octavo`, the thread tools are Octavo's, as the cache lists them. The daemon keeps the
 /// cache warm and a session refreshes it in the background, so the client does not wait on Octavo
 /// to start. Only a session that finds no cache waits, and for two seconds at most.
-pub async fn run(db: &Sqlite, settings: Arc<Settings>, octavo: Option<Octavo>) -> Result<()> {
+pub async fn run(
+    db: &Sqlite,
+    settings: Arc<Settings>,
+    octavo: Option<Octavo>,
+    worker: Option<LocalWorker>,
+) -> Result<()> {
+    let mut own_session = OwnSession::default();
+    let replacement = if let Some(worker) = worker {
+        worker.check_build(BUILD_STR)?;
+        own_session.started = worker.started;
+        None
+    } else {
+        // Resolve the stable launcher before an upgrade moves the executable.
+        let _ = atuin_common::atuin_exe::launch_path().await;
+        Some(Mutex::new(None))
+    };
     let octavo = match octavo {
         Some(octavo) => {
             let mut remote = Remote::new(&settings, octavo);
@@ -462,7 +609,8 @@ pub async fn run(db: &Sqlite, settings: Arc<Settings>, octavo: Option<Octavo>) -
     let server = AtuinMcp {
         db: db.clone(),
         settings,
-        own_session: OwnSession::default(),
+        own_session,
+        replacement,
         octavo: octavo.filter(|remote| !remote.tools.is_empty()),
     }
     .serve(rmcp::transport::stdio())
@@ -686,6 +834,22 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case("18.28.0+bbbb", true)]
+    #[case("18.28.0+aaaa", true)]
+    #[case("18.28.0+cccc", false)]
+    fn same_version_upgrade_checks_the_full_installed_build(
+        #[case] installed: &str,
+        #[case] accepted: bool,
+    ) {
+        let worker = LocalWorker {
+            daemon: "18.28.0+bbbb".into(),
+            parent: "18.28.0+aaaa".into(),
+            started: jiff::Timestamp::now(),
+        };
+        assert_eq!(worker.check_build(installed).is_ok(), accepted);
+    }
 
     /// MCP clients inject the instructions into the model's system prompt on
     /// every session, so the block must stay small.

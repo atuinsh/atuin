@@ -9,13 +9,14 @@ use eyre::Result;
 #[derive(Parser, Debug)]
 pub struct Cmd {
     #[command(subcommand)]
-    moved: Option<Moved>,
+    command: Option<SubCmd>,
 }
 
-/// What `atuin mcp` did before setup did it, kept so that the scripts still running it say what
-/// to run instead.
 #[derive(Subcommand, Debug)]
-enum Moved {
+enum SubCmd {
+    #[command(hide = true)]
+    ServeLocal(atuin_ai::mcp::LocalWorker),
+    /// Direct scripts using the old install command to setup.
     #[command(hide = true)]
     Install {
         agent: Option<String>,
@@ -24,13 +25,24 @@ enum Moved {
 
 impl Cmd {
     pub async fn run(self, db: &Sqlite, mut settings: Settings) -> Result<()> {
-        if let Some(Moved::Install { agent }) = self.moved {
-            let agents = agent.map_or_else(String::new, |agent| format!(" --agents {agent}"));
-            return Err(super::setup::moved_here("atuin mcp install", &format!("--mcp{agents}")));
-        }
+        let worker = match self.command {
+            Some(SubCmd::Install { agent }) => {
+                let agents = agent.map_or_else(String::new, |agent| format!(" --agents {agent}"));
+                return Err(super::setup::moved_here(
+                    "atuin mcp install",
+                    &format!("--mcp{agents}"),
+                ));
+            }
+            Some(SubCmd::ServeLocal(worker)) => Some(worker),
+            None => None,
+        };
         settings.mcp.feedback &= cfg!(feature = "sync");
-        let octavo = octavo(&settings).await;
-        Box::pin(atuin_ai::mcp::run(db, Arc::new(settings), octavo)).await
+        let octavo = if worker.is_none() {
+            octavo(&settings).await
+        } else {
+            None
+        };
+        Box::pin(atuin_ai::mcp::run(db, Arc::new(settings), octavo, worker)).await
     }
 }
 

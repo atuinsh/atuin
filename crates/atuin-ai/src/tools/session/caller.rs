@@ -17,7 +17,7 @@ const START_SLACK: Duration = Duration::from_secs(10);
 
 /// Per-server state: when and where the server started.
 pub struct OwnSession {
-    started: Timestamp,
+    pub(crate) started: Timestamp,
     cwd: Option<PathBuf>,
 }
 
