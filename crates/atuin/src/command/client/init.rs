@@ -1,5 +1,6 @@
 use atuin_client::settings::{Settings, Tmux};
 use atuin_common::env::var_os;
+use atuin_common::shell::Shell as CommonShell;
 use atuin_common::userio;
 use clap::{Parser, ValueEnum};
 use enumset::{EnumSet, EnumSetType};
@@ -17,6 +18,8 @@ mod zsh;
 
 #[derive(Parser, Debug)]
 pub struct Cmd {
+    /// Shell to generate init for. Defaults to detecting the parent shell.
+    #[arg(default_value = "auto", value_parser = parse_init_shell)]
     shell: Shell,
 
     #[command(flatten)]
@@ -196,6 +199,17 @@ pub enum Shell {
     Xonsh,
     #[value(help = fl!("value-init-shell-powershell"))]
     PowerShell,
+}
+
+fn parse_init_shell(name: &str) -> Result<Shell, String> {
+    if name == "auto" {
+        let detected = CommonShell::current();
+        return Shell::from_str(&detected.to_string(), true).map_err(|_| {
+            "Could not detect the current shell. Pass zsh, bash, fish, nu, xonsh, or powershell."
+                .to_owned()
+        });
+    }
+    Shell::from_str(name, false)
 }
 
 impl Shell {

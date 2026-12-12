@@ -208,7 +208,7 @@ atuin setup --only --shell-history --shells zsh,fish
 
 === "zsh"
 
-    Run setup, which adds `eval "$(atuin init zsh)"` to `$ZDOTDIR/.zshrc`, or to `~/.zshrc` when
+    Run setup, which adds `eval "$(atuin init)"` to `$ZDOTDIR/.zshrc`, or to `~/.zshrc` when
     `ZDOTDIR` isn't set:
 
     ```shell
@@ -243,7 +243,7 @@ atuin setup --only --shell-history --shells zsh,fish
         Atuin works best in bash when using [ble.sh](https://github.com/akinomyoga/ble.sh) >= 0.4.
 
         With ble.sh (>= 0.4) installed and loaded in `~/.bashrc`, run setup, which adds
-        `eval "$(atuin init bash)"` to the end of your `~/.bashrc`:
+        `eval "$(atuin init)"` to the end of your `~/.bashrc`:
 
         ```shell
         atuin setup --only --shell-history --shells bash
@@ -272,7 +272,7 @@ atuin setup --only --shell-history --shells zsh,fish
 
         As of Atuin 18.18.0, `atuin init bash` will automatically load bash-preexec if no other
         preexec backend has been loaded (ble.sh or an external copy of bash-preexec). To use the
-        built-in copy, run setup, which adds `eval "$(atuin init bash)"` to your `~/.bashrc`:
+        built-in copy, run setup, which adds `eval "$(atuin init)"` to your `~/.bashrc`:
 
         ```shell
         atuin setup --only --shell-history --shells bash

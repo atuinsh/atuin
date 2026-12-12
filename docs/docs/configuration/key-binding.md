@@ -53,7 +53,7 @@ You can also set the environment variable `ATUIN_NOBIND` to completely disable a
 ```shell
 ## Do not bind any keys
 export ATUIN_NOBIND="true"
-eval "$(atuin init zsh)"
+eval "$(atuin init)"
 ```
 
 You can then choose to bind Atuin if needed, do this after the call to init.
@@ -86,7 +86,7 @@ To bind a key of your choice instead, set `bind_ai_resume = false` and add the k
 === "zsh"
 
     ```shell
-    eval "$(atuin init zsh)"
+    eval "$(atuin init)"
     bindkey -M emacs '^x^r' atuin-ai-resume
     bindkey -M viins '^x^r' atuin-ai-resume-viins
     bindkey -M vicmd '^x^r' atuin-ai-resume-vicmd
@@ -95,7 +95,7 @@ To bind a key of your choice instead, set `bind_ai_resume = false` and add the k
 === "bash"
 
     ```shell
-    eval "$(atuin init bash)"
+    eval "$(atuin init)"
     atuin-bind -m emacs      '\C-x\C-r' atuin-ai-resume-emacs
     atuin-bind -m vi-insert  '\C-x\C-r' atuin-ai-resume-viins
     atuin-bind -m vi-command '\C-x\C-r' atuin-ai-resume-vicmd
@@ -153,7 +153,7 @@ Note: instead use the widget names `_atuin_search_widget` and `_atuin_up_search_
 
 ```shell
 export ATUIN_NOBIND="true"
-eval "$(atuin init zsh)"
+eval "$(atuin init)"
 
 bindkey '^r' atuin-search
 
@@ -203,7 +203,7 @@ determined in combination with the config
 
 ```shell
 export ATUIN_NOBIND="true"
-eval "$(atuin init bash)"
+eval "$(atuin init)"
 
 # bind to ctrl-r, add any other bindings you want here too
 atuin-bind '\C-r' atuin-search
