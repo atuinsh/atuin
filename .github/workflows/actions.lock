@@ -34,7 +34,6 @@ workflows:
         - 'actions/download-artifact@v8'
         - 'actions/setup-node@v7'
         - 'actions/upload-artifact@v7'
-        - 'pandoc/actions@v1'
     '.github/workflows/update-nix-deps.yml':
         - 'actions/checkout@v7'
         - 'determinatesystems/nix-installer-action@v23'
@@ -135,7 +134,7 @@ dependencies:
         repo_id: 288485773
     'dtolnay/rust-toolchain@stable':
         ref: 'stable'
-        commit: 'sha1-39008827e6b4319a349e9a42dfc90579dd25f1ca'
+        commit: 'sha1-e3de266d830a87de7ef0d2a8fd0427848d6e58f1'
         owner_id: 1940490
         repo_id: 260749683
     'github/gh-actions-lock@verify/v0.5.1':
@@ -148,11 +147,6 @@ dependencies:
         commit: 'sha1-271ff311a4947af354c6abcd696a306553b9ec18'
         owner_id: 10247
         repo_id: 244608449
-    'pandoc/actions@v1':
-        ref: 'v1'
-        commit: 'sha1-86321b6dd4675f5014c611e05088e10d4939e09e'
-        owner_id: 33763444
-        repo_id: 524033979
     'pedrolamas/handlebars-action@2995d7eadacbc8f2f6ab8431a01d84a5fa3b8bb4':
         ref: 'v2.4.0'
         commit: 'sha1-2995d7eadacbc8f2f6ab8431a01d84a5fa3b8bb4'
