@@ -58,7 +58,7 @@ const SNIPPET_TOKENS: usize = 32;
 
 /// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
 /// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 /// How much more a title match weighs than a body match in bm25.
 const TITLE_WEIGHT: f64 = 5.0;
@@ -2662,6 +2662,26 @@ mod tests {
             call_row("forkfork", Some("fork"), "f1", 20, Some("B"), 3),
             call_row("forkfork", Some("fork"), "g1", 30, Some("C"), 1),
         ]
+    }
+
+    /// A lookup of a model call's rows reads the turn index, which holds only the rows with a
+    /// `turn_id`: comparing `turn_id` rules out the rows without one.
+    #[rstest]
+    #[case::by_call("SELECT session FROM messages WHERE harness = ? AND turn_id = ?")]
+    #[case::by_shared_call(
+        "SELECT o.session FROM messages m CROSS JOIN messages o ON o.harness = m.harness AND \
+         o.turn_id = m.turn_id WHERE m.session = ?"
+    )]
+    #[tokio::test]
+    async fn a_call_is_looked_up_through_the_turn_index(#[case] sql: &str) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let plan: Vec<(i64, i64, i64, String)> =
+            db::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .fetch_all(db.db.pool())
+                .await
+                .unwrap();
+        let plan: Vec<&str> = plan.iter().map(|(_, _, _, detail)| detail.as_str()).collect();
+        assert!(plan.iter().any(|d| d.contains("INDEX messages_harness_turn_session")), "{plan:?}");
     }
 
     #[rstest]
