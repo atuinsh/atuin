@@ -100,13 +100,19 @@ impl Reader {
         F: FnOnce(&Connection) -> Result<T, DbError> + Send + 'static,
     {
         let this = self.clone();
+        // Dropping a blocking task's JoinHandle does not stop the task. Keep
+        // the sole owner here so SQLite can observe cancellation between VM steps.
+        let active = Arc::new(());
+        let owner = Arc::downgrade(&active);
         let task = tokio::task::spawn_blocking(move || {
             let pooled = this.pool.lock().pop();
             let conn = match pooled {
                 Some(conn) => conn,
                 None => this.open_conn()?,
             };
+            conn.progress_handler(10_000, Some(move || owner.strong_count() == 0))?;
             let result = f(&conn);
+            conn.progress_handler(0, None::<fn() -> bool>)?;
             if result.is_ok() {
                 let mut pool = this.pool.lock();
                 if pool.len() < MAX_POOLED_CONNS {
@@ -1398,6 +1404,32 @@ mod tests {
     use rusqlite::{Connection, StatementStatus};
 
     use super::{AiSessionDatabase, FilteredSession, GroupKey, MESSAGE_RANGE_SQL};
+
+    #[rstest]
+    #[tokio::test]
+    async fn dropping_a_reader_interrupts_sqlite() {
+        let reader = super::Reader::new(":memory:".into(), false);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let (done, result) = tokio::sync::oneshot::channel();
+        let read = reader.run(move |conn| {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            let scan = conn.execute_batch(
+                "WITH RECURSIVE numbers(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM numbers WHERE \
+                 x<100000)
+                 SELECT sum(x) FROM numbers",
+            );
+            done.send(scan.err().and_then(|err| err.sqlite_error_code())).unwrap();
+            Ok(())
+        });
+        tokio::select! {
+            started = ready => started.unwrap(),
+            result = read => panic!("reader stopped early: {result:?}"),
+        }
+        resume.send(()).unwrap();
+        assert_eq!(result.await.unwrap(), Some(rusqlite::ErrorCode::OperationInterrupted));
+    }
 
     #[rstest]
     #[case("deploy*", 2)]

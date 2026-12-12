@@ -68,7 +68,7 @@ schemars = { workspace = true }
 serde_with = { workspace = true }
 sql-builder = { workspace = true }
 sqlx = { workspace = true, features = ["sqlite", "regexp"] }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["hooks"] }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }

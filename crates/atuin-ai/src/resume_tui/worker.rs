@@ -200,31 +200,35 @@ async fn searches(
         else {
             unreachable!("only searches use this channel");
         };
-        // Count the preview itself toward the quiet period. A newer keystroke
-        // supersedes both the timer and the pending full scan.
-        let settle = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
-        if preview
-            && !filter.text.trim().is_empty()
-            && let Some(rows) = source.search_preview(&filter).await
-        {
-            let rows = Ok(with_forks(source.as_ref(), rows).await);
-            if responses.send(Response::Results { generation, rows }).is_err() {
-                return;
+        let search = async {
+            // Count the preview itself toward the quiet period.
+            let settle = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+            if preview
+                && !filter.text.trim().is_empty()
+                && let Some(rows) = source.search_preview(&filter).await
+            {
+                let rows = Ok(with_forks(source.as_ref(), rows).await);
+                responses.send(Response::Results { generation, rows })?;
+                tokio::time::sleep_until(settle).await;
             }
-            if let Ok(newer) = tokio::time::timeout_at(settle, requests.recv()).await {
-                next = newer;
-                continue;
-            }
-        }
-        let rows = match source.search(&filter).await {
-            Ok(rows) => Ok(with_forks(source.as_ref(), rows).await),
-            Err(e) => Err(format!("{e:#}")),
+            let rows = match source.search(&filter).await {
+                Ok(rows) => Ok(with_forks(source.as_ref(), rows).await),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            responses.send(Response::Results { generation, rows })
         };
-        let response = Response::Results { generation, rows };
-        if responses.send(response).is_err() {
-            return;
-        }
-        next = requests.recv().await;
+        // Drop stale work even when the full scan has already started. The
+        // sidecar reader interrupts SQLite when its future is dropped.
+        next = tokio::select! {
+            biased;
+            newer = requests.recv() => newer,
+            result = search => {
+                if result.is_err() {
+                    return;
+                }
+                requests.recv().await
+            }
+        };
     }
 }
 
@@ -475,7 +479,11 @@ mod tests {
             Some(Vec::new())
         }
 
-        async fn search(&self, _: &SessionFilter) -> eyre::Result<Vec<SessionRow>> {
+        async fn search(&self, filter: &SessionFilter) -> eyre::Result<Vec<SessionRow>> {
+            if filter.text == "blocked" {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                self.gate.acquire().await?.forget();
+            }
             Ok(vec![fake::row(HarnessKind::ClaudeCode, "found", "t")])
         }
 
@@ -497,6 +505,42 @@ mod tests {
 
     fn session(id: &str) -> HarnessSession {
         fake::row(HarnessKind::ClaudeCode, id, "t").handle
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_new_query_interrupts_an_in_flight_complete_search() {
+        let source = Arc::new(SlowPreviews {
+            gate: Semaphore::new(0),
+            started: AtomicUsize::new(0),
+            previewed: Mutex::new(Vec::new()),
+        });
+        let (tx, mut rx) = spawn(source.clone(), Arc::new(FakeResumer::default()));
+        let mut filter = roots();
+        filter.text = "blocked".into();
+        tx.send(Request::Search {
+            generation: 1,
+            filter,
+            preview: false,
+        });
+        while source.started.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        tx.send(Request::Search {
+            generation: 2,
+            filter: roots(),
+            preview: true,
+        });
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("new query must not wait for the blocked scan");
+        assert!(matches!(
+            response,
+            Some(Response::Results {
+                generation: 2,
+                rows: Ok(_)
+            })
+        ));
     }
 
     #[rstest]
