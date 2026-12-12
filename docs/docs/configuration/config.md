@@ -988,6 +988,22 @@ By using `auto` a preview is shown, if the command is longer than the width of t
 strategy = "auto"
 ```
 
+## MCP
+
+### `feedback`
+
+Default: `true`
+
+When you're signed in and sync automatically with Atuin Hub, `atuin mcp` lets
+agents [send feedback to the Atuin team](../ai/mcp.md#atuin_submit_feedback).
+Set `feedback = false` to disable the tool and the prompts in tool results.
+Feedback is always off if you self-host or have automatic sync turned off.
+
+```toml
+[mcp]
+feedback = false
+```
+
 ## tmux
 
 When you're inside tmux, open the search UI in a

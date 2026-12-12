@@ -1,4 +1,5 @@
 use std::io::{self, IsTerminal};
+use std::path::Path;
 use std::sync::Arc;
 
 use atuin_client::auth::{self, AuthClient, AuthResponse};
@@ -17,6 +18,7 @@ use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 
 use super::PasswordArg;
+use super::reset_store::{self, Outcome};
 use crate::error::CliError;
 use crate::i18n::fl;
 
@@ -36,8 +38,27 @@ pub struct Cmd {
     #[clap(long, short, help = fl!("arg-totp-code"))]
     pub totp_code: Option<SecretString>,
 
+    #[clap(long, help = fl!("arg-account-login-reset-store"))]
+    pub reset_store: bool,
+
     #[clap(long, hide = true)]
     pub from_registration: bool,
+}
+
+/// When `atuin login` offers to delete the synced data and start over with this machine's key.
+#[derive(Clone, Copy, Debug)]
+enum ResetStore {
+    /// Offer the reset as soon as the server rejects the key.
+    Allowed,
+    /// Log out if the server rejects every key that the user gives.
+    NotAllowed,
+}
+
+/// Whether `atuin login` can ask for another key after the server rejects one.
+#[derive(Clone, Copy, Debug)]
+enum KeyRetry {
+    Prompt,
+    Never,
 }
 
 /// Read a line from stdin, returning `None` at end of input. The distinction
@@ -53,6 +74,12 @@ fn get_input<T: for<'a> From<&'a str>>() -> Result<Option<T>> {
 
 impl Cmd {
     pub async fn run(&self, settings: &Arc<Settings>, store: &SqliteStore) -> Result<()> {
+        // Deleting the synced data can't be undone, so only a user at a terminal who types
+        // `delete` and the account's username can confirm it.
+        if self.reset_store && !io::stdin().is_terminal() {
+            bail!(fl!("login-reset-needs-terminal"));
+        }
+
         match settings.resolve_sync_auth().await {
             SyncAuth::Hub { .. } => {
                 userio::log::info!("account-hub-authenticated");
@@ -78,12 +105,20 @@ impl Cmd {
         #[cfg(feature = "daemon")]
         tell_daemon_logged_in(settings).await;
 
-        verify_key_against_remote(settings, store, self.interactive()).await
+        let reset = if self.reset_store {
+            ResetStore::Allowed
+        } else {
+            ResetStore::NotAllowed
+        };
+        verify_key_against_remote(settings, store, self.key_retry(), reset).await
     }
 
-    /// Whether a rejected key can be corrected by asking for another one.
-    fn interactive(&self) -> bool {
-        self.scripted_key().is_none() && io::stdin().is_terminal()
+    fn key_retry(&self) -> KeyRetry {
+        if self.scripted_key().is_none() && io::stdin().is_terminal() {
+            KeyRetry::Prompt
+        } else {
+            KeyRetry::Never
+        }
     }
 
     fn scripted_key(&self) -> Option<SecretString> {
@@ -230,13 +265,13 @@ impl Cmd {
             url = atuin_common::docs::url("guide/sync/#login")
         );
 
-        let interactive = self.interactive();
+        let retry = self.key_retry();
         let mut flag_key = self.scripted_key();
 
         loop {
             let key = match flag_key.take() {
                 Some(key) => key,
-                None => match read_user_input::<SecretString>(&fl!("prompt-key-or-existing")) {
+                None => match read_key(&key_prompt(key_path)) {
                     Some(key) => key,
                     // Stdin is exhausted, so re-prompting would spin forever.
                     None => bail!(fl!("login-no-key-provided")),
@@ -245,11 +280,20 @@ impl Cmd {
 
             if key.expose_secret().is_empty() {
                 if !key_path.exists() {
-                    if !interactive {
-                        bail!(fl!("login-no-key-found"));
+                    let key = paseto_v4::Key::try_load_or_generate(key_path)
+                        .context(fl!("login-key-generate-failed"))?;
+                    userio::log::info!("login-key-generated");
+                    // A running daemon may still hold the key that the missing key file held.
+                    #[cfg(feature = "daemon")]
+                    restart_daemon_after_key_change(settings, DaemonBeforeKeyChange::Untouched)
+                        .await;
+                    // A sync would upload the local records as they are, so records that the new
+                    // key can't read would end up on the server, where no key can read them.
+                    if store.verify(&key).await.is_err() {
+                        delete_sessions(settings).await;
+                        bail!(fl!("login-key-generated-unreadable-local"));
                     }
-                    userio::log::warn!("login-no-key-found");
-                    continue;
+                    return Ok(());
                 }
 
                 paseto_v4::Key::try_load_from_path(key_path).context(fl!(
@@ -263,12 +307,21 @@ impl Cmd {
             // The key may be EITHER base64 or a bip39 mnemonic.
             match paseto_v4::Key::try_from_mnemonic(key.expose_secret()) {
                 Ok(key) => return store_key(settings, store, &key).await,
-                Err(err) if interactive => {
+                Err(err) if matches!(retry, KeyRetry::Prompt) => {
                     userio::log::warn!("login-key-try-again", error = err.to_string());
                 }
                 Err(err) => return Err(err.into()),
             }
         }
+    }
+}
+
+/// The prompt for a key, which says what a blank answer will do with the key file at `key_path`.
+fn key_prompt(key_path: &Path) -> String {
+    if key_path.exists() {
+        fl!("prompt-key-or-existing")
+    } else {
+        fl!("prompt-key-or-generate")
     }
 }
 
@@ -296,9 +349,12 @@ pub async fn store_key(
     // or launchd runs can't be stopped from here, only restarted after. One can be running without
     // `daemon.enabled`, started by `atuin threads`.
     #[cfg(feature = "daemon")]
-    let stopped = match ActiveService::find(settings).await {
-        Ok(Some(daemon)) => daemon.stop().await.is_ok(),
-        _ => false,
+    let before = match ActiveService::find(settings).await {
+        Ok(Some(daemon)) => match daemon.stop().await {
+            Ok(()) => DaemonBeforeKeyChange::Stopped,
+            Err(_) => DaemonBeforeKeyChange::Untouched,
+        },
+        _ => DaemonBeforeKeyChange::Untouched,
     };
 
     userio::log::info!("login-reencrypting");
@@ -309,11 +365,28 @@ pub async fn store_key(
     key.overwrite_path(key_path)?;
 
     #[cfg(feature = "daemon")]
-    if let Err(e) = start_daemon(settings, stopped).await {
-        eprintln!("{}", fl!("login-daemon-start-failed", error = format!("{e:#}")));
-    }
+    restart_daemon_after_key_change(settings, before).await;
 
     Ok(())
+}
+
+/// What `atuin login` did to the daemon before it changed the key file.
+#[cfg(feature = "daemon")]
+#[derive(Clone, Copy, Debug)]
+enum DaemonBeforeKeyChange {
+    /// `atuin login` stopped a running daemon.
+    Stopped,
+    /// `atuin login` left the daemon as it was.
+    Untouched,
+}
+
+/// Start the daemon if `atuin login` stopped it, or restart a running daemon so that it loads the
+/// new key, and tell the user if the start or restart fails.
+#[cfg(feature = "daemon")]
+async fn restart_daemon_after_key_change(settings: &Settings, before: DaemonBeforeKeyChange) {
+    if let Err(e) = start_daemon(settings, before).await {
+        eprintln!("{}", fl!("login-daemon-start-failed", error = format!("{e:#}")));
+    }
 }
 
 /// Tells a running daemon of the session just saved, so the uploads it holds back for one go now.
@@ -336,9 +409,9 @@ pub async fn tell_daemon_logged_in(settings: &Settings) {
 /// Start the daemon on the new key if it was stopped, and restart one running on the old key, such
 /// as one a shell hook started while it was stopped.
 #[cfg(feature = "daemon")]
-async fn start_daemon(settings: &Settings, stopped: bool) -> Result<()> {
+async fn start_daemon(settings: &Settings, before: DaemonBeforeKeyChange) -> Result<()> {
     let running = ActiveService::find(settings).await?;
-    if running.is_none() && !stopped {
+    if running.is_none() && matches!(before, DaemonBeforeKeyChange::Untouched) {
         return Ok(());
     }
 
@@ -354,10 +427,12 @@ async fn start_daemon(settings: &Settings, stopped: bool) -> Result<()> {
 async fn verify_key_against_remote(
     settings: &Arc<Settings>,
     store: &SqliteStore,
-    interactive: bool,
+    retry: KeyRetry,
+    reset: ResetStore,
 ) -> Result<()> {
-    let mut key = paseto_v4::Key::try_load_from_path(&settings.key_path)
+    let machine_key = paseto_v4::Key::try_load_from_path(&settings.key_path)
         .context(fl!("login-key-load-failed"))?;
+    let mut typed_key = None;
 
     // Build the session once (this hits the network). The key can change between retries below, so
     // each iteration re-keys the shared session rather than reconnecting.
@@ -371,33 +446,12 @@ async fn verify_key_against_remote(
         .connect()
         .await?;
     loop {
-        let check = session.keyed(&key).key_valid().await;
-        match check {
+        let key = typed_key.as_ref().unwrap_or(&machine_key);
+        match session.keyed(key).key_valid().await {
             // Only persist a key the server has confirmed can read the data, so
             // that cancelling out of a retry leaves the local store as it was.
-            None => return store_key(settings, store, &key).await,
-            Some(SyncError::WrongKey) => {
-                if !interactive {
-                    return Err(logout_wrong_key(settings).await.into());
-                }
-
-                userio::log::warn!("login-key-mismatch");
-                userio::log::info!("login-key-find-correct");
-
-                let input = read_user_input::<SecretString>(&fl!("prompt-key-or-logout"));
-                match input {
-                    Some(input) if !input.expose_secret().is_empty() => {
-                        match paseto_v4::Key::try_from_mnemonic(input.expose_secret()) {
-                            Ok(candidate) => key = candidate,
-                            Err(err) => {
-                                userio::log::warn!("login-key-try-again", error = err.to_string());
-                            }
-                        }
-                    }
-                    // A blank line or exhausted stdin both mean "give up".
-                    _ => return Err(logout_wrong_key(settings).await.into()),
-                }
-            }
+            None => return store_key(settings, store, key).await,
+            Some(SyncError::WrongKey) => {}
             Some(e) => {
                 // Non-key error (e.g. transient network issue). Don't fail the
                 // login — the user is authenticated and can sync later when the
@@ -406,17 +460,69 @@ async fn verify_key_against_remote(
                 return Ok(());
             }
         }
+
+        match (reset, retry) {
+            (ResetStore::Allowed, _) => {
+                return reset_or_log_out(settings, store, &session, key).await;
+            }
+            (ResetStore::NotAllowed, KeyRetry::Never) => {
+                return Err(logout_wrong_key(settings).await.into());
+            }
+            (ResetStore::NotAllowed, KeyRetry::Prompt) => {}
+        }
+
+        userio::log::warn!("login-key-mismatch");
+        userio::log::info!("login-key-find-correct");
+
+        match read_key(&fl!("prompt-key-or-logout")) {
+            Some(input) if !input.expose_secret().is_empty() => {
+                match paseto_v4::Key::try_from_mnemonic(input.expose_secret()) {
+                    Ok(candidate) => typed_key = Some(candidate),
+                    Err(err) => {
+                        userio::log::warn!("login-key-try-again", error = err.to_string());
+                    }
+                }
+            }
+            // A blank line or exhausted stdin both mean that the user doesn't have the key.
+            _ => return Err(logout_wrong_key(settings).await.into()),
+        }
+    }
+}
+
+/// Offer to start the synced data over with `key`, and log out if the user declines or the reset
+/// fails.
+async fn reset_or_log_out(
+    settings: &Arc<Settings>,
+    store: &SqliteStore,
+    session: &SyncSession,
+    key: &paseto_v4::Key,
+) -> Result<()> {
+    match reset_store::reset_remote_store(settings, store, session, key).await {
+        Ok(Outcome::Reset) => Ok(()),
+        Ok(Outcome::Declined) => {
+            delete_sessions(settings).await;
+            Err(CliError::LoginResetDeclined.into())
+        }
+        Err(err) => {
+            delete_sessions(settings).await;
+            Err(err)
+        }
     }
 }
 
 /// Roll back the saved session so the user is not left in a half-authenticated
 /// state with a key that can't read the data, and get the error that says so.
 async fn logout_wrong_key(settings: &Settings) -> CliError {
+    delete_sessions(settings).await;
+    CliError::LoginWrongKey
+}
+
+/// Delete the saved sync sessions, which logs this machine out.
+async fn delete_sessions(settings: &Settings) {
     if let Ok(meta) = settings.meta_store().await {
         let _ = meta.delete_session().await;
         let _ = meta.delete_hub_session().await;
     }
-    CliError::LoginWrongKey
 }
 
 #[must_use]
@@ -436,6 +542,17 @@ pub(super) fn read_secret(prompt: &str) -> SecretString {
         Zeroizing::new(prompt_password(format!("{prompt}: ")).expect("Failed to read from input"));
     // `From<&str>` copies; `From<String>` would shrink the buffer and free the old one unwiped.
     SecretString::from(secret.as_str())
+}
+
+/// Read the key without echo at a terminal; piped stdin is read as is, for scripts.
+fn read_key(prompt: &str) -> Option<SecretString> {
+    if io::stdin().is_terminal() {
+        // Ctrl-D on an empty line is an error here, not an empty key.
+        let key = Zeroizing::new(prompt_password(format!("{prompt}: ")).ok()?);
+        Some(SecretString::from(key.as_str()))
+    } else {
+        read_user_input(prompt)
+    }
 }
 
 /// Returns `None` if stdin reached end of input before a line was read.

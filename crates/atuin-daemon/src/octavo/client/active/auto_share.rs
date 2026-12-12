@@ -182,29 +182,30 @@ struct Candidate {
 }
 
 impl Candidate {
-    /// The organizations its directories' configs all share it with.
+    /// The organization its directories' configs all share it with.
     async fn look_up(self, configs: &Configs) -> Result<Proposal, LookupError> {
-        let orgs = configs.orgs_of_thread(self.dirs).await?;
+        let org = configs.org_of_thread(self.dirs).await?;
         Ok(Proposal {
             user: self.user,
             thread: self.thread,
-            orgs,
+            org,
         })
     }
 }
 
-/// The organizations a thread's configs share it with.
+/// The organization a thread's configs share it with, if any.
 #[derive(Debug)]
 struct Proposal {
     user: UserId,
     thread: pb::HarnessSession,
-    orgs: Vec<OrgSlug>,
+    org: Option<OrgSlug>,
 }
 
 impl Proposal {
     /// Queues it for the engine to send, returning whether that queued an organization anew.
     async fn queue(self, queue: &UploadQueue) -> Result<bool, QueueError> {
-        let queued = queue.thread(&self.user, &self.thread).push_shares(&self.orgs).await?;
+        let queued =
+            queue.thread(&self.user, &self.thread).push_shares(self.org.as_slice()).await?;
         Ok(queued > 0)
     }
 }
@@ -310,7 +311,7 @@ mod tests {
     use super::*;
 
     const ACME: &str = r#"-- atuin:version=1
-atuin.config = { orgs = { "acme" } }"#;
+atuin.config = { org = "acme" }"#;
 
     fn handle() -> HarnessSession {
         HarnessSession {
@@ -337,8 +338,8 @@ atuin.config = { orgs = { "acme" } }"#;
             .build()
     }
 
-    /// The orgs of a thread of `rows` in a new sidecar, for a user sharing with `user-org`.
-    async fn orgs_of(rows: &[Message]) -> Vec<String> {
+    /// The org of a thread of `rows` in a new sidecar, for a user sharing with `user-org`.
+    async fn org_of(rows: &[Message]) -> Option<String> {
         let sidecar = AiSessionDatabase::in_memory().await.expect("a sidecar");
         for row in rows {
             sidecar.append(row).await.expect("an append");
@@ -347,7 +348,7 @@ atuin.config = { orgs = { "acme" } }"#;
         let home = tempfile::tempdir().expect("a temp dir");
         fs::write(
             home.path().join("atuin.lua"),
-            "-- atuin:version=1\natuin.config = { orgs = { \"user-org\" } }",
+            "-- atuin:version=1\natuin.config = { org = \"user-org\" }",
         )
         .expect("write");
         let thread = LiveThread {
@@ -355,12 +356,10 @@ atuin.config = { orgs = { "acme" } }"#;
             session: handle(),
             sidecar,
         };
-        let Some(candidate) = thread.read().await.expect("a read") else {
-            return Vec::new();
-        };
+        let candidate = thread.read().await.expect("a read")?;
         let configs = Configs::new(Some(home.path().to_path_buf()));
         let proposal = candidate.look_up(&configs).await.expect("a look");
-        proposal.orgs.iter().map(ToString::to_string).collect()
+        proposal.org.as_ref().map(ToString::to_string)
     }
 
     fn project_with_config(root: &Path) -> PathBuf {
@@ -371,29 +370,29 @@ atuin.config = { orgs = { "acme" } }"#;
     }
 
     /// A share holds the whole thread, so each directory it ran in must share it: what it said
-    /// elsewhere must not reach a project's organizations, nor what a fork, which copied its
+    /// elsewhere must not reach a project's organization, nor what a fork, which copied its
     /// parent's rows with their directories, says in a private project the parent's.
     #[rstest]
-    #[case::in_its_project(&[None, Some("project"), Some("project/src")], &["acme"])]
-    #[case::wandered_into_it(&[Some(""), Some("project")], &[])]
-    #[case::wandered_out_of_it(&[Some("project"), Some("")], &[])]
-    #[case::a_fork_in_a_private_project(&[Some("project"), Some("private")], &[])]
+    #[case::in_its_project(&[None, Some("project"), Some("project/src")], Some("acme"))]
+    #[case::wandered_into_it(&[Some(""), Some("project")], None)]
+    #[case::wandered_out_of_it(&[Some("project"), Some("")], None)]
+    #[case::a_fork_in_a_private_project(&[Some("project"), Some("private")], None)]
     #[tokio::test]
     async fn a_thread_is_shared_by_every_directory_its_rows_name(
         #[case] dirs: &[Option<&str>],
-        #[case] expected: &[&str],
+        #[case] expected: Option<&str>,
     ) {
         let root = tempfile::tempdir().expect("a temp dir");
         project_with_config(root.path());
         let private = root.path().join("private");
         fs::create_dir_all(&private).expect("mkdir");
-        fs::write(private.join("atuin.lua"), "-- atuin:version=1\natuin.config = { orgs = {} }")
+        fs::write(private.join("atuin.lua"), "-- atuin:version=1\natuin.config = { org = false }")
             .expect("write");
         let dirs: Vec<_> = dirs.iter().map(|dir| dir.map(|dir| root.path().join(dir))).collect();
         let rows: Vec<_> =
             (1..).zip(&dirs).map(|(at, dir)| row(at, dir.as_deref(), None)).collect();
 
-        assert_eq!(orgs_of(&rows).await, expected);
+        assert_eq!(org_of(&rows).await.as_deref(), expected);
     }
 
     #[rstest]
@@ -402,9 +401,9 @@ atuin.config = { orgs = { "acme" } }"#;
         let root = tempfile::tempdir().expect("a temp dir");
         let project = project_with_config(root.path());
 
-        let orgs = orgs_of(&[row(1, Some(&project), Some(ParentKind::Subagent))]).await;
+        let org = org_of(&[row(1, Some(&project), Some(ParentKind::Subagent))]).await;
 
-        assert!(orgs.is_empty(), "shared a subagent with {orgs:?}");
+        assert_eq!(org, None, "shared a subagent");
     }
 
     #[rstest]
@@ -415,13 +414,13 @@ atuin.config = { orgs = { "acme" } }"#;
         let root = tempfile::tempdir().expect("a temp dir");
         let project = project_with_config(root.path());
 
-        assert_eq!(orgs_of(&[row(1, Some(&project), Some(kind))]).await, ["acme"]);
+        assert_eq!(org_of(&[row(1, Some(&project), Some(kind))]).await.as_deref(), Some("acme"));
     }
 
     #[rstest]
     #[tokio::test]
     async fn a_thread_naming_no_directory_is_not_shared() {
-        assert!(orgs_of(&[row(1, None, None)]).await.is_empty());
+        assert_eq!(org_of(&[row(1, None, None)]).await, None);
     }
 
     /// The seconds at which a thread that writes a row at each of `rows` seconds is looked at.

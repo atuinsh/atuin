@@ -20,9 +20,8 @@ use std::iter;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use atuin_client::settings::{
-    GivenEnd, GivenRange, RangeStart, Settings, TimeRange, TimeRangeError,
-};
+use atuin_client::settings::Settings;
+use atuin_client::time_range::{GivenRange, GivenTime, RangeStart, TimeRange, TimeRangeError};
 use atuin_common::json::JsonFraming;
 use atuin_common::time::SystemTimeExt as _;
 use atuin_daemon::grpc::desktop_capture::pb::SegmentKind;
@@ -545,13 +544,13 @@ fn flag_range(
     settings: &Settings,
 ) -> Result<TimeRange> {
     let given = GivenRange {
-        after: after.map_or(RangeStart::Default(Timestamp::UNIX_EPOCH), |text| {
-            RangeStart::Given(GivenEnd {
+        start: after.map_or(RangeStart::Default(Timestamp::UNIX_EPOCH), |text| {
+            RangeStart::Given(GivenTime {
                 name: "--after",
                 text,
             })
         }),
-        before: before.map(|text| GivenEnd {
+        end: before.map(|text| GivenTime {
             name: "--before",
             text,
         }),
@@ -564,6 +563,9 @@ fn flag_range(
                 time = text,
                 error = source.to_string()
             ),
+            TimeRangeError::FutureStart { name, text } => {
+                fl!("desktop-capture-future-start", flag = name, time = text)
+            }
             TimeRangeError::Empty { .. } => fl!("desktop-capture-empty-range"),
             TimeRangeError::EmptyFromDefaultStart { default_start, .. } => {
                 fl!("desktop-capture-empty-from-default-start", start = default_start.to_string())
@@ -767,6 +769,7 @@ mod tests {
     /// an empty or backwards range.
     #[rstest]
     #[case::bad_time(Some("soon"), None, "--after")]
+    #[case::future_start(Some("tomorrow"), None, "--after \"tomorrow\" is later than now")]
     #[case::backwards(Some("1h"), Some("2h"), "`--before` must be later than `--after`")]
     #[case::empty(Some("yesterday"), Some("yesterday"), "`--before` must be later than `--after`")]
     fn flag_ranges_refuse_bad_flags(

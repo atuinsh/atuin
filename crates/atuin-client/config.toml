@@ -393,6 +393,12 @@ enter_accept = true
 # opencode = "opencode --session {id}"
 # pi = "pi --session {id}"
 
+[mcp]
+## Let agents send feedback to the Atuin team with `atuin_submit_feedback`.
+## This only applies when you're signed in and sync automatically with Atuin Hub.
+## Set this to false to disable both the tool and the prompts in tool results.
+# feedback = true
+
 [tmux]
 ## Enable using atuin with tmux popup (requires tmux >= 3.2)
 ## When enabled and running inside tmux, Atuin will use a popup window for interactive search.

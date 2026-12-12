@@ -1,8 +1,7 @@
-//! Which organizations a thread is shared with by configuration, and what goes up at all.
+//! Which organization a thread is shared with by configuration, and what goes up at all.
 //!
-//! A directory's are the `orgs` of the nearest config file at or above it (see
-//! [`atuin_client::lua_config`]), else of the user's own. A share holds the whole thread, so a
-//! thread's are those every directory it ran in has in common.
+//! A directory's is that of the first config file to decide (see [`SharedWith::lookup`]). A share
+//! holds the whole thread, so a thread's is the one every directory it ran in has.
 //!
 //! A thread goes up only if each config file covering it lets it, by its `upload`: every project's
 //! at and above where it started, and the user's own. A project's file comes with whatever the user
@@ -12,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use atuin_client::lua_config::{ConfigFile, LoadError, OrgSlug, RuleName, Subject, Thread, Upload};
+use atuin_client::lua_config::{LoadError, OrgSlug, RuleName, SharedWith, Subject, Thread, Upload};
 use thiserror::Error;
 use tokio::task::JoinError;
 
@@ -29,14 +28,14 @@ impl Configs {
         Self { atuin_home }
     }
 
-    /// The organizations `dir`'s config shares threads with.
-    pub async fn orgs_of_dir(&self, dir: PathBuf) -> Result<Vec<OrgSlug>, LookupError> {
+    /// The organization `dir`'s config shares threads with, if any.
+    pub async fn org_of_dir(&self, dir: PathBuf) -> Result<Option<OrgSlug>, LookupError> {
         self.off_runtime(move |configs| configs.nearest(&dir)).await
     }
 
-    /// The organizations a thread that ran in each of `dirs` is shared with: none for one that
-    /// names no directory.
-    pub async fn orgs_of_thread(&self, dirs: Vec<PathBuf>) -> Result<Vec<OrgSlug>, LookupError> {
+    /// The organization a thread that ran in each of `dirs` is shared with, if any: none for one
+    /// that names no directory.
+    pub async fn org_of_thread(&self, dirs: Vec<PathBuf>) -> Result<Option<OrgSlug>, LookupError> {
         self.off_runtime(move |configs| configs.common(&dirs)).await
     }
 
@@ -76,29 +75,27 @@ impl Configs {
         }
     }
 
-    /// Get the orgs configured for `dir` via [`ConfigFile::sharing`].
-    fn nearest(&self, dir: &Path) -> Result<Vec<OrgSlug>, LoadError> {
-        let file = ConfigFile::sharing(dir, self.atuin_home.as_deref())?;
-        Ok(file
-            .and_then(|file| file.into_config().orgs)
-            .map(|orgs| orgs.to_vec())
-            .unwrap_or_default())
+    /// The org that [`SharedWith::lookup`] finds for `dir`, if any.
+    fn nearest(&self, dir: &Path) -> Result<Option<OrgSlug>, LoadError> {
+        let shared = SharedWith::lookup(dir, self.atuin_home.as_deref())?;
+        Ok(shared.and_then(SharedWith::into_org))
     }
 
-    /// Those [`Self::nearest`] gives every one of `dirs`.
-    fn common(&self, dirs: &[PathBuf]) -> Result<Vec<OrgSlug>, LoadError> {
+    /// The org [`Self::nearest`] gives every one of `dirs`, if they all have the same one. The
+    /// files of the directories after one without it never run.
+    fn common(&self, dirs: &[PathBuf]) -> Result<Option<OrgSlug>, LoadError> {
         let Some((first, rest)) = dirs.split_first() else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        let mut orgs = self.nearest(first)?;
+        let Some(org) = self.nearest(first)? else {
+            return Ok(None);
+        };
         for dir in rest {
-            if orgs.is_empty() {
-                break;
+            if self.nearest(dir)?.as_ref() != Some(&org) {
+                return Ok(None);
             }
-            let theirs = self.nearest(dir)?;
-            orgs.retain(|org| theirs.contains(org));
         }
-        Ok(orgs)
+        Ok(Some(org))
     }
 
     /// Whether each config file covering `subject` lets it go up: every project's at and above
@@ -150,8 +147,8 @@ mod tests {
 
     use super::*;
 
-    const ACME: &str = r#"atuin.config = { orgs = { "acme" } }"#;
-    const USERS: &str = r#"atuin.config = { orgs = { "user-org" } }"#;
+    const ACME: &str = r#"atuin.config = { org = "acme" }"#;
+    const USERS: &str = r#"atuin.config = { org = "user-org" }"#;
 
     /// A temp dir holding the user's `$ATUIN_HOME` at `home`, and their projects at `projects`.
     #[fixture]
@@ -171,52 +168,57 @@ mod tests {
         Configs::new(Some(root.join("home")))
     }
 
-    fn orgs_in(root: &Path, dir: &str) -> Result<Vec<String>, LoadError> {
-        let orgs = configs(root).nearest(&root.join("projects").joined(dir))?;
-        Ok(orgs.iter().map(ToString::to_string).collect())
+    fn org_in(root: &Path, dir: &str) -> Result<Option<String>, LoadError> {
+        let org = configs(root).nearest(&root.join("projects").joined(dir))?;
+        Ok(org.as_ref().map(ToString::to_string))
     }
 
-    /// The orgs of a thread that ran in each of `dirs` under the projects in `root`.
-    fn shared_by(root: &Path, dirs: &[&str]) -> Result<Vec<String>, LoadError> {
+    /// The org of a thread that ran in each of `dirs` under the projects in `root`.
+    fn shared_by(root: &Path, dirs: &[&str]) -> Result<Option<String>, LoadError> {
         let dirs: Vec<_> = dirs.iter().map(|dir| root.join("projects").joined(dir)).collect();
-        let orgs = configs(root).common(&dirs)?;
-        Ok(orgs.iter().map(ToString::to_string).collect())
+        let org = configs(root).common(&dirs)?;
+        Ok(org.as_ref().map(ToString::to_string))
     }
 
     #[rstest]
-    #[case::the_users_own(&[("home/atuin.lua", USERS)], "work", &["user-org"])]
-    #[case::none_without_a_config(&[], "work", &[])]
-    #[case::project_replaces_the_users(&[("home/atuin.lua", USERS), ("projects/work/atuin.lua", ACME)], "work", &["acme"])]
-    #[case::found_from_a_subdirectory(&[("projects/work/.atuin.lua", ACME)], "work/src/deep", &["acme"])]
-    #[case::empty_list_opts_out(
-        &[("home/atuin.lua", USERS), ("projects/work/atuin.lua", r"atuin.config = { orgs = {} }")],
+    #[case::the_users_own(&[("home/atuin.lua", USERS)], "work", Some("user-org"))]
+    #[case::none_without_a_config(&[], "work", None)]
+    #[case::project_replaces_the_users(&[("home/atuin.lua", USERS), ("projects/work/atuin.lua", ACME)], "work", Some("acme"))]
+    #[case::found_from_a_subdirectory(&[("projects/work/.atuin.lua", ACME)], "work/src/deep", Some("acme"))]
+    #[case::false_opts_out(
+        &[("home/atuin.lua", USERS), ("projects/work/atuin.lua", r"atuin.config = { org = false }")],
         "work",
-        &[]
+        None
     )]
     #[case::nearest_wins(
-        &[("projects/work/atuin.lua", ACME), ("projects/work/sub/atuin.lua", r#"atuin.config = { orgs = { "globex" } }"#)],
+        &[("projects/work/atuin.lua", ACME), ("projects/work/sub/atuin.lua", r#"atuin.config = { org = "globex" }"#)],
         "work/sub",
-        &["globex"]
+        Some("globex")
     )]
-    #[case::without_orgs_looks_further_up(
+    #[case::without_org_looks_further_up(
         &[("projects/work/atuin.lua", ACME), ("projects/work/sub/atuin.lua", r"atuin.config = {}")],
         "work/sub",
-        &["acme"]
+        Some("acme")
     )]
-    #[case::a_home_directory_is_a_project_too(&[("home/atuin.lua", USERS), ("projects/atuin.lua", ACME)], "work", &["acme"])]
-    fn the_nearest_config_setting_orgs_decides(
+    #[case::a_home_directory_is_a_project_too(&[("home/atuin.lua", USERS), ("projects/atuin.lua", ACME)], "work", Some("acme"))]
+    #[case::deprecated_orgs_are_their_first(
+        &[("projects/work/atuin.lua", r#"atuin.config = { orgs = { "globex", "acme" } }"#)],
+        "work",
+        Some("globex")
+    )]
+    fn the_nearest_config_setting_an_org_decides(
         root: TempDir,
         #[case] configs: &[(&str, &str)],
         #[case] started_in: &str,
-        #[case] expected: &[&str],
+        #[case] expected: Option<&str>,
     ) {
         for (file, source) in configs {
             write(root.path(), file, source);
         }
 
-        let orgs = orgs_in(root.path(), started_in).expect("the lookup");
+        let org = org_in(root.path(), started_in).expect("the lookup");
 
-        assert_eq!(orgs, expected);
+        assert_eq!(org.as_deref(), expected);
     }
 
     const ON: &str = r"atuin.config = { upload = { threads = true } }";
@@ -346,7 +348,7 @@ mod tests {
         write(root.path(), "home/atuin.lua", USERS);
         let broken = write(root.path(), "projects/work/atuin.lua", r"atuin.config = { org = {} }");
 
-        let err = orgs_in(root.path(), "work").expect_err("a broken config");
+        let err = org_in(root.path(), "work").expect_err("a broken config");
 
         assert_eq!(err.path(), broken);
     }
@@ -358,50 +360,48 @@ mod tests {
         let broken = write(root.path(), "home/atuin.lua", "this is not lua");
         write(root.path(), "projects/work/atuin.lua", ACME);
 
-        assert_eq!(orgs_in(root.path(), "work").expect("the lookup"), ["acme"]);
-        assert_eq!(orgs_in(root.path(), "elsewhere").expect_err("a broken config").path(), broken);
+        assert_eq!(org_in(root.path(), "work").expect("the lookup").as_deref(), Some("acme"));
+        assert_eq!(org_in(root.path(), "elsewhere").expect_err("a broken config").path(), broken);
     }
 
     /// A share holds the whole thread, so each directory it ran in must share it: a fork copies
     /// its parent's rows, directories and all, and a private project's must not reach the
-    /// parent's organizations.
+    /// parent's organization.
     #[rstest]
-    #[case::one_directory(&["work"], &["acme"])]
-    #[case::one_under_another(&["work", "work/src"], &["acme"])]
-    #[case::only_the_orgs_they_have_in_common(&["both", "work"], &["acme"])]
-    #[case::a_private_project_keeps_it_unshared(&["work", "private"], &[])]
-    #[case::whichever_came_first(&["private", "work"], &[])]
-    #[case::one_the_users_config_covers(&["work", "elsewhere"], &[])]
-    #[case::a_slug_whatever_its_case(&["work", "shouty"], &["acme"])]
-    #[case::no_directory(&[], &[])]
-    fn a_thread_is_shared_with_the_orgs_of_every_directory_it_ran_in(
+    #[case::one_directory(&["work"], Some("acme"))]
+    #[case::one_under_another(&["work", "work/src"], Some("acme"))]
+    #[case::two_projects_of_the_org(&["work", "also"], Some("acme"))]
+    #[case::two_orgs_share_it_with_neither(&["work", "other"], None)]
+    #[case::a_private_project_keeps_it_unshared(&["work", "private"], None)]
+    #[case::whichever_came_first(&["private", "work"], None)]
+    #[case::one_the_users_config_covers(&["work", "elsewhere"], None)]
+    #[case::a_slug_whatever_its_case(&["work", "shouty"], Some("acme"))]
+    #[case::no_directory(&[], None)]
+    fn a_thread_is_shared_with_the_org_of_every_directory_it_ran_in(
         root: TempDir,
         #[case] dirs: &[&str],
-        #[case] expected: &[&str],
+        #[case] expected: Option<&str>,
     ) {
         write(root.path(), "home/atuin.lua", USERS);
         write(root.path(), "projects/work/atuin.lua", ACME);
-        write(
-            root.path(),
-            "projects/both/atuin.lua",
-            r#"atuin.config = { orgs = { "globex", "acme" } }"#,
-        );
-        write(root.path(), "projects/private/atuin.lua", r"atuin.config = { orgs = {} }");
-        write(root.path(), "projects/shouty/atuin.lua", r#"atuin.config = { orgs = { "ACME" } }"#);
+        write(root.path(), "projects/also/atuin.lua", ACME);
+        write(root.path(), "projects/other/atuin.lua", r#"atuin.config = { org = "globex" }"#);
+        write(root.path(), "projects/private/atuin.lua", r"atuin.config = { org = false }");
+        write(root.path(), "projects/shouty/atuin.lua", r#"atuin.config = { org = "ACME" }"#);
 
-        assert_eq!(shared_by(root.path(), dirs).expect("the lookup"), expected);
+        assert_eq!(shared_by(root.path(), dirs).expect("the lookup").as_deref(), expected);
     }
 
     /// Once no org is left, the rest can't add one, so their files needn't run.
     #[rstest]
     fn a_broken_config_fails_the_thread_unless_no_org_is_left_by_then(root: TempDir) {
         write(root.path(), "projects/work/atuin.lua", ACME);
-        write(root.path(), "projects/private/atuin.lua", r"atuin.config = { orgs = {} }");
+        write(root.path(), "projects/private/atuin.lua", r"atuin.config = { org = false }");
         let broken = write(root.path(), "projects/broken/atuin.lua", "this is not lua");
 
         let err = shared_by(root.path(), &["work", "broken"]).expect_err("a broken config");
 
         assert_eq!(err.path(), broken);
-        assert!(shared_by(root.path(), &["private", "broken"]).expect("the lookup").is_empty());
+        assert_eq!(shared_by(root.path(), &["private", "broken"]).expect("the lookup"), None);
     }
 }

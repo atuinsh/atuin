@@ -23,11 +23,12 @@ enum Moved {
 }
 
 impl Cmd {
-    pub async fn run(self, db: &Sqlite, settings: Settings) -> Result<()> {
+    pub async fn run(self, db: &Sqlite, mut settings: Settings) -> Result<()> {
         if let Some(Moved::Install { agent }) = self.moved {
             let agents = agent.map_or_else(String::new, |agent| format!(" --agents {agent}"));
             return Err(super::setup::moved_here("atuin mcp install", &format!("--mcp{agents}")));
         }
+        settings.mcp.feedback &= cfg!(feature = "sync");
         let octavo = octavo(&settings).await;
         Box::pin(atuin_ai::mcp::run(db, Arc::new(settings), octavo)).await
     }
@@ -57,14 +58,14 @@ async fn octavo(settings: &Settings) -> Option<atuin_ai::mcp::Octavo> {
     let SyncAuth::Hub { token } = settings.resolve_sync_auth().await else {
         return None;
     };
-    let orgs = match std::env::current_dir() {
-        Ok(dir) => configs.orgs_of_dir(dir).await.unwrap_or_default(),
-        Err(_) => Vec::new(),
+    let org = match std::env::current_dir() {
+        Ok(dir) => configs.org_of_dir(dir).await.unwrap_or_default(),
+        Err(_) => None,
     };
     Some(atuin_ai::mcp::Octavo {
         url,
         token,
-        orgs: orgs.iter().map(ToString::to_string).collect(),
+        orgs: org.iter().map(ToString::to_string).collect(),
     })
 }
 

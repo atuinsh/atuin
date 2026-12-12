@@ -16,9 +16,12 @@ const DEFAULT_PATH = 'atuin'
  */
 const SEARCH_MATCHES = 200
 
-const WorkspaceSchema = v.object({ orgs: v.array(v.string()), config: v.nullable(v.string()) })
+const WorkspaceSchema = v.object({ org: v.nullable(v.string()), config: v.nullable(v.string()) })
 
-/** What `atuin workspace orgs <dir> --style json` prints: `config` null when no file decides. */
+/**
+ * What `atuin workspace org <dir> --style json` prints: `config` null when no file decides, and
+ * `org` null when none does or the one that does shares with no organization.
+ */
 export type Workspace = v.InferOutput<typeof WorkspaceSchema>
 
 // A thread as `atuin threads list --style json` prints it, of which the mod reads its start.
@@ -72,9 +75,9 @@ export class Atuin {
     })
   }
 
-  /** The organizations `dir`'s config shares threads with, and the file that says so. */
-  async workspaceOrgs(dir: string): Promise<Outcome<Workspace>> {
-    return this.#json(['workspace', 'orgs', dir], { schema: WorkspaceSchema, what: 'workspace' })
+  /** The organization `dir`'s config shares threads with, and the file that says so. */
+  async workspaceOrg(dir: string): Promise<Outcome<Workspace>> {
+    return this.#json(['workspace', 'org', dir], { schema: WorkspaceSchema, what: 'workspace' })
   }
 
   /** Closes the session's thread to every organization, now and from then on. */

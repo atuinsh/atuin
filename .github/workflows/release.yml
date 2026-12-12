@@ -138,11 +138,16 @@ jobs:
       - name: "Install pnpm"
         run: "npm install --global pnpm@12.6.0"
         shell: "bash"
-      - name: "Install pandoc"
-        uses: "pandoc/actions/setup@v1"
+      - name: "Install pandoc 3.12.1"
         if: "runner.os == 'Windows'"
-        with:
-          "version": "3.12.1"
+        run: |
+          $zip = "$env:RUNNER_TEMP\pandoc-3.12.1-windows-x86_64.zip"
+          Invoke-WebRequest https://github.com/jgm/pandoc/releases/download/3.12.1/pandoc-3.12.1-windows-x86_64.zip -OutFile $zip
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($sha -ne '6ef431cb20b2c24a0371fc19200dc49d452be54b1b5c9239f3462841ef53e587') { throw "sha256 $sha" }
+          Expand-Archive $zip "$env:RUNNER_TEMP\pandoc"
+          "$env:RUNNER_TEMP\pandoc\pandoc-3.12.1" >> $env:GITHUB_PATH
+        shell: "pwsh"
       - name: "Generate the MSI license page"
         if: "runner.os == 'Windows'"
         run: "pandoc --from=commonmark --to=rtf --standalone --output=crates/atuin/wix/License.rtf LICENSE"

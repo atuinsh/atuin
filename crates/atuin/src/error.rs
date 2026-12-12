@@ -37,6 +37,13 @@ pub enum CliError {
     #[debug("{self}")]
     Refusal(Refusal),
 
+    /// `atuin login` offered to delete the synced data that the local key can't decrypt, the user
+    /// declined, and `atuin login` logged out again.
+    #[cfg(feature = "sync")]
+    #[error("{}", fl!("login-reset-declined"))]
+    #[debug("{self}")]
+    LoginResetDeclined,
+
     /// Anything else.
     #[error(transparent)]
     #[debug("{_0:?}")]
@@ -62,6 +69,9 @@ impl From<eyre::Report> for CliError {
             }
             if matches!(err.downcast_ref(), Some(Self::LoginWrongKey)) {
                 return Self::LoginWrongKey;
+            }
+            if matches!(err.downcast_ref(), Some(Self::LoginResetDeclined)) {
+                return Self::LoginResetDeclined;
             }
         }
         Self::Other(report.into())

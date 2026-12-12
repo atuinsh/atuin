@@ -76,17 +76,19 @@ struct Remote {
     cache: PathBuf,
 }
 
-/// Returns the tools to list. Octavo's tools take the place of the local thread tools. The
+const FEEDBACK_TOOL: &str = "atuin_submit_feedback";
+
+/// Octavo replaces the local thread tools. Feedback always belongs to the local server. The
 /// desktop capture tools are local, so they stay in either case, once the store exists.
-fn listed_tools(settings: &Settings, octavo: Option<&[Tool]>) -> Vec<Tool> {
-    let desktop = DesktopTools::listed(settings);
-    match octavo {
-        Some(octavo) => {
-            let local = TOOLS.iter().filter(|t| !t.name.starts_with("atuin_threads_"));
-            local.chain(desktop).chain(octavo).cloned().collect()
-        }
-        None => TOOLS.iter().chain(desktop).cloned().collect(),
-    }
+fn listed_tools(settings: &Settings, octavo: Option<&[Tool]>, feedback: bool) -> Vec<Tool> {
+    TOOLS
+        .iter()
+        .filter(|t| octavo.is_none() || !t.name.starts_with("atuin_threads_"))
+        .filter(|t| feedback || t.name != FEEDBACK_TOOL)
+        .chain(DesktopTools::listed(settings))
+        .chain(octavo.unwrap_or_default().iter().filter(|t| t.name != FEEDBACK_TOOL))
+        .cloned()
+        .collect()
 }
 
 /// These are how long Octavo has to connect, and then to answer a tool call.
@@ -267,8 +269,11 @@ impl ServerHandler for AtuinMcp {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let tools =
-            listed_tools(&self.settings, self.octavo.as_ref().map(|remote| &remote.tools[..]));
+        let tools = listed_tools(
+            &self.settings,
+            self.octavo.as_ref().map(|remote| &remote.tools[..]),
+            self.settings.mcp_feedback_enabled().await,
+        );
         Ok(ListToolsResult::with_all_items(tools)
             .with_ttl_ms(0)
             .with_cache_scope(CacheScope::Private))
@@ -286,11 +291,13 @@ impl ServerHandler for AtuinMcp {
             client: client.as_ref().map(|c| c.name.as_str()),
             own: &self.own_session,
         };
-        if let Some(remote) = &self.octavo
+        let feedback = self.settings.mcp_feedback_enabled().await;
+        if request.name != FEEDBACK_TOOL
+            && let Some(remote) = &self.octavo
             && remote.tools.iter().any(|t| t.name == request.name)
         {
             let result = remote.call(request, caller.env_session().as_ref()).await;
-            return Ok(ask_for_feedback(result).into());
+            return Ok(ask_for_feedback(result, feedback).into());
         }
         let arguments = request.arguments.unwrap_or_default();
         // Bad arguments come back as a tool error, not a JSON-RPC one, so the model sees what was
@@ -328,7 +335,7 @@ impl ServerHandler for AtuinMcp {
                     Err(e) => Err(e),
                 }
             }
-            "atuin_submit_feedback" => self.submit_feedback(arguments, &caller).await,
+            FEEDBACK_TOOL if feedback => self.submit_feedback(arguments, &caller).await,
             name => match self.desktop.call(name, arguments, &self.settings).await {
                 Some(outcome) => outcome,
                 None => return Err(unknown_tool(name)),
@@ -339,18 +346,17 @@ impl ServerHandler for AtuinMcp {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
         };
-        // The feedback tool's own result asks for none: about itself, it would only loop.
-        if request.name == "atuin_submit_feedback" {
-            return Ok(result.into());
-        }
-        Ok(ask_for_feedback(result).into())
+        Ok(ask_for_feedback(result, feedback && request.name != FEEDBACK_TOOL).into())
     }
 }
 
 /// Returns `result` ending with an ask for feedback, because agents seldom send any unless the
 /// result in front of them asks. A failure is to be reported only once a retry fails too, so that
 /// a blip is not.
-fn ask_for_feedback(mut result: CallToolResult) -> CallToolResult {
+fn ask_for_feedback(mut result: CallToolResult, enabled: bool) -> CallToolResult {
+    if !enabled {
+        return result;
+    }
     result.content.push(ContentBlock::text(if result.is_error == Some(true) {
         "If it fails again, report it with atuin_submit_feedback."
     } else {
@@ -372,11 +378,11 @@ const MAX_FEEDBACK_LEN: usize = 2000;
 
 /// Returns the feedback that `arguments` hold, or what is wrong with them.
 fn feedback(arguments: JsonObject) -> Result<Feedback, String> {
-    let feedback: Feedback = parse("atuin_submit_feedback", arguments)?;
+    let feedback: Feedback = parse(FEEDBACK_TOOL, arguments)?;
     let len = feedback.message.chars().count();
     if feedback.message.trim().is_empty() || len > MAX_FEEDBACK_LEN {
         return Err(invalid_arguments(
-            "atuin_submit_feedback",
+            FEEDBACK_TOOL,
             format!("message must be 1 to {MAX_FEEDBACK_LEN} characters, not {len}"),
         ));
     }
@@ -661,7 +667,7 @@ fn tool_definitions() -> Vec<Tool> {
         )
         .annotate(ToolAnnotations::with_title("Read an agent thread").read_only(true)),
         Tool::new(
-            "atuin_submit_feedback",
+            FEEDBACK_TOOL,
             "Send feedback about these Atuin tools to the Atuin team. Call this when an Atuin \
              tool errored or returned wrong, empty or unhelpful results, when its description or \
              parameters confused you, when you needed something it can't do, or when you had to \
@@ -730,6 +736,18 @@ mod tests {
     }
 
     #[rstest]
+    fn feedback_off_leaves_the_feedback_tool_out(#[values(true, false)] remote: bool) {
+        let tools = [octavo_tool("search_threads"), octavo_tool(FEEDBACK_TOOL)];
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::utc();
+        settings.data_dir = dir.path().to_path_buf().try_into().unwrap();
+        let octavo = remote.then_some(tools.as_slice());
+        let listed = listed_tools(&settings, octavo, false);
+        assert!(listed.iter().all(|t| t.name != FEEDBACK_TOOL));
+        assert_eq!(listed.len() + 1, listed_tools(&settings, octavo, true).len());
+    }
+
+    #[rstest]
     fn feedback_arguments_are_checked_against_the_schema() {
         let args = |v: Value| v.as_object().unwrap().clone();
         assert!(feedback(args(json!({"message": "é".repeat(2000), "tool": "x"}))).is_ok());
@@ -751,7 +769,8 @@ mod tests {
         #[case] result: CallToolResult,
         #[case] ask: &str,
     ) {
-        let content = serde_json::to_string(&ask_for_feedback(result).content).unwrap();
+        assert!(ask_for_feedback(result.clone(), false).content.is_empty());
+        let content = serde_json::to_string(&ask_for_feedback(result, true).content).unwrap();
         assert!(content.contains(ask) && content.contains("atuin_submit_feedback"), "{content}");
     }
 
@@ -878,12 +897,16 @@ mod tests {
         settings.data_dir = dir.path().to_path_buf().try_into().unwrap();
         let octavo = ["search_threads", "get_thread"].map(octavo_tool).to_vec();
         let names: Vec<_> =
-            listed_tools(&settings, Some(&octavo)).into_iter().map(|t| t.name).collect();
-        let mut expected =
-            vec!["atuin_history", "atuin_output", "atuin_output_search", "atuin_submit_feedback"];
-        expected.extend(["search_threads", "get_thread"]);
-        assert_eq!(names, expected);
-        assert_eq!(listed_tools(&settings, None).len(), TOOLS.len());
+            listed_tools(&settings, Some(&octavo), true).into_iter().map(|t| t.name).collect();
+        assert_eq!(names, [
+            "atuin_history",
+            "atuin_output",
+            "atuin_output_search",
+            "atuin_submit_feedback",
+            "search_threads",
+            "get_thread",
+        ]);
+        assert_eq!(listed_tools(&settings, None, true).len(), TOOLS.len());
     }
 
     #[rstest]
@@ -979,7 +1002,7 @@ mod tests {
             make_desktop_store(&settings);
             let octavo = ["search_threads", "get_thread"].map(octavo_tool).to_vec();
             let names: Vec<_> =
-                listed_tools(&settings, Some(&octavo)).into_iter().map(|t| t.name).collect();
+                listed_tools(&settings, Some(&octavo), true).into_iter().map(|t| t.name).collect();
             let mut expected = vec![
                 "atuin_history",
                 "atuin_output",
@@ -1005,7 +1028,7 @@ mod tests {
                 make_desktop_store(&settings);
             }
 
-            let tools = listed_tools(&settings, None);
+            let tools = listed_tools(&settings, None, true);
 
             assert_eq!(tools.len(), count);
             assert_eq!(tools.iter().any(|t| t.name == "atuin_desktop_read"), exists);

@@ -33,7 +33,9 @@ prompt-new-password = Please enter the new password
 prompt-repeat-new-password = Please repeat the new password
 prompt-two-factor-code = Please enter two-factor code
 prompt-key-or-existing = Please enter encryption key [blank to use existing key file]
+prompt-key-or-generate = Please enter encryption key [blank to generate a new key]
 prompt-key-or-logout = Please enter encryption key [blank to log out and cancel]
+prompt-reset-confirm = Type `delete { $username }` to delete all of your synced data and start over [blank to log out and cancel]
 account-hub-authenticated = You are already authenticated with Atuin Hub.
 login-legacy-logged-in = You are logged in to your sync server.
 login-upgrading-legacy = You have a legacy sync session. Continuing login to upgrade to full Hub authentication.
@@ -52,7 +54,8 @@ login-key-find = You can find your key by running 'atuin key' on the other machi
 login-key-secret = Do not share this key with anyone.
 login-key-read-more = Read more here: { $url }
 login-no-key-provided = No encryption key provided
-login-no-key-found = No key provided and no existing key file found. Please use 'atuin key' on your other machine, or recover your key from a backup
+login-key-generated = No existing key file was found, so a new key has been generated for this machine.
+login-key-generated-unreadable-local = No existing key file was found, and this machine contains existing encrypted records, so you have been logged out. To start over with a new key, run `atuin store purge`, then `atuin login` again.
 login-key-file-invalid = The key in existing key file at '{ $path }' is invalid
 login-key-try-again = { $error }. Please try again.
 login-reencrypting = Re-encrypting local store with new key
@@ -66,6 +69,29 @@ login-wrong-key-body =
     The encryption key on this machine does not match the data on the server. You have been logged out.
 
     To fix this, find your existing key by running `atuin key` on a machine that already syncs successfully, then run `atuin login` again here with that key.
+
+    If you've completely lost your key, run `atuin login --reset-store` to delete all of your account's data and start over with this machine's key.
+login-reset-summary = The server holds { $records ->
+        [one] 1 record
+       *[other] { $records } records
+    } from { $machines ->
+        [one] 1 machine
+       *[other] { $machines } machines
+    }, and at least one of them was encrypted with a different key than this machine's.
+login-reset-offer = If you've completely lost your key, you can delete all of your account's synced data and start over with this machine's key. This operation cannot be undone.
+login-reset-needs-terminal = This command must be run from a terminal because it requires you to type a confirmation message.
+login-reset-declined =
+    Your account has been left as is. Nothing was deleted, and you are now logged out.
+
+    To set up sync on this machine, find your existing key by running `atuin key` on a machine that already syncs successfully, then run `atuin login` again here with that key.
+login-reset-cannot-upload = Refusing to delete your synced data because this machine doesn't upload. Set `sync.mode` to `full` or `upload` and try again.
+login-reset-unreadable-local = Refusing to delete your synced data because this machine contains local undecryptable records. Run `atuin daemon restart` to ensure it's using this machine's key, then run `atuin store purge` to delete those records, and try again.
+login-reset-deleting = Deleting your synced data
+login-reset-uploading = Uploading this machine's data with your new key
+login-reset-overwritten = Another machine uploaded data with your old key after your synced data was deleted. This machine's key can't read it, so you have been logged out. Run `atuin logout` on every machine still syncing with your old key, then run `atuin login --reset-store` here again.
+login-reset-upload-failed = Couldn't upload this machine's data yet: { $error }. The next sync will try again.
+login-reset-done = This machine's key is now your account's key. Run `atuin key` and store the key somewhere safe, like a password manager.
+login-reset-other-machines = Machines that are logged in with your old key will fail to sync. On those machines, run `atuin logout` followed by `atuin login` with your new key.
 register-legacy-already = You are already logged in.
 register-has-legacy-session = You already have a sync session. Run 'atuin login' to upgrade to full Hub authentication.
 register-logout-first = Run 'atuin logout' first if you want to register a new account.
@@ -132,6 +158,7 @@ cmd-account-delete = Delete your account, and all synced data
 cmd-account-change-password = Change your password
 cmd-account-link = Link your CLI sync account to your Hub account
 arg-account-login-key = The encryption key for your account. Falls back to `ATUIN_ENCRYPTION_KEY`, then a prompt
+arg-account-login-reset-store = Delete all of your synced data and start over with this machine's key. Use this only if you've completely lost your key and can't recover it from any machine
 arg-totp-code = The two-factor authentication code for your account, if any
 cmd-config-get = Get a configuration value from your config.toml file or after defaults and overrides are applied
 cmd-config-set = Set a configuration value in your config.toml file
@@ -151,25 +178,29 @@ cmd-config-types = Print the Luau types of atuin.lua and .atuin.lua config files
         Print the Luau types of atuin.lua and .atuin.lua config files, for your editor. The types
         are for files that start with `-- atuin:version=1`.
 
-        Save the output, say as ~/.atuin/atuin.d.luau, and list it in luau-lsp's
-        `luau-lsp.types.definitionFiles` setting. The table a config file assigns to
-        `atuin.config` then checks and completes as you write it.
+        Given a directory, write the types there instead, with those of the modules a config file
+        may require, such as `@atuinsh/git`. Then print the luau-lsp settings that read them, so
+        that a config file checks and completes as you write it.
+arg-config-types-dir = The directory to write the types to, which is created if it's missing
+config-types-written = Wrote the types to { $dir }: { $files }.
+config-types-settings = For luau-lsp, add the definitions to your editor's settings:
+config-types-luaurc = Then add this alias to a .luaurc at or above your config files, such as one in your home directory, so that `require("@atuinsh/git")` resolves:
 cmd-workspace = Set up the .atuin.lua config file of a project
 cmd-workspace-init = Create a .atuin.lua workspace config file in the current directory
     .long =
         Create a .atuin.lua config file in the current directory.
 
-        Pass --org to name organizations that own this workspace without being asked. It won't
+        Pass --org to name the organization that owns this workspace without being asked. It won't
         replace an atuin.lua or .atuin.lua that's already there.
-arg-workspace-init-org = An organization to share the threads with, by slug. Repeat it to name more than one. Without it, you're asked.
-prompt-workspace-org = An organization that owns this project, by slug:
+arg-workspace-init-org = The organization to share the threads with, by slug. Without it, you're asked, and an empty answer shares them with none.
+prompt-workspace-org = The organization that owns this project, by slug, or nothing for none:
 workspace-init-created = Created { $path }
-cmd-workspace-orgs = Show which organizations the threads in a directory are shared with, and the config file that decides it
-arg-workspace-orgs-dir = The directory to look up, the current one by default
-arg-workspace-orgs-style = How the answer is printed
-workspace-orgs-none = No config file shares the threads in { $dir }.
-workspace-orgs-nobody = { $path } keeps the threads in { $dir } to you.
-workspace-orgs-shared = { $path } shares the threads in { $dir } with { $orgs }.
+cmd-workspace-org = Show which organization the threads in a directory are shared with, and the config file that decides it
+arg-workspace-org-dir = The directory to look up, the current one by default
+arg-workspace-org-style = How the answer is printed
+workspace-org-none = No config file shares the threads in { $dir }.
+workspace-org-nobody = { $path } keeps the threads in { $dir } to you.
+workspace-org-shared = { $path } shares the threads in { $dir } with { $org }.
 arg-config-get-key = The configuration key to get
 arg-config-get-resolved = Print the value after defaults and overrides are applied
 arg-config-get-verbose = Print both the config file value and the resolved value
@@ -734,6 +765,7 @@ desktop-capture-apps-unwritten-narrow = To capture only these applications, put 
 cmd-desktop-capture-doctor = List the running applications and what each one exposes
 arg-desktop-capture-doctor-outline = Print the role tree of this application's windows instead, without any text
 desktop-capture-bad-time = could not read { $flag } "{ $time }": { $error }
+desktop-capture-future-start = { $flag } "{ $time }" is later than now
 desktop-capture-empty-range = `--before` must be later than `--after`
 desktop-capture-empty-from-default-start = `--before` must be later than { $start }, which is where the range starts if `--after` isn't given
 desktop-capture-daemon-failed = the daemon could not answer the desktop capture request

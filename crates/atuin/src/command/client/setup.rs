@@ -1921,7 +1921,8 @@ async fn sync(
         // sync would fail on every run.
         sign_out().await;
         let later = "Sync is off until you have your key: run `atuin key` on a machine that \
-                     syncs, then `atuin login` here";
+                     syncs, then `atuin login` here. If no machine has your key anymore, `atuin \
+                     login --reset-store` starts over with this machine's key";
         send(tx, Step::Sync, Status::Done(later.into()));
         return SignedIn::No;
     };

@@ -3,9 +3,8 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
-use atuin_client::settings::{
-    GivenEnd, GivenRange, RangeStart, Settings, TimeRange, TimeRangeError,
-};
+use atuin_client::settings::Settings;
+use atuin_client::time_range::{GivenRange, GivenTime, RangeStart, TimeRange, TimeRangeError};
 use atuin_common::range::Clamped;
 use atuin_common::string::{NonBlankString, OneLine};
 use atuin_common::time::UnixMillisDisplay;
@@ -87,22 +86,18 @@ impl AtuinDesktopSearchToolCall {
         })
     }
 
-    fn range(
-        &self,
-        now: &ZonedDateTime,
-        settings: &Settings,
-    ) -> Result<TimeRange, TimeRangeError<'_>> {
+    fn range(&self, now: &ZonedDateTime, settings: &Settings) -> Result<TimeRange, TimeRangeError> {
         let given = GivenRange {
-            after: self.after.as_deref().map_or(
+            start: self.after.as_deref().map_or(
                 RangeStart::Default(Timestamp::UNIX_EPOCH),
                 |text| {
-                    RangeStart::Given(GivenEnd {
+                    RangeStart::Given(GivenTime {
                         name: "after",
                         text,
                     })
                 },
             ),
-            before: self.before.as_deref().map(|text| GivenEnd {
+            end: self.before.as_deref().map(|text| GivenTime {
                 name: "before",
                 text,
             }),
