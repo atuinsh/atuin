@@ -298,3 +298,82 @@ async fn ai_session_rebuild_without_the_daemon_fails_and_touches_nothing(
     assert!(!daemon.env.socket().exists(), "the daemon should not have been started");
     assert_eq!(indexed_sessions(&index).await, 1, "the index was touched");
 }
+
+#[cfg(feature = "ai")]
+#[rstest]
+#[tokio::test]
+async fn mcp_starts_the_daemon_only_for_daemon_tools(
+    daemon: Daemon,
+    #[values(true, false)] autostart: bool,
+) {
+    use std::process::Stdio;
+
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    daemon.env.write_config(&format!("[daemon]\nenabled = true\nautostart = {autostart}\n"));
+    let mut server = tokio::process::Command::from(daemon.env.atuin(&["mcp"]))
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = server.stdin.take().unwrap();
+    let mut output = BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut request = async |id: i32, method: &str, params: Value| {
+        let message = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+        input.write_all(format!("{message}\n").as_bytes()).await.unwrap();
+        let line =
+            tokio::time::timeout(TIMEOUT, output.next_line()).await.unwrap().unwrap().unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], id, "{response}");
+        if id == 1 {
+            input
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                .await
+                .unwrap();
+        }
+        response["result"].clone()
+    };
+    let init = request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion":"2025-06-18", "capabilities":{},
+            "clientInfo":{"name":"test", "version":"1"}
+        }),
+    )
+    .await;
+    assert!(init["serverInfo"].is_object(), "{init}");
+    let history =
+        request(2, "tools/call", json!({"name":"atuin_history", "arguments":{"query":"xyz"}}))
+            .await;
+    assert_ne!(history["isError"], true, "{history}");
+    assert!(!daemon.env.socket().exists());
+
+    let result = request(
+        3,
+        "tools/call",
+        json!({"name":"atuin_output",
+        "arguments":{"history_id":"00000000000000000000000000000001"}}),
+    )
+    .await;
+    assert_eq!(daemon.env.socket().exists(), autostart, "{result}");
+    assert_eq!(result["isError"] == true, !autostart, "{result}");
+}
+
+#[cfg(feature = "ai")]
+#[rstest]
+fn mcp_replacement_refuses_a_mismatched_binary(daemon: Daemon) {
+    let result = Process::spawn(daemon.env.atuin(&[
+        "mcp",
+        "serve-local",
+        "999.0.0",
+        "2026-01-01T00:00:00Z",
+    ]))
+    .wait();
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("does not match daemon 999.0.0"), "{error}");
+    assert!(!daemon.env.socket().exists());
+}
