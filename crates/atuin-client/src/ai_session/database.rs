@@ -58,7 +58,7 @@ const SNIPPET_TOKENS: usize = 32;
 
 /// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
 /// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 /// How much more a title match weighs than a body match in bm25.
 const TITLE_WEIGHT: f64 = 5.0;
@@ -2240,8 +2240,9 @@ mod tests {
     use rstest::{fixture, rstest};
 
     use super::{
-        AiSessionDatabase, Appended, AtuinSessionId, COMPRESS_THRESHOLD, DbError, IdKey, PAGE_SIZE,
-        QueryTerms, SCHEMA_VERSION, TitleSource, Uuid, WAL_CHECKPOINT_BYTES, prefix_successor,
+        AiSessionDatabase, Appended, AtuinSessionId, COMPRESS_THRESHOLD, DbError, IdKey, Interned,
+        PAGE_SIZE, PreparedMessage, QueryTerms, SCHEMA_VERSION, TitleSource, Uuid,
+        WAL_CHECKPOINT_BYTES, prefix_successor,
     };
     use crate::ai_session::{
         ContentBlocks, HarnessKind, HarnessSession, Message, MessageRole, NativeSessionId,
@@ -6420,6 +6421,67 @@ mod tests {
         let pages_after: i64 =
             db::query_scalar("PRAGMA page_count").fetch_one(db.db.pool()).await.unwrap();
         assert!(pages_after < pages_before, "{pages_before} pages, then {pages_after}");
+    }
+
+    /// Every value of every `calls` row, in key order.
+    fn call_rows(conn: &rusqlite::Connection) -> Vec<Vec<rusqlite::types::Value>> {
+        let mut stmt =
+            conn.prepare("SELECT * FROM calls ORDER BY harness, turn_id, scope").unwrap();
+        let columns = stmt.column_count();
+        stmt.query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Whether `calls` stores its rows without a rowid.
+    fn calls_without_rowid(conn: &rusqlite::Connection) -> bool {
+        conn.query_row("SELECT wr FROM pragma_table_list WHERE name = 'calls'", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    /// Opening a sidecar from before `calls` went without a rowid keeps every call as it was,
+    /// stored without the rowid, and a later row of a call counts it again as before.
+    #[rstest]
+    #[tokio::test]
+    async fn opening_an_older_sidecar_keeps_its_calls_without_a_rowid() {
+        /// The newest schema that stores `calls` with a rowid.
+        const ROWID_CALLS: i64 = 12;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let mut rows = vec![
+            // Two rows of one call, and a fork that shares a call and a content-derived one.
+            call_row("a", None, "a0", 0, Some("call-0"), 10),
+            call_row("a", None, "a1", 1, Some("call-0"), 5),
+            call_row("b", Some("a"), "b0", 3, Some("call-1"), 12),
+            call_row("a", None, "a3", 4, Some("line:3"), 7),
+            call_row("b", Some("a"), "b1", 5, Some("line:3"), 7),
+        ];
+        rows.extend(
+            (2..20)
+                .map(|i| call_row("a", None, &format!("a{i}x"), i, Some(&format!("call-{i}")), 1)),
+        );
+        let before = {
+            let mut conn = sidecar_at(&path, ROWID_CALLS);
+            let mut interned = Interned::default();
+            for row in rows {
+                let row = PreparedMessage::new(row).unwrap();
+                AiSessionDatabase::append_one(&mut conn, &mut interned, &row).unwrap();
+            }
+            assert!(!calls_without_rowid(&conn));
+            call_rows(&conn)
+        };
+
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(call_rows(&conn), before);
+        assert!(calls_without_rowid(&conn));
+
+        let output = output_of(&db, "a").await;
+        db.append(&call_row("a", None, "a-late", 30, Some("call-0"), 100)).await.unwrap();
+        assert_eq!(output_of(&db, "a").await, output + 90);
     }
 
     /// Migration 10 preserves `sessions`, `messages`, `calls`, and `reproject_watermark` in place
