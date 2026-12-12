@@ -36,6 +36,7 @@ pub enum Request {
     Search {
         generation: u64,
         filter: SessionFilter,
+        preview: bool,
     },
     Preview(HarnessSession),
     /// The whole conversation, for the reader. On a lane of its own (see [`transcripts`]).
@@ -186,14 +187,35 @@ async fn searches(
     mut requests: mpsc::UnboundedReceiver<Request>,
     responses: mpsc::UnboundedSender<Response>,
 ) {
-    while let Some(mut request) = requests.recv().await {
-        // Skip searches that a newer one already superseded.
-        while let Ok(next) = requests.try_recv() {
-            request = next;
+    let mut next = requests.recv().await;
+    while let Some(mut request) = next {
+        while let Ok(newer) = requests.try_recv() {
+            request = newer;
         }
-        let Request::Search { generation, filter } = request else {
-            continue;
+        let Request::Search {
+            generation,
+            filter,
+            preview,
+        } = request
+        else {
+            unreachable!("only searches use this channel");
         };
+        // Count the preview itself toward the quiet period. A newer keystroke
+        // supersedes both the timer and the pending full scan.
+        let settle = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+        if preview
+            && !filter.text.trim().is_empty()
+            && let Some(rows) = source.search_preview(&filter).await
+        {
+            let rows = Ok(with_forks(source.as_ref(), rows).await);
+            if responses.send(Response::Results { generation, rows }).is_err() {
+                return;
+            }
+            if let Ok(newer) = tokio::time::timeout_at(settle, requests.recv()).await {
+                next = newer;
+                continue;
+            }
+        }
         let rows = match source.search(&filter).await {
             Ok(rows) => Ok(with_forks(source.as_ref(), rows).await),
             Err(e) => Err(format!("{e:#}")),
@@ -202,6 +224,7 @@ async fn searches(
         if responses.send(response).is_err() {
             return;
         }
+        next = requests.recv().await;
     }
 }
 
@@ -407,6 +430,7 @@ mod tests {
         tx.send(Request::Search {
             generation: 1,
             filter: roots(),
+            preview: true,
         });
         let Some(Response::Results {
             generation, rows, ..
@@ -447,6 +471,10 @@ mod tests {
 
     #[async_trait]
     impl SessionSource for SlowPreviews {
+        async fn search_preview(&self, _: &SessionFilter) -> Option<Vec<SessionRow>> {
+            Some(Vec::new())
+        }
+
         async fn search(&self, _: &SessionFilter) -> eyre::Result<Vec<SessionRow>> {
             Ok(vec![fake::row(HarnessKind::ClaudeCode, "found", "t")])
         }
@@ -473,6 +501,44 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn only_the_latest_preview_gets_a_complete_search() {
+        let source = Arc::new(SlowPreviews {
+            gate: Semaphore::new(0),
+            started: AtomicUsize::new(0),
+            previewed: Mutex::new(Vec::new()),
+        });
+        let (tx, mut rx) = spawn(source, Arc::new(FakeResumer::default()));
+        for generation in 1..=2 {
+            let mut filter = roots();
+            filter.text = format!("query{generation}");
+            tx.send(Request::Search {
+                generation,
+                filter,
+                preview: true,
+            });
+            let Some(Response::Results {
+                generation: actual,
+                rows: Ok(rows),
+            }) = rx.recv().await
+            else {
+                panic!("expected provisional page");
+            };
+            assert_eq!(actual, generation);
+            assert!(rows.is_empty());
+        }
+        let Some(Response::Results {
+            generation,
+            rows: Ok(rows),
+        }) = rx.recv().await
+        else {
+            panic!("expected final page");
+        };
+        assert_eq!(generation, 2);
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn searches_skip_the_preview_queue_and_passed_over_previews_are_dropped() {
         let source = Arc::new(SlowPreviews {
             gate: Semaphore::new(0),
@@ -492,6 +558,7 @@ mod tests {
         tx.send(Request::Search {
             generation: 7,
             filter: roots(),
+            preview: true,
         });
         let Some(Response::Results { generation, .. }) = rx.recv().await else {
             panic!("the search should answer while a preview is blocked");

@@ -3,9 +3,8 @@
 //! Why a synchronous read-only `rusqlite` reader beside the `sqlx` pool (matching [`super::write`]):
 //! - Streaming thousands of candidate posting hits over `sqlx` pays an async channel round-trip per
 //!   row; stepping a prepared statement directly on a blocking thread takes microseconds.
-//! - Early stopping in Rust by distinct matching groups (sessions or roots) avoids SQLite's
-//!   `MATERIALIZED` + temp B-tree `GROUP BY` and avoids evaluating O(N) `bm25()` across hundreds of
-//!   thousands or millions of rows.
+//! - Only provisional picker results stop early. Completed searches rank every match
+//!   before truncating the page and hydrating its rows.
 //! - For small sets of eligible messages, the reader intersects their IDs with FTS5 hits
 //!   in rowid order. Broad searches scan hits from the highest rowid down.
 
@@ -39,19 +38,12 @@ const MESSAGE_RANGE_SQL: &str = "SELECT rowid FROM messages_fts WHERE messages_f
 /// into `messages_fts` (`rowid = seq`) instead of scanning the global FTS posting list.
 const SELECTIVE_SESSION_LIMIT: usize = 250;
 
-/// Minimum candidate body rows scanned before stopping early on distinct group count, so top
-/// sessions accumulate meaningful hit counts without paying O(N) scan cost.
-const MIN_SCAN_ROWS: usize = 2_000;
-
 /// Maximum hits from any single group that count toward the scan budget. Because hit-count scoring
 /// (`1 + 1.2c / (c + 1.2)`) is already ~94% saturated at `c = 20`, capping per-group budget keeps
 /// one or a few chatty sessions from exhausting `max_rows` and hiding other matching threads.
 const PER_GROUP_BUDGET_CAP: u32 = 20;
 
-/// Per-term scan cap for `SearchTerms::Any` (MCP loose fallback) when `limit > 0`.
-const ANY_TERM_SCAN_LIMIT: usize = 1_000;
-
-/// Maximum `sessions_fts` rows scanned when `limit > 0`.
+/// Provisional picker limits on session metadata and partial matches.
 const META_SCAN_CAP: usize = 2_000;
 
 /// Maximum partial-title sessions inspected for multi-term title boost.
@@ -365,6 +357,7 @@ impl AiSessionDatabase {
         filter: &SessionFilter,
         limit: u32,
         detail_limit: Option<usize>,
+        provisional: bool,
     ) -> Result<Vec<SessionMatch>, DbError> {
         let now_ms = Self::millis(Timestamp::now());
         // Hold one read-only WAL snapshot across ranking and hydration so a concurrent daemon
@@ -396,13 +389,11 @@ impl AiSessionDatabase {
                     &tx,
                     &parts,
                     filter,
-                    limit,
                     now_ms,
                     &session_clause,
                     &session_binds,
                     &roles_clause,
                     &role_binds,
-                    selective.as_deref(),
                 )?
             }
             SearchTerms::All(_) | SearchTerms::Typed(_) => {
@@ -418,14 +409,12 @@ impl AiSessionDatabase {
                     return Ok(Vec::new());
                 };
                 let term_parts = individual_term_parts(terms);
-                let is_typed = matches!(terms, SearchTerms::Typed(_));
                 Self::rank_all(
                     &tx,
                     &expr,
                     &term_parts,
-                    is_typed,
                     filter,
-                    limit,
+                    provisional && limit != 0,
                     now_ms,
                     &session_clause,
                     &session_binds,
@@ -524,9 +513,8 @@ impl AiSessionDatabase {
         conn: &Connection,
         expr: &str,
         term_parts: &[String],
-        is_typed: bool,
         filter: &SessionFilter,
-        limit: u32,
+        provisional: bool,
         now_ms: i64,
         session_clause: &str,
         session_binds: &[Bind],
@@ -541,11 +529,7 @@ impl AiSessionDatabase {
             ("s.harness", "s.session_id")
         };
 
-        let meta_limit = if limit == 0 {
-            None
-        } else {
-            Some((limit as usize * 4).clamp(2_000, META_SCAN_CAP))
-        };
+        let meta_limit = provisional.then_some(META_SCAN_CAP);
 
         // 1. Session title & combined (title + metadata) matches (`sessions_fts`). Matching `expr`
         // across all columns catches mixed queries with one term in `title` and another in `meta`.
@@ -609,11 +593,7 @@ impl AiSessionDatabase {
         // Per session: `(group, title_mask, any_meta_or_title_mask)` across `term_parts`.
         let mut session_term_masks: HashMap<i64, (GroupKey, u64, u64)> = HashMap::new();
         if term_parts.len() >= 2 && term_parts.len() <= 64 {
-            let partial_cap = if limit == 0 {
-                None
-            } else {
-                Some(PARTIAL_TITLE_CAP)
-            };
+            let partial_cap = provisional.then_some(PARTIAL_TITLE_CAP);
             for (ti, texpr) in term_parts.iter().enumerate() {
                 let bit = 1u64 << ti;
                 let title_expr = format!("title : ({texpr})");
@@ -744,13 +724,6 @@ impl AiSessionDatabase {
                     // in O(1), avoiding repeated FTS5 prefix expansions or large session scans.
                     let candidate_groups: HashMap<i64, GroupKey> =
                         candidates.into_iter().map(|(sid, group, _)| (sid, group)).collect();
-                    let scan_cap = if limit == 0 {
-                        usize::MAX
-                    } else if is_typed {
-                        3_000
-                    } else {
-                        (limit as usize * 20).clamp(2_000, 6_000)
-                    };
                     let sql = format!(
                         "SELECT m.seq, m.session FROM messages_fts f JOIN msg_meta m ON m.seq = \
                          f.rowid WHERE f.messages_fts MATCH ?{roles_clause} ORDER BY f.rowid DESC"
@@ -773,7 +746,7 @@ impl AiSessionDatabase {
                             acc.best_msg.get_or_insert((seq, sid));
                         }
                         scanned += 1;
-                        if scanned >= scan_cap {
+                        if provisional && scanned >= 3_000 {
                             break;
                         }
                     }
@@ -798,19 +771,6 @@ impl AiSessionDatabase {
                 },
             )?;
         } else {
-            let (target_groups, min_rows, max_rows, hard_max_rows) = if limit == 0 {
-                (usize::MAX, usize::MAX, usize::MAX, usize::MAX)
-            } else if is_typed {
-                ((limit as usize).clamp(64, 200), 1_500, 4_000, 20_000)
-            } else {
-                let max_rows = (limit as usize * 200).clamp(2_000, 10_000);
-                (
-                    (limit as usize * 4).clamp(24, 150),
-                    MIN_SCAN_ROWS.min((limit as usize * 100).max(500)),
-                    max_rows,
-                    (max_rows * 4).min(30_000),
-                )
-            };
             let sql = format!(
                 "SELECT m.seq, m.session, {gh}, {gs} FROM messages_fts f JOIN msg_meta m ON m.seq \
                  = f.rowid JOIN sessions s ON s.id = m.session WHERE f.messages_fts MATCH \
@@ -840,10 +800,10 @@ impl AiSessionDatabase {
                 if acc.msg_hits <= PER_GROUP_BUDGET_CAP {
                     budget_scanned += 1;
                 }
-                if limit != 0
-                    && ((budget_scanned >= min_rows && groups.len() >= target_groups)
-                        || budget_scanned >= max_rows
-                        || total_scanned >= hard_max_rows)
+                if provisional
+                    && ((budget_scanned >= 1_500 && groups.len() >= 200)
+                        || budget_scanned >= 4_000
+                        || total_scanned >= 20_000)
                 {
                     break;
                 }
@@ -883,22 +843,17 @@ impl AiSessionDatabase {
         Ok(out)
     }
 
-    /// Rank `SearchTerms::Any` by scanning each term with a bounded reverse-`seq` scan and
-    /// estimating each term's IDF from the `seq` span it covered in O(1), so rare terms
-    /// (`flaky`, `tantivy`) strongly outrank common terms (`test`, `search`) without ever paying
-    /// O(N) `bm25()`.
+    /// Rank fallback matches using the full hit count for each prefix.
     #[allow(clippy::too_many_arguments)]
     fn rank_any(
         conn: &Connection,
         parts: &[String],
         filter: &SessionFilter,
-        limit: u32,
         now_ms: i64,
         session_clause: &str,
         session_binds: &[Bind],
         roles_clause: &str,
         role_binds: &[Bind],
-        selective: Option<&[FilteredSession]>,
     ) -> Result<Vec<RankedGroup>, DbError> {
         let (gh, gs) = if filter.roots_only {
             ("s.root_harness", "s.root_session_id")
@@ -913,23 +868,9 @@ impl AiSessionDatabase {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let (seq_span, n_docs) = match (min_seq, max_seq) {
-            (Some(lo), Some(hi)) if hi >= lo => {
-                ((hi - lo).max(1) as f64, (hi - lo + 1).max(1) as f64)
-            }
-            _ => (1.0, 1.0),
-        };
-        let max_seq_id = max_seq.unwrap_or(0);
-
-        let term_scan_cap = if limit == 0 {
-            usize::MAX
-        } else {
-            ANY_TERM_SCAN_LIMIT.max(limit as usize * 4)
-        };
-        let meta_limit = if limit == 0 {
-            None
-        } else {
-            Some(ANY_TERM_SCAN_LIMIT.max(limit as usize * 4))
+        let n_docs = match (min_seq, max_seq) {
+            (Some(lo), Some(hi)) if hi >= lo => (hi - lo + 1) as f64,
+            _ => 1.0,
         };
 
         let mut term_idfs = Vec::with_capacity(parts.len());
@@ -937,74 +878,32 @@ impl AiSessionDatabase {
 
         for (ti, part) in parts.iter().enumerate() {
             let expr = quoted_prefix(part);
-            // Per-group `(hit_count, best_seq, best_sid)` for this term: keeps full hit counts for
-            // ranking while capping each group's contribution to `budget_scanned`.
             let mut term_hits: HashMap<GroupKey, (u32, i64, i64)> = HashMap::new();
             let mut total_seen = 0usize;
-            let mut budget_scanned = 0usize;
-            let mut oldest_seq = 0i64;
-            let mut hit_cap = false;
+            let sql = format!(
+                "SELECT m.seq, m.session, {gh}, {gs} FROM messages_fts f JOIN msg_meta m ON m.seq \
+                 = f.rowid JOIN sessions s ON s.id = m.session WHERE f.messages_fts MATCH \
+                 ?{session_clause}{roles_clause} ORDER BY f.rowid DESC"
+            );
+            let mut params = Vec::with_capacity(1 + session_binds.len() + role_binds.len());
+            params.push(Value::Text(expr.clone()));
+            params.extend(bind_values(session_binds));
+            params.extend(bind_values(role_binds));
 
-            if let Some(sessions) = selective {
-                Self::scan_messages_fts_selective(
-                    conn,
-                    sessions,
-                    &expr,
-                    roles_clause,
-                    role_binds,
-                    |group, seq, sid| {
-                        let entry = term_hits.entry(group).or_insert((0, seq, sid));
-                        entry.0 = entry.0.saturating_add(1);
-                        if seq > entry.1 {
-                            entry.1 = seq;
-                            entry.2 = sid;
-                        }
-                        total_seen += 1;
-                    },
-                )?;
-            } else {
-                let hard_cap = term_scan_cap.saturating_mul(4);
-                let sql = format!(
-                    "SELECT m.seq, m.session, {gh}, {gs} FROM messages_fts f JOIN msg_meta m ON \
-                     m.seq = f.rowid JOIN sessions s ON s.id = m.session WHERE f.messages_fts \
-                     MATCH ?{session_clause}{roles_clause} ORDER BY f.rowid DESC"
-                );
-                let mut params = Vec::with_capacity(1 + session_binds.len() + role_binds.len());
-                params.push(Value::Text(expr.clone()));
-                params.extend(bind_values(session_binds));
-                params.extend(bind_values(role_binds));
-
-                let mut stmt = conn.prepare_cached(&sql)?;
-                let mut rows = stmt.query(params_from_iter(params))?;
-                while let Some(row) = rows.next()? {
-                    let seq: i64 = row.get(0)?;
-                    let sid: i64 = row.get(1)?;
-                    let group = GroupKey {
-                        harness: row.get(2)?,
-                        session_id: row.get(3)?,
-                    };
-                    total_seen += 1;
-                    oldest_seq = seq;
-                    let entry = term_hits.entry(group).or_insert((0, seq, sid));
-                    entry.0 = entry.0.saturating_add(1);
-                    if entry.0 <= PER_GROUP_BUDGET_CAP {
-                        budget_scanned += 1;
-                    }
-                    if budget_scanned >= term_scan_cap || total_seen >= hard_cap {
-                        hit_cap = true;
-                        break;
-                    }
-                }
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params_from_iter(params))?;
+            while let Some(row) = rows.next()? {
+                let seq: i64 = row.get(0)?;
+                let sid: i64 = row.get(1)?;
+                let group = GroupKey {
+                    harness: row.get(2)?,
+                    session_id: row.get(3)?,
+                };
+                total_seen += 1;
+                let entry = term_hits.entry(group).or_insert((0, seq, sid));
+                entry.0 = entry.0.saturating_add(1);
             }
-
-            let est_df = if total_seen == 0 {
-                1.0
-            } else if !hit_cap || selective.is_some() {
-                total_seen as f64
-            } else {
-                let covered = (max_seq_id - oldest_seq).max(1) as f64;
-                ((total_seen as f64) * (seq_span / covered)).clamp(total_seen as f64, n_docs)
-            };
+            let est_df = total_seen.max(1) as f64;
             let idf = (((n_docs - est_df + 0.5) / (est_df + 0.5)) + 1.0).max(1.0).ln().max(0.5);
             term_idfs.push(idf);
 
@@ -1021,73 +920,42 @@ impl AiSessionDatabase {
             // Session title & metadata hits for this term.
             let title_expr = format!("title : ({expr})");
             let meta_expr = format!("meta : ({expr})");
-            if let Some(sessions) = selective {
-                Self::scan_sessions_fts_selective(
-                    conn,
-                    sessions,
-                    &title_expr,
-                    roles_clause,
-                    role_binds,
-                    |group, sid| {
-                        let acc = groups.entry(group).or_default();
-                        acc.title_terms.insert(ti);
-                        if acc.best_meta_session.is_none_or(|(prev_idf, _)| idf > prev_idf) {
-                            acc.best_meta_session = Some((idf, sid));
-                        }
-                    },
-                )?;
-                Self::scan_sessions_fts_selective(
-                    conn,
-                    sessions,
-                    &meta_expr,
-                    roles_clause,
-                    role_binds,
-                    |group, sid| {
-                        let acc = groups.entry(group).or_default();
-                        acc.meta_terms.insert(ti);
-                        if acc.best_meta_session.is_none_or(|(prev_idf, _)| idf > prev_idf) {
-                            acc.best_meta_session = Some((idf, sid));
-                        }
-                    },
-                )?;
-            } else {
-                Self::scan_sessions_fts_global(
-                    conn,
-                    &title_expr,
-                    gh,
-                    gs,
-                    session_clause,
-                    session_binds,
-                    roles_clause,
-                    role_binds,
-                    meta_limit,
-                    |group, sid| {
-                        let acc = groups.entry(group).or_default();
-                        acc.title_terms.insert(ti);
-                        if acc.best_meta_session.is_none_or(|(prev_idf, _)| idf > prev_idf) {
-                            acc.best_meta_session = Some((idf, sid));
-                        }
-                    },
-                )?;
-                Self::scan_sessions_fts_global(
-                    conn,
-                    &meta_expr,
-                    gh,
-                    gs,
-                    session_clause,
-                    session_binds,
-                    roles_clause,
-                    role_binds,
-                    meta_limit,
-                    |group, sid| {
-                        let acc = groups.entry(group).or_default();
-                        acc.meta_terms.insert(ti);
-                        if acc.best_meta_session.is_none_or(|(prev_idf, _)| idf > prev_idf) {
-                            acc.best_meta_session = Some((idf, sid));
-                        }
-                    },
-                )?;
-            }
+            Self::scan_sessions_fts_global(
+                conn,
+                &title_expr,
+                gh,
+                gs,
+                session_clause,
+                session_binds,
+                roles_clause,
+                role_binds,
+                None,
+                |group, sid| {
+                    let acc = groups.entry(group).or_default();
+                    acc.title_terms.insert(ti);
+                    if acc.best_meta_session.is_none_or(|(prev_idf, _)| idf > prev_idf) {
+                        acc.best_meta_session = Some((idf, sid));
+                    }
+                },
+            )?;
+            Self::scan_sessions_fts_global(
+                conn,
+                &meta_expr,
+                gh,
+                gs,
+                session_clause,
+                session_binds,
+                roles_clause,
+                role_binds,
+                None,
+                |group, sid| {
+                    let acc = groups.entry(group).or_default();
+                    acc.meta_terms.insert(ti);
+                    if acc.best_meta_session.is_none_or(|(prev_idf, _)| idf > prev_idf) {
+                        acc.best_meta_session = Some((idf, sid));
+                    }
+                },
+            )?;
         }
 
         let mut out = Vec::with_capacity(groups.len());

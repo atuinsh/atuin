@@ -567,13 +567,17 @@ impl State {
             bottom_up(&mut rows);
         }
         let selected = self.selected().map(|r| r.handle.clone());
+        // A refined page should reveal a new best match unless the user
+        // has already moved away from the preview's first root.
+        let browsing = self.applied == generation
+            && self.results.iter().position(|r| r.tree.is_empty()) != Some(self.list.selected);
         self.results = rows;
         self.applied = generation;
         self.applied_query = text;
         self.applied_chips = chips;
         // A refresh keeps the selection on the same session; a new query starts at the best
         // match, as the history search does.
-        let keep = self.refreshing.take() == Some(generation);
+        let keep = self.refreshing.take() == Some(generation) || browsing;
         let index = selected
             .filter(|_| keep)
             .and_then(|h| self.results.iter().position(|r| r.handle == h))
@@ -1324,6 +1328,24 @@ mod tests {
         assert!(state.apply_results(g3, rows(2)));
         assert_eq!(state.results.len(), 2);
         assert_eq!(state.applied, g3);
+    }
+
+    #[rstest]
+    #[case(0, 2)]
+    #[case(1, 1)]
+    fn refined_search_follows_best_match_unless_browsing(
+        #[case] selected: usize,
+        #[case] expected: usize,
+    ) {
+        let mut state = state_in(fake::context());
+        state.invert = true;
+        let (generation, _) = state.next_search().unwrap();
+        state.apply_results(generation, rows(2));
+        state.list.selected = selected;
+        let mut complete = rows(3);
+        complete.reverse();
+        state.apply_results(generation, complete);
+        assert_eq!(state.selected().unwrap().handle, rows(3)[expected].handle);
     }
 
     #[rstest]

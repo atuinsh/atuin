@@ -268,7 +268,11 @@ fn request_plan(state: &mut State, requests: &Requests, row: &SessionRow) {
 
 fn send_search(state: &mut State, requests: &Requests) {
     if let Some((generation, filter)) = state.next_search() {
-        requests.send(Request::Search { generation, filter });
+        requests.send(Request::Search {
+            generation,
+            filter,
+            preview: true,
+        });
     }
 }
 
@@ -986,7 +990,7 @@ impl Picker<'_> {
                     {
                         refreshing = Some((generation, stamp));
                         last_refresh = std::time::Instant::now();
-                        requests.send(Request::Search { generation, filter });
+                        requests.send(Request::Search { generation, filter, preview: false });
                     }
                 }
                 changed = rebuilding.changed(), if probing => {

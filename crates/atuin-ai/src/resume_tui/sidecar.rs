@@ -137,24 +137,34 @@ fn text_of(content: &[Content]) -> Option<String> {
     (!text.is_empty()).then(|| text.join("\n"))
 }
 
-#[async_trait]
-impl SessionSource for SidecarSource {
-    async fn search(&self, filter: &SessionFilter) -> Result<Vec<SessionRow>> {
+impl SidecarSource {
+    async fn search_rows(
+        &self,
+        filter: &SessionFilter,
+        provisional: bool,
+    ) -> Result<Vec<SessionRow>> {
         // Hydrate match snippets and exact message indices for the top visible rows immediately;
         // off-screen rows still get full metadata and highlighted titles, and the reader falls
         // back to locating the query in the loaded transcript if opened past this window.
         const PICKER_SNIPPET_LIMIT: usize = 25;
         let limit = u32::try_from(filter.limit).unwrap_or(u32::MAX);
-        let matches: Vec<_> = self
-            .db
-            .search_for_picker(
-                SearchTerms::Typed(filter.text.clone()),
-                &filter.db,
-                limit,
-                PICKER_SNIPPET_LIMIT,
-            )
-            .try_collect()
-            .await?;
+        let text = filter.text.clone();
+        let matches: Vec<_> = if provisional {
+            self.db
+                .search_as_you_type(text, &filter.db, limit, PICKER_SNIPPET_LIMIT)
+                .try_collect()
+                .await?
+        } else {
+            self.db
+                .search_for_picker(
+                    SearchTerms::Typed(text),
+                    &filter.db,
+                    limit,
+                    PICKER_SNIPPET_LIMIT,
+                )
+                .try_collect()
+                .await?
+        };
 
         let has_text = !filter.text.trim().is_empty();
         let mut rows = Vec::with_capacity(matches.len());
@@ -185,6 +195,18 @@ impl SessionSource for SidecarSource {
             rows.push(row);
         }
         Ok(rows)
+    }
+}
+
+#[async_trait]
+impl SessionSource for SidecarSource {
+    async fn search(&self, filter: &SessionFilter) -> Result<Vec<SessionRow>> {
+        self.search_rows(filter, false).await
+    }
+
+    async fn search_preview(&self, filter: &SessionFilter) -> Option<Vec<SessionRow>> {
+        // If the preview fails, let the complete search report any persistent error.
+        self.search_rows(filter, true).await.ok()
     }
 
     async fn find_by_id(&self, id: &str) -> Result<Vec<SessionRow>> {

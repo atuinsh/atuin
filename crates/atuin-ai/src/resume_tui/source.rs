@@ -264,6 +264,12 @@ pub trait SessionSource: Send + Sync {
     /// root's.
     async fn search(&self, filter: &SessionFilter) -> eyre::Result<Vec<SessionRow>>;
 
+    /// Optional fast first page for an in-progress query. The worker follows this
+    /// with a complete search if the query stays current.
+    async fn search_preview(&self, _filter: &SessionFilter) -> Option<Vec<SessionRow>> {
+        None
+    }
+
     /// Every session whose id is `id` or starts with it, across harnesses (for `atuin threads resume
     /// <id>`).
     async fn find_by_id(&self, id: &str) -> eyre::Result<Vec<SessionRow>>;

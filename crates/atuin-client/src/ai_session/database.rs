@@ -1442,7 +1442,7 @@ impl AiSessionDatabase {
         filter: &SessionFilter,
         limit: u32,
     ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static + use<> {
-        self.search_with_detail_limit(terms, filter, limit, None)
+        self.search_with_detail_limit(terms, filter, limit, None, false)
     }
 
     /// [`Self::search`], hydrating match snippets and exact `message_index` only for the top
@@ -1456,7 +1456,25 @@ impl AiSessionDatabase {
         limit: u32,
         detail_limit: usize,
     ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static + use<> {
-        self.search_with_detail_limit(terms, filter, limit, Some(detail_limit))
+        self.search_with_detail_limit(terms, filter, limit, Some(detail_limit), false)
+    }
+
+    /// A provisional picker page with bounded scan work. Once typing settles, replace
+    /// it with [`Self::search_for_picker`] so older matches can compete for the same page.
+    pub fn search_as_you_type(
+        &self,
+        text: String,
+        filter: &SessionFilter,
+        limit: u32,
+        detail_limit: usize,
+    ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static + use<> {
+        self.search_with_detail_limit(
+            SearchTerms::Typed(text),
+            filter,
+            limit,
+            Some(detail_limit),
+            true,
+        )
     }
 
     fn search_with_detail_limit(
@@ -1465,6 +1483,7 @@ impl AiSessionDatabase {
         filter: &SessionFilter,
         limit: u32,
         detail_limit: Option<usize>,
+        provisional: bool,
     ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static + use<> {
         let this = self.clone();
         let filter = filter.clone();
@@ -1498,7 +1517,7 @@ impl AiSessionDatabase {
 
             let matches = this
                 .reader
-                .run(move |conn| Self::search_sync(conn, &terms, &filter, limit, detail_limit))
+                .run(move |conn| Self::search_sync(conn, &terms, &filter, limit, detail_limit, provisional))
                 .await?;
             for hit in matches {
                 yield hit;
@@ -6731,6 +6750,47 @@ mod tests {
         assert!(search(&db, "ignored").await.is_empty());
     }
 
+    /// The only match needs a title beyond the provisional 250-row partial-title scan.
+    #[rstest]
+    #[tokio::test]
+    async fn completed_search_ranks_older_mixed_matches_before_truncating() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let generation = db.projection_generation().await.unwrap();
+        let batch = (0..=250)
+            .map(|i| {
+                let session = handle(HarnessKind::ClaudeCode, &format!("thread-{i}"));
+                let mut m = message_in(
+                    &session,
+                    i,
+                    if i == 0 {
+                        "quokka"
+                    } else {
+                        "unrelated"
+                    },
+                );
+                m.session_title = Some(format!("migration {i}"));
+                crate::ai_session::PreparedMessage::new(m).unwrap()
+            })
+            .collect();
+        db.append_all(batch, generation).await.unwrap().unwrap();
+        let filter = SessionFilter::default();
+        let query = "migration quokka";
+        let preview: Vec<_> =
+            db.search_as_you_type(query.into(), &filter, 500, 25).try_collect().await.unwrap();
+        assert!(preview.is_empty());
+        let picker: Vec<_> = db
+            .search_for_picker(SearchTerms::Typed(query.into()), &filter, 1, 1)
+            .try_collect()
+            .await
+            .unwrap();
+        let strict: Vec<_> =
+            db.search(SearchTerms::All(words(query)), &filter, 1).try_collect().await.unwrap();
+        for hits in [picker, strict] {
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].session.handle.session.as_ref(), "thread-0");
+        }
+    }
+
     /// One very chatty session with >4,000 matching rows cannot exhaust the scan budget and hide
     /// an earlier matching session, because only `PER_GROUP_BUDGET_CAP` rows per group count
     /// toward `max_rows`.
@@ -6757,13 +6817,22 @@ mod tests {
         db.append_all(batch, generation).await.unwrap().unwrap();
 
         let hits: Vec<SessionMatch> = db
-            .search(SearchTerms::Typed("chattyneedle".into()), &SessionFilter::default(), 50)
+            .search_as_you_type("chattyneedle".into(), &SessionFilter::default(), 50, 25)
             .try_collect()
             .await
             .unwrap();
         assert_eq!(hits.len(), 2, "chatty session must not hide earlier matching session");
         assert_eq!(hits[0].session.handle, chatty, "chatty session still ranks first");
         assert_eq!(hits[1].session.handle, earlier, "earlier matching session is still found");
+
+        // The old fallback stopped after 4,000 hits even with room left on the page.
+        let fallback: Vec<_> = db
+            .search(SearchTerms::Any(words("chattyneedle")), &SessionFilter::default(), 2)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback[1].session.handle, earlier);
     }
 
     /// The person's prompts, talking time and message count of [`copies`], with each line that a
