@@ -1,0 +1,4 @@
+{
+  "description": "Non-blocking Atuin background interrupt hooks module",
+  "modules": ["./register.ts"]
+}

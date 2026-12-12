@@ -1,0 +1,9 @@
+{
+  "name": "atuin-interrupt",
+  "version": "0.1.0",
+  "description": "Non-blocking background Haiku evaluator that searches local Atuin Threads and shell history and interrupts only on high-signal prior context",
+  "license": "MIT",
+  "author": {
+    "name": "Atuin"
+  }
+}
