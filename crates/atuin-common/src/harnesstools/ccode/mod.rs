@@ -1,7 +1,7 @@
 //! Integrations and utilities for interacting with claude code.
 use std::path::PathBuf;
 
-use super::json_hooks::SessionStarts;
+use super::json_hooks::{HookStyle, SessionStarts};
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
 use super::{Harness, InstallHookError, json_hooks};
@@ -56,8 +56,14 @@ impl Harness for Ccode {
     /// Install the hooks on the current active user's machine
     async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
         let config_path = settings_path();
-        json_hooks::install(&config_path, "^(Bash|PowerShell)$", self.name(), SessionStarts::Heard)
-            .await?;
+        json_hooks::install(
+            &config_path,
+            "^(Bash|PowerShell)$",
+            self.name(),
+            SessionStarts::Heard,
+            HookStyle::Shell,
+        )
+        .await?;
         Ok(config_path)
     }
 

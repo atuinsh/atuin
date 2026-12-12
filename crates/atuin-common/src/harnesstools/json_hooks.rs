@@ -48,6 +48,7 @@ fn every_event() -> impl Iterator<Item = &'static str> {
 pub enum HookStyle {
     /// A `command` string, run through the harness's shell.
     Shell,
+    CallOperator,
     /// `exec` and `args`, run directly without a shell. Avoids quoting the executable path, which
     /// PowerShell rejects at the start of a command.
     Exec,
@@ -64,9 +65,10 @@ pub async fn install(
     matcher: &str,
     harness: &str,
     starts: SessionStarts,
+    style: HookStyle,
 ) -> Result<(), InstallHookError> {
     let skeleton = Value::Object(Map::new());
-    install_in(config_path, matcher, harness, starts, HookStyle::Shell, skeleton).await
+    install_in(config_path, matcher, harness, starts, style, skeleton).await
 }
 
 /// [`install`], into `skeleton` when there is no config at `config_path` yet: what the harness
@@ -203,6 +205,10 @@ fn hook_entry(
         HookStyle::Shell => {
             Ok(json!({"type": "command", "command": hook_command(executable, harness)?}))
         }
+        HookStyle::CallOperator => Ok(json!({
+            "type": "command",
+            "command": call_operator_hook_command(executable, harness)?,
+        })),
         HookStyle::Exec => {
             let executable = executable
                 .to_str()
@@ -232,6 +238,26 @@ pub(super) fn hook_command(executable: &Path, harness: &str) -> Result<String, I
     })?;
 
     Ok(command)
+}
+
+#[cfg(windows)]
+fn call_operator_hook_command(
+    executable: &Path,
+    harness: &str,
+) -> Result<String, InstallHookError> {
+    let executable_str = executable
+        .to_str()
+        .ok_or_else(|| InstallHookError::NonUtf8Executable(executable.to_owned()))?;
+
+    Ok(format!(r#"& "{executable_str}" hook {harness}"#))
+}
+
+#[cfg(not(windows))]
+fn call_operator_hook_command(
+    executable: &Path,
+    harness: &str,
+) -> Result<String, InstallHookError> {
+    hook_command(executable, harness)
 }
 
 /// Whether the JSON hook config at `config_path` runs `atuin hook <harness>` at any stage.
@@ -356,7 +382,7 @@ fn this_atuins(harness: &str) -> Vec<Value> {
     let Ok(exe) = crate::os::process::current_exe() else {
         return Vec::new();
     };
-    let styles = [HookStyle::Shell, HookStyle::Exec];
+    let styles = [HookStyle::Shell, HookStyle::CallOperator, HookStyle::Exec];
     styles.into_iter().filter_map(|style| hook_entry(&exe, harness, style).ok()).collect()
 }
 
@@ -402,8 +428,13 @@ pub fn invokes_atuin_hook(command: &str, harness: &str) -> bool {
     let Some(parts) = shlex::split(command) else {
         return false;
     };
+    let argv: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let argv = match argv.split_first() {
+        Some((&"&", rest)) => rest,
+        _ => &argv[..],
+    };
 
-    is_atuin_hook_argv(parts.iter().map(String::as_str), harness)
+    is_atuin_hook_argv(argv.iter().copied(), harness)
 }
 
 /// Whether the hook entry runs `atuin hook <harness>`, as a `command` string or as `exec` and
@@ -527,7 +558,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn the_hooks_this_atuin_installs_come_out(
-        #[values(HookStyle::Shell, HookStyle::Exec)] style: HookStyle,
+        #[values(HookStyle::Shell, HookStyle::CallOperator, HookStyle::Exec)] style: HookStyle,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hooks.json");
@@ -737,6 +768,27 @@ mod tests {
         assert!(invokes_atuin_hook(&command, "codex"));
     }
 
+    #[cfg(windows)]
+    #[rstest]
+    fn call_operator_hook_entry_quotes_windows_executable_paths() {
+        let hook = hook_entry(
+            Path::new(r"C:\Program Files\Atuin\atuin.exe"),
+            "codex",
+            HookStyle::CallOperator,
+        )
+        .unwrap();
+
+        assert_eq!(
+            hook,
+            json!({
+                "type": "command",
+                "command": r#"& "C:\Program Files\Atuin\atuin.exe" hook codex"#,
+            })
+        );
+        assert!(hook_invokes_atuin(&hook, "codex"));
+        assert!(!hook_invokes_atuin(&hook, "claude-code"));
+    }
+
     #[rstest]
     #[case::bare("atuin hook codex", true)]
     #[case::absolute("'/opt/atuin/bin/atuin' hook codex", true)]
@@ -744,6 +796,8 @@ mod tests {
     #[case::wrapper("'/opt/atuin/bin/atuin.sh' hook codex", false)]
     #[case::backup("'/opt/atuin/bin/atuin.backup' hook codex", false)]
     #[case::different_harness("atuin hook claude-code", false)]
+    #[case::call_operator("& \"/opt/atuin/bin/atuin\" hook codex", true)]
+    #[case::call_operator_wrapper("& \"/opt/atuin/bin/atuin.sh\" hook codex", false)]
     fn recognizes_only_atuin_executables(#[case] command: &str, #[case] expected: bool) {
         assert_eq!(invokes_atuin_hook(command, "codex"), expected);
     }
