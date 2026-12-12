@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::ai_session::{NativeSessionId, SourceId};
 
-/// Represents a key we use for the `source_key`, `parent_source_key` and `parent_session_key`.
+/// Represents a key we use for the `source_key` and `parent_source_key` columns.
 ///
 /// Note that internally the data representation is super janky. We encode UUIDs as plain bytes, but
 /// then there's other types of IDs, such as our internal synthetic ones `syn-<id...>`, which we

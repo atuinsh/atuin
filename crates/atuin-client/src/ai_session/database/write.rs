@@ -537,20 +537,17 @@ impl AiSessionDatabase {
         let role_id = interned.id(conn, Some(&prepared.role))?;
         let inserted = query(
             "INSERT INTO messages (
-                id, harness, session, source_key, parent_harness, parent_session_key,
-                parent_source_key, timestamp, role, content, content_z, cwd, git_branch, model,
-                usage_input, usage_output, usage_cache_read, usage_cache_write,
-                usage_reasoning, stop_reason, usage_present, turn_id, title_change, host, blocks,
-                provider
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                id, harness, session, source_key, parent_source_key, timestamp, role, content,
+                content_z, cwd, git_branch, model, usage_input, usage_output, usage_cache_read,
+                usage_cache_write, usage_reasoning, stop_reason, usage_present, turn_id,
+                title_change, host, blocks, provider
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(session, source_key) DO NOTHING",
         )
         .bind(id)
         .bind(harness)
         .bind(session)
         .bind(IdKey::from(&msg.source_id))
-        .bind(parent_harness)
-        .bind(msg.parent.as_ref().map(|parent| IdKey::from(&parent.session)))
         .bind(msg.parent_source_id.as_ref().map(IdKey::from))
         .bind(timestamp)
         .bind(role_id)
