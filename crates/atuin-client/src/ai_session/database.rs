@@ -54,11 +54,16 @@ const PAGE_SIZE: PageSize = PageSize::Kib16;
 const WAL_CHECKPOINT_BYTES: u32 = 1000 * 4096;
 
 const ZSTD_LEVEL: i32 = 3;
+
+/// How much of a message's text the index takes. A message longer than this is mostly a pasted
+/// file, a log or a heredoc. On a real sidecar, the text past this point was an eighth of all
+/// indexed text, in under half a percent of the messages.
+const INDEXED_BODY_BYTES: usize = 16 * 1024;
 const SNIPPET_TOKENS: usize = 32;
 
 /// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
 /// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 /// How much more a title match weighs than a body match in bm25.
 const TITLE_WEIGHT: f64 = 5.0;
@@ -1592,10 +1597,7 @@ impl AiSessionDatabase {
         model: Option<&str>,
     ) -> Result<String, DbError> {
         let contents = Self::read_content(content, content_z)?;
-        let mut out = String::new();
-        for content in &contents {
-            Self::push_content_text(&mut out, content);
-        }
+        let mut out = Self::indexed_text(&contents);
         for extra in [cwd, git_branch, model].into_iter().flatten() {
             out.push_str(extra);
             out.push('\n');
@@ -1674,10 +1676,20 @@ impl AiSessionDatabase {
     }
 
     fn searchable_body(msg: &Message) -> String {
+        Self::indexed_text(&msg.content)
+    }
+
+    /// The text of `contents` that the index takes: its first [`INDEXED_BODY_BYTES`], cut between
+    /// two characters.
+    fn indexed_text(contents: &[Content]) -> String {
         let mut out = String::new();
-        for content in &msg.content {
+        for content in contents {
+            if out.len() >= INDEXED_BODY_BYTES {
+                break;
+            }
             Self::push_content_text(&mut out, content);
         }
+        out.truncate(out.floor_char_boundary(INDEXED_BODY_BYTES));
         out
     }
 
@@ -2240,8 +2252,9 @@ mod tests {
     use rstest::{fixture, rstest};
 
     use super::{
-        AiSessionDatabase, Appended, AtuinSessionId, COMPRESS_THRESHOLD, DbError, IdKey, PAGE_SIZE,
-        QueryTerms, SCHEMA_VERSION, TitleSource, Uuid, WAL_CHECKPOINT_BYTES, prefix_successor,
+        AiSessionDatabase, Appended, AtuinSessionId, COMPRESS_THRESHOLD, DbError,
+        INDEXED_BODY_BYTES, IdKey, PAGE_SIZE, QueryTerms, SCHEMA_VERSION, TitleSource, Uuid,
+        WAL_CHECKPOINT_BYTES, prefix_successor,
     };
     use crate::ai_session::{
         ContentBlocks, HarnessKind, HarnessSession, Message, MessageRole, NativeSessionId,
@@ -3013,6 +3026,23 @@ mod tests {
             assert_eq!(search(&db, query).await.len(), 1, "query {query:?} should match");
         }
         assert!(search(&db, "ENOSPC").await.is_empty(), "tool output is not indexed");
+    }
+
+    /// A message is indexed by its first [`INDEXED_BODY_BYTES`] of text, cut between two
+    /// characters.
+    #[rstest]
+    #[case::head("zebra", 1)]
+    #[case::tail("okapi", 0)]
+    #[tokio::test]
+    async fn a_long_message_is_found_by_its_head(#[case] query: &str, #[case] hits: usize) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let session = sample_handle();
+        // Three bytes a word after a six-byte head: the limit falls inside an `é`.
+        let words = "é ".repeat(INDEXED_BODY_BYTES / 3);
+        let text = format!("zebra {words}okapi");
+        db.append(&message_in(&session, 0, &text)).await.unwrap();
+
+        assert_eq!(search(&db, query).await.len(), hits);
     }
 
     /// A session is found by the files its calls changed, a moved file by both its names; not
@@ -6346,6 +6376,43 @@ mod tests {
             .unwrap();
         }
         conn
+    }
+
+    /// An older sidecar's messages are indexed again, so a long message is no longer found by
+    /// what follows its first [`INDEXED_BODY_BYTES`].
+    #[rstest]
+    #[tokio::test]
+    async fn an_older_sidecar_is_indexed_again() {
+        /// The newest schema whose message index holds the whole of every message.
+        const BEFORE_REINDEX: i64 = 12;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        {
+            let conn = sidecar_at(&path, BEFORE_REINDEX);
+            let text = format!("zebra {} okapi", "x".repeat(INDEXED_BODY_BYTES));
+            let content = serde_json::to_string(&vec![Content::Text(text.clone())]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO interned (id, value) VALUES (1, '\"User\"');
+                 INSERT INTO sessions (id, harness, session_id, atuin_id, root_harness, \
+                 root_session_id, started_at, updated_at, message_count)
+                 VALUES (1, 1, 'sess', x'0102030405060708090a0b0c0d0e0f10', 1, 'sess', 0, 0, 1);
+                 INSERT INTO msg_meta (seq, session, role, blocks) VALUES (1, 1, 1, 1);",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO messages_fts (rowid, body) VALUES (1, ?1)", [&text]).unwrap();
+            conn.execute(
+                "INSERT INTO messages (seq, id, harness, session, source_key, timestamp, role, \
+                 blocks, content) VALUES (1, x'01', 1, 1, 'm1', 0, 1, ?1, ?2)",
+                rusqlite::params![ContentBlocks::TEXT, content],
+            )
+            .unwrap();
+        }
+
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let progress = crate::ai_session::ReprojectProgress::default();
+        assert_eq!(db.backfill_search_indexes(&progress).await.unwrap(), 1);
+        assert_eq!(search(&db, "zebra").await.len(), 1);
+        assert!(search(&db, "okapi").await.is_empty());
     }
 
     /// Opening a sidecar from before binary ids stores the UUIDs among its message ids as their
