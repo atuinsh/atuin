@@ -44,6 +44,24 @@ Hermes gives an MCP server only a few of its environment variables (`PATH`, `HOM
 hermes config set mcp_servers.atuin.env '{"ATUIN_CONFIG_DIR": "/path/to/config"}'
 ```
 
+## Reconsider past work
+
+The `reconsider` skill uses [Atuin Threads](https://docs.atuin.sh/latest/ai/threads/index.md) to find decisions worth revisiting. For example, one team may have solved the problem that blocked another team's migration.
+
+After [connecting your agent and enabling Threads](#quick-start), run the [skills CLI](https://github.com/vercel-labs/skills) in your project and select the agents your team uses.
+
+```
+npx skills add atuinsh/atuin --skill reconsider
+```
+
+Commit the installed skill, agent links and `skills-lock.json` so teammates get the same instructions when they pull. Each teammate connects their own agent to Atuin. Installing the skill doesn't grant access to other people's threads.
+
+Try `$reconsider` in Codex or `/reconsider` in Claude Code. By default, the agent reviews the past 14 days and suggests up to three opportunities without editing code. With one connected Hub organization, it searches threads shared across that organization. If you belong to several, you can name one. Without an organization, it reviews your personal threads.
+
+- *Reconsider my threads from last month.* Limit the review to your own work.
+- *Reconsider the failed migration across our organization.* Find related attempts across projects.
+- *Prove the first suggestion on an isolated snapshot.* Test the proposed change against the current implementation.
+
 ## Setting it up by hand
 
 The server runs over stdio: your agent starts it when it needs it, so there's nothing to keep running. Every agent just needs to run this command:
