@@ -380,18 +380,14 @@ pub fn has_installed(config_path: &Path, harness: &str) -> bool {
     let Some(hooks) = root.get("hooks").and_then(Value::as_object) else {
         return false;
     };
-    let self_cmd = std::env::current_exe().ok().and_then(|exe| hook_command(&exe, harness).ok());
+    let ours = this_atuins(harness);
     HOOK_EVENT_TYPES.iter().all(|stage| {
         hooks.get(*stage).and_then(Value::as_array).is_some_and(|entries| {
             entries.iter().any(|entry| {
-                entry.get("hooks").and_then(Value::as_array).is_some_and(|cmds| {
-                    cmds.iter().any(|cmd| {
-                        cmd.get("command").and_then(Value::as_str).is_some_and(|command| {
-                            invokes_atuin_hook(command, harness)
-                                || self_cmd.as_deref() == Some(command)
-                        })
-                    })
-                })
+                entry
+                    .get("hooks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|cmds| cmds.iter().any(|cmd| is_atuins(cmd, harness, &ours)))
             })
         })
     })
@@ -536,8 +532,39 @@ mod tests {
             .unwrap();
 
         assert!(has(&path, "grok").await.unwrap());
+        assert!(has_installed(&path, "grok"));
+        assert!(!has_installed(&path, "other"));
         assert!(uninstall(&path, "grok").await.unwrap());
         assert!(!has(&path, "grok").await.unwrap());
+        assert!(!has_installed(&path, "grok"));
+    }
+
+    #[rstest]
+    #[case::shell(json!({"type": "command", "command": "/opt/atuin/bin/atuin hook copilot"}))]
+    #[case::exec(json!({"type": "command", "exec": "/opt/atuin/bin/atuin", "args": ["hook", "copilot"]}))]
+    fn has_installed_requires_every_tool_stage_for_both_styles(#[case] hook: Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hooks.json");
+
+        let partial = json!({
+            "hooks": {
+                "PreToolUse": [{"matcher": "^Bash$", "hooks": [hook]}],
+                "PostToolUse": [{"matcher": "^Bash$", "hooks": [hook]}],
+            },
+        });
+        std::fs::write(&path, partial.to_string()).unwrap();
+        assert!(!has_installed(&path, "copilot"));
+
+        let complete = json!({
+            "hooks": {
+                "PreToolUse": [{"matcher": "^Bash$", "hooks": [hook]}],
+                "PostToolUse": [{"matcher": "^Bash$", "hooks": [hook]}],
+                "PostToolUseFailure": [{"matcher": "^Bash$", "hooks": [hook]}],
+            },
+        });
+        std::fs::write(&path, complete.to_string()).unwrap();
+        assert!(has_installed(&path, "copilot"));
+        assert!(!has_installed(&path, "codex"));
     }
 
     #[rstest]
