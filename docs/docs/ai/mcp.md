@@ -54,7 +54,7 @@ After [connecting your agent and enabling Threads](#quick-start), run the [skill
 npx skills add atuinsh/atuin --skill reconsider
 ```
 
-Commit the installed skill, agent links and `skills-lock.json` so teammates get the same instructions when they pull. Each teammate connects their own agent to Atuin. Installing the skill doesn't grant access to anyone else's threads.
+Commit the installed skill, agent links and `skills-lock.json` so teammates get the same instructions when they pull. Each teammate connects their own agent to Atuin. Installing the skill doesn't grant access to other people's threads.
 
 Try `$reconsider` in Codex or `/reconsider` in Claude Code. By default, the agent reviews the past 14 days and suggests up to three opportunities without editing code. With one connected Hub organization, it searches threads shared across that organization. If you belong to several, you can name one. Without an organization, it reviews your personal threads.
 
