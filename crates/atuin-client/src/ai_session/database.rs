@@ -8,6 +8,7 @@ use atuin_common::db::sqlite::fts::{
 };
 use atuin_common::db::sqlite::{Access, PageSize, Sqlite, SqliteOpenOrCreateError};
 use atuin_common::db::{self};
+use atuin_common::harnesstools::access::Access as ToolAccess;
 use atuin_common::harnesstools::continuation;
 use atuin_common::harnesstools::rehydrate::RehydrateSession;
 use atuin_common::harnesstools::session::{
@@ -58,7 +59,7 @@ const SNIPPET_TOKENS: usize = 32;
 
 /// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
 /// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 /// How much more a title match weighs than a body match in bm25.
 const TITLE_WEIGHT: f64 = 5.0;
@@ -1693,7 +1694,7 @@ impl AiSessionDatabase {
             Content::ToolUse(tool) => {
                 out.push_str(&tool.name);
                 out.push('\n');
-                Self::push_json_text(out, &tool.input);
+                Self::push_tool_input(out, &tool.name, &tool.input);
             }
             Content::Other(value) => Self::push_json_text(out, value),
             // This build can't tell text in the block from anything else, so the block isn't
@@ -1714,6 +1715,21 @@ impl AiSessionDatabase {
             // the index as much, with files and logs rather than what was said or done. Activity
             // metadata is not conversational text and adds no useful search terms.
             Content::ToolResult(_) | Content::ReasoningSummary { .. } => {}
+        }
+    }
+
+    /// A call that writes files is indexed by the paths it writes. What it writes is the files'
+    /// contents, which are on disk, and would grow the index with whole files. A shell keeps its
+    /// whole command, the file it writes included, because the command is what was done.
+    fn push_tool_input(out: &mut String, name: &str, input: &serde_json::Value) {
+        let access = ToolAccess::of(name, input);
+        if access.command.is_some() || access.writes.is_empty() {
+            Self::push_json_text(out, input);
+            return;
+        }
+        for path in &access.writes {
+            out.push_str(path);
+            out.push('\n');
         }
     }
 
@@ -3013,6 +3029,53 @@ mod tests {
             assert_eq!(search(&db, query).await.len(), 1, "query {query:?} should match");
         }
         assert!(search(&db, "ENOSPC").await.is_empty(), "tool output is not indexed");
+    }
+
+    /// A call that writes files is found by the files it writes, not by what it writes into them.
+    /// A shell is found by its whole command.
+    #[rstest]
+    #[case::claude_write(
+        "Write",
+        serde_json::json!({ "file_path": "/w/zoo.md", "content": "a zebra" }),
+        false
+    )]
+    #[case::claude_edit(
+        "Edit",
+        serde_json::json!({ "file_path": "/w/zoo.md", "old_string": "a zebra", "new_string": "b" }),
+        false
+    )]
+    #[case::opencode_edit(
+        "edit",
+        serde_json::json!({ "filePath": "/w/zoo.md", "oldString": "a zebra", "newString": "b" }),
+        false
+    )]
+    #[case::codex_patch(
+        "apply_patch",
+        serde_json::json!("*** Begin Patch\n*** Update File: /w/zoo.md\n@@\n-a zebra\n+b\n*** End Patch"),
+        false
+    )]
+    #[case::shell(
+        "Bash",
+        serde_json::json!({ "command": "cat > /w/zoo.md <<EOF\na zebra\nEOF" }),
+        true
+    )]
+    #[tokio::test]
+    async fn a_call_that_writes_files_is_found_by_their_paths(
+        #[case] name: &str,
+        #[case] input: serde_json::Value,
+        #[case] written_text_found: bool,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let session = sample_handle();
+        let call = Content::ToolUse(ToolUse {
+            id: ToolCallId::from("call-1".to_owned()),
+            name: name.to_owned(),
+            input,
+        });
+        db.append(&message_with(&session, 0, Role::Assistant, vec![call])).await.unwrap();
+
+        assert_eq!(search(&db, "zoo").await.len(), 1);
+        assert_eq!(search(&db, "zebra").await.len(), usize::from(written_text_found));
     }
 
     /// A session is found by the files its calls changed, a moved file by both its names; not
@@ -6346,6 +6409,48 @@ mod tests {
             .unwrap();
         }
         conn
+    }
+
+    /// An older sidecar's messages are indexed again, so a call that wrote a file is no longer
+    /// found by what it wrote.
+    #[rstest]
+    #[tokio::test]
+    async fn an_older_sidecar_is_indexed_again() {
+        /// The newest schema whose message index holds what calls wrote into files.
+        const BEFORE_REINDEX: i64 = 12;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        {
+            let conn = sidecar_at(&path, BEFORE_REINDEX);
+            let content = serde_json::to_string(&vec![Content::ToolUse(ToolUse {
+                id: ToolCallId::from("call-1".to_owned()),
+                name: "Write".to_owned(),
+                input: serde_json::json!({ "file_path": "/w/zoo.md", "content": "a zebra" }),
+            })])
+            .unwrap();
+            conn.execute_batch(
+                "INSERT INTO interned (id, value) VALUES (1, '\"Assistant\"');
+                 INSERT INTO sessions (id, harness, session_id, atuin_id, root_harness, \
+                 root_session_id, started_at, updated_at, message_count)
+                 VALUES (1, 1, 'sess', x'0102030405060708090a0b0c0d0e0f10', 1, 'sess', 0, 0, 1);
+                 INSERT INTO msg_meta (seq, session, role, blocks) VALUES (1, 1, 1, 4);
+                 INSERT INTO messages_fts (rowid, body)
+                 VALUES (1, 'Write file_path /w/zoo.md content a zebra');",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (seq, id, harness, session, source_key, timestamp, role, \
+                 blocks, content) VALUES (1, x'01', 1, 1, 'm1', 0, 1, ?1, ?2)",
+                rusqlite::params![ContentBlocks::TOOL_USE, content],
+            )
+            .unwrap();
+        }
+
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let progress = crate::ai_session::ReprojectProgress::default();
+        assert_eq!(db.backfill_search_indexes(&progress).await.unwrap(), 1);
+        assert_eq!(search(&db, "zoo").await.len(), 1);
+        assert!(search(&db, "zebra").await.is_empty());
     }
 
     /// Opening a sidecar from before binary ids stores the UUIDs among its message ids as their
