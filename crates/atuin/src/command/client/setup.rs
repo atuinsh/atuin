@@ -449,6 +449,16 @@ impl Found {
         }
     }
 
+    /// Returns whether `agent`'s configuration had Atuin's MCP server when setup started.
+    #[cfg(feature = "ai")]
+    fn mcp_entry(&self, agent: AnyHarness) -> McpEntry {
+        if self.connections.iter().any(|(a, how)| how.mcp && a.name() == agent.name()) {
+            McpEntry::Present
+        } else {
+            McpEntry::Absent
+        }
+    }
+
     fn mcp_agents(&self) -> Vec<AnyHarness> {
         self.connections.iter().filter(|(_, how)| how.mcp).map(|&(agent, _)| agent).collect()
     }
@@ -1163,7 +1173,7 @@ async fn connect(plan: &Plan, found: &Found, scope: Scope<'_>, tx: &Updates) {
         change_mods(&mods, tx).await;
     }
     if let Some(mcp) = mcp {
-        connect_agents(&mcp, tx).await;
+        connect_agents(&mcp, found, tx).await;
     }
 }
 
@@ -1529,22 +1539,45 @@ async fn stop_daemon(_: &Settings, tx: &Updates) {
     send(tx, Step::Daemon, Status::Done("Turned the daemon off".into()));
 }
 
-/// Connect the agents `changes` adds to Atuin's MCP server, and disconnect those it removes.
+/// Connect the agents that `changes` adds to Atuin's MCP server, and disconnect the agents that
+/// `changes` removes.
 #[cfg(feature = "ai")]
-async fn connect_agents(changes: &Changes<AnyHarness>, tx: &Updates) {
+async fn connect_agents(changes: &Changes<AnyHarness>, found: &Found, tx: &Updates) {
+    use std::fmt::Write as _;
+
+    let write_failed = |failed: &mut String, args: std::fmt::Arguments<'_>| {
+        let sep = if failed.is_empty() {
+            "couldn't connect "
+        } else {
+            ", "
+        };
+        let _ = write!(failed, "{sep}{args}");
+    };
+
     let now = SystemTime::now();
     let pool = BlockingPool::new(NonZeroUsize::MIN);
     let mut connected = Vec::new();
-    let mut failed = Vec::new();
+    let mut failed = String::new();
     let mut connect = Vec::new();
     for &agent in &changes.add {
-        match McpAction::for_agent(agent, now, &pool).await {
+        match McpAction::for_agent(agent, found.mcp_entry(agent), now, &pool).await {
             McpAction::Connect => connect.push(agent),
-            McpAction::ReportMissing { command, ago } => failed.push(format!(
-                "{} (`{command}` isn't on your PATH, though it was used here {})",
-                agent.display_name(),
-                ago.display().days_ago(),
-            )),
+            McpAction::ReportStale { command } => write_failed(
+                &mut failed,
+                format_args!(
+                    "{} (`{command}` isn't on your PATH, so its Atuin MCP server may still run \
+                     another `atuin`: run setup again where `{command}` is on your PATH)",
+                    agent.display_name(),
+                ),
+            ),
+            McpAction::ReportMissing { command, ago } => write_failed(
+                &mut failed,
+                format_args!(
+                    "{} (`{command}` isn't on your PATH, though it was used here {})",
+                    agent.display_name(),
+                    ago.display().days_ago(),
+                ),
+            ),
             McpAction::Skip => {}
         }
     }
@@ -1557,15 +1590,23 @@ async fn connect_agents(changes: &Changes<AnyHarness>, tx: &Updates) {
     for agent in &connect {
         match agent.install_mcp().await {
             Ok(()) => connected.push(agent.display_name()),
-            Err(e) => failed.push(format!("{} ({e})", agent.display_name())),
+            Err(e) => write_failed(&mut failed, format_args!("{} ({e})", agent.display_name())),
         }
     }
-    let (mut disconnected, mut stuck) = (Vec::new(), Vec::new());
+    let mut disconnected = Vec::new();
+    let mut stuck = String::new();
     for agent in &changes.remove {
         match agent.uninstall_mcp().await {
             Ok(true) => disconnected.push(agent.display_name()),
             Ok(false) => {}
-            Err(e) => stuck.push(format!("{} ({e})", agent.display_name())),
+            Err(e) => {
+                let sep = if stuck.is_empty() {
+                    "couldn't disconnect "
+                } else {
+                    ", "
+                };
+                let _ = write!(stuck, "{sep}{} ({e})", agent.display_name());
+            }
         }
     }
     drop(quiet);
@@ -1581,10 +1622,10 @@ async fn connect_agents(changes: &Changes<AnyHarness>, tx: &Updates) {
     }
     let mut failures = Vec::new();
     if !failed.is_empty() {
-        failures.push(format!("couldn't connect {}", failed.join(", ")));
+        failures.push(failed);
     }
     if !stuck.is_empty() {
-        failures.push(format!("couldn't disconnect {}", stuck.join(", ")));
+        failures.push(stuck);
     }
     if let Some(status) = summary(done, failures) {
         send(tx, Step::Mcp, status);
@@ -1614,14 +1655,38 @@ enum McpAction {
         command: &'static str,
         ago: Duration,
     },
+    /// Setup reports that the agent's command isn't on `PATH`, so setup can't update the agent's
+    /// existing Atuin MCP server.
+    ///
+    /// That MCP server entry may still run another `atuin` binary, or that binary may no longer
+    /// exist. Setup chooses this action when the agent was used here recently.
+    ReportStale {
+        command: &'static str,
+    },
     /// Setup leaves the agent alone and doesn't mention it. The agent's command isn't on `PATH`,
     /// and the agent hasn't been used here recently.
     Skip,
 }
 
+/// Whether an agent's configuration already holds Atuin's MCP server.
+#[cfg(feature = "ai")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpEntry {
+    Present,
+    Absent,
+}
+
 #[cfg(feature = "ai")]
 impl McpAction {
-    async fn for_agent(agent: AnyHarness, now: SystemTime, pool: &BlockingPool) -> Self {
+    /// Returns the action for `agent`.
+    ///
+    /// `entry` indicates whether `agent`'s configuration already has Atuin's MCP server.
+    async fn for_agent(
+        agent: AnyHarness,
+        entry: McpEntry,
+        now: SystemTime,
+        pool: &BlockingPool,
+    ) -> Self {
         let Some(command) = agent.mcp_program() else {
             return Self::Connect;
         };
@@ -1632,18 +1697,22 @@ impl McpAction {
         let last_active = tokio::task::spawn_blocking(move || sessions?.last_active());
         let last_active = last_active.await.ok().flatten();
         // A session with a timestamp in the future counts as brand new.
-        Self::without_command(
-            command,
-            last_active.map(|at| now.duration_since(at).unwrap_or_default()),
-        )
+        let ago = last_active.map(|at| now.duration_since(at).unwrap_or_default());
+        Self::without_command(command, entry, ago)
     }
 
-    /// The action for an agent whose `command` isn't on `PATH`. The agent was last used here
-    /// `ago`.
-    fn without_command(command: &'static str, ago: Option<Duration>) -> Self {
-        match ago {
-            Some(ago) if ago < STILL_USED => Self::ReportMissing { command, ago },
-            _ => Self::Skip,
+    /// Returns the action for an agent whose `command` isn't on `PATH`.
+    ///
+    /// `entry` indicates whether the agent's configuration already has Atuin's MCP server. `ago`
+    /// is how long ago the agent was last used here, or `None` if the agent doesn't have any
+    /// sessions here.
+    fn without_command(command: &'static str, entry: McpEntry, ago: Option<Duration>) -> Self {
+        let Some(ago) = ago.filter(|&ago| ago < STILL_USED) else {
+            return Self::Skip;
+        };
+        match entry {
+            McpEntry::Present => Self::ReportStale { command },
+            McpEntry::Absent => Self::ReportMissing { command, ago },
         }
     }
 }
@@ -2328,28 +2397,86 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "ai")]
     const DAY: Duration = Duration::from_hours(24);
+    #[cfg(feature = "ai")]
     const JUST_INSIDE: Duration = STILL_USED.saturating_sub(Duration::from_secs(1));
 
+    #[cfg(feature = "ai")]
     #[rstest]
-    #[case::today(Some(Duration::ZERO), reported(Duration::ZERO))]
-    #[case::last_week(Some(7 * DAY), reported(7 * DAY))]
-    #[case::just_inside(Some(JUST_INSIDE), reported(JUST_INSIDE))]
-    #[case::just_outside(Some(STILL_USED), McpAction::Skip)]
-    #[case::months_ago(Some(90 * DAY), McpAction::Skip)]
-    #[case::no_sessions(None, McpAction::Skip)]
-    fn a_missing_agent_is_mentioned_only_while_still_used(
-        #[case] ago: Option<Duration>,
+    #[case::absent_today(
+        McpEntry::Absent,
+        Duration::ZERO,
+        McpAction::ReportMissing { command: "claude", ago: Duration::ZERO }
+    )]
+    #[case::absent_last_week(
+        McpEntry::Absent,
+        7 * DAY,
+        McpAction::ReportMissing { command: "claude", ago: 7 * DAY }
+    )]
+    #[case::absent_just_inside(
+        McpEntry::Absent,
+        JUST_INSIDE,
+        McpAction::ReportMissing { command: "claude", ago: JUST_INSIDE }
+    )]
+    #[case::present_today(
+        McpEntry::Present,
+        Duration::ZERO,
+        McpAction::ReportStale { command: "claude" }
+    )]
+    #[case::present_last_week(
+        McpEntry::Present,
+        7 * DAY,
+        McpAction::ReportStale { command: "claude" }
+    )]
+    #[case::present_just_inside(
+        McpEntry::Present,
+        JUST_INSIDE,
+        McpAction::ReportStale { command: "claude" }
+    )]
+    fn missing_command_is_reported_when_still_used(
+        #[case] entry: McpEntry,
+        #[case] ago: Duration,
         #[case] expected: McpAction,
     ) {
-        assert_eq!(McpAction::without_command("grok", ago), expected);
+        assert_eq!(McpAction::without_command("claude", entry, Some(ago)), expected);
     }
 
-    const fn reported(ago: Duration) -> McpAction {
-        McpAction::ReportMissing {
-            command: "grok",
-            ago,
-        }
+    #[cfg(feature = "ai")]
+    #[rstest]
+    fn missing_command_is_skipped_when_not_recently_used(
+        #[values(McpEntry::Absent, McpEntry::Present)] entry: McpEntry,
+        #[values(Some(STILL_USED), Some(90 * DAY), None)] ago: Option<Duration>,
+    ) {
+        assert_eq!(McpAction::without_command("claude", entry, ago), McpAction::Skip);
+    }
+
+    #[cfg(feature = "ai")]
+    #[rstest]
+    fn found_mcp_entry_reflects_detected_connections(mut found: Found) {
+        use atuin_common::harnesstools::ccode::Ccode;
+        use atuin_common::harnesstools::codex::Codex;
+        use atuin_common::harnesstools::grok::Grok;
+
+        let claude = AnyHarness::ClaudeCode(Ccode);
+        let codex = AnyHarness::Codex(Codex);
+        let grok = AnyHarness::Grok(Grok);
+        found.connections = vec![
+            (claude, Connection {
+                hooks: false,
+                mcp: true,
+                plugin: false,
+            }),
+            (codex, Connection {
+                hooks: true,
+                mcp: false,
+                plugin: false,
+            }),
+        ];
+
+        assert_eq!(found.mcp_entry(claude), McpEntry::Present);
+        assert_eq!(found.mcp_entry(codex), McpEntry::Absent);
+        assert_eq!(found.mcp_entry(grok), McpEntry::Absent);
     }
 
     #[rstest]
