@@ -31,10 +31,12 @@ use super::{
 
 mod heads;
 mod id_key;
+mod pages;
 mod watermark;
 
 pub use heads::{Analysis, FastForward, Head};
 use id_key::IdKey;
+use pages::PageGrowth;
 use search::Reader;
 pub use watermark::{Generation, Watermark};
 use write::{Interned, Writer};
@@ -504,10 +506,14 @@ impl CallRow {
 impl AiSessionDatabase {
     /// Open the sidecar at `path` to write, creating and migrating it as needed.
     ///
+    /// A sidecar that an older build stored in smaller pages than this build creates one with is
+    /// first rewritten in the larger pages, unless another connection has it open.
+    ///
     /// Fails with [`DbError::IncompatibleSchema`], leaving the file as it is, when its migration
     /// history is not one this build can bring up to date.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
         let path = path.as_ref();
+        PageGrowth::on_open(path).await;
         let db = Sqlite::builder(path.as_os_str())
             .restrict_permissions()
             .page_size(PAGE_SIZE)
@@ -5754,6 +5760,93 @@ mod tests {
         assert_eq!(page, i64::from(PAGE_SIZE.bytes()));
     }
 
+    /// Opening a sidecar that an older build stored in 4 KiB pages rewrites it in [`PAGE_SIZE`]
+    /// pages, with every row, unless another connection has it open. A sidecar already in
+    /// [`PAGE_SIZE`] pages is left as it is.
+    #[rstest]
+    #[case::older(PageSize::Kib4, false, PAGE_SIZE)]
+    #[case::older_held_open(PageSize::Kib4, true, PageSize::Kib4)]
+    #[case::current(PAGE_SIZE, false, PAGE_SIZE)]
+    #[tokio::test]
+    async fn an_older_sidecar_is_rewritten_in_larger_pages(
+        #[case] stored: PageSize,
+        #[case] held_open: bool,
+        #[case] expected: PageSize,
+    ) {
+        const ROWS: usize = 200;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "page_size", stored.bytes()).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        }
+        let written: Vec<String> =
+            (0..ROWS).map(|i| format!("row {i} {}", "x".repeat(i))).collect();
+        let free_before: i64 = {
+            let conn = sidecar_at(&path, SCHEMA_VERSION);
+            conn.execute_batch(
+                "INSERT INTO interned (id, value) VALUES (1, '\"User\"');
+                 INSERT INTO sessions (id, harness, session_id, atuin_id, root_harness, \
+                 root_session_id, started_at, updated_at)
+                 VALUES (1, 1, 'sess', x'0102030405060708090a0b0c0d0e0f10', 1, 'sess', 0, 0);",
+            )
+            .unwrap();
+            for (i, text) in (0_u128..).zip(&written) {
+                let content = serde_json::to_string(&vec![Content::Text(text.clone())]).unwrap();
+                conn.execute(
+                    "INSERT INTO messages (id, harness, session, source_key, timestamp, role, \
+                     content) VALUES (?1, 1, 1, ?2, ?3, 1, ?4)",
+                    rusqlite::params![
+                        Uuid::from_u128(i + 1).as_bytes().as_slice(),
+                        format!("row-{i}"),
+                        i64::try_from(i).unwrap(),
+                        content,
+                    ],
+                )
+                .unwrap();
+            }
+            // Free pages, as rows an older build deleted leave.
+            conn.execute_batch(
+                "CREATE TABLE filler (b BLOB); INSERT INTO filler VALUES (zeroblob(1048576));
+                 DROP TABLE filler;",
+            )
+            .unwrap();
+            conn.query_row("PRAGMA freelist_count", [], |r| r.get(0)).unwrap()
+        };
+        let holder = held_open.then(|| {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0)).unwrap();
+            conn
+        });
+
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        drop(holder);
+
+        let pool = db.db.pool();
+        let page: u32 = db::query_scalar("PRAGMA page_size").fetch_one(pool).await.unwrap();
+        assert_eq!(page, expected.bytes());
+        let journal: String =
+            db::query_scalar("PRAGMA journal_mode").fetch_one(pool).await.unwrap();
+        assert_eq!(journal, "wal");
+        // A rewrite leaves no free pages; anything else leaves them as they were.
+        let free_after = if stored == expected {
+            free_before
+        } else {
+            0
+        };
+        let free: i64 = db::query_scalar("PRAGMA freelist_count").fetch_one(pool).await.unwrap();
+        assert_eq!(free, free_after);
+        let read: Vec<_> = db
+            .messages(&handle(HarnessKind::ClaudeCode, "sess"))
+            .map_ok(|m| m.content)
+            .try_collect()
+            .await
+            .unwrap();
+        let written: Vec<_> = written.into_iter().map(|text| vec![Content::Text(text)]).collect();
+        assert_eq!(read, written);
+    }
+
     /// The writer checkpoints a sidecar's WAL once it holds [`WAL_CHECKPOINT_BYTES`], whatever the
     /// sidecar's page size: one this build creates, or one with the 4 KiB pages of older builds.
     #[rstest]
@@ -5767,11 +5860,17 @@ mod tests {
         const APPENDS: i64 = 300;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("threads.db");
-        if let Some(page_size) = older {
-            let db = Sqlite::builder(path.as_os_str()).page_size(page_size).open().await.unwrap();
-            db::query("CREATE TABLE older (n INTEGER)").execute(db.pool()).await.unwrap();
-            db.close().await;
-        }
+        // Held open while the sidecar opens, so the older one keeps its pages, as it does when
+        // another process has it open.
+        let _holder = match older {
+            Some(page_size) => {
+                let db =
+                    Sqlite::builder(path.as_os_str()).page_size(page_size).open().await.unwrap();
+                db::query("CREATE TABLE older (n INTEGER)").execute(db.pool()).await.unwrap();
+                Some(db)
+            }
+            None => None,
+        };
         let db = AiSessionDatabase::open(&path).await.unwrap();
         let page: u32 = db::query_scalar("PRAGMA page_size").fetch_one(db.db.pool()).await.unwrap();
         assert_eq!(page, older.unwrap_or(PAGE_SIZE).bytes());
