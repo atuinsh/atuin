@@ -58,6 +58,10 @@ Commit the installed skill, agent links and `skills-lock.json` so teammates get 
 
 Try `$reconsider` in Codex or `/reconsider` in Claude Code. By default, the agent reviews the past 14 days and suggests up to three opportunities without editing code. With one connected Hub organization, it searches threads shared across that organization. If you belong to several, you can name one. Without an organization, it reviews your personal threads.
 
+Broad reviews can take time and use many tokens. When available, the agent sends different areas to independent subagents, then asks fresh reviewers to challenge the strongest findings. Ask for a quick scan to limit the work.
+
+- *Run a weekly review.* Start with the last seven days and follow older leads.
+- *Reconsider with this new model.* Revisit blockers across all available history, or specify a date range.
 - *Reconsider my threads from last month.* Limit the review to your own work.
 - *Reconsider the failed migration across our organization.* Find related attempts across projects.
 - *Prove the first suggestion on an isolated snapshot.* Test the proposed change against the current implementation.
