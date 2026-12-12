@@ -15,10 +15,7 @@ pub struct Cmd {
 #[derive(Subcommand, Debug)]
 enum SubCmd {
     #[command(hide = true)]
-    ServeLocal {
-        build: String,
-        started: jiff::Timestamp,
-    },
+    ServeLocal(atuin_ai::mcp::LocalWorker),
     /// Direct scripts using the old install command to setup.
     #[command(hide = true)]
     Install {
@@ -36,7 +33,7 @@ impl Cmd {
                     &format!("--mcp{agents}"),
                 ));
             }
-            Some(SubCmd::ServeLocal { build, started }) => Some((build, started)),
+            Some(SubCmd::ServeLocal(worker)) => Some(worker),
             None => None,
         };
         settings.mcp.feedback &= cfg!(feature = "sync");

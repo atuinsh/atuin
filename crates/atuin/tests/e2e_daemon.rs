@@ -369,6 +369,7 @@ fn mcp_replacement_refuses_a_mismatched_binary(daemon: Daemon) {
         "mcp",
         "serve-local",
         "999.0.0",
+        "998.0.0",
         "2026-01-01T00:00:00Z",
     ]))
     .wait();

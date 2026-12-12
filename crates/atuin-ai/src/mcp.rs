@@ -22,7 +22,7 @@ use atuin_client::database::Sqlite;
 use atuin_client::history::{AUTHOR_FILTER_ALL_AGENT, AUTHOR_FILTER_ALL_USER, KNOWN_AGENTS};
 use atuin_client::settings::Settings;
 use atuin_daemon::grpc::versioning::{BUILD_STR, VersionMatchError};
-use atuin_daemon::service::{ActiveService, ReadyError, ServiceFindError};
+use atuin_daemon::service::ActiveService;
 use eyre::Result;
 use http::{HeaderName, HeaderValue};
 use rmcp::handler::server::common::schema_for_type;
@@ -62,6 +62,26 @@ struct AtuinMcp {
     octavo: Option<Arc<Remote>>,
 }
 
+/// The builds at each end of a mismatched connection, and the original MCP session start.
+#[derive(Debug, clap::Args)]
+pub struct LocalWorker {
+    daemon: String,
+    parent: String,
+    started: jiff::Timestamp,
+}
+
+impl LocalWorker {
+    fn check_build(&self, installed: &str) -> Result<()> {
+        eyre::ensure!(
+            installed == self.daemon || installed == self.parent,
+            "installed Atuin build {installed} does not match daemon {} or MCP {}",
+            self.daemon,
+            self.parent
+        );
+        Ok(())
+    }
+}
+
 /// Keep the original stdio session alive across an upgrade. A fresh server handles
 /// daemon calls over its own initialized connection, including the call that found the upgrade.
 struct Replacement {
@@ -79,7 +99,7 @@ impl Replacement {
         use std::process::Stdio;
 
         let mut child = tokio::process::Command::new(atuin_common::atuin_exe::launch_path().await?)
-            .args(["mcp", "serve-local", &build, &started.to_string()])
+            .args(["mcp", "serve-local", &build, BUILD_STR, &started.to_string()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -125,18 +145,26 @@ impl AtuinMcp {
         &self,
         client: Option<Implementation>,
     ) -> Result<Option<Peer<RoleClient>>> {
-        // A replacement has already checked its build at startup. Only the original
-        // server manages the daemon and starts replacements.
+        // Git builds can have the same release version and different SHAs. Let the
+        // installed executable decide whether to replace a mismatched daemon. The
+        // long-running parent may itself have been replaced on disk.
         let Some(slot) = &self.replacement else {
+            ActiveService::ready(&self.settings).await?;
             return Ok(None);
         };
-        let build = match ActiveService::ready(&self.settings).await {
-            Ok(_) => return Ok(None),
-            Err(ReadyError::Find(ServiceFindError::Newer(VersionMatchError::Mismatched {
-                theirs,
-                ..
-            }))) => theirs,
-            Err(e) => return Err(e.into()),
+        let build = match ActiveService::find(&self.settings).await {
+            Ok(Some(service)) => match service.ensure_our_build() {
+                Ok(()) => return Ok(None),
+                Err(VersionMatchError::Mismatched { theirs, .. }) => theirs,
+                Err(_) => {
+                    ActiveService::ready(&self.settings).await?;
+                    return Ok(None);
+                }
+            },
+            _ => {
+                ActiveService::ready(&self.settings).await?;
+                return Ok(None);
+            }
         };
         let mut slot = slot.lock().await;
         if let Some(open) =
@@ -399,10 +427,10 @@ impl ServerHandler for AtuinMcp {
             match self.daemon_peer(client.clone()).await {
                 Ok(None) => {}
                 Ok(Some(peer)) => match peer.call_tool(request).await {
-                    Ok(result) => return Ok(result.into()),
-                    Err(e) => return Ok(daemon_error(e).into()),
+                    Ok(result) => return Ok(client_result(result, false).into()),
+                    Err(e) => return Ok(client_result(daemon_error(e), feedback).into()),
                 },
-                Err(e) => return Ok(daemon_error(e).into()),
+                Err(e) => return Ok(client_result(daemon_error(e), feedback).into()),
             }
         }
         let arguments = request.arguments.unwrap_or_default();
@@ -552,15 +580,12 @@ pub async fn run(
     db: &Sqlite,
     settings: Arc<Settings>,
     octavo: Option<Octavo>,
-    worker: Option<(String, jiff::Timestamp)>,
+    worker: Option<LocalWorker>,
 ) -> Result<()> {
     let mut own_session = OwnSession::default();
-    let replacement = if let Some((build, started)) = worker {
-        own_session.started = started;
-        eyre::ensure!(
-            build == BUILD_STR,
-            "installed Atuin build {BUILD_STR} does not match daemon {build}"
-        );
+    let replacement = if let Some(worker) = worker {
+        worker.check_build(BUILD_STR)?;
+        own_session.started = worker.started;
         None
     } else {
         // Resolve the stable launcher before an upgrade moves the executable.
@@ -809,6 +834,22 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case("18.28.0+bbbb", true)]
+    #[case("18.28.0+aaaa", true)]
+    #[case("18.28.0+cccc", false)]
+    fn same_version_upgrade_checks_the_full_installed_build(
+        #[case] installed: &str,
+        #[case] accepted: bool,
+    ) {
+        let worker = LocalWorker {
+            daemon: "18.28.0+bbbb".into(),
+            parent: "18.28.0+aaaa".into(),
+            started: jiff::Timestamp::now(),
+        };
+        assert_eq!(worker.check_build(installed).is_ok(), accepted);
+    }
 
     /// MCP clients inject the instructions into the model's system prompt on
     /// every session, so the block must stay small.
