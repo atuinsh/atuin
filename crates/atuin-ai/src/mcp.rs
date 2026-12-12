@@ -27,12 +27,14 @@ use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
     Implementation, JsonObject, ListToolsResult, MetaObject, PaginatedRequestParams,
-    ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    ProtocolVersion, ResultType, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::{Peer, RequestContext, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::{RoleClient, RoleServer, ServerHandler, ServiceExt};
+use rmcp::{
+    ClientLifecycleMode, ClientServiceExt, RoleClient, RoleServer, ServerHandler, ServiceExt,
+};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 use strum::IntoEnumIterator;
@@ -87,8 +89,8 @@ fn listed_tools(octavo: Option<&[Tool]>, feedback: bool) -> Vec<Tool> {
         .collect()
 }
 
-/// These are how long Octavo has to connect, and then to answer a tool call.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// rmcp waits up to ten seconds for discovery before trying the legacy handshake.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A session trusts the cached tools for this long before it lists them again.
@@ -131,7 +133,13 @@ impl Remote {
         let config = StreamableHttpClientTransportConfig::with_uri(self.octavo.url.clone())
             .auth_header(self.octavo.token.expose_secret())
             .custom_headers(caller.and_then(caller_header).into_iter().collect());
-        let connect = ().serve(StreamableHttpClientTransport::from_config(config));
+        let connect = ().serve_with_lifecycle(
+            StreamableHttpClientTransport::from_config(config),
+            ClientLifecycleMode::Auto {
+                preferred_versions: vec![ProtocolVersion::LATEST],
+                legacy_version: None,
+            },
+        );
         Ok(tokio::time::timeout(CONNECT_TIMEOUT, connect).await??)
     }
 
@@ -225,12 +233,11 @@ Atuin also records AI agent sessions as threads. Use atuin_threads_search or atu
      'still', 'continue', what was decided, or whether something is a known issue. Otherwise do \
      one quick search only when earlier threads would clearly help; skip self-contained tasks.";
 
-const OCTAVO_THREADS_INSTRUCTIONS: &str = "\
-Octavo holds the user's AI agent threads from every machine, and those their organizations shared. \
-                                           Before exploring or designing anything, however small, \
-                                           search_threads for prior work. Without org_slug it \
-                                           reads only the user's own. Read a hit with get_thread \
-                                           from its message_id.";
+const OCTAVO_THREADS_INSTRUCTIONS: &str =
+    "\
+Before exploring or designing anything, however small, search_threads for prior work. Without \
+     org_slug it searches only the user's threads across machines. Read a hit with get_thread \
+     using its thread_id and message_id as from_message_id. Use share_id only for share links.";
 
 /// Returns the instructions for when the thread tools are Octavo's. They name `orgs`, the
 /// organizations this project shares its threads with.
@@ -292,7 +299,7 @@ impl ServerHandler for AtuinMcp {
             && remote.tools.iter().any(|t| t.name == request.name)
         {
             let result = remote.call(request, caller.env_session().as_ref()).await;
-            return Ok(ask_for_feedback(result, feedback).into());
+            return Ok(client_result(result, feedback).into());
         }
         let arguments = request.arguments.unwrap_or_default();
         // Bad arguments come back as a tool error, not a JSON-RPC one, so the model sees what was
@@ -340,15 +347,14 @@ impl ServerHandler for AtuinMcp {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
         };
-        Ok(ask_for_feedback(result, feedback && request.name != FEEDBACK_TOOL).into())
+        Ok(client_result(result, feedback && request.name != FEEDBACK_TOOL).into())
     }
 }
 
-/// Returns `result` ending with an ask for feedback, because agents seldom send any unless the
-/// result in front of them asks. A failure is to be reported only once a retry fails too, so that
-/// a blip is not.
-fn ask_for_feedback(mut result: CallToolResult, enabled: bool) -> CallToolResult {
-    if !enabled {
+fn client_result(mut result: CallToolResult, feedback: bool) -> CallToolResult {
+    // Octavo can omit resultType on a legacy connection. rmcp strips it for legacy clients.
+    result.result_type.get_or_insert(ResultType::COMPLETE);
+    if !feedback {
         return result;
     }
     result.content.push(ContentBlock::text(if result.is_error == Some(true) {
@@ -741,14 +747,25 @@ mod tests {
     }
 
     #[rstest]
+    fn legacy_octavo_results_are_complete(#[values(true, false)] error: bool) {
+        let mut wire = json!({
+            "content": [{"type": "text", "text": "reply"}],
+            "isError": error,
+        });
+        let result = client_result(serde_json::from_value(wire.clone()).unwrap(), false);
+        wire["resultType"] = json!("complete");
+        assert_eq!(serde_json::to_value(result).unwrap(), wire);
+    }
+
+    #[rstest]
     #[case::failed(CallToolResult::error(Vec::new()), "If it fails again")]
     #[case::worked(CallToolResult::success(Vec::new()), "If you could not get what you needed")]
     fn a_result_asks_for_the_feedback_that_fits_it(
         #[case] result: CallToolResult,
         #[case] ask: &str,
     ) {
-        assert!(ask_for_feedback(result.clone(), false).content.is_empty());
-        let content = serde_json::to_string(&ask_for_feedback(result, true).content).unwrap();
+        assert!(client_result(result.clone(), false).content.is_empty());
+        let content = serde_json::to_string(&client_result(result, true).content).unwrap();
         assert!(content.contains(ask) && content.contains("atuin_submit_feedback"), "{content}");
     }
 
