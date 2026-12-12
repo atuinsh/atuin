@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::sync::Arc;
 
 use atuin_client::database::Sqlite;
@@ -10,7 +11,7 @@ use atuin_common::encryption::paseto_v4;
 use atuin_common::logs::{self, LogConfig};
 use atuin_common::userio;
 use atuin_common::userio::log::{Held, Nop, SINK};
-use clap::Subcommand;
+use clap::{FromArgMatches as _, Subcommand};
 use clap_couture::Couture;
 use eyre::{Result, WrapErr};
 
@@ -245,6 +246,16 @@ enum Quiet {
 }
 
 impl Cmd {
+    /// Parse `args`, which start with `history`, with only the `history` commands.
+    ///
+    /// Gives `None` if they don't parse or ask for help, since only the full command tree renders
+    /// errors and help as the user expects them.
+    pub fn try_parse_history(args: &[OsString]) -> Option<Self> {
+        let history = history::Cmd::augment_subcommands(clap::Command::new("history"));
+        let matches = history.try_get_matches_from(args).ok()?;
+        history::Cmd::from_arg_matches(&matches).ok().map(Self::History)
+    }
+
     pub fn run(self) -> Result<()> {
         // `atuin threads` and `atuin resume` are `atuin ai`'s, so they run exactly as those do.
         #[cfg(feature = "ai")]

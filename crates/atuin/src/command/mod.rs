@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+
 use atuin_common::logs::LogConfig;
 use clap::Subcommand;
 use clap_couture::Couture;
@@ -17,7 +19,7 @@ mod gen_reference;
 
 mod external;
 
-#[derive(Subcommand, Couture)]
+#[derive(Subcommand, Debug, Couture)]
 #[command(infer_subcommands = true)]
 #[couture(categories = {
     "ai" = { title = fl!("cli-category-ai") },
@@ -73,6 +75,23 @@ pub enum AtuinCmd {
 }
 
 impl AtuinCmd {
+    /// The plumbing command that `args` spell out, parsed without the full command tree, if any.
+    ///
+    /// Any other `args` give `None`, and clap parses them with the full tree. That includes
+    /// plumbing that fails to parse or asks for help, such as `uuid --help`.
+    #[must_use]
+    pub fn plumbing(args: impl IntoIterator<Item = OsString>) -> Option<Self> {
+        let args: Vec<_> = args.into_iter().skip(1).collect();
+        match args.as_slice() {
+            [uuid] if uuid == "uuid" => Some(Self::Uuid),
+            #[cfg(feature = "client")]
+            [history, hook, ..] if history == "history" && (hook == "start" || hook == "end") => {
+                client::Cmd::try_parse_history(&args).map(Self::Client)
+            }
+            _ => None,
+        }
+    }
+
     pub fn run(self) -> Result<()> {
         // Before we potentially open/create files: do not allow any access to any other user.
         #[cfg(unix)]
@@ -84,6 +103,8 @@ impl AtuinCmd {
             // The side-car's stderr is the terminal it draws on; it logs to ATUIN_WRAPPED_GFX_LOG.
             #[cfg(feature = "wrapped-gfx")]
             Self::WrappedGfx(_) => None,
+            // Every shell start runs it, and it logs nothing.
+            Self::Uuid => None,
             _ => Some(crate::logs::LogCtx::try_enable("atuin", &LogConfig::stderr_only())?),
         };
 
@@ -233,4 +254,70 @@ fn is_truthy_env(name: &str) -> bool {
         .ok()
         .as_ref()
         .is_some_and(|value| !value.trim().is_empty() && value.trim() != "false")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::iter;
+
+    use clap::Parser as _;
+    use rstest::rstest;
+
+    use super::AtuinCmd;
+    use crate::Atuin;
+
+    #[cfg(feature = "client")]
+    const ID: &str = "018f011c9a0a70008000000000000001";
+
+    #[rstest]
+    #[case::uuid(&["uuid"])]
+    #[cfg_attr(feature = "client", case::start(&["history", "start", "--hook", "--", "ls -la"]))]
+    #[cfg_attr(feature = "client", case::start_flag(&["history", "start", "--hook", "--", "--help"]))]
+    #[cfg_attr(feature = "client", case::start_empty(&["history", "start", "--hook", "--", ""]))]
+    #[cfg_attr(
+        feature = "client",
+        case::start_from_env(&["history", "start", "--hook", "--command-from-env"])
+    )]
+    #[cfg_attr(
+        feature = "client",
+        case::start_by_agent(&[
+            "history", "start", "--author", "pi", "--author-kind", "agent", "--intent", "list",
+            "--", "ls",
+        ])
+    )]
+    #[cfg_attr(
+        feature = "client",
+        case::end(&["history", "end", "--hook", "--exit", "1", "--duration=5", "--", ID])
+    )]
+    #[cfg_attr(
+        feature = "client",
+        case::end_negative(&["history", "end", "--hook", "--exit=-1", "--", ID])
+    )]
+    #[cfg_attr(
+        feature = "client",
+        case::end_by_agent(&["history", "end", ID, "--exit", "0", "--duration", "5"])
+    )]
+    fn plumbing_parses_as_the_full_tree_does(#[case] args: &[&str]) {
+        let args = iter::once(&"atuin").chain(args);
+        let plumbing = AtuinCmd::plumbing(args.clone().map(OsString::from))
+            .expect("the args spell out plumbing");
+        let parsed = Atuin::try_parse_from(args).expect("the full tree parses the args");
+        assert_eq!(format!("{plumbing:?}"), format!("{:?}", parsed.atuin));
+    }
+
+    #[rstest]
+    #[case::no_command(&[])]
+    #[case::uuid_help(&["uuid", "--help"])]
+    #[case::uuid_prefix(&["uu"])]
+    #[case::history_alone(&["history"])]
+    #[case::other_history(&["history", "list"])]
+    #[case::start_prefix(&["history", "sta", "--", "ls"])]
+    #[case::start_help(&["history", "start", "--help"])]
+    #[case::end_without_exit(&["history", "end", "018f011c9a0a70008000000000000001"])]
+    #[case::end_bad_id(&["history", "end", "--exit", "0", "--", "x"])]
+    fn other_args_are_left_to_the_full_tree(#[case] args: &[&str]) {
+        let args = iter::once(&"atuin").chain(args).map(OsString::from);
+        assert!(AtuinCmd::plumbing(args).is_none());
+    }
 }
