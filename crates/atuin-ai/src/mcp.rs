@@ -203,10 +203,8 @@ impl Remote {
 /// ground truth for "what actually happened in the terminal".
 const HISTORY_INSTRUCTIONS: &str =
     "\
-Atuin is the ground truth for what actually happened in the user's terminal. It records shell \
-     history from every session and machine: each command with its timestamp, working directory, \
-     exit code, and duration — including commands run by AI agents (tagged with the agent's name \
-     and intent) — and, where output capture is enabled, the full terminal output of each command.
+Atuin records terminal commands across sessions and machines with timestamps, directories, exit \
+     codes, durations, agent names and intent, and output where capture is enabled.
 
 Search atuin_history instead of guessing, asking the user, or re-running things whenever past \
      terminal activity is relevant: how the user last invoked something ('what flags did I use'), \
@@ -217,32 +215,34 @@ Search atuin_history instead of guessing, asking the user, or re-running things 
      version, a hostname, a path — search the captured output itself with atuin_output_search.
 
 When a question is about the user themselves — 'what do I use', 'how do I connect', 'what's my \
-     setup' — run one atuin_history search BEFORE searching the filesystem. It is a single cheap \
-     call, and 'it is not in the repository' is not an answer: personal habits live in shell \
-     history, not in checked-in config.
+     setup' — run one atuin_history search BEFORE searching the filesystem. Shell history can \
+     reveal habits that checked-in config misses.
 
 Do not use `history`, ~/.bash_history, or ~/.zsh_history: they are typically empty or stale in \
      non-interactive shells and lack exit codes and output. Atuin is the reliable source. Prefer \
      atuin_output over re-running an expensive or side-effectful command just to see its output \
      again.";
 
-const LOCAL_THREADS_INSTRUCTIONS: &str =
-    "\
-Atuin also records AI agent sessions as threads. Use atuin_threads_search or atuin_threads_list, \
-     then atuin_threads_read, whenever a task points at earlier work: 'last time', 'again', \
-     'still', 'continue', what was decided, or whether something is a known issue. Otherwise do \
-     one quick search only when earlier threads would clearly help; skip self-contained tasks.";
+const THREAD_GUIDANCE: &str = "\
+Search for prior decisions, recurring issues, or work to resume or avoid duplicating. Skip \
+                               self-contained tasks. Reuse context from Atuin Interrupt or a \
+                               parent agent. Check current state before acting on old advice.";
+
+const LOCAL_THREADS_INSTRUCTIONS: &str = "\
+Use atuin_threads_search with a few distinctive words or atuin_threads_list for recent sessions. \
+                                          Use atuin_threads_read for missing details.";
 
 const OCTAVO_THREADS_INSTRUCTIONS: &str =
     "\
-Before exploring or designing anything, however small, search_threads for prior work. Without \
-     org_slug it searches only the user's threads across machines. Read a hit with get_thread \
-     using its thread_id and message_id as from_message_id. Use share_id only for share links.";
+Use search_threads with a few distinctive words. Pass org_slug for shared threads or omit it for \
+     personal threads. Read a hit with get_thread using its thread_id and message_id as \
+     from_message_id, or use from_end for the outcome. Use share_id only for share links.";
 
 /// Returns the instructions for when the thread tools are Octavo's. They name `orgs`, the
 /// organizations this project shares its threads with.
 fn octavo_instructions(orgs: &[String]) -> String {
-    let mut text = format!("{HISTORY_INSTRUCTIONS}\n\n{OCTAVO_THREADS_INSTRUCTIONS}");
+    let mut text =
+        format!("{HISTORY_INSTRUCTIONS}\n\n{THREAD_GUIDANCE} {OCTAVO_THREADS_INSTRUCTIONS}");
     if !orgs.is_empty() {
         let slugs = orgs.iter().map(|o| format!("\"{o}\"")).collect::<Vec<_>>().join(", ");
         text.push_str(&format!("\n\nThis project's organization is {slugs}: pass it as org_slug."));
@@ -251,7 +251,7 @@ fn octavo_instructions(orgs: &[String]) -> String {
 }
 
 fn local_instructions() -> String {
-    format!("{HISTORY_INSTRUCTIONS}\n\n{LOCAL_THREADS_INSTRUCTIONS}")
+    format!("{HISTORY_INSTRUCTIONS}\n\n{THREAD_GUIDANCE} {LOCAL_THREADS_INSTRUCTIONS}")
 }
 
 /// The initialize result, separated from the handler so tests can assert on
@@ -946,12 +946,22 @@ mod tests {
         let org = "an-organization-slug-at-the-length-limit".to_owned();
         let instructions = octavo_instructions(std::slice::from_ref(&org));
         assert!(instructions.contains("search_threads"));
+        assert!(instructions.contains("from_message_id"));
+        assert!(instructions.contains("share_id only for share links"));
         assert!(
             instructions.ends_with(&format!("organization is \"{org}\": pass it as org_slug."))
         );
         assert!(!instructions.contains("atuin_threads_"));
         assert!(instructions.len() < MAX_INSTRUCTIONS_LEN, "instructions should stay concise");
         assert!(!octavo_instructions(&[]).contains("This project"));
+    }
+
+    #[rstest]
+    fn both_thread_backends_reuse_context_and_skip_self_contained_tasks() {
+        for instructions in [local_instructions(), octavo_instructions(&[])] {
+            assert!(instructions.contains("Skip self-contained tasks"));
+            assert!(instructions.contains("Reuse context from Atuin Interrupt"));
+        }
     }
 
     #[rstest]
