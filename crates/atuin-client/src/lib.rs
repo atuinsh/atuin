@@ -27,4 +27,5 @@ pub mod plugin;
 pub mod record;
 pub mod settings;
 pub mod theme;
+pub mod time_range;
 pub mod tui;

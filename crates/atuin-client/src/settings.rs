@@ -50,7 +50,6 @@ pub mod security;
 pub mod shells;
 pub mod sync;
 pub mod threads;
-mod time_range;
 mod unknown_keys;
 pub mod watcher;
 
@@ -64,7 +63,6 @@ pub use security::Security;
 pub use shells::Shells;
 pub use sync::SyncMode;
 pub use threads::{AiSessionFilterMode, AiSessionResume, Threads};
-pub use time_range::{ParseRangeEndError, RangeEnd};
 
 /// Default sync address for Atuin's hosted service, parsed once.
 pub static DEFAULT_SYNC_URL: LazyLock<Url> =
