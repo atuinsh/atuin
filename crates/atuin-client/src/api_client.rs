@@ -739,6 +739,19 @@ impl Client {
             bail!("Unknown error");
         }
     }
+
+    /// Builds an authenticated client from the sync address, timeouts and headers in `settings`.
+    pub async fn from_settings(settings: &Arc<Settings>) -> Result<Self> {
+        let caps = caps_client(settings)?;
+        Self::new(
+            settings.sync_address.clone(),
+            &settings.sync_auth_token().await?,
+            settings.network_connect_timeout,
+            settings.network_timeout,
+            &settings.extra_headers,
+            caps,
+        )
+    }
 }
 
 #[cfg(test)]

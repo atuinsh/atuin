@@ -14,15 +14,7 @@ pub async fn run(settings: &Arc<Settings>) -> Result<()> {
         bail!(fl!("sync-status-not-logged-in"));
     }
 
-    let caps = api_client::caps_client(settings)?;
-    let client = api_client::Client::new(
-        settings.sync_address.clone(),
-        &settings.sync_auth_token().await?,
-        settings.network_connect_timeout,
-        settings.network_timeout,
-        &settings.extra_headers,
-        caps,
-    )?;
+    let client = api_client::Client::from_settings(settings).await?;
 
     let me = client.me().await?;
     let last_sync = settings.last_sync().await?;

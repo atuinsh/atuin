@@ -16,7 +16,7 @@ use ai::{Machine, SyncServer};
 use atuin_client::settings::FilterMode;
 use atuin_common::filter::OrFilter;
 use atuin_daemon::client::{SearchClient, SearchParams};
-use common::{SESSION, marker};
+use common::{Process, SESSION, marker};
 use rstest::rstest;
 
 /// How many commands `machine`'s daemon finds for `query`. On a runtime of its own, as the sync
@@ -62,4 +62,27 @@ fn synced_history_is_searchable_through_the_daemon() {
     let synced = two.run(&["sync"]);
 
     assert_eq!(daemon_finds(&two, &word), 1, "sync printed:\n{synced}\n{}", two.logs());
+}
+
+/// `atuin whoami` on a logged-in machine prints its username and the sync server's address.
+#[rstest]
+fn whoami_prints_logged_in() {
+    let server = SyncServer::start();
+
+    let (paired, _) = Machine::pair_syncing(&server, 0, "enabled = true\n");
+    let out = paired.run(&["whoami"]);
+    assert!(out.contains(&format!("Username: {}", paired.user())), "{out}");
+    assert!(out.contains(&format!("Server: {}", server.address)), "{out}");
+}
+
+/// `atuin whoami` on a machine that never logged in fails and points to `atuin login`.
+#[rstest]
+fn whoami_prints_not_logged_in() {
+    let machine = Machine::new();
+
+    let out = Process::spawn(machine.atuin(&["whoami"])).wait();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "whoami succeeded: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(stderr.contains("atuin login"), "{stderr}");
 }

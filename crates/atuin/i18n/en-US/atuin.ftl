@@ -125,6 +125,9 @@ sync-status-last-sync = Last sync: { $time }
 sync-status-remote = [Remote]
 sync-status-address = Address: { $address }
 sync-status-username = Username: { $username }
+who-am-i-not-logged-in = You are not logged in. Run `atuin login` to log in.
+who-am-i-server = Server: { $address }
+who-am-i-username = Username: { $username }
 store-purge-start = Purging local records that cannot be decrypted
 store-purge-done = Local store purge completed OK
 store-purge-failed = failed to purge local store: { $error }
@@ -445,6 +448,7 @@ cmd-register = Register with the configured server
 cmd-key = Print the encryption key for transfer to another machine
 arg-key-base64 = Switch to base64 output of the key
 cmd-status = Display the sync status
+cmd-who-am-i = Show the username and server you are logged in to
 arg-update-check = Check whether an update is available without installing it
 arg-update-version = Update (or roll back) to a specific version, e.g. "18.9.0" or "18.9.0-nightly.1", instead of the channel's latest release
 arg-update-prerelease = Update to the latest prerelease, as if `update_channel = "nightly"` were set

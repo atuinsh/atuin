@@ -54,6 +54,8 @@ mod store;
 mod trick_or_treat;
 #[cfg(feature = "self-update")]
 mod update;
+#[cfg(feature = "sync")]
+mod who_am_i;
 #[cfg(feature = "octavo")]
 mod workspace;
 mod wrapped;
@@ -206,6 +208,11 @@ pub enum Cmd {
     #[couture(category = "advanced")]
     Info,
 
+    #[cfg(feature = "sync")]
+    #[command(name = "whoami", about = fl!("cmd-who-am-i"))]
+    #[couture(category = "sync")]
+    WhoAmI,
+
     #[cfg(feature = "daemon")]
     #[command(about = fl!("cmd-daemon"))]
     #[couture(category = "advanced")]
@@ -357,6 +364,8 @@ impl Cmd {
             #[cfg(feature = "self-update")]
             Self::Update(update) => return update.run(&settings).await,
             Self::Config(config) => return config.run(&Arc::new(settings)).await,
+            #[cfg(feature = "sync")]
+            Self::WhoAmI => return who_am_i::run(&Arc::new(settings)).await,
             #[cfg(feature = "octavo")]
             Self::Workspace(workspace) => return workspace.run(),
             // Opens the databases itself, once no other daemon can be using them.
@@ -448,6 +457,9 @@ impl Cmd {
 
             #[cfg(feature = "self-update")]
             Self::Update(_) => unreachable!(),
+
+            #[cfg(feature = "sync")]
+            Self::WhoAmI => unreachable!(),
 
             #[cfg(feature = "daemon")]
             Self::Daemon(_) => unreachable!(),
