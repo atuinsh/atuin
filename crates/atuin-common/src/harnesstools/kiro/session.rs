@@ -73,8 +73,9 @@
 //! each row's parent itself: the conversation row before it in file order (a title row, beside
 //! the log, is no one's parent and names none). The database then models the session as a tree,
 //! and two machines going on from one copy as two branches, which one time-ordered line could
-//! never show diverging (see `heads.rs` in atuin-client). A read resumed past a checkpoint names
-//! no parent for its first row, which follows the row before it all the same. Each row's
+//! never show diverging (see `heads.rs` in atuin-client). A read resumed past a checkpoint scans
+//! the lines before that offset so its first row still names the last conversation row before the
+//! checkpoint as its parent. Each row's
 //! `executionId` (the turn) is its `turn_id`. Timestamps are not in file order (a `turn_end` is
 //! stamped before the rows written before it); rows are read in file order.
 //!
@@ -109,7 +110,7 @@ use crate::harnesstools::session::{
     Checkpoint, Listener, Message, MessageError, Observable, RuntimeError, Session, SessionId,
     Sessions, WatchError, checkpoint_offset, modified_after, scan_sessions,
 };
-use crate::io::{FollowLines, PathLineReader, PooledReadLines};
+use crate::io::{FollowLines, LineReader, PathLineReader, PooledReadLines, ReadLines};
 use crate::json::jsonl::JsonlExt;
 use crate::path::{AbsPathBuf, PathBufExt as _};
 use crate::sync::BlockingPool;
@@ -484,8 +485,20 @@ impl KiroSession {
             let rewrites = header_rewrites(self.header.clone());
             futures::pin_mut!(rows);
             futures::pin_mut!(rewrites);
-            let mut reading = Reading::default();
-            let mut generation = None;
+            let (path, pool) = (self.path.clone(), self.pool.clone());
+            let reading = pool.run(move || Reading::before(&path, start)).await;
+            let mut reading = match reading.map_err(io::Error::other).and_then(|read| read) {
+                Ok(reading) => reading,
+                Err(err) => {
+                    tracing::warn!(
+                        ?err,
+                        path = %self.path.display(),
+                        "failed to read the rows before a checkpoint; reading on without them"
+                    );
+                    Reading::default()
+                }
+            };
+            let mut generation = 0u32;
             // The checkpoint of the last line read, which a title row between lines goes with.
             let mut last: Option<Checkpoint> = None;
             // The title rows yielded so far in this read: part of the next one's id.
@@ -514,7 +527,8 @@ impl KiroSession {
                         };
                         // Started over from the log's first byte: nothing read before counts,
                         // and the session is named again.
-                        if generation.replace(line.generation).is_some_and(|seen| seen != line.generation) {
+                        if line.generation != generation {
+                            generation = line.generation;
                             reading = Reading::default();
                             pending_title = header.lock().current();
                             titled = 0;
@@ -710,6 +724,35 @@ struct Reading {
 }
 
 impl Reading {
+    /// The state at byte `start` of the log at `path`. It scans the lines before `start` to find
+    /// the id of the last conversation row so a resumed read links its first row to it. Lines that
+    /// do not parse are skipped.
+    fn before(path: &Path, start: u64) -> io::Result<Self> {
+        let mut reading = Self::default();
+        if start == 0 {
+            return Ok(reading);
+        }
+        let file = std::fs::File::open(path)?;
+        if file.metadata()?.len() < start {
+            return Ok(reading);
+        }
+        let context = Context::default();
+        let mut reader = LineReader::new(file);
+        let lines = reader.lines().map_err(io::Error::other)?;
+        for line in lines {
+            let line = line?;
+            if line.end > start {
+                break;
+            }
+            if let Ok(row) = Row::decode(&line.bytes)
+                && let Some(message) = KiroMessage::of(row, &context)
+            {
+                reading.last = message.row.id;
+            }
+        }
+        Ok(reading)
+    }
+
     /// Take `row` in: the messages it yields, in file order, which are the rows it releases and
     /// then its own, or nothing for a row the reader skips or holds.
     fn absorb(
@@ -2032,12 +2075,48 @@ mod tests {
         assert_eq!(titles.len(), 1);
         assert_eq!(titles[0].1.id(), all[1].1.id());
         assert_eq!(
-            rows.iter().map(|(_, m)| m.id()).collect::<Vec<_>>(),
-            all[5..].iter().map(|(_, m)| m.id()).collect::<Vec<_>>()
+            rows.iter().map(|(_, m)| (m.id(), m.parent_id())).collect::<Vec<_>>(),
+            all[5..].iter().map(|(_, m)| (m.id(), m.parent_id())).collect::<Vec<_>>()
         );
         assert!(
             rest.iter().all(|(_, m)| m.title().is_some()
                 || m.cwd().as_deref() == Some(Path::new("/tmp/kiro-play")))
+        );
+    }
+
+    /// A read resumed after a checkpoint preserves parent links across the split, matching a cold
+    /// read from byte zero.
+    #[rstest]
+    #[tokio::test]
+    async fn resuming_from_a_checkpoint_preserves_parent_links() {
+        let root = root_with(RESUMED_ID, RESUMED, Some(RESUMED_HEADER));
+        let path = locate(root.path(), RESUMED_ID).unwrap();
+        let session =
+            || KiroSession::open(SessionId::from(RESUMED_ID.to_owned()), path.clone(), pool());
+        let all: Vec<(Checkpoint, KiroMessage)> =
+            session().messages_from(None).try_collect().await.unwrap();
+        let split = all
+            .iter()
+            .position(|(_, m)| {
+                m.id().as_ref().map(AsRef::as_ref)
+                    == Some("f4d10279-4ac7-434b-adab-4b0ef6bd439a-say")
+            })
+            .expect("the end of turn 1");
+        let (at, _) = &all[split];
+        let rest: Vec<(Checkpoint, KiroMessage)> =
+            session().messages_from(Some(*at)).try_collect().await.unwrap();
+        let rows: Vec<_> = rest.iter().filter(|(_, m)| m.title().is_none()).collect();
+        assert_eq!(
+            rows[0].1.id().as_ref().map(AsRef::as_ref),
+            Some("3ef2c9f9-48ac-45b8-a353-661b4d35a6cc")
+        );
+        assert_eq!(
+            rows[0].1.parent_id().as_ref().map(AsRef::as_ref),
+            Some("f4d10279-4ac7-434b-adab-4b0ef6bd439a-say")
+        );
+        assert_eq!(
+            rows.iter().map(|(_, m)| (m.id(), m.parent_id())).collect::<Vec<_>>(),
+            all[split + 1..].iter().map(|(_, m)| (m.id(), m.parent_id())).collect::<Vec<_>>()
         );
     }
 

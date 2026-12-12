@@ -610,6 +610,41 @@ mod tests {
         assert_eq!(kinds[3], "turn_end", "the shared turn keeps its end: {kinds:?}");
     }
 
+    /// Switching past a turn that spawned a subagent drops the subagent start and completion rows
+    /// that followed the branch point.
+    #[rstest]
+    fn switching_before_a_subagent_drops_its_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let path = written(home.path(), rows(&["u1", "a1"], None));
+        let mut raw = std::fs::read_to_string(&path).unwrap();
+        raw.push_str(
+            r#"{"id":"sub-start","timestamp":"2026-10-30T17:55:20.000Z","payload":{"type":"sub_agent_start","subSessionId":"sub-1","subAgentName":"reviewer","prompt":"check","parentExecutionId":"e1"}}"#,
+        );
+        raw.push('\n');
+        raw.push_str(
+            r#"{"id":"sub-end","timestamp":"2026-10-30T17:55:21.000Z","payload":{"type":"sub_agent_complete","subSessionId":"sub-1","status":"success","response":"looks good","parentExecutionId":"e1"}}"#,
+        );
+        raw.push('\n');
+        std::fs::write(&path, &raw).unwrap();
+
+        let base = read_tip(&path).unwrap();
+        assert_eq!(base.tip_source_id.as_deref(), Some("sub-end"));
+        let mut branch = rows(&["u1", "a1"], None);
+        branch.extend(rows(&["u3", "a3"], Some("a1")).into_iter().map(|mut r| {
+            r.timestamp += jiff::SignedDuration::from_secs(10);
+            r
+        }));
+        let backups = home.path().join("backups");
+        let out = replace_to(SESSION, &base, &branch, None, &backups).unwrap();
+        assert_eq!(out.appended, ["u3", "a3"]);
+        assert_eq!(read_back(&path), ["u1", "a1", "u3", "a3"]);
+        let kinds = kinds(&path);
+        assert!(
+            !kinds.iter().any(|k| k == "sub_agent_start" || k == "sub_agent_complete"),
+            "{kinds:?}"
+        );
+    }
+
     /// A session directory whose log last changed an hour ago, with `header` beside it, written
     /// just now.
     fn session(header: Option<&str>) -> tempfile::TempDir {

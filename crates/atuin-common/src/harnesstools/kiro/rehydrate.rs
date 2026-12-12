@@ -646,7 +646,15 @@ pub(crate) fn conversation(payload: &Value) -> bool {
     matches!(
         payload["type"].as_str(),
         Some(
-            "user" | "assistant" | "tool_call" | "tool_result" | "agent_note" | "system" | "error"
+            "user"
+                | "assistant"
+                | "tool_call"
+                | "tool_result"
+                | "sub_agent_start"
+                | "sub_agent_complete"
+                | "agent_note"
+                | "system"
+                | "error"
         )
     )
 }
