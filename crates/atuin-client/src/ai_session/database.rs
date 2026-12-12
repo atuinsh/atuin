@@ -58,7 +58,7 @@ const SNIPPET_TOKENS: usize = 32;
 
 /// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
 /// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 /// How much more a title match weighs than a body match in bm25.
 const TITLE_WEIGHT: f64 = 5.0;
@@ -112,20 +112,21 @@ pub struct Conversation {
     pub message_count: u64,
 }
 
-/// The `messages` columns [`MessageRow`] reads, from a table aliased `m`. A row's parent kind is
-/// its session's: rows do not store one.
+/// The `messages` columns [`MessageRow`] reads, from a table aliased `m`. A row's parent and its
+/// kind are its session's: rows do not store them.
 macro_rules! message_columns {
     () => {
         "m.id, m.harness, (SELECT session_id FROM sessions WHERE id = m.session) AS session_id, \
          (SELECT parent_kind FROM sessions WHERE id = m.session) AS parent_kind, m.source_id, \
-         m.parent_harness, m.parent_session_id, m.parent_source_id, m.timestamp, (SELECT value \
-         FROM interned WHERE id = m.role) AS role, m.content, m.content_z, (SELECT value FROM \
-         interned WHERE id = m.cwd) AS cwd, (SELECT value FROM interned WHERE id = m.git_branch) \
-         AS git_branch, (SELECT value FROM interned WHERE id = m.model) AS model, m.usage_input, \
-         m.usage_output, m.usage_cache_read, m.usage_cache_write, m.usage_reasoning, \
-         m.stop_reason, m.usage_present, m.turn_id, m.title_change, (SELECT value FROM interned \
-         WHERE id = m.host) AS host_id, (SELECT value FROM interned WHERE id = m.provider) AS \
-         provider"
+         (SELECT parent_harness FROM sessions WHERE id = m.session) AS parent_harness, (SELECT \
+         parent_session_id FROM sessions WHERE id = m.session) AS parent_session_id, \
+         m.parent_source_id, m.timestamp, (SELECT value FROM interned WHERE id = m.role) AS role, \
+         m.content, m.content_z, (SELECT value FROM interned WHERE id = m.cwd) AS cwd, (SELECT \
+         value FROM interned WHERE id = m.git_branch) AS git_branch, (SELECT value FROM interned \
+         WHERE id = m.model) AS model, m.usage_input, m.usage_output, m.usage_cache_read, \
+         m.usage_cache_write, m.usage_reasoning, m.stop_reason, m.usage_present, m.turn_id, \
+         m.title_change, (SELECT value FROM interned WHERE id = m.host) AS host_id, (SELECT value \
+         FROM interned WHERE id = m.provider) AS provider"
     };
 }
 
@@ -2802,14 +2803,12 @@ mod tests {
             std::collections::HashSet::from([m.source_id.clone()])
         );
         assert_eq!(db.source_ids_with_prefix(&s, &source[..4]).await.unwrap(), [m.source_id]);
-        let stored: (String, String, String) = db::query_as(
-            "SELECT typeof(source_key), typeof(parent_source_key), typeof(parent_session_key) \
-             FROM messages",
-        )
-        .fetch_one(db.db.pool())
-        .await
-        .unwrap();
-        assert_eq!(stored, (stored_as.to_owned(), stored_as.to_owned(), stored_as.to_owned()));
+        let stored: (String, String) =
+            db::query_as("SELECT typeof(source_key), typeof(parent_source_key) FROM messages")
+                .fetch_one(db.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(stored, (stored_as.to_owned(), stored_as.to_owned()));
     }
 
     /// Whatever ids a harness gives a message, it reads back with them, is found by them, and
@@ -2877,7 +2876,7 @@ mod tests {
     /// migration's CHECK and `IdKey` agree on which ids are UUIDs.
     #[rstest]
     fn a_key_column_refuses_as_text_what_id_key_packs(
-        #[values("source_key", "parent_source_key", "parent_session_key")] column: &str,
+        #[values("source_key", "parent_source_key")] column: &str,
     ) {
         use proptest::prelude::{Strategy as _, any};
 
@@ -6366,12 +6365,14 @@ mod tests {
         let pages_before: i64 = {
             let conn = sidecar_at(&path, BEFORE_BINARY_IDS);
             let content = serde_json::to_string(&vec![Content::Text("hi".to_owned())]).unwrap();
-            conn.execute_batch(
-                "INSERT INTO interned (id, value) VALUES (1, '\"User\"');
-                 INSERT INTO sessions (id, harness, session_id, atuin_id, root_harness, \
-                 root_session_id, started_at, updated_at, message_count)
-                 VALUES (1, 1, 'sess', x'0102030405060708090a0b0c0d0e0f10', 1, 'sess', 0, 0, \
-                 2000);",
+            conn.execute_batch("INSERT INTO interned (id, value) VALUES (1, '\"User\"');").unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, harness, session_id, atuin_id, parent_harness, \
+                 parent_session_id, root_harness, root_session_id, started_at, updated_at, \
+                 message_count)
+                 VALUES (1, 1, 'sess', x'0102030405060708090a0b0c0d0e0f10', 1, ?1, 1, 'sess', 0, \
+                 0, 2000)",
+                [parent_session],
             )
             .unwrap();
             for i in 0..2000 {
@@ -6420,6 +6421,77 @@ mod tests {
         let pages_after: i64 =
             db::query_scalar("PRAGMA page_count").fetch_one(db.db.pool()).await.unwrap();
         assert!(pages_after < pages_before, "{pages_before} pages, then {pages_after}");
+    }
+
+    /// Opening a sidecar whose rows still store their session's parent reads every message back
+    /// with its session's parent, including a row stored before the session learned it.
+    #[rstest]
+    #[case::of_a_subagent(Some("0191d3c5-0000-7000-8000-000000000001"))]
+    #[case::of_a_top_level_session(None)]
+    #[tokio::test]
+    async fn an_older_sidecars_messages_read_back_with_their_sessions_parent(
+        #[case] parent: Option<&str>,
+    ) {
+        /// The newest schema whose rows store their session's parent.
+        const BEFORE_PARENT_FROM_SESSION: i64 = 12;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let parent_harness = parent.map(|_| HarnessKind::ClaudeCode as i64);
+        {
+            let conn = sidecar_at(&path, BEFORE_PARENT_FROM_SESSION);
+            let content = serde_json::to_string(&vec![Content::Text("hi".to_owned())]).unwrap();
+            conn.execute_batch("INSERT INTO interned (id, value) VALUES (1, '\"User\"');").unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, harness, session_id, atuin_id, parent_harness, \
+                 parent_session_id, root_harness, root_session_id, started_at, updated_at, \
+                 message_count)
+                 VALUES (1, 1, 'sess', x'0102030405060708090a0b0c0d0e0f10', ?1, ?2, 1, 'sess', 0, \
+                 0, 3)",
+                rusqlite::params![parent_harness, parent],
+            )
+            .unwrap();
+            let parent_key = parent.map(|p| Uuid::parse_str(p).unwrap().as_bytes().to_vec());
+            for i in 0..3_u8 {
+                // The first row was stored before its session learned its parent.
+                let (row_harness, row_key) = if i == 0 {
+                    (None, None)
+                } else {
+                    (parent_harness, parent_key.clone())
+                };
+                conn.execute(
+                    "INSERT INTO messages (id, harness, session, source_key, parent_harness, \
+                     parent_session_key, timestamp, role, content)
+                     VALUES (?1, 1, 1, ?2, ?3, ?4, ?5, 1, ?6)",
+                    rusqlite::params![
+                        Uuid::from_u128(u128::from(i) + 1).as_bytes().as_slice(),
+                        format!("source-{i}"),
+                        row_harness,
+                        row_key,
+                        i64::from(i),
+                        content,
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let read: Vec<_> = db
+            .messages(&handle(HarnessKind::ClaudeCode, "sess"))
+            .map_ok(|m| m.parent)
+            .try_collect()
+            .await
+            .unwrap();
+        let parent = parent.map(|p| handle(HarnessKind::ClaudeCode, p));
+        assert_eq!(read, [parent.clone(), parent.clone(), parent]);
+        let stored: i64 = db::query_scalar(
+            "SELECT count(*) FROM pragma_table_xinfo('messages') WHERE name IN ('parent_harness', \
+             'parent_session_key', 'parent_session_id')",
+        )
+        .fetch_one(db.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(stored, 0);
     }
 
     /// Migration 10 preserves `sessions`, `messages`, `calls`, and `reproject_watermark` in place
