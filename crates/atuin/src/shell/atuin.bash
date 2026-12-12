@@ -793,10 +793,11 @@ atuin-bind() {
 if [[ $__atuin_bind_ctrl_r == true ]]; then
     # Note: We do not overwrite [C-r] in the vi-command keymap because we do
     # not want to overwrite "redo", which is already bound to [C-r] in the
-    # vi_nmap keymap in ble.sh.
+    # vi_nmap keymap in ble.sh.  When ble.sh is loaded, we keep its own search
+    # on [/] in the vi-command keymap.
     atuin-bind -m emacs      '\C-r' atuin-search-emacs
     atuin-bind -m vi-insert  '\C-r' atuin-search-viins
-    atuin-bind -m vi-command '/'    atuin-search-emacs
+    [[ ${BLE_VERSION-} ]] || atuin-bind -m vi-command '/' atuin-search-emacs
 fi
 
 # shellcheck disable=SC2154
