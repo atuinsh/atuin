@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::path::ShellExpanded;
 use crate::quote;
 
 /// A session to resume, as the harness recorded it.
@@ -71,6 +72,127 @@ pub struct ResumePlan {
     pub native_path: Option<PathBuf>,
 }
 
+const LITERAL_DOLLAR: &str = "\0D";
+const LITERAL_TILDE: &str = "\0T";
+const WORD_BOUNDARY: &str = "\0B";
+
+fn protect_literal_expansions(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.chars();
+    let mut single = false;
+    let mut double = false;
+    let mut word_start = true;
+    while let Some(ch) = chars.next() {
+        if single {
+            match ch {
+                '\'' => {
+                    single = false;
+                    out.push(ch);
+                    out.push_str(WORD_BOUNDARY);
+                }
+                '$' => out.push_str(LITERAL_DOLLAR),
+                '~' => out.push_str(LITERAL_TILDE),
+                _ => out.push(ch),
+            }
+            continue;
+        }
+        if double {
+            match ch {
+                '"' => {
+                    double = false;
+                    out.push(ch);
+                    out.push_str(WORD_BOUNDARY);
+                }
+                '\\' => match chars.next() {
+                    Some('\n') => {}
+                    Some('$') => {
+                        out.push_str(WORD_BOUNDARY);
+                        out.push_str(LITERAL_DOLLAR);
+                    }
+                    Some('~') => {
+                        out.push_str(WORD_BOUNDARY);
+                        out.push('\\');
+                        out.push_str(LITERAL_TILDE);
+                    }
+                    Some(next) => {
+                        out.push_str(WORD_BOUNDARY);
+                        out.push('\\');
+                        out.push(next);
+                    }
+                    None => {
+                        out.push_str(WORD_BOUNDARY);
+                        out.push('\\');
+                    }
+                },
+                '~' => out.push_str(LITERAL_TILDE),
+                _ => out.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                out.push_str(WORD_BOUNDARY);
+                single = true;
+                out.push(ch);
+                word_start = false;
+            }
+            '"' => {
+                out.push_str(WORD_BOUNDARY);
+                double = true;
+                out.push(ch);
+                word_start = false;
+            }
+            '\\' => match chars.next() {
+                Some('\n') => {}
+                Some('$') => {
+                    out.push_str(WORD_BOUNDARY);
+                    out.push_str(LITERAL_DOLLAR);
+                    word_start = false;
+                }
+                Some('~') => {
+                    out.push_str(WORD_BOUNDARY);
+                    out.push_str(LITERAL_TILDE);
+                    word_start = false;
+                }
+                Some(next) => {
+                    out.push_str(WORD_BOUNDARY);
+                    out.push('\\');
+                    out.push(next);
+                    word_start = false;
+                }
+                None => {
+                    out.push_str(WORD_BOUNDARY);
+                    out.push('\\');
+                    word_start = false;
+                }
+            },
+            '#' if word_start => {
+                out.push(ch);
+                for next in chars.by_ref() {
+                    out.push(next);
+                    if next == '\n' {
+                        break;
+                    }
+                }
+                word_start = true;
+            }
+            ch if matches!(ch, ' ' | '\t' | '\n') => {
+                out.push(ch);
+                word_start = true;
+            }
+            _ => {
+                out.push(ch);
+                word_start = false;
+            }
+        }
+    }
+    out
+}
+
+fn restore_literal_expansions(word: &str) -> String {
+    word.replace(WORD_BOUNDARY, "").replace(LITERAL_DOLLAR, "$").replace(LITERAL_TILDE, "~")
+}
+
 impl ResumePlan {
     /// The plan as it stands on this machine: `Err` if it has to run from a directory that is
     /// unknown or gone, and without its `cwd` if it only prefers a directory that is gone.
@@ -127,9 +249,18 @@ impl ResumePlan {
         template: &str,
         target: &ResumeTarget,
     ) -> Result<Self, ResumeError> {
-        let words = shlex::split(template)
+        let protected = protect_literal_expansions(template);
+        let words = shlex::split(&protected)
             .ok_or_else(|| ResumeError::InvalidTemplate("unbalanced quotes".into()))?;
-        let mut words = words.into_iter().map(|word| substitute(&word, target));
+        let mut words = words.into_iter().map(|word| {
+            let word = if word.is_empty() {
+                word
+            } else {
+                ShellExpanded::expand(&word)
+                    .map_err(|err| ResumeError::InvalidTemplate(err.to_string()))?
+            };
+            substitute(&restore_literal_expansions(&word), target)
+        });
         let program = words
             .next()
             .ok_or_else(|| ResumeError::InvalidTemplate("the template is empty".into()))??;
@@ -252,6 +383,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::env::MockEnv;
     use crate::path::{AbsPathBuf, PathBufExt as _};
 
     // These run the real shells, which only means anything for the POSIX shells' quoting on Unix: on
@@ -420,6 +552,94 @@ mod tests {
             plan.render().unwrap(),
             r"cd -- '/w/it'\''s here' && my-agent --resume=abc 'literal word' '/s/x y.jsonl' --dir '/w/it'\''s here'"
         );
+    }
+
+    #[rstest]
+    fn template_expands_home_and_environment_variables() {
+        let env = MockEnv::install();
+        env.set("HOME", "/home/tester");
+        env.set("ATUIN_RESUME_DIR", "/opt/agents");
+        let target = ResumeTarget::new("abc");
+        let plan = plan(&target, CwdRequirement::None, "x", [])
+            .with_template(
+                "agent --config ~/.agent/config --script $ATUIN_RESUME_DIR/run.sh --resume {id}",
+                &target,
+            )
+            .unwrap();
+        assert_eq!(plan.args, [
+            "--config",
+            "/home/tester/.agent/config",
+            "--script",
+            "/opt/agents/run.sh",
+            "--resume",
+            "abc",
+        ]);
+    }
+
+    #[rstest]
+    fn template_leaves_quoted_variables_literal() {
+        let env = MockEnv::install();
+        env.set("HOME", "/home/tester");
+        env.set("SESSION", "from-env");
+        let target = ResumeTarget::new("abc");
+        let plan = plan(&target, CwdRequirement::None, "x", [])
+            .with_template(
+                r#"sh -c 'SESSION={id}; exec agent "$SESSION"' --literal \$HOME --double "~$HOME" --join "$HOME"backup --doubleesc "\$HOME" --dtilde "\~" --tail $HOME"backup" --escaped $HOME\backup"#,
+                &target,
+            )
+            .unwrap();
+        assert_eq!(plan.args, [
+            "-c",
+            r#"SESSION=abc; exec agent "$SESSION""#,
+            "--literal",
+            "$HOME",
+            "--double",
+            "~/home/tester",
+            "--join",
+            "/home/testerbackup",
+            "--doubleesc",
+            "$HOME",
+            "--dtilde",
+            r"\~",
+            "--tail",
+            "/home/testerbackup",
+            "--escaped",
+            "/home/testerbackup",
+        ]);
+    }
+
+    #[rstest]
+    fn template_joins_a_line_continuation() {
+        let env = MockEnv::install();
+        env.set("HOME", "/home/tester");
+        let target = ResumeTarget::new("abc");
+        let plan = plan(&target, CwdRequirement::None, "x", [])
+            .with_template("agent \"$HO\\\nME/.agent\"", &target)
+            .unwrap();
+        assert_eq!(plan.args, ["/home/tester/.agent"]);
+    }
+
+    #[rstest]
+    fn template_treats_non_breaking_space_as_word_text() {
+        let env = MockEnv::install();
+        env.set("HOME", "/home/tester");
+        let target = ResumeTarget::new("abc");
+        let plan = plan(&target, CwdRequirement::None, "x", [])
+            .with_template("agent x\u{00a0}#'$HOME'", &target)
+            .unwrap();
+        assert_eq!(plan.args, ["x\u{00a0}#$HOME"]);
+    }
+
+    #[rstest]
+    fn template_ignores_comment_quote_state() {
+        let env = MockEnv::install();
+        env.set("HOME", "/home/tester");
+        let target = ResumeTarget::new("abc");
+        let plan = plan(&target, CwdRequirement::None, "x", [])
+            .with_template("# don't expand\nagent '$HOME'", &target)
+            .unwrap();
+        assert_eq!(plan.program, "agent");
+        assert_eq!(plan.args, ["$HOME"]);
     }
 
     #[rstest]
