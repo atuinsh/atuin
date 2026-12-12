@@ -6,9 +6,8 @@
 //! - Early stopping in Rust by distinct matching groups (sessions or roots) avoids SQLite's
 //!   `MATERIALIZED` + temp B-tree `GROUP BY` and avoids evaluating O(N) `bm25()` across hundreds of
 //!   thousands or millions of rows.
-//! - Adaptive query planning flips selective session filters (`<= SELECTIVE_SESSION_LIMIT`) to a
-//!   session-driven `INDEX 0:=M1` lookup while keeping unfiltered/broad queries strictly O(K) via
-//!   reverse-rowid scans (`ORDER BY messages_fts.rowid DESC`).
+//! - For small sets of eligible messages, the reader intersects their IDs with FTS5 hits
+//!   in rowid order. Broad searches scan hits from the highest rowid down.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -271,16 +270,15 @@ fn any_parts(terms: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Individual term parts `(raw_term, fts_expr, is_prefix)` for `All` / `Typed`, used for
-/// multi-term partial-title boosting and cross-(sessions_fts, messages_fts) completion.
-fn individual_term_parts(terms: &SearchTerms) -> Vec<(String, String, bool)> {
+/// Split the query into FTS expressions so a title or metadata can satisfy individual terms.
+fn individual_term_parts(terms: &SearchTerms) -> Vec<String> {
     match terms {
         SearchTerms::All(items) => items
             .iter()
             .flat_map(|t| t.split('\0'))
             .map(str::trim)
             .filter(|p| !p.is_empty())
-            .map(|p| (p.to_owned(), quoted_exact(p), false))
+            .map(quoted_exact)
             .collect(),
         SearchTerms::Typed(line) => {
             let parts: Vec<&str> = line
@@ -295,22 +293,17 @@ fn individual_term_parts(terms: &SearchTerms) -> Vec<(String, String, bool)> {
                 .enumerate()
                 .map(|(i, part)| {
                     let is_prefix = prefix_last && i + 1 == parts.len();
-                    let fts = if is_prefix {
+                    if is_prefix {
                         quoted_prefix(part)
                     } else {
                         quoted_exact(part)
-                    };
-                    ((*part).to_owned(), fts, is_prefix)
+                    }
                 })
                 .collect()
         }
-        SearchTerms::Any(items) => any_parts(items)
-            .into_iter()
-            .map(|p| {
-                let fts = quoted_prefix(&p);
-                (p, fts, true)
-            })
-            .collect(),
+        SearchTerms::Any(items) => {
+            any_parts(items).into_iter().map(|p| quoted_prefix(&p)).collect()
+        }
     }
 }
 
@@ -377,9 +370,6 @@ impl AiSessionDatabase {
         let (session_clause, session_binds) = Self::filter_clause(filter);
         let (roles_clause, role_binds) = Self::roles_clause(&filter.roles)?;
 
-        // Check whether session-level filters narrow the corpus to a small set (`<= 250`).
-        // If so, driving from those sessions into FTS5 (`INDEX 0:=M1`) is O(filtered_docs) instead
-        // of scanning the global posting list — critical at 10x/100x for rare workspaces/branches.
         let has_prefix = match terms {
             SearchTerms::Any(_) => true,
             SearchTerms::Typed(line) => QueryTerms::prefixes_last(line),
@@ -460,9 +450,8 @@ impl AiSessionDatabase {
         Self::hydrate_matches(&tx, &ranked, terms, filter, &roles_clause, &role_binds, detail_limit)
     }
 
-    /// If `filter` has session-level constraints and matches at most `SELECTIVE_SESSION_LIMIT`
-    /// sessions (and at most `SELECTIVE_MSG_LIMIT` total indexed messages), return them; otherwise
-    /// return `None` to use the general FTS-driven path.
+    /// Return the sessions for a filtered exact search that fits both the session and
+    /// indexed message limits. Other searches scan the global FTS posting list.
     fn try_selective_sessions(
         conn: &Connection,
         filter: &SessionFilter,
@@ -531,7 +520,7 @@ impl AiSessionDatabase {
     fn rank_all(
         conn: &Connection,
         expr: &str,
-        term_parts: &[(String, String, bool)],
+        term_parts: &[String],
         is_typed: bool,
         filter: &SessionFilter,
         limit: u32,
@@ -622,7 +611,7 @@ impl AiSessionDatabase {
             } else {
                 Some(PARTIAL_TITLE_CAP)
             };
-            for (ti, (_, texpr, _)) in term_parts.iter().enumerate() {
+            for (ti, texpr) in term_parts.iter().enumerate() {
                 let bit = 1u64 << ti;
                 let title_expr = format!("title : ({texpr})");
                 let meta_expr = format!("meta : ({texpr})");
@@ -713,7 +702,7 @@ impl AiSessionDatabase {
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| (missing & (1u64 << i)) != 0)
-                    .map(|(_, (_, e, _))| e.as_str())
+                    .map(|(_, e)| e.as_str())
                     .collect::<Vec<_>>()
                     .join(" ");
                 let title_by_sid: HashMap<i64, bool> =
@@ -724,8 +713,8 @@ impl AiSessionDatabase {
                         candidates.iter().map(|(sid, _, _)| *sid),
                         256,
                     )? <= 256;
-                if small_candidates && !rem_expr.contains('*') {
-                    // Exact non-prefix remaining terms: fast `INDEX 0:=M1` point lookups.
+                if small_candidates {
+                    // Intersect the FTS hits with the indexed rows in these sessions.
                     let filtered: Vec<FilteredSession> = candidates
                         .into_iter()
                         .map(|(sid, group, _)| FilteredSession { id: sid, group })
@@ -734,39 +723,6 @@ impl AiSessionDatabase {
                         conn,
                         &filtered,
                         &rem_expr,
-                        roles_clause,
-                        role_binds,
-                        |group, seq, sid| {
-                            let acc = groups.entry(group).or_default();
-                            acc.msg_hits = acc.msg_hits.saturating_add(1);
-                            if title_by_sid.get(&sid).copied().unwrap_or(false) {
-                                acc.partial_title = true;
-                            }
-                            if acc.best_msg.is_none_or(|(prev_seq, _)| seq > prev_seq) {
-                                acc.best_msg = Some((seq, sid));
-                            }
-                        },
-                    )?;
-                } else if small_candidates {
-                    // Prefix wildcard on a small candidate set: check the candidate sessions'
-                    // indexed message bodies directly in Rust so neither FTS5 per-row prefix
-                    // expansion nor unrelated newer messages can starve the match.
-                    let rem_terms = QueryTerms::from_parts(
-                        term_parts
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| (missing & (1u64 << i)) != 0)
-                            .map(|(_, (raw, _, is_prefix))| (raw.as_str(), *is_prefix)),
-                        false,
-                    );
-                    let filtered: Vec<FilteredSession> = candidates
-                        .into_iter()
-                        .map(|(sid, group, _)| FilteredSession { id: sid, group })
-                        .collect();
-                    Self::scan_messages_body_selective(
-                        conn,
-                        &filtered,
-                        &rem_terms,
                         roles_clause,
                         role_binds,
                         |group, seq, sid| {
@@ -1258,55 +1214,39 @@ impl AiSessionDatabase {
         mut on_hit: impl FnMut(GroupKey, i64, i64),
     ) -> Result<(), DbError> {
         let sql = format!(
-            "SELECT m.seq FROM msg_meta m CROSS JOIN messages_fts f ON f.rowid = m.seq WHERE \
-             m.session = ? AND f.messages_fts MATCH ?{roles_clause}"
+            "SELECT m.seq FROM msg_meta m WHERE m.session = ?{roles_clause} ORDER BY m.seq"
         );
-        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut meta = conn.prepare_cached(&sql)?;
+        let mut fts = conn.prepare_cached(
+            "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? AND rowid BETWEEN ? AND ? \
+             ORDER BY rowid",
+        )?;
         let role_vals = bind_values(role_binds);
+        let mut candidates = Vec::new();
         for s in sessions {
-            let mut params = Vec::with_capacity(2 + role_vals.len());
-            params.push(Value::Integer(s.id));
-            params.push(Value::Text(expr.to_owned()));
-            params.extend(role_vals.iter().cloned());
-            let mut rows = stmt.query(params_from_iter(params))?;
+            let params = std::iter::once(Value::Integer(s.id)).chain(role_vals.iter().cloned());
+            let mut rows = meta.query(params_from_iter(params))?;
             while let Some(row) = rows.next()? {
-                let seq: i64 = row.get(0)?;
-                on_hit(s.group.clone(), seq, s.id);
+                candidates.push((row.get::<_, i64>(0)?, s));
             }
         }
-        Ok(())
-    }
-
-    /// Check indexed message bodies of a small set of candidate sessions directly against
-    /// `query_terms` in Rust, avoiding FTS5's per-row prefix expansion and global scan starvation.
-    fn scan_messages_body_selective(
-        conn: &Connection,
-        sessions: &[FilteredSession],
-        query_terms: &QueryTerms,
-        roles_clause: &str,
-        role_binds: &[Bind],
-        mut on_hit: impl FnMut(GroupKey, i64, i64),
-    ) -> Result<(), DbError> {
-        let sql = format!(
-            "SELECT m.seq, msg.content, msg.content_z FROM msg_meta m JOIN messages msg ON \
-             msg.seq = m.seq WHERE m.session = ?{roles_clause} ORDER BY m.seq DESC"
-        );
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let role_vals = bind_values(role_binds);
-        for s in sessions {
-            let mut params = Vec::with_capacity(1 + role_vals.len());
-            params.push(Value::Integer(s.id));
-            params.extend(role_vals.iter().cloned());
-            let mut rows = stmt.query(params_from_iter(params))?;
+        candidates.sort_unstable_by_key(|(seq, _)| *seq);
+        // FTS5 expands a prefix once per statement. Use one range for a prefix,
+        // and skip large gaps between candidates when every term is exact.
+        let prefix = expr.ends_with('*');
+        for span in candidates.chunk_by(|(a, _), (b, _)| prefix || b.saturating_sub(*a) <= 1024) {
+            let mut rows = fts.query(rusqlite::params![expr, span[0].0, span[span.len() - 1].0])?;
+            let mut remaining = span;
             while let Some(row) = rows.next()? {
                 let seq: i64 = row.get(0)?;
-                let content: String = row.get(1)?;
-                let content_z: Option<Vec<u8>> = row.get(2)?;
-                let Ok(body) = Self::body_from_parts(content, content_z, None, None, None) else {
-                    continue;
-                };
-                if query_terms.matched_by(&body) {
-                    on_hit(s.group.clone(), seq, s.id);
+                while let Some((id, s)) = remaining.first() {
+                    if *id > seq {
+                        break;
+                    }
+                    if *id == seq {
+                        on_hit(s.group.clone(), seq, s.id);
+                    }
+                    remaining = &remaining[1..];
                 }
             }
         }

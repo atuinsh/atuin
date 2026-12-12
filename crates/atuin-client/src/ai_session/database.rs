@@ -2160,15 +2160,6 @@ impl QueryTerms {
         }
     }
 
-    fn from_parts<'a>(parts: impl IntoIterator<Item = (&'a str, bool)>, any: bool) -> Self {
-        let phrases = parts
-            .into_iter()
-            .map(|(term, prefix)| (fts_tokens(term).collect::<Vec<_>>(), prefix))
-            .filter(|(phrase, _)| !phrase.is_empty())
-            .collect();
-        Self { phrases, any }
-    }
-
     /// Whether the last word of a typed `line` matches as a prefix: it is still being typed (no
     /// whitespace after it), and its trailing FTS token is at least [`MIN_PREFIX_CHARS`] long
     /// (so `crates/a` and `gpt-5` don't trigger a 1-character wildcard expansion).
@@ -6247,6 +6238,50 @@ mod tests {
     #[case::trailing_space("crates/at ", false)]
     fn typed_prefix_checks_trailing_fts_token_length(#[case] line: &str, #[case] expected: bool) {
         assert_eq!(QueryTerms::prefixes_last(line), expected);
+    }
+
+    /// Prefix matches must use FTS5's unicode61 normalization in both paths.
+    /// It preserves the Greek accent, which Rust NFD would remove.
+    #[rstest]
+    #[case("χρο", 0)]
+    #[case("orchid χρο", 0)]
+    #[case("orchid χρό", 1)]
+    #[tokio::test]
+    async fn mixed_prefixes_use_the_same_tokenizer_as_body_search(
+        #[case] query: &str,
+        #[case] expected: usize,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let mut m = message_in(&sample_handle(), 0, "χρόνος");
+        m.session_title = Some("orchid".to_owned());
+        db.append(&m).await.unwrap();
+
+        let hits: Vec<SessionMatch> = db
+            .search(SearchTerms::Typed(query.into()), &SessionFilter::default(), 10)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), expected, "{query}");
+    }
+
+    /// A candidate span can contain unrelated sessions. Their matching bodies
+    /// must never complete a partial title in another session.
+    #[rstest]
+    #[tokio::test]
+    async fn mixed_prefixes_skip_interleaved_non_candidates() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let mut m = message_in(&sample_handle(), 0, "unrelated");
+        m.session_title = Some("orchid".to_owned());
+        db.append(&m).await.unwrap();
+        let other = handle(HarnessKind::ClaudeCode, "other");
+        db.append(&message_in(&other, 0, "deployment")).await.unwrap();
+        db.append(&message_in(&sample_handle(), 1, "unrelated")).await.unwrap();
+        let hits: Vec<SessionMatch> = db
+            .search(SearchTerms::Typed("orchid dep".into()), &SessionFilter::default(), 10)
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(hits.is_empty());
     }
 
     /// Mixed queries with one term in `title` and another in session metadata (`cwd`,
