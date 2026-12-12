@@ -58,7 +58,7 @@ const SNIPPET_TOKENS: usize = 32;
 
 /// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
 /// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 
 /// How much more a title match weighs than a body match in bm25.
 const TITLE_WEIGHT: f64 = 5.0;
@@ -1831,6 +1831,7 @@ impl AiSessionDatabase {
             10 => Ok(HarnessKind::Hermes),
             11 => Ok(HarnessKind::Vibe),
             12 => Ok(HarnessKind::Antigravity),
+            13 => Ok(HarnessKind::GeminiApp),
             other => Err(DbError::UnknownHarness(other)),
         }
     }
