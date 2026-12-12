@@ -278,7 +278,7 @@ pub const fn harness_tool(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Opencode => Some("opencode"),
         HarnessKind::Pi => Some("pi"),
         HarnessKind::Vibe => Some("vibe"),
-        HarnessKind::Unknown => None,
+        HarnessKind::GeminiApp | HarnessKind::Unknown => None,
     }
 }
 

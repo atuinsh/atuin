@@ -225,6 +225,39 @@ agy's store isn't documented, and Atuin writes it as agy 1.5 does. If a later
 agy can't open a conversation Atuin wrote, `agy --conversation` starts a new
 one instead, and the thread is still in Atuin.
 
+### The Gemini app
+
+The Gemini app keeps its conversations on Google's servers, both for
+gemini.google.com and for its mobile apps. The only way to get them out is
+Google Takeout. Atuin
+imports them from a Takeout archive, for the record. It doesn't capture them as
+they happen, and it can't resume them.
+
+In [Google Takeout](https://takeout.google.com), select **My Activity**, and
+under its activity records choose only **Gemini Apps**. Then extract the
+archive and import it:
+
+```shell
+atuin threads import --harness gemini-app --from ~/Downloads/Takeout
+```
+
+`--from` takes the extracted `Takeout` folder, any folder below it, or the
+`My Activity.json` file itself. Google writes the archive in your account's
+language, and Atuin can only read an archive in English.
+
+Each conversation becomes a thread. A prompt is a user message, with the files
+it attached named, and each response is an assistant message in Markdown. Other
+activity, such as feedback, is left out. The archive doesn't link a Canvas to
+its conversation, so each Canvas joins the conversation of the latest prompt
+before it, as Gemini's next message. If you prompted another conversation while
+Gemini made the Canvas, the Canvas can join that conversation instead. The archive has no titles for
+conversations, so each thread takes its first prompt as its title. The
+archive also leaves out the model, and the images and other files stay in the
+archive.
+
+Every message is keyed on its time in the archive, so importing a newer
+archive adds only the prompts since the last one.
+
 ## What's captured
 
 Capture keeps the conversation (what you and the agent said) and its tool

@@ -143,7 +143,10 @@ impl Model {
                 beside: true,
             },
             // Amp's title rows (an import's) are content-addressed, beside its messages.
-            HarnessKind::Copilot | HarnessKind::Amp | HarnessKind::Kiro => Self::Tree {
+            HarnessKind::Copilot
+            | HarnessKind::Amp
+            | HarnessKind::Kiro
+            | HarnessKind::GeminiApp => Self::Tree {
                 chained: true,
                 beside: true,
             },
