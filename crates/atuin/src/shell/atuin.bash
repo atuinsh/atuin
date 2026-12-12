@@ -754,6 +754,10 @@ atuin-bind() {
         return 2
     fi
 
+    # Skip keybinding when line editing is disabled (e.g. `bash --noediting` or a dumb terminal),
+    # unless ble.sh is loaded (which provides its own line editor).
+    [[ -o emacs || -o vi || ${BLE_VERSION-} ]] || return 0
+
     local keyseq=$1
     [[ $keymap ]] || keymap=$(bind -v | awk '$2 == "keymap" { print $3 }')
     case $keymap in
