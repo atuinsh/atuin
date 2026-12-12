@@ -32,6 +32,9 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const STATEMENT_CACHE: usize = 64;
 const MAX_POOLED_CONNS: usize = 4;
 
+const MESSAGE_RANGE_SQL: &str = "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? AND \
+                                 rowid BETWEEN ? AND ? ORDER BY rowid";
+
 /// If session-level filters match at most this many sessions, drive the search from those sessions
 /// into `messages_fts` (`rowid = seq`) instead of scanning the global FTS posting list.
 const SELECTIVE_SESSION_LIMIT: usize = 250;
@@ -1217,10 +1220,7 @@ impl AiSessionDatabase {
             "SELECT m.seq FROM msg_meta m WHERE m.session = ?{roles_clause} ORDER BY m.seq"
         );
         let mut meta = conn.prepare_cached(&sql)?;
-        let mut fts = conn.prepare_cached(
-            "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? AND rowid BETWEEN ? AND ? \
-             ORDER BY rowid",
-        )?;
+        let mut fts = conn.prepare_cached(MESSAGE_RANGE_SQL)?;
         let role_vals = bind_values(role_binds);
         let mut candidates = Vec::new();
         for s in sessions {
@@ -1231,10 +1231,14 @@ impl AiSessionDatabase {
             }
         }
         candidates.sort_unstable_by_key(|(seq, _)| *seq);
-        // FTS5 expands a prefix once per statement. Use one range for a prefix,
-        // and skip large gaps between candidates when every term is exact.
-        let prefix = expr.ends_with('*');
-        for span in candidates.chunk_by(|(a, _), (b, _)| prefix || b.saturating_sub(*a) <= 1024) {
+        // FTS5 expands a prefix once per statement, so keep nearby candidates together.
+        // Split wide gaps even for prefixes to avoid reading unrelated hits between sessions.
+        let max_gap = if expr.ends_with('*') {
+            32_768
+        } else {
+            1_024
+        };
+        for span in candidates.chunk_by(|(a, _), (b, _)| b.saturating_sub(*a) <= max_gap) {
             let mut rows = fts.query(rusqlite::params![expr, span[0].0, span[span.len() - 1].0])?;
             let mut remaining = span;
             while let Some(row) = rows.next()? {
@@ -1517,5 +1521,50 @@ impl AiSessionDatabase {
             }
         }
         Ok(by_root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use rusqlite::{Connection, StatementStatus};
+
+    use super::{AiSessionDatabase, FilteredSession, GroupKey, MESSAGE_RANGE_SQL};
+
+    #[rstest]
+    #[case("deploy*", 2)]
+    #[case("deployment", 3)]
+    fn sparse_candidates_skip_large_gaps(#[case] expr: &str, #[case] scans: i32) {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE msg_meta(seq INTEGER PRIMARY KEY, session INTEGER);
+             CREATE VIRTUAL TABLE messages_fts USING fts5(body);
+             INSERT INTO msg_meta VALUES (1, 1), (4097, 1), (1000001, 1);
+             INSERT INTO messages_fts(rowid, body) VALUES
+                 (1, 'deployment'), (2, 'deployment'), (4097, 'deployment'),
+                 (500000, 'deployment'), (1000001, 'deployment');",
+        )
+        .unwrap();
+        let session = FilteredSession {
+            id: 1,
+            group: GroupKey {
+                harness: 1,
+                session_id: "one".into(),
+            },
+        };
+        let mut hits = Vec::new();
+        AiSessionDatabase::scan_messages_fts_selective(
+            &conn,
+            &[session],
+            expr,
+            "",
+            &[],
+            |_, seq, _| hits.push(seq),
+        )
+        .unwrap();
+        assert_eq!(hits, [1, 4097, 1_000_001]);
+        // Count range scans directly so the test does not depend on timing.
+        let stmt = conn.prepare_cached(MESSAGE_RANGE_SQL).unwrap();
+        assert_eq!(stmt.get_status(StatementStatus::Run), scans);
     }
 }
