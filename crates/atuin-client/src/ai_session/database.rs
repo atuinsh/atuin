@@ -58,7 +58,7 @@ const SNIPPET_TOKENS: usize = 32;
 
 /// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
 /// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 /// How much more a title match weighs than a body match in bm25.
 const TITLE_WEIGHT: f64 = 5.0;
@@ -2240,8 +2240,9 @@ mod tests {
     use rstest::{fixture, rstest};
 
     use super::{
-        AiSessionDatabase, Appended, AtuinSessionId, COMPRESS_THRESHOLD, DbError, IdKey, PAGE_SIZE,
-        QueryTerms, SCHEMA_VERSION, TitleSource, Uuid, WAL_CHECKPOINT_BYTES, prefix_successor,
+        AiSessionDatabase, Appended, AtuinSessionId, COMPRESS_THRESHOLD, DbError, IdKey, Interned,
+        PAGE_SIZE, PreparedMessage, QueryTerms, SCHEMA_VERSION, TitleSource, Uuid,
+        WAL_CHECKPOINT_BYTES, prefix_successor,
     };
     use crate::ai_session::{
         ContentBlocks, HarnessKind, HarnessSession, Message, MessageRole, NativeSessionId,
@@ -6349,10 +6350,10 @@ mod tests {
     }
 
     /// Opening a sidecar from before binary ids stores the UUIDs among its message ids as their
-    /// bytes, keeps every other id as its text, and gives the space that frees back.
+    /// bytes, keeps every other id as its text, and uses fewer pages for them.
     #[rstest]
     #[tokio::test]
-    async fn opening_an_older_sidecar_packs_its_uuids_and_vacuums() {
+    async fn opening_an_older_sidecar_packs_its_uuids() {
         /// The newest schema that stores the message ids as their text.
         const BEFORE_BINARY_IDS: i64 = 10;
         let dir = tempfile::tempdir().unwrap();
@@ -6417,9 +6418,79 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(kinds, ["text", "text", "blob"]);
-        let pages_after: i64 =
-            db::query_scalar("PRAGMA page_count").fetch_one(db.db.pool()).await.unwrap();
+        // A later migration that rebuilds a table leaves the old one's pages free until the next
+        // vacuum, so count the pages in use.
+        let pages_after: i64 = db::query_scalar(
+            "SELECT page_count - freelist_count FROM pragma_page_count, pragma_freelist_count",
+        )
+        .fetch_one(db.db.pool())
+        .await
+        .unwrap();
         assert!(pages_after < pages_before, "{pages_before} pages, then {pages_after}");
+    }
+
+    /// Every value of every `messages` row, in `seq` order.
+    fn message_rows(conn: &rusqlite::Connection) -> Vec<Vec<rusqlite::types::Value>> {
+        let mut stmt = conn.prepare("SELECT * FROM messages ORDER BY seq").unwrap();
+        let columns = stmt.column_count();
+        stmt.query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// How many of the indexes on `messages` cover its `id`.
+    fn id_indexes(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM pragma_index_list('messages') AS l, pragma_index_info(l.name) \
+             AS i WHERE i.name = 'id'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Opening a sidecar from before message ids went unindexed keeps every row as it was, `seq`
+    /// included, so search still finds each message where it is, and leaves no index on the ids.
+    #[rstest]
+    #[tokio::test]
+    async fn opening_an_older_sidecar_keeps_its_rows_and_unindexes_the_ids() {
+        /// The newest schema that indexes the message ids.
+        const INDEXED_IDS: i64 = 12;
+        const MESSAGES: i64 = 50;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let session = sample_handle();
+        let forgotten = handle(HarnessKind::ClaudeCode, "forgotten");
+        let before = {
+            let mut conn = sidecar_at(&path, INDEXED_IDS);
+            let mut interned = Interned::default();
+            for i in 0..MESSAGES {
+                for (s, word) in [(&session, "penguin"), (&forgotten, "walrus")] {
+                    let msg = PreparedMessage::new(message_in(s, i, &format!("{word}{i}")));
+                    AiSessionDatabase::append_one(&mut conn, &mut interned, &msg.unwrap()).unwrap();
+                }
+            }
+            // Leave gaps in `seq`, as forgetting a session does, so a renumbered copy shows.
+            conn.execute_batch(
+                "DELETE FROM messages_fts WHERE rowid IN (SELECT seq FROM msg_meta WHERE session \
+                 = 2); DELETE FROM msg_meta WHERE session = 2; DELETE FROM messages WHERE session \
+                 = 2;",
+            )
+            .unwrap();
+            assert_eq!(id_indexes(&conn), 1);
+            message_rows(&conn)
+        };
+
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(message_rows(&conn), before);
+        assert_eq!(id_indexes(&conn), 0);
+        for i in [0, 17, MESSAGES - 1] {
+            let hits = search(&db, &format!("penguin{i}")).await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].message_index, u64::try_from(i).unwrap());
+        }
     }
 
     /// Migration 10 preserves `sessions`, `messages`, `calls`, and `reproject_watermark` in place
