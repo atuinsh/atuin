@@ -404,6 +404,7 @@ mod tests {
     /// Opening with restricted permissions tightens a loose database file to `0600`, and leaves one
     /// that already has that mode alone instead of running `chmod` again.
     #[cfg(unix)]
+    #[rstest]
     #[tokio::test]
     async fn restrict_permissions_only_changes_a_loose_mode() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
