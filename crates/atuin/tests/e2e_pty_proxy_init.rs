@@ -15,7 +15,7 @@
 //! sits waiting on the terminal for input instead of running them.
 //!
 //! Nor may it exec the proxy unless `atuin` ran by name and said this terminal has none: an init
-//! loaded by absolute path may find no `atuin` on `PATH`, or a shim that fails, and a failed
+//! loaded by absolute path may find no `atuin` in `PATH`, or a shim that fails, and a failed
 //! `exec` ends a Bash or Zsh still reading its rc.
 //!
 //! Nor may it exec anything in a terminal that Rex runs. Rex leaves work for the shell it starts,
@@ -286,9 +286,9 @@ enum Preamble {
     AfterInit,
 }
 
-/// What `atuin` names on the shell's `PATH`.
+/// What `atuin` names in the shell's `PATH`.
 #[derive(Clone, Copy, Debug)]
-enum OnPath {
+enum InPath {
     Atuin,
     Nothing,
     /// A version-manager shim with no version selected, which fails whatever it is asked.
@@ -299,7 +299,7 @@ enum OnPath {
 fn proxy_starts_only_when_atuin_runs_by_name(
     #[values("bash", "zsh", "fish")] name: &str,
     #[values(Preamble::Standalone, Preamble::Twice, Preamble::AfterInit)] preamble: Preamble,
-    #[values(OnPath::Atuin, OnPath::Nothing, OnPath::FailingShim)] on_path: OnPath,
+    #[values(InPath::Atuin, InPath::Nothing, InPath::FailingShim)] in_path: InPath,
 ) {
     const SYSTEM_PATH: &str = "/usr/bin:/bin";
 
@@ -335,10 +335,10 @@ fn proxy_starts_only_when_atuin_runs_by_name(
     std::fs::create_dir_all(rc.parent().unwrap()).unwrap();
     std::fs::write(rc, format!("{load}{prompt}")).unwrap();
 
-    let path = match on_path {
-        OnPath::Atuin => env.path_var(),
-        OnPath::Nothing => SYSTEM_PATH.to_string(),
-        OnPath::FailingShim => {
+    let path = match in_path {
+        InPath::Atuin => env.path_var(),
+        InPath::Nothing => SYSTEM_PATH.to_string(),
+        InPath::FailingShim => {
             let shims = env.home().join("shims");
             std::fs::create_dir_all(&shims).unwrap();
             let shim = shims.join("atuin");
@@ -348,9 +348,9 @@ fn proxy_starts_only_when_atuin_runs_by_name(
             format!("{}:{SYSTEM_PATH}", shims.display())
         }
     };
-    let expected = match on_path {
-        OnPath::Atuin => "proxy=1",
-        OnPath::Nothing | OnPath::FailingShim => "proxy=0",
+    let expected = match in_path {
+        InPath::Atuin => "proxy=1",
+        InPath::Nothing | InPath::FailingShim => "proxy=0",
     };
 
     let vars = BTreeMap::from([("PATH".to_string(), path)]);

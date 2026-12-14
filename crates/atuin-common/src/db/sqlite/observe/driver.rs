@@ -388,7 +388,7 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .status()
             .await
-            .expect("observe tests require the `sqlite3` CLI on PATH");
+            .expect("observe tests require the `sqlite3` CLI in PATH");
         assert!(status.success(), "sqlite3 failed: {status}");
     }
 

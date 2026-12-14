@@ -51,7 +51,7 @@ pub enum InstallMcpError {
         crate::fs::ReplaceError,
     ),
 
-    #[error("`{0}` is not on your PATH; install it first")]
+    #[error("`{0}` is not in your PATH; install it first")]
     NotFound(&'static str),
 
     #[error("`{0}` failed")]
@@ -124,7 +124,7 @@ pub trait InstallMcp: Harness {
     }
 
     /// The program that [`Self::install_mcp`] runs to register the server. That program has to be
-    /// on `PATH`. By default, it is the harness's own [`Harness::program`]. It is `None` for a
+    /// in `PATH`. By default, it is the harness's own [`Harness::program`]. It is `None` for a
     /// harness whose config atuin writes itself.
     fn mcp_program(&self) -> Option<&'static str> {
         Some(self.program())
@@ -298,7 +298,7 @@ impl InstallMcp for Hermes {
     }
 
     /// Through `hermes config unset` (see [`hermes::mcp::uninstall`]), as atuin can't write
-    /// `config.yaml` itself without losing its comments. A Hermes that can't, as one not on
+    /// `config.yaml` itself without losing its comments. A Hermes that can't, as one not in
     /// `PATH`, or one from before `config unset`, leaves it to the user.
     async fn uninstall_mcp(&self) -> Result<bool, InstallMcpError> {
         if !self.has_mcp().await? {

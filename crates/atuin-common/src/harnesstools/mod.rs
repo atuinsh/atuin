@@ -83,7 +83,7 @@ pub trait Harness: std::fmt::Debug {
     /// Build".
     fn display_name(&self) -> &'static str;
 
-    /// The command that runs the harness. It is looked up on `PATH`.
+    /// The command that runs the harness. It is looked up in `PATH`.
     fn program(&self) -> &'static str;
 
     /// The environment variables that move where the harness keeps its sessions and config, as
@@ -231,7 +231,7 @@ const TS_ATUIN_LINE: &str = r#"const ATUIN = "atuin";"#;
 /// # Panics
 ///
 /// If `plugin` lacks `line`, or `line` lacks `"atuin"`: the plugin would run whatever `atuin` the
-/// harness finds on its `PATH`.
+/// harness finds in its `PATH`.
 fn plugin_with_executable(
     plugin: &str,
     line: &str,

@@ -50,7 +50,7 @@ pub async fn install(
 /// [`install`], enabling the plugin with `hermes`.
 ///
 /// The plugin is enabled even when it was already written, so a rerun after a failed enable
-/// (Hermes not on `PATH` yet) finishes the job. A failed enable is not an error: the plugin is
+/// (Hermes not in `PATH` yet) finishes the job. A failed enable is not an error: the plugin is
 /// in place, so the user is told the command to run.
 async fn install_with(
     home: &Path,

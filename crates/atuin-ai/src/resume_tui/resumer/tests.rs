@@ -478,7 +478,7 @@ async fn a_harness_not_installed_here_says_so(dirs: Dirs) {
     let remote = row(HarnessKind::ClaudeCode, "abc-123", &dirs.elsewhere, true);
     let err = resumer(&dirs, &machine).plan(&remote).await.unwrap_err();
     assert_eq!(err, NotResumable::NotInstalled("claude".to_owned()));
-    assert_eq!(err.to_string(), "`claude` isn't installed here (not found on PATH)");
+    assert_eq!(err.to_string(), "`claude` isn't installed here (not found in PATH)");
 }
 
 #[rstest]
