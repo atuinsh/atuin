@@ -15,24 +15,14 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, Row, TransactionBehavior};
 use tracing::{info, warn};
 
+use super::index::IndexedText;
 use super::query::{FromRow, query, query_as, query_scalar};
 use super::watermark::BUMP_GENERATION;
 use super::{
-    AiSessionDatabase, Appended, CallRow, Claimant, DbError, Generation, IdKey, SessionKey, Tokens,
-    WAL_CHECKPOINT_BYTES,
+    AiSessionDatabase, Appended, CallRow, Claimant, DbError, Generation, IdKey, SearchIndex,
+    SessionKey, Tokens, WAL_CHECKPOINT_BYTES,
 };
 use crate::ai_session::{AtuinSessionId, ContentBlocks, Message, ReprojectProgress, SourceId};
-
-/// Content block kinds that [`AiSessionDatabase::searchable_body`] indexes: messages carrying only
-/// other bits (e.g. `TOOL_RESULT`, `REASONING_SUMMARY`) have empty searchable bodies and can be
-/// skipped without reading or decompressing their `content_z` overflow blobs during backfill.
-const SEARCHABLE_BLOCKS: i64 = ContentBlocks::TEXT
-    | ContentBlocks::REASONING
-    | ContentBlocks::TOOL_USE
-    | ContentBlocks::PATCH
-    | ContentBlocks::SUMMARY
-    | ContentBlocks::ERROR
-    | ContentBlocks::OTHER;
 
 /// Long enough to wait out the other connection's write, as sqlx's default is.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -208,7 +198,9 @@ pub struct PreparedMessage {
 }
 
 impl PreparedMessage {
-    pub fn new(msg: Message) -> Result<Self, DbError> {
+    /// `msg` made ready to append to a sidecar whose index is `index`
+    /// ([`AiSessionDatabase::search_index`]).
+    pub fn new(msg: Message, index: SearchIndex) -> Result<Self, DbError> {
         let (content, content_z) =
             AiSessionDatabase::split_content(serde_json::to_string(&msg.content)?)?;
         Ok(Self {
@@ -218,7 +210,7 @@ impl PreparedMessage {
             blocks: ContentBlocks::of(&msg.content),
             stop_reason: msg.stop_reason.as_ref().map(serde_json::to_string).transpose()?,
             title_change: msg.title_change.as_ref().map(serde_json::to_string).transpose()?,
-            body: AiSessionDatabase::searchable_body(&msg),
+            body: index.body(&msg.role, &msg.content),
             preview: AiSessionDatabase::preview_text(&msg),
             last_reply: AiSessionDatabase::reply_text(&msg),
             msg,
@@ -235,9 +227,36 @@ pub struct NewRow {
 }
 
 impl AiSessionDatabase {
-    /// If migration 10 left `search_index_ready = 0` on an upgraded schema-9 sidecar, populate
-    /// `sessions_fts`, `msg_meta`, and `messages_fts` in place directly from the preserved
-    /// `sessions`, `messages`, and `interned` tables in one atomic WAL transaction.
+    /// What message search indexes in this sidecar.
+    pub async fn search_index(&self) -> Result<SearchIndex, DbError> {
+        let bits = atuin_common::db::query_scalar(
+            "SELECT search_index FROM projection_state WHERE id = 0",
+        )
+        .fetch_one(self.db.pool())
+        .await?;
+        Ok(SearchIndex::from_bits(bits))
+    }
+
+    /// Index what `index` says from now on. When the sidecar's index holds anything else, this
+    /// marks it for [`Self::backfill_search_indexes`] to rebuild, which the next reprojection
+    /// does, and returns true. Messages prepared for the old index must not be appended after it.
+    pub async fn set_search_index(&self, index: SearchIndex) -> Result<bool, DbError> {
+        self.write(move |conn| {
+            let done = query(
+                "UPDATE projection_state SET search_index = ?1, search_index_ready = 0 WHERE id = \
+                 0 AND search_index != ?1",
+            )
+            .bind(index.bits())
+            .execute(conn)?;
+            Ok(done.rows_affected() != 0)
+        })
+        .await
+    }
+
+    /// When migration 10 (on an upgraded schema-9 sidecar) or [`Self::set_search_index`] left
+    /// `search_index_ready = 0`, populate `sessions_fts`, `msg_meta`, and `messages_fts` in place
+    /// directly from the preserved `sessions`, `messages`, and `interned` tables in one atomic WAL
+    /// transaction, with what [`Self::search_index`] says to index.
     ///
     /// Returns the number of indexed message bodies written (`0` when already ready).
     pub async fn backfill_search_indexes(
@@ -283,6 +302,7 @@ impl AiSessionDatabase {
             return Ok(0);
         }
 
+        let text = IndexedText::of(&tx)?;
         let total_messages: i64 = query_scalar("SELECT count(*) FROM messages").fetch_one(&tx)?;
         progress.start(u64::try_from(total_messages).unwrap_or(0));
         info!(total_messages, "backfilling ai-session search indexes in place");
@@ -345,7 +365,7 @@ impl AiSessionDatabase {
             let mut insert_fts =
                 tx.prepare("INSERT INTO messages_fts (rowid, body) VALUES (?1, ?2)")?;
 
-            let mut rows = read_stmt.query([SEARCHABLE_BLOCKS])?;
+            let mut rows = read_stmt.query([text.index.blocks()])?;
             while let Some(row) = rows.next()? {
                 let seq: i64 = row.get(0)?;
                 let session: i64 = row.get(1)?;
@@ -371,7 +391,7 @@ impl AiSessionDatabase {
                 }
 
                 if !content.is_empty() || content_z.is_some() {
-                    match Self::body_from_parts(content, content_z, None, None, None) {
+                    match text.body(role, content, content_z) {
                         Ok(body) if !body.trim().is_empty() => {
                             insert_meta.execute(rusqlite::params![seq, session, role, blocks])?;
                             insert_fts.execute(rusqlite::params![seq, &body])?;

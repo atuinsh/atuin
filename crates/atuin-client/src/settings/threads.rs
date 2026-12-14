@@ -52,6 +52,29 @@ impl AiSessionFilterMode {
     }
 }
 
+/// What of a thread [`Threads::search_index`] lets search find it by.
+///
+/// Do not rename a variant: its name is the setting's value.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum IndexedContent {
+    /// What was sent to the agent: the text of user messages.
+    Prompts,
+    /// What the agent and its harness wrote: the text of every other message, with summaries and
+    /// errors.
+    Replies,
+    /// The model's reasoning, where the agent keeps it.
+    Reasoning,
+    /// The names of the files tool calls read, wrote or changed.
+    Files,
+    /// The commands tool calls ran in a shell.
+    Commands,
+    /// Every tool call's name and input, which holds its files and commands too.
+    ToolCalls,
+    /// What tool calls returned.
+    ToolOutput,
+}
+
 /// Per-harness resume command templates. Unset harnesses use the built-in command.
 ///
 /// A template replaces the harness's program and arguments; the harness still decides whether a
@@ -136,6 +159,11 @@ pub struct Threads {
     /// tool's name.
     pub capture_tools: bool,
 
+    /// What message search indexes, and so finds a thread by. Unset: prompts, replies and
+    /// reasoning. A thread is found by its title, directory, branch and model whatever this says.
+    /// The daemon rebuilds the index when it starts with a value the index wasn't built with.
+    pub search_index: Vec<IndexedContent>,
+
     /// The filter the picker opens in. Unset: `global`. A mode that can't apply here opens in
     /// `workspace` inside a git repository (`branch` on a detached `HEAD`), else in `global`; and
     /// `workspace` opens in `global` when the workspace has no threads at all.
@@ -164,6 +192,11 @@ impl Default for Threads {
         Self {
             enabled: false,
             capture_tools: true,
+            search_index: vec![
+                IndexedContent::Prompts,
+                IndexedContent::Replies,
+                IndexedContent::Reasoning,
+            ],
             filter_mode: None,
             inline_height: None,
             resume_chooser: true,
@@ -191,6 +224,7 @@ mod tests {
             r#"
             enabled = true
             capture_tools = false
+            search_index = ["prompts", "files", "tool-output"]
             filter_mode = "global"
             inline_height = 20
             resume_chooser = false
@@ -204,6 +238,11 @@ mod tests {
         .unwrap();
         assert!(parsed.enabled);
         assert!(!parsed.capture_tools);
+        assert_eq!(parsed.search_index, [
+            IndexedContent::Prompts,
+            IndexedContent::Files,
+            IndexedContent::ToolOutput
+        ]);
         assert_eq!(parsed.filter_mode, Some(AiSessionFilterMode::Global));
         assert_eq!(parsed.inline_height, Some(20));
         assert!(!parsed.resume_chooser);

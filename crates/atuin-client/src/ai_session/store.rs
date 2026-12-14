@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 use typed_builder::TypedBuilder;
 
 use crate::ai_session::database::{
-    AiSessionDatabase, DbError, Generation, NewRow, PreparedMessage, Watermark,
+    AiSessionDatabase, DbError, Generation, NewRow, PreparedMessage, SearchIndex, Watermark,
 };
 use crate::ai_session::{HarnessKind, Message};
 use crate::record::decode::{decode_parallel, map_parallel};
@@ -472,10 +472,17 @@ impl AiSessionStore {
         }))
     }
 
-    /// [`Self::decode`] `record`, and prepare it for the sidecar, which the caller appends it to.
-    fn project(key: &Key, record: &Record<EncryptedData>) -> Result<Projected, DbError> {
+    /// [`Self::decode`] `record`, and prepare it for the sidecar, whose index is `index`, which
+    /// the caller appends it to.
+    fn project(
+        key: &Key,
+        record: &Record<EncryptedData>,
+        index: SearchIndex,
+    ) -> Result<Projected, DbError> {
         Ok(match Self::decode(key, record) {
-            Decoded::Message(msg) => Projected::Append(Box::new(PreparedMessage::new(*msg)?)),
+            Decoded::Message(msg) => {
+                Projected::Append(Box::new(PreparedMessage::new(*msg, index)?))
+            }
             Decoded::Held => Projected::Held,
             Decoded::Skipped => Projected::Skipped,
         })
@@ -748,6 +755,7 @@ impl AiSessionStore {
 
         // Read before replaying anything: an invalidation after this stops the watermark moving.
         let generation = db.projection_generation().await?;
+        let index = db.search_index().await?;
         let mut next = start;
         // A held record keeps the watermark below it (see `decode`), and so does a
         // hole in the series: a record missing there (not downloaded yet, as sync can fetch a
@@ -759,7 +767,7 @@ impl AiSessionStore {
         // read: as every page after the one replaying is, between pages.
         let mut page = {
             let _local = self.lock_if_local(db, series.host_id).await;
-            self.read_page(series, next).await?
+            self.read_page(series, next, index).await?
         };
         while let Some(&(tail, _, _)) = page.last() {
             let page_len = page.len() as u64;
@@ -788,7 +796,7 @@ impl AiSessionStore {
             // the next one is read and decoded.
             let local = self.lock_if_local(db, series.host_id).await;
             let (new, following) =
-                tokio::join!(db.append_all(msgs, generation), self.read_page(series, next));
+                tokio::join!(db.append_all(msgs, generation), self.read_page(series, next, index));
             drop(local);
             let Some(new) = new? else {
                 warn!(host = %series.host_id, "ai-session sidecar invalidated under reproject");
@@ -823,11 +831,12 @@ impl AiSessionStore {
         &self,
         series: &RecordSeriesKey,
         from: RecordIdx,
+        index: SearchIndex,
     ) -> Result<Vec<(RecordIdx, RecordId, Result<Projected, DbError>)>, BuildError> {
         let records = self.store.next(series, from, REPROJECT_PAGE).await?;
         let key = self.key.clone();
         Ok(decode_parallel(records, move |record| {
-            (record.idx, record.id, Self::project(&key, &record))
+            (record.idx, record.id, Self::project(&key, &record, index))
         })
         .await)
     }

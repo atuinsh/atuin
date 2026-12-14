@@ -21,6 +21,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, Row, params_from_iter};
 use tracing::warn;
 
+use super::index::IndexedText;
 use super::{
     AiSessionDatabase, Bind, DAY_MILLIS, DbError, QueryTerms, RECENCY_DAYS, SNIPPET_TOKENS,
     SessionRow, TITLE_WEIGHT,
@@ -374,6 +375,7 @@ impl AiSessionDatabase {
         // Hold one read-only WAL snapshot across ranking and hydration so a concurrent daemon
         // reset/replay cannot mix `messages.seq` rows from different generations.
         let tx = conn.unchecked_transaction()?;
+        let text = IndexedText::of(&tx)?;
         let (session_clause, session_binds) = Self::filter_clause(filter);
         let (roles_clause, role_binds) = Self::roles_clause(&filter.roles)?;
 
@@ -428,6 +430,7 @@ impl AiSessionDatabase {
                 let is_typed = matches!(terms, SearchTerms::Typed(_));
                 Self::rank_all(
                     &tx,
+                    text,
                     &expr,
                     &term_parts,
                     is_typed,
@@ -457,7 +460,16 @@ impl AiSessionDatabase {
             ranked.truncate(limit as usize);
         }
 
-        Self::hydrate_matches(&tx, &ranked, terms, filter, &roles_clause, &role_binds, detail_limit)
+        Self::hydrate_matches(
+            &tx,
+            text,
+            &ranked,
+            terms,
+            filter,
+            &roles_clause,
+            &role_binds,
+            detail_limit,
+        )
     }
 
     /// If `filter` has session-level constraints and matches at most `SELECTIVE_SESSION_LIMIT`
@@ -530,6 +542,7 @@ impl AiSessionDatabase {
     #[allow(clippy::too_many_arguments)]
     fn rank_all(
         conn: &Connection,
+        text: IndexedText,
         expr: &str,
         term_parts: &[(String, String, bool)],
         is_typed: bool,
@@ -765,6 +778,7 @@ impl AiSessionDatabase {
                         .collect();
                     Self::scan_messages_body_selective(
                         conn,
+                        text,
                         &filtered,
                         &rem_terms,
                         roles_clause,
@@ -1281,6 +1295,7 @@ impl AiSessionDatabase {
     /// `query_terms` in Rust, avoiding FTS5's per-row prefix expansion and global scan starvation.
     fn scan_messages_body_selective(
         conn: &Connection,
+        text: IndexedText,
         sessions: &[FilteredSession],
         query_terms: &QueryTerms,
         roles_clause: &str,
@@ -1288,8 +1303,8 @@ impl AiSessionDatabase {
         mut on_hit: impl FnMut(GroupKey, i64, i64),
     ) -> Result<(), DbError> {
         let sql = format!(
-            "SELECT m.seq, msg.content, msg.content_z FROM msg_meta m JOIN messages msg ON \
-             msg.seq = m.seq WHERE m.session = ?{roles_clause} ORDER BY m.seq DESC"
+            "SELECT m.seq, m.role, msg.content, msg.content_z FROM msg_meta m JOIN messages msg \
+             ON msg.seq = m.seq WHERE m.session = ?{roles_clause} ORDER BY m.seq DESC"
         );
         let mut stmt = conn.prepare_cached(&sql)?;
         let role_vals = bind_values(role_binds);
@@ -1300,9 +1315,10 @@ impl AiSessionDatabase {
             let mut rows = stmt.query(params_from_iter(params))?;
             while let Some(row) = rows.next()? {
                 let seq: i64 = row.get(0)?;
-                let content: String = row.get(1)?;
-                let content_z: Option<Vec<u8>> = row.get(2)?;
-                let Ok(body) = Self::body_from_parts(content, content_z, None, None, None) else {
+                let role: i64 = row.get(1)?;
+                let content: String = row.get(2)?;
+                let content_z: Option<Vec<u8>> = row.get(3)?;
+                let Ok(body) = text.body(role, content, content_z) else {
                     continue;
                 };
                 if query_terms.matched_by(&body) {
@@ -1352,8 +1368,10 @@ impl AiSessionDatabase {
 
     /// Hydrate the final winning `ranked` groups into full [`SessionMatch`] structs with
     /// highlighted titles, match snippets, and exact `message_index`.
+    #[allow(clippy::too_many_arguments)]
     fn hydrate_matches(
         conn: &Connection,
+        text: IndexedText,
         ranked: &[RankedGroup],
         terms: &SearchTerms,
         filter: &SessionFilter,
@@ -1379,15 +1397,16 @@ impl AiSessionDatabase {
                               m.session AND p.timestamp < m.timestamp) + (SELECT count(*) FROM \
                               messages p WHERE p.session = m.session AND p.timestamp = \
                               m.timestamp AND p.id < m.id) AS match_index, ms.harness, \
-                              ms.session_id, ms.title FROM messages m JOIN sessions ms ON ms.id = \
-                              m.session WHERE m.seq = ?";
+                              ms.session_id, ms.title, m.role FROM messages m JOIN sessions ms ON \
+                              ms.id = m.session WHERE m.seq = ?";
 
         let fallback_msg_sql = format!(
             "SELECT m.content, m.content_z, (SELECT count(*) FROM messages p WHERE p.session = \
              m.session AND p.timestamp < m.timestamp) + (SELECT count(*) FROM messages p WHERE \
              p.session = m.session AND p.timestamp = m.timestamp AND p.id < m.id) AS match_index, \
-             ms.harness, ms.session_id, ms.title FROM messages m JOIN sessions ms ON ms.id = \
-             m.session WHERE m.session = ?{roles_clause} ORDER BY m.timestamp, m.id LIMIT 1"
+             ms.harness, ms.session_id, ms.title, m.role FROM messages m JOIN sessions ms ON \
+             ms.id = m.session WHERE m.session = ?{roles_clause} ORDER BY m.timestamp, m.id LIMIT \
+             1"
         );
         let session_handle_sql = "SELECT harness, session_id, title FROM sessions WHERE id = ?";
 
@@ -1396,6 +1415,18 @@ impl AiSessionDatabase {
         let mut msg_stmt = conn.prepare_cached(msg_by_seq_sql)?;
         let mut fallback_stmt = conn.prepare_cached(&fallback_msg_sql)?;
         let mut handle_stmt = conn.prepare_cached(session_handle_sql)?;
+        // The text the index holds of a matched message, read from a row of either statement.
+        let matched_body = |row: &Row<'_>| -> rusqlite::Result<String> {
+            let content: String = row.get(0)?;
+            let content_z: Option<Vec<u8>> = row.get(1)?;
+            if content.is_empty() && content_z.is_none() {
+                return Ok(String::new());
+            }
+            Ok(text.body(row.get(6)?, content, content_z).unwrap_or_else(|err| {
+                warn!(?err, "failed to decode matched ai-session message; empty preview");
+                String::new()
+            }))
+        };
 
         let mut out = Vec::with_capacity(ranked.len());
         for (rank_idx, entry) in ranked.iter().enumerate() {
@@ -1425,91 +1456,70 @@ impl AiSessionDatabase {
                 continue;
             }
 
-            let (
-                match_content,
-                match_content_z,
-                match_index,
-                match_harness,
-                match_session_id,
-                match_title,
-            ) = if let Some(seq) = entry.best_msg_seq {
-                let mut mrows = msg_stmt.query([seq])?;
-                if let Some(mrow) = mrows.next()? {
-                    (
-                        mrow.get::<_, String>(0)?,
-                        mrow.get::<_, Option<Vec<u8>>>(1)?,
-                        mrow.get::<_, i64>(2)?,
-                        mrow.get::<_, i64>(3)?,
-                        mrow.get::<_, String>(4)?,
-                        mrow.get::<_, Option<String>>(5)?,
-                    )
-                } else {
-                    (
-                        String::new(),
-                        None,
-                        0,
-                        entry.key.harness,
-                        entry.key.session_id.clone(),
-                        session.title.clone(),
-                    )
-                }
-            } else if let Some(sid) = entry.matched_session_id {
-                let mut params = Vec::with_capacity(1 + role_vals.len());
-                params.push(Value::Integer(sid));
-                params.extend(role_vals.iter().cloned());
-                let mut frows = fallback_stmt.query(params_from_iter(params))?;
-                if let Some(frow) = frows.next()? {
-                    (
-                        frow.get::<_, String>(0)?,
-                        frow.get::<_, Option<Vec<u8>>>(1)?,
-                        frow.get::<_, i64>(2)?,
-                        frow.get::<_, i64>(3)?,
-                        frow.get::<_, String>(4)?,
-                        frow.get::<_, Option<String>>(5)?,
-                    )
-                } else {
-                    let mut hrows = handle_stmt.query([sid])?;
-                    if let Some(hrow) = hrows.next()? {
+            let (body, match_index, match_harness, match_session_id, match_title) =
+                if let Some(seq) = entry.best_msg_seq {
+                    let mut mrows = msg_stmt.query([seq])?;
+                    if let Some(mrow) = mrows.next()? {
                         (
-                            String::new(),
-                            None,
-                            0,
-                            hrow.get::<_, i64>(0)?,
-                            hrow.get::<_, String>(1)?,
-                            hrow.get::<_, Option<String>>(2)?,
+                            matched_body(mrow)?,
+                            mrow.get::<_, i64>(2)?,
+                            mrow.get::<_, i64>(3)?,
+                            mrow.get::<_, String>(4)?,
+                            mrow.get::<_, Option<String>>(5)?,
                         )
                     } else {
                         (
                             String::new(),
-                            None,
                             0,
                             entry.key.harness,
                             entry.key.session_id.clone(),
                             session.title.clone(),
                         )
                     }
-                }
-            } else {
-                (
-                    String::new(),
-                    None,
-                    0,
-                    entry.key.harness,
-                    entry.key.session_id.clone(),
-                    session.title.clone(),
-                )
-            };
+                } else if let Some(sid) = entry.matched_session_id {
+                    let mut params = Vec::with_capacity(1 + role_vals.len());
+                    params.push(Value::Integer(sid));
+                    params.extend(role_vals.iter().cloned());
+                    let mut frows = fallback_stmt.query(params_from_iter(params))?;
+                    if let Some(frow) = frows.next()? {
+                        (
+                            matched_body(frow)?,
+                            frow.get::<_, i64>(2)?,
+                            frow.get::<_, i64>(3)?,
+                            frow.get::<_, String>(4)?,
+                            frow.get::<_, Option<String>>(5)?,
+                        )
+                    } else {
+                        let mut hrows = handle_stmt.query([sid])?;
+                        if let Some(hrow) = hrows.next()? {
+                            (
+                                String::new(),
+                                0,
+                                hrow.get::<_, i64>(0)?,
+                                hrow.get::<_, String>(1)?,
+                                hrow.get::<_, Option<String>>(2)?,
+                            )
+                        } else {
+                            (
+                                String::new(),
+                                0,
+                                entry.key.harness,
+                                entry.key.session_id.clone(),
+                                session.title.clone(),
+                            )
+                        }
+                    }
+                } else {
+                    (
+                        String::new(),
+                        0,
+                        entry.key.harness,
+                        entry.key.session_id.clone(),
+                        session.title.clone(),
+                    )
+                };
 
             let title_text = session.title.clone().unwrap_or_default();
-            let body = if match_content.is_empty() && match_content_z.is_none() {
-                String::new()
-            } else {
-                Self::body_from_parts(match_content, match_content_z, None, None, None)
-                    .unwrap_or_else(|err| {
-                        warn!(?err, "failed to decode matched ai-session message; empty preview");
-                        String::new()
-                    })
-            };
             let preview = Self::preview_snippet(&body, &query_terms, SNIPPET_TOKENS);
 
             let matched_handle = HarnessSession {

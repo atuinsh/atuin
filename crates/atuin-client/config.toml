@@ -355,6 +355,15 @@ enter_accept = true
 ## files read and written), with secrets redacted. Off keeps only each tool's name.
 # capture_tools = true
 
+## What search finds a thread by, besides its title, directory, branch and model: any of
+## "prompts" (what was sent to the agent), "replies" (what the agent wrote back),
+## "reasoning", "files" (the names of files tool calls read or changed), "commands" (what
+## tool calls ran in a shell), "tool-calls" (every call's input, files and commands too)
+## and "tool-output" (what calls returned). Tool calls and their output are most of a
+## thread, so indexing them makes the index several times larger. The daemon rebuilds
+## the index when this changes.
+# search_index = ["prompts", "replies", "reasoning"]
+
 ## The rest are settings for `atuin threads resume`, the picker over captured threads.
 ## It follows the history search's style, invert, show_preview, max_preview_height,
 ## enter_accept, keymap_mode and theme settings.

@@ -240,8 +240,7 @@ one; for Grok Build, Atuin works it out from the file as the turn found it), so
 a resumed session shows its edits as the agent showed them, and `atuin threads
 show` prints them. A session continued in another agent keeps its diffs too,
 except in Hermes Agent and Kiro, which have nowhere to keep them. A diff names its file and the lines changed, with a few lines
-around them, not the whole file. Search covers the names of the files a session
-changed.
+around them, not the whole file.
 
 Secrets Atuin recognises are replaced with `****`, in the conversation and the
 tool calls alike: the [same patterns](../configuration/config.md#secrets_filter)
@@ -249,7 +248,6 @@ as for captured command output, and your own
 [`redact_patterns`](../configuration/config.md#redact_patterns). Images are left
 out, and the input or output of a single call is clipped to 64 KiB, keeping its
 start and its end. An edit's diff past 64 KiB keeps only the files it changed.
-Search covers a call's input, but not its output.
 
 The rules that keep things out of your history and your captured output apply
 to your agents' tool calls too:
@@ -307,6 +305,36 @@ atuin threads search "flaky test"
 - An empty query (`atuin threads search ""`) lists the newest threads
   first, rather than returning nothing.
 - `--harness` limits the search to one agent.
+
+### What search finds
+
+Search finds a thread by its title, directory, branch and model, and by what
+`search_index` under `[threads]` lists of its messages:
+
+- `prompts`: what was sent to the agent.
+- `replies`: what the agent wrote back, with the summaries it wrote and the
+  errors it hit.
+- `reasoning`: the model's reasoning, where the agent keeps it.
+- `files`: the names of the files that tool calls read, wrote or changed.
+- `commands`: the commands that tool calls ran in a shell.
+- `tool-calls`: each tool call's name and input, which hold its files and
+  commands too.
+- `tool-output`: what tool calls returned.
+
+By default, search indexes prompts, replies and reasoning. Tool calls and their
+output are most of a thread, so each kind of them you add makes the index
+larger. On one user's threads, `files` made it 15% larger, `tool-calls` made it
+nearly three times as large, and `tool-output` made it nearly seven times as
+large.
+
+```toml
+[threads]
+search_index = ["prompts", "replies", "reasoning", "files"]
+```
+
+When the daemon starts with a `search_index` that the index wasn't built with,
+it rebuilds the index before it captures anything new. Until the rebuild
+finishes, search finds what the old index held.
 
 ## Resuming
 
