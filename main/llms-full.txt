@@ -388,7 +388,7 @@ claude = "claude --resume {id} --model opus"
 pi = "pi --session {path}"
 ```
 
-Each value is substituted within its word, unquoted, so don't quote them, and don't pass them through another shell (`sh -c "..."`), which would split and expand them. The program is looked up on `PATH` only: shell aliases, functions and `~/` aren't expanded, so give a full path for a program that isn't on `PATH`.
+Each value is substituted within its word, unquoted, so don't quote them, and don't pass them through another shell (`sh -c "..."`), which would split and expand them. The program is looked up in `PATH` only: shell aliases, functions and `~/` aren't expanded, so give a full path for a program that isn't in `PATH`.
 
 Before `[threads]`, these settings were `capture_sessions` and `capture_tools` under `[ai]`, and the picker's under `[ai.sessions]`. Those still work for any setting `[threads]` doesn't set, as do the old `atuin ai session` and `atuin ai resume` commands.
 
@@ -418,7 +418,7 @@ Connect your agents with one command:
 atuin setup --only --mcp
 ```
 
-This registers the MCP server with every coding agent that setup finds on this machine, such as Amp, Antigravity (`agy`), Claude Code, Codex, GitHub Copilot CLI (`copilot`), Grok Build (`grok`), Hermes Agent (`hermes`), Kiro CLI, Mistral Vibe (`vibe`), opencode, pi and oh-my-pi (`omp`). An agent counts when its program is on your `PATH` or it has sessions here. To connect only some, name them with `--agents`, as `atuin setup --only --mcp --agents claude-code`.
+This registers the MCP server with every coding agent that setup finds on this machine, such as Amp, Antigravity (`agy`), Claude Code, Codex, GitHub Copilot CLI (`copilot`), Grok Build (`grok`), Hermes Agent (`hermes`), Kiro CLI, Mistral Vibe (`vibe`), opencode, pi and oh-my-pi (`omp`). An agent counts when its program is in your `PATH` or it has sessions here. To connect only some, name them with `--agents`, as `atuin setup --only --mcp --agents claude-code`.
 
 Then restart the agents you connected. They can now search your shell history.
 
@@ -430,9 +430,9 @@ atuin setup --only --output-capture --threads --daemon
 
 To check it worked, ask the agent *"What's the last command I ran that failed?"*
 
-Setup registers the server for your user, so it works in every project, and it uses the full path to `atuin`, so the agent doesn't need it on its `PATH`. Running it again is safe, and updates the path if `atuin` has moved.
+Setup registers the server for your user, so it works in every project, and it uses the full path to `atuin`, so the agent doesn't need it in its `PATH`. Running it again is safe, and updates the path if `atuin` has moved.
 
-To disconnect your agents, run `atuin setup --only --no-mcp`, or clear them under Connected agents on the setup screen. Setup takes the server out of Hermes with `hermes config unset mcp_servers.atuin`. If `hermes` isn't on your `PATH`, or is too old to have `config unset`, setup tells you to remove `mcp_servers.atuin` from Hermes's `config.yaml` yourself.
+To disconnect your agents, run `atuin setup --only --no-mcp`, or clear them under Connected agents on the setup screen. Setup takes the server out of Hermes with `hermes config unset mcp_servers.atuin`. If `hermes` isn't in your `PATH`, or is too old to have `config unset`, setup tells you to remove `mcp_servers.atuin` from Hermes's `config.yaml` yourself.
 
 ### Hermes Agent
 
@@ -631,7 +631,7 @@ Install hooks for your agents:
 atuin setup --only --agent-history
 ```
 
-This installs hooks for every coding agent that setup finds on this machine. An agent counts when its program is on your `PATH` or it has sessions here. To pick the agents, name them with `--agents`, as `atuin setup --only --agent-history --agents codex,claude-code`; the setup screen lists them under Connected agents, each of which gets its hooks and Atuin's [MCP server](https://docs.atuin.sh/latest/ai/mcp/index.md). Amp, Kiro, opencode, pi and omp load hooks only as they start, so setup tells you to restart them. `atuin setup` without `--only` offers the same, among its other choices.
+This installs hooks for every coding agent that setup finds on this machine. An agent counts when its program is in your `PATH` or it has sessions here. To pick the agents, name them with `--agents`, as `atuin setup --only --agent-history --agents codex,claude-code`; the setup screen lists them under Connected agents, each of which gets its hooks and Atuin's [MCP server](https://docs.atuin.sh/latest/ai/mcp/index.md). Amp, Kiro, opencode, pi and omp load hooks only as they start, so setup tells you to restart them. `atuin setup` without `--only` offers the same, among its other choices.
 
 That's it. Commands your agents run will now appear in your Atuin history, tagged with the agent's name.
 
@@ -737,7 +737,7 @@ Grok Build also runs hooks from `~/.claude/settings.json` when Claude compatibil
 
 ### Hermes Agent
 
-The install writes Atuin's plugin to `plugins/atuin/` in the Hermes home that `hermes` uses (by default `~/.hermes/plugins/atuin/`) and runs `hermes plugins enable atuin`, which turns the plugin on in `config.yaml` and loads it into a running Hermes gateway, so nothing needs a restart. If `hermes` isn't on your `PATH`, or the command fails, the install says so and prints the command to run yourself.
+The install writes Atuin's plugin to `plugins/atuin/` in the Hermes home that `hermes` uses (by default `~/.hermes/plugins/atuin/`) and runs `hermes plugins enable atuin`, which turns the plugin on in `config.yaml` and loads it into a running Hermes gateway, so nothing needs a restart. If `hermes` isn't in your `PATH`, or the command fails, the install says so and prints the command to run yourself.
 
 The plugin records each command Hermes's `terminal` tool runs, with author `hermes`. Hermes runs plugins in its gateway, not in your shell, which is why the plugin calls Atuin by the full path of the `atuin` that installed it (if you move Atuin, run `atuin setup --only --agent-history` again), and looks up the directory each command runs in, following the agent's `cd`s. For the same reason, the install writes into the plugin the `ATUIN_*` settings in your shell that say where Atuin's config and data are: those ending in `_HOME`, `_DIR` or `_PATH`, such as `ATUIN_HOME` or `ATUIN_CONFIG_DIR`, and nothing else. If you change one, run the install again.
 
@@ -6012,7 +6012,7 @@ Configure/update the example `yaml` with the following:
 
 Note
 
-These instructions assume the `atuin-server` binary is on your `PATH`. Since v18.12.0, the server is distributed as a separate binary — install it from the [releases page](https://github.com/atuinsh/atuin/releases) (see [Server setup](https://docs.atuin.sh/latest/self-hosting/server-setup/index.md) for the installer).
+These instructions assume the `atuin-server` binary is in your `PATH`. Since v18.12.0, the server is distributed as a separate binary — install it from the [releases page](https://github.com/atuinsh/atuin/releases) (see [Server setup](https://docs.atuin.sh/latest/self-hosting/server-setup/index.md) for the installer).
 
 First, create the service unit file [`atuin-server.service`](https://github.com/atuinsh/atuin/raw/main/systemd/atuin-server.service) at `/etc/systemd/system/atuin-server.service` with contents like this:
 
@@ -6237,7 +6237,7 @@ atuin setup --only --no-shell-history --no-daemon --no-agent-history --no-mcp --
 
 Setup removes the `atuin init` lines that it wrote to your shell's config files, such as `.zshrc`, and lists any other lines that load Atuin. Setup also stops the daemon, removes the daemon's launchd agent on macOS, and takes Atuin's hooks and MCP server out of your agents.
 
-Setup takes Atuin's MCP server and plugin out of Hermes through the `hermes` command. If `hermes` isn't on your `PATH`, remove the `atuin` entry under `mcp_servers` in Hermes's `config.yaml` yourself. By default, Hermes keeps that file in `~/.hermes`.
+Setup takes Atuin's MCP server and plugin out of Hermes through the `hermes` command. If `hermes` isn't in your `PATH`, remove the `atuin` entry under `mcp_servers` in Hermes's `config.yaml` yourself. By default, Hermes keeps that file in `~/.hermes`.
 
 1. Delete the `~/.atuin` directory (and `$ATUIN_HOME`, if set).
 1. Delete the `~/.config/atuin` and `~/.local/share/atuin` directories if they exist. Older versions of Atuin used to store data there.

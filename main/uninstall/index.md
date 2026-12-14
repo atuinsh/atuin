@@ -12,7 +12,7 @@ atuin setup --only --no-shell-history --no-daemon --no-agent-history --no-mcp --
 
 Setup removes the `atuin init` lines that it wrote to your shell's config files, such as `.zshrc`, and lists any other lines that load Atuin. Setup also stops the daemon, removes the daemon's launchd agent on macOS, and takes Atuin's hooks and MCP server out of your agents.
 
-Setup takes Atuin's MCP server and plugin out of Hermes through the `hermes` command. If `hermes` isn't on your `PATH`, remove the `atuin` entry under `mcp_servers` in Hermes's `config.yaml` yourself. By default, Hermes keeps that file in `~/.hermes`.
+Setup takes Atuin's MCP server and plugin out of Hermes through the `hermes` command. If `hermes` isn't in your `PATH`, remove the `atuin` entry under `mcp_servers` in Hermes's `config.yaml` yourself. By default, Hermes keeps that file in `~/.hermes`.
 
 1. Delete the `~/.atuin` directory (and `$ATUIN_HOME`, if set).
 1. Delete the `~/.config/atuin` and `~/.local/share/atuin` directories if they exist. Older versions of Atuin used to store data there.

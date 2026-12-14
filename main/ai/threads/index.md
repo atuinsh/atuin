@@ -295,7 +295,7 @@ claude = "claude --resume {id} --model opus"
 pi = "pi --session {path}"
 ```
 
-Each value is substituted within its word, unquoted, so don't quote them, and don't pass them through another shell (`sh -c "..."`), which would split and expand them. The program is looked up on `PATH` only: shell aliases, functions and `~/` aren't expanded, so give a full path for a program that isn't on `PATH`.
+Each value is substituted within its word, unquoted, so don't quote them, and don't pass them through another shell (`sh -c "..."`), which would split and expand them. The program is looked up in `PATH` only: shell aliases, functions and `~/` aren't expanded, so give a full path for a program that isn't in `PATH`.
 
 Before `[threads]`, these settings were `capture_sessions` and `capture_tools` under `[ai]`, and the picker's under `[ai.sessions]`. Those still work for any setting `[threads]` doesn't set, as do the old `atuin ai session` and `atuin ai resume` commands.
 
