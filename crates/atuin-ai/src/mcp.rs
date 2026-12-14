@@ -287,12 +287,12 @@ impl Remote {
     }
 
     /// Writes `tools` to the cache and returns them. The cache is written aside and renamed, so
-    /// another session never reads half of it. The write runs on the blocking pool, because the
-    /// file APIs are synchronous.
+    /// another session never reads half of it.
     async fn write_cache(&self, tools: Vec<Tool>) -> Result<Vec<Tool>> {
         // Serialized first, so the cache is written with one `write` instead of one per token.
         let json = serde_json::to_vec(&tools)?;
         let cache = self.cache.clone();
+        // The file APIs are synchronous, so the write runs off the async runtime.
         tokio::task::spawn_blocking(move || -> Result<()> {
             let dir = cache.parent().unwrap_or(&cache);
             let mut file = tempfile::NamedTempFile::new_in(dir)?;
