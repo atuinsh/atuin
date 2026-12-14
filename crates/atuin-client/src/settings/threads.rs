@@ -73,6 +73,9 @@ pub enum IndexedContent {
     ToolCalls,
     /// What tool calls returned.
     ToolOutput,
+    /// The messages of subagent threads, with what the rest of the list says. Without it, search
+    /// finds a subagent's thread by its title, directory, branch and model only.
+    Subagents,
 }
 
 /// Per-harness resume command templates. Unset harnesses use the built-in command.
@@ -159,8 +162,8 @@ pub struct Threads {
     /// tool's name.
     pub capture_tools: bool,
 
-    /// What message search indexes, and so finds a thread by. Unset: prompts, replies and
-    /// reasoning. A thread is found by its title, directory, branch and model whatever this says.
+    /// What message search indexes, and so finds a thread by. Unset: prompts, replies, reasoning
+    /// and files. A thread is found by its title, directory, branch and model whatever this says.
     /// The daemon rebuilds the index when it starts with a value the index wasn't built with.
     pub search_index: Vec<IndexedContent>,
 
@@ -196,6 +199,7 @@ impl Default for Threads {
                 IndexedContent::Prompts,
                 IndexedContent::Replies,
                 IndexedContent::Reasoning,
+                IndexedContent::Files,
             ],
             filter_mode: None,
             inline_height: None,
@@ -224,7 +228,7 @@ mod tests {
             r#"
             enabled = true
             capture_tools = false
-            search_index = ["prompts", "files", "tool-output"]
+            search_index = ["prompts", "files", "tool-output", "subagents"]
             filter_mode = "global"
             inline_height = 20
             resume_chooser = false
@@ -241,7 +245,8 @@ mod tests {
         assert_eq!(parsed.search_index, [
             IndexedContent::Prompts,
             IndexedContent::Files,
-            IndexedContent::ToolOutput
+            IndexedContent::ToolOutput,
+            IndexedContent::Subagents
         ]);
         assert_eq!(parsed.filter_mode, Some(AiSessionFilterMode::Global));
         assert_eq!(parsed.inline_height, Some(20));

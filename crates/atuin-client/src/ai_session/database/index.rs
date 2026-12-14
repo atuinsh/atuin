@@ -28,9 +28,10 @@ impl SearchIndex {
             IndexedContent::Replies => 1 << 1,
             IndexedContent::Reasoning => 1 << 2,
             IndexedContent::ToolCalls => 1 << 3,
-            IndexedContent::ToolOutput => 1 << 4,
-            IndexedContent::Files => 1 << 5,
-            IndexedContent::Commands => 1 << 6,
+            IndexedContent::Subagents => 1 << 4,
+            IndexedContent::ToolOutput => 1 << 5,
+            IndexedContent::Files => 1 << 6,
+            IndexedContent::Commands => 1 << 7,
         }
     }
 
@@ -100,11 +101,13 @@ impl SearchIndex {
             Content::Reasoning(text) if self.has(IndexedContent::Reasoning) => {
                 Self::push_line(out, text);
             }
-            Content::ToolUse(tool) if self.has(IndexedContent::ToolCalls) => {
-                Self::push_line(out, &tool.name);
-                Self::push_json(out, &tool.input);
-            }
             Content::ToolUse(tool) => {
+                if self.has(IndexedContent::ToolCalls) {
+                    Self::push_line(out, &tool.name);
+                    Self::push_json(out, &tool.input);
+                }
+                // A command can differ from its call's input, which may hold it escaped in a
+                // script, so it is indexed as run even beside the input.
                 if !self.has(IndexedContent::Files) && !self.has(IndexedContent::Commands) {
                     return;
                 }
@@ -134,9 +137,7 @@ impl SearchIndex {
                 }
             }
             Content::ToolResult(result) if self.has(IndexedContent::ToolOutput) => {
-                if let Some(text) = result.output_text() {
-                    Self::push_line(out, &text);
-                }
+                Self::push_values(out, &result.output);
             }
             Content::Text(_)
             | Content::Other(_)
@@ -181,6 +182,30 @@ impl SearchIndex {
             serde_json::Value::Bool(_) | serde_json::Value::Null => {}
         }
     }
+
+    /// Every string and number in `value`, which is where structured tool output keeps its
+    /// text: its keys name fields that every call's output has.
+    fn push_values(out: &mut String, value: &serde_json::Value) {
+        use std::fmt::Write as _;
+
+        match value {
+            serde_json::Value::String(text) => Self::push_line(out, text),
+            serde_json::Value::Number(number) => {
+                let _ = writeln!(out, "{number}");
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    Self::push_values(out, item);
+                }
+            }
+            serde_json::Value::Object(entries) => {
+                for value in entries.values() {
+                    Self::push_values(out, value);
+                }
+            }
+            serde_json::Value::Bool(_) | serde_json::Value::Null => {}
+        }
+    }
 }
 
 impl FromIterator<IndexedContent> for SearchIndex {
@@ -198,10 +223,26 @@ pub(super) struct IndexedText {
 }
 
 impl IndexedText {
+    /// Marks the index rebuilt to hold what [`Self::next`] read, which [`Self::of`] then reads.
+    pub(super) const REBUILT: &str = "UPDATE projection_state SET search_index_ready = 1, \
+                                      search_index = COALESCE(search_index_next, search_index), \
+                                      search_index_next = NULL WHERE id = 0";
+
     /// What `conn`'s index holds, as of its current transaction.
     pub(super) fn of(conn: &Connection) -> Result<Self, DbError> {
-        let index = query_scalar("SELECT search_index FROM projection_state WHERE id = 0")
-            .fetch_one(conn)?;
+        Self::read(conn, "SELECT search_index FROM projection_state WHERE id = 0")
+    }
+
+    /// What `conn`'s index is to hold once it is rebuilt.
+    pub(super) fn next(conn: &Connection) -> Result<Self, DbError> {
+        Self::read(
+            conn,
+            "SELECT COALESCE(search_index_next, search_index) FROM projection_state WHERE id = 0",
+        )
+    }
+
+    fn read(conn: &Connection, sql: &'static str) -> Result<Self, DbError> {
+        let index = query_scalar(sql).fetch_one(conn)?;
         let user_role = query_scalar("SELECT id FROM interned WHERE value = ?")
             .bind(serde_json::to_string(&Role::User)?)
             .fetch_optional(conn)?;

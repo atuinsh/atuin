@@ -320,16 +320,20 @@ Search finds a thread by its title, directory, branch and model, and by what
 - `tool-calls`: each tool call's name and input, which hold its files and
   commands too.
 - `tool-output`: what tool calls returned.
+- `subagents`: the messages of subagent threads, with what the rest of the list
+  says. Without it, search finds a subagent's thread only by its title,
+  directory, branch and model.
 
-By default, search indexes prompts, replies and reasoning. Tool calls and their
-output are most of a thread, so each kind of them you add makes the index
-larger. On one user's threads, `files` made it 15% larger, `tool-calls` made it
-nearly three times as large, and `tool-output` made it nearly seven times as
-large.
+By default, search indexes prompts, replies, reasoning and files, and leaves
+out subagent threads. Tool calls and their output are most of a thread, and
+most threads are subagents, so each of these you add makes the index larger.
+On one user's threads, the default index was 50 MiB. `commands` doubled it,
+`subagents` or `tool-calls` nearly tripled it, and `tool-output` made it nearly
+five times as large.
 
 ```toml
 [threads]
-search_index = ["prompts", "replies", "reasoning", "files"]
+search_index = ["prompts", "replies", "reasoning", "files", "subagents"]
 ```
 
 When the daemon starts with a `search_index` that the index wasn't built with,
@@ -445,8 +449,9 @@ mouse = false
   continuations in another agent) are grouped under it. Inspect (++ctrl+o++)
   lists them, and ++c++ there expands the list.
 
-- Subagents aren't listed at all, as they can't be resumed. A search that
-  matches something a subagent said still finds the session it worked for, and
+- Subagents aren't listed at all, as they can't be resumed. When
+  [`search_index`](#what-search-finds) holds `subagents`, a search that matches
+  something a subagent said finds the session it worked for.
   `atuin resume <subagent-id>` resumes that session. Atuin records whether a
   child session is a subagent, a fork or a continuation as it captures it.
   Sessions captured by older versions don't say, and for Codex and opencode
