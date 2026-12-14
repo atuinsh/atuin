@@ -13,6 +13,7 @@
 //! MCP server, in place of the local ones: they search every machine's threads and the threads
 //! the user's organizations share.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
@@ -265,8 +266,15 @@ impl Remote {
     async fn failed(&self, error: String) -> CallToolResult {
         tracing::warn!("{error}");
         self.client.lock().await.take();
-        let cache = fs_err::File::options().write(true).open(&self.cache);
-        let _ = cache.and_then(|file| file.set_modified(SystemTime::UNIX_EPOCH));
+        let cache = self.cache.clone();
+        // `File::set_modified` is synchronous, so it runs off the async runtime.
+        let _ = tokio::task::spawn_blocking(move || {
+            fs_err::File::options()
+                .write(true)
+                .open(&cache)
+                .and_then(|file| file.set_modified(SystemTime::UNIX_EPOCH))
+        })
+        .await;
         CallToolResult::error(vec![ContentBlock::text(error)])
     }
 
@@ -275,24 +283,44 @@ impl Remote {
     async fn list(&self) -> Result<Vec<Tool>> {
         let octavo = self.connect(None).await?;
         let tools = tokio::time::timeout(CALL_TIMEOUT, octavo.list_all_tools()).await??;
-        // Written aside and renamed, so another session never reads half of it.
-        let dir = self.cache.parent().unwrap_or(&self.cache);
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(&mut file, &tools)?;
-        file.persist(&self.cache)?;
+        self.write_cache(tools).await
+    }
+
+    /// Writes `tools` to the cache and returns them. The cache is written aside and renamed, so
+    /// another session never reads half of it. The write runs on the blocking pool, because the
+    /// file APIs are synchronous.
+    async fn write_cache(&self, tools: Vec<Tool>) -> Result<Vec<Tool>> {
+        // Serialized first, so the cache is written with one `write` instead of one per token.
+        let json = serde_json::to_vec(&tools)?;
+        let cache = self.cache.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let dir = cache.parent().unwrap_or(&cache);
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            file.write_all(&json)?;
+            file.persist(&cache)?;
+            Ok(())
+        })
+        .await??;
         Ok(tools)
     }
 
     /// Lists Octavo's tools into the cache, unless the cache is fresh. It drops the cache when
     /// Octavo cannot list them, and the next session then starts with local threads.
     async fn refresh(self: Arc<Self>) {
-        let age = fs_err::metadata(&self.cache).and_then(|m| m.modified()).ok();
+        let cache = self.cache.clone();
+        let age = tokio::task::spawn_blocking(move || {
+            fs_err::metadata(&cache).and_then(|m| m.modified()).ok()
+        })
+        .await
+        .ok()
+        .flatten();
         if age.and_then(|t| t.elapsed().ok()).is_some_and(|age| age < CACHE_FRESH) {
             return;
         }
         if let Err(e) = self.list().await {
             tracing::warn!("Octavo failed: {e:#}");
-            let _ = fs_err::remove_file(&self.cache);
+            let cache = self.cache.clone();
+            let _ = tokio::task::spawn_blocking(move || fs_err::remove_file(cache)).await;
         }
     }
 
@@ -814,7 +842,7 @@ fn tool_definitions() -> Vec<Tool> {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
+    use rstest::{fixture, rstest};
 
     use super::*;
 
@@ -1043,13 +1071,18 @@ mod tests {
         assert_eq!(header.as_ref().map(|v| v.to_str().unwrap()), want);
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn a_failed_call_ages_the_cache_and_a_failed_refresh_drops_it() {
+    /// A remote whose Octavo server refuses connections, with its cache in a temporary directory
+    /// that is removed when the test ends.
+    struct TestRemote {
+        remote: Remote,
+        dir: tempfile::TempDir,
+    }
+
+    #[fixture]
+    fn remote() -> TestRemote {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("octavo_mcp_tools.json");
-        fs_err::write(&cache, "[]").unwrap();
-        let remote = Arc::new(Remote {
+        let remote = Remote {
             octavo: Octavo {
                 // Nothing listens on port 1, so the connection is refused at once.
                 url: "http://127.0.0.1:1/".into(),
@@ -1058,8 +1091,104 @@ mod tests {
             },
             client: Mutex::new(None),
             tools: Vec::new(),
-            cache: cache.clone(),
-        });
+            cache,
+        };
+        TestRemote { remote, dir }
+    }
+
+    /// The cache is what the next session starts from, so a failed call ages it without losing
+    /// the tools it holds.
+    #[rstest]
+    #[tokio::test]
+    async fn failed_ages_the_cache_and_keeps_its_contents(#[from(remote)] case: TestRemote) {
+        let cache = case.remote.cache.clone();
+        let contents = r#"[{"name":"search_threads"}]"#;
+        fs_err::write(&cache, contents).unwrap();
+
+        let result = case.remote.failed("Octavo failed".into()).await;
+
+        assert_eq!(result.is_error, Some(true));
+        let modified = fs_err::metadata(&cache).unwrap().modified().unwrap();
+        assert_eq!(modified, SystemTime::UNIX_EPOCH, "the next session lists the tools again");
+        assert_eq!(fs_err::read_to_string(&cache).unwrap(), contents);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn refresh_keeps_a_fresh_cache(#[from(remote)] case: TestRemote) {
+        let cache = case.remote.cache.clone();
+        fs_err::write(&cache, "[]").unwrap();
+
+        Arc::new(case.remote).refresh().await;
+
+        assert_eq!(fs_err::read_to_string(&cache).unwrap(), "[]");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn refresh_drops_an_aged_cache_when_octavo_cannot_list(#[from(remote)] case: TestRemote) {
+        let cache = case.remote.cache.clone();
+        fs_err::write(&cache, "[]").unwrap();
+        fs_err::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+
+        Arc::new(case.remote).refresh().await;
+
+        assert!(!cache.exists(), "the next session starts with local threads");
+    }
+
+    /// `list` hands the tools it fetched to `write_cache`, so the cache it leaves behind must
+    /// parse back into the same tools.
+    #[rstest]
+    #[tokio::test]
+    async fn list_writes_the_tools_to_the_cache_as_json(#[from(remote)] case: TestRemote) {
+        let tools = tool_definitions();
+        let written = case.remote.write_cache(tools.clone()).await.unwrap();
+
+        assert_eq!(written.len(), tools.len());
+        let cached: Vec<Tool> =
+            serde_json::from_slice(&fs_err::read(&case.remote.cache).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&cached).unwrap(), serde_json::to_value(&tools).unwrap());
+        // The temporary file is renamed into place, so the cache is the only file left.
+        let names: Vec<_> = fs_err::read_dir(case.dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("octavo_mcp_tools.json")]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn concurrent_list_writes_leave_one_complete_cache(#[from(remote)] case: TestRemote) {
+        let remote = Arc::new(case.remote);
+        let tools = tool_definitions();
+        let mut writes = Vec::new();
+        for _ in 0..8 {
+            let remote = Arc::clone(&remote);
+            let tools = tools.clone();
+            writes.push(tokio::spawn(async move { remote.write_cache(tools).await }));
+        }
+        for write in writes {
+            assert_eq!(write.await.unwrap().unwrap().len(), tools.len());
+        }
+
+        let cached: Vec<Tool> =
+            serde_json::from_slice(&fs_err::read(&remote.cache).unwrap()).unwrap();
+        assert_eq!(cached.len(), tools.len());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_call_ages_the_cache_and_a_failed_refresh_drops_it(
+        #[from(remote)] case: TestRemote,
+    ) {
+        let cache = case.remote.cache.clone();
+        fs_err::write(&cache, "[]").unwrap();
+        let remote = Arc::new(case.remote);
 
         let result = remote.call(CallToolRequestParams::new("search_threads"), None).await;
 
