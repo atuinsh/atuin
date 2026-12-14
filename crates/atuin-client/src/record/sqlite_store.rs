@@ -511,10 +511,30 @@ impl SqliteStore {
     pub async fn status(&self) -> Result<RecordStatus> {
         let mut status = RecordStatus::new();
 
-        let res: Result<Vec<(String, String, i64)>, sqlx::Error> =
-            db::query_as("select host, tag, max(idx) from store group by host, tag")
-                .fetch_all(self.sqlite.pool())
-                .await;
+        let res: Result<Vec<(String, String, i64)>, sqlx::Error> = db::query_as(
+            r#"
+WITH RECURSIVE
+  h(host) AS (
+    SELECT (SELECT host FROM store ORDER BY host LIMIT 1)
+    UNION ALL
+    SELECT (SELECT host FROM store WHERE host > h.host ORDER BY host LIMIT 1)
+    FROM h WHERE h.host IS NOT NULL
+  ),
+  ht(host, tag) AS (
+    SELECT h.host, (SELECT tag FROM store WHERE host = h.host ORDER BY tag LIMIT 1)
+    FROM h WHERE h.host IS NOT NULL
+    UNION ALL
+    SELECT ht.host,
+           (SELECT tag FROM store WHERE host = ht.host AND tag > ht.tag ORDER BY tag LIMIT 1)
+    FROM ht WHERE ht.tag IS NOT NULL
+  )
+SELECT host, tag,
+       (SELECT max(idx) FROM store WHERE store.host = ht.host AND store.tag = ht.tag)
+FROM ht WHERE tag IS NOT NULL
+"#,
+        )
+        .fetch_all(self.sqlite.pool())
+        .await;
 
         let res = match res {
             Err(e) => return Err(eyre!("failed to fetch local store status: {}", e)),
@@ -758,6 +778,44 @@ mod tests {
         record: Record<paseto_v4::EncryptedData>,
     ) {
         store.push(&record).await.expect("failed to insert record");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn status_returns_latest_idx_for_each_series(#[future(awt)] store: SqliteStore) {
+        assert!(store.status().await.unwrap().hosts.is_empty());
+
+        let host1 = HostId(uuid_v7());
+        let host2 = HostId(uuid_v7());
+        let history = RecordTag::History;
+        let other = RecordTag::Other("other".to_string());
+
+        let series: [(HostId, RecordTag, &[u64]); 3] = [
+            (host1, history.clone(), &[0, 4, 2]),
+            (host1, other.clone(), &[1, 7]),
+            (host2, history.clone(), &[3, 5, 8]),
+        ];
+
+        for (host, tag, indices) in &series {
+            for idx in *indices {
+                let record = Record::builder()
+                    .host(Host::new(*host))
+                    .version("v1".into())
+                    .tag(tag.clone())
+                    .data(DecryptedData(b"x".to_vec()))
+                    .idx(*idx)
+                    .build()
+                    .encrypt(&paseto_v4::Key::generate());
+                store.push(&record).await.unwrap();
+            }
+        }
+
+        let status = store.status().await.unwrap();
+        assert_eq!(status.host_count(), 2);
+        for (host, tag, indices) in series {
+            let key = RecordSeriesKey::new(host, tag);
+            assert_eq!(status.get(&key), Some(*indices.iter().max().unwrap()));
+        }
     }
 
     #[rstest]
