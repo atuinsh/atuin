@@ -309,11 +309,15 @@ impl<'a> SqliteBuilder<'a> {
         if self.restrict_permissions
             && !read_only
             && let Some(fs_path) = &on_disk
-            && fs_path.exists()
+            && let Ok(metadata) = std::fs::metadata(fs_path)
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(fs_path, std::fs::Permissions::from_mode(0o600))
-                .map_err(SqliteOpenOrCreateError::FailedToSetPermissions)?;
+            // Skip the chmod when the mode is already right: it would touch the file's ctime on
+            // every open, and fail for a file owned by someone else.
+            if metadata.permissions().mode() & 0o777 != 0o600 {
+                std::fs::set_permissions(fs_path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(SqliteOpenOrCreateError::FailedToSetPermissions)?;
+            }
         }
 
         Ok(sqlite)
@@ -395,6 +399,36 @@ mod tests {
         db::query("CREATE TABLE IF NOT EXISTS t (n INTEGER)").execute(db.pool()).await.unwrap();
         let page: i64 = db::query_scalar("PRAGMA page_size").fetch_one(db.pool()).await.unwrap();
         assert_eq!(page, expected);
+    }
+
+    /// Opening with restricted permissions tightens a loose database file to `0600`, and leaves one
+    /// that already has that mode alone instead of running `chmod` again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restrict_permissions_only_changes_a_loose_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("perms.db");
+        let db = Sqlite::builder(path.as_os_str()).open().await.unwrap();
+        db.pool().close().await;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let db = Sqlite::builder(path.as_os_str()).restrict_permissions().open().await.unwrap();
+        db.pool().close().await;
+        let tightened = std::fs::metadata(&path).unwrap();
+        assert_eq!(tightened.permissions().mode() & 0o777, 0o600);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let db = Sqlite::builder(path.as_os_str()).restrict_permissions().open().await.unwrap();
+        db.pool().close().await;
+        let reopened = std::fs::metadata(&path).unwrap();
+        assert_eq!(reopened.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            (reopened.ctime(), reopened.ctime_nsec()),
+            (tightened.ctime(), tightened.ctime_nsec()),
+            "the database file's ctime changed, so it was chmod-ed again"
+        );
     }
 
     /// How a database journals, and where its committed rows are when its storage stops taking
