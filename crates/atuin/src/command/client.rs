@@ -60,6 +60,31 @@ mod update;
 mod workspace;
 mod wrapped;
 
+#[cfg(feature = "ai")]
+#[derive(Subcommand, Debug)]
+pub enum Threads {
+    /// Enable capture for all supported agents, connect local MCP and offer to import conversations
+    ///
+    #[cfg_attr(feature = "ai-harness", doc = "Setup also installs the Atuin mod where supported.")]
+    /// Setup skips import when input or output is redirected unless you pass --yes.
+    /// MCP can read threads across agents, shell history and saved output.
+    /// Existing sync and Hub rules can automatically upload imported and new threads.
+    ///
+    /// For example, run `atuin threads setup claude-code` to connect and import Claude Code.
+    #[cfg(feature = "daemon")]
+    Setup {
+        /// Limit agent integrations and historical import to this agent
+        #[arg(value_parser = atuin_common::harnesstools::AnyHarness::from_name)]
+        agent: Option<atuin_common::harnesstools::AnyHarness>,
+
+        /// Import local conversations without prompting. Leave sync and Hub settings alone.
+        #[arg(long)]
+        yes: bool,
+    },
+    #[command(flatten)]
+    Session(atuin_ai::commands::ThreadsCmd),
+}
+
 #[derive(Subcommand, Debug, Couture)]
 #[command(infer_subcommands = true)]
 #[couture(inherit = ["ai", "sync", "data", "setup", "advanced"])]
@@ -147,7 +172,7 @@ pub enum Cmd {
     #[cfg(feature = "ai")]
     #[command(subcommand)]
     #[couture(category = "ai")]
-    Threads(atuin_ai::commands::ThreadsCmd),
+    Threads(Threads),
 
     /// Manage who can open your threads on Atuin Hub
     #[cfg(feature = "ai")]
@@ -261,7 +286,15 @@ impl Cmd {
                 atuin_ai::commands::inline(&args);
                 return Ok(());
             }
-            Self::Threads(cmd) => return Self::Ai(cmd.into()).run(),
+            Self::Threads(Threads::Session(cmd)) => return Self::Ai(cmd.into()).run(),
+            #[cfg(feature = "daemon")]
+            Self::Threads(Threads::Setup { agent, yes }) => {
+                // Loading settings creates a config file. Validate the agents first.
+                return tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(setup::threads::run(agent, yes));
+            }
             Self::Resume(cmd) => return Self::Ai(atuin_ai::commands::Command::Resume(cmd)).run(),
             _ => {}
         }

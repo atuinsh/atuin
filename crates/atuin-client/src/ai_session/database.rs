@@ -679,6 +679,21 @@ impl AiSessionDatabase {
         Ok(found)
     }
 
+    /// Every stored session's handle, without reading what the session holds.
+    pub async fn session_handles(&self) -> Result<HashSet<HarnessSession>, DbError> {
+        let rows: Vec<(i64, String)> = db::query_as("SELECT harness, session_id FROM sessions")
+            .fetch_all(self.db.pool())
+            .await?;
+        rows.into_iter()
+            .map(|(harness, session)| {
+                Ok(HarnessSession {
+                    harness: Self::harness_from_repr(harness)?,
+                    session: session.into(),
+                })
+            })
+            .collect()
+    }
+
     const CONTAINS_MESSAGE: &str = "SELECT 1 FROM messages WHERE session = (SELECT id FROM \
                                     sessions WHERE harness = ? AND session_id = ?) AND source_key \
                                     = ? LIMIT 1";
@@ -2257,6 +2272,7 @@ pub fn matches_typed_query(query: &str, text: &str, require_all: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
     use atuin_common::db;
@@ -2558,8 +2574,11 @@ mod tests {
     async fn has_sessions_once_a_message_is_stored() {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         assert!(!db.has_sessions().await.unwrap());
-        db.append(&sample_message()).await.unwrap();
+        assert!(db.session_handles().await.unwrap().is_empty());
+        let message = sample_message();
+        db.append(&message).await.unwrap();
         assert!(db.has_sessions().await.unwrap());
+        assert_eq!(db.session_handles().await.unwrap(), HashSet::from([message.session]));
     }
 
     #[rstest]

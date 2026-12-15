@@ -175,6 +175,28 @@ pub enum PluginHarness {
     Pi(Pi),
 }
 
+impl PluginHarness {
+    /// Returns whether the agent already lists the mod, including disabled registrations.
+    pub fn is_registered(self) -> Result<bool, InstallPluginError> {
+        match self {
+            Self::ClaudeCode(_) => Ccode::plugin_registered(),
+            Self::Codex(_) => Codex::plugin_registered(),
+            Self::Pi(pi) => pi.plugin_registered(),
+            Self::Opencode(agent) => {
+                let Some((path, read)) = read_config(&opencode_config())? else {
+                    return Ok(false);
+                };
+                let root = parse_json(&path, &read)?;
+                let dir = agent.own()?.build();
+                Ok(root
+                    .get("plugins")
+                    .and_then(Value::as_array)
+                    .is_some_and(|entries| entries.iter().any(|entry| names_dir(entry, &dir))))
+            }
+        }
+    }
+}
+
 impl AnyHarness {
     /// This harness as one atuin's plugin has a build for, `None` for the rest.
     #[must_use]
@@ -842,18 +864,6 @@ mod tests {
         assert_eq!(settings(), unset);
     }
 
-    fn registered(harness: PluginHarness) -> bool {
-        match harness {
-            PluginHarness::ClaudeCode(_) => Ccode::plugin_registered(),
-            PluginHarness::Codex(_) => Codex::plugin_registered(),
-            PluginHarness::Pi(pi) => pi.plugin_registered(),
-            PluginHarness::Opencode(_) => {
-                unreachable!("atuin writes opencode's registration, which has a test of its own")
-            }
-        }
-        .unwrap()
-    }
-
     /// Each harness's registration is found in its config as its own CLI wrote it there (Claude
     /// Code 2.1.332, Codex 0.171.0, pi 1.6.0). `BUILD` stands for the build's path under the
     /// home directory.
@@ -889,9 +899,9 @@ mod tests {
         std::fs::create_dir_all(&build).unwrap();
         let build = build.strip_prefix(home.path()).unwrap().to_str().unwrap();
 
-        assert!(!registered(harness));
+        assert!(!harness.is_registered().unwrap());
         std::fs::write(&config, registration.replace("BUILD", &build.replace('\\', "/"))).unwrap();
-        assert!(registered(harness));
+        assert!(harness.is_registered().unwrap());
     }
 
     /// Taking the plugin out of one opencode configuration leaves another's build and

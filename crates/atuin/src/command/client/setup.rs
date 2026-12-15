@@ -96,6 +96,9 @@ pub struct Cmd {
     choices: Choices,
 }
 
+#[cfg(all(feature = "ai", feature = "daemon"))]
+pub(super) mod threads;
+
 impl Cmd {
     #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(self, settings: &Settings, db: &Sqlite, store: &SqliteStore) -> Result<()> {
@@ -896,21 +899,43 @@ async fn import_threads(
     client: &mut atuin_daemon::AiClient,
     wait: bool,
 ) -> Result<Option<NonZeroU64>> {
-    use atuin_daemon::grpc::ai::session::pb::import_sessions_event::Event;
-
     if !wait {
         client.import_sessions_in_background().await?;
         return Ok(None);
     }
-    let mut events = client.import_sessions(None).await?;
-    let mut failed = None;
+    Ok(NonZeroU64::new(import_local_threads(client, None).await?.failed))
+}
+
+#[cfg(all(feature = "ai", feature = "daemon"))]
+struct LocalImport {
+    conversations: usize,
+    failed: u64,
+}
+
+#[cfg(all(feature = "ai", feature = "daemon"))]
+async fn import_local_threads(
+    client: &mut atuin_daemon::AiClient,
+    harness: Option<atuin_client::ai_session::HarnessKind>,
+) -> Result<LocalImport> {
+    use atuin_daemon::grpc::ai::session::pb::import_sessions_event::Event;
+
+    let mut changed = std::collections::HashSet::new();
+    let mut failed = 0;
+    let mut events = client.import_sessions(harness).await?;
     while let Some(event) = events.message().await? {
-        // A line or directory it couldn't read counts here, not as a stream error.
-        if let Some(Event::Summary(summary)) = event.event {
-            failed = NonZeroU64::new(summary.failed);
+        match event.event {
+            Some(Event::Progress(p)) if p.imported > 0 => {
+                changed.insert((p.harness, p.session_id));
+            }
+            // A line or directory it couldn't read counts here, not as a stream error.
+            Some(Event::Summary(summary)) => failed = summary.failed,
+            _ => {}
         }
     }
-    Ok(failed)
+    Ok(LocalImport {
+        conversations: changed.len(),
+        failed,
+    })
 }
 
 #[cfg(not(feature = "daemon"))]

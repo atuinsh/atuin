@@ -35,7 +35,7 @@ pub(super) async fn found() -> (ThreadUploads, bool) {
 }
 
 /// The user's own config file, in `$ATUIN_HOME`.
-async fn users_file() -> Result<UsersFile> {
+pub(super) async fn users_file() -> Result<UsersFile> {
     let home: PathBuf = atuin_common::dirs::try_atuin_home()?.into();
     let read = tokio::task::spawn_blocking(move || UsersFile::read(&home));
     Ok(read.await??)

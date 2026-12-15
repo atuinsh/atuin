@@ -6,7 +6,19 @@ The history, output and [thread](./threads.md) tools are read-only. Your agent c
 
 ## Quick start
 
-Connect your agents with one command:
+Run `atuin threads setup` to enable [Threads](./threads.md) and register
+local MCP for every detected supported agent. Builds that include the
+[Atuin mod](./threads.md#the-atuin-mod) install it where supported.
+Setup offers to import new local conversations. Use
+`atuin threads setup claude-code` to limit MCP, the mod and import to
+Claude Code. Ongoing capture covers all supported agents. MCP can
+read threads across agents, shell history and saved command output.
+
+With redirected input or output, setup skips import. Pass `--yes` to include
+local conversations without prompting. [Existing sync and Hub upload rules](./threads.md#import-and-sync-choices)
+apply either way.
+
+To register MCP on its own, run
 
 ```shell
 atuin setup --only --mcp
