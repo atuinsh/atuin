@@ -13,6 +13,7 @@
 //! MCP server, in place of the local ones: they search every machine's threads and the threads
 //! the user's organizations share.
 
+use std::io::BufWriter;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
@@ -277,9 +278,9 @@ impl Remote {
         let tools = tokio::time::timeout(CALL_TIMEOUT, octavo.list_all_tools()).await??;
         // Written aside and renamed, so another session never reads half of it.
         let dir = self.cache.parent().unwrap_or(&self.cache);
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        let mut file = BufWriter::new(tempfile::NamedTempFile::new_in(dir)?);
         serde_json::to_writer(&mut file, &tools)?;
-        file.persist(&self.cache)?;
+        file.into_inner()?.persist(&self.cache)?;
         Ok(tools)
     }
 
