@@ -6,6 +6,7 @@ pub mod atuin_exe;
 pub mod cli_reference;
 #[cfg(feature = "clipboard")]
 pub mod clipboard;
+pub mod collections;
 pub mod color;
 #[cfg(feature = "config")]
 pub mod config;
@@ -15,6 +16,7 @@ pub mod dirs;
 pub mod docs;
 pub mod encryption;
 pub mod env;
+pub mod error;
 pub mod executable;
 pub mod filter;
 pub mod fs;

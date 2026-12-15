@@ -50,6 +50,11 @@ pub trait TrimExt {
     /// Like [`str::trim_end_matches`], but modifies the [`String`] in-place instead of returning a
     /// substring.
     fn trim_end_matches_in_place<P: PatternRef>(&mut self, pattern: P);
+
+    /// Like [`str::trim`], but modifies the [`String`] in-place instead of returning a substring.
+    fn trim_in_place(&mut self) {
+        self.trim_matches_in_place(char::is_whitespace);
+    }
 }
 
 fn trim_start_matches_in_place<P: PatternRef>(s: &mut String, pattern: &mut P) {
@@ -143,6 +148,18 @@ mod tests {
         assert_eq!(trimmed(input, pattern), expected);
     }
 
+    #[rstest]
+    #[case::ascii_whitespace(" \t\r\nhi \t\r\n", "hi")]
+    #[case::unicode_whitespace("\u{3000}hi\u{3000}", "hi")]
+    #[case::interior_kept("  a b  ", "a b")]
+    #[case::nothing_to_trim("hi", "hi")]
+    fn trim_in_place_matches_str_trim(#[case] input: &str, #[case] expected: &str) {
+        let mut string = input.to_string();
+        string.trim_in_place();
+        assert_eq!(string, expected);
+        assert_eq!(string, input.trim());
+    }
+
     // -- One end at a time ----------------------------------------------------
     //
     // A split capture trims its two halves differently: leading blank lines come off the start
@@ -213,6 +230,13 @@ mod tests {
             let mut string = input.clone();
             string.trim_matches_in_place(pattern);
             prop_assert_eq!(string, input.trim_matches(pattern));
+        }
+
+        #[rstest]
+        fn agrees_with_str_trim(input in ".{0,64}") {
+            let mut string = input.clone();
+            string.trim_in_place();
+            prop_assert_eq!(string, input.trim());
         }
 
         #[rstest]

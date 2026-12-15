@@ -29,8 +29,9 @@ use tokio::sync::mpsc;
 use super::agents::{AnyHarness, Harness};
 use super::form::{Form as _, Needs};
 use super::plan::{
-    AgentHistory, Agents, AiResume, AtuinHub, Backfill, CtrlR, HOOKABLE, Mods, OutputCapture, Plan,
-    ShellHistory, Shells, ThreadUploads, Threads, UpArrow,
+    AgentHistory, Agents, AiResume, AtuinHub, Backfill, CtrlR, DesktopApps, DesktopCapture,
+    HOOKABLE, ListedApps, Mods, OutputCapture, Plan, ShellHistory, Shells, ThreadUploads, Threads,
+    UpArrow,
 };
 use super::scroll::Scroll;
 #[cfg(feature = "octavo")]
@@ -96,7 +97,7 @@ async fn drive(
     screen: ChooseScreen,
     store: &SqliteStore,
 ) -> Result<Option<(Plan, Vec<(Step, Status)>)>> {
-    let Some(plan) = choose(terminal, found, plan, screen).await? else {
+    let Some(mut plan) = choose(terminal, found, plan, screen).await? else {
         return Ok(None);
     };
 
@@ -136,15 +137,7 @@ async fn drive(
     };
     drop(work);
 
-    let Some(Applied {
-        offer,
-        #[cfg_attr(
-            not(feature = "octavo"),
-            expect(unused_variables, reason = "only Hub reads fresh settings")
-        )]
-        settings,
-    }) = applied
-    else {
+    let Some(Applied { offer, settings }) = applied else {
         // ctrl-c: what was running stays as it was.
         return Ok(Some(outcome(&plan, running, &mut updates)));
     };
@@ -165,6 +158,13 @@ async fn drive(
                 let import = super::import(&take, &tx, plan.waits_for_imports(), plan.daemon.0);
                 let imported = drawn(terminal, &mut running, &mut updates, &mut tick, import);
                 if imported.await?.is_none() {
+                    super::desktop::report_what_capture_waits_for(
+                        &plan,
+                        Scope::All,
+                        &settings,
+                        &tx,
+                    )
+                    .await;
                     return Ok(Some(outcome(&plan, running, &mut updates)));
                 }
             }
@@ -179,9 +179,15 @@ async fn drive(
                 watch(terminal, &mut running, &mut updates, &mut tick, &upload).await?;
             }
             Some(None) => {}
-            None => return Ok(Some(outcome(&plan, running, &mut updates))),
+            None => {
+                super::desktop::report_what_capture_waits_for(&plan, Scope::All, &settings, &tx)
+                    .await;
+                return Ok(Some(outcome(&plan, running, &mut updates)));
+            }
         }
     }
+
+    super::desktop::finish(terminal, &mut plan, &settings, &tx).await?;
     Ok(Some(outcome(&plan, running, &mut updates)))
 }
 
@@ -380,12 +386,50 @@ async fn next_input() -> Result<Option<Input>> {
 }
 
 /// The next key pressed, `None` once a moment passes without one, so spinners keep turning.
-async fn next_key() -> Result<Option<KeyEvent>> {
+pub(super) async fn next_key() -> Result<Option<KeyEvent>> {
     let input = next_input().await?;
     Ok(input.and_then(|input| match input {
         Input::Key(key) => Some(key),
         Input::Mouse(_) => None,
     }))
+}
+
+/// An event that updates a static screen without an animation timer.
+#[cfg(feature = "desktop-capture")]
+pub(super) enum ScreenEvent {
+    Key(KeyEvent),
+    Resize,
+}
+
+/// Waits for the next key press or terminal resize without polling on a timer.
+#[cfg(feature = "desktop-capture")]
+pub(super) async fn next_screen_event() -> Result<ScreenEvent> {
+    tokio::task::spawn_blocking(|| {
+        loop {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    return io::Result::Ok(ScreenEvent::Key(key));
+                }
+                Event::Resize(_, _) => return io::Result::Ok(ScreenEvent::Resize),
+                _ => {}
+            }
+        }
+    })
+    .await?
+    .map_err(Into::into)
+}
+
+/// Adds the phrase of `status` to what `step` says, as [`Status::and`] joins them, or records
+/// `status` for a step that says nothing yet.
+#[cfg(feature = "desktop-capture")]
+pub(super) fn also(steps: &mut Vec<(Step, Status)>, step: Step, status: Status) {
+    match steps.binary_search_by_key(&step, |&(s, _)| s) {
+        Ok(i) => {
+            let earlier = std::mem::replace(&mut steps[i].1, Status::Running(String::new()));
+            steps[i].1 = earlier.and(status);
+        }
+        Err(i) => steps.insert(i, (step, status)),
+    }
 }
 
 /// Record `status` for `step`, keeping the steps in the order they're shown.
@@ -404,6 +448,10 @@ enum Row {
     /// One of [`HOOKABLE`], in the open list of shells.
     ShellPick(usize),
     Output,
+    /// Desktop capture, which only a build for Linux or macOS with the daemon asks about.
+    Desktop,
+    /// Which applications desktop capture reads, under [`Self::Desktop`] when capture is on.
+    DesktopApps(DesktopApps),
     Threads,
     AgentHistory,
     /// The agents setup hooks into and connects: a list that opens under agent shell history.
@@ -432,10 +480,13 @@ enum Row {
 
 impl Row {
     /// Every row but the entries of a list, in the order the screen shows them.
-    const ORDER: [Self; 16] = [
+    const ORDER: [Self; 19] = [
         Self::Shell,
         Self::Shells,
         Self::Output,
+        Self::Desktop,
+        Self::DesktopApps(DesktopApps::All),
+        Self::DesktopApps(DesktopApps::Listed),
         Self::Agents,
         Self::AgentHistory,
         Self::Threads,
@@ -461,6 +512,8 @@ impl Row {
             | Self::Shells
             | Self::ShellPick(_)
             | Self::Output
+            | Self::Desktop
+            | Self::DesktopApps(_)
             | Self::Threads
             | Self::AgentHistory
             | Self::Agents
@@ -483,6 +536,8 @@ impl Row {
             }
             Self::Shell
             | Self::Output
+            | Self::Desktop
+            | Self::DesktopApps(_)
             | Self::Threads
             | Self::AgentHistory
             | Self::SyncTo(_)
@@ -502,7 +557,12 @@ impl Row {
     const fn checked(self) -> bool {
         !matches!(
             self,
-            Self::Advanced | Self::SyncTo(_) | Self::Server | Self::Sharing(_) | Self::Go
+            Self::Advanced
+                | Self::SyncTo(_)
+                | Self::Server
+                | Self::Sharing(_)
+                | Self::DesktopApps(_)
+                | Self::Go
         )
     }
 
@@ -519,6 +579,9 @@ impl Row {
             Self::Shells | Self::ShellPick(_) => plan.ask::<Shells>(),
             Self::Agents | Self::AgentPick(_) => plan.ask::<Agents>(),
             Self::Output => plan.ask::<OutputCapture>(),
+            Self::Desktop => plan.ask::<DesktopCapture>(),
+            // Hidden when capture is off. The row would otherwise show that it needs capture.
+            Self::DesktopApps(_) => plan.ask::<DesktopApps>().filter(Result::is_ok),
             Self::Threads => plan.ask::<Threads>(),
             Self::AgentHistory => plan.ask::<AgentHistory>(),
             // The row opens if any setting in it can change. When none can, the row shows what the
@@ -557,6 +620,9 @@ impl Row {
             Self::Agents => "Connected agents",
             Self::AgentPick(_) => "Agent",
             Self::Output => "Command output",
+            Self::Desktop => "Desktop",
+            Self::DesktopApps(DesktopApps::All) => "Every application",
+            Self::DesktopApps(DesktopApps::Listed) => "Only the applications I list",
             Self::Threads => "Threads",
             Self::Advanced => "Advanced settings",
             Self::CtrlR => "Ctrl-R",
@@ -575,9 +641,12 @@ impl Row {
     /// instead.
     const fn heading(self) -> Option<&'static str> {
         match self {
-            Self::Shell | Self::Shells | Self::ShellPick(_) | Self::Output => {
-                Some("What should Atuin capture?")
-            }
+            Self::Shell
+            | Self::Shells
+            | Self::ShellPick(_)
+            | Self::Output
+            | Self::Desktop
+            | Self::DesktopApps(_) => Some("What should Atuin capture?"),
             Self::Agents | Self::AgentPick(_) | Self::AgentHistory | Self::Threads => {
                 Some("Agent integration")
             }
@@ -589,6 +658,25 @@ impl Row {
             | Self::AiResume
             | Self::Mods
             | Self::Go => None,
+        }
+    }
+}
+
+/// That desktop capture is a preview, and who reads what capture records, regardless of which
+/// applications capture reads.
+const DESKTOP_ABOUT: &str = "An early preview. Agents that you connect can read the capture, and \
+                             each of those agents gets recent window titles, URLs, dialog text, \
+                             and notifications with each prompt";
+
+/// What capturing `apps` means.
+const fn apps_about(apps: DesktopApps, listed: ListedApps) -> &'static str {
+    match (apps, listed) {
+        (DesktopApps::All, _) => "Recommended: scrubs secrets",
+        (DesktopApps::Listed, ListedApps::Populated) => {
+            "Captures the applications in `desktop_capture.apps`"
+        }
+        (DesktopApps::Listed, ListedApps::Empty) => {
+            "Starts once `atuin desktop-capture apps` lists them"
         }
     }
 }
@@ -969,6 +1057,8 @@ impl Choose {
                 plan.agents.0 = picked(&self.agents, &plan.agents.0, pick, same);
             }
             Row::Output => plan.output.0 = !plan.output.0,
+            Row::Desktop => plan.desktop_capture.0 = !plan.desktop_capture.0,
+            Row::DesktopApps(apps) => plan.desktop_apps = apps,
             Row::Threads => plan.threads.0 = !plan.threads.0,
             Row::AgentHistory => plan.agent_history.0 = !plan.agent_history.0,
             Row::Advanced => {
@@ -1204,9 +1294,13 @@ impl Choose {
             let line = |needs| ruled_out(row, needs, self.colour);
             let start = lines.len();
             lines.push(needs.map_or_else(|| self.line(row, focus_here, found), line));
-            if let Row::SyncTo(to) = row
-                && let Some(about) = to.about()
-            {
+            let about = match row {
+                Row::SyncTo(to) => to.about(),
+                Row::Desktop => Some(DESKTOP_ABOUT),
+                Row::DesktopApps(apps) => Some(apps_about(apps, found.desktop_listed_apps)),
+                _ => None,
+            };
+            if let Some(about) = about {
                 lines.extend(paragraph(about, UNDER_LABEL, width, Style::new().dim()));
             }
             if focus_here == Focus::Focused {
@@ -1228,7 +1322,7 @@ impl Choose {
             (Some(error), _) => Line::from(Span::raw(format!("  {error}")).yellow()),
             (None, Row::Go) => hints(&[("enter", "continue"), ("↑↓", "move"), esc]),
             (None, Row::Server) => hints(&[("enter", "next"), ("↑↓", "move"), esc]),
-            (None, Row::SyncTo(_) | Row::Sharing(_)) => {
+            (None, Row::SyncTo(_) | Row::Sharing(_) | Row::DesktopApps(_)) => {
                 hints(&[("enter", "pick"), ("↑↓", "move"), esc])
             }
             (None, Row::Shells | Row::Agents) if self.part == Part::Check => {
@@ -1251,6 +1345,7 @@ impl Choose {
                 Row::Shell
                 | Row::ShellPick(_)
                 | Row::Output
+                | Row::Desktop
                 | Row::Threads
                 | Row::AgentHistory
                 | Row::AgentPick(_)
@@ -1328,6 +1423,15 @@ impl Choose {
             }
             Row::Output => {
                 choice(focus, self.plan.output.0, row.label(), "what your commands print")
+            }
+            Row::Desktop => choice(
+                focus,
+                self.plan.desktop_capture.0,
+                row.label(),
+                "what your windows show, from each login on",
+            ),
+            Row::DesktopApps(apps) => {
+                option(focus, self.plan.desktop_apps == apps, row.label(), None)
             }
             Row::Threads => choice(
                 focus,
@@ -1445,6 +1549,8 @@ impl Running {
                 }
                 set(&mut self.steps, step, status);
             }
+            #[cfg(feature = "desktop-capture")]
+            Update::Also(step, status) => also(&mut self.steps, step, status),
             Update::Browser { url, code, opened } => {
                 self.sign_in = SignIn::Browser { url, code, opened };
             }
@@ -1884,12 +1990,13 @@ fn ruled_out(row: Row, needs: Needs, colour: bool) -> Line<'static> {
         "  "
     };
     let box_ = match row {
-        Row::SyncTo(_) | Row::Sharing(_) => "( ) ",
+        Row::SyncTo(_) | Row::Sharing(_) | Row::DesktopApps(_) => "( ) ",
         Row::Advanced => "",
         Row::Shell
         | Row::Shells
         | Row::ShellPick(_)
         | Row::Output
+        | Row::Desktop
         | Row::Threads
         | Row::AgentHistory
         | Row::Agents
@@ -2066,7 +2173,7 @@ mod tests {
     use super::super::plan::{Asks, Backfill, Confirm, Mcp, UploadThreads};
     #[cfg(feature = "sync")]
     use super::super::widgets::WRAP_COLUMNS;
-    use super::super::{SYNC, THREADS};
+    use super::super::{DESKTOP_CAPTURE, SYNC, THREADS};
     use super::*;
 
     #[fixture]
@@ -2088,6 +2195,9 @@ mod tests {
             keys_set_by_env: KeySet::empty(),
             threads: false,
             output: false,
+            desktop_capture: false,
+            desktop_apps: DesktopApps::All,
+            desktop_listed_apps: ListedApps::Empty,
             saves_output: false,
             daemon: false,
             daemon_running: false,
@@ -2104,7 +2214,7 @@ mod tests {
 
     /// The plan `atuin setup` with no flags starts the screen from.
     fn preset(found: &Found) -> Plan {
-        super::super::Cmd::parse_from(["setup"]).plan(found, Confirm::Ask).unwrap()
+        super::super::Cmd::parse_from(["setup"]).plan_at_screen(found, Confirm::Ask).unwrap()
     }
 
     fn press(choose: &mut Choose, keys: &[KeyCode]) -> Option<Chosen> {
@@ -2143,7 +2253,9 @@ mod tests {
     /// The plan `atuin setup --hub` starts the screen from.
     #[cfg(feature = "octavo")]
     fn hub(found: &Found) -> Plan {
-        super::super::Cmd::parse_from(["setup", "--hub"]).plan(found, Confirm::Ask).unwrap()
+        super::super::Cmd::parse_from(["setup", "--hub"])
+            .plan_at_screen(found, Confirm::Ask)
+            .unwrap()
     }
 
     /// The text of each row of the screen.
@@ -2153,8 +2265,13 @@ mod tests {
 
     /// A screen 80 columns wide and `height` rows tall.
     fn screen(choose: &Choose, found: &Found, height: u16) -> Buffer {
+        screen_of(choose, found, 80, height)
+    }
+
+    /// A screen `width` columns wide and `height` rows tall.
+    fn screen_of(choose: &Choose, found: &Found, width: u16, height: u16) -> Buffer {
         let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| choose.draw(frame, found)).unwrap().buffer.clone()
     }
 
@@ -2203,10 +2320,20 @@ mod tests {
                 hub: false,
                 searchable: false,
                 unhooks: false,
+                removes_desktop_capture: false,
+                away_from_screen: false,
             },
             shell: ShellHistory(true),
             shells: Shells(vec![Shell::Zsh, Shell::Bash]),
             output: OutputCapture(false),
+            desktop_capture: DesktopCapture(false),
+            // Ruled out when capture is off. A build that doesn't ask about capture keeps the
+            // proposal.
+            desktop_apps: if DESKTOP_CAPTURE {
+                DesktopApps::Listed
+            } else {
+                DesktopApps::All
+            },
             threads: Threads(THREADS),
             agent_history: AgentHistory(THREADS),
             agents: Agents(found.agents()),
@@ -2607,6 +2734,117 @@ mod tests {
         assert!(!plan.ctrl_r.0 && !plan.up_arrow.0);
     }
 
+    /// Whether a row of the screen holds `text`.
+    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
+    fn shows(choose: &Choose, found: &Found, text: &str) -> bool {
+        shown(choose, found).iter().any(|row| row.contains(text))
+    }
+
+    /// When desktop capture is on, the screen offers the choices of applications under the
+    /// capture row, each with what the choice means.
+    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
+    #[rstest]
+    #[case::empty_list(ListedApps::Empty, "Starts once `atuin desktop-capture apps` lists them")]
+    #[case::populated_list(
+        ListedApps::Populated,
+        "Captures the applications in `desktop_capture.apps`"
+    )]
+    fn desktop_capture_offers_its_applications_when_it_is_on(
+        mut found: Found,
+        #[case] listed: ListedApps,
+        #[case] listed_note: &str,
+    ) {
+        found.desktop_listed_apps = listed;
+        let mut choose = Choose::new(&found, &preset(&found));
+        let offered = [
+            "(*) Every application",
+            "Recommended: scrubs secrets",
+            "( ) Only the applications I list",
+            listed_note,
+        ];
+        assert!(!shows(&choose, &found, "Every application"), "{:#?}", shown(&choose, &found));
+        choose.row = Row::Desktop;
+        press(&mut choose, &[KeyCode::Enter]);
+        for text in offered {
+            assert!(shows(&choose, &found, text), "{text}: {:#?}", shown(&choose, &found));
+        }
+        press(&mut choose, &[KeyCode::Enter]);
+        assert!(!shows(&choose, &found, "Every application"), "{:#?}", shown(&choose, &found));
+    }
+
+    /// The notes under the applications wrap to the screen's width, so that they read whole on a
+    /// narrow terminal.
+    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
+    #[rstest]
+    #[case::narrow(60, 20)]
+    #[case::standard(80, 24)]
+    fn the_notes_of_the_applications_fit_the_screen(
+        found: Found,
+        #[case] width: u16,
+        #[case] height: u16,
+    ) {
+        let mut choose = Choose::new(&found, &preset(&found));
+        choose.row = Row::Desktop;
+        press(&mut choose, &[KeyCode::Enter]);
+        choose.row = Row::DesktopApps(DesktopApps::Listed);
+
+        let shown = screen_of(&choose, &found, width, height);
+
+        let rows: Vec<String> = shown
+            .content()
+            .chunks(usize::from(width))
+            // Without the scrollbar's column.
+            .map(|cells| {
+                cells[..cells.len() - 1].iter().map(ratatui::buffer::Cell::symbol).collect()
+            })
+            .collect();
+        let words =
+            rows.iter().flat_map(|row| row.split_whitespace()).collect::<Vec<_>>().join(" ");
+        for note in [
+            DESKTOP_ABOUT,
+            "Recommended: scrubs secrets",
+            "Starts once `atuin desktop-capture apps` lists them",
+        ] {
+            assert!(words.contains(note), "{note}: {rows:#?}");
+        }
+    }
+
+    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
+    #[rstest]
+    fn picking_the_listed_applications_sets_them(found: Found) {
+        let mut choose = Choose::new(&found, &preset(&found));
+        choose.row = Row::Desktop;
+        press(&mut choose, &[KeyCode::Enter, KeyCode::Down, KeyCode::Down]);
+        assert_eq!(choose.row, Row::DesktopApps(DesktopApps::Listed));
+        press(&mut choose, &[KeyCode::Enter]);
+        assert_eq!(choose.plan.desktop_apps, DesktopApps::Listed);
+        assert!(shows(&choose, &found, "(*) Only the applications I list"));
+    }
+
+    /// The screen says who reads the capture, whether desktop capture is on or off, and
+    /// regardless of which applications capture reads.
+    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
+    #[rstest]
+    #[case::off(None)]
+    #[case::every_application(Some(DesktopApps::All))]
+    #[case::the_listed_applications(Some(DesktopApps::Listed))]
+    fn desktop_capture_says_who_reads_it(found: Found, #[case] apps: Option<DesktopApps>) {
+        let mut choose = Choose::new(&found, &preset(&found));
+        if let Some(apps) = apps {
+            choose.row = Row::Desktop;
+            press(&mut choose, &[KeyCode::Enter]);
+            choose.plan.desktop_apps = apps;
+        }
+
+        let words = shown(&choose, &found)
+            .iter()
+            .flat_map(|row| row.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        assert!(words.contains(DESKTOP_ABOUT), "{words}");
+    }
+
     #[rstest]
     #[case::coloured(true)]
     #[case::without_colour(false)]
@@ -2802,7 +3040,8 @@ mod tests {
         } else {
             &["setup"]
         };
-        let plan = super::super::Cmd::parse_from(flags).plan(&found, Confirm::Ask).unwrap();
+        let plan =
+            super::super::Cmd::parse_from(flags).plan_at_screen(&found, Confirm::Ask).unwrap();
         let mut choose = on_page(&found, &plan, Page::Sync);
         let rows: Vec<_> = choose.rows().into_iter().map(|(row, _)| row).collect();
         assert_eq!(rows, [
@@ -2898,21 +3137,30 @@ mod tests {
     }
 
     /// With nothing to set up, there's nothing to do, unless Atuin is set up here already: then
-    /// turning it all off takes it out.
+    /// turning it all off takes it out. Enabling only desktop capture also makes a valid plan.
     #[rstest]
-    #[case::nothing_here(&[], false)]
-    #[case::set_up_here(&[Shell::Zsh], true)]
+    #[case::nothing_here(&[], false, false, false)]
+    #[case::set_up_shell_here(&[Shell::Zsh], false, false, true)]
+    #[case::disable_desktop_capture_only(&[], true, false, true)]
+    #[cfg_attr(
+        all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")),
+        case::enable_desktop_capture_only(&[], false, true, true)
+    )]
     fn nothing_chosen_is_a_plan_only_to_take_atuin_out(
         mut found: Found,
         #[case] inits: &[Shell],
+        #[case] found_desktop_capture: bool,
+        #[case] enable_desktop_capture: bool,
         #[case] is_plan: bool,
     ) {
         found.inits = inits.to_vec();
+        found.desktop_capture = found_desktop_capture;
         let mut choose = Choose::new(&found, &preset(&found));
         choose.plan.shell = ShellHistory(false);
         choose.plan.threads = Threads(false);
         choose.plan.agent_history = AgentHistory(false);
         choose.plan.mcp = Mcp(false);
+        choose.plan.desktop_capture = DesktopCapture(enable_desktop_capture);
         choose.plan.sync = Sync::Off(OffBecause::Chosen);
         // Sync may yet give it something to set up, so only the last page says so.
         choose.page = *choose.pages().last().expect("a page");

@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
-use super::{Harness, InstallHookError, TS_ATUIN_LINE, plugin_with_executable};
+use super::{
+    Harness, HookChange, HookChanges, HookSet, InstallHookError, TS_ATUIN_LINE,
+    plugin_with_executable,
+};
 use crate::atuin_exe::launch_path;
 use crate::dirs::home_dir;
 use crate::env::var_nonempty;
@@ -74,6 +77,11 @@ impl Pi {
     pub const fn flavour(self) -> Flavour {
         self.flavour
     }
+
+    /// Atuin's extension, in the directory that the agent loads extensions from.
+    fn extension_path(self) -> PathBuf {
+        self.flavour.agent_dir().joined("extensions").joined("atuin.ts")
+    }
 }
 
 impl Harness for Pi {
@@ -96,45 +104,35 @@ impl Harness for Pi {
         &["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"]
     }
 
-    /// Install the hooks on the current active user's machine
-    async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        const PLUGIN_SOURCE: &str = include_str!("../../../res/harnesstools/pi/atuin.ts");
-        const PLUGIN_NAME: &str = "atuin.ts";
+    /// The hooks are Atuin's extension, which carries the prompt hook along with the history
+    /// hooks.
+    async fn change_hooks(&self, changes: HookChanges) -> Result<HookSet, InstallHookError> {
+        const PLUGIN_SOURCE: &str = super::plugin_text!("pi/atuin.ts");
 
-        let extensions_dir = self.flavour.agent_dir().joined("extensions");
-
-        tokio::fs::create_dir_all(&extensions_dir).await?;
-
-        let extension_path = extensions_dir.joined(PLUGIN_NAME);
-        // Commands are recorded with the harness's own name as their author.
-        let mut source =
-            plugin_with_executable(PLUGIN_SOURCE, TS_ATUIN_LINE, launch_path().await?)?;
-        let author = r#"const ATUIN_AUTHOR = "pi";"#;
-        source
-            .replace_within(author, "pi", self.flavour.binary())
-            .expect("the plugin has the author line");
-
-        let already_installed = tokio::fs::read_to_string(&extension_path)
-            .await
-            .is_ok_and(|existing| existing == source);
-
-        if already_installed {
-            return Err(InstallHookError::AlreadyInstalled);
+        let path = self.extension_path();
+        match changes.history {
+            HookChange::Install => {
+                // Commands are recorded with the harness's own name as their author.
+                let mut source =
+                    plugin_with_executable(PLUGIN_SOURCE, TS_ATUIN_LINE, launch_path().await?)?;
+                let author = r#"const ATUIN_AUTHOR = "pi";"#;
+                source
+                    .replace_within(author, "pi", self.flavour.binary())
+                    .expect("the plugin has the author line");
+                super::write_own_file(&path, &source).await?;
+            }
+            HookChange::Remove => super::remove_own_file(&path).await?,
+            HookChange::Keep => {}
         }
-
-        tokio::fs::write(&extension_path, source).await?;
-
-        Ok(extension_path)
+        self.hooks().await
     }
 
-    async fn has_hooks(&self) -> Result<bool, InstallHookError> {
-        super::own_file_exists(&self.flavour.agent_dir().joined("extensions").joined("atuin.ts"))
-            .await
-    }
-
-    async fn uninstall_hooks(&self) -> Result<bool, InstallHookError> {
-        super::remove_own_file(&self.flavour.agent_dir().joined("extensions").joined("atuin.ts"))
-            .await
+    async fn hooks(&self) -> Result<HookSet, InstallHookError> {
+        let history = super::own_file_exists(&self.extension_path()).await?;
+        Ok(HookSet {
+            history,
+            prompt: false,
+        })
     }
 
     /// `pi --session <file>` when the session's file is known: pi opens a file in place from

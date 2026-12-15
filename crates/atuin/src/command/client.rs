@@ -26,6 +26,9 @@ mod account;
 #[cfg(feature = "daemon")]
 mod daemon;
 
+#[cfg_attr(not(feature = "desktop-capture"), path = "client/desktop_capture/unavailable.rs")]
+mod desktop_capture;
+
 #[cfg(all(feature = "ai", feature = "daemon"))]
 mod ai_sessions;
 
@@ -98,6 +101,10 @@ pub enum Cmd {
     #[cfg(feature = "daemon")]
     #[command(subcommand)]
     Output(output::Cmd),
+
+    #[cfg(feature = "desktop-capture")]
+    #[command(subcommand, about = fl!("cmd-desktop-capture"))]
+    DesktopCapture(desktop_capture::Cmd),
 
     #[command(about = fl!("cmd-stats"))]
     Stats(stats::Cmd),
@@ -314,9 +321,16 @@ impl Cmd {
         #[cfg(not(feature = "ai"))]
         let use_multi_thread_runtime = false;
 
-        let Some(future) = self.run_inner()? else {
-            // The command was handled synchronously; return.
-            return Ok(());
+        // A session's login runs `desktop-capture login`, which must never fail the login, even
+        // when the settings do not load.
+        let at_login = self.is_desktop_capture_login();
+
+        let future = match self.run_inner() {
+            Ok(Some(future)) => future,
+            // The command was handled synchronously.
+            Ok(None) => return Ok(()),
+            Err(_) if at_login => return Ok(()),
+            Err(err) => return Err(err),
         };
 
         let runtime = if use_multi_thread_runtime {
@@ -357,6 +371,13 @@ impl Cmd {
         // Logging is set up from the settings, so what loading them logs waits for it.
         let (settings, held) = HeldEvents::hold(Settings::new);
         let settings = settings.wrap_err("could not load client settings")?;
+        #[cfg(feature = "desktop-capture")]
+        if self.is_desktop_capture_login()
+            && (!settings.desktop_capture.enabled || !settings.daemon.enabled)
+        {
+            drop(sink);
+            return Ok(None);
+        }
         let logging = self
             .log_config(&settings)
             .map_or_else(LogCtx::without_logs, |config| LogCtx::try_enable("atuin", &config))
@@ -405,6 +426,8 @@ impl Cmd {
             // Opens the databases itself, once no other daemon can be using them.
             #[cfg(feature = "daemon")]
             Self::Daemon(cmd) => return cmd.run(Arc::new(settings)).await,
+            #[cfg(feature = "desktop-capture")]
+            Self::DesktopCapture(cmd) => return cmd.run(&settings).await,
             Self::InternalDecoy => {
                 userio::log::error!("client-internal-decoy");
                 std::process::exit(1);
@@ -422,7 +445,7 @@ impl Cmd {
         let theme = theme_manager.load_theme(theme_name.as_str());
 
         match self {
-            Self::Setup(setup) => setup.run(&settings, &db, &sqlite_store).await,
+            Self::Setup(setup) => setup.run(&Arc::new(settings), &db, &sqlite_store).await,
             Self::Import(import) => {
                 import.run(&db).await?;
                 // Sync sends the record store, and the importers only write the history database.
@@ -494,6 +517,9 @@ impl Cmd {
 
             #[cfg(feature = "daemon")]
             Self::Daemon(_) => unreachable!(),
+
+            #[cfg(feature = "desktop-capture")]
+            Self::DesktopCapture(_) => unreachable!(),
 
             #[cfg(feature = "octavo")]
             Self::Workspace(_) => unreachable!(),
@@ -571,6 +597,7 @@ impl Cmd {
             #[cfg(feature = "ai")]
             Self::Ai(cmd) if cmd.is_widget() => Some(Quiet::Drop),
             Self::Internal(_) => Some(Quiet::Drop),
+            _ if self.is_desktop_capture_login() => Some(Quiet::Drop),
             _ => None,
         }
     }
@@ -596,7 +623,18 @@ impl Cmd {
 
             Self::Wrapped { .. } => Some(wrapped::log_config()),
 
+            _ if self.is_desktop_capture_login() => None,
+
             _ => Some(LogConfig::stderr_only()),
+        }
+    }
+
+    /// Returns whether this is the `desktop-capture login` that a session's login runs.
+    const fn is_desktop_capture_login(&self) -> bool {
+        match self {
+            #[cfg(feature = "desktop-capture")]
+            Self::DesktopCapture(cmd) => cmd.is_login(),
+            _ => false,
         }
     }
 }

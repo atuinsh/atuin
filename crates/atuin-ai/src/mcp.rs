@@ -45,6 +45,7 @@ use strum::IntoEnumIterator;
 use tokio::sync::Mutex;
 
 use crate::commands::session::harness_name;
+use crate::tools::desktop::DesktopTools;
 use crate::tools::output::search::AtuinOutputSearchToolCall;
 use crate::tools::session::caller::{Caller, OwnSession};
 use crate::tools::session::list::AtuinThreadsListToolCall;
@@ -61,6 +62,7 @@ struct AtuinMcp {
     own_session: OwnSession,
     replacement: Option<Mutex<Option<Arc<Replacement>>>>,
     octavo: Option<Arc<Remote>>,
+    desktop: DesktopTools,
 }
 
 /// Keep the original stdio session alive across an upgrade. A fresh server handles
@@ -118,7 +120,7 @@ fn needs_daemon(tool: &str) -> bool {
             | "atuin_ai_session_search"
             | "atuin_ai_session_list"
             | "atuin_ai_session_read"
-    )
+    ) || DesktopTools::definitions().iter().any(|t| t.name == tool)
 }
 
 impl AtuinMcp {
@@ -183,12 +185,14 @@ struct Remote {
 
 const FEEDBACK_TOOL: &str = "atuin_submit_feedback";
 
-/// Octavo replaces the local thread tools. Feedback always belongs to the local server.
-fn listed_tools(octavo: Option<&[Tool]>, feedback: bool) -> Vec<Tool> {
+/// Octavo replaces the local thread tools. Feedback always belongs to the local server. The
+/// desktop capture tools are local, so they stay in either case, once the store exists.
+fn listed_tools(settings: &Settings, octavo: Option<&[Tool]>, feedback: bool) -> Vec<Tool> {
     TOOLS
         .iter()
         .filter(|t| octavo.is_none() || !t.name.starts_with("atuin_threads_"))
         .filter(|t| feedback || t.name != FEEDBACK_TOOL)
+        .chain(DesktopTools::listed(settings))
         .chain(octavo.unwrap_or_default().iter().filter(|t| t.name != FEEDBACK_TOOL))
         .cloned()
         .collect()
@@ -378,6 +382,7 @@ impl ServerHandler for AtuinMcp {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let tools = listed_tools(
+            &self.settings,
             self.octavo.as_ref().map(|remote| &remote.tools[..]),
             self.settings.mcp_feedback_enabled().await,
         );
@@ -453,9 +458,10 @@ impl ServerHandler for AtuinMcp {
                 }
             }
             FEEDBACK_TOOL if feedback => self.submit_feedback(arguments, &caller).await,
-            name => {
-                return Err(ErrorData::invalid_params(format!("unknown tool: {name}"), None));
-            }
+            name => match self.desktop.call(name, arguments, &self.settings).await {
+                Some(outcome) => outcome,
+                None => return Err(unknown_tool(name)),
+            },
         };
 
         let result = match outcome {
@@ -537,6 +543,10 @@ fn always_load() -> MetaObject {
     meta
 }
 
+fn unknown_tool(name: &str) -> ErrorData {
+    ErrorData::invalid_params(format!("unknown tool: {name}"), None)
+}
+
 fn parse<T: serde::de::DeserializeOwned>(tool: &str, arguments: JsonObject) -> Result<T, String> {
     tools::parse_arguments(&TOOLS, tool, arguments)
 }
@@ -596,6 +606,7 @@ pub async fn run(
         own_session,
         replacement,
         octavo: octavo.filter(|remote| !remote.tools.is_empty()),
+        desktop: DesktopTools::default(),
     }
     .serve(rmcp::transport::stdio())
     .await?;
@@ -823,11 +834,35 @@ mod tests {
     /// every session, so the block must stay small.
     const MAX_INSTRUCTIONS_LEN: usize = 2_000;
 
+    /// The names of the desktop capture tools that this build has.
+    fn desktop_tool_names() -> impl Iterator<Item = &'static str> {
+        DesktopTools::definitions().iter().map(|t| t.name.as_ref())
+    }
+
+    /// A tool that asks the daemon goes through the worker that replaces a daemon of another
+    /// build, so the tool keeps working after an upgrade.
+    #[rstest]
+    fn the_tools_that_ask_the_daemon_need_the_daemon() {
+        let mut daemon_tools = vec![
+            "atuin_output",
+            "atuin_output_search",
+            "atuin_threads_search",
+            "atuin_threads_list",
+            "atuin_threads_read",
+        ];
+        daemon_tools.extend(desktop_tool_names());
+        for tool in tool_definitions().iter().chain(DesktopTools::definitions()) {
+            let name = tool.name.as_ref();
+            assert_eq!(needs_daemon(name), daemon_tools.contains(&name), "{name}");
+        }
+    }
+
     #[rstest]
     fn tool_definitions_list_all_tools_but_feedback_as_read_only() {
-        let tools = tool_definitions();
+        let mut tools = tool_definitions();
+        tools.extend(DesktopTools::definitions().iter().cloned());
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-        assert_eq!(names, [
+        let mut expected = vec![
             "atuin_history",
             "atuin_output",
             "atuin_output_search",
@@ -835,7 +870,9 @@ mod tests {
             "atuin_threads_list",
             "atuin_threads_read",
             "atuin_submit_feedback",
-        ]);
+        ];
+        expected.extend(desktop_tool_names());
+        assert_eq!(names, expected);
 
         for tool in tools.iter().filter(|t| t.name != "atuin_submit_feedback") {
             assert_eq!(tool.annotations.as_ref().unwrap().read_only_hint, Some(true));
@@ -857,10 +894,13 @@ mod tests {
     #[rstest]
     fn feedback_off_leaves_the_feedback_tool_out(#[values(true, false)] remote: bool) {
         let tools = [octavo_tool("search_threads"), octavo_tool(FEEDBACK_TOOL)];
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::utc();
+        settings.data_dir = dir.path().to_path_buf().try_into().unwrap();
         let octavo = remote.then_some(tools.as_slice());
-        let listed = listed_tools(octavo, false);
+        let listed = listed_tools(&settings, octavo, false);
         assert!(listed.iter().all(|t| t.name != FEEDBACK_TOOL));
-        assert_eq!(listed.len() + 1, listed_tools(octavo, true).len());
+        assert_eq!(listed.len() + 1, listed_tools(&settings, octavo, true).len());
     }
 
     #[rstest]
@@ -928,6 +968,9 @@ mod tests {
             .is_ok()
         );
         for tool in &tool_definitions()[2..] {
+            assert_eq!(tool.input_schema["additionalProperties"], false, "{}", tool.name);
+        }
+        for tool in DesktopTools::definitions() {
             assert_eq!(tool.input_schema["additionalProperties"], false, "{}", tool.name);
         }
     }
@@ -1016,8 +1059,12 @@ mod tests {
 
     #[rstest]
     fn octavo_thread_tools_replace_the_local_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::utc();
+        settings.data_dir = dir.path().to_path_buf().try_into().unwrap();
         let octavo = ["search_threads", "get_thread"].map(octavo_tool).to_vec();
-        let names: Vec<_> = listed_tools(Some(&octavo), true).into_iter().map(|t| t.name).collect();
+        let names: Vec<_> =
+            listed_tools(&settings, Some(&octavo), true).into_iter().map(|t| t.name).collect();
         assert_eq!(names, [
             "atuin_history",
             "atuin_output",
@@ -1026,7 +1073,7 @@ mod tests {
             "search_threads",
             "get_thread",
         ]);
-        assert_eq!(listed_tools(None, true).len(), TOOLS.len());
+        assert_eq!(listed_tools(&settings, None, true).len(), TOOLS.len());
     }
 
     #[rstest]
@@ -1108,5 +1155,60 @@ mod tests {
         assert!(instructions.contains("atuin_threads_list"));
         assert!(instructions.contains("atuin_threads_read"));
         assert!(instructions.len() < MAX_INSTRUCTIONS_LEN, "instructions should stay concise");
+    }
+
+    #[cfg(feature = "desktop-capture")]
+    mod desktop_capture {
+        use rstest::rstest;
+
+        use super::*;
+
+        /// Puts a file in the desktop capture directory, which makes the directory count as a
+        /// store.
+        fn make_desktop_store(settings: &Settings) {
+            let store = settings.desktop_capture_dir();
+            fs_err::create_dir_all(&store).unwrap();
+            fs_err::write(store.join("db-1"), "").unwrap();
+        }
+
+        #[rstest]
+        fn desktop_tools_are_listed_beside_octavo_tools() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut settings = Settings::utc();
+            settings.data_dir = dir.path().to_path_buf().try_into().unwrap();
+            make_desktop_store(&settings);
+            let octavo = ["search_threads", "get_thread"].map(octavo_tool).to_vec();
+            let names: Vec<_> =
+                listed_tools(&settings, Some(&octavo), true).into_iter().map(|t| t.name).collect();
+            let mut expected = vec![
+                "atuin_history",
+                "atuin_output",
+                "atuin_output_search",
+                "atuin_submit_feedback",
+            ];
+            expected.extend(desktop_tool_names());
+            expected.extend(["search_threads", "get_thread"]);
+            assert_eq!(names, expected);
+        }
+
+        #[rstest]
+        #[case::with_the_store(true, 10)]
+        #[case::without_the_store(false, 7)]
+        fn desktop_tools_are_listed_when_the_store_exists(
+            #[case] exists: bool,
+            #[case] count: usize,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut settings = Settings::utc();
+            settings.data_dir = dir.path().to_path_buf().try_into().unwrap();
+            if exists {
+                make_desktop_store(&settings);
+            }
+
+            let tools = listed_tools(&settings, None, true);
+
+            assert_eq!(tools.len(), count);
+            assert_eq!(tools.iter().any(|t| t.name == "atuin_desktop_read"), exists);
+        }
     }
 }

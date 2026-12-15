@@ -344,6 +344,18 @@ pub(super) async fn update_config_file(changes: Vec<(&str, Value)>) -> Result<()
     Ok(())
 }
 
+/// The value of `desktop_capture.apps` that selects every application.
+#[cfg(feature = "desktop-capture")]
+pub(super) fn every_app_value() -> Value {
+    Value::from(atuin_client::settings::desktop_capture::ALL)
+}
+
+/// The value of `desktop_capture.apps` that lists `names`.
+#[cfg(feature = "desktop-capture")]
+pub(super) fn listed_apps_value<'a>(names: impl IntoIterator<Item = &'a str>) -> Value {
+    Value::Array(names.into_iter().collect())
+}
+
 #[derive(Args, Debug)]
 pub struct PrintCmd {
     #[arg(help = fl!("arg-config-print-key"))]

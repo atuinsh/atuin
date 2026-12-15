@@ -16,10 +16,13 @@ use atuin_kv::database::Database as KvDatabase;
 use atuin_scripts::database::Database as ScriptsDatabase;
 use eyre::{Context, Result};
 
+use crate::desktop_capture::DesktopCapture;
 #[cfg(feature = "ai")]
 use crate::grpc::ai::interrupt::pb::interrupt_server::InterruptServer;
 #[cfg(feature = "ai")]
 use crate::grpc::ai::session::pb::ai_session_server::AiSessionServer;
+#[cfg(feature = "desktop-capture")]
+use crate::grpc::desktop_capture::pb::desktop_capture_server::DesktopCaptureServer;
 use crate::grpc::history::pb::history_server::HistoryServer;
 use crate::grpc::userio::pb::user_io_server::UserIoServer;
 use crate::service::address::DaemonListener;
@@ -29,6 +32,8 @@ use crate::session_capture::AiHarnessSessionCapture;
 pub mod client;
 pub mod components;
 pub mod daemon;
+#[cfg_attr(not(feature = "desktop-capture"), path = "desktop_capture/unavailable.rs")]
+mod desktop_capture;
 mod disk_budget;
 pub mod events;
 mod flusher;
@@ -48,12 +53,23 @@ mod sync;
 
 // Re-export core daemon types for convenience
 // Re-export client helpers
-pub use client::HistoryClient;
 #[cfg(feature = "ai")]
 pub use client::{AiClient, InterruptClient, ThreadsClient};
+pub use client::{DaemonStatusError, HistoryClient};
+#[cfg(feature = "desktop-capture")]
+pub use client::{
+    DeleteFilter, DesktopCaptureClient, RecentActivityQuery, SearchQuery, SegmentsFilter,
+    SnapshotChoice, SnapshotsBudget, TallyFilter,
+};
 // Re-export components
 pub use components::SearchComponent;
 pub use daemon::{AnyComponent, Daemon, DaemonBuilder, DaemonHandle};
+#[cfg(feature = "desktop-capture")]
+pub use desktop_capture::{
+    HELPER_NAME, Requested, StopFile, StopFileError, helper_path,
+    signing::{Signing, SigningError, SigningFiles},
+    store_exists,
+};
 pub use events::DaemonEvent;
 pub use history_journal::{
     CmdCancelError, CmdDeleteError, CmdEvent, CmdFinishError, CmdRebuildError, FinishedCmd,
@@ -225,12 +241,17 @@ pub async fn boot(
     // Start all components first (so gRPC services can work)
     daemon.start_components().await?;
 
+    // Open desktop capture only after every fallible boot step has succeeded so the supervisor
+    // is never leaked by an early boot failure.
+    let desktop_capture = Arc::new(DesktopCapture::open(&settings).await);
+
     // Spawn config file watcher to reload settings on changes
     if let Ok(watcher) = global_settings_watcher() {
         let mut settings_rx = watcher.subscribe();
         let watcher_handle = handle.clone();
         #[cfg(feature = "ai")]
         let ai_session_capture = ai_session_capture.clone();
+        let desktop_capture = Arc::clone(&desktop_capture);
         #[cfg(feature = "ai")]
         let interrupt_watcher = interrupt_engine.clone();
         tokio::spawn(async move {
@@ -241,6 +262,7 @@ pub async fn boot(
                 let new_settings = (*settings_rx.borrow()).clone();
                 #[cfg(feature = "ai")]
                 ai_session_capture.set_capture(new_settings.threads.enabled);
+                desktop_capture.apply_settings(&new_settings);
                 #[cfg(feature = "ai")]
                 interrupt_watcher.apply_settings(&new_settings);
                 watcher_handle.apply_settings(new_settings).await;
@@ -270,6 +292,10 @@ pub async fn boot(
         #[cfg(feature = "ai")]
         interrupt: interrupt_service,
         userio: UserIoServer::new(userio),
+        #[cfg(feature = "desktop-capture")]
+        desktop_capture: DesktopCaptureServer::new(grpc::DesktopCaptureService::new(Arc::clone(
+            &desktop_capture,
+        ))),
         #[cfg(feature = "octavo")]
         octavo: grpc::octavo::pb::threads_server::ThreadsServer::new(grpc::OctavoService::new(
             octavo,
@@ -284,6 +310,7 @@ pub async fn boot(
     #[cfg(feature = "ai")]
     interrupt_engine.stop();
     daemon.stop_components().await;
+    desktop_capture.shutdown().await;
 
     run_result?;
     tracing::info!("daemon shut down complete");

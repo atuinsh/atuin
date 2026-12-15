@@ -60,63 +60,56 @@ fn state(doc: &mut DocumentMut) -> Result<&mut dyn TableLike, InstallHookError> 
         .ok_or(MALFORMED)
 }
 
-/// Record the hooks running `atuin hook <harness>` in `home/hooks.json` as trusted in `config`,
-/// returning whether that changed it.
-pub(super) async fn trust(
+/// The `hooks.json` of Codex home `home`, null where there is none.
+pub(super) async fn read_hooks(home: &Path) -> Result<Value, InstallHookError> {
+    match tokio::fs::read_to_string(home.join("hooks.json")).await {
+        Ok(text) => Ok(serde_json::from_str(&text)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Brings the trust in `config` in line with Atuin's hooks in `home/hooks.json`.
+///
+/// Each hook that runs `atuin hook <harness>` gets trusted where it is. `before` is the
+/// `hooks.json` from before Atuin changed it. Each of Atuin's hooks in `before` loses its trust if
+/// its place doesn't hold one of Atuin's hooks now.
+///
+/// Codex keys trust by where a hook is, so a user's hook after one of Atuin's that came out moves
+/// up and needs trusting again. Atuin adds its own hooks last, so that's rare.
+pub(super) async fn sync(
     home: &Path,
     harness: &str,
     mut config: Config,
-) -> Result<bool, InstallHookError> {
+    before: &Value,
+) -> Result<(), InstallHookError> {
+    let now = read_hooks(home).await?;
+    let (old, new) = (atuin_hooks(before, harness), atuin_hooks(&now, harness));
+    if old.is_empty() && new.is_empty() {
+        return Ok(());
+    }
     let hooks_path =
         AbsPathBuf::canonicalize_async(home).await?.into_path_buf().joined("hooks.json");
-    let hooks: Value = serde_json::from_str(&tokio::fs::read_to_string(&hooks_path).await?)?;
-    let mut changed = false;
     let state = state(&mut config.doc)?;
-    for (event, group, handler, hash) in atuin_hooks(&hooks, harness) {
-        let key = format!("{}:{event}:{group}:{handler}", hooks_path.display());
-        let hook = state
-            .entry(&key)
+    let mut changed = false;
+    for gone in old.iter().filter(|old| !new.iter().any(|new| new.is_at(old))) {
+        changed |= state.remove(&gone.key(&hooks_path)).is_some();
+    }
+    for hook in new {
+        let entry = state
+            .entry(&hook.key(&hooks_path))
             .or_insert_with(|| Item::Table(Table::new()))
             .as_table_like_mut()
             .ok_or(InstallHookError::Malformed("a hook's state in Codex's config.toml"))?;
-        if hook.get("trusted_hash").and_then(Item::as_str) != Some(hash.as_str()) {
-            hook.insert("trusted_hash", toml_edit::value(hash));
+        if entry.get("trusted_hash").and_then(Item::as_str) != Some(hook.hash.as_str()) {
+            entry.insert("trusted_hash", toml_edit::value(hook.hash));
             changed = true;
         }
     }
     if changed {
         tokio::fs::write(&config.path, config.doc.to_string()).await?;
     }
-    Ok(changed)
-}
-
-/// Forget the trust of the hooks running `atuin hook <harness>` in `home/hooks.json`, before
-/// they're taken out, returning whether that changed `config`. Codex keys trust by where a hook
-/// is, so a user's hook after atuin's in the same stage moves up and needs trusting again; atuin
-/// adds its own last, so that's rare.
-pub(super) async fn untrust(
-    home: &Path,
-    harness: &str,
-    mut config: Config,
-) -> Result<bool, InstallHookError> {
-    let text = match tokio::fs::read_to_string(home.join("hooks.json")).await {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err.into()),
-    };
-    let hooks: Value = serde_json::from_str(&text)?;
-    let hooks_path =
-        AbsPathBuf::canonicalize_async(home).await?.into_path_buf().joined("hooks.json");
-    let state = state(&mut config.doc)?;
-    let mut changed = false;
-    for (event, group, handler, _) in atuin_hooks(&hooks, harness) {
-        let key = format!("{}:{event}:{group}:{handler}", hooks_path.display());
-        changed |= state.remove(&key).is_some();
-    }
-    if changed {
-        tokio::fs::write(&config.path, config.doc.to_string()).await?;
-    }
-    Ok(changed)
+    Ok(())
 }
 
 fn implicit() -> Item {
@@ -125,26 +118,53 @@ fn implicit() -> Item {
     Item::Table(table)
 }
 
-/// The hooks running `atuin hook <harness>` in a `hooks.json`, as atuin installs them (a
-/// command alone): each one's event, as the trust key names it, where it is (its group and its
-/// place in it), and the hash Codex trusts it by.
-fn atuin_hooks(hooks: &Value, harness: &str) -> Vec<(&'static str, usize, usize, String)> {
+/// A hook running `atuin hook <harness>` in a `hooks.json`, as Atuin installs it: a command alone.
+struct AtuinHook {
+    /// The hook's event, as the trust key names it.
+    event: &'static str,
+    /// The hook's group in the event.
+    group: usize,
+    /// The hook's place in its group.
+    handler: usize,
+    /// The hash that Codex trusts the hook by.
+    hash: String,
+}
+
+impl AtuinHook {
+    /// The key of the hook's trust, where `hooks_path` is the path of `hooks.json` in Codex's real
+    /// home.
+    fn key(&self, hooks_path: &Path) -> String {
+        format!("{}:{}:{}:{}", hooks_path.display(), self.event, self.group, self.handler)
+    }
+
+    fn is_at(&self, other: &Self) -> bool {
+        (self.event, self.group, self.handler) == (other.event, other.group, other.handler)
+    }
+}
+
+/// The hooks running `atuin hook <harness>` in the `hooks.json` `hooks`.
+fn atuin_hooks(hooks: &Value, harness: &str) -> Vec<AtuinHook> {
     let mut found = Vec::new();
     for (event, key) in EVENTS {
         let Some(groups) = hooks["hooks"][event].as_array() else {
             continue;
         };
-        for (g, group) in groups.iter().enumerate() {
+        for (group_at, group) in groups.iter().enumerate() {
             let Some(handlers) = group["hooks"].as_array() else {
                 continue;
             };
-            for (h, handler) in handlers.iter().enumerate() {
+            for (handler_at, handler) in handlers.iter().enumerate() {
                 let Some(command) = handler["command"].as_str() else {
                     continue;
                 };
                 let installed = *handler == json!({"type": "command", "command": command});
                 if installed && invokes_atuin_hook(command, harness) {
-                    found.push((*key, g, h, hash(key, &group["matcher"], command)));
+                    found.push(AtuinHook {
+                        event: key,
+                        group: group_at,
+                        handler: handler_at,
+                        hash: hash(key, &group["matcher"], command),
+                    });
                 }
             }
         }
@@ -206,9 +226,42 @@ mod tests {
         assert_eq!(hash(event, &json!("^Bash$"), command), expected);
     }
 
+    /// The hash of a hook without a matcher is the one that Codex records.
+    #[rstest]
+    fn matcherless_hashes_are_codexs() {
+        assert_eq!(
+            hash("user_prompt_submit", &Value::Null, COMMAND),
+            "sha256:e77fc673550ea474feaadc440987319d92c6160b0fcdead434f300bb3f983787"
+        );
+    }
+
+    /// The keys and hashes of the trust that `home/config.toml` records. A config without a
+    /// `hooks.state` table records none.
+    fn trusted(home: &Path) -> Vec<(String, String)> {
+        let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        let config: toml_edit::DocumentMut = text.parse().unwrap();
+        let state = config.get("hooks").and_then(|hooks| hooks.get("state"));
+        let Some(state) = state.and_then(Item::as_table_like) else {
+            return Vec::new();
+        };
+        state
+            .iter()
+            .map(|(key, hook)| (key.to_owned(), hook["trusted_hash"].as_str().unwrap().to_owned()))
+            .collect()
+    }
+
+    /// The path of `hooks.json` in the trust keys of Codex home `home`.
+    fn hooks_path(home: &Path) -> PathBuf {
+        AbsPathBuf::canonicalize(home).unwrap().into_path_buf().joined("hooks.json")
+    }
+
+    fn write_hooks(home: &Path, hooks: &Value) {
+        std::fs::write(home.join("hooks.json"), hooks.to_string()).unwrap();
+    }
+
     #[rstest]
     #[tokio::test]
-    async fn trusts_and_untrusts_matcherless_user_prompt_and_stop_hooks() {
+    async fn trusts_and_forgets_matcherless_user_prompt_and_stop_hooks() {
         let home = tempfile::tempdir().unwrap();
         let hooks = json!({
             "hooks": {
@@ -217,62 +270,75 @@ mod tests {
                 "Stop": [{"hooks": [{"type": "command", "command": COMMAND}]}],
             }
         });
-        std::fs::write(home.path().join("hooks.json"), hooks.to_string()).unwrap();
+        write_hooks(home.path(), &hooks);
 
-        let config_of = || config(home.path());
-        assert!(trust(home.path(), "codex", config_of().await.unwrap()).await.unwrap());
+        sync(home.path(), "codex", config(home.path()).await.unwrap(), &Value::Null).await.unwrap();
 
-        let path =
-            AbsPathBuf::canonicalize(home.path()).unwrap().into_path_buf().joined("hooks.json");
-        let text = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
-        let doc: toml_edit::DocumentMut = text.parse().unwrap();
-        let state = doc["hooks"]["state"].as_table_like().unwrap();
-        assert_eq!(
-            state.get(&format!("{}:user_prompt_submit:0:0", path.display())).unwrap()
-                ["trusted_hash"]
-                .as_str()
-                .unwrap(),
-            hash("user_prompt_submit", &Value::Null, COMMAND)
-        );
-        assert_eq!(
-            state.get(&format!("{}:stop:0:0", path.display())).unwrap()["trusted_hash"]
-                .as_str()
-                .unwrap(),
-            hash("stop", &Value::Null, COMMAND)
-        );
-        assert!(untrust(home.path(), "codex", config_of().await.unwrap()).await.unwrap());
+        let path = hooks_path(home.path());
+        pretty_assertions::assert_eq!(trusted(home.path()), [
+            (
+                format!("{}:session_start:0:0", path.display()),
+                hash("session_start", &json!(".*"), COMMAND)
+            ),
+            (
+                format!("{}:user_prompt_submit:0:0", path.display()),
+                hash("user_prompt_submit", &Value::Null, COMMAND)
+            ),
+            (format!("{}:stop:0:0", path.display()), hash("stop", &Value::Null, COMMAND)),
+        ]);
+
+        write_hooks(home.path(), &json!({"hooks": {}}));
+        sync(home.path(), "codex", config(home.path()).await.unwrap(), &hooks).await.unwrap();
+        assert!(trusted(home.path()).is_empty());
     }
 
     fn installed() -> Value {
         json!({"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND}]})
     }
 
-    /// Untrusting forgets the trust of atuin's hooks, and only theirs.
+    /// Taking Atuin's hooks out forgets their trust, and only theirs.
     #[rstest]
     #[tokio::test]
-    async fn untrusting_forgets_atuins_hooks_alone() {
+    async fn atuins_hooks_alone_lose_their_trust() {
         let home = tempfile::tempdir().unwrap();
         let theirs = json!({"matcher": "", "hooks": [{"type": "command", "command": "echo hi"}]});
         let hooks =
             json!({"hooks": {"PreToolUse": [theirs, installed()], "PostToolUse": [installed()]}});
-        std::fs::write(home.path().join("hooks.json"), hooks.to_string()).unwrap();
-        let path =
-            AbsPathBuf::canonicalize(home.path()).unwrap().into_path_buf().joined("hooks.json");
-        let their_key = format!("{}:pre_tool_use:0:0", path.display());
+        write_hooks(home.path(), &hooks);
+        let their_key = format!("{}:pre_tool_use:0:0", hooks_path(home.path()).display());
         // A literal key, as a Windows path's backslashes would be escapes in a quoted one.
         let before = format!("[hooks.state.'{their_key}']\ntrusted_hash = \"sha256:theirs\"\n");
         std::fs::write(home.path().join("config.toml"), before).unwrap();
         let config_of = || config(home.path());
-        trust(home.path(), "codex", config_of().await.unwrap()).await.unwrap();
+        sync(home.path(), "codex", config_of().await.unwrap(), &Value::Null).await.unwrap();
 
-        assert!(untrust(home.path(), "codex", config_of().await.unwrap()).await.unwrap());
-        assert!(!untrust(home.path(), "codex", config_of().await.unwrap()).await.unwrap());
+        let theirs_alone = json!({"hooks": {"PreToolUse": [theirs]}});
+        write_hooks(home.path(), &theirs_alone);
+        sync(home.path(), "codex", config_of().await.unwrap(), &hooks).await.unwrap();
 
-        let text = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
-        let config: toml_edit::DocumentMut = text.parse().unwrap();
-        let state = config["hooks"]["state"].as_table_like().unwrap();
-        let keys: Vec<_> = state.iter().map(|(key, _)| key.to_owned()).collect();
-        assert_eq!(keys, [their_key]);
+        assert_eq!(trusted(home.path()), [(their_key, "sha256:theirs".to_owned())]);
+    }
+
+    /// The trust of a hook of Atuin's that stays where it is stays, as the hooks around it come
+    /// out.
+    #[rstest]
+    #[tokio::test]
+    async fn the_hooks_that_stay_keep_their_trust() {
+        let home = tempfile::tempdir().unwrap();
+        let prompt = json!({"hooks": [{"type": "command", "command": COMMAND}]});
+        let hooks = json!({"hooks": {"PreToolUse": [installed()], "UserPromptSubmit": [prompt]}});
+        write_hooks(home.path(), &hooks);
+        let config_of = || config(home.path());
+        sync(home.path(), "codex", config_of().await.unwrap(), &Value::Null).await.unwrap();
+
+        write_hooks(home.path(), &json!({"hooks": {"UserPromptSubmit": [prompt]}}));
+        sync(home.path(), "codex", config_of().await.unwrap(), &hooks).await.unwrap();
+
+        let key = format!("{}:user_prompt_submit:0:0", hooks_path(home.path()).display());
+        assert_eq!(trusted(home.path()), [(
+            key,
+            hash("user_prompt_submit", &Value::Null, COMMAND)
+        )]);
     }
 
     /// Atuin's hooks are trusted where they are, beside the user's, which are left untrusted;
@@ -289,23 +355,18 @@ mod tests {
             "PostToolUse": [installed()],
             "PostToolUseFailure": [installed()],
         }});
-        std::fs::write(home.path().join("hooks.json"), hooks.to_string()).unwrap();
-        std::fs::write(home.path().join("config.toml"), before).unwrap();
+        write_hooks(home.path(), &hooks);
+        let config_path = home.path().join("config.toml");
+        std::fs::write(&config_path, before).unwrap();
 
         let config_of = || config(home.path());
-        assert!(trust(home.path(), "codex", config_of().await.unwrap()).await.unwrap());
-        assert!(!trust(home.path(), "codex", config_of().await.unwrap()).await.unwrap());
+        sync(home.path(), "codex", config_of().await.unwrap(), &Value::Null).await.unwrap();
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        sync(home.path(), "codex", config_of().await.unwrap(), &hooks).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), text);
 
-        let path =
-            AbsPathBuf::canonicalize(home.path()).unwrap().into_path_buf().joined("hooks.json");
-        let text = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
-        let config: toml_edit::DocumentMut = text.parse().unwrap();
-        let state = config["hooks"]["state"].as_table_like().unwrap();
-        let trusted: Vec<(String, String)> = state
-            .iter()
-            .map(|(key, hook)| (key.to_owned(), hook["trusted_hash"].as_str().unwrap().to_owned()))
-            .collect();
-        pretty_assertions::assert_eq!(trusted, [
+        let path = hooks_path(home.path());
+        pretty_assertions::assert_eq!(trusted(home.path()), [
             (
                 format!("{}:pre_tool_use:1:0", path.display()),
                 hash("pre_tool_use", &json!("^Bash$"), COMMAND)
@@ -334,7 +395,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("dotfiles.json"), real.join("hooks.json"))
             .unwrap();
 
-        trust(&home, "codex", config(&home).await.unwrap()).await.unwrap();
+        sync(&home, "codex", config(&home).await.unwrap(), &Value::Null).await.unwrap();
         let text = std::fs::read_to_string(real.join("config.toml")).unwrap();
         let real = AbsPathBuf::canonicalize(&real).unwrap();
         assert!(text.contains(&format!("{}:pre_tool_use:0:0", real.join("hooks.json").display())));

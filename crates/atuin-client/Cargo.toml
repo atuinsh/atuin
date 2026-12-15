@@ -22,6 +22,8 @@ octavo = ["ai", "dep:mlua"]
 # Derive the protobuf enum traits on domain enums the daemon and atuin-octavo extern-path into
 # their codegen.
 proto = ["dep:prost"]
+# The `[desktop_capture]` settings. A build without it skips that section of the config.
+desktop-capture = []
 # Statically link (vendor) OpenSSL for native-tls instead of using the system
 # libssl. Used for portable release artifacts; a no-op on macOS/Windows.
 vendored-tls = ["reqwest?/native-tls-vendored"]
