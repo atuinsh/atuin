@@ -55,6 +55,8 @@ agent) and their stated reason for running it. You can also
 Press <kbd>Ctrl</kbd>+<kbd>R</kbd> and type part of a command. Press
 <kbd>Tab</kbd> to edit the selected command or <kbd>Enter</kbd> to run it.
 
+Themes can set an optional background for the selected history row while preserving syntax colours. See [selected history rows](docs/docs/guide/theming.md#selected-history-rows) for configuration and inheritance examples.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://atuin-demos.pages.dev/search-dark.webp">
