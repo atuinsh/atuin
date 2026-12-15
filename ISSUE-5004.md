@@ -1,6 +1,6 @@
 # Theme-based selected history rows
 
-Tracks [issue #5004](https://github.com/atuinsh/atuin/issues/5004).
+Tracks [issue #5004](https://github.com/atuinsh/atuin/issues/5004). Compare [PR #4290, the UI setting](https://github.com/atuinsh/atuin/pull/4290), with [PR #5005, the theme style](https://github.com/atuinsh/atuin/pull/5005).
 
 ## What did you expect to happen?
 
