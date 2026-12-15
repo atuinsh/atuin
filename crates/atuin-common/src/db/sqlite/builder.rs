@@ -312,10 +312,11 @@ impl<'a> SqliteBuilder<'a> {
             }
         }
 
-        let mut sqlite = Sqlite::connect(opts.clone(), self.timeout).await?;
+        let mut sqlite = Sqlite::connect(opts, self.timeout).await?;
 
         if matches!(self.journal, Some(Journaling::Wal { .. })) && !is_memory && !read_only {
-            sqlite.compactor = Compactor::spawn_active(opts, sqlite.info.clone()).await;
+            let compactor_opts = SqliteConnectOptions::clone(&sqlite.pool().connect_options());
+            sqlite.compactor = Compactor::spawn_active(compactor_opts, sqlite.info.clone()).await;
         }
 
         #[cfg(unix)]
