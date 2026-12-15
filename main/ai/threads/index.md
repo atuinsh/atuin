@@ -1,14 +1,44 @@
 # Threads
 
-A thread is an AI coding agent's session as Atuin captured it. To turn capture on, run:
+A thread is a conversation that Atuin captured from a coding agent. To get started locally, run the following command in a terminal.
 
 ```
-atuin setup --only --threads --daemon
+atuin threads setup
+```
+
+Setup registers the [local MCP server](https://docs.atuin.sh/latest/ai/mcp/index.md) for every supported agent it finds through your `PATH`, local session stores or MCP configuration files. It keeps existing Atuin registrations. Restart your agent and ask *"What did we work on in my last Atuin thread?"*
+
+Setup enables the daemon and ongoing capture for **all supported agents**. To limit MCP, mod installation and historical import to one agent, give its name. For example, run `atuin threads setup claude-code`. A conversation you resume can be captured in full, even if you declined import or chose a different agent. Amp stores conversations remotely and needs a [separate plugin](#amp) for live capture.
+
+Each connected agent can read threads across agents, shell history and saved command output. Setup leaves shell initialization files, keybinding settings and command logging hooks alone. It doesn't import shell history. If your shell already loads Atuin, `atuin init` can bind Ctrl-T on the next shell start when `bind_ai_resume` is on.
+
+## The Atuin mod
+
+Builds with the `ai-harness` feature also install the mod automatically, including with `--yes`. Restart Claude Code, Pi or opencode 2 or later and type `/atuin` to open the thread pane. The agent must be on your `PATH`. Setup keeps existing mod registrations, including ones you turned off. If an installation fails, setup reports the reason and continues with Threads.
+
+Codex supports the status line only. Its plugin runs a separate Node.js server and needs a recent Node.js with explicit resource management. Approve the plugin in `/hooks`, enable **Custom status line** in `/experimental` and select `atuin` in `/statusline`.
+
+The mod uses its own agent events to check sharing when directories change. It can also search Hub for related threads using words from failed commands' output. It doesn't enable shell capture or add commands to Atuin history. The [agent command hooks](https://docs.atuin.sh/latest/guide/agent-hooks/index.md) are a separate choice.
+
+## Import and sync choices
+
+Setup estimates the number of new local conversations by agent. It compares session IDs with the Threads index without reading every message. Empty or unreadable transcripts can make the estimate differ from the final count. When there are candidates, **Import existing conversations? [Y/n]** defaults to yes. Answering no leaves MCP and ongoing capture on. Setup skips the question when it finds nothing new. Run `atuin threads import` to check for missing messages in conversations that Atuin already knows.
+
+**Existing upload settings still apply.** Personal sync can automatically upload imported and new threads with end-to-end encryption. If you already upload threads to Hub, matching conversations can upload automatically too. Hub can read those uploads. Import alone doesn't trigger automatic sharing with teammates. Live capture can trigger your sharing rules. MCP can forward thread queries and their arguments to Hub. Your existing [MCP feedback setting](https://docs.atuin.sh/latest/ai/mcp/#atuin_submit_feedback) also applies.
+
+After enabling capture for the first time with default sync settings and no signed-in account, setup asks **Sync your threads across machines? [y/N]**. The default is no. Personal sync includes threads, shell history, scripts, key-value data and any saved aliases and variables. If you answer yes, setup shows how to finish separately with `atuin register` for a new account or `atuin login` for an existing account. Setup keeps your [personal sync](https://docs.atuin.sh/latest/guide/sync/index.md) and Hub settings unchanged.
+
+If either standard input or standard output is redirected, setup skips both questions and historical import. To import without prompts, run `atuin threads setup --yes` or `atuin threads setup claude-code --yes`. The flag never signs you in or enables cloud services. Existing upload rules still apply.
+
+## Capture without registration or import
+
+```
+atuin setup --only --threads --daemon --no-import
 ```
 
 That sets `enabled = true` under `[threads]`, and turns on the daemon that capture needs if it isn't on already. `atuin setup` without `--only` offers the same, and then offers to import the sessions your agents already have. `atuin resume` offers to turn capture on each time it runs while capture is off, and `atuin setup --only --no-threads` turns it off again.
 
-With `enabled = true` under `[threads]`, the Atuin daemon records the sessions of your AI coding agents across **12 supported harnesses** (Claude Code, Codex, opencode, GitHub Copilot CLI, Antigravity (`agy`), Grok Build, Hermes Agent, Kiro, Pi, oh-my-pi (`omp`), Mistral Vibe, and Amp) as threads into the encrypted record store, and syncs them end-to-end encrypted like your shell history. `atuin threads` lists, shows, searches, imports, and follows them; `atuin resume` picks and resumes them across machines or agents; and `atuin mcp` exposes them to any MCP-compatible agent.
+With `enabled = true` under `[threads]`, the Atuin daemon records the sessions of your AI coding agents across **12 supported harnesses** (Claude Code, Codex, opencode, GitHub Copilot CLI, Antigravity (`agy`), Grok Build, Hermes Agent, Kiro, Pi, oh-my-pi (`omp`), Mistral Vibe, and Amp) as threads into the encrypted record store. If you enable personal sync, Atuin syncs them end-to-end encrypted like your shell history. `atuin threads` lists, shows, searches, imports, and follows them; `atuin resume` picks and resumes them across machines or agents; and `atuin mcp` exposes them to any MCP-compatible agent.
 
 The daemon keeps a local search index of these threads beside the record store, and brings it up to date as threads are captured, synced in from your other machines, or imported.
 
