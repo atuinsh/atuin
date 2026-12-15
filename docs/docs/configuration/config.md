@@ -1573,7 +1573,7 @@ Default: `true`
 Syntax highlight commands in the search results, parsed with the grammar for
 the shell that ran them: bash/zsh/sh use the bash grammar, fish uses the fish
 grammar, and shells without a grammar (nu, xonsh, PowerShell) are shown
-unhighlighted. The selected row keeps its usual single highlight color.
+unhighlighted. If the active theme defines a `Selection` background, the selected row keeps its foreground and syntax colors over that background. See [selected history rows](../guide/theming.md#selected-history-rows).
 
 The default colors are ANSI palette colors, so they automatically match your
 terminal's color scheme. They can also be customized via the `Syntax*` keys in
