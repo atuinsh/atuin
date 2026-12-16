@@ -521,8 +521,7 @@ impl State {
 
         // If in prefix mode, try prefix keymap first (single keys only)
         let prefix_action = if self.prefix {
-            let ki = KeyInput::Single(single.clone());
-            self.keymaps.prefix.resolve(&ki, ctx)
+            self.keymaps.prefix.resolve_press(single, ctx)
         } else {
             None
         };
@@ -2500,15 +2499,19 @@ pub async fn history(
         );
 
     let chain = is_command_chaining.then_some(original_query.as_str());
-    let suffix = app.return_suffix;
 
-    let output = match result {
+    match result {
         InputAction::AcceptInspecting => Ok(inspecting
-            .map(|entry| selection_output(entry, app.cd, accept, None, &shell))
+            .map(|entry| selection_output(entry, app.cd, accept, None, app.return_suffix, &shell))
             .unwrap_or_default()),
-        InputAction::Accept(index) if index < results.len() => {
-            Ok(selection_output(results.swap_remove(index), app.cd, accept, chain, &shell))
-        }
+        InputAction::Accept(index) if index < results.len() => Ok(selection_output(
+            results.swap_remove(index),
+            app.cd,
+            accept,
+            chain,
+            app.return_suffix,
+            &shell,
+        )),
         InputAction::ReturnOriginal => Ok(String::new()),
         InputAction::Copy(index) => {
             let cmd = if app.tab_index == 1 {
@@ -2540,19 +2543,17 @@ pub async fn history(
         | InputAction::SwitchContext(_) => {
             unreachable!("should have been handled!")
         }
-    };
-    output.map(|mut line| {
-        line.extend(suffix);
-        line
-    })
+    }
 }
 
-/// The line returned to the shell for the selected `entry`; empty returns the original command line.
+/// The line returned to the shell for the selected `entry`, with `suffix` on the end; empty returns
+/// the original command line.
 fn selection_output(
     entry: History,
     cd: bool,
     accept: bool,
     chain: Option<&str>,
+    suffix: Option<char>,
     shell: &Shell,
 ) -> String {
     let command = if cd {
@@ -2563,11 +2564,13 @@ fn selection_output(
     } else {
         entry.command
     };
-    match chain {
+    let mut line = match chain {
         Some(query) => format!("{} {command}", query.trim_end()),
         None if accept => format!("{ACCEPT_PREFIX}{command}"),
         None => command,
-    }
+    };
+    line.extend(suffix);
+    line
 }
 
 /// Build a command that changes into `cwd` in `shell`, or `None` when no safe one exists: `cwd` is
@@ -2958,8 +2961,11 @@ mod tests {
         assert_eq!(state.search.input.as_str(), format!("{before}x"));
     }
 
-    // Space on an empty search edits the first entry, with its own binding next to the printable one:
-    //   "space" = [{ when = "shell-up-key-binding && input-empty", action = "return-selection-with-key" }]
+    // Space on an empty search edits the first entry, with its own binding next to the printable
+    // one:
+    //   "space" = [
+    //     { when = "shell-up-key-binding && input-empty", action = "return-selection-with-key" },
+    //   ]
     fn bind_space_on_an_empty_search(state: &mut State) {
         use crate::command::client::search::keybindings::{ConditionExpr, KeyInput, KeyRule};
 
@@ -3054,6 +3060,24 @@ mod tests {
 
         assert!(matches!(result, InputAction::Accept(50)));
         assert_eq!(state.return_suffix, None);
+    }
+
+    #[rstest]
+    fn printable_works_in_the_prefix_keymap(mut state: State, settings: Arc<Settings>) {
+        use crate::command::client::search::keybindings::KeyInput;
+
+        state
+            .keymaps
+            .prefix
+            .bind(KeyInput::parse("printable").unwrap(), Action::ReturnSelectionWithKey);
+        state.results_state.select(50);
+        state.prefix = true;
+
+        let result = state
+            .handle_key_input(&settings, &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+
+        assert!(matches!(result, InputAction::Accept(50)));
+        assert_eq!(state.return_suffix, Some('x'));
     }
 
     #[rstest]
@@ -3657,7 +3681,30 @@ mod tests {
             .build()
             .into();
         assert_eq!(
-            selection_output(entry, cd, accept, chain, &Shell::Bash),
+            selection_output(entry, cd, accept, chain, None, &Shell::Bash),
+            expected.replacen('/', &on_host("/"), 1)
+        );
+    }
+
+    #[rstest]
+    #[case::command(false, None, "/a b", "echo hix")]
+    #[case::chained(false, Some("make && "), "/a b", "make && echo hix")]
+    #[case::cd(true, None, "/a b", "cd -- '/a b'x")]
+    #[case::cd_without_directory(true, None, "unknown", "")]
+    fn selection_output_puts_the_suffix_on_a_returned_line(
+        #[case] cd: bool,
+        #[case] chain: Option<&str>,
+        #[case] cwd: &str,
+        #[case] expected: &str,
+    ) {
+        let entry: History = History::capture()
+            .timestamp(Timestamp::now())
+            .command("echo hi")
+            .cwd(on_host(cwd))
+            .build()
+            .into();
+        assert_eq!(
+            selection_output(entry, cd, false, chain, Some('x'), &Shell::Bash),
             expected.replacen('/', &on_host("/"), 1)
         );
     }
