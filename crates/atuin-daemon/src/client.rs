@@ -314,7 +314,14 @@ impl HistoryClient {
     }
 
     pub async fn status(&mut self) -> Result<StatusReply, tonic::Status> {
-        Ok(self.client.status(StatusRequest {}).await?.into_inner())
+        Ok(self.status_with_threads().await?.0)
+    }
+
+    /// The daemon's status and whether it is still opening the threads database.
+    pub async fn status_with_threads(&mut self) -> Result<(StatusReply, bool), tonic::Status> {
+        let response = self.client.status(StatusRequest {}).await?;
+        let starting = response.metadata().contains_key(crate::grpc::history::THREADS_STARTING);
+        Ok((response.into_inner(), starting))
     }
 
     /// Checks the daemon's build against ours. `Err` means the daemon couldn't be asked.

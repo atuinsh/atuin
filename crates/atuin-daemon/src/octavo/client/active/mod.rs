@@ -59,7 +59,7 @@ impl ActiveOctavoClient {
         settings: &Settings,
         handle: DaemonHandle,
         records: AiSessionStore,
-        sidecar: Option<AiSessionDatabase>,
+        sidecar: crate::Startup<AiSessionDatabase>,
     ) -> Result<Self, OpenActiveOctavoClientError> {
         let queue = UploadQueue::open(settings.octavo_queue_path()).await?;
         let hub = HubClient::new(settings)?;

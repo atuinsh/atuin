@@ -298,6 +298,24 @@ fn a_renamed_session_is_listed_under_its_new_title(
     assert!(finds(&machine, last_word(&title), &transcript.id), "the new title didn't find it");
 }
 
+/// The listener starts after migration. A transcript written in the meantime is new.
+#[rstest]
+fn capture_includes_sessions_written_during_migration(project: TempDir) {
+    let machine = Machine::new();
+    let db = rusqlite::Connection::open(machine.data_dir().joined("threads.db")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;").unwrap();
+    let daemon = common::Process::spawn(machine.atuin(&["daemon", "start"]));
+    ai::wait("daemon socket", || machine.env.socket().exists());
+    assert!(machine.run(&["daemon", "status"]).contains("migrating database"));
+
+    let turns = [Turn::new()];
+    let transcript = Transcript::create(machine.home(), Agent::Claude, project.path(), &turns);
+    db.execute_batch("COMMIT;").unwrap();
+    machine.wait_until_said(&transcript.id, &said(&turns));
+    machine.run(&["daemon", "stop"]);
+    daemon.wait();
+}
+
 /// Turning capture on in the config takes effect in the running daemon, which captures the
 /// sessions the agents work in from then on. One they wrote while it was off is history, left
 /// alone until the agent goes on with it, and then captured whole; or until `atuin threads
