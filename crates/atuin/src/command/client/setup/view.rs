@@ -662,21 +662,21 @@ impl Row {
     }
 }
 
-/// That desktop capture is a preview, and who reads what capture records, regardless of which
+/// That secrets are scrubbed and who reads what desktop capture records, regardless of which
 /// applications capture reads.
-const DESKTOP_ABOUT: &str = "An early preview. Agents that you connect can read the capture, and \
-                             each of those agents gets recent window titles, URLs, dialog text, \
-                             and notifications with each prompt";
+const DESKTOP_ABOUT: &str = "Secrets are scrubbed. Your connected agents can read what's captured \
+                             and automatically receive a summary of recent activity along with \
+                             your prompts.";
 
-/// What capturing `apps` means.
-const fn apps_about(apps: DesktopApps, listed: ListedApps) -> &'static str {
+/// What capturing `apps` means, when it needs a note under the row.
+const fn apps_about(apps: DesktopApps, listed: ListedApps) -> Option<&'static str> {
     match (apps, listed) {
-        (DesktopApps::All, _) => "Recommended: scrubs secrets",
+        (DesktopApps::All, _) => None,
         (DesktopApps::Listed, ListedApps::Populated) => {
-            "Captures the applications in `desktop_capture.apps`"
+            Some("Captures the applications in `desktop_capture.apps`.")
         }
         (DesktopApps::Listed, ListedApps::Empty) => {
-            "Starts once `atuin desktop-capture apps` lists them"
+            Some("Add apps after setup with `atuin desktop-capture apps`.")
         }
     }
 }
@@ -1282,6 +1282,10 @@ impl Choose {
             if row == Row::Server && matches!(previous, Some(Row::SyncTo(_))) {
                 lines.push(Line::default());
             }
+            // The application choices stand apart from the description under Desktop.
+            if row == Row::DesktopApps(DesktopApps::All) && previous == Some(Row::Desktop) {
+                lines.push(Line::default());
+            }
             // What Atuin Hub is, before the ways to have it.
             if row == Row::Sharing(Sharing::Always) {
                 let about = "Atuin Hub allows you to share your threads, visualize stats, read \
@@ -1296,12 +1300,18 @@ impl Choose {
             lines.push(needs.map_or_else(|| self.line(row, focus_here, found), line));
             let about = match row {
                 Row::SyncTo(to) => to.about(),
-                Row::Desktop => Some(DESKTOP_ABOUT),
-                Row::DesktopApps(apps) => Some(apps_about(apps, found.desktop_listed_apps)),
+                Row::Desktop => {
+                    (needs.is_none() && self.plan.desktop_capture.0).then_some(DESKTOP_ABOUT)
+                }
+                Row::DesktopApps(apps) => apps_about(apps, found.desktop_listed_apps),
                 _ => None,
             };
             if let Some(about) = about {
-                lines.extend(paragraph(about, UNDER_LABEL, width, Style::new().dim()));
+                let indent = match row {
+                    Row::DesktopApps(_) => UNDER_NESTED_LABEL,
+                    _ => UNDER_LABEL,
+                };
+                lines.extend(paragraph(about, indent, width, Style::new().dim()));
             }
             if focus_here == Focus::Focused {
                 focus = Some(start..lines.len());
@@ -1428,10 +1438,11 @@ impl Choose {
                 focus,
                 self.plan.desktop_capture.0,
                 row.label(),
-                "what your windows show, from each login on",
+                "text and activity from your apps (preview)",
             ),
             Row::DesktopApps(apps) => {
-                option(focus, self.plan.desktop_apps == apps, row.label(), None)
+                let aside = (apps == DesktopApps::All).then_some("(recommended)");
+                nested_option(focus, self.plan.desktop_apps == apps, row.label(), aside)
             }
             Row::Threads => choice(
                 focus,
@@ -1477,29 +1488,32 @@ impl Choose {
             }
             Row::Backfill => entry(focus, self.plan.backfill.0, row.label()),
             Row::Go => button(focus, row.label()),
-            Row::Server => {
-                let mut spans = lead(focus, None).to_vec();
-                spans.push(Span::raw("    "));
-                spans.push(pad(row.label()));
-                let typed = self.server.as_str();
-                if typed.is_empty() && focus == Focus::Unfocused {
-                    spans.push(dim("https://"));
-                } else if focus == Focus::Focused {
-                    // The cursor shades the character that it's on, or a space past the end.
-                    let (before, after) = typed.split_at(self.server.position());
-                    let mut after = after.chars();
-                    let on = after.next().map_or_else(|| " ".to_owned(), String::from);
-                    spans.extend([
-                        Span::raw(before.to_owned()),
-                        Span::raw(on).reversed(),
-                        Span::raw(after.as_str().to_owned()),
-                    ]);
-                } else {
-                    spans.push(Span::raw(typed.to_owned()));
-                }
-                Line::from(spans)
-            }
+            Row::Server => self.server_line(focus, row.label()),
         }
+    }
+
+    /// The text field for the self-hosted server's address, nested under `Self-hosted Atuin`.
+    fn server_line(&self, focus: Focus, label: &'static str) -> Line<'static> {
+        let mut spans = lead(focus, None).to_vec();
+        spans.push(Span::raw(NESTED));
+        spans.push(pad(label));
+        let typed = self.server.as_str();
+        if typed.is_empty() && focus == Focus::Unfocused {
+            spans.push(dim("https://"));
+        } else if focus == Focus::Focused {
+            // The cursor shades the character that it's on, or a space past the end.
+            let (before, after) = typed.split_at(self.server.position());
+            let mut after = after.chars();
+            let on = after.next().map_or_else(|| " ".to_owned(), String::from);
+            spans.extend([
+                Span::raw(before.to_owned()),
+                Span::raw(on).reversed(),
+                Span::raw(after.as_str().to_owned()),
+            ]);
+        } else {
+            spans.push(Span::raw(typed.to_owned()));
+        }
+        Line::from(spans)
     }
 }
 
@@ -1926,9 +1940,36 @@ fn choice(
     toggle(Part::Check.if_focused(focus), None, check, on, label, about)
 }
 
+/// How far in a radio option starts: aligned with top-level rows, or nested under a parent row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptionIndent {
+    Top,
+    Nested,
+}
+
 /// One of a choice of a few: a radio button, its name, and what it says about it.
 fn option(
     focus: Focus,
+    picked: bool,
+    label: &'static str,
+    aside: Option<&'static str>,
+) -> Line<'static> {
+    radio_option(focus, OptionIndent::Top, picked, label, aside)
+}
+
+/// A radio option nested under a parent row.
+fn nested_option(
+    focus: Focus,
+    picked: bool,
+    label: &'static str,
+    aside: Option<&'static str>,
+) -> Line<'static> {
+    radio_option(focus, OptionIndent::Nested, picked, label, aside)
+}
+
+fn radio_option(
+    focus: Focus,
+    indent: OptionIndent,
     picked: bool,
     label: &'static str,
     aside: Option<&'static str>,
@@ -1946,9 +1987,24 @@ fn option(
     // Only the button's middle is underlined, so that its parentheses keep their shape.
     let [dot, gap] = target(focus, Span::styled(dot, style));
     let mut spans = lead(focus, None).to_vec();
+    if indent == OptionIndent::Nested {
+        spans.push(Span::raw(NESTED));
+    }
     spans.extend([Span::styled("(", style), dot, Span::styled(")", style), gap]);
-    spans.push(pad(label));
-    spans.extend(aside.map(dim));
+    match (indent, aside) {
+        (OptionIndent::Top, _) => {
+            spans.push(pad(label));
+            spans.extend(aside.map(dim));
+        }
+        (OptionIndent::Nested, Some(aside)) => {
+            spans.push(Span::raw(label));
+            spans.push(Span::raw(" "));
+            spans.push(dim(aside));
+        }
+        (OptionIndent::Nested, None) => {
+            spans.push(Span::raw(label));
+        }
+    }
     Line::from(spans)
 }
 
@@ -2009,7 +2065,7 @@ fn ruled_out(row: Row, needs: Needs, colour: bool) -> Line<'static> {
         | Row::Backfill
         | Row::Go => "[ ] ",
     };
-    let indent = if matches!(row, Row::Server | Row::Backfill) {
+    let indent = if matches!(row, Row::Server | Row::Backfill | Row::DesktopApps(_)) {
         NESTED
     } else {
         ""
@@ -2151,6 +2207,9 @@ const UNDER_ARROW: usize = 6;
 
 /// The column a row's name starts at, past the margin, a list's arrow and the checkbox.
 const UNDER_LABEL: usize = 10;
+
+/// The column a nested row's name starts at, [`NESTED`] further in than [`UNDER_LABEL`].
+const UNDER_NESTED_LABEL: usize = UNDER_LABEL + NESTED.len();
 
 /// A row's name, padded to line up what follows it.
 fn pad(label: &'static str) -> Span<'static> {
@@ -2740,34 +2799,63 @@ mod tests {
         shown(choose, found).iter().any(|row| row.contains(text))
     }
 
-    /// When desktop capture is on, the screen offers the choices of applications under the
-    /// capture row, each with what the choice means.
+    /// When desktop capture is on, the screen offers the choices of applications nested under the
+    /// capture row, each indented under `Desktop` with its note indented under its label.
     #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
     #[rstest]
-    #[case::empty_list(ListedApps::Empty, "Starts once `atuin desktop-capture apps` lists them")]
+    #[case::empty_list(
+        ListedApps::Empty,
+        "Add apps after setup with `atuin desktop-capture apps`.",
+        "Add apps after setup"
+    )]
     #[case::populated_list(
         ListedApps::Populated,
-        "Captures the applications in `desktop_capture.apps`"
+        "Captures the applications in `desktop_capture.apps`.",
+        "Captures the applications"
     )]
     fn desktop_capture_offers_its_applications_when_it_is_on(
         mut found: Found,
         #[case] listed: ListedApps,
         #[case] listed_note: &str,
+        #[case] listed_note_start: &str,
     ) {
         found.desktop_listed_apps = listed;
         let mut choose = Choose::new(&found, &preset(&found));
-        let offered = [
-            "(*) Every application",
-            "Recommended: scrubs secrets",
-            "( ) Only the applications I list",
-            listed_note,
-        ];
         assert!(!shows(&choose, &found, "Every application"), "{:#?}", shown(&choose, &found));
         choose.row = Row::Desktop;
         press(&mut choose, &[KeyCode::Enter]);
-        for text in offered {
-            assert!(shows(&choose, &found, text), "{text}: {:#?}", shown(&choose, &found));
-        }
+
+        let rows = shown(&choose, &found);
+        let column = |row: &str, needle: &str| row.find(needle).map(|at| row[..at].chars().count());
+        let desktop_col = rows
+            .iter()
+            .find_map(|row| row.contains("[✓] Desktop").then(|| column(row, "Desktop")).flatten())
+            .expect("the Desktop row is shown");
+        let all_idx = rows
+            .iter()
+            .position(|row| row.contains("Every application"))
+            .expect("Every application is shown");
+        let all_row = &rows[all_idx];
+        let listed_idx = rows
+            .iter()
+            .position(|row| row.contains("Only the applications I list"))
+            .expect("Only the applications I list is shown");
+
+        assert_eq!(desktop_col, UNDER_LABEL);
+        assert!(rows[all_idx - 1].trim().is_empty(), "{rows:#?}");
+        assert_eq!(column(all_row, "(*)"), Some(desktop_col), "{all_row}");
+        assert!(all_row.contains("(*) Every application (recommended)"), "{all_row}");
+        assert!(!all_row.contains("secret") && !all_row.contains("Secret"), "{all_row}");
+        assert_eq!(column(&rows[listed_idx], "( )"), Some(desktop_col), "{}", rows[listed_idx]);
+        assert_eq!(
+            column(&rows[listed_idx + 1], listed_note_start),
+            Some(UNDER_NESTED_LABEL),
+            "{rows:#?}"
+        );
+        let words =
+            rows.iter().flat_map(|row| row.split_whitespace()).collect::<Vec<_>>().join(" ");
+        assert!(words.contains(listed_note), "{listed_note}: {rows:#?}");
+
         press(&mut choose, &[KeyCode::Enter]);
         assert!(!shows(&choose, &found, "Every application"), "{:#?}", shown(&choose, &found));
     }
@@ -2802,8 +2890,8 @@ mod tests {
             rows.iter().flat_map(|row| row.split_whitespace()).collect::<Vec<_>>().join(" ");
         for note in [
             DESKTOP_ABOUT,
-            "Recommended: scrubs secrets",
-            "Starts once `atuin desktop-capture apps` lists them",
+            "Every application (recommended)",
+            "Add apps after setup with `atuin desktop-capture apps`.",
         ] {
             assert!(words.contains(note), "{note}: {rows:#?}");
         }
@@ -2821,8 +2909,8 @@ mod tests {
         assert!(shows(&choose, &found, "(*) Only the applications I list"));
     }
 
-    /// The screen says who reads the capture, whether desktop capture is on or off, and
-    /// regardless of which applications capture reads.
+    /// The screen says who reads the capture when desktop capture is on, regardless of which
+    /// applications capture reads, and hides the note when capture is off.
     #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
     #[rstest]
     #[case::off(None)]
@@ -2842,7 +2930,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
 
-        assert!(words.contains(DESKTOP_ABOUT), "{words}");
+        assert_eq!(words.contains(DESKTOP_ABOUT), apps.is_some(), "{words}");
     }
 
     #[rstest]
