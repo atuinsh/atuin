@@ -91,7 +91,8 @@ impl Keymap {
     }
 
     /// Resolve a key press: the key's own binding first, then, for a key that types a character,
-    /// the `printable` wildcard binding. Returns `None` if neither has a rule whose condition matches.
+    /// the `printable` wildcard binding. Returns `None` if neither has a rule whose condition
+    /// matches.
     pub fn resolve_press(&self, key: &SingleKey, ctx: &EvalContext) -> Option<Action> {
         self.resolve(&KeyInput::Single(key.clone()), ctx).or_else(|| {
             key.text()?;

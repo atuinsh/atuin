@@ -35,8 +35,8 @@ pub enum KeyCodeValue {
     Space,
     F(u8),
     Media(MediaKeyCode),
-    /// Wildcard for keybindings only: any unmodified character key (including space) that has no
-    /// binding of its own. `from_event` never produces it.
+    /// Wildcard for keybindings only: any unmodified character key or space that has no binding of
+    /// its own. `from_event` never produces it.
     Printable,
 }
 
