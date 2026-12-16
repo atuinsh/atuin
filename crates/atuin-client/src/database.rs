@@ -570,6 +570,17 @@ impl Sqlite {
         Ok(())
     }
 
+    /// Refresh SQLite's query planner statistics after a history rebuild or import.
+    /// This scans the history indexes, so call it once after the last batch.
+    #[instrument(level = "trace", skip_all)]
+    pub async fn analyze_history(&self) {
+        // The history is already committed. A failure here should still let the caller
+        // update the record store or reload the daemon's search index.
+        if let Err(err) = db::query("ANALYZE history").execute(self.sqlite.pool()).await {
+            warn!("failed to refresh SQLite statistics for history: {err}");
+        }
+    }
+
     #[instrument(level = "trace", skip_all, fields(id = ?id), err)]
     pub async fn load(&self, id: HistoryId) -> Result<Option<History>> {
         debug!("loading history item {}", id);
