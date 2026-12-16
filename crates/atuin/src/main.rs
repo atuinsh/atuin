@@ -45,12 +45,10 @@ struct Atuin {
     atuin: AtuinCmd,
 }
 
-impl Atuin {
-    fn run(self) -> Result<()> {
-        self.atuin.run()
-    }
-}
-
 fn main() -> Result<(), CliError> {
-    Ok(Atuin::couture_parse().run()?)
+    // The shells run plumbing at every start and around every command, and building the full
+    // command tree takes about 0.5 ms.
+    let cmd =
+        AtuinCmd::plumbing(std::env::args_os()).unwrap_or_else(|| Atuin::couture_parse().atuin);
+    Ok(cmd.run()?)
 }

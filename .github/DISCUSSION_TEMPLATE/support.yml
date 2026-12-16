@@ -3,7 +3,7 @@ body:
     attributes:
       label: Operating System
       description: What operating system are you using?
-      placeholder: "Example: macOS Big Sur"
+      placeholder: "Example: macOS Sequoia"
     validations:
       required: true
 
