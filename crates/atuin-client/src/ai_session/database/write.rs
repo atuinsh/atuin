@@ -35,7 +35,7 @@ const SEARCHABLE_BLOCKS: i64 = ContentBlocks::TEXT
     | ContentBlocks::OTHER;
 
 /// Long enough to wait out the other connection's write, as sqlx's default is.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Prepared statements kept per connection: more than the write path has.
 const STATEMENT_CACHE: usize = 64;
