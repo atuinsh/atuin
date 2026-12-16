@@ -314,8 +314,7 @@ one; for Grok Build, Atuin works it out from the file as the turn found it), so
 a resumed session shows its edits as the agent showed them, and `atuin threads
 show` prints them. A session continued in another agent keeps its diffs too,
 except in Hermes Agent and Kiro, which have nowhere to keep them. A diff names its file and the lines changed, with a few lines
-around them, not the whole file. Search covers the names of the files a session
-changed.
+around them, not the whole file.
 
 Secrets Atuin recognises are replaced with `****`, in the conversation and the
 tool calls alike: the [same patterns](../configuration/config.md#secrets_filter)
@@ -323,7 +322,6 @@ as for captured command output, and your own
 [`redact_patterns`](../configuration/config.md#redact_patterns). Images are left
 out, and the input or output of a single call is clipped to 64 KiB, keeping its
 start and its end. An edit's diff past 64 KiB keeps only the files it changed.
-Search covers a call's input, but not its output.
 
 The rules that keep things out of your history and your captured output apply
 to your agents' tool calls too:
@@ -381,6 +379,40 @@ atuin threads search "flaky test"
 - An empty query (`atuin threads search ""`) lists the newest threads
   first, rather than returning nothing.
 - `--harness` limits the search to one agent.
+
+### What search finds
+
+Search finds a thread by its title, directory, branch and model, and by what
+`search_index` under `[threads]` lists of its messages:
+
+- `prompts`: what was sent to the agent.
+- `replies`: what the agent wrote back, with the summaries it wrote and the
+  errors it hit.
+- `reasoning`: the model's reasoning, where the agent keeps it.
+- `files`: the names of the files that tool calls read, wrote or changed.
+- `commands`: the commands that tool calls ran in a shell.
+- `tool-calls`: each tool call's name and input, which hold its files and
+  commands too.
+- `tool-output`: what tool calls returned.
+- `subagents`: the messages of subagent threads, with what the rest of the list
+  says. Without it, search finds a subagent's thread only by its title,
+  directory, branch and model.
+
+By default, search indexes prompts, replies, reasoning and files, and leaves
+out subagent threads. Tool calls and their output are most of a thread, and
+most threads are subagents, so each of these you add makes the index larger.
+On one user's threads, the default index was 50 MiB. `commands` doubled it,
+`subagents` or `tool-calls` nearly tripled it, and `tool-output` made it nearly
+five times as large.
+
+```toml
+[threads]
+search_index = ["prompts", "replies", "reasoning", "files", "subagents"]
+```
+
+When the daemon starts with a `search_index` that the index wasn't built with,
+it rebuilds the index before it captures anything new. Until the rebuild
+finishes, search finds what the old index held.
 
 ## Resuming
 
@@ -491,8 +523,9 @@ mouse = false
   continuations in another agent) are grouped under it. Inspect (++ctrl+o++)
   lists them, and ++c++ there expands the list.
 
-- Subagents aren't listed at all, as they can't be resumed. A search that
-  matches something a subagent said still finds the session it worked for, and
+- Subagents aren't listed at all, as they can't be resumed. When
+  [`search_index`](#what-search-finds) holds `subagents`, a search that matches
+  something a subagent said finds the session it worked for.
   `atuin resume <subagent-id>` resumes that session. Atuin records whether a
   child session is a subagent, a fork or a continuation as it captures it.
   Sessions captured by older versions don't say, and for Codex and opencode

@@ -31,10 +31,12 @@ use super::{
 
 mod heads;
 mod id_key;
+mod index;
 mod watermark;
 
 pub use heads::{Analysis, FastForward, Head};
 use id_key::IdKey;
+pub use index::SearchIndex;
 use search::Reader;
 pub use watermark::{Generation, Watermark};
 use write::{Interned, Writer};
@@ -58,7 +60,7 @@ const SNIPPET_TOKENS: usize = 32;
 
 /// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
 /// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 
 /// How much more a title match weighs than a body match in bm25.
 const TITLE_WEIGHT: f64 = 5.0;
@@ -432,6 +434,8 @@ struct SessionKey {
     started_at: i64,
     parent_harness: Option<i64>,
     parent_session_id: Option<String>,
+    /// As [`AiSessionDatabase::parent_kind_repr`] stores it.
+    parent_kind: Option<i64>,
     title: Option<String>,
     cwd: Option<String>,
     git_branch: Option<String>,
@@ -442,6 +446,14 @@ impl SessionKey {
     /// What ranks the session's claim on a shared model call.
     fn rank(&self) -> (i64, Option<i64>, Option<&str>) {
         (self.started_at, self.parent_harness, self.parent_session_id.as_deref())
+    }
+
+    /// Whether it is a subagent, as [`subagent_like`] says in SQL.
+    fn is_subagent(&self) -> bool {
+        self.parent_session_id.is_some()
+            && self.parent_kind.is_none_or(|kind| {
+                kind == AiSessionDatabase::parent_kind_repr(ParentKind::Subagent)
+            })
     }
 }
 
@@ -645,7 +657,7 @@ impl AiSessionDatabase {
     }
 
     pub async fn append(&self, msg: &Message) -> Result<Appended, DbError> {
-        let msg = PreparedMessage::new(msg.clone())?;
+        let msg = PreparedMessage::new(msg.clone(), self.search_index().await?)?;
         self.write_interning(move |conn, interned| Self::append_one(conn, interned, &msg)).await
     }
 
@@ -1628,27 +1640,6 @@ impl AiSessionDatabase {
         out
     }
 
-    /// The searchable body for a message stored as raw columns: decode the (possibly compressed)
-    /// content and append the metadata terms, mirroring [`Self::searchable_body`].
-    fn body_from_parts(
-        content: String,
-        content_z: Option<Vec<u8>>,
-        cwd: Option<&str>,
-        git_branch: Option<&str>,
-        model: Option<&str>,
-    ) -> Result<String, DbError> {
-        let contents = Self::read_content(content, content_z)?;
-        let mut out = String::new();
-        for content in &contents {
-            Self::push_content_text(&mut out, content);
-        }
-        for extra in [cwd, git_branch, model].into_iter().flatten() {
-            out.push_str(extra);
-            out.push('\n');
-        }
-        Ok(out)
-    }
-
     fn split_content(json: String) -> Result<(String, Option<Vec<u8>>), DbError> {
         if json.len() < COMPRESS_THRESHOLD {
             return Ok((json, None));
@@ -1717,77 +1708,6 @@ impl AiSessionDatabase {
             }
         }
         out
-    }
-
-    fn searchable_body(msg: &Message) -> String {
-        let mut out = String::new();
-        for content in &msg.content {
-            Self::push_content_text(&mut out, content);
-        }
-        out
-    }
-
-    fn push_content_text(out: &mut String, content: &Content) {
-        match content {
-            Content::Text(text)
-            | Content::Reasoning(text)
-            | Content::Summary(text)
-            | Content::Error(text) => {
-                out.push_str(text);
-                out.push('\n');
-            }
-            Content::ToolUse(tool) => {
-                out.push_str(&tool.name);
-                out.push('\n');
-                Self::push_json_text(out, &tool.input);
-            }
-            Content::Other(value) => Self::push_json_text(out, value),
-            // This build can't tell text in the block from anything else, so the block isn't
-            // indexed. A build that knows its kind indexes it after a migration projects the
-            // message again.
-            Content::Unknown(_) => {}
-            // The files a call changed are what a search for them looks for; their lines are
-            // tool output like any other.
-            Content::Patch(patch) => {
-                for file in &patch.files {
-                    for path in std::iter::once(&file.path).chain(&file.moved_to) {
-                        out.push_str(path);
-                        out.push('\n');
-                    }
-                }
-            }
-            // Tool output (with `threads.capture_tools`) is most of a session's bytes, and would grow
-            // the index as much, with files and logs rather than what was said or done. Activity
-            // metadata is not conversational text and adds no useful search terms.
-            Content::ToolResult(_) | Content::ReasoningSummary { .. } => {}
-        }
-    }
-
-    fn push_json_text(out: &mut String, value: &serde_json::Value) {
-        use std::fmt::Write as _;
-
-        match value {
-            serde_json::Value::String(text) => {
-                out.push_str(text);
-                out.push('\n');
-            }
-            serde_json::Value::Number(number) => {
-                let _ = writeln!(out, "{number}");
-            }
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    Self::push_json_text(out, item);
-                }
-            }
-            serde_json::Value::Object(entries) => {
-                for (key, value) in entries {
-                    out.push_str(key);
-                    out.push('\n');
-                    Self::push_json_text(out, value);
-                }
-            }
-            serde_json::Value::Bool(_) | serde_json::Value::Null => {}
-        }
     }
 
     fn fold_usage(usage: Option<&Usage>) -> Tokens {
@@ -2288,13 +2208,14 @@ mod tests {
 
     use super::{
         AiSessionDatabase, Appended, AtuinSessionId, COMPRESS_THRESHOLD, DbError, IdKey, Interned,
-        PAGE_SIZE, PreparedMessage, QueryTerms, SCHEMA_VERSION, TitleSource, Uuid,
+        PAGE_SIZE, PreparedMessage, QueryTerms, SCHEMA_VERSION, SearchIndex, TitleSource, Uuid,
         WAL_CHECKPOINT_BYTES, prefix_successor,
     };
     use crate::ai_session::{
         ContentBlocks, HarnessKind, HarnessSession, Message, MessageRole, NativeSessionId,
         SearchTerms, Session, SessionFilter, SessionMatch, SourceId,
     };
+    use crate::settings::IndexedContent;
 
     fn harness_filter(harness: HarnessKind) -> SessionFilter {
         SessionFilter {
@@ -2438,6 +2359,20 @@ mod tests {
             .role(Role::User)
             .content(vec![Content::Text(text.to_owned())])
             .build()
+    }
+
+    /// What every sidecar indexed before `threads.search_index`, and what one indexes until the
+    /// daemon sets it.
+    fn before_setting() -> SearchIndex {
+        [
+            IndexedContent::Prompts,
+            IndexedContent::Replies,
+            IndexedContent::Reasoning,
+            IndexedContent::ToolCalls,
+            IndexedContent::Subagents,
+        ]
+        .into_iter()
+        .collect()
     }
 
     fn sample_handle() -> HarnessSession {
@@ -3098,6 +3033,384 @@ mod tests {
             assert_eq!(search(&db, query).await.len(), 1, "query {query:?} should match");
         }
         assert!(search(&db, "wombat").await.is_empty(), "changed lines are not indexed");
+    }
+
+    /// How a test's messages reach the index.
+    #[derive(Clone, Copy, Debug)]
+    enum Indexing {
+        /// Appended after the index is set and rebuilt.
+        Appended,
+        /// Appended to the index from before the setting, and rebuilt once it is set.
+        Rebuilt,
+    }
+
+    impl Indexing {
+        async fn index(self, db: &AiSessionDatabase, index: SearchIndex, messages: &[Message]) {
+            if let Self::Appended = self {
+                rebuild_as(db, index).await;
+            }
+            for m in messages {
+                db.append(m).await.unwrap();
+            }
+            if let Self::Rebuilt = self {
+                rebuild_as(db, index).await;
+            }
+        }
+    }
+
+    /// Set `index`, which differs from what `db` holds, and rebuild to it.
+    async fn rebuild_as(db: &AiSessionDatabase, index: SearchIndex) {
+        assert!(db.set_search_index(index).await.unwrap(), "the index changed");
+        let progress = crate::ai_session::ReprojectProgress::default();
+        db.backfill_search_indexes(&progress).await.unwrap();
+    }
+
+    fn tool_call(name: &str, input: serde_json::Value) -> Content {
+        Content::ToolUse(ToolUse {
+            id: ToolCallId::from("c".to_owned()),
+            name: name.to_owned(),
+            input,
+        })
+    }
+
+    /// The words of [`one_of_each_kind`], in its order.
+    const KIND_WORDS: [&str; 9] = [
+        "quokkaprompt",
+        "quokkareply",
+        "quokkasummary",
+        "quokkareasoning",
+        "quokkacommand",
+        "quokkadescription",
+        "quokkaread",
+        "quokkapatch",
+        "quokkaoutput",
+    ];
+
+    /// A session for each kind of content search can index, each holding words only it has.
+    fn one_of_each_kind() -> Vec<Message> {
+        use atuin_common::harnesstools::session::{Change, FilePatch, Patch};
+
+        let with = |id: &str, role: Role, content: Content| {
+            message_with(&handle(HarnessKind::ClaudeCode, id), 0, role, vec![content])
+        };
+        let patch = Patch {
+            call: ToolCallId::from("c".to_owned()),
+            files: vec![FilePatch {
+                path: "src/quokkapatch.rs".to_owned(),
+                change: Change::Update,
+                moved_to: None,
+                hunks: Vec::new(),
+            }],
+        };
+        let command = serde_json::json!({
+            "command": "quokkacommand --all",
+            "description": "quokkadescription",
+        });
+        vec![
+            with("prompt", Role::User, Content::Text("quokkaprompt".to_owned())),
+            with("reply", Role::Assistant, Content::Text("quokkareply".to_owned())),
+            with("summary", Role::User, Content::Summary("quokkasummary".to_owned())),
+            with("reasoning", Role::Assistant, Content::Reasoning("quokkareasoning".to_owned())),
+            with("command", Role::Assistant, tool_call("Bash", command)),
+            with(
+                "read",
+                Role::Assistant,
+                tool_call("Read", serde_json::json!({ "file_path": "src/quokkaread.rs" })),
+            ),
+            with("patch", Role::Tool, Content::Patch(patch)),
+            with(
+                "output",
+                Role::Tool,
+                Content::ToolResult(ToolResult {
+                    call: ToolCallId::from("c".to_owned()),
+                    output: serde_json::json!("quokkaoutput"),
+                    error: false,
+                }),
+            ),
+        ]
+    }
+
+    /// A message is found by what of it the index holds, whether it was appended to that index
+    /// or the index was rebuilt to hold it.
+    #[rstest]
+    #[case::prompts(IndexedContent::Prompts, &["quokkaprompt"])]
+    #[case::replies(IndexedContent::Replies, &["quokkareply", "quokkasummary"])]
+    #[case::reasoning(IndexedContent::Reasoning, &["quokkareasoning"])]
+    #[case::files(IndexedContent::Files, &["quokkaread", "quokkapatch"])]
+    #[case::commands(IndexedContent::Commands, &["quokkacommand"])]
+    #[case::tool_calls(
+        IndexedContent::ToolCalls,
+        &["quokkacommand", "quokkadescription", "quokkaread", "quokkapatch"],
+    )]
+    #[case::tool_output(IndexedContent::ToolOutput, &["quokkaoutput"])]
+    #[tokio::test]
+    async fn search_finds_what_the_index_holds(
+        #[case] kind: IndexedContent,
+        #[case] found: &[&str],
+        #[values(Indexing::Appended, Indexing::Rebuilt)] indexing: Indexing,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        indexing.index(&db, std::iter::once(kind).collect(), &one_of_each_kind()).await;
+
+        let mut hits = Vec::new();
+        for word in KIND_WORDS {
+            let matched: Vec<SessionMatch> = db
+                .search(SearchTerms::All(words(word)), &SessionFilter::default(), 0)
+                .try_collect()
+                .await
+                .unwrap();
+            if !matched.is_empty() {
+                hits.push(word);
+            }
+        }
+        assert_eq!(hits, found);
+    }
+
+    /// When a session's title holds some words of a query, search looks for the rest in what the
+    /// index holds of its messages.
+    #[rstest]
+    #[case::replies(&[IndexedContent::Replies], false)]
+    #[case::tool_calls(&[IndexedContent::Replies, IndexedContent::ToolCalls], true)]
+    #[tokio::test]
+    async fn a_title_match_finds_the_rest_in_what_the_index_holds(
+        #[case] kinds: &[IndexedContent],
+        #[case] found: bool,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let mut m = message_with(&sample_handle(), 0, Role::Assistant, vec![
+            Content::Text("looking around".to_owned()),
+            tool_call("Bash", serde_json::json!({ "command": "wombatcommand" })),
+        ]);
+        m.session_title = Some("Quokka migration".to_owned());
+        Indexing::Appended.index(&db, kinds.iter().copied().collect(), &[m]).await;
+
+        assert_eq!(!search(&db, "quokka wombatcomm").await.is_empty(), found);
+    }
+
+    /// A match's preview shows what the index holds of its message.
+    #[rstest]
+    #[case::replies(&[IndexedContent::Replies], false)]
+    #[case::tool_calls(&[IndexedContent::Replies, IndexedContent::ToolCalls], true)]
+    #[tokio::test]
+    async fn a_preview_shows_what_the_index_holds(
+        #[case] kinds: &[IndexedContent],
+        #[case] shown: bool,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let m = message_with(&sample_handle(), 0, Role::Assistant, vec![
+            Content::Text("needle".to_owned()),
+            tool_call("Bash", serde_json::json!({ "command": "wombatcommand" })),
+        ]);
+        Indexing::Appended.index(&db, kinds.iter().copied().collect(), &[m]).await;
+
+        let hits = search(&db, "needle").await;
+        let preview = hits[0].preview.to_plain().text.into_owned();
+        assert!(preview.contains("needle"), "{preview}");
+        assert_eq!(preview.contains("wombatcommand"), shown, "{preview}");
+    }
+
+    /// The `index`th message of a child session, which says `word`. It names a parent of the kind
+    /// `parent` holds, when it holds one: `Some(None)` is a parent of unknown kind.
+    fn child_message(index: i64, parent: Option<Option<ParentKind>>, word: &str) -> Message {
+        let child = handle(HarnessKind::ClaudeCode, "child");
+        let mut m =
+            message_with(&child, index, Role::Assistant, vec![Content::Text(word.to_owned())]);
+        m.parent = parent.map(|_| handle(HarnessKind::ClaudeCode, "parent"));
+        m.parent_kind = parent.flatten();
+        m
+    }
+
+    /// Which messages the index holds: its `msg_meta` rows and its `messages_fts` rows.
+    async fn indexed_seqs(db: &AiSessionDatabase) -> (Vec<i64>, Vec<i64>) {
+        let meta = db::query_scalar("SELECT seq FROM msg_meta ORDER BY seq")
+            .fetch_all(db.db.pool())
+            .await
+            .unwrap();
+        let fts = db::query_scalar("SELECT rowid FROM messages_fts ORDER BY rowid")
+            .fetch_all(db.db.pool())
+            .await
+            .unwrap();
+        (meta, fts)
+    }
+
+    /// A subagent's messages are found only when the index holds subagents. Its thread is found
+    /// by its title either way, and so is any other child's thread by its messages.
+    #[rstest]
+    #[case::subagent(Some(ParentKind::Subagent), false, false)]
+    #[case::subagent_when_held(Some(ParentKind::Subagent), true, true)]
+    #[case::unknown_kind(None, false, false)]
+    #[case::fork(Some(ParentKind::Fork), false, true)]
+    #[case::continuation(Some(ParentKind::Continuation), false, true)]
+    #[tokio::test]
+    async fn a_subagent_is_found_by_its_messages_when_the_index_holds_subagents(
+        #[case] kind: Option<ParentKind>,
+        #[case] subagents: bool,
+        #[case] found: bool,
+        #[values(Indexing::Appended, Indexing::Rebuilt)] indexing: Indexing,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let mut m = child_message(0, Some(kind), "quokka");
+        m.session_title = Some("Wombat errand".to_owned());
+        let mut kinds = vec![IndexedContent::Replies];
+        if subagents {
+            kinds.push(IndexedContent::Subagents);
+        }
+        indexing.index(&db, kinds.into_iter().collect(), &[m]).await;
+
+        assert_eq!(!search(&db, "quokka").await.is_empty(), found);
+        assert_eq!(search(&db, "wombat").await.len(), 1);
+    }
+
+    /// A session that turns into a subagent, or out of one, as its later messages name its
+    /// parent, ends up indexed as a rebuild would index it.
+    #[rstest]
+    #[case::gains_a_subagent_parent(None, Some(ParentKind::Subagent), false)]
+    #[case::gains_a_fork_parent(None, Some(ParentKind::Fork), true)]
+    #[case::unknown_kind_turns_out_a_fork(Some(None), Some(ParentKind::Fork), true)]
+    #[case::fork_turns_out_a_subagent(
+        Some(Some(ParentKind::Fork)),
+        Some(ParentKind::Subagent),
+        false
+    )]
+    #[tokio::test]
+    async fn a_session_that_changes_kind_is_indexed_as_a_rebuild_would(
+        #[case] first: Option<Option<ParentKind>>,
+        #[case] then: Option<ParentKind>,
+        #[case] indexed: bool,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let one = child_message(0, first, "quokkaone");
+        let two = child_message(1, Some(then), "quokkatwo");
+        let index = [IndexedContent::Prompts, IndexedContent::Replies].into_iter().collect();
+        Indexing::Appended.index(&db, index, &[one, two]).await;
+
+        let live = indexed_seqs(&db).await;
+        assert_eq!(
+            live.0.len(),
+            if indexed {
+                2
+            } else {
+                0
+            }
+        );
+        db::query("UPDATE projection_state SET search_index_ready = 0")
+            .execute(db.db.pool())
+            .await
+            .unwrap();
+        let progress = crate::ai_session::ReprojectProgress::default();
+        db.backfill_search_indexes(&progress).await.unwrap();
+        assert_eq!(indexed_seqs(&db).await, live);
+    }
+
+    /// Setting the index the sidecar has changes nothing. Setting another marks the index for the
+    /// rebuild that makes it hold what the new one says.
+    #[rstest]
+    #[tokio::test]
+    async fn setting_another_index_marks_it_for_a_rebuild() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let ready = async || -> i64 {
+            db::query_scalar("SELECT search_index_ready FROM projection_state")
+                .fetch_one(db.db.pool())
+                .await
+                .unwrap()
+        };
+        let prompts: SearchIndex = std::iter::once(IndexedContent::Prompts).collect();
+        assert_eq!(db.search_index().await.unwrap(), before_setting());
+
+        assert!(!db.set_search_index(before_setting()).await.unwrap());
+        assert_eq!(ready().await, 1);
+        assert!(db.set_search_index(prompts).await.unwrap());
+        assert_eq!(ready().await, 0);
+        assert!(!db.set_search_index(prompts).await.unwrap());
+
+        let progress = crate::ai_session::ReprojectProgress::default();
+        db.backfill_search_indexes(&progress).await.unwrap();
+        assert_eq!(db.search_index().await.unwrap(), prompts);
+        assert_eq!(ready().await, 1);
+        assert!(!db.set_search_index(prompts).await.unwrap());
+    }
+
+    /// Until the rebuild commits, search reads what the index holds: its matches, its previews
+    /// and the rest of a query whose title matched all come from the old index.
+    #[rstest]
+    #[tokio::test]
+    async fn search_keeps_the_old_index_until_the_rebuild_commits() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let mut m = message_with(&sample_handle(), 0, Role::Assistant, vec![
+            Content::Text("needle".to_owned()),
+            tool_call("Bash", serde_json::json!({ "command": "wombatcommand" })),
+        ]);
+        m.session_title = Some("Quokka migration".to_owned());
+        db.append(&m).await.unwrap();
+        let preview = async || -> String {
+            let hits = search(&db, "needle").await;
+            hits[0].preview.to_plain().text.into_owned()
+        };
+
+        let replies = std::iter::once(IndexedContent::Replies).collect();
+        assert!(db.set_search_index(replies).await.unwrap());
+        assert_eq!(db.search_index().await.unwrap(), before_setting());
+        assert_eq!(search(&db, "wombatcommand").await.len(), 1);
+        assert_eq!(search(&db, "quokka wombatcomm").await.len(), 1);
+        assert!(preview().await.contains("wombatcommand"));
+
+        let progress = crate::ai_session::ReprojectProgress::default();
+        db.backfill_search_indexes(&progress).await.unwrap();
+        assert_eq!(db.search_index().await.unwrap(), replies);
+        assert!(search(&db, "wombatcommand").await.is_empty());
+        assert!(search(&db, "quokka wombatcomm").await.is_empty());
+        assert!(!preview().await.contains("wombatcommand"));
+    }
+
+    /// A reset empties the index, which then holds what it was to be rebuilt to.
+    #[rstest]
+    #[tokio::test]
+    async fn a_reset_takes_the_index_that_was_set() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let prompts: SearchIndex = std::iter::once(IndexedContent::Prompts).collect();
+        assert!(db.set_search_index(prompts).await.unwrap());
+        db.reset().await.unwrap();
+        assert_eq!(db.search_index().await.unwrap(), prompts);
+        assert!(!db.set_search_index(prompts).await.unwrap());
+    }
+
+    /// Tool calls hold a script's commands escaped, so the commands a call ran are found even
+    /// when its input is indexed too.
+    #[rstest]
+    #[case::commands(&[IndexedContent::Commands], true)]
+    #[case::tool_calls(&[IndexedContent::ToolCalls], false)]
+    #[case::both(&[IndexedContent::ToolCalls, IndexedContent::Commands], true)]
+    #[tokio::test]
+    async fn a_script_is_found_by_the_commands_it_ran(
+        #[case] kinds: &[IndexedContent],
+        #[case] found: bool,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let script = r#"await tools.exec_command({cmd:"echo ok\nquokkascript"})"#;
+        let m = message_with(&sample_handle(), 0, Role::Assistant, vec![tool_call(
+            "exec",
+            serde_json::json!(script),
+        )]);
+        Indexing::Appended.index(&db, kinds.iter().copied().collect(), &[m]).await;
+
+        assert_eq!(!search(&db, "quokkascript").await.is_empty(), found);
+    }
+
+    /// Structured tool output is found by the words in its values.
+    #[rstest]
+    #[tokio::test]
+    async fn structured_output_is_found_by_its_words() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let m =
+            message_with(&sample_handle(), 0, Role::Tool, vec![Content::ToolResult(ToolResult {
+                call: ToolCallId::from("c".to_owned()),
+                output: serde_json::json!({ "output": "4\nquokkaline", "exitCode": 0 }),
+                error: false,
+            })]);
+        let output = std::iter::once(IndexedContent::ToolOutput).collect();
+        Indexing::Appended.index(&db, output, &[m]).await;
+
+        assert_eq!(search(&db, "quokkaline").await.len(), 1);
     }
 
     #[rstest]
@@ -3870,7 +4183,10 @@ mod tests {
         let session = sample_handle();
         let page = |range: std::ops::Range<i64>| {
             range
-                .map(|i| super::PreparedMessage::new(message_in(&session, i, "text")).unwrap())
+                .map(|i| {
+                    super::PreparedMessage::new(message_in(&session, i, "text"), before_setting())
+                        .unwrap()
+                })
                 .collect()
         };
 
@@ -3904,7 +4220,8 @@ mod tests {
         .execute(db.db.pool())
         .await
         .unwrap();
-        let page = [0, 1].map(|i| super::PreparedMessage::new(in_dir(i)).unwrap());
+        let page =
+            [0, 1].map(|i| super::PreparedMessage::new(in_dir(i), before_setting()).unwrap());
         let generation = db.projection_generation().await.unwrap();
         db.append_all(page.into(), generation).await.expect_err("the trigger fails the page");
 
@@ -6517,7 +6834,10 @@ mod tests {
             let mut interned = Interned::default();
             for i in 0..MESSAGES {
                 for (s, word) in [(&session, "penguin"), (&forgotten, "walrus")] {
-                    let msg = PreparedMessage::new(message_in(s, i, &format!("{word}{i}")));
+                    let msg = PreparedMessage::new(
+                        message_in(s, i, &format!("{word}{i}")),
+                        before_setting(),
+                    );
                     AiSessionDatabase::append_one(&mut conn, &mut interned, &msg.unwrap()).unwrap();
                 }
             }
@@ -6541,6 +6861,35 @@ mod tests {
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].message_index, u64::try_from(i).unwrap());
         }
+    }
+
+    /// A sidecar from before the setting holds what builds then indexed, until the daemon sets
+    /// another index and the rebuild drops the rest.
+    #[rstest]
+    #[tokio::test]
+    async fn an_older_sidecar_keeps_its_index_until_another_is_set() {
+        const BEFORE_SETTING: i64 = 13;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        {
+            let mut conn = sidecar_at(&path, BEFORE_SETTING);
+            let mut interned = Interned::default();
+            for m in one_of_each_kind() {
+                let msg = PreparedMessage::new(m, before_setting()).unwrap();
+                AiSessionDatabase::append_one(&mut conn, &mut interned, &msg).unwrap();
+            }
+        }
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        assert_eq!(db.search_index().await.unwrap(), before_setting());
+        assert_eq!(search(&db, "quokkacommand").await.len(), 1);
+
+        let conversation =
+            [IndexedContent::Prompts, IndexedContent::Replies, IndexedContent::Reasoning];
+        assert!(db.set_search_index(conversation.into_iter().collect()).await.unwrap());
+        let progress = crate::ai_session::ReprojectProgress::default();
+        assert_eq!(db.backfill_search_indexes(&progress).await.unwrap(), 4);
+        assert!(search(&db, "quokkacommand").await.is_empty());
+        assert_eq!(search(&db, "quokkaprompt").await.len(), 1);
     }
 
     /// Migration 10 preserves `sessions`, `messages`, `calls`, and `reproject_watermark` in place
@@ -6735,7 +7084,7 @@ mod tests {
             .map(|i| {
                 let mut m = message_in(&chatty, i, "chattyneedle repeated");
                 m.timestamp = Timestamp::from_second(now - 4_500 + i).unwrap();
-                crate::ai_session::PreparedMessage::new(m).unwrap()
+                crate::ai_session::PreparedMessage::new(m, before_setting()).unwrap()
             })
             .collect();
         db.append_all(batch, generation).await.unwrap().unwrap();

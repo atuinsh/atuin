@@ -15,24 +15,15 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, Row, TransactionBehavior};
 use tracing::{info, warn};
 
+use super::index::IndexedText;
 use super::query::{FromRow, query, query_as, query_scalar};
 use super::watermark::BUMP_GENERATION;
 use super::{
-    AiSessionDatabase, Appended, CallRow, Claimant, DbError, Generation, IdKey, SessionKey, Tokens,
-    WAL_CHECKPOINT_BYTES,
+    AiSessionDatabase, Appended, CallRow, Claimant, DbError, Generation, IdKey, SearchIndex,
+    SessionKey, Tokens, WAL_CHECKPOINT_BYTES,
 };
 use crate::ai_session::{AtuinSessionId, ContentBlocks, Message, ReprojectProgress, SourceId};
-
-/// Content block kinds that [`AiSessionDatabase::searchable_body`] indexes: messages carrying only
-/// other bits (e.g. `TOOL_RESULT`, `REASONING_SUMMARY`) have empty searchable bodies and can be
-/// skipped without reading or decompressing their `content_z` overflow blobs during backfill.
-const SEARCHABLE_BLOCKS: i64 = ContentBlocks::TEXT
-    | ContentBlocks::REASONING
-    | ContentBlocks::TOOL_USE
-    | ContentBlocks::PATCH
-    | ContentBlocks::SUMMARY
-    | ContentBlocks::ERROR
-    | ContentBlocks::OTHER;
+use crate::settings::IndexedContent;
 
 /// Long enough to wait out the other connection's write, as sqlx's default is.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -57,13 +48,15 @@ pub(super) struct Interned {
 }
 
 impl Interned {
-    /// The `interned` id of `value`, storing it the first time it is seen.
+    /// The `interned` id of `value`, if any, storing it the first time it is seen.
     fn id(&mut self, conn: &Connection, value: Option<&str>) -> Result<Option<i64>, DbError> {
-        let Some(value) = value else {
-            return Ok(None);
-        };
+        value.map(|value| self.of(conn, value)).transpose()
+    }
+
+    /// The `interned` id of `value`, storing it the first time it is seen.
+    fn of(&mut self, conn: &Connection, value: &str) -> Result<i64, DbError> {
         if let Some(id) = self.committed.get(value).or_else(|| self.pending.get(value)) {
-            return Ok(Some(*id));
+            return Ok(*id);
         }
         let id = match query_scalar("SELECT id FROM interned WHERE value = ?")
             .bind(value)
@@ -76,7 +69,7 @@ impl Interned {
                 .last_insert_rowid(),
         };
         self.pending.insert(value.to_owned(), id);
-        Ok(Some(id))
+        Ok(id)
     }
 
     /// Run `write` in a transaction it commits, keeping the ids it stored only if it did.
@@ -152,6 +145,7 @@ impl FromRow for SessionKey {
             started_at: row.get("started_at")?,
             parent_harness: row.get("parent_harness")?,
             parent_session_id: row.get("parent_session_id")?,
+            parent_kind: row.get("parent_kind")?,
             title: row.get("title")?,
             cwd: row.get("cwd")?,
             git_branch: row.get("git_branch")?,
@@ -202,13 +196,16 @@ pub struct PreparedMessage {
     blocks: ContentBlocks,
     stop_reason: Option<String>,
     title_change: Option<String>,
+    index: SearchIndex,
     body: String,
     preview: Option<String>,
     last_reply: Option<String>,
 }
 
 impl PreparedMessage {
-    pub fn new(msg: Message) -> Result<Self, DbError> {
+    /// `msg` made ready to append to a sidecar whose index is `index`
+    /// ([`AiSessionDatabase::search_index`]).
+    pub fn new(msg: Message, index: SearchIndex) -> Result<Self, DbError> {
         let (content, content_z) =
             AiSessionDatabase::split_content(serde_json::to_string(&msg.content)?)?;
         Ok(Self {
@@ -218,7 +215,8 @@ impl PreparedMessage {
             blocks: ContentBlocks::of(&msg.content),
             stop_reason: msg.stop_reason.as_ref().map(serde_json::to_string).transpose()?,
             title_change: msg.title_change.as_ref().map(serde_json::to_string).transpose()?,
-            body: AiSessionDatabase::searchable_body(&msg),
+            index,
+            body: index.body(&msg.role, &msg.content),
             preview: AiSessionDatabase::preview_text(&msg),
             last_reply: AiSessionDatabase::reply_text(&msg),
             msg,
@@ -235,9 +233,37 @@ pub struct NewRow {
 }
 
 impl AiSessionDatabase {
-    /// If migration 10 left `search_index_ready = 0` on an upgraded schema-9 sidecar, populate
-    /// `sessions_fts`, `msg_meta`, and `messages_fts` in place directly from the preserved
-    /// `sessions`, `messages`, and `interned` tables in one atomic WAL transaction.
+    /// What message search indexes in this sidecar.
+    pub async fn search_index(&self) -> Result<SearchIndex, DbError> {
+        let bits = atuin_common::db::query_scalar(
+            "SELECT search_index FROM projection_state WHERE id = 0",
+        )
+        .fetch_one(self.db.pool())
+        .await?;
+        Ok(SearchIndex::from_bits(bits))
+    }
+
+    /// Have the index hold what `index` says. When it is to hold anything else, this marks it for
+    /// [`Self::backfill_search_indexes`] to rebuild, which the next reprojection does, and
+    /// returns true. Until that rebuild commits, [`Self::search_index`] says what the index held.
+    pub async fn set_search_index(&self, index: SearchIndex) -> Result<bool, DbError> {
+        self.write(move |conn| {
+            let done = query(
+                "UPDATE projection_state SET search_index_next = ?1, search_index_ready = 0 WHERE \
+                 id = 0 AND COALESCE(search_index_next, search_index) != ?1",
+            )
+            .bind(index.bits())
+            .execute(conn)?;
+            Ok(done.rows_affected() != 0)
+        })
+        .await
+    }
+
+    /// When migration 10 (on an upgraded schema-9 sidecar) or [`Self::set_search_index`] left
+    /// `search_index_ready = 0`, populate `sessions_fts`, `msg_meta`, and `messages_fts` in place
+    /// directly from the preserved `sessions`, `messages`, and `interned` tables in one atomic WAL
+    /// transaction. The index then holds what [`Self::set_search_index`] last set, or what it
+    /// held before when nothing was set.
     ///
     /// Returns the number of indexed message bodies written (`0` when already ready).
     pub async fn backfill_search_indexes(
@@ -283,6 +309,7 @@ impl AiSessionDatabase {
             return Ok(0);
         }
 
+        let text = IndexedText::next(&tx)?;
         let total_messages: i64 = query_scalar("SELECT count(*) FROM messages").fetch_one(&tx)?;
         progress.start(u64::try_from(total_messages).unwrap_or(0));
         info!(total_messages, "backfilling ai-session search indexes in place");
@@ -333,19 +360,22 @@ impl AiSessionDatabase {
         let mut seen = 0u64;
 
         {
-            let mut read_stmt = tx.prepare(
-                "SELECT seq, session, role, blocks, CASE WHEN (blocks & ?1) != 0 OR (blocks = 0 \
-                 AND content != '[]') THEN content ELSE '' END, CASE WHEN (blocks & ?1) != 0 OR \
-                 (blocks = 0 AND content_z IS NOT NULL) THEN content_z ELSE NULL END, cwd, \
-                 git_branch, model FROM messages ORDER BY seq",
-            )?;
-            let mut insert_meta = tx.prepare(
-                "INSERT INTO msg_meta (seq, session, role, blocks) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            let mut insert_fts =
-                tx.prepare("INSERT INTO messages_fts (rowid, body) VALUES (?1, ?2)")?;
+            // CROSS JOIN keeps the messages in `seq` order, so the index is written in order.
+            let mut read_stmt = tx.prepare(concat!(
+                "SELECT m.seq, m.session, m.role, m.blocks, CASE WHEN (?2 OR NOT ",
+                subagent_like!(),
+                ") AND ((m.blocks & ?1) != 0 OR (m.blocks = 0 AND m.content != '[]')) THEN \
+                 m.content ELSE '' END, CASE WHEN (?2 OR NOT ",
+                subagent_like!(),
+                ") AND ((m.blocks & ?1) != 0 OR (m.blocks = 0 AND m.content_z IS NOT NULL)) THEN \
+                 m.content_z ELSE NULL END, m.cwd, m.git_branch, m.model FROM messages m CROSS \
+                 JOIN sessions c ON c.id = m.session ORDER BY m.seq",
+            ))?;
 
-            let mut rows = read_stmt.query([SEARCHABLE_BLOCKS])?;
+            let mut rows = read_stmt.query(rusqlite::params![
+                text.index.blocks(),
+                text.index.has(IndexedContent::Subagents)
+            ])?;
             while let Some(row) = rows.next()? {
                 let seq: i64 = row.get(0)?;
                 let session: i64 = row.get(1)?;
@@ -371,10 +401,9 @@ impl AiSessionDatabase {
                 }
 
                 if !content.is_empty() || content_z.is_some() {
-                    match Self::body_from_parts(content, content_z, None, None, None) {
+                    match text.body(role, content, content_z) {
                         Ok(body) if !body.trim().is_empty() => {
-                            insert_meta.execute(rusqlite::params![seq, session, role, blocks])?;
-                            insert_fts.execute(rusqlite::params![seq, &body])?;
+                            Self::index_message(&tx, seq, session, role, blocks, &body)?;
                             indexed_messages += 1;
                         }
                         Ok(_) => {}
@@ -431,7 +460,7 @@ impl AiSessionDatabase {
             }
         }
 
-        tx.execute("UPDATE projection_state SET search_index_ready = 1 WHERE id = 0", [])?;
+        tx.execute(IndexedText::REBUILT, [])?;
         tx.commit()?;
         info!(
             indexed_sessions,
@@ -534,7 +563,7 @@ impl AiSessionDatabase {
             .last_insert_rowid(),
         };
 
-        let role_id = interned.id(conn, Some(&prepared.role))?;
+        let role_id = interned.of(conn, &prepared.role)?;
         let inserted = query(
             "INSERT INTO messages (
                 id, harness, session, source_key, parent_harness, parent_session_key,
@@ -588,18 +617,6 @@ impl AiSessionDatabase {
         }
 
         let rowid = inserted.last_insert_rowid();
-        if !prepared.body.trim().is_empty() {
-            query("INSERT INTO msg_meta (seq, session, role, blocks) VALUES (?, ?, ?, ?)")
-                .bind(rowid)
-                .bind(session)
-                .bind(role_id)
-                .bind(prepared.blocks.0)
-                .execute(conn)?;
-            query("INSERT INTO messages_fts(rowid, body) VALUES (?, ?)")
-                .bind(rowid)
-                .bind(&prepared.body)
-                .execute(conn)?;
-        }
 
         // Session title denormalised onto the message so it survives a reproject from records
         // (which carry messages only). The session upsert below takes the newest row's, so a
@@ -669,6 +686,18 @@ impl AiSessionDatabase {
         // The session as this row left it. Nothing below moves its start, parent, title or
         // indexed metadata.
         let after = Self::session_key(conn, harness, session_id)?;
+
+        // A row can make its session a subagent, or stop it being one, by naming a parent or
+        // another kind of parent. The index leaves out a subagent's messages unless it holds
+        // subagents, so then it takes the session's stored messages afresh.
+        let left_out =
+            |key: &SessionKey| !prepared.index.has(IndexedContent::Subagents) && key.is_subagent();
+        let now_left_out = after.as_ref().is_some_and(left_out);
+        if before.as_ref().is_some_and(|b| left_out(b) != now_left_out) {
+            Self::reindex_session(conn, session)?;
+        } else if !now_left_out && !prepared.body.trim().is_empty() {
+            Self::index_message(conn, rowid, session, role_id, prepared.blocks.0, &prepared.body)?;
+        }
 
         // A session is placed in its group when it first appears and when it learns its parent
         // (the parent link only ever goes from absent to present).
@@ -826,12 +855,70 @@ impl AiSessionDatabase {
         session_id: &str,
     ) -> Result<Option<SessionKey>, DbError> {
         Ok(query_as(
-            "SELECT id, started_at, parent_harness, parent_session_id, title, cwd, git_branch, \
-             model FROM sessions WHERE harness = ? AND session_id = ?",
+            "SELECT id, started_at, parent_harness, parent_session_id, parent_kind, title, cwd, \
+             git_branch, model FROM sessions WHERE harness = ? AND session_id = ?",
         )
         .bind(harness)
         .bind(session_id)
         .fetch_optional(conn)?)
+    }
+
+    /// Put the stored message `seq` in the message index, which holds `body` of it.
+    fn index_message(
+        conn: &Connection,
+        seq: i64,
+        session: i64,
+        role: i64,
+        blocks: i64,
+        body: &str,
+    ) -> Result<(), DbError> {
+        query("INSERT INTO msg_meta (seq, session, role, blocks) VALUES (?, ?, ?, ?)")
+            .bind(seq)
+            .bind(session)
+            .bind(role)
+            .bind(blocks)
+            .execute(conn)?;
+        query("INSERT INTO messages_fts (rowid, body) VALUES (?, ?)")
+            .bind(seq)
+            .bind(body)
+            .execute(conn)?;
+        Ok(())
+    }
+
+    /// Index the stored messages of `session` afresh, as the sidecar's index says.
+    fn reindex_session(conn: &Connection, session: i64) -> Result<(), DbError> {
+        query(
+            "DELETE FROM messages_fts WHERE rowid IN (SELECT seq FROM msg_meta WHERE session = ?)",
+        )
+        .bind(session)
+        .execute(conn)?;
+        query("DELETE FROM msg_meta WHERE session = ?").bind(session).execute(conn)?;
+
+        let text = IndexedText::of(conn)?;
+        let mut stmt = conn.prepare_cached(concat!(
+            "SELECT m.seq, m.role, m.blocks, m.content, m.content_z FROM messages m JOIN sessions \
+             c ON c.id = m.session WHERE m.session = ?1 AND (?2 OR NOT ",
+            subagent_like!(),
+            ") AND ((m.blocks & ?3) != 0 OR m.blocks = 0) ORDER BY m.seq",
+        ))?;
+        let mut rows = stmt.query(rusqlite::params![
+            session,
+            text.index.has(IndexedContent::Subagents),
+            text.index.blocks()
+        ])?;
+        while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(0)?;
+            let role: i64 = row.get(1)?;
+            let blocks: i64 = row.get(2)?;
+            match text.body(role, row.get(3)?, row.get(4)?) {
+                Ok(body) if !body.trim().is_empty() => {
+                    Self::index_message(conn, seq, session, role, blocks, &body)?;
+                }
+                Ok(_) => {}
+                Err(err) => warn!(?err, seq, "skipping undecodable ai-session message in reindex"),
+            }
+        }
+        Ok(())
     }
 
     /// The content-derived calls (not [`linkable_turn`]) held by the sessions whose root changed

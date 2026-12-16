@@ -153,7 +153,22 @@ pub async fn boot(
             None
         }
         Ok(()) => match AiSessionDatabase::open(&ai_session_db_path).await {
-            Ok(db) => Some(db),
+            Ok(db) => {
+                // Before capture and the reprojection start, which rebuild the index if this
+                // changes what it holds.
+                let index = settings.threads.search_index.iter().copied().collect();
+                match db.set_search_index(index).await {
+                    Ok(true) => tracing::info!(
+                        "threads.search_index changed: rebuilding the thread search index"
+                    ),
+                    Ok(false) => {}
+                    Err(err) => tracing::warn!(
+                        ?err,
+                        "failed to apply threads.search_index; search keeps the index it has"
+                    ),
+                }
+                Some(db)
+            }
             Err(err) => {
                 tracing::error!(
                     ?err,

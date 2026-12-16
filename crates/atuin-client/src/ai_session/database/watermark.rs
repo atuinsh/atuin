@@ -21,6 +21,7 @@ use sqlx::SqliteConnection;
 use tracing::warn;
 use uuid::Uuid;
 
+use super::index::IndexedText;
 use super::{AiSessionDatabase, DbError};
 
 /// Record an invalidation: the statement [`AiSessionDatabase::bump_generation`] runs, for the
@@ -242,9 +243,8 @@ impl AiSessionDatabase {
         ] {
             db::query(sql).execute(&mut *tx).await?;
         }
-        db::query("UPDATE projection_state SET search_index_ready = 1 WHERE id = 0")
-            .execute(&mut *tx)
-            .await?;
+        // The index is empty, so it holds what it was to be rebuilt to.
+        db::query(IndexedText::REBUILT).execute(&mut *tx).await?;
         Self::bump_generation(&mut tx).await?;
         tx.commit().await?;
         Ok(())

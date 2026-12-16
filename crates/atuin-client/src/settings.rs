@@ -68,7 +68,7 @@ pub use output::{CaptureLimits, CommandFilter, OutputCapture};
 pub use security::Security;
 pub use shells::Shells;
 pub use sync::SyncMode;
-pub use threads::{AiSessionFilterMode, AiSessionResume, Threads};
+pub use threads::{AiSessionFilterMode, AiSessionResume, IndexedContent, Threads};
 
 /// Default sync address for Atuin's hosted service, parsed once.
 pub static DEFAULT_SYNC_URL: LazyLock<Url> =
