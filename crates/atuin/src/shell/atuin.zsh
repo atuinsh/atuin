@@ -28,7 +28,24 @@ else
 fi
 
 if [[ -z "${ATUIN_SESSION:-}" || "${ATUIN_SHLVL:-}" != "$SHLVL" ]]; then
-    export ATUIN_SESSION=$(atuin uuid)
+    __atuin_set_session_id() {
+        local __timestamp_seconds=${EPOCHREALTIME%.*}
+        local __timestamp_microseconds=${EPOCHREALTIME#*.}
+        local __timestamp_hex __rand_a_hex __variant_hex __rand_b_hex
+        local -i __rand_a __rand_b __variant
+
+        printf -v __timestamp_hex '%012x' "$((10#$__timestamp_seconds * 1000 + 10#${__timestamp_microseconds[1,3]}))"
+        __rand_a=$((RANDOM & 0xfff))
+        __rand_b=$((((RANDOM & 0x7fff) << 45) | ((RANDOM & 0x7fff) << 30) | ((RANDOM & 0x7fff) << 15) | (RANDOM & 0x7fff)))
+        __variant=$((8 | (RANDOM & 0x3)))
+        printf -v __rand_a_hex '%03x' "$__rand_a"
+        printf -v __variant_hex '%x' "$__variant"
+        printf -v __rand_b_hex '%015x' "$__rand_b"
+        ATUIN_SESSION="${__timestamp_hex}7${__rand_a_hex}${__variant_hex}${__rand_b_hex}"
+    }
+    __atuin_set_session_id
+    unset -f __atuin_set_session_id
+    export ATUIN_SESSION
     export ATUIN_SHLVL=$SHLVL
 fi
 ATUIN_HISTORY_ID=""
