@@ -511,10 +511,32 @@ impl SqliteStore {
     pub async fn status(&self) -> Result<RecordStatus> {
         let mut status = RecordStatus::new();
 
-        let res: Result<Vec<(String, String, i64)>, sqlx::Error> =
-            db::query_as("select host, tag, max(idx) from store group by host, tag")
-                .fetch_all(self.sqlite.pool())
-                .await;
+        // Seek to each series through `record_uniq`, because `group by host, tag` reads the whole
+        // index.
+        let res: Result<Vec<(String, String, i64)>, sqlx::Error> = db::query_as(
+            r"
+WITH RECURSIVE
+  h(host) AS (
+    SELECT (SELECT host FROM store ORDER BY host LIMIT 1)
+    UNION ALL
+    SELECT (SELECT host FROM store WHERE host > h.host ORDER BY host LIMIT 1)
+    FROM h WHERE h.host IS NOT NULL
+  ),
+  ht(host, tag) AS (
+    SELECT h.host, (SELECT tag FROM store WHERE host = h.host ORDER BY tag LIMIT 1)
+    FROM h WHERE h.host IS NOT NULL
+    UNION ALL
+    SELECT ht.host,
+           (SELECT tag FROM store WHERE host = ht.host AND tag > ht.tag ORDER BY tag LIMIT 1)
+    FROM ht WHERE ht.tag IS NOT NULL
+  )
+SELECT host, tag,
+       (SELECT max(idx) FROM store WHERE store.host = ht.host AND store.tag = ht.tag)
+FROM ht WHERE tag IS NOT NULL
+",
+        )
+        .fetch_all(self.sqlite.pool())
+        .await;
 
         let res = match res {
             Err(e) => return Err(eyre!("failed to fetch local store status: {}", e)),
