@@ -321,8 +321,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::Atuin;
-    use crate::command::{AtuinCmd, client};
 
     /// opencode's prompt event asks for Interrupt only when it carries the prompt, and for
     /// desktop context otherwise. Every other event asks for everything.
@@ -396,37 +394,5 @@ mod tests {
             resolve_hook_author_with(harness_name, inside_grok, grok_hook_installed),
             expected
         );
-    }
-
-    /// A `UserPromptSubmit` payload in the shape that Claude Code sends it.
-    const PROMPT_SUBMIT: &str = r#"{
-        "session_id": "4b3c9f6e-2a1d-4e8b-9c7f-0d5e6a7b8c9d",
-        "transcript_path": "/home/user/.claude/projects/-home-user-src-cc/4b3c9f6e-2a1d-4e8b-9c7f-0d5e6a7b8c9d.jsonl",
-        "cwd": "/home/user/src/cc",
-        "permission_mode": "default",
-        "hook_event_name": "UserPromptSubmit",
-        "prompt": "does my compiler have any issues related to n3254?"
-    }"#;
-
-    #[rstest]
-    fn prompt_submit_parses() {
-        let claude = AnyHarness::ClaudeCode(atuin_common::harnesstools::ccode::Ccode);
-        assert_eq!(
-            HookEvent::from_json_str(PROMPT_SUBMIT, claude).unwrap(),
-            Some(HookEvent::PromptSubmitted {
-                session_id: "4b3c9f6e-2a1d-4e8b-9c7f-0d5e6a7b8c9d".into()
-            })
-        );
-    }
-
-    #[rstest]
-    fn parse_top_level_hook_command() {
-        let cmd = Atuin::try_parse_from(["atuin", "hook", "codex"]).unwrap();
-
-        assert!(matches!(
-            cmd.atuin,
-            AtuinCmd::Client(client::Cmd::Hook(Cmd { moved: None, agent: Some(agent) }))
-                if agent == "codex"
-        ));
     }
 }

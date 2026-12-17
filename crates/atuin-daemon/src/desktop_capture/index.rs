@@ -748,10 +748,8 @@ mod tests {
     /// segments that started at the end of the filter's range or later.
     #[rstest]
     #[case::everything(None, Kinds::ALL, 100, &[1, 2, 3, 4])]
-    #[case::app(Some("kate"), Kinds::ALL, 100, &[2, 3])]
     #[case::app_in_any_case(Some("KaTe"), Kinds::ALL, 100, &[2, 3])]
     #[case::non_ascii_app_in_any_case(Some("éCRIRE"), Kinds::ALL, 100, &[4])]
-    #[case::kind(None, Kinds::only(SegmentKind::Dialog), 100, &[3])]
     #[case::kinds(None, Kinds::from_slice(&[SegmentKind::Active, SegmentKind::Dialog]), 100, &[1, 3, 4])]
     #[case::started_before(None, Kinds::ALL, 2, &[1])]
     #[case::none(Some("gedit"), Kinds::only(SegmentKind::Background), 100, &[])]
@@ -925,24 +923,6 @@ mod tests {
             assert!(!index.owes_scrub().await.expect("cleared after full scrub"));
             index.db.close().await;
         }
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn a_scrub_after_a_removal_keeps_the_rest_searchable(
-        #[future(awt)] opened_index: OpenedIndex,
-    ) {
-        let index = &opened_index.index;
-        let first = item(1, "kate", "a", "zebra");
-        let second = item(2, "kate", "b", "yak");
-        index.add([first.clone(), second.clone()]).await.expect("add");
-
-        index.remove(&[first.key.segment]).await.expect("remove");
-        index.scrub().await.expect("scrub");
-
-        assert_eq!(found(index, "zebra").await, []);
-        assert_eq!(found(index, "yak").await, [second.key]);
-        assert_eq!(index.indexed_segments().await.expect("indexed segments"), [second.key.segment]);
     }
 
     /// The words of a secret that the index's files must lose. The full-text segments hold

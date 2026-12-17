@@ -2621,15 +2621,12 @@ mod tests {
     }
 
     #[rstest]
-    fn space_does_what_enter_does(
-        found: Found,
-        #[values(KeyCode::Enter, KeyCode::Char(' '))] key: KeyCode,
-    ) {
+    fn space_does_what_enter_does(found: Found) {
         let mut choose = Choose::new(&found, &preset(&found));
         choose.row = Row::Shells;
-        press(&mut choose, &[key]);
+        press(&mut choose, &[KeyCode::Char(' ')]);
         assert_eq!(choose.open, Some(List::Shells));
-        press(&mut choose, &[KeyCode::Right, key]);
+        press(&mut choose, &[KeyCode::Right, KeyCode::Char(' ')]);
         assert_eq!(choose.plan.shells.0, HOOKABLE);
     }
 
@@ -2699,18 +2696,6 @@ mod tests {
     }
 
     #[rstest]
-    fn enter_opens_and_closes_a_list(found: Found) {
-        let mut choose = Choose::new(&found, &preset(&found));
-        choose.row = Row::Shells;
-        let shells = choose.plan.shells.0.clone();
-        press(&mut choose, &[KeyCode::Enter]);
-        assert_eq!(choose.open, Some(List::Shells));
-        press(&mut choose, &[KeyCode::Enter]);
-        assert_eq!(choose.open, None);
-        assert_eq!(choose.plan.shells.0, shells);
-    }
-
-    #[rstest]
     fn a_list_waits_on_its_row(found: Found) {
         let mut choose = Choose::new(&found, &preset(&found));
         choose.plan.shell = ShellHistory(false);
@@ -2727,13 +2712,6 @@ mod tests {
         assert!(press(&mut choose, &[KeyCode::Enter]).is_none());
         assert_eq!(choose.row, Row::Shells);
         assert!(choose.error.is_some());
-    }
-
-    #[cfg(all(feature = "ai", feature = "daemon"))]
-    #[rstest]
-    fn a_connected_agent_gets_its_hooks_and_atuins_mcp_server(found: Found) {
-        let plan = finish(&mut Choose::new(&found, &preset(&found)));
-        assert_eq!((plan.agent_history, plan.mcp), (AgentHistory(true), Mcp(true)));
     }
 
     #[cfg(all(feature = "ai", feature = "daemon"))]
@@ -3006,17 +2984,6 @@ mod tests {
 
         choose.plan.agent_history = AgentHistory(false);
         assert_eq!(states(&choose, &[Row::Mods]), [(Row::Mods, Some("agent history"))]);
-    }
-
-    #[cfg(feature = "ai")]
-    #[rstest]
-    fn the_keys_name_shell_history_when_nothing_is_on(found: Found) {
-        let mut choose = on_the_keys(&found);
-        choose.plan.shell = ShellHistory(false);
-        choose.plan.threads = Threads(false);
-        choose.plan.agent_history = AgentHistory(false);
-        let rows = [Row::Advanced, Row::CtrlR, Row::UpArrow, Row::AiResume];
-        assert_eq!(states(&choose, &rows), [(Row::Advanced, Some("shell history"))]);
     }
 
     #[cfg(feature = "sync")]

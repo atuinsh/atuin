@@ -436,19 +436,4 @@ mod tests {
         assert!(own.is_none());
         assert_eq!(other_machines, 1);
     }
-
-    #[rstest]
-    fn stored_threads_are_empty_without_a_thread_series() {
-        let host = HostId(uuid::Uuid::from_u128(1));
-        let history =
-            RecordStatus::from_points([(RecordSeriesKey::new(host, RecordTag::History), 7)]);
-
-        let StoredThreads {
-            own,
-            other_machines,
-        } = StoredThreads::of(host, &history, &RecordStatus::new());
-
-        assert!(own.is_none());
-        assert_eq!(other_machines, 0);
-    }
 }

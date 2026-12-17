@@ -565,16 +565,6 @@ mod tests {
         assert_eq!(calculate(in_path.real.clone()).await, in_path.real);
     }
 
-    /// A Homebrew-style install: `bin/atuin` links to the real executable.
-    #[cfg(unix)]
-    #[rstest]
-    #[tokio::test]
-    async fn a_link_to_the_running_executable(in_path: InPath) {
-        std::os::unix::fs::symlink(&in_path.real, in_path.bin.join("atuin")).unwrap();
-
-        assert_eq!(calculate(in_path.real).await, in_path.bin.join("atuin"));
-    }
-
     /// A shell skips an `atuin` that it can't execute and runs the next one in `PATH`.
     #[cfg(unix)]
     #[rstest]

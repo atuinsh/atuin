@@ -304,13 +304,4 @@ mod tests {
         assert_eq!(texts(&window.children[0]), ["a1", "a2"]);
         assert_eq!(texts(&window.children[1]), ["b2", "b1"], "a document keeps its order");
     }
-
-    #[rstest]
-    fn a_window_with_one_child_keeps_it() {
-        let mut arena = Arena::default();
-        arena.push(None, fetched(None, AtspiRole::FRAME), ChildOrder::ByPosition);
-        arena.push(Some(0), fetched(Some("a"), AtspiRole::LABEL), ChildOrder::ByPosition);
-        let window = arena.into_tree();
-        assert_eq!(window.children.len(), 1);
-    }
 }

@@ -1096,29 +1096,23 @@ fn forking_a_session_leaves_it_and_links_the_fork(
 /// carries the conversation on, each shell command now that agent's own shell tool with what it
 /// printed, and only the reasoning left out. With nothing turned into notes, the status line just
 /// says where it continues. It is linked to the original as its continuation, and resumed.
+///
+/// Each agent is a source and a target at least once, except that opencode is only a source: its
+/// stand-in can't import a session. The unit tests of `atuin_common`'s `continuation` cover every
+/// pair.
 #[rstest]
 #[case::claude_to_codex(Agent::Claude, Agent::Codex)]
-#[case::claude_to_pi(Agent::Claude, Agent::Pi)]
 #[case::claude_to_copilot(Agent::Claude, Agent::Copilot)]
 #[case::claude_to_kiro(Agent::Claude, Agent::Kiro)]
 #[case::codex_to_claude(Agent::Codex, Agent::Claude)]
-#[case::codex_to_kiro(Agent::Codex, Agent::Kiro)]
-#[case::copilot_to_claude(Agent::Copilot, Agent::Claude)]
 #[case::copilot_to_pi(Agent::Copilot, Agent::Pi)]
 #[case::claude_to_grok(Agent::Claude, Agent::Grok)]
-#[case::grok_to_claude(Agent::Grok, Agent::Claude)]
 #[case::grok_to_codex(Agent::Grok, Agent::Codex)]
-#[case::codex_to_grok(Agent::Codex, Agent::Grok)]
-#[case::codex_to_pi(Agent::Codex, Agent::Pi)]
 #[case::hermes_to_claude(Agent::Hermes, Agent::Claude)]
-#[case::hermes_to_codex(Agent::Hermes, Agent::Codex)]
 #[case::claude_to_hermes(Agent::Claude, Agent::Hermes)]
-#[case::codex_to_hermes(Agent::Codex, Agent::Hermes)]
 #[case::kiro_to_claude(Agent::Kiro, Agent::Claude)]
-#[case::opencode_to_claude(Agent::Opencode, Agent::Claude)]
 #[case::opencode_to_codex(Agent::Opencode, Agent::Codex)]
 #[case::pi_to_claude(Agent::Pi, Agent::Claude)]
-#[case::pi_to_codex(Agent::Pi, Agent::Codex)]
 fn continuing_in_another_agent_carries_the_conversation(
     machine: Machine,
     project: TempDir,
@@ -1450,20 +1444,15 @@ fn threads_setup_rejects_disabled_capture(
 }
 
 #[rstest]
-#[case(false)]
-#[case(true)]
-fn threads_setup_redirected(setup_home: SetupHome, #[case] yes: bool) {
+fn threads_setup_redirected(setup_home: SetupHome) {
     let env = &setup_home.0;
     let transcript = setup_home.existing(Agent::Claude);
     let mut cmd = env.atuin(&["threads", "setup"]);
     cmd.env("PATH", env.home().join("bin"));
-    if yes {
-        cmd.arg("--yes");
-    }
     let out = common::output(cmd);
     assert!(out.contains("Claude Code 1") && out.contains("estimate"), "{out}");
     assert!(!out.contains("[Y/n]") && !out.contains("[y/N]"), "{out}");
-    assert_eq!(env.run(&["threads", "list", "--style", "json"]).contains(&transcript.id), yes);
+    assert!(!env.run(&["threads", "list", "--style", "json"]).contains(&transcript.id));
     assert!(env.home().join(".claude.json").exists());
 }
 

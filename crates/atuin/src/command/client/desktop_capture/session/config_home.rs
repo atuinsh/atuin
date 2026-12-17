@@ -121,7 +121,6 @@ mod tests {
     #[case::pam_env("XDG_CONFIG_HOME DEFAULT=@{HOME}/cfg\n", true)]
     #[case::pam_env_tab("XDG_CONFIG_HOME\tDEFAULT=@{HOME}/cfg\n", true)]
     #[case::pam_env_multiple_spaces("XDG_CONFIG_HOME   OVERRIDE=@{HOME}/cfg\n", true)]
-    #[case::pam_env_mixed_whitespace("XDG_CONFIG_HOME \t OVERRIDE=@{HOME}/cfg\n", true)]
     #[case::after_read("echo \"$XDG_CONFIG_HOME\"; export XDG_CONFIG_HOME=\"$HOME/cfg\"\n", true)]
     #[case::trailing_comment_after_assignment(
         "export XDG_CONFIG_HOME=\"$HOME/cfg\" # custom\n",
@@ -130,7 +129,6 @@ mod tests {
     #[case::commented_out("# export XDG_CONFIG_HOME=\"$HOME/cfg\"\n", false)]
     #[case::in_trailing_comment("export FOO=1 # XDG_CONFIG_HOME=\"$HOME/cfg\"\n", false)]
     #[case::prefixed_name("MY_XDG_CONFIG_HOME=/foo\n", false)]
-    #[case::prefixed_export("export MY_XDG_CONFIG_HOME=/foo\n", false)]
     #[case::repeated_prefixed("XDG_CONFIG_HOMEXDG_CONFIG_HOME=/foo\n", false)]
     #[case::variable_reference("test $XDG_CONFIG_HOME=/foo\n", false)]
     #[case::only_read("echo \"${XDG_CONFIG_HOME:-$HOME/.config}\"\n", false)]

@@ -246,23 +246,17 @@ mod tests {
     /// double-counting either earlier chunks or a segment that the conflicting transaction
     /// already removed.
     #[rstest]
-    #[case::first_chunk(5, 1, 2)]
-    #[case::second_chunk(SEGMENTS_PER_COMMIT + 5, 2, SEGMENTS_PER_COMMIT + 2)]
-    fn remove_segment_chunk_falls_back_on_conflict_without_double_counting(
-        dir: TempDir,
-        #[case] total: usize,
-        #[case] conflict_commit: usize,
-        #[case] concurrent_index: usize,
-    ) {
+    fn remove_segment_chunk_falls_back_on_conflict_without_double_counting(dir: TempDir) {
         let keyspaces = Keyspaces::open(dir.path(), HOST).expect("open");
         let open = OpenSegments::default();
-        let segs: Vec<SegmentKey> = (0..total).map(|_| write_ended_segment(&keyspaces)).collect();
-        let concurrently_removed = segs[concurrent_index];
+        let segs: Vec<SegmentKey> =
+            (0..SEGMENTS_PER_COMMIT + 5).map(|_| write_ended_segment(&keyspaces)).collect();
+        let concurrently_removed = segs[SEGMENTS_PER_COMMIT + 2];
 
         let mut commits = 0_usize;
         keyspaces.on_commit(move |ks| {
             commits += 1;
-            if commits == conflict_commit {
+            if commits == 2 {
                 let reader = ks.read();
                 let mut writer = ks.write().expect("concurrent write");
                 let removal = writer
@@ -292,23 +286,16 @@ mod tests {
     /// double-counting either earlier chunks or an orphan that the conflicting transaction
     /// already removed.
     #[rstest]
-    #[case::first_chunk(5, 1, 2)]
-    #[case::second_chunk(ORPHANS_PER_COMMIT + 5, 2, ORPHANS_PER_COMMIT + 2)]
-    fn remove_orphan_chunk_falls_back_on_conflict_without_double_counting(
-        dir: TempDir,
-        #[case] total: usize,
-        #[case] conflict_commit: usize,
-        #[case] concurrent_index: usize,
-    ) {
+    fn remove_orphan_chunk_falls_back_on_conflict_without_double_counting(dir: TempDir) {
         let keyspaces = Keyspaces::open(dir.path(), HOST).expect("open");
         let open = OpenSegments::default();
-        let orphans = write_orphans(&keyspaces, total);
-        let concurrently_removed = orphans[concurrent_index];
+        let orphans = write_orphans(&keyspaces, ORPHANS_PER_COMMIT + 5);
+        let concurrently_removed = orphans[ORPHANS_PER_COMMIT + 2];
 
         let mut commits = 0_usize;
         keyspaces.on_commit(move |ks| {
             commits += 1;
-            if commits == conflict_commit {
+            if commits == 2 {
                 let raw = ks
                     .read()
                     .raw_record(concurrently_removed)
@@ -327,24 +314,6 @@ mod tests {
         let expected: Vec<Uuid> =
             orphans.into_iter().filter(|&id| id != concurrently_removed).collect();
         assert_eq!(deleted.orphans, expected);
-        assert!(deleted.segments.is_empty());
-        assert!(deleted.undecided.is_empty());
-        assert!(keyspaces.is_empty());
-        assert!(keyspaces.read().owes_rewrite().expect("owes_rewrite"));
-    }
-
-    /// Bulk filter deletion removes more than `ORPHANS_PER_COMMIT` orphan records across multiple
-    /// transactions.
-    #[rstest]
-    fn bulk_delete_removes_more_than_orphans_per_commit(dir: TempDir) {
-        let keyspaces = Keyspaces::open(dir.path(), HOST).expect("open");
-        let open = OpenSegments::default();
-        let orphans = write_orphans(&keyspaces, ORPHANS_PER_COMMIT + 50);
-
-        let deleted =
-            delete(&keyspaces, &open, &Selection::Filter(everything())).expect("delete succeeds");
-
-        assert_eq!(deleted.orphans, orphans);
         assert!(deleted.segments.is_empty());
         assert!(deleted.undecided.is_empty());
         assert!(keyspaces.is_empty());

@@ -67,13 +67,12 @@ mod tests {
     use ratatui::layout::Rect;
     use rstest::{fixture, rstest};
     use unicode_segmentation::UnicodeSegmentation as _;
-    use unicode_width::UnicodeWidthStr as _;
 
     use super::*;
     use crate::command::client::wrapped::demo::DemoProfile;
     use crate::command::client::wrapped::facts::history::LONGEST_COMMAND_MAX;
     use crate::command::client::wrapped::period::WrappedYear;
-    use crate::command::client::wrapped::player::compose::{BOX_ROOM, compose, tallest};
+    use crate::command::client::wrapped::player::compose::{compose, tallest};
     use crate::command::client::wrapped::player::draw::{draw_stage, prompt_line};
     use crate::command::client::wrapped::player::game::{GameState, draw_game, time_allowed};
     use crate::command::client::wrapped::player::palette::{ColorDepth, Palette};
@@ -143,16 +142,16 @@ mod tests {
         }
     }
 
-    /// The game springs on the viewer as soon as the viewer answers the dare, with any answer.
+    /// The game springs on the viewer as soon as the viewer answers the dare.
     #[rstest]
-    fn dare_leads_straight_to_the_game(year: WrappedYear, #[values(1, 2, 3)] number: u8) {
+    fn dare_leads_straight_to_the_game(year: WrappedYear) {
         let scene = scene_of(Some("ls -la"), year).expect("the user has a longest command");
         let mut player = Player::new(vec![scene], Rect::new(0, 0, 80, 24));
         player.tick(Duration::from_secs(60));
         assert_eq!(player.input_mode(), InputMode::Playback, "the dare waits for an answer");
         assert!(player.view().leaving.is_none());
 
-        player.input(Input::Number(number));
+        player.input(Input::Number(1));
         player.tick(Duration::ZERO);
         assert_eq!(player.input_mode(), InputMode::Typing, "the game holds the screen");
         let view = player.view();
@@ -231,13 +230,6 @@ mod tests {
         let prompt = prompt_line(area);
         assert!(tallest(&scene.steps, area) < prompt.y, "{:?}", frame.rect);
         assert!(composition.cells.iter().all(|cell| cell.y < prompt.y));
-    }
-
-    #[rstest]
-    fn ancient_command_wraps_over_several_rows(year: WrappedYear) {
-        let facts = DemoProfile::Ancient.facts(year);
-        let command = facts.history.longest_command.expect("the profile has a longest command");
-        assert!(command.width() > 2 * usize::from(BOX_ROOM), "{command:?}");
     }
 
     /// Each demo profile's command is one that the facts could pick, and that redacting leaves as

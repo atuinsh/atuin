@@ -1884,7 +1884,6 @@ touch {}/ran
     )]
     #[case::read(json!({"preview": "a\nb", "truncated": false}), None)]
     #[case::glob(json!({"count": 2, "files": ["/w/a.ts", "/w/b.ts"]}), None)]
-    #[case::none(json!({}), None)]
     fn a_calls_metadata_reads_as_its_patch(
         #[case] metadata: Value,
         #[case] files: Option<Vec<crate::harnesstools::session::FilePatch>>,

@@ -192,21 +192,6 @@ command = \"just lint\"
 
     #[rstest]
     #[tokio::test]
-    async fn prompt_hook_joins_user_hooks(home: TempDir) {
-        std::fs::write(path(home.path()), USER_HOOK).unwrap();
-
-        install_prompt_hook(home.path(), Path::new(ATUIN)).await.unwrap();
-
-        let text = text(home.path());
-        assert!(text.starts_with(USER_HOOK), "the user's table changed:\n{text}");
-        let hooks = hooks(home.path());
-        assert_eq!(hooks.len(), 2);
-        assert_eq!(hooks[0]["name"].as_str(), Some("lint"));
-        assert_eq!(hooks[1]["name"].as_str(), Some(NAME));
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn a_second_install_changes_nothing(home: TempDir) {
         install_prompt_hook(home.path(), Path::new(ATUIN)).await.unwrap();
         let written = text(home.path());

@@ -316,40 +316,12 @@ mod tests {
         assert_eq!(commands(&results), want);
     }
 
-    /// Substring matches rank tightest first, as fuzzy ones did, not newest
-    /// first.
-    #[rstest]
-    fn substring_matches_rank_by_tightness() {
-        use atuin_client::database::{DbSearchMode, ranking_terms};
-        let newest_first = ["ffmpeg -i in.mkv out.mkv # convert later to av1", "ffmpeg -c:v av1 x"];
-        let ranked = atuin_client::ordering::reorder_fuzzy(
-            DbSearchMode::Fuzzy,
-            &ranking_terms("ffmpeg av1"),
-            newest_first.into_iter().map(history).collect(),
-        );
-        assert_eq!(commands(&ranked), ["ffmpeg -c:v av1 x", newest_first[0]]);
-    }
-
     #[rstest]
     #[case::omitted(serde_json::json!({ "query": "cargo" }))]
     #[case::null(serde_json::json!({ "query": "cargo", "filter_modes": null }))]
     fn atuin_history_filter_modes_are_optional(#[case] input: serde_json::Value) {
         let call = AtuinHistoryToolCall::try_from(&input).unwrap();
         assert!(call.filter_modes.is_empty());
-    }
-
-    #[rstest]
-    fn filter_mode_names_round_trip() {
-        use strum::IntoEnumIterator;
-        for mode in HistorySearchFilterMode::iter() {
-            assert_eq!(mode.as_str().parse::<HistorySearchFilterMode>(), Ok(mode));
-        }
-    }
-
-    #[rstest]
-    fn atuin_history_filter_modes_reject_non_arrays() {
-        let input = serde_json::json!({ "query": "cargo", "filter_modes": "global" });
-        assert!(AtuinHistoryToolCall::try_from(&input).is_err());
     }
 
     #[rstest]

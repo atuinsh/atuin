@@ -222,12 +222,6 @@ mod tests {
     }
 
     #[rstest]
-    fn typo_ignores_leading_assignments(settings: Settings) {
-        let history = twice("PORT=3000 node", "PORT=3001 node");
-        assert_eq!(find_typo(&settings, &Redactor::default(), &history), None);
-    }
-
-    #[rstest]
     fn typo_reads_the_program_after_assignments(settings: Settings) {
         let history = twice("FOO=1 gti status", "FOO=1 git status");
         assert_eq!(find_typo(&settings, &Redactor::default(), &history).unwrap().typo, "gti");

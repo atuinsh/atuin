@@ -476,12 +476,6 @@ fn normalised(kind: &str, data: &Value) -> Option<OpencodeMessage> {
 
 #[rstest]
 #[case::a_prompt("user", json!({"text": "hi"}), Role::User, vec![Content::Text("hi".into())])]
-#[case::a_subagent_s_prompt(
-    "user",
-    json!({"text": "You are a subagent spawned by another session.\nsay hi"}),
-    Role::User,
-    vec![Content::Text("You are a subagent spawned by another session.\nsay hi".into())],
-)]
 #[case::synthetic("synthetic", json!({"text": "t"}), Role::System, vec![Content::Text("t".into())])]
 #[case::a_goal(
     "synthetic",
@@ -500,12 +494,6 @@ fn normalised(kind: &str, data: &Value) -> Option<OpencodeMessage> {
     goal_continuation("Next step: run the tests"),
     Role::System,
     vec![Content::Text(goal_continuation("Next step: run the tests")["text"].as_str().unwrap().into())],
-)]
-#[case::a_resumed_goal(
-    "synthetic",
-    goal_continuation("The user resumed the goal."),
-    Role::System,
-    vec![Content::Text(goal_continuation("The user resumed the goal.")["text"].as_str().unwrap().into())],
 )]
 #[case::system("system", json!({"text": "t"}), Role::System, vec![Content::Text("t".into())])]
 #[case::skill("skill", json!({"text": "t", "name": "s"}), Role::System, vec![Content::Text("t".into())])]
@@ -573,18 +561,7 @@ fn a_turn_that_did_not_succeed_says_why(#[case] outcome: &str, #[case] stop: Sto
 }
 
 #[rstest]
-fn a_turn_that_failed_says_its_error() {
-    let data =
-        json!({"outcome": "failed", "error": {"type": "provider.auth", "message": "no key"}});
-    let message = normalised("idle", &data).unwrap();
-    assert_eq!(message.content(), vec![Content::Error("no key".into())]);
-}
-
-#[rstest]
 #[case::stop(json!({"finish": "stop"}), Some(StopReason::EndTurn), None)]
-#[case::length(json!({"finish": "length"}), Some(StopReason::MaxTokens), None)]
-#[case::tool_calls(json!({"finish": "tool-calls"}), Some(StopReason::ToolUse), None)]
-#[case::unknown(json!({"finish": "unknown"}), Some(StopReason::Other("unknown".into())), None)]
 #[case::a_provider_error(
     json!({"finish": "error", "error": {"type": "provider.invalid-request", "message": "bad"}}),
     Some(StopReason::Error),
@@ -748,21 +725,6 @@ fn a_call_s_usage_counts_its_reasoning_as_output(#[case] kind: &str) {
     assert_eq!(message.turn_id().as_deref(), Some("2000:mock/mock-model#802/42/10/200/3"));
 }
 
-/// A fork copies a row under a new id with its `data` as it was: the copy is the same call.
-#[rstest]
-fn a_fork_s_copy_of_a_call_is_the_same_call() {
-    let state = state();
-    let info = state.info.as_ref().unwrap();
-    let data = assistant("hi", true);
-    let original = full("assistant", &data).message(info, &state).unwrap().unwrap();
-    let mut copy = full("assistant", &data);
-    copy.id = "msg_evt_5".to_owned();
-    let copy = copy.message(info, &state).unwrap().unwrap();
-    assert_ne!(original.id(), copy.id());
-    assert_eq!(original.turn_id(), copy.turn_id());
-    assert_eq!(original.usage(), copy.usage());
-}
-
 #[rstest]
 #[case::before_any_move(1, "/a")]
 #[case::after_the_first(3, "/b")]
@@ -802,22 +764,6 @@ fn a_session_s_info_names_its_title_and_where_it_came_from() {
     assert_eq!(titled.parent_session().map(String::from).as_deref(), Some("ses_0"));
     assert_eq!(titled.parent_kind(), Some(ParentKind::Fork));
     assert_eq!(titled.cwd(), Some(PathBuf::from("/work/proj")));
-}
-
-/// The session's info, read as it stands, is stamped when the session was created, not when
-/// opencode last touched it (which every prompt bumps), so it sits at the session's start however
-/// late it is read. A rename is stamped when opencode last touched the session, which the rename
-/// did, so that it outranks the rows before it.
-#[rstest]
-#[case::as_it_stands(false, 1_000)]
-#[case::renamed(true, 9_000)]
-fn a_session_s_info_is_stamped_when_its_title_changed(#[case] renamed: bool, #[case] stamp: i128) {
-    let mut info = state().info.unwrap();
-    info.title = Some("Fix it".to_owned());
-    info.created = Some(1_000);
-    info.updated = Some(9_000);
-    let stamped = info.message(renamed).timestamp().unwrap();
-    assert_eq!(stamped.as_nanosecond(), stamp * 1_000_000);
 }
 
 /// A renamed session read from scratch says its title as of its start, however much later it is

@@ -874,7 +874,6 @@ dependencies = [
  "percent-encoding",
  "proptest",
  "rand 0.8.7",
- "regex",
  "reqwest",
  "rpassword",
  "rstest",

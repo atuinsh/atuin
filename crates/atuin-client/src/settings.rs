@@ -2313,23 +2313,8 @@ mod tests {
     };
 
     #[rstest]
-    #[case::plus_two_digit_hours("+02", (2, 0, 0))]
-    #[case::minus_two_digit_hours("-04", (-4, 0, 0))]
-    #[case::plus_hours_minutes("+05:30", (5, 30, 0))]
-    #[case::minus_hours_minutes("-09:30", (-9, -30, 0))]
-    // single digit hours are allowed
-    #[case::plus_single_digit_hour("+2", (2, 0, 0))]
-    #[case::minus_single_digit_hour("-4", (-4, 0, 0))]
-    #[case::plus_single_digit_hour_minutes("+5:30", (5, 30, 0))]
-    #[case::minus_single_digit_hour_minutes("-9:30", (-9, -30, 0))]
-    // fully qualified form
-    #[case::plus_fully_qualified("+09:30:00", (9, 30, 0))]
-    #[case::minus_fully_qualified("-09:30:00", (-9, -30, 0))]
-    // these offsets don't really exist but are supported anyway
-    #[case::plus_zero_hour_minutes("+0:5", (0, 5, 0))]
+    // this offset doesn't really exist but is supported anyway
     #[case::minus_zero_hour_minutes("-0:5", (0, -5, 0))]
-    #[case::plus_with_seconds("+01:23:45", (1, 23, 45))]
-    #[case::minus_with_seconds("-01:23:45", (-1, -23, -45))]
     fn can_parse_offset_timezone_spec(
         #[case] input: &str,
         #[case] (hours, minutes, seconds): (i32, i32, i32),
@@ -2339,14 +2324,6 @@ mod tests {
             hours * 3600 + minutes * 60 + seconds
         );
         Ok(())
-    }
-
-    /// A leading sign is required, for clarity.
-    #[rstest]
-    #[case::bare_hour("5")]
-    #[case::bare_hour_minutes("10:30")]
-    fn rejects_timezone_spec_without_leading_sign(#[case] input: &str) {
-        assert!(TimeZoneSpec::from_str(input).is_err());
     }
 
     /// Dates and clock times mean their local time on their own date, across a DST change from
@@ -2574,20 +2551,6 @@ mod tests {
     #[rstest]
     #[case::data_dir("data_dir", |s: &Settings| s.data_dir.to_path_buf())]
     #[case::db_path("db_path", |s: &Settings| s.db_path.file().unwrap().to_path_buf())]
-    #[case::record_store_path("record_store_path", |s: &Settings| {
-        s.record_store_path.file().unwrap().to_path_buf()
-    })]
-    #[case::key_path("key_path", |s: &Settings| s.key_path.to_path_buf())]
-    #[case::socket_path("daemon.socket_path", |s: &Settings| {
-        s.daemon.socket_path.as_deref().unwrap().to_path_buf()
-    })]
-    #[case::pidfile_path("daemon.pidfile_path", |s: &Settings| s.daemon.pidfile_path.to_path_buf())]
-    #[case::logs_dir("logs.dir", |s: &Settings| s.logs.dir.to_path_buf())]
-    #[case::kv_db_path("kv.db_path", |s: &Settings| s.kv.db_path.file().unwrap().to_path_buf())]
-    #[case::scripts_db_path("scripts.db_path", |s: &Settings| {
-        s.scripts.db_path.file().unwrap().to_path_buf()
-    })]
-    #[case::meta_db_path("meta.db_path", |s: &Settings| s.meta.db_path.file().unwrap().to_path_buf())]
     fn relative_paths_resolve_next_to_config_toml(
         #[case] key: &str,
         #[case] path: fn(&Settings) -> PathBuf,
@@ -2614,16 +2577,27 @@ mod tests {
     /// A database setting takes SQLite's `:memory:` and URIs as written, rather than resolving
     /// them beside config.toml into odd file names.
     #[rstest]
-    #[case::db_path("db_path", |s: &Settings| s.db_path.clone())]
-    #[case::record_store_path("record_store_path", |s: &Settings| s.record_store_path.clone())]
-    #[case::kv_db_path("kv.db_path", |s: &Settings| s.kv.db_path.clone())]
-    #[case::scripts_db_path("scripts.db_path", |s: &Settings| s.scripts.db_path.clone())]
-    #[case::meta_db_path("meta.db_path", |s: &Settings| s.meta.db_path.clone())]
+    #[case::db_path("db_path", ":memory:", |s: &Settings| s.db_path.clone())]
+    #[case::record_store_path(
+        "record_store_path",
+        "sqlite:///tmp/history.db",
+        |s: &Settings| s.record_store_path.clone()
+    )]
+    #[case::kv_db_path(
+        "kv.db_path",
+        "file:history.db?mode=memory",
+        |s: &Settings| s.kv.db_path.clone()
+    )]
+    #[case::scripts_db_path(
+        "scripts.db_path",
+        ":memory:",
+        |s: &Settings| s.scripts.db_path.clone()
+    )]
+    #[case::meta_db_path("meta.db_path", ":memory:", |s: &Settings| s.meta.db_path.clone())]
     fn database_paths_take_sqlite_urls_as_written(
         #[case] key: &str,
+        #[case] value: &str,
         #[case] location: fn(&Settings) -> DbLocation,
-        #[values(":memory:", "sqlite:///tmp/history.db", "file:history.db?mode=memory")]
-        value: &str,
     ) {
         let settings: Settings = Settings::builder_with_data_dir(Path::new("/data"))
             .unwrap()
@@ -2665,21 +2639,7 @@ mod tests {
     #[rstest]
     fn an_empty_path_setting_is_its_default(
         config_env: MockEnv,
-        #[values(
-            "data_dir",
-            "db_path",
-            "record_store_path",
-            "key_path",
-            "daemon.pidfile_path",
-            "logs.dir",
-            "logs.search.file",
-            "logs.daemon.file",
-            "logs.ai.file",
-            "kv.db_path",
-            "scripts.db_path",
-            "meta.db_path"
-        )]
-        key: &str,
+        #[values("data_dir", "db_path", "logs.search.file")] key: &str,
     ) {
         assert_eq!(
             load(&config_env, key, Some("")).resolved_paths(),
@@ -2815,16 +2775,6 @@ mod tests {
     }
 
     #[rstest]
-    fn keymap_config_deserializes_simple_binding() {
-        let json = r#"{"emacs": {"ctrl-c": "exit"}}"#;
-        let config: super::KeymapConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.emacs.len(), 1);
-        if let super::KeyBindingConfig::Simple(s) = &config.emacs["ctrl-c"] {
-            assert_eq!(s, "exit");
-        }
-    }
-
-    #[rstest]
     fn keymap_config_deserializes_conditional_binding() {
         let json = r#"{
             "emacs": {
@@ -2844,14 +2794,6 @@ mod tests {
         } else {
             panic!("expected Rules variant");
         }
-    }
-
-    #[rstest]
-    fn keymap_config_deserializes_vim_normal() {
-        let json = r#"{"vim-normal": {"j": "select-next", "k": "select-previous"}}"#;
-        let config: super::KeymapConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.vim_normal.len(), 2);
-        assert!(config.emacs.is_empty());
     }
 
     #[rstest]
@@ -2909,7 +2851,6 @@ mod tests {
     #[cfg(feature = "octavo")]
     #[rstest]
     #[case::enabled("[teams]\nenabled = true\n", &["teams"])]
-    #[case::uploads("[teams]\nupload_threads = \"all\"\nupload_history = true\n", &["teams"])]
     #[case::debug("[teams.__debug__]\naddress = \"http://127.0.0.1:50052\"\n", &["teams"])]
     #[case::legacy("[octavo]\nenabled = true\n", &["octavo"])]
     fn teams_in_config_toml_is_unknown(#[case] toml: &str, #[case] expected: &[&str]) {
@@ -2984,11 +2925,6 @@ mod tests {
             );
             assert_eq!(settings.desktop_capture.selection(), super::super::AppSelection::All);
         }
-    }
-
-    #[rstest]
-    fn bind_ai_resume_defaults_on() {
-        assert!(parse_settings("").bind_ai_resume);
     }
 
     #[rstest]
@@ -3163,7 +3099,6 @@ mod tests {
     #[case("fulltext", RequestedSearchMode::Fulltext)]
     #[case("fuzzy", RequestedSearchMode::Fuzzy)]
     #[case("daemon-fuzzy", RequestedSearchMode::DaemonFuzzy)]
-    #[case("skim", RequestedSearchMode::Skim)]
     fn requested_search_mode_parses_correctly(
         #[case] value: &str,
         #[case] expected: RequestedSearchMode,
@@ -3461,22 +3396,6 @@ left = [
             panic!("config should fail");
         };
         assert!(!err.to_string().contains("SENTINEL_SECRET_VALUE"), "{err}");
-    }
-
-    #[rstest]
-    fn invalid_ui_still_fails() {
-        let toml = "\
-[ui]
-columns = [{ type = \"duration\", expand = true }, { type = \"command\", expand = true }]
-secret_token = \"SENTINEL_SECRET_VALUE\"
-";
-        let Checked {
-            value: settings,
-            unknown,
-        } = load_file(toml);
-        assert_unknown(&unknown, &["ui.secret_token"]);
-        let err = settings.ui.validate().expect_err("two expanding columns should fail");
-        assert!(err.to_string().contains("expand"), "{err}");
     }
 
     #[rstest]

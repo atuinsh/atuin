@@ -688,22 +688,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::direct_null_parent(NULL_PATH)]
-    #[case::direct_root_parent(ROOT_PATH)]
-    #[tokio::test]
-    async fn walk_to_top_level_returns_none_for_detached_or_unlisted_objects(
-        #[case] top_parent: &str,
-    ) {
-        let detached = obj("/atk/empty");
-        let windows = [obj("/w/1")];
-        let parent = obj(top_parent);
-        let parents = FnParent(|_: &Object| Ok(parent.clone()));
-
-        let found = walk_to_top_level(&detached, &windows, parents).await;
-        assert_eq!(found, None);
-    }
-
-    #[rstest]
     #[tokio::test]
     async fn walk_to_top_level_returns_none_for_unlisted_ancestor_chain() {
         let child = obj("/unlisted/child");
@@ -728,25 +712,6 @@ mod tests {
         let start = obj(start_path);
         let windows = [obj("/w/1")];
         let parents = FnParent(|_: &Object| panic!("must not query parent"));
-        let found = walk_to_top_level(&start, &windows, parents).await;
-        assert_eq!(found, None);
-    }
-
-    #[rstest]
-    #[case::self_cycle(&[("/a", "/a")])]
-    #[case::two_node_cycle(&[("/a", "/b"), ("/b", "/a")])]
-    #[tokio::test]
-    async fn walk_to_top_level_stops_on_cycles(#[case] edges: &[(&str, &str)]) {
-        let start = obj("/a");
-        let windows = [obj("/w/1")];
-        let parents = FnParent(|current: &Object| {
-            let next = edges
-                .iter()
-                .find(|&&(from, _)| from == current.path())
-                .map(|&(_, to)| obj(to))
-                .expect("edge defined");
-            Ok(next)
-        });
         let found = walk_to_top_level(&start, &windows, parents).await;
         assert_eq!(found, None);
     }

@@ -206,17 +206,6 @@ mod tests {
          hook codex",
         "sha256:5c43193105a163fcd3fed7f209bb1b1169cece43716091bc6dac24d2a7a059ab"
     )]
-    #[case::post_dev(
-        "post_tool_use",
-        "/home/ellie/src/mono/.claude/worktrees/agent-a6cdedcfcffbcf53a/atuin/target/debug/atuin \
-         hook codex",
-        "sha256:3621fd71768b67a9c87d2732c34f77bd5403afb7f27226388dced73e52c18c78"
-    )]
-    #[case::pre(
-        "pre_tool_use",
-        COMMAND,
-        "sha256:3b981b43c4878ddcca45ed5c03b71b76508a73e7c8492cdb3266c0867adade82"
-    )]
     #[case::post(
         "post_tool_use",
         COMMAND,

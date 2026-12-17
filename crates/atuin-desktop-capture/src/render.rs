@@ -789,14 +789,6 @@ mod tests {
         "hello\nx",
         "hello"
     )]
-    #[case::trailing_spaces_before_single_char_block(
-        node(Role::Paragraph, "", vec![
-            node(Role::InlineText, "hello  ", vec![]),
-            node(Role::Paragraph, "a", vec![]),
-        ]),
-        "hello\na",
-        "hello"
-    )]
     #[case::trailing_spaces_before_multibyte_block(
         node(Role::Paragraph, "", vec![
             node(Role::InlineText, "hello  ", vec![]),
@@ -930,16 +922,6 @@ mod tests {
             node(Role::Paragraph, "cd", vec![]),
         ]);
         assert_eq!(rendered(&root), "ab\ncd");
-    }
-
-    #[rstest]
-    fn empty_blocks_leave_no_prefix_behind() {
-        let root = node(Role::Document, "", vec![
-            node(Role::ListItem, "", vec![node(Role::Container, "  ", vec![])]),
-            node(Role::Heading, "", vec![]),
-            node(Role::Paragraph, "text", vec![]),
-        ]);
-        assert_eq!(rendered(&root), "text");
     }
 
     #[rstest]

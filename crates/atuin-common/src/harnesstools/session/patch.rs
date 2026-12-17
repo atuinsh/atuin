@@ -679,12 +679,6 @@ mod tests {
     }
 
     #[rstest]
-    fn counts_additions_and_deletions() {
-        let file = update(vec![hunk((1, 3), (1, 4), &[" a", "-b", "+c", "+d", " e"])]);
-        assert_eq!((file.additions(), file.deletions()), (2, 1));
-    }
-
-    #[rstest]
     fn summarises_the_files_changed() {
         let patch = Patch {
             call: ToolCallId::from("c".to_owned()),

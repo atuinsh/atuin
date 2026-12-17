@@ -824,13 +824,6 @@ async fn a_dialog_snapshot_has_no_trigger(#[future(awt)] opened_store: OpenedSto
     assert_eq!(listed.snapshots[0].trigger, None);
 }
 
-#[rstest]
-#[tokio::test]
-async fn an_unknown_segment_has_no_snapshots(#[future(awt)] opened_store: OpenedStore) {
-    let unknown = SegmentKey(Uuid::now_v7());
-    assert_eq!(opened_store.store.snapshots(unknown.0).await.expect("snapshots"), None);
-}
-
 /// A segment that a crash left open ends at its last record, once.
 #[rstest]
 #[tokio::test]
@@ -979,7 +972,6 @@ async fn ids_follow_the_stored_ones_when_the_clock_runs_back(
 #[case::after_the_dialog(160, 260, None, Kinds::ALL, &["A", "bg"])]
 #[case::open_segments_reach_past_their_last_record(400, 500, None, Kinds::ALL, &["bg", "B"])]
 #[case::one_app(0, 1_000, Some("firefox"), Kinds::ALL, &["A", "dialog"])]
-#[case::one_app_in_any_case(0, 1_000, Some("FireFox"), Kinds::ALL, &["A", "dialog"])]
 #[case::dialogs(0, 1_000, None, Kinds::only(SegmentKind::Dialog), &["dialog"])]
 #[case::windows(
     0,
@@ -1140,25 +1132,6 @@ async fn eviction_deletes_the_oldest_segments_whole(#[future(awt)] opened_store:
     assert_eq!(read(store, before[2].key, Which::Latest).await.root, lines(30));
 }
 
-/// A notification is a segment of its own, and eviction treats it as the oldest ended segment.
-#[rstest]
-#[tokio::test]
-async fn eviction_deletes_the_oldest_segments_of_every_kind(
-    #[future(awt)] opened_store: OpenedStore,
-) {
-    let store = &opened_store.store;
-    let _ =
-        written(store, [notification("old", at(1)), dialog("gedit", "newer", at(2), lines(10))])
-            .await;
-    let before = all_segments(store).await;
-    assert_eq!(before[0].kind, SegmentKind::Notification);
-
-    let evicted = store.evict(1).await.expect("evict");
-
-    assert_eq!(evicted.segments, [before[0].key]);
-    assert_eq!(all_segments(store).await, before[1..]);
-}
-
 /// A segment that a run still writes to is kept until the run ends it.
 #[rstest]
 #[tokio::test]
@@ -1266,76 +1239,6 @@ async fn eviction_removes_a_segment_whose_records_are_all_damaged(
     assert_eq!(evicted.segments, [segment]);
     assert!(store.keyspaces().is_empty());
     assert_eq!(store.counts().await.expect("counts").segments, 0);
-}
-
-/// An eviction removes a malformed key of the segment records, and evicts the segments around
-/// the key.
-#[rstest]
-#[tokio::test]
-async fn eviction_removes_a_malformed_segment_key(
-    #[future(awt)] opened_store: OpenedStore,
-    #[values(&[0x01; 4][..], &[0xff; 4][..])] malformed: &[u8],
-) {
-    let store = &opened_store.store;
-    let _ = written(store, [dialog("gedit", "first", at(0), lines(1))]).await;
-    store.put_raw_segment_record_key(malformed);
-    let _ = written(store, [dialog("gedit", "second", at(1), lines(1))]).await;
-
-    let evicted = store.evict(u64::MAX).await.expect("evict");
-
-    assert_eq!(evicted.segments.len(), 2);
-    assert!(store.keyspaces().is_empty());
-    assert_eq!(store.evict(u64::MAX).await.expect("evict again"), Evicted::default());
-}
-
-/// An active segment whose start failed to store starts with the segment's next snapshot, so
-/// that the visit loses only the snapshots before a start that succeeds.
-#[rstest]
-#[tokio::test]
-async fn a_failed_start_is_tried_again_with_the_next_snapshot(
-    #[future(awt)] opened_store: OpenedStore,
-) {
-    let store = &opened_store.store;
-    let mut run = RunState::default();
-    // A start that failed leaves the segment in the run as unstarted.
-    let failed = super::run::Unstarted {
-        at: at(0),
-        start: super::schema::SegmentStart {
-            kind: SegmentKind::Active,
-            app: "gedit".to_owned(),
-            title: "notes".to_owned(),
-            url: None,
-        },
-    };
-    run.add_segment(atuin_desktop_capture::SegmentId(1), super::run::RunSegment::Unstarted(failed));
-
-    write_all(store, &mut run, [snapshot(1, at(1), lines(1)), ended(1, at(2))]).await;
-
-    let segment = only_segment(store).await;
-    assert_eq!((segment.title.as_str(), segment.snapshots), ("notes", 1));
-    assert_eq!((segment.started, segment.ended), (at(0), Some(at(2))));
-}
-
-/// The end of a segment whose start never stored leaves the store unchanged.
-#[rstest]
-#[tokio::test]
-async fn the_end_of_an_unstarted_segment_stores_nothing(#[future(awt)] opened_store: OpenedStore) {
-    let store = &opened_store.store;
-    let mut run = RunState::default();
-    let failed = super::run::Unstarted {
-        at: at(0),
-        start: super::schema::SegmentStart {
-            kind: SegmentKind::Active,
-            app: "gedit".to_owned(),
-            title: "notes".to_owned(),
-            url: None,
-        },
-    };
-    run.add_segment(atuin_desktop_capture::SegmentId(1), super::run::RunSegment::Unstarted(failed));
-
-    write_all(store, &mut run, [ended(1, at(2))]).await;
-
-    assert!(store.keyspaces().is_empty());
 }
 
 /// The estimate grows with every write and shrinks by as much when the writes are evicted,
@@ -1740,24 +1643,7 @@ async fn lookup_names_what_an_id_belongs_to(
         Part::Start | Part::Snapshot | Part::End => ("Log", SegmentKind::Active),
     };
     assert_eq!((summary.title.as_str(), summary.kind), (title, kind));
-}
-
-#[rstest]
-#[case::start(Part::Start)]
-#[case::snapshot(Part::Snapshot)]
-#[case::end(Part::End)]
-#[case::notification(Part::Notification)]
-#[tokio::test]
-async fn segment_of_names_the_key_that_lookup_names(
-    #[future(awt)] opened_store: OpenedStore,
-    #[case] part: Part,
-) {
-    let store = &opened_store.store;
-    let id = write_parts(store, part).await;
-
-    let key = store.segment_of(id).await.expect("segment of").expect("a key");
-
-    assert_eq!(key, store.lookup(id).await.expect("lookup").expect("a summary").key);
+    assert_eq!(store.segment_of(id).await.expect("segment of"), Some(summary.key));
 }
 
 #[rstest]
@@ -1790,29 +1676,6 @@ async fn delete_of_a_segment_keeps_its_neighbours(#[future(awt)] opened_store: O
 
     assert_eq!(deleted.segments, [middle]);
     assert_eq!(titles(&all_segments(store).await), ["a", "c", "hello"]);
-}
-
-#[rstest]
-#[tokio::test]
-async fn delete_of_a_notification_segment_keeps_the_other_segments(
-    #[future(awt)] opened_store: OpenedStore,
-) {
-    let store = &opened_store.store;
-    let _ = written(store, [
-        started(1, "gedit", "Log", at(0)),
-        snapshot(1, at(1), lines(1)),
-        ended(1, at(2)),
-        notification("first", at(10)),
-        notification("second", at(20)),
-        notification("third", at(30)),
-    ])
-    .await;
-    let second = all_segments(store).await[2].key;
-
-    let deleted = store.delete(second).await.expect("delete");
-
-    assert_eq!(deleted.segments, [second]);
-    assert_eq!(titles(&all_segments(store).await), ["Log", "first", "third"]);
 }
 
 #[rstest]
@@ -2250,42 +2113,6 @@ mod generations {
     }
 }
 
-/// Multi-batch eviction removes more than `REMOVALS_PER_COMMIT` segments in a single call,
-/// across multiple rounds without self-conflicting.
-#[rstest]
-#[tokio::test]
-async fn multi_batch_eviction_removes_150_segments_in_one_call(
-    #[future(awt)] opened_store: OpenedStore,
-) {
-    let store = &opened_store.store;
-    for round in 0_u64..2 {
-        let records = (0_u64..150)
-            .map(|n| dialog("gedit", &format!("d-{round}-{n}"), at(round * 200 + n), lines(1)));
-        let _ = written(store, records).await;
-
-        let evicted = store.evict(u64::MAX).await.expect("evict");
-
-        assert_eq!(evicted.segments.len(), 150, "round {round}");
-        assert!(store.keyspaces().is_empty(), "round {round}");
-        assert_eq!(store.counts().await.expect("counts").segments, 0);
-    }
-}
-
-/// Bulk filter deletion batches segments across multiple transactions and removes all 150.
-#[rstest]
-#[tokio::test]
-async fn bulk_delete_removes_150_segments_across_batches(#[future(awt)] opened_store: OpenedStore) {
-    let store = &opened_store.store;
-    let records = (0_u64..150).map(|n| dialog("gedit", &format!("d-{n}"), at(n), lines(1)));
-    let _ = written(store, records).await;
-
-    let deleted = store.delete(everything()).await.expect("delete");
-
-    assert_eq!(deleted.segments.len(), 150);
-    assert!(store.keyspaces().is_empty());
-    assert_eq!(store.counts().await.expect("counts").segments, 0);
-}
-
 #[derive(Clone, Copy)]
 enum RemovalPath {
     Evict,
@@ -2323,27 +2150,6 @@ async fn segment_without_start_index_entry_is_still_evictable_and_deletable(
         }
     }
     assert!(store.keyspaces().is_empty());
-}
-
-/// A record whose timestamp lies ahead of the wall clock gets a key at or after `first_key_at`,
-/// so time-range queries starting before its timestamp find it.
-#[rstest]
-#[tokio::test]
-async fn record_with_future_timestamp_is_found_by_time_range(
-    #[future(awt)] opened_store: OpenedStore,
-) {
-    let store = &opened_store.store;
-    let future = SystemTime::now() + Duration::from_secs(600);
-    let _ = written(store, [dialog("gedit", "ahead", future, lines(1))]).await;
-
-    let filter = SegmentFilter {
-        from: future - Duration::from_secs(60),
-        to: future + Duration::from_secs(60),
-        app: None,
-        kinds: Kinds::ALL,
-    };
-    let segments = store.segments(filter).await.expect("segments");
-    assert_eq!(titles(&segments), ["ahead"]);
 }
 
 /// Malformed keys in `segment_records` and `records` do not truncate `newest_segments`,

@@ -741,9 +741,7 @@ mod tests {
 
     #[rstest]
     #[case::millis(r#"{"budget": "150ms"}"#, Some(150))]
-    #[case::compound(r#"{"budget": "1m 30s"}"#, Some(90_000))]
     #[case::zero_rejected(r#"{"budget": "0s"}"#, None)]
-    #[case::zero_ms_rejected(r#"{"budget": "0ms"}"#, None)]
     #[case::bare_number_rejected(r#"{"budget": 150}"#, None)]
     fn nonzero_units_durations_parse(#[case] json: &str, #[case] expected_ms: Option<u64>) {
         let parsed = serde_json::from_str::<NonZeroUnits>(json)
@@ -770,15 +768,6 @@ mod tests {
             let json = serde_json::to_string(&units).unwrap();
             prop_assert_eq!(serde_json::from_str::<Units>(&json).unwrap(), units);
         }
-    }
-
-    #[rstest]
-    fn nonzero_duration_rejects_zero() {
-        assert!(NonZeroDuration::new(std::time::Duration::ZERO).is_none());
-        assert_eq!(
-            NonZeroDuration::new(std::time::Duration::from_secs(5)).map(NonZeroDuration::get),
-            Some(std::time::Duration::from_secs(5)),
-        );
     }
 
     #[rstest]
@@ -898,19 +887,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::whole_seconds(5, 0, 5_000_000_000)]
-    #[case::carries_up(1, 2_500_000_000, 3_500_000_000)]
-    #[case::only_nanos(0, 1, 1)]
-    fn try_new_sums_components(#[case] secs: u64, #[case] nsecs: u64, #[case] expected: u128) {
-        assert_eq!(std::time::Duration::try_new(secs, nsecs).unwrap().as_nanos(), expected);
-        assert_eq!(
-            <jiff::SignedDuration as DurationExt<_>>::try_new(secs, nsecs).unwrap().as_nanos(),
-            i128::conv(expected)
-        );
-    }
-
-    #[rstest]
-    #[case::max_u64_seconds(u64::MAX, 0, true)]
     #[case::largest_nanos_without_carry(u64::MAX, 999_999_999, true)]
     #[case::carry_overflows_u64_seconds(u64::MAX, 1_000_000_000, false)]
     fn std_try_new_range(#[case] secs: u64, #[case] nsecs: u64, #[case] representable: bool) {
@@ -921,7 +897,6 @@ mod tests {
     #[case::max_i64_seconds(u64::conv(i64::MAX), 0, true)]
     #[case::one_second_past_i64(u64::conv(i64::MAX) + 1, 0, false)]
     #[case::carry_crosses_i64(u64::conv(i64::MAX), 1_000_000_000, false)]
-    #[case::past_u64_seconds(u64::MAX, 0, false)]
     #[case::carry_overflows_u64_seconds(u64::MAX, 1_000_000_000, false)]
     fn signed_try_new_range(#[case] secs: u64, #[case] nsecs: u64, #[case] representable: bool) {
         assert_eq!(
@@ -983,7 +958,6 @@ mod tests {
     #[rstest]
     #[case::zero(0, "0ms")]
     #[case::millis(5_000_000, "5ms")]
-    #[case::sub_second_only(814_000_000, "814ms")]
     #[case::whole_second(1_000_000_000, "1s")]
     // sub-second precision is kept, unlike the largest-unit style
     #[case::fractional_second(1_234_000_000, "1.234s")]

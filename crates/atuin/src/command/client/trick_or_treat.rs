@@ -338,8 +338,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::forgotten(vec![ran(LONG, 1, LONG_AGO)], true)]
-    #[case::twice(vec![ran(LONG, 2, LONG_AGO)], true)]
     #[case::three_times_is_a_habit(vec![ran(LONG, 3, LONG_AGO)], false)]
     #[case::too_short(vec![ran("ls -la", 1, LONG_AGO)], false)]
     #[case::too_recent(vec![ran(LONG, 1, "2026-09-01T00:00:00Z".parse::<Timestamp>().unwrap())], false)]

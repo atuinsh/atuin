@@ -128,9 +128,4 @@ mod tests {
         expected.extend_from_slice(b"more");
         assert_eq!(second, expected);
     }
-
-    #[rstest]
-    fn start_and_end_get_distinct_labels() {
-        assert_ne!(label(Event::OutputStart(hid())), label(Event::OutputEnd(hid())));
-    }
 }

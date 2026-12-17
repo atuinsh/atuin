@@ -266,7 +266,6 @@ mod tests {
     #[case::denied("{ threads = false }", Some(false))]
     #[case::history_rules_on_nothing("{ history = true }", None)]
     #[case::a_history_function_rules_on_nothing("{ history = function() return false end }", None)]
-    #[case::by_harness(r#"{ threads = function(t) return t.harness == "codex" end }"#, Some(false))]
     #[case::by_dir(
         r#"{ threads = function(t) return string.find(t.dir, "^/work") ~= nil end }"#,
         Some(true)

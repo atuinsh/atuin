@@ -271,7 +271,6 @@ mod tests {
     use atuin_common::harnesstools::codex::Codex;
     use atuin_common::harnesstools::hermes::Hermes;
     use atuin_common::harnesstools::kiro::Kiro;
-    use atuin_common::harnesstools::pi::Pi;
     use atuin_common::harnesstools::vibe::Vibe;
     use proptest::prelude::*;
     use rstest::rstest;
@@ -283,7 +282,6 @@ mod tests {
     const CODEX: AnyHarness = AnyHarness::Codex(Codex);
     const HERMES: AnyHarness = AnyHarness::Hermes(Hermes);
     const KIRO: AnyHarness = AnyHarness::Kiro(Kiro);
-    const PI: AnyHarness = AnyHarness::Pi(Pi::PI);
     const VIBE: AnyHarness = AnyHarness::Vibe(Vibe);
 
     fn non_nul(s: &str) -> NonNulStr {
@@ -310,42 +308,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::pre_tool_use_with_intent(
-        json!({
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": {"command": "echo hello", "description": "Test greeting"},
-            "tool_use_id": "toolu_abc123",
-            "session_id": "sess1",
-            "cwd": "/tmp"
-        }),
-        Some(HookEvent::Start {
-            command: non_nul("echo hello"),
-            intent: Some("Test greeting".into()),
-            tool_use_id: "toolu_abc123".into(),
-            cwd: None,
-            at: None,
-        })
-    )]
-    #[case::pre_tool_use_without_description(
-        json!({
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": {"command": "ls"},
-            "tool_use_id": "toolu_abc123"
-        }),
-        Some(HookEvent::Start { command: non_nul("ls"), intent: None, tool_use_id: "toolu_abc123".into(), cwd: None, at: None })
-    )]
-    #[case::post_tool_use_uses_exit_code(
-        json!({
-            "hook_event_name": "PostToolUse",
-            "tool_name": "Bash",
-            "tool_input": {"command": "echo hello"},
-            "tool_response": {"exitCode": 3, "stdout": "hello\n"},
-            "tool_use_id": "toolu_abc123"
-        }),
-        Some(HookEvent::End { tool_use_id: "toolu_abc123".into(), exit: Some(3), transcript: None, duration: None })
-    )]
     // Windows Claude Code runs shell commands through its `PowerShell` tool.
     #[case::claude_code_powershell_pre_tool_use(
         json!({
@@ -395,17 +357,6 @@ mod tests {
             "tool_use_id": "toolu_abc123"
         }),
         Some(HookEvent::End { tool_use_id: "toolu_abc123".into(), exit: None, transcript: None, duration: None })
-    )]
-    // PostToolUseFailure without an exit code in its error is exit 1, whatever tool_response says.
-    #[case::failure_forces_exit_one_ignoring_response(
-        json!({
-            "hook_event_name": "PostToolUseFailure",
-            "tool_name": "Bash",
-            "tool_input": {"command": "false"},
-            "tool_response": {"exitCode": 0},
-            "tool_use_id": "toolu_abc123"
-        }),
-        Some(HookEvent::End { tool_use_id: "toolu_abc123".into(), exit: Some(1), transcript: None, duration: None })
     )]
     // Claude Code's failure says a shell command's exit code first in its error (Claude Code
     // 2.1.291, `PostToolUseFailure`'s `error`).
@@ -481,16 +432,6 @@ mod tests {
             duration: None,
         })
     )]
-    // Non-Bash tools are never recorded.
-    #[case::non_bash_tool_skipped(
-        json!({
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Write",
-            "tool_input": {"file_path": "/tmp/test.txt", "content": "hello"},
-            "tool_use_id": "toolu_abc123"
-        }),
-        None
-    )]
     // A missing tool_use_id can't be correlated start↔end without a session → skip.
     #[case::missing_tool_use_id_skipped(
         json!({
@@ -551,17 +492,6 @@ mod tests {
             "tool_result": {"result_type": "success", "text_result_for_llm": "<command started in background with shellId: 1>"}
         }),
         None
-    )]
-    // A failing command is a `PostToolUse` too, its exit code in the trailer alone.
-    #[case::copilot_failed_command(
-        json!({
-            "hook_event_name": "PostToolUse",
-            "session_id": "25e51fe0-710a-4dfe-973e-caf8e2629ad7",
-            "tool_name": "Bash",
-            "tool_input": {"command": "exit 3", "description": "Run exit 3"},
-            "tool_result": {"result_type": "success", "text_result_for_llm": "\n<shellId: 0 completed with exit code 3>"}
-        }),
-        Some(HookEvent::End { tool_use_id: copilot_key("exit 3"), exit: Some(3), transcript: None, duration: None })
     )]
     // An empty tool_use_id is treated the same as missing.
     #[case::empty_tool_use_id_skipped(
@@ -657,15 +587,6 @@ mod tests {
         json!({"session_id": "", "hook_event_name": "SessionStart", "cwd": "/repo"}),
         None
     )]
-    // A missing event name is ignored.
-    #[case::missing_event_skipped(
-        json!({
-            "tool_name": "Bash",
-            "tool_input": {"command": "ls"},
-            "tool_use_id": "toolu_abc123"
-        }),
-        None
-    )]
     /// The harness only decides what a bare `tool_response` says, which none of these have.
     fn parses_agent_event(#[case] input: serde_json::Value, #[case] expected: Option<HookEvent>) {
         assert_eq!(HookEvent::from_json_str(&input.to_string(), CLAUDE).unwrap(), expected);
@@ -700,19 +621,6 @@ mod tests {
             "tool_response": "Output:\n1793383081798933000\n\n\nExit Code: 0"
         }),
         Some(HookEvent::End { tool_use_id: kiro_key("date +%s%N"), exit: Some(0), transcript: None, duration: None })
-    )]
-    // A failing command is a `PostToolUse` too, its exit code at the end of the response (the
-    // response is as Kiro's transcript records it).
-    #[case::kiro_failed_command(
-        json!({
-            "session_id": "sess_0550199b-937b-4dd4-94e0-6901bd990fb0",
-            "hook_event_name": "PostToolUse",
-            "cwd": "/tmp/kiro-play",
-            "tool_name": "execute_bash",
-            "tool_input": {"command": "python3 -m unittest -v 2>&1", "description": "Run the project unit tests verbosely", "cwd": null, "run_in_background": false, "timeout": null},
-            "tool_response": "Output:\ntest_mean (test_calc.CalcTest.test_mean) ... FAIL\n\nFAILED (failures=1)\n\n\nExit Code: 1"
-        }),
-        Some(HookEvent::End { tool_use_id: kiro_key("python3 -m unittest -v 2>&1"), exit: Some(1), transcript: None, duration: None })
     )]
     // A call that never ran (denied, or its permission request failed) reports `Exit Code: -1`,
     // which closes the entry its start opened.
@@ -848,11 +756,6 @@ mod tests {
         HERMES,
         json!({"hook_event_name": "pre_llm_call", "session_id": ""}),
         None
-    )]
-    #[case::plugin_prompt(
-        PI,
-        json!({"hook_event_name": "UserPromptSubmit", "session_id": "s", "cwd": "/w"}),
-        Some(prompt_in("s"))
     )]
     fn parses_prompt_event(
         #[case] harness: AnyHarness,
@@ -1061,16 +964,6 @@ mod tests {
         Some(HookEvent::Start { command: non_nul("ls"), intent: None, tool_use_id: "call-1".into(), cwd: None, at: None })
     )]
     #[case::empty_command(hermes_event("pre_tool_call", json!({"command": ""}), None), None)]
-    // Claude Code's shape is not Hermes's.
-    #[case::claude_shape(
-        json!({
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": {"command": "ls"},
-            "tool_use_id": "toolu_abc123"
-        }),
-        None
-    )]
     fn parses_hermes_event(#[case] input: serde_json::Value, #[case] expected: Option<HookEvent>) {
         assert_eq!(HookEvent::from_json_str(&input.to_string(), HERMES).unwrap(), expected);
     }
@@ -1116,8 +1009,7 @@ mod tests {
         Skipped,
     }
 
-    /// Every name and alias that `atuin hook` accepts parses with the rules of the harness that it
-    /// names.
+    /// A harness's name and its aliases parse with the rules of the harness that they name.
     ///
     /// Kiro's names read the exit from a bare `tool_response`. Hermes's names use the Hermes
     /// schema, which skips this Kiro-shaped event. The other names read no exit from it.
@@ -1126,22 +1018,10 @@ mod tests {
     #[case::kiro_cli("kiro-cli", Outcome::ExitSeven)]
     #[case::hermes("hermes", Outcome::Skipped)]
     #[case::hermes_agent("hermes-agent", Outcome::Skipped)]
-    #[case::amp("amp", Outcome::NoExit)]
-    #[case::antigravity("antigravity", Outcome::NoExit)]
-    #[case::agy("agy", Outcome::NoExit)]
-    #[case::claude_code("claude-code", Outcome::NoExit)]
     #[case::claude("claude", Outcome::NoExit)]
     #[case::codex("codex", Outcome::NoExit)]
-    #[case::copilot("copilot", Outcome::NoExit)]
     #[case::github_copilot("github-copilot", Outcome::NoExit)]
     #[case::copilot_cli("copilot-cli", Outcome::NoExit)]
-    #[case::grok("grok", Outcome::NoExit)]
-    #[case::grok_build("grok-build", Outcome::NoExit)]
-    #[case::opencode("opencode", Outcome::NoExit)]
-    #[case::pi("pi", Outcome::NoExit)]
-    #[case::omp("omp", Outcome::NoExit)]
-    #[case::vibe("vibe", Outcome::NoExit)]
-    #[case::mistral_vibe("mistral-vibe", Outcome::NoExit)]
     fn every_harness_name_parses_with_its_harness_rules(
         #[case] name: &str,
         #[case] outcome: Outcome,

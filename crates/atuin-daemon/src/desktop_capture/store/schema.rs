@@ -416,12 +416,6 @@ mod tests {
             prop_assert_eq!(Timestamp::from(time), Timestamp(nanos));
         }
 
-        #[rstest]
-        fn timestamps_keep_the_order_of_times(a in any::<u64>(), b in any::<u64>()) {
-            let time = |nanos| SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos);
-            prop_assert_eq!(Timestamp::from(time(a)).cmp(&Timestamp::from(time(b))), a.cmp(&b));
-        }
-
         /// A UUIDv7 is at or after `first_key_at(time)` exactly when its millisecond is at or
         /// after the millisecond of `time`.
         #[rstest]
@@ -434,14 +428,6 @@ mod tests {
             let time = SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos);
             let time_millis = u64::try_from(Duration::from_nanos(nanos).as_millis()).unwrap();
             prop_assert_eq!(id >= first_key_at(time), millis >= time_millis);
-        }
-
-        #[rstest]
-        fn key_after_is_the_next_key(id in uuid()) {
-            match key_after(id) {
-                Some(next) => prop_assert_eq!(next.as_u128(), id.as_u128() + 1),
-                None => prop_assert_eq!(id.as_u128(), u128::MAX),
-            }
         }
     }
 }

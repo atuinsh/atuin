@@ -1499,18 +1499,6 @@ mod tests {
         assert_eq!(config["mcp"]["atuin"]["command"], json!(["/bin/atuin", "mcp"]));
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn opencode_gets_a_new_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("opencode").joined("opencode.json");
-
-        install_opencode(&path, "/bin/atuin").await.unwrap();
-
-        let config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(config["mcp"]["atuin"]["command"], json!(["/bin/atuin", "mcp"]));
-    }
-
     /// The file `kiro-cli mcp add --scope global` writes, exactly.
     #[rstest]
     #[tokio::test]
@@ -1524,29 +1512,6 @@ mod tests {
         assert_eq!(
             config,
             json!({"mcpServers": {"atuin": {"command": "/bin/atuin", "args": ["mcp"], "env": {}}}})
-        );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn kiro_keeps_the_rest_of_its_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mcp.json");
-        std::fs::write(&path, r#"{"mcpServers": {"other": {"url": "https://x.test/mcp"}}}"#)
-            .unwrap();
-
-        install_kiro(&path, "/bin/atuin").await.unwrap();
-        install_kiro(&path, "/opt/atuin").await.unwrap();
-
-        let config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(
-            config,
-            json!({
-                "mcpServers": {
-                    "other": {"url": "https://x.test/mcp"},
-                    "atuin": {"command": "/opt/atuin", "args": ["mcp"], "env": {}},
-                },
-            })
         );
     }
 

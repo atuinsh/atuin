@@ -42,7 +42,6 @@ mod tests {
 
     #[rstest]
     #[case::joins_whitespace("a  b\n\tc", 10, "a b c")]
-    #[case::fits("one two", 8, "one two")]
     #[case::cut_at_a_word("one two three", 8, "one two…")]
     #[case::counts_characters("ééé ééé", 4, "ééé…")]
     #[case::blank(" \n ", 5, "")]

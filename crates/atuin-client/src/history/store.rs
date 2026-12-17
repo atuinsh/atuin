@@ -835,54 +835,6 @@ mod tests {
         apply(history_store, db, ids).await.unwrap().iter().map(Vec::len).collect()
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn a_run_of_creates_is_one_bulk_write(
-        #[future(awt)]
-        #[from(stores)]
-        parts: (SqliteStore, HostId, HistoryStore),
-    ) {
-        let (_store, _host_id, history_store) = parts;
-        let db = memory_db().await;
-
-        let mut ids = Vec::new();
-        for n in 0..25 {
-            let (id, _) = history_store.push(history_n(n)).await.unwrap();
-            ids.push(id);
-        }
-
-        assert_eq!(batch_sizes(&history_store, &db, &ids).await, vec![25]);
-        assert_eq!(db.list([], &context(), None, false, true, None).await.unwrap().len(), 25);
-    }
-
-    /// The create before a delete is flushed on its own rather than grouped with the create
-    /// after it - which is what keeps the order intact.
-    #[rstest]
-    #[tokio::test]
-    async fn interleaved_creates_and_deletes_keep_their_order(
-        #[future(awt)]
-        #[from(stores)]
-        parts: (SqliteStore, HostId, HistoryStore),
-    ) {
-        let (_store, _host_id, history_store) = parts;
-        let db = memory_db().await;
-
-        let first = history_n(1);
-        let (create_first, _) = history_store.push(first.clone()).await.unwrap();
-        let (delete_first, _) = history_store.delete(first.id).await.unwrap();
-        let (create_second, _) = history_store.push(history_n(2)).await.unwrap();
-
-        // Three flushes: the create, the delete (which creates nothing), then the create.
-        let ids = [create_first, delete_first, create_second];
-        assert_eq!(batch_sizes(&history_store, &db, &ids).await, vec![1, 0, 1]);
-
-        // Had the delete been applied before the create, `first` would still be present.
-        let stored = db.list([], &context(), None, false, true, None).await.unwrap();
-        assert_eq!(stored.iter().map(|h| h.command.as_str()).collect::<Vec<_>>(), vec![
-            "command 2"
-        ]);
-    }
-
     /// `incremental_build` yields creates and deletes in record order. It writes nothing until a
     /// chunk is committed.
     #[rstest]

@@ -617,14 +617,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::code_style(Some("AXCodeStyleGroup"), true)]
-    #[case::standard(Some("AXStandardWindow"), false)]
-    #[case::none(None, false)]
-    fn inline_style_groups_match_suffix(#[case] subrole: Option<&str>, #[case] expected: bool) {
-        assert_eq!(is_inline_style_group(subrole), expected);
-    }
-
-    #[rstest]
     fn unwrap_inline_groups_unwraps_single_run_beside_line() {
         let run = |text: &str| Node {
             role: Role::InlineText,

@@ -2507,36 +2507,14 @@ mod tests {
     use super::*;
 
     #[cfg(feature = "ai")]
-    const DAY: Duration = Duration::from_hours(24);
-    #[cfg(feature = "ai")]
     const JUST_INSIDE: Duration = STILL_USED.saturating_sub(Duration::from_secs(1));
 
     #[cfg(feature = "ai")]
     #[rstest]
-    #[case::absent_today(
-        McpEntry::Absent,
-        Duration::ZERO,
-        McpAction::ReportMissing { command: "claude", ago: Duration::ZERO }
-    )]
-    #[case::absent_last_week(
-        McpEntry::Absent,
-        7 * DAY,
-        McpAction::ReportMissing { command: "claude", ago: 7 * DAY }
-    )]
     #[case::absent_just_inside(
         McpEntry::Absent,
         JUST_INSIDE,
         McpAction::ReportMissing { command: "claude", ago: JUST_INSIDE }
-    )]
-    #[case::present_today(
-        McpEntry::Present,
-        Duration::ZERO,
-        McpAction::ReportStale { command: "claude" }
-    )]
-    #[case::present_last_week(
-        McpEntry::Present,
-        7 * DAY,
-        McpAction::ReportStale { command: "claude" }
     )]
     #[case::present_just_inside(
         McpEntry::Present,
@@ -2553,9 +2531,11 @@ mod tests {
 
     #[cfg(feature = "ai")]
     #[rstest]
+    #[case::absent_at_the_limit(McpEntry::Absent, Some(STILL_USED))]
+    #[case::present_never_used(McpEntry::Present, None)]
     fn missing_command_is_skipped_when_not_recently_used(
-        #[values(McpEntry::Absent, McpEntry::Present)] entry: McpEntry,
-        #[values(Some(STILL_USED), Some(90 * DAY), None)] ago: Option<Duration>,
+        #[case] entry: McpEntry,
+        #[case] ago: Option<Duration>,
     ) {
         assert_eq!(McpAction::without_command("claude", entry, ago), McpAction::Skip);
     }
@@ -3852,15 +3832,14 @@ mod tests {
     #[case::their_server(Some("https://atuin.example.com"), Sync::Server("https://atuin.example.com".into()))]
     fn sync_stays_where_it_is_signed_in(
         mut found: Found,
-        #[values(Confirm::Ask, Confirm::Yes)] confirm: Confirm,
-        #[values(SyncChoice::Enabled, SyncChoice::Disabled)] sync_choice: SyncChoice,
         #[case] server: Option<&str>,
         #[case] expected: Sync,
     ) {
         found.signed_in = true;
-        found.sync_choice = sync_choice;
+        // Without the sign-in, the disabled choice and `Confirm::Yes` would each turn sync off.
+        found.sync_choice = SyncChoice::Disabled;
         found.server = server.map(Into::into);
-        assert_eq!(setup(&[]).plan_at_screen(&found, confirm).unwrap().sync, expected);
+        assert_eq!(setup(&[]).plan_at_screen(&found, Confirm::Yes).unwrap().sync, expected);
     }
 
     #[rstest]

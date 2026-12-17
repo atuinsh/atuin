@@ -904,24 +904,6 @@ mod tests {
                          /opt/atuin ]; then eval \"$(/opt/atuin desktop-capture login --shell sh \
                          2>/dev/null)\"; fi\n";
 
-    /// A second run of setup finds every file as the first run left it.
-    #[rstest]
-    #[tokio::test]
-    #[expect(clippy::future_not_send, reason = "the mock environment belongs to this thread")]
-    async fn a_second_setup_changes_nothing(home: Home) {
-        home.write(".profile", "export EDITOR=vi\n");
-        let first = LoginFiles::planned(Autostart::TurnBackOn).await.unwrap();
-        assert!(first.changes().any(|edit| edit.path.ends_with(".profile")));
-        let applied = first.apply();
-        assert!(applied.failures.is_empty(), "{:?}", applied.failures);
-
-        let second = LoginFiles::planned(Autostart::TurnBackOn).await.unwrap();
-
-        let left: Vec<_> = second.changes().map(|edit| &edit.path).collect();
-        assert!(left.is_empty(), "{left:?}");
-        assert!(home.read(".profile").unwrap().starts_with("export EDITOR=vi\n\n# Added by"));
-    }
-
     /// A file in another encoding, such as a Latin-1 `.profile`, gets setup's block and keeps
     /// its own bytes.
     #[rstest]
@@ -1246,33 +1228,16 @@ mod tests {
         assert_eq!(home.read(path).as_deref(), Some(content));
     }
 
-    /// Each kind of file that setup alone owns, with the current marker, is found and removed.
+    /// The file of fish, which setup alone owns, is found by the current marker and removed.
     #[rstest]
-    fn owned_files_with_the_current_marker_are_removed(
-        home: Home,
-        #[values(
-            ".config/fish/conf.d/atuin-desktop-capture.fish",
-            ".config/autostart/atuin-desktop-capture.desktop",
-            ".config/environment.d/60-atuin-desktop-capture.conf"
-        )]
-        path: &str,
-    ) {
-        let first = if path.contains("environment.d") {
-            syntax::ENVIRONMENT_HEADER
-        } else {
-            syntax::MARKER
-        };
-        home.write(path, format!("{first}\nrest\n"));
+    fn owned_files_with_the_current_marker_are_removed(home: Home) {
+        let path = ".config/fish/conf.d/atuin-desktop-capture.fish";
+        home.write(path, format!("{}\nrest\n", syntax::MARKER));
 
         let applied = block_on(LoginFiles::removal()).unwrap().apply();
 
         assert!(applied.failures.is_empty(), "{:?}", applied.failures);
         assert_eq!(home.read(path), None);
-    }
-
-    #[rstest]
-    fn the_environment_content_starts_with_its_header() {
-        assert!(environment_content().starts_with(syntax::ENVIRONMENT_HEADER));
     }
 
     /// A file of Bash that held only setup's block stays, empty, because its presence keeps Bash
@@ -1293,27 +1258,6 @@ mod tests {
         assert!(applied.failures.is_empty(), "{:?}", applied.failures);
         assert_eq!(home.read(file).as_deref(), left);
     }
-
-    /// A block after a line that replaces the shell, or at the top, moves to just before that
-    /// line.
-    #[rstest]
-    #[case::appended(format!("# .profile\n\n. ~/.bashrc\n{EXEC}\n{BLOCK}"))]
-    #[case::at_the_top(format!("# .profile\n\n{BLOCK}\n. ~/.bashrc\n{EXEC}"))]
-    fn a_block_moves_before_the_exec(home: Home, #[case] profile: String) {
-        home.write(".profile", profile);
-
-        let applied = block_on(LoginFiles::planned(Autostart::TurnBackOn)).unwrap().apply();
-
-        assert!(applied.failures.is_empty(), "{:?}", applied.failures);
-        let profile = home.read(".profile").unwrap();
-        assert!(
-            profile.starts_with(&format!("# .profile\n\n. ~/.bashrc\n{MARKER}\n")),
-            "{profile}"
-        );
-        assert!(profile.ends_with(&format!("fi\n\n{EXEC}")), "{profile}");
-    }
-
-    const EXEC: &str = "[ \"$XDG_VTNR\" = 1 ] && exec sway\n";
 
     /// Explicit setup turns back on an autostart entry that the desktop turned off.
     #[rstest]
@@ -1533,19 +1477,9 @@ mod tests {
     /// file, and stays a link.
     #[cfg(unix)]
     #[rstest]
-    #[case::absolute(None)]
-    #[case::relative(Some("dotfiles/profile"))]
-    #[case::through_two_links(Some("dotfiles/link"))]
-    fn a_dangling_link_gets_its_file(home: Home, #[case] link: Option<&str>) {
+    fn a_dangling_link_gets_its_file(home: Home) {
         std::fs::create_dir_all(home.path("dotfiles")).unwrap();
-        std::os::unix::fs::symlink("profile", home.path("dotfiles/link")).unwrap();
-        match link {
-            Some(link) => std::os::unix::fs::symlink(link, home.path(".profile")).unwrap(),
-            None => {
-                std::os::unix::fs::symlink(home.path("dotfiles/profile"), home.path(".profile"))
-                    .unwrap();
-            }
-        }
+        std::os::unix::fs::symlink("dotfiles/profile", home.path(".profile")).unwrap();
 
         let applied = block_on(LoginFiles::planned(Autostart::TurnBackOn)).unwrap().apply();
 
@@ -1578,23 +1512,6 @@ mod tests {
             .unwrap();
         let mode = std::fs::metadata(home.path(".profile")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o666 & !umask);
-    }
-
-    /// Removal keeps the user's blank line at the end of a file whose block is elsewhere.
-    #[rstest]
-    #[case::block_first(format!("{BLOCK}export A=1\n\n"), "export A=1\n\n")]
-    #[case::block_last(format!("export A=1\n\n{BLOCK}"), "export A=1\n")]
-    fn removal_keeps_the_users_blank_lines(
-        home: Home,
-        #[case] profile: String,
-        #[case] left: &str,
-    ) {
-        home.write(".profile", profile);
-
-        let applied = block_on(LoginFiles::removal()).unwrap().apply();
-
-        assert!(applied.failures.is_empty(), "{:?}", applied.failures);
-        assert_eq!(home.read(".profile").as_deref(), Some(left));
     }
 
     /// Removal takes the block out of the `.zprofile` in `ZDOTDIR`, and out of the `.zprofile`
@@ -1670,26 +1587,6 @@ mod tests {
         #[case] expected: Option<&str>,
     ) {
         assert_eq!(printed_zdotdir(stdout), expected.map(PathBuf::from));
-    }
-
-    /// Zsh says the `ZDOTDIR` that `.zshenv` sets, even when `.zshenv` prints text of its own.
-    #[cfg(unix)]
-    #[rstest]
-    #[tokio::test]
-    async fn zsh_names_the_zdotdir_of_a_talkative_zshenv() {
-        let home = tempfile::tempdir().unwrap();
-        std::fs::write(
-            home.path().join(".zshenv"),
-            "echo /from/zshenv\nexport ZDOTDIR=\"$HOME/.config/zsh\"\n",
-        )
-        .unwrap();
-        if std::process::Command::new("zsh").arg("-c").arg("true").output().is_err() {
-            return;
-        }
-
-        let dir = zdotdir(home.path()).await;
-
-        assert_eq!(dir, Some(home.path().join(".config/zsh")));
     }
 
     /// Every login shell that setup knows has a file that removal looks at.

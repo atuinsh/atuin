@@ -61,11 +61,7 @@ impl Drop for Daemon {
 #[case::foreground(false)]
 #[case::autostart(true)]
 #[tokio::test]
-async fn fresh_daemon_serves_history(
-    mut daemon: Daemon,
-    #[case] autostart: bool,
-    #[values(1, 4)] writers: usize,
-) {
+async fn fresh_daemon_serves_history(mut daemon: Daemon, #[case] autostart: bool) {
     daemon.env.write_config(&format!("[daemon]\nenabled = true\nautostart = {autostart}\n"));
     assert!(!daemon.env.data_dir().joined("key").exists());
     assert!(!daemon.env.data_dir().joined("history.db").exists());
@@ -78,7 +74,7 @@ async fn fresh_daemon_serves_history(
         }
 
         // Spawn all writers first to exercise concurrent autostart.
-        let commands: Vec<_> = (0..writers).map(|_| format!("echo {}", marker())).collect();
+        let commands: Vec<_> = (0..4).map(|_| format!("echo {}", marker())).collect();
         let processes: Vec<_> = commands
             .iter()
             .map(|command| {

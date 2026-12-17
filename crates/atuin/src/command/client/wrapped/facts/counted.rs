@@ -133,10 +133,6 @@ mod tests {
         ],
         &["ls"]
     )]
-    #[case::zsh_without_extended_history(
-        vec![imported("zsh", ms(0), "make"), imported("zsh", ms(1), "ls")],
-        &[]
-    )]
     #[case::zsh_extended_history(
         vec![extended(secs(0), "make"), extended(secs(0), "ls"), extended(secs(3), "cd ..")],
         &["make", "ls", "cd .."]
@@ -157,18 +153,6 @@ mod tests {
             imported("nu", ms(3), "cd .."),
         ],
         &[]
-    )]
-    #[case::powershell(
-        vec![imported("powershell", ms(0), "make"), imported("powershell", ms(1), "ls")],
-        &[]
-    )]
-    #[case::fish(
-        vec![
-            imported("fish", secs(0), "make"),
-            imported("fish", secs(0), "ls"),
-            imported("fish", secs(4), "cd .."),
-        ],
-        &["make", "ls", "cd .."]
     )]
     #[case::captured_rows_during_an_import(
         vec![

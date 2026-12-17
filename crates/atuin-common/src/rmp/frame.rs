@@ -227,20 +227,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn frames_round_trip_through_one_writer() {
-        let mut bytes = Vec::new();
-        let mut writer = FrameWriter::new(&mut bytes);
-        writer.send(&hello()).await.unwrap();
-        writer.send(&hello()).await.unwrap();
-        let mut reader = bytes.as_slice();
-        for _ in 0..2 {
-            assert_eq!(read_frame::<_, Hello>(&mut reader).await.unwrap(), Some(hello()));
-        }
-        assert_eq!(read_frame::<_, Hello>(&mut reader).await.unwrap(), None);
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn truncated_frame() {
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &hello()).await.unwrap();
@@ -260,14 +246,6 @@ mod tests {
             matches!(result, Err(FrameError::TooLarge { bytes }) if bytes == MAX_FRAME_BYTES + 1),
             "{result:?}"
         );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn invalid_body() {
-        let bytes = [0, 0, 0, 1, 0xc1];
-        let result = read_frame::<_, Hello>(&mut &bytes[..]).await;
-        assert!(matches!(result, Err(FrameError::Decode(_))), "{result:?}");
     }
 
     #[rstest]

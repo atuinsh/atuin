@@ -164,7 +164,7 @@ fn desktop(kate_at_ms: u64) -> Script {
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn hello_comes_first() {
+async fn records_flow_after_configure() {
     let mut link = Link::start(desktop(60_000));
     assert_eq!(
         link.next().await,
@@ -172,13 +172,6 @@ async fn hello_comes_first() {
             build: "test-build".to_owned(),
         })
     );
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn records_flow_after_configure() {
-    let mut link = Link::start(desktop(60_000));
-    assert!(matches!(link.next().await, Some(HelperFrame::Hello { .. })));
     link.assert_quiet(Duration::from_secs(2)).await;
 
     link.send(running(only("gedit"))).await;

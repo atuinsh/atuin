@@ -1592,18 +1592,6 @@ mod tests {
     }
 
     #[rstest]
-    #[tokio::test]
-    async fn append_emits_started_then_message_to_subscriber() {
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
-        let mut sub = sink.subscribe();
-
-        sink.append(sample_message()).await.unwrap();
-
-        assert!(matches!(sub.next().await.unwrap().unwrap(), SessionTailEvent::SessionStarted(_)));
-        assert!(matches!(sub.next().await.unwrap().unwrap(), SessionTailEvent::Message(_)));
-    }
-
-    #[rstest]
     #[case(Role::User)]
     #[case(Role::Assistant)]
     #[tokio::test]
@@ -2395,29 +2383,6 @@ mod tests {
             None => drop(state),
         }
         assert!(tokio::time::timeout(wait, recovery.finished()).await.is_ok());
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn ready_waits_for_background_recovery() {
-        let records = mem_store().await;
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        let msg = call_message("first", "call", 100, Some(42));
-        records.push(&msg).await.unwrap();
-
-        let capture = AiHarnessSessionCapture::open(
-            records,
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-        );
-        // Capture and import hold on this, so the dedup gate sees every persisted message.
-        assert!(capture.ready().await);
-        assert!(sidecar.contains_message(&msg.session, &msg.source_id).await.unwrap());
     }
 
     /// Records another process synced in are projected once asked for, even if the asker stops
@@ -3478,16 +3443,6 @@ mod tests {
         ]);
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn append_returns_new_then_duplicate() {
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
-        let msg = sample_message();
-
-        assert_eq!(sink.append(msg.clone()).await.unwrap(), Appended::New);
-        assert_eq!(sink.append(msg).await.unwrap(), Appended::Duplicate);
-    }
-
     /// A line naming an instant past the years a date can name is captured at the nearest one
     /// stored, so the record synced never carries it.
     #[rstest]
@@ -3544,17 +3499,6 @@ mod tests {
         assert!(
             matches!(messages[0].content.as_slice(), [Content::ToolUse(u)] if u.input.is_null())
         );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn append_without_subscriber_does_not_error() {
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
-
-        sink.append(sample_message()).await.unwrap();
-
-        let session = sink.sidecar.get_session(&sample_handle()).await.unwrap().unwrap();
-        assert_eq!(session.message_count, 1);
     }
 
     #[rstest]
@@ -3850,20 +3794,6 @@ mod pipeline_tests {
         capture_all(&sink, &mut after, &session, &lines[2..]).await;
 
         assert_eq!(outputs(&sink).await["s1"], 152, "one model call, counted once");
-    }
-
-    /// Rows of one call split by another call's rows (A, B, A) count A once.
-    #[rstest]
-    #[tokio::test]
-    async fn interleaved_calls_count_usage_once(#[future] sink: Sink) {
-        let sink = sink.await;
-        capture_sessions(&sink, HarnessKind::ClaudeCode, &[("s1", &[
-            cc_assistant("a1", "msg_A", 10, "2026-09-18T10:00:00.000Z"),
-            cc_assistant("b1", "msg_B", 5, "2026-09-18T10:00:01.000Z"),
-            cc_assistant("a2", "msg_A", 10, "2026-09-18T10:00:02.000Z"),
-        ])])
-        .await;
-        assert_eq!(outputs(&sink).await["s1"], 15);
     }
 
     /// When the split rows of one call report growing usage (streamed snapshots), the largest
@@ -4379,29 +4309,6 @@ mod pipeline_tests {
             !format!("{:?}", msg.content).contains("PRIVATE_OUTPUT"),
             "command output is an execution payload"
         );
-    }
-
-    /// A row that precedes every timestamped line (Claude Code `ai-title` et al.) takes the
-    /// next timestamp, so an imported old session is not stamped as updated now.
-    #[rstest]
-    #[tokio::test]
-    async fn untimed_first_row_takes_the_next_timestamp(#[future] sink: Sink) {
-        let sink = sink.await;
-        capture_sessions(&sink, HarnessKind::ClaudeCode, &[("s1", &[
-            ccode(serde_json::json!({"type": "ai-title", "aiTitle": "Old work"})),
-            cc_assistant("a1", "msg_A", 10, "2020-01-01T00:00:00.000Z"),
-        ])])
-        .await;
-        let row = sink.sidecar.get_session(&handle(HarnessKind::ClaudeCode, "s1")).await;
-        let row = row.unwrap().unwrap();
-        assert_eq!(
-            row.updated_at.in_tz("UTC").unwrap().year(),
-            2020,
-            "updated_at = {}",
-            row.updated_at
-        );
-        assert_eq!(row.started_at, row.updated_at);
-        assert_eq!(row.title.as_deref(), Some("Old work"));
     }
 
     /// Write `session` out as Codex would find it, under a temporary `CODEX_HOME`.

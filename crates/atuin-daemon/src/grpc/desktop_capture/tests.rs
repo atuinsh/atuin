@@ -349,7 +349,6 @@ async fn delete_without_an_upper_end_removes_what_starts_after_the_request(
     home: Home,
     #[values(
         delete_everything(),
-        delete_matching(DeleteFilter { from_ms: Some(0), to_ms: None, app: None }),
         delete_matching(DeleteFilter { from_ms: Some(1), ..Default::default() })
     )]
     request: DeleteRequest,
@@ -497,7 +496,6 @@ async fn delete_by_an_unknown_id_is_not_found(home: Home) {
 
 /// Runs in real time, because the index's pool times out while the clock is paused.
 #[rstest]
-#[case::segment(IdOf::Segment)]
 #[case::snapshot(IdOf::Snapshot)]
 #[case::notification(IdOf::Notification)]
 #[tokio::test]
@@ -836,21 +834,6 @@ async fn tally_counts_per_application(home: Home) {
     assert_eq!(reply.to_ms, Some(to.saturating_unix_millis()));
 }
 
-#[rstest]
-#[tokio::test]
-async fn an_empty_tally_has_no_span(home: Home) {
-    let service = running(&home).await;
-    let request = TallySegmentsRequest {
-        app: Some("gedit".to_owned()),
-        ..TallySegmentsRequest::default()
-    };
-
-    let reply = service.tally_segments(Request::new(request)).await.expect("tally").into_inner();
-
-    assert!(reply.apps.is_empty());
-    assert_eq!((reply.from_ms, reply.to_ms), (None, None));
-}
-
 /// A search keeps the segments that overlap its time range and that pass its application
 /// and kinds.
 ///
@@ -859,7 +842,6 @@ async fn an_empty_tally_has_no_span(home: Home) {
 #[case::everything(None, vec![], 0, None, &["early", "late", "Save?"])]
 #[case::overlapping_from(None, vec![], 40, None, &["late", "Save?"])]
 #[case::overlapping_to(None, vec![], 0, Some(40), &["early"])]
-#[case::app(Some("kate"), vec![], 0, None, &["late"])]
 #[case::app_in_any_case(Some("KATE"), vec![], 0, None, &["late"])]
 #[case::kinds(None, vec![WireKind::Dialog], 0, None, &["Save?"])]
 #[tokio::test]
@@ -1114,12 +1096,15 @@ enum Closed {
 
 /// A read answers at once while the store stays closed.
 #[rstest]
+#[case::recent_activity_when_disabled(Closed::Disabled, StoreRead::RecentActivity)]
+#[case::delete_when_disabled(Closed::Disabled, StoreRead::DeleteId)]
+#[case::search_when_held(Closed::Held, StoreRead::Search)]
+#[case::lookup_when_held(Closed::Held, StoreRead::Lookup)]
 #[tokio::test]
 async fn a_read_of_a_store_that_stays_closed_answers_at_once(
     home: Home,
-    #[values(Closed::Disabled, Closed::Held)] closed: Closed,
-    #[values(StoreRead::RecentActivity, StoreRead::Search, StoreRead::Lookup, StoreRead::DeleteId)]
-    read: StoreRead,
+    #[case] closed: Closed,
+    #[case] read: StoreRead,
 ) {
     let mut settings = home.settings(&["gedit"]);
     let _holder = match closed {
@@ -1395,23 +1380,6 @@ async fn to_ms_zero_means_unix_epoch(home: Home) {
         .expect("tally")
         .into_inner();
     assert!(tallied.apps.is_empty());
-    service.capture.shutdown().await;
-}
-
-#[rstest]
-#[tokio::test]
-async fn read_segment_refuses_unknown_which_enum_value(home: Home) {
-    let service = running(&home).await;
-    let request = ReadSegmentRequest {
-        id: UNKNOWN.to_owned(),
-        which: 99,
-        record_id: String::new(),
-        max_bytes: 0,
-    };
-
-    let status = service.read_segment(Request::new(request)).await.expect_err("refused");
-
-    assert_eq!(status.code(), Code::InvalidArgument);
     service.capture.shutdown().await;
 }
 

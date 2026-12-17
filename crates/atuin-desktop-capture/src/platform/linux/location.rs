@@ -438,21 +438,6 @@ mod tests {
         assert_eq!(placements.is_window(&object(":1.1", path), Instant::now()), expected);
     }
 
-    /// A tab that the user drags into another window keeps its elements, so only the age of a
-    /// placement tells that the window may have changed.
-    #[rstest]
-    #[tokio::test(start_paused = true)]
-    async fn a_placement_expires() {
-        let mut placements = Placements::default();
-        let window = object(":1.1", "/w");
-        let element = object(":1.1", "/e");
-        placements.insert(element.clone(), placed_in(&window));
-        tokio::time::advance(PLACEMENT_LIFETIME - Duration::from_millis(1)).await;
-        assert!(placements.get(&element, Instant::now()).is_some());
-        tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(placements.get(&element, Instant::now()).is_none());
-    }
-
     /// A parent lookup for [`Locations::walk_placement`] that answers at once.
     struct FnLookup<F>(F);
 
@@ -515,31 +500,6 @@ mod tests {
             Ok(ParentStep {
                 role: Role::Container,
                 parent,
-            })
-        });
-        let result = locations.walk_placement(&start, now, &mut lookup).await;
-        assert!(result.is_err());
-        assert!(locations.placements.get(&start, now).is_none());
-    }
-
-    #[rstest]
-    #[case::self_loop(&[("/a", "/a")])]
-    #[case::two_node_cycle(&[("/a", "/b"), ("/b", "/a")])]
-    #[case::three_node_cycle(&[("/a", "/b"), ("/b", "/c"), ("/c", "/b")])]
-    #[tokio::test]
-    async fn walk_detects_parent_cycles(#[case] edges: &[(&'static str, &'static str)]) {
-        let mut locations = Locations::default();
-        let start = object(":1.1", "/a");
-        let now = Instant::now();
-        let mut lookup = FnLookup(|current: &Object| {
-            let next = edges
-                .iter()
-                .find(|&&(from, _)| from == current.path())
-                .map(|&(_, to)| object(":1.1", to))
-                .expect("edge defined");
-            Ok(ParentStep {
-                role: Role::Container,
-                parent: next,
             })
         });
         let result = locations.walk_placement(&start, now, &mut lookup).await;

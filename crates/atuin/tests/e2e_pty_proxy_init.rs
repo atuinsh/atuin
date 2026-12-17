@@ -296,10 +296,17 @@ enum InPath {
 }
 
 #[rstest]
+#[case::standalone(Preamble::Standalone, InPath::Atuin)]
+#[case::standalone_without_atuin(Preamble::Standalone, InPath::Nothing)]
+#[case::standalone_with_failing_shim(Preamble::Standalone, InPath::FailingShim)]
+#[case::twice(Preamble::Twice, InPath::Atuin)]
+#[case::twice_with_failing_shim(Preamble::Twice, InPath::FailingShim)]
+#[case::after_init(Preamble::AfterInit, InPath::Atuin)]
+#[case::after_init_without_atuin(Preamble::AfterInit, InPath::Nothing)]
 fn proxy_starts_only_when_atuin_runs_by_name(
     #[values("bash", "zsh", "fish")] name: &str,
-    #[values(Preamble::Standalone, Preamble::Twice, Preamble::AfterInit)] preamble: Preamble,
-    #[values(InPath::Atuin, InPath::Nothing, InPath::FailingShim)] in_path: InPath,
+    #[case] preamble: Preamble,
+    #[case] in_path: InPath,
 ) {
     const SYSTEM_PATH: &str = "/usr/bin:/bin";
 

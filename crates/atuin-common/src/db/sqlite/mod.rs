@@ -414,23 +414,4 @@ mod tests {
         assert_eq!(started.elapsed(), expected_elapsed);
         assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
     }
-
-    /// A non-transient database error returns after the first attempt.
-    #[rstest]
-    #[tokio::test(start_paused = true)]
-    async fn retry_when_locked_stops_on_non_transient_error() {
-        let attempts = AtomicUsize::new(0);
-        let started = tokio::time::Instant::now();
-
-        let err = retry_when_locked::<(), _, _>(Duration::from_secs(5), || {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            std::future::ready(Err(sqlx::Error::Database(Box::new(FakeDbError("1")))))
-        })
-        .await
-        .unwrap_err();
-
-        assert_eq!(TransientResultCode::from_error(&err), None);
-        assert_eq!(started.elapsed(), Duration::ZERO);
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    }
 }

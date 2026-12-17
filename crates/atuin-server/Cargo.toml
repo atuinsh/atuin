@@ -74,7 +74,6 @@ atuin-client = { path = "../atuin-client", version = "18.28.0", default-features
 futures-util = { workspace = true }
 percent-encoding = { workspace = true }
 proptest = { workspace = true }
-regex = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true, features = ["util"] }

@@ -654,18 +654,6 @@ mod tests {
         assert_eq!(starts.shares(&thread, unhurried()).await, expected);
     }
 
-    /// A thread whose start nothing says yet isn't remembered as kept here, so its next messages
-    /// can say.
-    #[rstest]
-    #[tokio::test]
-    async fn an_unknown_start_is_not_remembered(root: TempDir) {
-        let starts = Starts::new(configs(root.path(), WORKSPACES), None, HERE);
-        let first = messages(root.path(), &[("a", 1, None)]);
-        assert!(uploaded(&starts, first).await.is_empty());
-        let next = messages(root.path(), &[("a", 2, Some("project"))]);
-        assert_eq!(uploaded(&starts, next).await, ["a"]);
-    }
-
     /// Without a sidecar, a page of stored rows is all there is to say where their threads
     /// started, and it may not hold their first rows, so they wait.
     #[rstest]

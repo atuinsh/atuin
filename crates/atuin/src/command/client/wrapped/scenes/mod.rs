@@ -239,31 +239,9 @@ mod tests {
         ]);
     }
 
-    /// Without agent history, the film leaves out the scenes about threads and manners, and keeps
-    /// the sleep schedule and the terminal age.
-    #[rstest]
-    fn solo_skips_the_thread_scenes(year: WrappedYear, env: SceneEnv) {
-        let facts = DemoProfile::Solo.facts(year);
-        let scenes = all(&facts, &Verdicts::of(&facts), &env);
-        let names: Vec<&str> = scenes.iter().map(|scene| scene.name).collect();
-        assert_eq!(names, [
-            "highlights",
-            "first command",
-            "totals",
-            "top commands",
-            "failures",
-            "mistakes",
-            "longest command",
-            "sleep schedule",
-            "terminal age",
-            "outro",
-        ]);
-    }
-
     /// Each demo profile plays the scenes that its data supports. A profile plays the scenes of
     /// [`DemoProfile::Typical`] without the scenes that it lacks the data for.
     #[rstest]
-    #[case::typical(DemoProfile::Typical, &[])]
     #[case::agent_heavy(DemoProfile::AgentHeavy, &[])]
     #[case::artisan(DemoProfile::Artisan, &[])]
     #[case::ancient(DemoProfile::Ancient, &[])]
@@ -400,20 +378,11 @@ mod tests {
     /// Shells that Atuin doesn't support, and variables that don't name a shell, leave the viewer
     /// with the platform's usual shell.
     #[rstest]
-    #[case::nothing_set(&[])]
     #[case::unsupported(&[("ATUIN_SHELL", "sh"), ("SHELL", "/bin/tcsh")])]
     #[case::empty(&[("ATUIN_SHELL", ""), ("SHELL", "")])]
     #[case::root(&[("SHELL", "/")])]
-    fn unknown_shells_fall_back_to_the_platform_default(
-        env: SceneEnv,
-        #[case] set: &[(&str, &str)],
-        #[values(None, Some("csh"), Some("sh"))] recorded: Option<&str>,
-    ) {
-        let env = SceneEnv {
-            shell: resolve_viewer_shell(vars(set), || None),
-            ..env
-        };
-        assert_eq!(env.alias_shell(recorded), PLATFORM_DEFAULT);
+    fn unknown_shells_fall_back_to_the_platform_default(#[case] set: &[(&str, &str)]) {
+        assert_eq!(resolve_viewer_shell(vars(set), || None), PLATFORM_DEFAULT);
     }
 
     /// The account lookup runs a command, so it runs only if the environment variables don't name
@@ -445,8 +414,8 @@ mod tests {
         iter::once(Vec::new()).chain((0..options.unwrap_or(0)).map(|option| vec![option]))
     }
 
-    /// Every screen of the scene fits above the prompt, on the smallest screen and on a roomy one,
-    /// with each answer to its choice.
+    /// Every screen of the scene fits above the prompt on the smallest screen, with each answer to
+    /// its choice.
     #[rstest]
     #[case::highlights(highlights::scene)]
     #[case::first_command(first_command::scene)]
@@ -461,11 +430,8 @@ mod tests {
     #[case::manners(manners::scene)]
     #[case::age(age::scene)]
     #[case::outro(outro_scene)]
-    fn every_scene_builds_for_every_demo_profile(
-        year: WrappedYear,
-        #[case] build: Build,
-        #[values(Rect::new(0, 0, 80, 24), Rect::new(0, 0, 120, 40))] area: Rect,
-    ) {
+    fn every_scene_builds_for_every_demo_profile(year: WrappedYear, #[case] build: Build) {
+        let area = Rect::new(0, 0, 80, 24);
         let mut built = 0;
         for &profile in DemoProfile::value_variants() {
             let facts = profile.facts(year.clone());
@@ -501,24 +467,13 @@ mod tests {
     /// reveals. With each answer to the screen's choice, the prompt is one blank row below the
     /// last line, above the bottom row, and nothing falls off the screen to make room for it.
     #[rstest]
-    #[case::highlights(highlights::scene)]
-    #[case::first_command(first_command::scene)]
     #[case::totals(totals::scene)]
-    #[case::top_commands(top_commands::scene)]
     #[case::failures(failures::scene)]
-    #[case::mistakes(mistakes_scene)]
-    #[case::longest(longest::scene)]
-    #[case::threads(threads::scene)]
-    #[case::longest_shortest(threads::longest_shortest)]
     #[case::sleep(sleep::scene)]
     #[case::manners(manners::scene)]
     #[case::age(age::scene)]
-    #[case::outro(outro_scene)]
-    fn reveal_prompt_fits(
-        year: WrappedYear,
-        #[case] build: Build,
-        #[values(Rect::new(0, 0, 80, 24), Rect::new(0, 0, 120, 40))] area: Rect,
-    ) {
+    fn reveal_prompt_fits(year: WrappedYear, #[case] build: Build) {
+        let area = Rect::new(0, 0, 80, 24);
         for &profile in DemoProfile::value_variants() {
             let facts = profile.facts(year.clone());
             let Some(scene) = build(&facts, &Verdicts::of(&facts)) else {

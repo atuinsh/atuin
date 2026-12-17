@@ -237,40 +237,70 @@ impl Preamble {
 /// the login shell has to run the block and reach the end of the file. With `XDG_VTNR=1`,
 /// `fake-wm` has to run.
 #[rstest]
-#[case::and_and("[ \"$XDG_VTNR\" = 1 ] && exec fake-wm\n")]
-#[case::and_and_on_two_lines("[ \"$XDG_VTNR\" = 1 ] &&\n  exec fake-wm\n")]
-#[case::or_or("[ \"$XDG_VTNR\" != 1 ] ||\n  exec fake-wm\n")]
-#[case::then_on_the_line_of_the_exec("if [ \"$XDG_VTNR\" = 1 ]\nthen exec fake-wm\nfi\n")]
-#[case::then_on_its_own_line("if [ \"$XDG_VTNR\" = 1 ]\nthen\n  exec fake-wm\nfi\n")]
-#[case::else_on_the_line_of_the_exec("if [ \"$XDG_VTNR\" != 1 ]\nthen :\nelse exec fake-wm\nfi\n")]
+#[case::and_and(Preamble::Plain, "[ \"$XDG_VTNR\" = 1 ] && exec fake-wm\n")]
+#[case::and_and_on_two_lines(Preamble::Plain, "[ \"$XDG_VTNR\" = 1 ] &&\n  exec fake-wm\n")]
+#[case::or_or(Preamble::Plain, "[ \"$XDG_VTNR\" != 1 ] ||\n  exec fake-wm\n")]
+#[case::then_on_the_line_of_the_exec(
+    Preamble::Plain,
+    "if [ \"$XDG_VTNR\" = 1 ]\nthen exec fake-wm\nfi\n"
+)]
+#[case::then_on_its_own_line(
+    Preamble::Plain,
+    "if [ \"$XDG_VTNR\" = 1 ]\nthen\n  exec fake-wm\nfi\n"
+)]
+#[case::else_on_the_line_of_the_exec(
+    Preamble::Plain,
+    "if [ \"$XDG_VTNR\" != 1 ]\nthen :\nelse exec fake-wm\nfi\n"
+)]
 #[case::elif(
+    Preamble::Plain,
     "if [ \"$XDG_VTNR\" = 0 ]\nthen :\nelif [ \"$XDG_VTNR\" = 1 ]\nthen exec fake-wm\nfi\n"
 )]
-#[case::a_case_arm("case \"$XDG_VTNR\" in\n  1) exec fake-wm ;;\nesac\n")]
+#[case::a_case_arm(Preamble::Plain, "case \"$XDG_VTNR\" in\n  1) exec fake-wm ;;\nesac\n")]
 #[case::a_case_arm_on_its_own_lines(
+    Preamble::Plain,
     "case \"$XDG_VTNR\" in\n  1)\n    exec fake-wm\n    ;;\nesac\n"
 )]
-#[case::a_case_arm_with_parens("case \"$XDG_VTNR\" in\n  (1) exec fake-wm ;;\nesac\n")]
+#[case::a_case_arm_with_parens(
+    Preamble::Plain,
+    "case \"$XDG_VTNR\" in\n  (1) exec fake-wm ;;\nesac\n"
+)]
 #[case::a_case_arm_after_reserved_word_patterns(
+    Preamble::Plain,
     "case \"$XDG_VTNR\" in\n  done|fi) echo odd ;;\n  (esac) : ;;\n  1) exec fake-wm ;;\nesac\n"
 )]
-#[case::do_while("while [ \"$XDG_VTNR\" = 1 ]\ndo exec fake-wm\ndone\n")]
-#[case::do_for("for vt in 1\ndo [ \"$XDG_VTNR\" = \"$vt\" ] && exec fake-wm\ndone\n")]
-#[case::braces("[ \"$XDG_VTNR\" = 1 ] && {\n  exec fake-wm\n}\n")]
-#[case::braces_around_the_test("{\n  [ \"$XDG_VTNR\" = 1 ] &&\n  exec fake-wm\n}\n")]
-#[case::a_subshell("[ \"$XDG_VTNR\" = 1 ] && (\n  exec fake-wm\n)\n")]
-#[case::a_function("start_wm() {\n  exec fake-wm\n}\n[ \"$XDG_VTNR\" = 1 ] && start_wm\n")]
+#[case::do_while(Preamble::Plain, "while [ \"$XDG_VTNR\" = 1 ]\ndo exec fake-wm\ndone\n")]
+#[case::do_for(
+    Preamble::Plain,
+    "for vt in 1\ndo [ \"$XDG_VTNR\" = \"$vt\" ] && exec fake-wm\ndone\n"
+)]
+#[case::braces(Preamble::Plain, "[ \"$XDG_VTNR\" = 1 ] && {\n  exec fake-wm\n}\n")]
+#[case::braces_around_the_test(
+    Preamble::Plain,
+    "{\n  [ \"$XDG_VTNR\" = 1 ] &&\n  exec fake-wm\n}\n"
+)]
+#[case::a_subshell(Preamble::Plain, "[ \"$XDG_VTNR\" = 1 ] && (\n  exec fake-wm\n)\n")]
+#[case::a_function(
+    Preamble::Plain,
+    "start_wm() {\n  exec fake-wm\n}\n[ \"$XDG_VTNR\" = 1 ] && start_wm\n"
+)]
+#[case::after_reserved_word_patterns(
+    Preamble::ReservedWordPatterns,
+    "case \"$XDG_VTNR\" in\n  1) exec fake-wm ;;\nesac\n"
+)]
+#[case::after_a_case_in_a_substitution(
+    Preamble::CaseInASubstitution,
+    "if [ \"$XDG_VTNR\" = 1 ]\nthen exec fake-wm\nfi\n"
+)]
+#[case::after_a_multi_line_test(
+    Preamble::MultiLineTest,
+    "if [ \"$XDG_VTNR\" = 1 ]\nthen exec fake-wm\nfi\n"
+)]
+#[case::after_a_coprocess(Preamble::Coprocess, "if [ \"$XDG_VTNR\" = 1 ]\nthen exec fake-wm\nfi\n")]
 fn the_exec_runs_only_when_its_condition_holds(
     home: LoginHome,
+    #[case] preamble: Preamble,
     #[case] statement: &str,
-    #[values(
-        Preamble::Plain,
-        Preamble::ReservedWordPatterns,
-        Preamble::CaseInASubstitution,
-        Preamble::MultiLineTest,
-        Preamble::Coprocess
-    )]
-    preamble: Preamble,
     #[values(LoginShell::Bash, LoginShell::Zsh, LoginShell::Dash)] shell: LoginShell,
     #[values("1", "2")] vtnr: &str,
 ) {

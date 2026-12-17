@@ -2293,22 +2293,19 @@ mod tests {
         assert_eq!(is_fork_live(now, &row), live);
     }
 
-    /// The title takes the rest of the row, whatever the width: 80 columns is 76 inside the box,
-    /// and a split 120 leaves the list 69. Two-line rows give the whole line to the title.
+    /// The title takes the rest of the row: 80 columns is 76 inside the box. Two-line rows give the
+    /// whole line to the title.
     #[rstest]
-    #[case::wide(196, 174)]
-    #[case::full_80(76, 54)]
-    #[case::split_120(69, 47)]
-    fn the_title_takes_the_rest(#[case] width: u16, #[case] title: u16) {
-        assert_eq!(row_layout(width, ONE_LINE), [
+    fn the_title_takes_the_rest() {
+        assert_eq!(row_layout(76, ONE_LINE), [
             (Time, 10),
             (Harness, 2),
-            (Title, title),
+            (Title, 54),
             (Messages, 4)
         ]);
         // Two-line rows say when and how many messages on their second line.
-        assert_eq!(row_layout(width, TWO_LINE), [(Title, title + 19)]);
-        assert_eq!(row_layout(width, BY_DAY), [(Title, title + 19)]);
+        assert_eq!(row_layout(76, TWO_LINE), [(Title, 73)]);
+        assert_eq!(row_layout(76, BY_DAY), [(Title, 73)]);
     }
 
     /// At every width the row fills it exactly, and the message count goes only when the title

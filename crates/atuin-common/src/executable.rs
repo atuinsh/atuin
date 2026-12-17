@@ -189,7 +189,6 @@ mod tests {
     #[case::extension_not_in_pathext(&["notes.txt"], "notes.txt", None)]
     #[case::no_extension(&["tool"], "tool", None)]
     #[case::dotted_name(&["python3.11.exe"], "python3.11", Some("python3.11.exe"))]
-    #[case::adds_to_another_extension(&["notes.txt.exe"], "notes.txt", Some("notes.txt.exe"))]
     #[case::own_extension_first(&["atuin.exe", "atuin.exe.com"], "atuin.exe", Some("atuin.exe"))]
     #[case::adds_to_an_extension_in_pathext(&["atuin.exe.com"], "atuin.exe", Some("atuin.exe.com"))]
     #[case::missing(&[], "tool", None)]

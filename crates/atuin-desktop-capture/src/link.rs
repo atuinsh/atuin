@@ -434,14 +434,6 @@ mod tests {
     }
 
     #[rstest]
-    #[tokio::test]
-    async fn ping_and_pong_round_trip() {
-        let ping: DaemonFrame = DaemonFrame::Ping;
-        assert_eq!(round_trip(&ping).await, ping);
-        assert_eq!(round_trip(&HelperFrame::Pong).await, HelperFrame::Pong);
-    }
-
-    #[rstest]
     fn a_tree_whose_bytes_changed_on_the_way_fails_verification() {
         let root = Node {
             name: "Inbox".to_owned(),

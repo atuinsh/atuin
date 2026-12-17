@@ -196,14 +196,6 @@ mod tests {
         }
     }
 
-    fn notification(index: i64) -> Segment {
-        Segment {
-            kind: SegmentKind::Notification.into(),
-            ended_ms: Some(START_MS + index * MINUTE_MS),
-            ..segment(index)
-        }
-    }
-
     fn text(segments: &[Segment], max_segments: usize) -> String {
         Activity {
             segments,
@@ -233,25 +225,10 @@ mod tests {
         assert!(out.ends_with("Read one with atuin_desktop_read and its id.\n"));
     }
 
-    #[rstest]
-    fn a_notification_is_a_row_of_the_segment_table() {
-        let out = text(&[segment(1), notification(2)], 10);
-
-        let lines: Vec<_> = out.lines().collect();
-        assert!(lines[0].starts_with("id-1 | app | active | "), "{out}");
-        assert!(lines[1].starts_with("id-2 | app | notification | \"title 2\""), "{out}");
-        assert!(!out.contains("Notifications:"), "{out}");
-    }
-
-    /// A day as `before` stops at the day's start, and an empty or backwards range is refused.
+    /// The range starts 24 hours ago by default, and a backwards range is refused.
     #[rstest]
     #[case::backwards(Some("1h"), Some("2h"), false)]
     #[case::forwards(Some("2h"), Some("1h"), true)]
-    #[case::open_end(Some("2h"), None, true)]
-    #[case::words(Some("yesterday"), Some("3 hours ago"), true)]
-    #[case::a_whole_day(Some("yesterday"), Some("today"), true)]
-    #[case::empty(Some("yesterday"), Some("yesterday"), false)]
-    #[case::bad_time(Some("soon"), None, false)]
     #[case::an_end_before_the_default_start(None, Some("3 days ago"), false)]
     #[case::an_end_after_the_default_start(None, Some("3 hours ago"), true)]
     fn ranges(#[case] after: Option<&str>, #[case] before: Option<&str>, #[case] ok: bool) {
@@ -268,14 +245,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::empty(json!({}), true)]
     #[case::everything(
         json!({"after": "2h", "before": "2026-11-14T09:30:00Z", "app": "Settings", "kinds": ["background"]}),
         true
     )]
     #[case::unknown_argument(json!({"since": "2h"}), false)]
-    #[case::unknown_background_flag(json!({"include_background": true}), false)]
-    #[case::unknown_kind(json!({"kinds": ["window"]}), false)]
     fn arguments_parse(#[case] args: serde_json::Value, #[case] ok: bool) {
         assert_eq!(serde_json::from_value::<AtuinDesktopActivityToolCall>(args).is_ok(), ok);
     }

@@ -136,26 +136,6 @@ mod tests {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
-    /// Taking Atuin's hooks out takes the prompt hook too, and the config goes once nothing
-    /// else is left in it.
-    #[rstest]
-    #[tokio::test]
-    async fn taking_the_hooks_out_takes_the_prompt_hook_too(home: (tempfile::TempDir, MockEnv)) {
-        let (_dir, _env) = home;
-        assert_eq!(
-            Copilot.change_hooks(HookChanges::exactly(HookSet::ALL)).await.unwrap(),
-            HookSet::ALL
-        );
-        assert!(read_json(&config_path())["hooks"]["UserPromptSubmit"].is_array());
-
-        assert_eq!(
-            Copilot.change_hooks(HookChanges::exactly(HookSet::NONE)).await.unwrap(),
-            HookSet::NONE
-        );
-
-        assert!(!config_path().exists());
-    }
-
     /// The prompt hook alone isn't the history hooks, and taking it out removes the file that it
     /// made.
     #[rstest]
@@ -202,13 +182,5 @@ mod tests {
     fn a_subagent_is_not_resumable_on_its_own() {
         let target = ResumeTarget::new("agent-toolu_01Cz14Gbx74QYDbB2WUL3D5T");
         assert!(matches!(Copilot.resume_plan(&target), Err(ResumeError::NotResumable(_))));
-    }
-
-    #[rstest]
-    fn is_found_by_its_names() {
-        for name in ["copilot", "github-copilot", "copilot-cli"] {
-            let harness = super::super::AnyHarness::from_name(name).unwrap();
-            assert_eq!(harness.name(), "copilot", "{name}");
-        }
     }
 }

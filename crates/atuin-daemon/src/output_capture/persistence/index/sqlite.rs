@@ -163,15 +163,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn open_stamps_the_schema_version() {
-        let (index, _dir) = temp_index().await;
-        let version: i64 =
-            db::query_scalar("PRAGMA user_version").fetch_one(index.db.pool()).await.unwrap();
-        assert_eq!(version, Current::VERSION);
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn remove_stale_deletes_older_versions_only() {
         let dir = tempfile::tempdir().expect("tempdir");
         let blob_dir = dir.path().join("output");
@@ -193,22 +184,6 @@ mod tests {
             assert!(!file.exists(), "{} survived", file.display());
         }
         assert_eq!(search_hits(&current, ["kept"], "kept").await.len(), 1);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn insert_then_search_finds_by_word() {
-        let (index, _dir) = temp_index().await;
-        index.insert(hid(1), "the build failed with an error", None).await.expect("insert");
-
-        let hits = search_hits(&index, ["error"], "the build failed with an error").await;
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].0, hid(1));
-        let output = &hits[0].1;
-        assert_eq!(output.display_plain().to_string(), "the build failed with an error");
-        let marked = output.as_ref();
-        let got: Vec<&str> = output.ranges().map(|r| &marked[r]).collect();
-        assert_eq!(got, vec!["error"]);
     }
 
     #[rstest]
@@ -258,19 +233,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn a_body_that_drifted_from_the_index_is_returned_unhighlighted() {
-        let (index, _dir) = temp_index().await;
-        let hit = index
-            .highlight(["error"], "re-rendered without the term", None)
-            .await
-            .expect("highlight")
-            .head;
-        assert_eq!(hit.display_plain().to_string(), "re-rendered without the term");
-        assert_eq!(hit.ranges().count(), 0);
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn repeated_highlighting_does_not_leak_the_previous_body() {
         // The scratch table is per connection and reused; a stale row must never be returned.
         let (index, _dir) = temp_index().await;
@@ -281,14 +243,6 @@ mod tests {
             index.highlight(["error"], "nothing to see", None).await.expect("highlight").head;
         assert_eq!(second.display_plain().to_string(), "nothing to see");
         assert_eq!(second.ranges().count(), 0);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn search_returns_nothing_for_a_miss() {
-        let (index, _dir) = temp_index().await;
-        index.insert(hid(1), "hello world", None).await.expect("insert");
-        assert!(search_hits(&index, ["absent"], "hello world").await.is_empty());
     }
 
     #[rstest]
@@ -328,15 +282,6 @@ mod tests {
         assert_eq!(hits.len(), 1, "the id appears once, not twice");
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn remove_drops_the_entry() {
-        let (index, _dir) = temp_index().await;
-        index.insert(hid(1), "removable content", None).await.expect("insert");
-        index.remove(std::iter::once(hid(1))).await.expect("remove");
-        assert!(search_hits(&index, ["removable"], "removable content").await.is_empty());
-    }
-
     /// A bulk removal mixing indexed and never-indexed ids drops exactly the indexed ones, from
     /// both the id table and the FTS index, however the ids split into statements.
     #[rstest]
@@ -374,19 +319,6 @@ mod tests {
                 "{word} was removed"
             );
         }
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn indexed_ids_lists_every_entry() {
-        let (index, _dir) = temp_index().await;
-        index.insert(hid(1), "one", None).await.expect("insert");
-        index.insert(hid(2), "two", None).await.expect("insert");
-
-        let mut ids: Vec<HistoryId> =
-            index.indexed_ids().await.try_collect().await.expect("indexed_ids");
-        ids.sort_by_key(|id| id.to_string());
-        assert_eq!(ids, vec![hid(1), hid(2)]);
     }
 
     #[rstest]

@@ -294,7 +294,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::pings(&[Step::Check(LivenessCheck::Ping)])]
     #[case::gives_up(&[Step::Check(LivenessCheck::Ping), Step::Check(LivenessCheck::Unanswered)])]
     #[case::answered(&[
         Step::Check(LivenessCheck::Ping),

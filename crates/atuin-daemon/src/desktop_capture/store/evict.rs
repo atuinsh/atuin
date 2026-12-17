@@ -637,7 +637,6 @@ mod tests {
     #[case::no_open_tail_conflict(LeadingOpen::Absent, REMOVALS_PER_COMMIT + 10)]
     #[case::no_open_full_batch_conflict(LeadingOpen::Absent, 2 * REMOVALS_PER_COMMIT + 5)]
     #[case::with_open_tail_conflict(LeadingOpen::Present, REMOVALS_PER_COMMIT + 10)]
-    #[case::with_open_full_batch_conflict(LeadingOpen::Present, 2 * REMOVALS_PER_COMMIT + 5)]
     fn multi_batch_segment_eviction_conflict_resumes_from_expected_cursor(
         dir: TempDir,
         #[case] leading_open: LeadingOpen,

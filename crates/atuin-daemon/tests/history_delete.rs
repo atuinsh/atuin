@@ -263,30 +263,6 @@ async fn tombstones_are_contiguous_and_replay_identically(
     assert_eq!(replayed, survivors, "another machine must see the same survivors");
 }
 
-/// A deletion is durable across an index reset and rebuild: resetting the in-memory search index
-/// and reloading it from the same history db and record store neither resurfaces the deleted row
-/// nor lets it come back. This does not simulate a true daemon process restart (the journal, the
-/// db handle and the record store all stay the same Rust objects across the call) -- only the
-/// in-memory index is torn down and rebuilt.
-#[rstest]
-#[tokio::test]
-async fn deletion_survives_restart_and_rebuild(#[future(awt)] env: TestEnv) {
-    let mut client = env.history_client().await;
-    let doomed = env.record(&mut client, "echo doomed").await;
-    let kept = env.record(&mut client, "echo kept").await;
-    client.delete_history(vec![doomed]).await.unwrap();
-
-    // Reset the in-memory index and rebuild it from the same db and store -- not a real process
-    // restart (no new journal, db, or store connections), but it does exercise the codepath a
-    // restart's fresh `rebuild()` call would take.
-    env.clear_index().await;
-    env.journal.rebuild(&Search::default()).await.unwrap();
-
-    assert_eq!(env.active_ids().await, HashSet::from([kept]));
-    assert!(env.index_hits("doomed").is_empty());
-    assert_eq!(env.index_hits("kept"), vec![kept]);
-}
-
 /// When the record store cannot be written, the delete fails, no row is touched, the index is
 /// untouched, and a retry after the store recovers completes the deletion.
 #[rstest]

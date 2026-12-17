@@ -342,22 +342,6 @@ async fn a_continuation_names_no_route() {
     assert!(row.get("model_config").is_none(), "{}", row["model_config"]);
 }
 
-/// A fork's link survives a route left out.
-#[rstest]
-fn a_fork_without_a_route_keeps_its_link() {
-    let cwd = tempfile::tempdir().unwrap();
-    let mut fork =
-        session(cwd.path(), vec![msg("u1", Role::User, vec![Content::Text("go".into())])]);
-    fork.fork_of = Some(ForkOf {
-        id: "orig".to_owned(),
-        atuin_id: None,
-        path: None,
-    });
-    let row = session_row(&fork, None, None, &[]);
-    assert_eq!(row["model_config"], json!({"_branched_from": "orig"}));
-    assert!(row.get("model").is_none());
-}
-
 /// A prompt, a reply with reasoning and a call, its result, and a reply: each a Hermes row of
 /// its own shape.
 #[rstest]

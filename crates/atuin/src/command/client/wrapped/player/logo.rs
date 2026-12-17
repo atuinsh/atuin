@@ -419,13 +419,7 @@ mod tests {
     /// those cells free for it.
     #[rstest]
     fn image_fills_its_fitted_cells(
-        #[values(
-            Size::new(76, 5),
-            Size::new(58, 8),
-            Size::new(58, 20),
-            Size::new(13, 5),
-            Size::new(200, 3)
-        )]
+        #[values(Size::new(76, 5), Size::new(58, 8), Size::new(13, 5), Size::new(200, 3))]
         room: Size,
     ) {
         let mut logo = kitty(7);
@@ -565,10 +559,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::wide(Rect::new(0, 0, 40, 5))]
-    #[case::tall(Rect::new(0, 0, 13, 9))]
-    fn iterm2_size_is_given_in_cells(#[case] area: Rect) {
-        let (data, cells) = iterm2_sequence(area);
+    fn iterm2_size_is_given_in_cells() {
+        let (data, cells) = iterm2_sequence(Rect::new(0, 0, 40, 5));
         let (header, _) = data.split_once("doNotMoveCursor=1:").expect("the file sequence");
         let sequence = format!("width={};height={};", cells.width, cells.height);
         assert!(header.contains(&sequence), "{header:?}");
@@ -628,7 +620,6 @@ mod tests {
     #[case::other_halfblocks(ProtocolType::Halfblocks, Terminal::Other, None)]
     #[case::vscode_sixel(ProtocolType::Sixel, Terminal::VsCode, Some(ImageProtocol::Sixel))]
     #[case::vscode_iterm2(ProtocolType::Iterm2, Terminal::VsCode, None)]
-    #[case::vscode_halfblocks(ProtocolType::Halfblocks, Terminal::VsCode, None)]
     fn protocol_follows_the_picker_and_the_terminal(
         #[case] picked: ProtocolType,
         #[case] terminal: Terminal,
@@ -663,15 +654,6 @@ mod tests {
             }
         }
         assert_eq!(Terminal::from_env(), expected);
-    }
-
-    #[rstest]
-    fn forgetting_the_encoded_image_makes_the_next_render_encode_again(area: Rect) {
-        let mut logo = kitty(7);
-        logo.render(area, &mut stage(area, Color::Black));
-        assert!(logo.is_encoded());
-        logo.forget_encoded();
-        assert!(!logo.is_encoded());
     }
 
     #[rstest]

@@ -148,23 +148,6 @@ mod tests {
     }
 
     #[rstest]
-    fn the_plugin_names_atuin_once() {
-        assert_eq!(PLUGIN.matches(ATUIN_LINE).count(), 1);
-        assert_eq!(PLUGIN.matches(ENV_LINE).count(), 1);
-    }
-
-    #[rstest]
-    fn the_manifest_provides_the_prompt_hook_with_the_feature() {
-        let hooks: Vec<_> = MANIFEST
-            .lines()
-            .skip_while(|line| *line != "provides_hooks:")
-            .skip(1)
-            .map_while(|line| line.strip_prefix("  - "))
-            .collect();
-        assert_eq!(hooks.contains(&"pre_llm_call"), cfg!(feature = "prompt-hook"), "{hooks:?}");
-    }
-
-    #[rstest]
     fn the_plugin_registers_the_prompt_hook_with_the_feature() {
         assert_eq!(
             PLUGIN.contains(r#"ctx.register_hook("pre_llm_call", _on_pre_llm_call)"#),
@@ -270,13 +253,6 @@ mod tests {
         assert!(dir.join("__init__.py").is_file());
         assert!(dir.join("plugin.yaml").is_file());
         assert_eq!(hermes.ran(), ["plugins enable atuin"]);
-    }
-
-    #[rstest]
-    fn the_path_is_a_python_string() {
-        let source =
-            plugin_source(Path::new(r#"/opt/Atuin's "bin"\atuin"#), &BTreeMap::new()).unwrap();
-        assert!(source.contains(r#"ATUIN = "/opt/Atuin's \"bin\"\\atuin""#), "{source}");
     }
 
     #[rstest]

@@ -58,13 +58,19 @@ mod tests {
     }
 
     #[rstest]
-    #[case::plain("/opt/atuin/bin/atuin")]
-    #[case::awkward(r#"/opt/Atuin's "bin": \atuin"#)]
+    #[case::awkward_path(r#"/opt/Atuin's "bin": \atuin"#, BTreeMap::new())]
+    #[case::with_env(
+        "/opt/atuin/bin/atuin",
+        BTreeMap::from([("ATUIN_CONFIG_DIR".to_owned(), "/srv/atuin/config".to_owned())])
+    )]
     #[tokio::test]
-    async fn sets_the_server_through_hermes(#[case] atuin: &str) {
+    async fn sets_the_server_through_hermes(
+        #[case] atuin: &str,
+        #[case] env: BTreeMap<String, String>,
+    ) {
         let hermes = FakeHermes::default();
 
-        install(&hermes, atuin, &BTreeMap::new()).await.unwrap();
+        install(&hermes, atuin, &env).await.unwrap();
 
         let calls = hermes.calls();
         let [call] = calls.as_slice() else {
@@ -76,20 +82,7 @@ mod tests {
         assert_eq!([config, set, key], ["config", "set", "mcp_servers.atuin"]);
         // JSON, which Hermes reads as YAML
         let value: Value = serde_json::from_str(value).unwrap();
-        assert_eq!(value, json!({"command": atuin, "args": ["mcp"], "env": {}}));
-    }
-
-    /// What `env` holds goes in the server's `env`, which Hermes gives the server.
-    #[rstest]
-    #[tokio::test]
-    async fn the_server_gets_its_env() {
-        let hermes = FakeHermes::default();
-        let env = BTreeMap::from([("ATUIN_CONFIG_DIR".to_owned(), "/srv/atuin/config".to_owned())]);
-
-        install(&hermes, "/opt/atuin", &env).await.unwrap();
-
-        let value: Value = serde_json::from_str(&hermes.calls()[0][3]).unwrap();
-        assert_eq!(value["env"], json!({"ATUIN_CONFIG_DIR": "/srv/atuin/config"}));
+        assert_eq!(value, json!({"command": atuin, "args": ["mcp"], "env": env}));
     }
 
     #[rstest]
@@ -99,13 +92,5 @@ mod tests {
             install(&FakeHermes::missing(), "/opt/atuin", &BTreeMap::new()).await,
             Err(HermesCliError::NotFound)
         ));
-    }
-
-    #[rstest]
-    fn the_config_is_in_the_home() {
-        assert_eq!(
-            config_path(Path::new("/home/me/.hermes/profiles/work")),
-            Path::new("/home/me/.hermes/profiles/work/config.yaml")
-        );
     }
 }

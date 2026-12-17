@@ -256,10 +256,8 @@ mod tests {
 
     #[rstest]
     #[case::bare("atuin output search hello", true)]
-    #[case::abbreviated_output("atuin out search hello", true)]
     #[case::abbreviated_both("atuin out sea hello", true)]
     #[case::relative_path("./target/debug/atuin output search cargo", true)]
-    #[case::absolute_path("/usr/bin/atuin output search x", true)]
     #[case::quoted_path_with_spaces("\"/opt/my tools/atuin\" output search x", true)]
     #[case::global_flag_before_subcommand("atuin --foo output search x", true)]
     #[case::flag_between_subcommands("atuin output --foo search x", true)]

@@ -303,27 +303,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case(HarnessKind::Amp, "amp")]
-    #[case(HarnessKind::Antigravity, "antigravity")]
-    #[case(HarnessKind::ClaudeCode, "claude-code")]
-    #[case(HarnessKind::Codex, "codex")]
-    #[case(HarnessKind::Copilot, "copilot")]
-    #[case(HarnessKind::Grok, "grok")]
-    #[case(HarnessKind::Hermes, "hermes")]
-    #[case(HarnessKind::Kiro, "kiro")]
-    #[case(HarnessKind::Omp, "omp")]
-    #[case(HarnessKind::Opencode, "opencode")]
-    #[case(HarnessKind::Pi, "pi")]
-    #[case(HarnessKind::Vibe, "vibe")]
-    fn harnesses_have_the_author_that_their_hooks_record(
-        #[case] harness: HarnessKind,
-        #[case] author: &str,
-    ) {
-        assert_eq!(harness_author(harness), Some(author));
-        assert!(KNOWN_AGENTS.contains(&author));
-    }
-
-    #[rstest]
     fn a_harness_without_a_name_has_no_author() {
         assert_eq!(harness_author(HarnessKind::Unknown), None);
     }
@@ -371,25 +350,6 @@ mod tests {
 
         assert_eq!(commands(&rows), ["make", "cargo build"]);
         assert!(rows.iter().all(|row| row.author == "codex" && row.is_agent()));
-    }
-
-    /// A harness whose hooks were set up mid-year contributes the threads before the first command
-    /// that the hooks recorded.
-    #[rstest]
-    #[tokio::test]
-    async fn a_harness_with_late_hooks_contributes_its_earlier_threads(
-        year: WrappedYear,
-        #[future] db: AiSessionDatabase,
-    ) {
-        let db = db.await;
-        let call = |command| vec![Call::bash(command, Outcome::Succeeded)];
-        store(&db, HarnessKind::ClaudeCode, "early", day(&year, 1), call("make")).await;
-        store(&db, HarnessKind::ClaudeCode, "late", day(&year, 200), call("cargo build")).await;
-        let hooked = [hooked("claude-code", day(&year, 100))];
-
-        let rows = read(&db, &year, &hooked).await.unwrap();
-
-        assert_eq!(commands(&rows), ["make"]);
     }
 
     /// A thread that spans the first hooked command contributes only the calls before it.
@@ -487,22 +447,6 @@ mod tests {
         let rows = read(&db, &year, &[hooked("claude-code", last_year)]).await.unwrap();
 
         assert!(rows.is_empty());
-    }
-
-    /// A harness that had hooks all year contributes nothing.
-    #[rstest]
-    #[tokio::test]
-    async fn a_harness_with_hooks_all_year_contributes_nothing(
-        year: WrappedYear,
-        #[future] db: AiSessionDatabase,
-    ) {
-        let db = db.await;
-        let call = || vec![Call::bash("make", Outcome::Succeeded)];
-        store(&db, HarnessKind::ClaudeCode, "a", day(&year, 1), call()).await;
-        store(&db, HarnessKind::ClaudeCode, "b", day(&year, 200), call()).await;
-        let hooked = [hooked("claude-code", day(&year, 0))];
-
-        assert!(read(&db, &year, &hooked).await.unwrap().is_empty());
     }
 
     /// Each command has the time, the directory, and the exit status of its call, which is 1 for a

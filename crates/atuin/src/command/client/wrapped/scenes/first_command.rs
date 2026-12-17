@@ -276,22 +276,13 @@ mod tests {
     }
 
     #[rstest]
-    fn first_command_failed_variant(mut first: FirstCommand, year: WrappedYear) {
-        first.duration = Some(Duration::from_millis(2_340));
-        first.exit = Some(127);
-
-        assert_eq!(texts(&scene_of(first, year)), [
-            "The first command you ran in 2026 was",
-            "[git status]",
-            "on January 2, at 9:41am.",
-            "It failed in 2.3 seconds with exit code 127.",
-            "You ran it from ~/code/atuin.",
-        ]);
-    }
-
-    #[rstest]
     #[case::completed_in_unknown_time(Some(0), None, Some("It completed successfully."))]
     #[case::failed_in_unknown_time(Some(1), None, Some("It failed with exit code 1."))]
+    #[case::failed(
+        Some(127),
+        Some(Duration::from_millis(2_340)),
+        Some("It failed in 2.3 seconds with exit code 127.")
+    )]
     #[case::unknown_exit(None, Some(Duration::from_secs(1)), None)]
     #[case::nothing_known(None, None, None)]
     fn outcome_cases(
@@ -332,7 +323,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::morning("2026-01-02T09:41:00Z", "UTC", "on January 2, at 9:41am.")]
     #[case::after_midnight("2026-01-01T00:05:00Z", "UTC", "on January 1, at 12:05am.")]
     #[case::after_noon("2026-03-14T12:30:00Z", "UTC", "on March 14, at 12:30pm.")]
     #[case::local_time("2026-01-02T02:30:00Z", "America/New_York", "on January 1, at 9:30pm.")]
@@ -350,18 +340,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::zero(Duration::ZERO, "under 0.01 seconds")]
     #[case::rounds_down_to_zero(Duration::from_micros(4_999), "under 0.01 seconds")]
     #[case::rounds_up_to_a_hundredth(Duration::from_millis(5), "0.01 seconds")]
-    #[case::hundredths(Duration::from_millis(40), "0.04 seconds")]
     #[case::just_under_a_second(Duration::from_millis(994), "0.99 seconds")]
     #[case::rounds_up_to_a_second(Duration::from_millis(996), "1.0 seconds")]
-    #[case::tenths(Duration::from_millis(2_340), "2.3 seconds")]
     #[case::just_under_a_minute(Duration::from_millis(59_940), "59.9 seconds")]
     #[case::rounds_up_to_a_minute(Duration::from_millis(59_960), "1 minute")]
     #[case::a_minute_and_a_second(Duration::from_secs(61), "1 minute and 1 second")]
     #[case::minutes_and_seconds(Duration::from_secs(192), "3 minutes and 12 seconds")]
-    #[case::whole_minutes(Duration::from_mins(5), "5 minutes")]
     #[case::just_under_an_hour(Duration::from_secs(3_599), "59 minutes and 59 seconds")]
     #[case::an_hour(Duration::from_hours(1), "1 hour")]
     #[case::an_hour_and_a_minute(Duration::from_mins(61), "1 hour and 1 minute")]

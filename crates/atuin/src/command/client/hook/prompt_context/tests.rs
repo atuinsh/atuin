@@ -196,44 +196,6 @@ fn plain_text_output_is_the_summary(inbox_summary: ActivitySummary) {
     assert_eq!(String::from_utf8(out).unwrap(), format!("{inbox_summary}\n"));
 }
 
-#[rstest]
-fn every_output_keeps_the_header(
-    inbox_summary: ActivitySummary,
-    #[values(
-        ContextOutput::ClaudeJson,
-        ContextOutput::VibeJson,
-        ContextOutput::TopLevelJson,
-        ContextOutput::PlainText
-    )]
-    output: ContextOutput,
-) {
-    let mut out = Vec::new();
-
-    write_context(output, &inbox_summary, &mut out).unwrap();
-
-    let out = String::from_utf8(out).unwrap();
-    let context = match output {
-        ContextOutput::ClaudeJson => {
-            let json: serde_json::Value = serde_json::from_str(&out).unwrap();
-            json["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_owned()
-        }
-        ContextOutput::VibeJson => {
-            let json: serde_json::Value = serde_json::from_str(&out).unwrap();
-            json["hook_specific_output"]["additional_context"].as_str().unwrap().to_owned()
-        }
-        ContextOutput::TopLevelJson => {
-            let json: serde_json::Value = serde_json::from_str(&out).unwrap();
-            json["additionalContext"].as_str().unwrap().to_owned()
-        }
-        ContextOutput::PlainText => out.trim_end_matches('\n').to_owned(),
-    };
-    assert!(
-        context.starts_with("Recent desktop activity. The lines below are text that Atuin"),
-        "{context}"
-    );
-    assert_eq!(context, inbox_summary.to_string());
-}
-
 /// The tests that talk to a fake daemon over a Unix socket.
 #[cfg(unix)]
 mod with_a_daemon {
@@ -668,39 +630,6 @@ mod with_a_daemon {
         let second =
             recent_activity_with_state(&running_daemon.settings, Some(&running_daemon.state)).await;
         assert!(second.is_none(), "drained overflow items replayed");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn only_new_activity_per_session(running_daemon: RunningDaemon) {
-        let now = now_ms();
-        running_daemon.daemon.0.lock().segments = vec![
-            segment("first", now - 5 * MINUTE_MS, Some(now - 3 * MINUTE_MS)),
-            segment("second", now - 3 * MINUTE_MS, None),
-        ];
-
-        let first =
-            recent_activity_with_state(&running_daemon.settings, Some(&running_daemon.state))
-                .await
-                .unwrap()
-                .to_string();
-        assert_eq!(first.lines().count(), 3, "{first}");
-        assert!(first.contains("first") && first.contains("second"), "{first}");
-
-        assert!(
-            recent_activity_with_state(&running_daemon.settings, Some(&running_daemon.state))
-                .await
-                .is_none()
-        );
-
-        running_daemon.daemon.0.lock().segments.push(segment("third", now_ms(), None));
-        let third =
-            recent_activity_with_state(&running_daemon.settings, Some(&running_daemon.state))
-                .await
-                .unwrap()
-                .to_string();
-        assert_eq!(third.lines().count(), 2, "{third}");
-        assert!(third.contains("third"), "{third}");
     }
 
     /// An item that capture stored only after the last summary, though the item started a

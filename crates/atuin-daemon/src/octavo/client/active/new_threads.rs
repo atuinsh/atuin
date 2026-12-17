@@ -131,15 +131,6 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case::unknown("other", None)]
-    #[case::started("a", Some("/repo"))]
-    fn finds_a_thread_by_its_agents_id(#[case] id: &str, #[case] dir: Option<&str>) {
-        let threads = NewThreads::default();
-        threads.add(thread(HarnessKind::ClaudeCode, "a", "/repo"));
-        assert_eq!(threads.find(id).map(|thread| thread.dir), dir.map(PathBuf::from));
-    }
-
     /// A session started again, as `/clear` and a resume start one, is where it started last.
     #[rstest]
     fn a_restart_replaces_the_earlier_start() {

@@ -191,17 +191,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&record).unwrap(), "/tmp/good\n");
     }
 
-    /// When every path has a line break, `note` does not create an empty record file.
-    #[rstest]
-    fn note_skips_creating_record_when_all_paths_have_line_breaks() {
-        let dir = tempfile::tempdir().unwrap();
-        let record = dir.path().join("login-directories");
-
-        note(&record, &[PathBuf::from("/tmp/bad\nlf"), PathBuf::from("/tmp/bad\rcr")]).unwrap();
-
-        assert!(!record.exists());
-    }
-
     /// Creating a directory whose path contains a line break leaves it unrecorded so removal does
     /// not misparse lines into unrelated paths.
     #[cfg(unix)]

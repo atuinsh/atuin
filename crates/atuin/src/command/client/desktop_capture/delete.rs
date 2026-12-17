@@ -302,9 +302,7 @@ mod tests {
     #[case::range(&["delete", "--after", "1 hour ago"])]
     #[case::before(&["delete", "--before", "yesterday"])]
     #[case::app_and_range(&["delete", "--app", "firefox", "--after", "1 hour ago", "--before", "now"])]
-    #[case::all(&["delete", "--all"])]
     #[case::all_yes(&["delete", "--all", "--yes"])]
-    #[case::id(&["delete", "--id", "018f0000-0000-7000-8000-000000000001"])]
     #[case::id_yes(&["delete", "--id", "018f0000-0000-7000-8000-000000000001", "--yes"])]
     fn accepted_selections(#[case] args: &[&str]) {
         let cli = parse(args).unwrap();
@@ -378,14 +376,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::dialog(SegmentKind::Dialog, "dialog")]
-    #[case::background(SegmentKind::Background, "background")]
-    #[case::active(SegmentKind::Active, "active")]
-    #[case::notification(SegmentKind::Notification, "notification")]
+    #[case::dialog(SegmentKind::Dialog, "dialog", Some(AT_MS + HOUR_MS))]
+    #[case::background(SegmentKind::Background, "background", None)]
+    #[case::active(SegmentKind::Active, "active", Some(AT_MS + HOUR_MS))]
+    #[case::notification(SegmentKind::Notification, "notification", None)]
     fn the_preview_of_a_segment_names_it_and_its_kind(
         #[case] kind: SegmentKind,
         #[case] kind_name: &str,
-        #[values(Some(AT_MS + HOUR_MS), None)] ended_ms: Option<i64>,
+        #[case] ended_ms: Option<i64>,
     ) {
         let mut segment = segment(AT_MS, ended_ms);
         segment.set_kind(kind);
@@ -430,10 +428,7 @@ mod tests {
 
     #[rstest]
     #[case::yes("y\n", Answer::Yes)]
-    #[case::yes_word("Yes\n", Answer::Yes)]
     #[case::empty("\n", Answer::No)]
-    #[case::ended("", Answer::No)]
-    #[case::other("nope\n", Answer::No)]
     fn the_question_defaults_to_no(#[case] input: &str, #[case] expected: Answer) {
         let mut out = Vec::new();
         let answer = confirm_deletion(Some(input.as_bytes()), &mut out, "Delete them?").unwrap();

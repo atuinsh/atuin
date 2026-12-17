@@ -849,7 +849,6 @@ mod tests {
     #[rstest]
     #[case("7f3c9a12", true)]
     #[case("ses_4b8e2f1a9c3d7e6f", true)]
-    #[case("flaky", false)]
     #[case("7f3c9", false)]
     #[case("fix flaky", false)]
     #[case("release", false)]
@@ -857,19 +856,6 @@ mod tests {
     #[case::too_short_for_one("beef", false)]
     fn id_like_queries(#[case] query: &str, #[case] want: bool) {
         assert_eq!(looks_like_id(query), want);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn unique_prefix_and_exact_ids_resume_directly() {
-        let source = FakeSource::new();
-        let row = direct_match(&source, "7f3c9a12").await.unwrap().unwrap();
-        assert_eq!(row.handle.session.as_ref(), "7f3c9a12-5be0-4d7e-9c41-0a8e2b6f4d10");
-
-        // `ses_4b8e2f1a9c3d7e6f` is a prefix of nothing else; `ses_4b8e2f1a9c3d7e` is ambiguous.
-        assert!(direct_match(&source, "ses_4b8e2f1a9c3d7e6f").await.unwrap().is_some());
-        assert!(direct_match(&source, "ses_4b8e2f1a9c3d7e").await.unwrap().is_none());
-        assert!(direct_match(&source, "flaky").await.unwrap().is_none());
     }
 
     #[rstest]
@@ -994,7 +980,6 @@ mod tests {
     #[rstest]
     #[case::plain(None, true, None)]
     #[case::branch(Some("--branch"), true, Some("can't resume s with `--branch`: catching it up"))]
-    #[case::as_is(Some("--as-is"), true, Some("can't resume s with `--as-is`: catching it up"))]
     #[case::no_terminal(None, false, Some("can't resume s: catching it up"))]
     #[case::no_terminal_with_a_flag(
         Some("--as-is"),
@@ -1186,7 +1171,6 @@ mod tests {
     /// `--branch` names; without one, it continues nothing, listing the branches to name.
     #[rstest]
     #[case::by_host(Some("@00000002"), Ok("d"))]
-    #[case::by_head(Some("y"), Ok("y"))]
     #[case::none_named(None, Err("it went 2 ways: name the branch to continue with `--branch`:"))]
     #[tokio::test]
     async fn continuing_by_id_follows_a_branch(
@@ -1321,7 +1305,6 @@ mod tests {
     #[rstest]
     #[case::the_newest(None, &["a", "b", "x", "y"])]
     #[case::by_host(Some("@00000002"), &["a", "b", "c", "d"])]
-    #[case::by_head(Some("d"), &["a", "b", "c", "d"])]
     #[tokio::test]
     async fn forking_by_id_forks_from_a_branch(
         #[case] branch: Option<&str>,

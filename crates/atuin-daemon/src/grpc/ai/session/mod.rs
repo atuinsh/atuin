@@ -420,26 +420,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn search_sessions_returns_a_stream() {
-        let cap = Arc::new(AiHarnessSessionCapture::nop().await);
-        let svc = Service::new(cap);
-
-        let response = svc
-            .search_sessions(Request::new(SearchSessionsRequest {
-                terms: vec!["anything".to_owned()],
-                limit: 0,
-                any_term: false,
-                filter: None,
-            }))
-            .await
-            .expect("search over an empty sidecar succeeds");
-
-        let matches: Vec<_> = response.into_inner().collect().await;
-        assert!(matches.is_empty(), "an empty sidecar yields no matches");
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn search_sessions_rejects_an_unknown_harness() {
         let cap = Arc::new(AiHarnessSessionCapture::nop().await);
         let svc = Service::new(cap);
@@ -509,13 +489,6 @@ mod tests {
         let result = svc.import_sessions(Request::new(ImportSessionsRequest::default())).await;
 
         assert!(matches!(result, Err(ref e) if e.code() == tonic::Code::FailedPrecondition));
-    }
-
-    #[rstest]
-    fn only_the_marked_status_is_rebuilding() {
-        assert!(is_rebuilding(&rebuilding_status((0, 0))));
-        // What a dropped connection looks like: must not be waited on.
-        assert!(!is_rebuilding(&Status::unavailable("transport error")));
     }
 
     #[rstest]

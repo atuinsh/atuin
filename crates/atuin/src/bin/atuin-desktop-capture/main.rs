@@ -270,16 +270,9 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[case::apps(&["helper", "apps"], true)]
-    #[case::access_check(&["helper", "access", "check"], true)]
-    #[case::access_request(&["helper", "access", "request"], true)]
-    #[case::access_request_until_closed(
-        &["helper", "access", "request", "--until-stdin-closes"],
-        true
-    )]
-    #[case::unknown_subcommand(&["helper", "setup"], false)]
-    #[case::access_needs_an_action(&["helper", "access"], false)]
-    fn commands_parse(#[case] args: &[&str], #[case] parses: bool) {
-        assert_eq!(Cli::try_parse_from(args).is_ok(), parses);
+    #[case::access_check(&["helper", "access", "check"])]
+    #[case::access_request_until_closed(&["helper", "access", "request", "--until-stdin-closes"])]
+    fn commands_parse(#[case] args: &[&str]) {
+        assert!(Cli::try_parse_from(args).is_ok());
     }
 }

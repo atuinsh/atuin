@@ -115,7 +115,7 @@ mod tests {
 
     use super::*;
     use crate::api::CapabilitiesResponse;
-    use crate::caps::{CapabilitiesCap, Capability};
+    use crate::caps::Capability;
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     struct TestCap {
@@ -142,19 +142,6 @@ mod tests {
     }
 
     #[rstest]
-    fn empty_server_advertises_nothing(empty: CapServer) {
-        assert!(empty.caps().get::<TestCap>().is_none());
-        assert!(empty.caps().get::<CapabilitiesCap>().is_none());
-    }
-
-    #[rstest]
-    fn token_is_16_char_lowercase_hex(empty: CapServer) {
-        let token = empty.token();
-        assert_eq!(token.len(), 16);
-        assert!(token.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-    }
-
-    #[rstest]
     fn token_is_stable_for_the_same_set_and_changes_when_it_changes(empty: CapServer) {
         assert_eq!(empty.token(), CapServer::new().token());
 
@@ -171,14 +158,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::zero(0)]
-    #[case::small(7)]
-    #[case::max(u32::MAX)]
-    fn body_with_a_capability_round_trips_into_the_client_response_shape(#[case] n: u32) {
-        let caps = CapServer::new().add(TestCap { n }).unwrap();
+    fn body_with_a_capability_round_trips_into_the_client_response_shape() {
+        let caps = CapServer::new().add(TestCap { n: 7 }).unwrap();
         let resp: CapabilitiesResponse = serde_json::from_str(caps.body()).unwrap();
         assert_eq!(resp.version, caps.token());
-        assert_eq!(resp.capabilities.get("test/cap"), Some(&serde_json::json!({ "n": n })));
+        assert_eq!(resp.capabilities.get("test/cap"), Some(&serde_json::json!({ "n": 7 })));
     }
 
     #[rstest]

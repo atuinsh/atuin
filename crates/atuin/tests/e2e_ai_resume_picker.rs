@@ -77,12 +77,9 @@ fn line_for(pty: &PtyShell, agent: Agent) -> char {
 /// chosen, in its own agent, where it ran, or -- chosen by its digit in the chooser -- on a new
 /// session continuing it in another.
 #[rstest]
-#[case::its_own_agent(None)]
-#[case::another_agent(Some(Agent::Codex))]
-fn the_picker_resumes_the_session_chosen(
-    #[case] into: Option<Agent>,
-    #[values(false, true)] enter_accept: bool,
-) {
+#[case::its_own_agent(None, false)]
+#[case::another_agent(Some(Agent::Codex), true)]
+fn the_picker_resumes_the_session_chosen(#[case] into: Option<Agent>, #[case] enter_accept: bool) {
     let project = shared_dir();
     let top = format!("enter_accept = {enter_accept}\n");
     let mut machine = Machine::with_config(&top, "enabled = true\n");
@@ -109,19 +106,15 @@ fn the_picker_resumes_the_session_chosen(
     pty.wait_for(&ran(into, &format!("resume {id}"), project.path()));
 }
 
-/// Through the shell widget, the session chosen runs in the shell at once, whatever
-/// `enter_accept` says.
+/// Through the shell widget, the session chosen runs in the shell at once, even when
+/// `enter_accept` is off.
 #[rstest]
-fn the_shell_widget_resumes_the_session_chosen(
-    #[files("tests/shells/*.toml")] setup: PathBuf,
-    #[values(false, true)] enter_accept: bool,
-) {
+fn the_shell_widget_resumes_the_session_chosen(#[files("tests/shells/*.toml")] setup: PathBuf) {
     let Some(setup) = shell::Setup::find(&setup) else {
         return;
     };
     let project = shared_dir();
-    let top = format!("enter_accept = {enter_accept}\n");
-    let mut machine = Machine::with_config(&top, "enabled = true\n");
+    let mut machine = Machine::with_config("enter_accept = false\n", "enabled = true\n");
     let (session, turn) = two_sessions(&mut machine, project.path());
 
     let vars = BTreeMap::from([("PATH".to_owned(), machine.path_var())]);

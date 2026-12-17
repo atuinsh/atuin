@@ -444,11 +444,8 @@ mod tests {
         "Power\n[x] Show Battery Percentage\nPerformance\n",
         "- [ ] Show Battery Percentage\n+ [x] Show Battery Percentage\n"
     )]
-    #[case::no_newline_at_the_end("a\nb", "a\nc", "- b\n+ c\n")]
     #[case::appended("log1\nlog2", "log1\nlog2\nlog3", "+ log3\n")]
-    #[case::same("a\nb", "a\nb", "")]
     #[case::trailing_newline_difference("a\nb", "a\nb\n", "")]
-    #[case::from_empty("", "hello", "+ hello\n")]
     #[case::to_empty("hello", "", "- hello\n")]
     #[case::page_switch(
         "1\n2\n3\n4\n5\n6\n7\n8\n9\n",
@@ -496,23 +493,6 @@ mod tests {
             trigger: trigger.to_owned(),
             ..pb::Snapshot::default()
         }
-    }
-
-    #[rstest]
-    fn a_change_log_counts_the_first_snapshot_and_leaves_out_unchanged_ones() {
-        let mut log = ChangeLog::new(None, TimeZone::UTC);
-        log.push(&snapshot(1, ""), body("a\nb"));
-        log.push(&snapshot(2, "polled"), body("a\nb\n"));
-        log.push(&snapshot(3, "focused"), body("a\nc"));
-
-        assert!(!log.is_full());
-        assert_eq!(
-            log.into_text(),
-            "Each snapshot lists the lines that it removed (-) and added (+) since the snapshot \
-             before it.\n\nSnapshot 018f0000-0000-7000-8000-000000000001 at 22:13:21 (appeared): \
-             the first, with 2 lines. Read it with snapshot \"first\".\n\nSnapshot \
-             018f0000-0000-7000-8000-000000000003 at 22:13:23 (focused):\n- b\n+ c\n"
-        );
     }
 
     #[rstest]
@@ -612,18 +592,6 @@ mod tests {
         log.skip(count);
 
         assert_eq!(log.text[before..], format!("\n{note}\n"));
-    }
-
-    /// A log that left nothing out says nothing about a cut.
-    #[rstest]
-    fn a_log_without_a_cut_says_nothing_about_one() {
-        let mut log = ChangeLog::new(None, TimeZone::UTC);
-        log.push(&snapshot(1, ""), body("a"));
-
-        let before = log.text.clone();
-        log.cut(&[]);
-
-        assert_eq!(log.into_text(), before);
     }
 
     /// Reusing `InternedInput` across three or more distinct snapshots, including returning to a

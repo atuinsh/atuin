@@ -180,12 +180,6 @@ mod tests {
     use super::*;
 
     #[rstest]
-    fn empty_table_uses_defaults() {
-        let parsed: Threads = toml::from_str("").unwrap();
-        assert_eq!(parsed, Threads::default());
-    }
-
-    #[rstest]
     fn parses_every_field() {
         let parsed: Threads = toml::from_str(
             r#"

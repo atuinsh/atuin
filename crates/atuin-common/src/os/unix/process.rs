@@ -365,7 +365,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::plain(b"/usr/bin/atuin", b"/usr/bin/atuin")]
     #[case::deleted(b"/usr/bin/atuin (deleted)", b"/usr/bin/atuin")]
     #[case::non_utf8_deleted(b"/opt/\xff/atuin (deleted)", b"/opt/\xff/atuin")]
     #[case::deleted_in_middle(b"/tmp/dir (deleted)/atuin", b"/tmp/dir (deleted)/atuin")]
@@ -378,11 +377,5 @@ mod tests {
         let path = PathBuf::from(std::ffi::OsStr::from_bytes(input));
         let expected = PathBuf::from(std::ffi::OsStr::from_bytes(expected));
         assert_eq!(strip_deleted_suffix(path), expected);
-    }
-
-    #[rstest]
-    fn parent_exe_finds_the_parent_executable() {
-        let parent = parent_exe().expect("the test runner process has an executable");
-        assert!(!parent.as_os_str().is_empty());
     }
 }

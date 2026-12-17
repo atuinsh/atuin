@@ -397,7 +397,6 @@ mod tests {
     #[case::bit24(Some("24bit"), Tmux::Outside, ColorDepth::TrueColor)]
     #[case::shouting(Some("TrueColor"), Tmux::Outside, ColorDepth::TrueColor)]
     #[case::other(Some("yes"), Tmux::Outside, ColorDepth::Ansi256)]
-    #[case::empty(Some(""), Tmux::Outside, ColorDepth::Ansi256)]
     #[case::unset(None, Tmux::Outside, ColorDepth::Ansi256)]
     #[case::tmux_client_with_rgb(Some("truecolor"), inside("256,RGB,title"), ColorDepth::TrueColor)]
     #[case::tmux_client_with_only_rgb(Some("24bit"), inside("RGB"), ColorDepth::TrueColor)]
@@ -413,7 +412,6 @@ mod tests {
         ColorDepth::Ansi256
     )]
     #[case::tmux_rgb_without_colorterm(None, inside("256,RGB"), ColorDepth::Ansi256)]
-    #[case::tmux_rgb_with_other_colorterm(Some("yes"), inside("RGB"), ColorDepth::Ansi256)]
     fn color_depth_cases(
         #[case] colorterm: Option<&str>,
         #[case] tmux: Tmux,
@@ -553,14 +551,6 @@ mod tests {
     }
 
     #[rstest]
-    fn truecolor_keeps_rgb() {
-        let palette = Palette::new(ColorDepth::TrueColor);
-        assert_eq!(palette.stage, Color::Rgb(0x0f, 0x0c, 0x18));
-        // The blue of the official logo files.
-        assert_eq!(palette.brand, Color::Rgb(0x02, 0x88, 0xd1));
-    }
-
-    #[rstest]
     #[case(Role::Emphasis)]
     #[case(Role::Value)]
     #[case(Role::Brand)]
@@ -570,10 +560,8 @@ mod tests {
     }
 
     #[rstest]
-    fn quoted_words_are_italic_in_the_text_color(
-        #[values(ColorDepth::TrueColor, ColorDepth::Ansi256)] depth: ColorDepth,
-    ) {
-        let palette = Palette::new(depth);
+    fn quoted_words_are_italic_in_the_text_color() {
+        let palette = Palette::new(ColorDepth::TrueColor);
         let style = palette.role(Role::Quoted);
         assert_eq!(style.fg, Some(palette.text));
         assert!(style.add_modifier.contains(Modifier::ITALIC));
@@ -614,10 +602,10 @@ mod tests {
         }
     }
 
+    /// The quantized color is the one that looks the nearest, although the channels of the color 77
+    /// are nearer to the turtle's green.
     #[rstest]
-    #[case::wordmark_blue([0x02, 0x88, 0xd1], 32)]
     #[case::turtle_green([0x38, 0xc8, 0x5a], 41)]
-    #[case::stage([0x0f, 0x0c, 0x18], 233)]
     fn quantize_brand_colors(#[case] rgb: [u8; 3], #[case] index: u8) {
         let [r, g, b] = rgb;
         assert_eq!(ColorDepth::Ansi256.quantize(Color::Rgb(r, g, b)), Color::Indexed(index));

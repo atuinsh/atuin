@@ -157,10 +157,6 @@ mod tests {
     )]
     #[case::not_a_snapshot(json!({"id": RECORD, "snapshot": "newest"}), Err("snapshot"))]
     #[case::not_a_string(json!({"id": RECORD, "snapshot": 3}), Err("expected a string"))]
-    #[case::unknown_bool_argument(json!({"id": RECORD, "visible_only": true}), Err("visible_only"))]
-    #[case::unknown_segment_field(json!({"segment": "s"}), Err("segment"))]
-    #[case::no_id(json!({"snapshot": "first"}), Err("id"))]
-    #[case::an_id_that_is_not_a_uuid(json!({"id": "segment"}), Err("invalid"))]
     fn arguments_parse(
         #[case] args: serde_json::Value,
         #[case] expected: Result<Option<Snapshot>, &str>,

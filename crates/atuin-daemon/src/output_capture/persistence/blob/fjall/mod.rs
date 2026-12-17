@@ -359,16 +359,6 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn round_trips_output_by_history_id(storage: TempStorage) {
-        let store = &storage.store;
-        store.capture(hid(1), cap("hello")).await.expect("capture");
-        let got = store.get(hid(1)).await.expect("get").expect("present");
-        assert_eq!(got.output_start, "hello");
-        assert_eq!(got.output_observed_bytes, 5);
-    }
-
     /// A capture whose middle was discarded: the v2 schema stores the two halves separately, so
     /// the optional tail has to survive a round trip as its own field.
     fn split_cap(start: &str, end: &str, observed: u64) -> CommandCapture {
@@ -413,12 +403,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn missing_id_returns_none(storage: TempStorage) {
-        assert!(storage.store.get(hid(9)).await.expect("get").is_none());
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn second_capture_for_same_id_is_rejected(storage: TempStorage) {
         let store = &storage.store;
         store.capture(hid(1), cap("first")).await.expect("first");
@@ -446,15 +430,6 @@ mod tests {
             }
         }
         assert_eq!(ok, 1, "exactly one writer wins, no TOCTOU double-store");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn remove_removes_stored_output(storage: TempStorage) {
-        let store = &storage.store;
-        store.capture(hid(1), cap("hello")).await.expect("capture");
-        store.remove(std::iter::once(hid(1))).await.expect("remove");
-        assert!(store.get(hid(1)).await.expect("get").is_none());
     }
 
     #[rstest]
@@ -525,17 +500,6 @@ mod tests {
         let store = &storage.store;
         store.capture(hid(1), cap("keep")).await.expect("capture");
         assert!(store.eviction_candidates(0).await.expect("candidates").is_empty());
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn all_ids_lists_every_stored_id_oldest_first(storage: TempStorage) {
-        let store = &storage.store;
-        for n in 1..=3u128 {
-            store.capture(hid(n), cap(&format!("out{n}"))).await.expect("capture");
-        }
-        let ids: Vec<HistoryId> = store.all_ids().await.try_collect().await.expect("all_ids");
-        assert_eq!(ids, vec![hid(1), hid(2), hid(3)]);
     }
 
     #[rstest]

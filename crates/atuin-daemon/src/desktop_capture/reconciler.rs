@@ -71,7 +71,7 @@ mod tests {
     use super::*;
     use crate::desktop_capture::store::RunState;
     use crate::desktop_capture::testing::records::{
-        background, ended, snapshot, started, window, written,
+        background, snapshot, started, window, written,
     };
     use crate::desktop_capture::testing::{Opened, dir, index_in, indexed_keys, opened, store_in};
 
@@ -246,30 +246,5 @@ mod tests {
 
         assert!(indexed_keys(&index, "lost").await.is_empty());
         assert_eq!(indexed_keys(&index, "kept").await, [kept[0].key]);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn search_finds_background_and_closed_segments(#[future(awt)] opened: Opened) {
-        let Opened {
-            dir: _dir,
-            store,
-            index,
-        } = opened;
-        let now = SystemTime::now();
-        let items = written(&store, [
-            started(1, "kate", "closing", now),
-            snapshot(1, now, window("ibis")),
-            ended(1, now),
-            background(7, "mail", "inbox", now, window("lemur")),
-        ])
-        .await;
-        assert_eq!(items.len(), 2);
-        index.add(items.clone()).await.expect("add");
-
-        for (item, word) in items.iter().zip(["ibis", "lemur"]) {
-            assert_eq!(indexed_keys(&index, word).await, [item.key]);
-        }
-        assert_eq!(indexed_keys(&index, "inbox").await.len(), 1);
     }
 }

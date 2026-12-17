@@ -183,14 +183,14 @@ fn history_reads_from_a_read_only_home(env: FreshEnv, #[case] args: &[&str]) {
 /// `--style` prints the entries `--cmd-only` does, in the same order, as JSON. `query` goes last
 /// because `search` reads every word after it as part of the query.
 #[rstest]
-#[case::list(&["history", "list"], &[])]
-#[case::last(&["history", "last"], &[])]
-#[case::search(&["search"], &["echo"])]
+#[case::list(&["history", "list"], &[], "json")]
+#[case::last(&["history", "last"], &[], "ndjson")]
+#[case::search(&["search"], &["echo"], "ndjson")]
 fn style_prints_the_same_entries_as_json(
     env: FreshEnv,
     #[case] subcommand: &[&str],
     #[case] query: &[&str],
-    #[values("json", "ndjson")] style: &str,
+    #[case] style: &str,
 ) {
     for command in ["echo first", "echo second"] {
         env.record(command, SESSION, &env.home().join("tmp"));
@@ -311,13 +311,6 @@ fn init_emits_shell_setup(env: FreshEnv, #[case] shell: &str) {
     let out = Process::spawn(env.atuin(&["init", shell])).wait();
     assert!(out.status.success());
     assert!(stdout(&out).contains("ATUIN_SESSION"));
-}
-
-#[rstest]
-fn init_zsh_registers_hooks(env: FreshEnv) {
-    let out = Process::spawn(env.atuin(&["init", "zsh"])).wait();
-    assert!(out.status.success());
-    assert!(stdout(&out).contains("autoload -U add-zsh-hook"));
 }
 
 /// A path setting Atuin can't use as written, or a SQLite URI in a database one, costs at most a

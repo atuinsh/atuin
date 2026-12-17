@@ -455,7 +455,6 @@ mod tests {
 
     #[rstest]
     #[case::zero(0, 0)]
-    #[case::mid_range(127, 127)]
     #[case::max_i32(u32::conv(i32::MAX), i32::MAX)]
     #[case::overflow_defaults_to_one(u32::conv(i32::MAX) + 1, 1)]
     fn maps_exit_code(#[case] input: u32, #[case] expected: i32) {

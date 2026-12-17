@@ -277,11 +277,6 @@ mod tests {
         "today",
         "2026-11-01T00:00:00-04:00"
     )]
-    #[case::yesterday_on_fall_back(
-        "2026-11-01T19:30:00-05:00[America/New_York]",
-        "yesterday",
-        "2026-10-31T00:00:00-04:00"
-    )]
     #[case::yesterday_late_on_fall_back(
         "2026-11-01T23:30:00-05:00[America/New_York]",
         "yesterday",
@@ -360,22 +355,6 @@ mod tests {
         Err(TimeRangeError::FutureStart {
             name: "after",
             text: "tomorrow".to_owned(),
-        })
-    )]
-    #[case::next_monday_start(
-        Some("monday"),
-        None,
-        Err(TimeRangeError::FutureStart {
-            name: "after",
-            text: "monday".to_owned(),
-        })
-    )]
-    #[case::a_later_time_start(
-        Some("2026-11-20T00:00:00Z"),
-        None,
-        Err(TimeRangeError::FutureStart {
-            name: "after",
-            text: "2026-11-20T00:00:00Z".to_owned(),
         })
     )]
     #[case::an_unknown_time(

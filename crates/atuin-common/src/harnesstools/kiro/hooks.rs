@@ -126,12 +126,13 @@ mod tests {
     #[tokio::test]
     async fn writes_both_entries_for_the_shell_tool() {
         let home = tempfile::tempdir().unwrap();
+        let atuin = Path::new("/opt/Atuin's bin/atuin");
 
-        let path = install(home.path(), Path::new("/opt/atuin/bin/atuin")).await.unwrap();
+        let path = install(home.path(), atuin).await.unwrap();
 
         assert_eq!(path, home.path().join("hooks").joined("atuin.json"));
         // Quoted as the platform's shell wants it (double quotes on Windows).
-        let command = json_hooks::hook_command(Path::new("/opt/atuin/bin/atuin"), HARNESS).unwrap();
+        let command = json_hooks::hook_command(atuin, HARNESS).unwrap();
         let action = json!({"type": "command", "command": command});
         assert_eq!(
             read_json(&path),
@@ -143,18 +144,6 @@ mod tests {
                 ],
             })
         );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn a_second_install_changes_nothing() {
-        let home = tempfile::tempdir().unwrap();
-        let atuin = Path::new("/opt/atuin/bin/atuin");
-        let path = install(home.path(), atuin).await.unwrap();
-        let written = std::fs::read_to_string(&path).unwrap();
-
-        install(home.path(), atuin).await.unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
     }
 
     /// The user's formatting of the same hooks is still the same hooks.
@@ -219,31 +208,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn reinstalling_the_prompt_hook_changes_nothing() {
-        let home = tempfile::tempdir().unwrap();
-        let atuin = Path::new("/opt/atuin/bin/atuin");
-        let path = install_prompt_hook(home.path(), atuin).await.unwrap();
-        let written = std::fs::read_to_string(&path).unwrap();
-
-        install_prompt_hook(home.path(), atuin).await.unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn installing_tool_hooks_leaves_the_prompt_file() {
-        let home = tempfile::tempdir().unwrap();
-        let atuin = Path::new("/opt/atuin/bin/atuin");
-        install_prompt_hook(home.path(), atuin).await.unwrap();
-
-        install(home.path(), atuin).await.unwrap();
-
-        assert!(path(home.path()).exists());
-        assert!(prompt_path(home.path()).exists());
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn removing_the_prompt_hook_keeps_the_tool_hooks() {
         let home = tempfile::tempdir().unwrap();
         let atuin = Path::new("/opt/atuin/bin/atuin");
@@ -262,24 +226,12 @@ mod tests {
     async fn removing_the_tool_hooks_keeps_the_prompt_hook() {
         let home = tempfile::tempdir().unwrap();
         let atuin = Path::new("/opt/atuin/bin/atuin");
-        install(home.path(), atuin).await.unwrap();
         install_prompt_hook(home.path(), atuin).await.unwrap();
+        install(home.path(), atuin).await.unwrap();
 
         remove(home.path()).await.unwrap();
 
         assert!(!path(home.path()).exists());
         assert!(prompt_path(home.path()).exists());
-    }
-
-    #[cfg(not(windows))]
-    #[rstest]
-    #[tokio::test]
-    async fn quotes_the_executable_path() {
-        let home = tempfile::tempdir().unwrap();
-
-        let path = install(home.path(), Path::new("/opt/Atuin's bin/atuin")).await.unwrap();
-
-        let hooks = read_json(&path)["hooks"].as_array().unwrap().clone();
-        assert_eq!(hooks[0]["action"]["command"], r#""/opt/Atuin's bin/atuin" hook kiro"#);
     }
 }

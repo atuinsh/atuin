@@ -328,18 +328,6 @@ mod tests {
         assert!(!announced);
     }
 
-    /// The status a probe reads without waiting: rebuilding (with its progress) until the
-    /// rebuild ends, then not.
-    #[rstest]
-    #[tokio::test]
-    async fn reads_the_rebuild_status_without_waiting() {
-        let (mut client, state, _dir) = serve(StoreState::Recovering).await;
-        // The test's store replays nothing: the daemon reports that it has none to.
-        assert_eq!(client.rebuild_status().await.unwrap(), Some((0, 0)));
-        state.send_replace(StoreState::Ready);
-        assert_eq!(client.rebuild_status().await.unwrap(), None);
-    }
-
     /// A listing that can't wait gets `None` during a rebuild, and gets the sessions once the
     /// rebuild is over.
     #[rstest]

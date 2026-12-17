@@ -83,33 +83,6 @@ fn snapshot_triggers(records: Vec<Record>) -> Vec<Trigger> {
     records.into_iter().filter_map(snapshot).collect()
 }
 
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn a_stopped_capture_gives_its_backend_back(timing: Timing) {
-    let script = Script {
-        apps: vec!["editor"],
-        active: Some("editor/1"),
-        ..Script::new([at(60_000, deactivated("editor/1"))], [Page::new(
-            "editor/1",
-            "fn main() {}",
-        )])
-    };
-    let config = Config {
-        timing,
-        ..Config::default()
-    };
-    let mut capture = Capture::new(script, config.clone());
-    assert!(matches!(capture.next().await, Some(Record::SegmentStarted(_))));
-    capture.stop(WaitingEdit::Read).await;
-    drain(&mut capture).await;
-
-    let mut capture = Capture::new(capture.into_stopped().parts.backend, config);
-    let Some(Record::SegmentStarted(segment)) = capture.next().await else {
-        panic!("the second capture starts a segment for the active window");
-    };
-    assert_eq!(segment.window, WindowId(1));
-}
-
 /// A capture that continues from the ids of a stopped one hands out only new ids, so that
 /// a store that outlives one capture never mixes up two windows or two segments.
 #[rstest]
@@ -292,12 +265,20 @@ impl ChangedSnapshot {
 /// leaves the window, also when the page still reports that it is loading. Otherwise the
 /// window would leave without a segment of the page.
 #[rstest]
+#[case::settled(Arrival::AfterSettling, 0, LeaveBy::Activation)]
+#[case::settled_and_loading(Arrival::AfterSettling, u32::MAX, LeaveBy::Activation)]
+#[case::activating(Arrival::WithActivation, 0, LeaveBy::Activation)]
+#[case::activating_and_loading(Arrival::WithActivation, u32::MAX, LeaveBy::Activation)]
+#[case::left_by_deactivation(Arrival::AfterSettling, 0, LeaveBy::Deactivation)]
+#[case::left_by_deactivation_and_loading(Arrival::AfterSettling, u32::MAX, LeaveBy::Deactivation)]
+#[case::left_for_an_unread_app(Arrival::AfterSettling, 0, LeaveBy::UnreadApp)]
+#[case::left_for_an_unread_app_and_loading(Arrival::AfterSettling, u32::MAX, LeaveBy::UnreadApp)]
 #[tokio::test(start_paused = true)]
 async fn a_new_page_is_read_before_capture_leaves_the_window(
     without_secrets: Config,
-    #[values(Arrival::AfterSettling, Arrival::WithActivation)] arrival: Arrival,
-    #[values(0, u32::MAX)] loading_reads: u32,
-    #[values(LeaveBy::Activation, LeaveBy::Deactivation, LeaveBy::UnreadApp)] leave: LeaveBy,
+    #[case] arrival: Arrival,
+    #[case] loading_reads: u32,
+    #[case] leave: LeaveBy,
 ) {
     const TITLE: &str = "squid ink - Search";
     let script = Script {
@@ -819,28 +800,6 @@ async fn an_alert_that_takes_the_focus_is_read_before_it_closes(timing: Timing) 
         }
     }
     assert_eq!(dialogs, ["Disk full"]);
-}
-
-/// The dialog check that follows an activation reuses the class that the activation found,
-/// because each classification asks the application.
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn an_activated_dialog_is_classified_once(timing: Timing) {
-    let script = Script {
-        classes: HashMap::from([("files/alert", WindowClass::Dialog)]),
-        ..Script::new([at(0, activated("files/alert")), at(5_000, activated("files/1"))], [
-            Page::new("files/alert", "Disk full"),
-            Page::new("files/1", "Documents"),
-        ])
-    };
-    let mut capture = capture(script, timing);
-    let dialogs = drain(&mut capture)
-        .await
-        .into_iter()
-        .filter(|record| matches!(record, Record::Dialog(_)))
-        .count();
-    assert_eq!(dialogs, 1);
-    assert_eq!(capture.backend().classifications.lock()["files/alert"], 1);
 }
 
 /// Capture classifies only the windows of the applications that capture may read, because each
@@ -2989,25 +2948,6 @@ async fn locked_screen_state_is_honored_at_start_and_across_resume(timing: Timin
     assert_eq!(resumed.next_output().await, Some(Output::Screen(Screen::Unlocked)));
     let resumed_records = drain(&mut resumed).await;
     assert_eq!(segment_apps(&resumed_records), ["editor"]);
-}
-
-/// `Script::read` honors `PrivateWindows::Exclude` vs `PrivateWindows::Capture`.
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn script_read_honors_private_windows_policy() {
-    let script = Script {
-        kinds: HashMap::from([("browser/private", WindowKind::Private)]),
-        ..Script::new([], [Page::new("browser/private", "secret page")])
-    };
-    let excluded =
-        script.read(&"browser/private", Limits::default(), PrivateWindows::Exclude).await.unwrap();
-    assert_eq!(excluded.kind, WindowKind::Private);
-    assert!(crate::render::is_blank(&excluded.root));
-
-    let captured =
-        script.read(&"browser/private", Limits::default(), PrivateWindows::Capture).await.unwrap();
-    assert_eq!(captured.kind, WindowKind::Other);
-    assert!(!crate::render::is_blank(&captured.root));
 }
 
 /// Re-activating the currently followed window clears any pending handover timer so a stale

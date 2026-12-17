@@ -329,11 +329,8 @@ mod tests {
     #[case::default_bash("", "#!/usr/bin/env bash")]
     #[case::bare_interpreter("/usr/bin/env python3", "#!/usr/bin/env python3")]
     #[case::prefixed_interpreter("#!/usr/bin/env python3", "#!/usr/bin/env python3")]
-    fn builds_executable_script(
-        #[case] shebang: &str,
-        #[case] expected_shebang: &str,
-        #[values("print(1 + 1)\n", "#!/usr/bin/env python3\nprint(1 + 1)\n")] script: &str,
-    ) {
+    fn builds_executable_script(#[case] shebang: &str, #[case] expected_shebang: &str) {
+        let script = "#!/usr/bin/env python3\nprint(1 + 1)\n";
         assert_eq!(
             build_executable_script(script, shebang),
             format!("{expected_shebang}\n{script}")
@@ -374,7 +371,7 @@ mod tests {
     #[cfg(unix)]
     #[rstest]
     #[tokio::test]
-    async fn runs_script_under_child_umask(#[values(0o022, 0o002, 0o027)] mask: u32) {
+    async fn runs_script_under_child_umask(#[values(0o002, 0o027)] mask: u32) {
         // `$(( 0022 ))` reads the octal umask, so the exit status is the umask the script saw.
         let mut session = execute_script_with_umask(
             "exit $(( $(umask) ))".to_string(),

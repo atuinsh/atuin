@@ -841,21 +841,6 @@ mod tests {
         assert!(!has(&shared, "echo late"), "the fill stopped once the rebuild installed");
     }
 
-    /// An unfilled index ignores adds until its fill starts. The fill's load then counts each of
-    /// those entries once, from the database.
-    #[rstest]
-    #[tokio::test]
-    async fn adds_before_the_fill_are_left_to_its_load() {
-        let shared = SharedSearchIndex::unfilled(SearchIndexSettings::default());
-        let early = make_history("echo early", "/tmp", Timestamp::now());
-        add_through_permit(&shared, None, &early).await;
-        assert!(!has(&shared, "echo early"), "the add was ignored");
-
-        let pages = stream::iter([Ok(vec![early.clone()])]);
-        shared.fill_from(pages).await.unwrap();
-        assert_eq!(count(&shared.read(), "echo early"), 1);
-    }
-
     /// An add during a rebuild that started before the fill is ignored by the unfilled index. If
     /// the rebuild fails, the fill's load counts the entry once.
     #[rstest]

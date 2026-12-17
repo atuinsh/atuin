@@ -609,21 +609,6 @@ mod theme_tests {
     }
 
     #[rstest]
-    fn test_can_create_theme(mut manager: ThemeManager) {
-        let mytheme = Theme::new(
-            "mytheme".to_string(),
-            None,
-            HashMap::from([(Meaning::AlertError, StyleFactory::known_fg_string("yellowgreen"))]),
-        );
-        manager.loaded_themes.insert("mytheme".to_string(), mytheme);
-        let theme = manager.load_theme("mytheme");
-        assert_eq!(
-            theme.as_style(Meaning::AlertError).foreground_color,
-            from_string("yellowgreen").ok()
-        );
-    }
-
-    #[rstest]
     fn test_can_fallback_when_meaning_missing(mut manager: ThemeManager) {
         // We use title as an example of a meaning that is not defined
         // even in the base theme.

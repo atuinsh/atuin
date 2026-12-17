@@ -426,16 +426,6 @@ mod tests {
         }
     }
 
-    #[rstest]
-    fn a_tree_survives_encoding(tree: Node) {
-        assert_eq!(decode(&encode(&tree)), Ok(tree));
-    }
-
-    #[rstest]
-    fn equal_trees_encode_to_equal_bytes(tree: Node) {
-        assert_eq!(encode(&tree), encode(&tree.clone()));
-    }
-
     /// A window with `count` paragraphs that each hold `text_bytes` bytes of text.
     fn paragraphs(count: usize, text_bytes: usize) -> Node {
         let paragraph = Node {

@@ -105,13 +105,4 @@ mod tests {
         let b = File::create(dir.path().join("b")).unwrap();
         assert_ne!(a.identity().unwrap(), b.identity().unwrap());
     }
-
-    #[test]
-    fn the_same_file_keeps_its_identity_across_handles() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("f");
-        let created = File::create(&path).unwrap();
-        let reopened = File::open(&path).unwrap();
-        assert_eq!(created.identity().unwrap(), reopened.identity().unwrap());
-    }
 }

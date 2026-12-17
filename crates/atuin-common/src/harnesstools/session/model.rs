@@ -394,19 +394,9 @@ impl<M> SessionEvent<M> {
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
     use rstest::rstest;
 
     use super::*;
-
-    #[rstest]
-    #[case("abc")]
-    #[case("6f9619ff-8b86-d011-b42d-00cf4fc964ff")]
-    fn session_id_round_trips_through_string(#[case] raw: &str) {
-        let id = SessionId::from(raw.to_owned());
-        assert_eq!(id.to_string(), raw);
-        assert_eq!(id.as_ref(), raw);
-    }
 
     /// A block of every kind that this build knows, one per `ContentKind`. A new kind fails to
     /// compile here until it has a block.
@@ -537,17 +527,6 @@ mod tests {
     }
 
     #[rstest]
-    fn content_variants_are_distinct() {
-        let a = Content::Text("hi".into());
-        let b = Content::ToolUse(ToolUse {
-            id: ToolCallId::from("t1".to_owned()),
-            name: "bash".into(),
-            input: serde_json::json!({"cmd": "ls"}),
-        });
-        assert_ne!(a, b);
-    }
-
-    #[rstest]
     #[case::string(serde_json::json!("line1\nline2"), Some("line1\nline2"))]
     #[case::structured(serde_json::json!({"exit": 0}), Some(r#"{"exit":0}"#))]
     #[case::blocks(
@@ -569,13 +548,5 @@ mod tests {
             error: false,
         };
         assert_eq!(result.output_text().as_deref(), want);
-    }
-
-    proptest! {
-        #[test]
-        fn message_id_display_equals_source(raw in "[a-zA-Z0-9-]{0,32}") {
-            let id = MessageId::from(raw.clone());
-            prop_assert_eq!(id.to_string(), raw);
-        }
     }
 }

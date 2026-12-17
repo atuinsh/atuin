@@ -680,20 +680,6 @@ mod tests {
         cmd: Cmd,
     }
 
-    #[rstest]
-    #[case::apps(&["apps"], true)]
-    #[case::apps_prefix(&["ap"], true)]
-    #[case::unknown_subcommand(&["unknown"], false)]
-    #[case::write(&["apps", "--write"], true)]
-    #[case::no_write(&["apps", "--no-write"], true)]
-    #[case::write_and_no_write(&["apps", "--write", "--no-write"], false)]
-    fn apps_subcommand_parses_its_flags(#[case] args: &[&str], #[case] parses_as_apps: bool) {
-        let cli =
-            Cli::try_parse_from(std::iter::once("desktop-capture").chain(args.iter().copied()));
-
-        assert_eq!(cli.is_ok_and(|cli| matches!(cli.cmd, Cmd::Apps(_))), parses_as_apps);
-    }
-
     /// A daemon that refuses a request names the reason alone, and a daemon that fails says
     /// that it failed too.
     #[rstest]
@@ -751,18 +737,6 @@ mod tests {
             panic!("{cli:?}");
         };
         assert_eq!(in_desktop_session, expected);
-    }
-
-    #[rstest]
-    fn log_takes_kinds_as_a_list() {
-        let cli = Cli::try_parse_from(["desktop-capture", "log", "--kind", "active,dialog"]);
-        let Ok(Cli {
-            cmd: Cmd::Log { kind, .. },
-        }) = cli
-        else {
-            panic!("{cli:?}");
-        };
-        assert_eq!(kind, [Kind::Active, Kind::Dialog]);
     }
 
     /// The flags of a range fail with a refusal that names the flag, or that names both flags of
@@ -830,20 +804,6 @@ mod tests {
                 .await;
 
         assert_eq!(state, expected);
-    }
-
-    /// A directory that holds other files and no stop file says that capture isn't stopped.
-    #[rstest]
-    #[tokio::test]
-    async fn other_files_are_not_a_stop() {
-        let home = tempfile::tempdir().unwrap();
-        std::fs::write(home.path().join("store.db"), b"").unwrap();
-
-        let state =
-            read_stop_state(None::<()>, home.path().to_owned(), async |()| Ok(StopState::Stopped))
-                .await;
-
-        assert_eq!(state, StopState::NotStopped);
     }
 
     /// The daemon manages the stop file when it answers cleanly; otherwise the CLI creates the

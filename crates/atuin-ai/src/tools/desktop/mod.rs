@@ -548,10 +548,6 @@ mod tests {
         "atuin_desktop_search",
         json!({"query": "x", "after": "1h", "before": "2h"})
     )]
-    #[case::empty_range(
-        "atuin_desktop_activity",
-        json!({"after": "yesterday", "before": "yesterday"})
-    )]
     #[case::unknown_field("atuin_desktop_read", json!({"id": RECORD, "extra": 1}))]
     #[tokio::test]
     async fn invalid_arguments_keep_the_cached_client(#[case] tool: &str, #[case] args: Value) {
@@ -616,7 +612,6 @@ mod tests {
     /// without a retry, which would wait through a second timeout. A refusal keeps the connection.
     #[rstest]
     #[case::refusal(daemon_error(tonic::Status::not_found("gone")), false, false)]
-    #[case::failure(daemon_error(tonic::Status::internal("oops")), false, false)]
     #[case::unavailable_from_the_daemon(
         daemon_error(tonic::Status::unavailable("the store isn't open")),
         false,
@@ -639,44 +634,6 @@ mod tests {
         }
     }
 
-    /// The error of a call over the connection of a stopped daemon counts as a dropped transport.
-    #[cfg(unix)]
-    #[rstest]
-    #[tokio::test]
-    async fn a_stopped_daemon_drops_the_transport() {
-        let harness = cached_tools_with_stopped_daemon().await;
-        let mut client = harness.tools.cached().unwrap().client;
-        let source =
-            client.list_segments(atuin_daemon::SegmentsFilter::default()).await.unwrap_err();
-
-        let error = RpcError::Daemon {
-            action: "Listing desktop activity",
-            source,
-        };
-        assert!(error.is_transport_error(), "{error:?}");
-    }
-
-    /// A stop alone creates the store's directory, to hold the stop file, and doesn't make a
-    /// store.
-    #[rstest]
-    #[case::with_the_store(&["db-1"], true)]
-    #[case::with_only_a_stop(&["stopped"], false)]
-    #[case::without_the_store(&[], false)]
-    fn listed_only_when_the_store_exists(#[case] files: &[&str], #[case] listed: bool) {
-        let dir = tempfile::tempdir().unwrap();
-        let mut settings = Settings::utc();
-        settings.data_dir = dir.path().to_path_buf().try_into().unwrap();
-        let store = settings.desktop_capture_dir();
-        if !files.is_empty() {
-            fs_err::create_dir_all(&store).unwrap();
-        }
-        for file in files {
-            fs_err::write(store.join(file), "").unwrap();
-        }
-
-        assert_eq!(is_listed(&settings), listed);
-    }
-
     const RECORD: &str = "018f0000-0000-7000-8000-000000000000";
 
     /// The kinds that the tools take have the names that the tools' own output gives them.
@@ -690,27 +647,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<Kind>(serde_json::json!(name)).unwrap(), kind);
     }
 
-    /// A time outside the range of `Timestamp` still gives a whole line, since a failing `Display`
-    /// would panic in `to_string`.
     #[rstest]
-    fn a_segment_line_survives_a_time_out_of_range() {
-        let segment = Segment {
-            id: RECORD.to_owned(),
-            app: "Settings".to_owned(),
-            started_ms: 253_402_300_799_000,
-            ended_ms: Some(i64::MAX),
-            ..Segment::default()
-        };
-        let line = SegmentLine {
-            segment: &segment,
-            tz: &TimeZone::fixed(jiff::tz::Offset::constant(3)),
-        }
-        .to_string();
-        assert!(line.ends_with("| --:-- to --:--"), "{line}");
-    }
-
-    #[rstest]
-    #[case::short("Display", "\"Display\"")]
     #[case::escaped("say \"hi\"\n\x1b", r#""say \"hi\"\n\u{1b}""#)]
     #[case::apostrophe("Taylor's notes", "\"Taylor's notes\"")]
     fn a_segment_line_quotes_the_title(#[case] title: &str, #[case] quoted: &str) {

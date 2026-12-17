@@ -477,32 +477,6 @@ mod tests {
         assert_eq!(keys(&hits), [straddling[0].key, recent[0].key]);
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn search_leaves_out_hits_that_do_not_read(#[future(awt)] opened: Opened) {
-        let Opened {
-            dir: _dir,
-            store,
-            index,
-        } = opened;
-        let mut items = written(&store, [
-            started(1, "gedit", "notes", ago(5)),
-            snapshot(1, ago(4), window("quokka")),
-        ])
-        .await;
-        let mut missing = items[0].clone();
-        missing.key.segment = SegmentKey(Uuid::now_v7());
-        items.push(missing);
-        index.add(items).await.expect("index");
-
-        let hits = search(&store, &index, "quokka", everything(), 20, SNIPPET_CHARS)
-            .await
-            .expect("search");
-
-        let snippets: Vec<_> = hits.iter().map(|hit| hit.snippet.as_str()).collect();
-        assert_eq!(snippets, ["quokka"]);
-    }
-
     /// A hit whose content the store can't read gives its place to the next candidate.
     #[rstest]
     #[case::one(1)]

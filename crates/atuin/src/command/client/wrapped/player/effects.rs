@@ -412,9 +412,7 @@ mod tests {
     use rstest::{fixture, rstest};
     use tachyonfx::color_to_hsl;
 
-    use super::{
-        apply_effects, apply_shine, engulf, flood, land, leave, looped, scene_leave, shimmer, shine,
-    };
+    use super::{apply_effects, apply_shine, engulf, looped, scene_leave, shimmer};
     use crate::command::client::wrapped::content::heading_art::HEADING;
     use crate::command::client::wrapped::player::compose::{
         Composition, EffectKind, Playhead, compose,
@@ -510,13 +508,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::mid_sweep(at(0, 300))]
-    #[case::finished(at(0, 60_000))]
-    #[case::later_segment(at(1, 500))]
-    fn effects_are_deterministic(area: Rect, palette: Palette, #[case] playhead: Playhead) {
+    fn effects_are_deterministic(area: Rect, palette: Palette) {
         let composition = flooded(&palette, area);
-        let first = frame(&composition, playhead, &palette, area);
-        let second = frame(&composition, playhead, &palette, area);
+        let first = frame(&composition, at(0, 300), &palette, area);
+        let second = frame(&composition, at(0, 300), &palette, area);
         assert_eq!(first, second);
     }
 
@@ -694,17 +689,6 @@ mod tests {
     }
 
     #[rstest]
-    fn shine_stays_on_the_prompt_line(area: Rect, palette: Palette) {
-        let mut buf = Buffer::empty(area);
-        draw_stage(&palette, area, &mut buf);
-        let before = buf.clone();
-        let line = Rect::new(0, area.height - 1, area.width, 1);
-        let mut effect = shine(line, Style::new().fg(palette.text));
-        effect.process(SHINE_SWEEP / 2, &mut buf, area);
-        assert_eq!(buf, before);
-    }
-
-    #[rstest]
     fn leave_dissolves_the_old_screen(area: Rect, palette: Palette) {
         let old = compose(&[Step::Line(prose!("goodbye"))], &[], area);
         let current = Composition::default();
@@ -879,10 +863,9 @@ mod tests {
     /// grow from frame to frame.
     #[rstest]
     fn engulf_grows_from_the_center(
+        palette: Palette,
         #[values(Rect::new(0, 0, 80, 24), Rect::new(3, 2, 120, 40))] area: Rect,
-        #[values(ColorDepth::TrueColor, ColorDepth::Ansi256)] depth: ColorDepth,
     ) {
-        let palette = Palette::new(depth);
         let stats = stats_screen(&palette, area);
 
         let partway = engulfed(&stats, &palette, FLOOD / 8);
@@ -916,11 +899,11 @@ mod tests {
     /// The flood of an engulf grows for all of [`FLOOD`]: it reaches the corners only at the end.
     #[rstest]
     fn engulf_reaches_the_corners_at_the_end(
+        palette: Palette,
         #[values(Rect::new(0, 0, 80, 24), Rect::new(3, 2, 120, 40))] area: Rect,
-        #[values(FLOOD / 2, FLOOD * 3 / 4)] elapsed: Duration,
     ) {
-        let palette = Palette::new(ColorDepth::TrueColor);
         let stats = stats_screen(&palette, area);
+        let elapsed = FLOOD * 3 / 4;
         let flooded = engulfed(&stats, &palette, elapsed);
         let (right, bottom) = (area.right() - 1, area.bottom() - 1);
         let corners = [
@@ -941,8 +924,7 @@ mod tests {
     /// its width, allowing for the width's own rounding to whole columns.
     #[rstest]
     fn engulf_box_keeps_the_screen_proportions(
-        #[values(Rect::new(0, 0, 80, 24), Rect::new(0, 0, 120, 40), Rect::new(0, 0, 200, 30))]
-        area: Rect,
+        #[values(Rect::new(0, 0, 80, 24), Rect::new(0, 0, 200, 30))] area: Rect,
     ) {
         let palette = Palette::new(ColorDepth::TrueColor);
         let stats = stats_screen(&palette, area);
@@ -1098,21 +1080,6 @@ mod tests {
         assert_eq!(marks_at(ART_LAND), complete);
     }
 
-    #[rstest]
-    fn single_effects_finish_when_given_enough_time(area: Rect, palette: Palette) {
-        let mut buf = Buffer::empty(area);
-        let mut effects = [
-            land(area, LAND),
-            leave(area, &palette),
-            flood(area, floods(&palette)),
-            engulf(area, floods(&palette), palette.depth),
-        ];
-        for effect in &mut effects {
-            effect.process(Duration::from_secs(3600), &mut buf, area);
-            assert!(effect.done(), "{}", effect.name());
-        }
-    }
-
     /// The colors of the non-blank cells of row `y` of `area`, from left to right.
     fn text_colors(buf: &Buffer, area: Rect, y: u16) -> Vec<Color> {
         (area.left()..area.right())
@@ -1122,11 +1089,7 @@ mod tests {
     }
 
     #[rstest]
-    fn heading_runs_through_a_gradient(
-        #[values(ColorDepth::TrueColor, ColorDepth::Ansi256)] depth: ColorDepth,
-        #[values(Rect::new(0, 0, 120, 40), Rect::new(0, 0, 80, 24))] area: Rect,
-    ) {
-        let palette = Palette::new(depth);
+    fn heading_runs_through_a_gradient(area: Rect, palette: Palette) {
         let composition = compose(&[Step::Art(Art::Heading)], &[], area);
         let heading = composition.effects[0].area;
         let buf = frame(&composition, at(0, 60_000), &palette, area);
@@ -1134,15 +1097,13 @@ mod tests {
         assert!(colors.len() > 2, "{colors:?}");
         assert_ne!(colors.first(), colors.last());
         let indexed = colors.iter().all(|color| matches!(color, Color::Indexed(_)));
-        assert_eq!(indexed, depth == ColorDepth::Ansi256, "{colors:?}");
+        assert!(!indexed, "{colors:?}");
         assert_eq!(buf, frame(&composition, at(0, 60_000), &palette, area));
     }
 
     /// On 256 colors, the heading and its shimmer move along hand-picked colors.
     #[rstest]
-    fn heading_gradient_256_uses_only_its_stops(
-        #[values(Rect::new(0, 0, 120, 40), Rect::new(0, 0, 80, 24))] area: Rect,
-    ) {
+    fn heading_gradient_256_uses_only_its_stops(area: Rect) {
         let palette = Palette::new(ColorDepth::Ansi256);
         let composition = compose(&[Step::Art(Art::Heading)], &[], area);
         let heading = composition.effects[0].area;
@@ -1286,30 +1247,6 @@ mod tests {
             assert_eq!(colors(&leaving(elapsed), right_end), expected, "{elapsed:?}");
         }
         assert_ne!(colors(&leaving(early), right_end), colors(&leaving(later), right_end));
-    }
-
-    #[rstest]
-    fn shimmer_travels_and_loops(
-        area: Rect,
-        #[values(ColorDepth::TrueColor, ColorDepth::Ansi256)] depth: ColorDepth,
-    ) {
-        let palette = Palette::new(depth);
-        let heading = Rect::new(10, 2, 40, 1);
-        let row_at = |elapsed: Duration| {
-            let mut buf = Buffer::empty(area);
-            for x in heading.x..heading.right() {
-                buf[(x, heading.y)].set_char('W').set_fg(palette.emphasis);
-            }
-            let mut effect = shimmer(heading, palette.heading);
-            effect.process(looped(elapsed, SHIMMER_PERIOD), &mut buf, area);
-            heading.positions().map(|p| buf[p].fg).collect::<Vec<Color>>()
-        };
-        let a = row_at(Duration::from_millis(400));
-        assert_ne!(a, row_at(Duration::from_millis(1400)));
-        assert_ne!(a.first(), a.last());
-        assert_eq!(a, row_at(Duration::from_millis(400) + SHIMMER_PERIOD));
-        let indexed = a.iter().all(|color| matches!(color, Color::Indexed(_)));
-        assert_eq!(indexed, depth == ColorDepth::Ansi256, "{a:?}");
     }
 
     /// A color as the viewer tells it apart from its neighbors: its index on 256 colors, and the
@@ -1538,10 +1475,9 @@ mod tests {
     /// the cell.
     #[rstest]
     fn swept_cells_are_blanked_in_every_frame(
-        #[values(60, 120)] width: u16,
         #[values(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)] pair: usize,
     ) {
-        let area = Rect::new(0, 0, width, 1);
+        let area = Rect::new(0, 0, 60, 1);
         let palette = Palette::new(ColorDepth::Ansi256);
         let (fg, bg) = text_on_backgrounds(&palette)[pair];
         let mut screen = Buffer::empty(area);

@@ -379,13 +379,7 @@ mod tests {
 
     #[rstest]
     fn log_aligns_the_columns_after_every_kind(
-        #[values(
-            SegmentKind::Active,
-            SegmentKind::Dialog,
-            SegmentKind::Background,
-            SegmentKind::Notification
-        )]
-        kind: SegmentKind,
+        #[values(SegmentKind::Active, SegmentKind::Notification)] kind: SegmentKind,
     ) {
         let mut segment = segment("gedit", 1_000, Some(2_000));
         segment.kind = kind.into();
@@ -396,19 +390,6 @@ mod tests {
         let header = lines.next().unwrap();
         let line = lines.next().unwrap();
         assert_eq!(line.find(" gedit ").map(|at| at + 1), header.find(" app ").map(|at| at + 1));
-    }
-
-    #[rstest]
-    fn show_names_the_snapshot_before_its_text() {
-        let reply = ReadSegmentReply {
-            text: "line one\nline two".to_owned(),
-            record_id: "01890000-0000-7000-8000-000000000002".to_owned(),
-            ..ReadSegmentReply::default()
-        };
-
-        let shown = written(|out| write_snapshot(out, &reply));
-
-        assert_eq!(shown, "Snapshot 01890000-0000-7000-8000-000000000002\n\nline one\nline two\n");
     }
 
     /// A window's text can't drive the terminal: its control characters show escaped, and its

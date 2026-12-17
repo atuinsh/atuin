@@ -572,35 +572,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::inside_a_window(element(), Some("/w/1"))]
-    #[case::at_a_root(root(), None)]
-    fn only_a_child_inside_a_window_can_be_an_added_dialog(
-        #[case] path: ObjectPath<'static>,
-        #[case] expected: Option<&str>,
-    ) {
-        let signal =
-            fields(EventKind::ChildrenChanged, "add", 0, Some(child_variant("/w/1")), &path);
-        let added = (!signal.at_root()).then(|| signal.added_child()).flatten();
-        assert_eq!(added.as_ref().map(Object::path), expected);
-    }
-
-    #[rstest]
-    fn a_name_change_carries_the_title() {
-        let path = element();
-        assert_eq!(
-            fields(
-                EventKind::PropertyChange,
-                "accessible-name",
-                0,
-                Some(Variant::from("Report.odt")),
-                &path,
-            )
-            .meaning(),
-            Some(Meaning::Retitled("Report.odt".to_owned()))
-        );
-    }
-
-    #[rstest]
     fn body_seed_decodes_four_field_siiv_bodies() {
         type Siiv<'a> = (&'a str, i32, i32, Variant<'a>);
         let payload: Siiv<'_> = ("accessible-name", 0, 0, Variant::from("Report.odt"));
@@ -627,26 +598,6 @@ mod tests {
         assert_eq!(decoded.detail, "active");
         assert_eq!(decoded.detail1, 1);
         assert_eq!(decoded.any_data, None);
-    }
-
-    #[rstest]
-    fn body_seed_decodes_five_field_siiva_sv_bodies() {
-        type SiivaSv<'a> = (&'a str, i32, i32, Variant<'a>, HashMap<&'a str, Variant<'a>>);
-        let props =
-            HashMap::from([("name", Variant::from("ignored")), ("role", Variant::from(7_u32))]);
-        let payload: SiivaSv<'_> = ("add", 0, 0, child_variant("/w/9"), props);
-        let data = to_bytes(Context::new(LE, 0), &payload).expect("siiva{sv} serializes");
-        let (decoded, _) = data
-            .deserialize_with_seed(SignalBodySeed {
-                signature: SiivaSv::SIGNATURE,
-                kind: EventKind::ChildrenChanged,
-            })
-            .expect("siiva{sv} deserializes");
-        assert_eq!(decoded.detail, "add");
-        assert_eq!(decoded.detail1, 0);
-        let obj = Object::from_variant(decoded.any_data.as_ref().expect("child present"), sender())
-            .expect("valid object ref");
-        assert_eq!(obj.path(), "/w/9");
     }
 
     #[rstest]

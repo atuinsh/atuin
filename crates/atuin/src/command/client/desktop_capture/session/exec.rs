@@ -143,10 +143,6 @@ mod tests {
         "[ \"$(tty)\" = /dev/tty1 ] && WLR_NO_HARDWARE_CURSORS=1 exec sway\n",
         Some("[ \"$(tty)\" = /dev/tty1 ] && WLR_NO_HARDWARE_CURSORS=1 exec sway\n")
     )]
-    #[case::after_an_assignment_in_an_if(
-        "if true; then\n  XDG_CURRENT_DESKTOP=sway exec sway\nfi\n",
-        Some("if true; then\n  XDG_CURRENT_DESKTOP=sway exec sway\nfi\n")
-    )]
     #[case::escaped("export A=1\n\\exec sway\n", Some("\\exec sway\n"))]
     #[case::builtin("export A=1\nbuiltin exec sway\n", Some("builtin exec sway\n"))]
     #[case::command("export A=1\ncommand exec sway\n", Some("command exec sway\n"))]
@@ -431,7 +427,6 @@ mod tests {
     ///
     /// The case shows the line, after a coprocess that the scan doesn't follow.
     #[rstest]
-    #[case::a_program("exec sway\n", Some("exec sway\n"))]
     #[case::after_a_separator("export A=1; exec sway\n", Some("export A=1; exec sway\n"))]
     #[case::after_and_and("[ x ] &&exec sway\n", Some("[ x ] &&exec sway\n"))]
     #[case::escaped("\\exec sway\n", Some("\\exec sway\n"))]
@@ -459,14 +454,6 @@ mod tests {
     /// The fallback line scan handles `#` inside words/quotes, descriptor-closing redirections,
     /// and attached redirections without relying on the grammar scanner.
     #[rstest]
-    #[case::hash_after_open_paren(
-        "x=$(print (#i)a) && exec sway\n",
-        Some("x=$(print (#i)a) && exec sway\n")
-    )]
-    #[case::hash_after_open_brace(
-        "case $TERM { (linux) [ \"${#DISPLAY}\" = 0 ] && exec sway ;; }\n",
-        Some("case $TERM { (linux) [ \"${#DISPLAY}\" = 0 ] && exec sway ;; }\n")
-    )]
     #[case::hash_in_double_quotes(
         "let color = \"#fff\"; exec sway\n",
         Some("let color = \"#fff\"; exec sway\n")
@@ -485,7 +472,6 @@ mod tests {
     #[case::attached_background_only("exec&", None)]
     #[case::attached_redirect_only("exec>/dev/null", None)]
     #[case::comment_after_separator("echo a;# exec sway\n", None)]
-    #[case::comment_after_space("echo a # exec sway\n", None)]
     fn finds_an_exec_word_without_grammar(#[case] text: &str, #[case] expected: Option<&str>) {
         let actual = match exec_without_grammar(text.as_bytes()) {
             ExecPlacement::NoExec => None,

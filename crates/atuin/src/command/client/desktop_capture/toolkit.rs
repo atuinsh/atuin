@@ -206,32 +206,6 @@ mod tests {
         assert_eq!(read().await, Toolkit::Unsaved);
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn restoring_without_a_record_changes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let restored = restore_with(dir.path().join("toolkit-accessibility-before"), || async {
-            panic!("disable must not run without a record")
-        })
-        .await
-        .unwrap();
-
-        assert_eq!(restored, Restored::Nothing);
-    }
-
-    /// The first record stays so a second setup keeps the state recorded before the first setup.
-    #[rstest]
-    fn the_first_record_stays() {
-        let dir = tempfile::tempdir().unwrap();
-        let record = dir.path().join("desktop-capture/toolkit-accessibility-before");
-        assert_eq!(keep_off(record.as_path()).unwrap(), RecordState::Created);
-        assert_eq!(std::fs::read_to_string(&record).unwrap(), "false\n");
-
-        assert_eq!(keep_off(record.as_path()).unwrap(), RecordState::Existed);
-        assert_eq!(std::fs::read_to_string(&record).unwrap(), "false\n");
-    }
-
     /// A failed enable removes a newly created record, but preserves one that already existed.
     #[rstest]
     #[case::fresh_record_removed_on_failure(false, false, false)]

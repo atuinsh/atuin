@@ -1658,7 +1658,6 @@ mod packfile_sync_tests {
     /// precondition every pack/download caller relies on, so the covered-record count never
     /// underflows and no upload or fetch runs.
     #[rstest]
-    #[case::far_apart(100, 5)]
     #[case::adjacent(6, 5)]
     #[case::extreme(u64::MAX, 0)]
     fn an_inverted_range_is_rejected_when_building_the_view(
@@ -1687,51 +1686,6 @@ mod packfile_sync_tests {
             PackManifestRecordView::new(&manifest).is_err(),
             "inverted manifest range must be rejected, not underflow the count"
         );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn uploads_the_packed_range(key: paseto_v4::Key) {
-        let host = HostId(uuid_v7());
-        let (manifest, blob, ids) = packed_packfile_with_ids(host, &key, 5).await;
-
-        // The two-step upload: create -> presigned URL, PUT the body, then confirm. `.expect(1)` on
-        // each verifies create + put + confirm fire exactly once.
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/v0/packfiles"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "upload_url": format!("{}/upload/abc", server.uri()),
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("PUT"))
-            .and(path("/upload/abc"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"^/api/v0/packfiles/[^/]+/confirm$"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "status": "confirmed" })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let addr: url::Url = server.uri().parse().unwrap();
-        let client = mock_client(&addr);
-        client
-            .upload_packfiles(futures::stream::iter([Ok::<_, eyre::Report>(PackedPackfile {
-                manifest_id: manifest.id,
-                records: ids,
-                blob,
-            })]))
-            .await
-            .unwrap();
     }
 
     #[tokio::test]

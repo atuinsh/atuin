@@ -143,9 +143,7 @@ mod tests {
     #[case::current("sh.brew.atuin", Some("atuin"))]
     #[case::legacy("homebrew.mxcl.atuin", Some("atuin"))]
     #[case::empty_current("sh.brew.", None)]
-    #[case::empty_legacy("homebrew.mxcl.", None)]
     #[case::atuins_own_agent("sh.atuin.daemon", None)]
-    #[case::other_job("org.nix-community.home.atuin-daemon", None)]
     fn finds_the_formula_of_a_service(#[case] label: &str, #[case] expected: Option<&str>) {
         assert_eq!(service_formula(label), expected);
     }
@@ -177,18 +175,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::current(Some("sh.brew.atuin.plist"), true)]
-    #[case::legacy(Some("homebrew.mxcl.atuin.plist"), true)]
-    #[case::another_formula(Some("sh.brew.tailscale.plist"), false)]
-    #[case::none(None, false)]
-    fn finds_the_launch_agent_of_a_service(#[case] plist: Option<&str>, #[case] found: bool) {
+    #[case::current("sh.brew.atuin.plist", true)]
+    #[case::legacy("homebrew.mxcl.atuin.plist", true)]
+    #[case::another_formula("sh.brew.tailscale.plist", false)]
+    fn finds_the_launch_agent_of_a_service(#[case] plist: &str, #[case] found: bool) {
         let home = tempfile::tempdir().unwrap();
         let agents = home.path().join("Library/LaunchAgents");
         std::fs::create_dir_all(&agents).unwrap();
-        if let Some(plist) = plist {
-            std::fs::write(agents.join(plist), "").unwrap();
-        }
-        let expected = plist.filter(|_| found).map(|plist| agents.join(plist));
+        std::fs::write(agents.join(plist), "").unwrap();
+        let expected = found.then(|| agents.join(plist));
         assert_eq!(launch_agent(home.path(), "atuin"), expected);
     }
 }

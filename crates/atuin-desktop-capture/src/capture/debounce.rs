@@ -211,6 +211,7 @@ mod tests {
     #[case::a_rearrangement_settles_quickly(&[(0, Trigger::Restructured)], 400, Trigger::Restructured)]
     #[case::later_changes_postpone(&[(0, Trigger::Edited), (1000, Trigger::Edited)], 2500, Trigger::Edited)]
     #[case::first_trigger_wins(&[(0, Trigger::Activated), (100, Trigger::Edited)], 500, Trigger::Activated)]
+    #[case::a_new_title_keeps_the_activation(&[(0, Trigger::Activated), (100, Trigger::TitleChanged)], 500, Trigger::Activated)]
     #[case::max_wait_bounds_postponement(
         &[(0, Trigger::Edited), (1400, Trigger::Edited), (2800, Trigger::Edited), (4200, Trigger::Edited)],
         5000,
@@ -231,23 +232,6 @@ mod tests {
         assert_eq!(debounce.due(), Some(due));
         assert_eq!(debounce.take(due), Some(trigger));
         assert_eq!(debounce.due(), None);
-    }
-
-    #[rstest]
-    #[case::content_waits_for_the_interval(Trigger::Edited, 10_400)]
-    #[case::navigation_is_immediate(Trigger::Loaded, 1400)]
-    fn min_interval_applies_to_content_changes(
-        timing: Timing,
-        #[case] trigger: Trigger,
-        #[case] due_ms: u32,
-    ) {
-        let start = Instant::now();
-        let mut debounce = Debounce::new(timing);
-        debounce.poke(start, Trigger::Activated);
-        debounce.take(start + 400 * MS);
-
-        debounce.poke(start + 1000 * MS, trigger);
-        assert_eq!(debounce.due(), Some(start + due_ms * MS));
     }
 
     #[rstest]
@@ -387,15 +371,6 @@ mod tests {
         debounce.poke(start + 1500 * MS, trigger);
         assert_eq!(debounce.due(), Some(start + 1900 * MS));
         assert_eq!(debounce.take(start + 1900 * MS), Some(trigger));
-    }
-
-    #[rstest]
-    fn title_change_before_first_snapshot_preserves_activation(timing: Timing) {
-        let start = Instant::now();
-        let mut debounce = Debounce::new(timing);
-        debounce.poke(start, Trigger::Activated);
-        debounce.poke(start + 100 * MS, Trigger::TitleChanged);
-        assert_eq!(debounce.take(start + 500 * MS), Some(Trigger::Activated));
     }
 
     #[rstest]

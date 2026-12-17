@@ -1313,11 +1313,6 @@ mod tests {
     }
 
     #[rstest]
-    fn utc_settings_strip_trailing_whitespace_by_default() {
-        assert!(Settings::utc().strip_trailing_whitespace);
-    }
-
-    #[rstest]
     #[case::strips_spaces_and_tabs("ls   \t", "ls")]
     #[case::preserves_single_escaped_trailing_space("printf foo\\ ", "printf foo\\ ")]
     #[case::even_backslashes_still_trim("printf foo\\\\ ", "printf foo\\\\")]

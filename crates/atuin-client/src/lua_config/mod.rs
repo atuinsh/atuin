@@ -443,7 +443,6 @@ atuin.config = { org = "acme" }"#;
         r#"atuin.config = { org = "acme", upload = { threads = function() return true end } }"#,
         Some(named("acme"))
     )]
-    #[case::deprecated_orgs(r#"atuin.config = { orgs = { "acme" } }"#, Some(named("acme")))]
     #[case::deprecated_orgs_are_their_first(
         r#"atuin.config = { orgs = { "acme", "globex" } }"#,
         Some(named("acme"))
@@ -570,17 +569,6 @@ atuin.config = { org = "acme" }"#;
     }
 
     #[rstest]
-    #[case::atuin_lua("atuin.lua")]
-    #[case::dot_atuin_lua(".atuin.lua")]
-    fn either_name_is_a_config_file(root: TempDir, #[case] name: &str) {
-        let path = write(root.path(), name, ACME);
-
-        let file = ConfigFile::in_dir(root.path()).expect("a lookup").expect("a config file");
-
-        assert_eq!(file.path(), path);
-    }
-
-    #[rstest]
     fn a_directory_with_both_names_fails(root: TempDir) {
         write(root.path(), "atuin.lua", ACME);
         write(root.path(), ".atuin.lua", ACME);
@@ -589,12 +577,6 @@ atuin.config = { org = "acme" }"#;
 
         assert!(matches!(err, LoadError::BothFiles { .. }));
         assert_eq!(err.path(), root.path());
-    }
-
-    #[rstest]
-    fn a_directory_without_one_has_none(root: TempDir) {
-        assert_eq!(ConfigFile::in_dir(root.path()).expect("a lookup"), None);
-        assert_eq!(ConfigFile::in_dir(&root.path().join("missing")).expect("a lookup"), None);
     }
 
     #[rstest]

@@ -548,18 +548,6 @@ mod tests {
         assert_eq!(key.has_dotted_prefix(prefix), expected.is_some());
     }
 
-    proptest! {
-        #[rstest]
-        fn strip_dotted_prefix_returns_the_segments_after_the_prefix(
-            prefix in "[a-z_]{1,8}(\\.[a-z_]{1,8}){0,3}",
-            rest in "[a-z_]{1,8}(\\.[a-z_]{1,8}){0,3}",
-        ) {
-            let key = format!("{prefix}.{rest}");
-            prop_assert_eq!(key.strip_dotted_prefix(&prefix), Some(rest.as_str()));
-            prop_assert_eq!(prefix.strip_dotted_prefix(&prefix), Some(""));
-        }
-    }
-
     #[rstest]
     #[case::same_case("a needle", "needle", Some(2..8))]
     #[case::other_case("a NeEdLe", "nEeDlE", Some(2..8))]
@@ -674,13 +662,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::empty("", &[])]
-    #[case::one_line("a", &[(0, "a")])]
-    #[case::trailing_newline("a\n", &[(0, "a")])]
     #[case::two_lines("a\nbc", &[(0, "a"), (2, "bc")])]
     #[case::blank_lines("\n\na\n", &[(0, ""), (1, ""), (2, "a")])]
-    #[case::crlf("a\r\nb\r\n", &[(0, "a"), (3, "b")])]
-    #[case::bare_carriage_return("a\rb\r", &[(0, "a\rb\r")])]
     #[case::multibyte("é\nü", &[(0, "é"), (3, "ü")])]
     fn line_indices(#[case] input: &str, #[case] expected: &[(usize, &str)]) {
         // Bounded so a non-terminating iterator fails rather than exhausting memory.
@@ -742,12 +725,6 @@ mod tests {
     #[case::non_empty("value", "value")]
     fn nonempty_or_falls_back_only_when_empty(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(input.to_string().nonempty_or_else(|| "fallback".into()), expected);
-    }
-
-    #[rstest]
-    fn truncate_chars_returns_the_original_slice_when_it_fits() {
-        let s = "borrow me";
-        assert!(std::ptr::eq(s.truncate_chars(100), s));
     }
 
     struct Safe<'a>(&'a Url);

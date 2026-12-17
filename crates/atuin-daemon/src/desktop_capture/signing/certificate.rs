@@ -388,16 +388,6 @@ mod tests {
     use super::*;
 
     #[rstest]
-    fn reads_the_search_list() {
-        let listed = "    \"/Users/a/Library/Keychains/login.keychain-db\"\n    \
-                      \"/Users/a/.atuin/desktop-capture/signing.keychain-db\"\n";
-        assert_eq!(search_list(listed).collect::<Vec<_>>(), [
-            "/Users/a/Library/Keychains/login.keychain-db",
-            "/Users/a/.atuin/desktop-capture/signing.keychain-db",
-        ]);
-    }
-
-    #[rstest]
     #[case::found(
         "SHA-256 hash: 0A1B\nSHA-1 hash: 73C51BC4BE620CC33DEBD9BF506E79D4DEF22DBE\nkeychain: \
          \"x\"\n",

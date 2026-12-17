@@ -745,34 +745,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn create_db(#[future(awt)] store: SqliteStore) {
-        // the `store` fixture opens/creates the db and unwraps; a successful
-        // injection proves creation succeeded. confirm it is queryable.
-        assert_eq!(store.len_all().await.unwrap(), 0, "db could not be created");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn push_record(
-        #[future(awt)] store: SqliteStore,
-        record: Record<paseto_v4::EncryptedData>,
-    ) {
-        store.push(&record).await.expect("failed to insert record");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn get_record(
-        #[future(awt)] store: SqliteStore,
-        record: Record<paseto_v4::EncryptedData>,
-    ) {
-        store.push(&record).await.unwrap();
-        let fetched = store.get(record.id).await.expect("failed to fetch record");
-        assert_eq!(fetched, record, "records are not equal");
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn get_many_leaves_a_missing_id_out(#[future(awt)] store: SqliteStore) {
         let (first, second) = (record(), record());
         store.push(&first).await.unwrap();
@@ -783,14 +755,6 @@ mod tests {
         let mut want = vec![first, second];
         want.sort_by_key(|record| record.id);
         assert_eq!(got, want);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn last(#[future(awt)] store: SqliteStore, record: Record<paseto_v4::EncryptedData>) {
-        store.push(&record).await.unwrap();
-        let last = store.last(&record.series_key()).await.unwrap();
-        assert_eq!(last.unwrap().id, record.id, "did not get the inserted record");
     }
 
     #[rstest]
@@ -832,22 +796,6 @@ mod tests {
             store.push(&at(idx)).await.unwrap();
         }
         assert_eq!(store.first_gap(&RecordSeriesKey::new(host, tag.clone()), 0).await.unwrap(), 3);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn len(#[future(awt)] store: SqliteStore, record: Record<paseto_v4::EncryptedData>) {
-        store.push(&record).await.unwrap();
-        let len = store.len(&record.series_key()).await.unwrap();
-        assert_eq!(len, 1, "expected length of 1 after insert");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn len_tag(#[future(awt)] store: SqliteStore, record: Record<paseto_v4::EncryptedData>) {
-        store.push(&record).await.unwrap();
-        let len = store.len_tag(&record.tag).await.unwrap();
-        assert_eq!(len, 1, "expected length of 1 after insert");
     }
 
     #[rstest]

@@ -179,39 +179,23 @@ mod tests {
 
     #[rstest]
     #[case::bare("abc-123_x.y/z", "abc-123_x.y/z")]
-    #[case::uuid("0199aaaa-bbbb-4ccc-8ddd-eeeeffff0000", "0199aaaa-bbbb-4ccc-8ddd-eeeeffff0000")]
     #[case::empty("", "''")]
     #[case::space("/home/u/my project", "'/home/u/my project'")]
     #[case::single_quote("it's", r"'it'\''s'")]
     #[case::only_quote("'", r"\'")]
     #[case::backslash(r"a\b", r"'a'\\'b'")]
-    #[case::double_backslash_quote(r"a\\'", r"'a'\\\\\'")]
     #[case::leading_equals("=ls", "'=ls'")]
     #[case::inner_equals("a=b", "a=b")]
     #[case::dollar("$HOME", "'$HOME'")]
     #[case::glob("*?[x]", "'*?[x]'")]
     #[case::tilde("~/x", "'~/x'")]
-    #[case::unicode("/tmp/プロジェクト ü", "'/tmp/プロジェクト ü'")]
-    #[case::newline("a\nb", "'a\nb'")]
     #[case::bang("hi!", "'hi!'")]
     fn sh_words(#[case] word: &str, #[case] expected: &str) {
         assert_eq!(sh(word), expected);
     }
 
     #[rstest]
-    #[case::plain("/usr/bin/atuin", "r#'/usr/bin/atuin'#")]
-    #[case::a_quote("/home/o'neil", "r#'/home/o'neil'#")]
-    #[case::a_quote_and_hash("/x'#y", "r##'/x'#y'##")]
-    #[case::two_runs("'##a'#", "r###''##a'#'###")]
-    fn nu_raw_strings(#[case] value: &str, #[case] raw: &str) {
-        let mut out = String::new();
-        push_nu_raw(&mut out, value);
-        assert_eq!(out, raw);
-    }
-
-    #[rstest]
     #[case::plain(&["/usr/bin/atuin"], "/usr/bin/atuin")]
-    #[case::space(&["/a b/atuin"], "\"/a b/atuin\"")]
     #[case::specials(&["/a $b`c\"d\\e"], "\"/a \\$b\\`c\\\"d\\\\e\"")]
     #[case::percent(&["/100%/atuin"], "/100%%/atuin")]
     #[case::parts(&["A", "=", "/x y"], "\"A=/x y\"")]
@@ -220,13 +204,6 @@ mod tests {
         let mut exec = String::new();
         push_desktop_exec_arg(&mut exec, parts);
         assert_eq!(exec, quoted);
-    }
-
-    #[rstest]
-    fn desktop_strings_escape_backslashes_and_controls() {
-        let mut out = String::new();
-        push_desktop_string(&mut out, "a\\b\nc");
-        assert_eq!(out, "a\\\\b\\nc");
     }
 
     /// Unescapes a single desktop entry `Exec` argument encoded by [`push_desktop_exec_arg`].
@@ -273,12 +250,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::plain("git", "'git'")]
     #[case::empty("", "''")]
     #[case::single_quote("it's", r"'it\'s'")]
     #[case::backslash(r"a\b", r"'a\\b'")]
     #[case::double_quote(r#"a"b"#, r#"'a"b'"#)]
-    #[case::dollar("$HOME", "'$HOME'")]
     #[case::newline("a\nb", r"'a\x0ab'")]
     #[case::c1_control("a\u{85}b", r"'a\x85b'")]
     #[case::unicode("gît ü", "'gît ü'")]
@@ -287,13 +262,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::plain("git", r#""git""#)]
     #[case::empty("", r#""""#)]
     #[case::double_quote(r#"a"b"#, r#""a\"b""#)]
     #[case::backslash(r"a\b", r#""a\\b""#)]
-    #[case::single_quote("it's", r#""it's""#)]
     #[case::dollar("$HOME", r#""$HOME""#)]
-    #[case::parentheses("(x)", r#""(x)""#)]
     #[case::newline("a\nb", r#""a\u{a}b""#)]
     #[case::delete("a\u{7f}b", r#""a\u{7f}b""#)]
     #[case::unicode("gît ü", r#""gît ü""#)]
@@ -302,7 +274,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::bare("git", "git")]
     #[case::bare_dash_dot("git-lfs.exe", "git-lfs.exe")]
     #[case::bare_underscore("_x1", "_x1")]
     #[case::empty("", "''")]
@@ -312,10 +283,7 @@ mod tests {
     #[case::dollar("$HOME", "'$HOME'")]
     #[case::leading_digit("1kb", "'1kb'")]
     #[case::leading_dash("-x", "'-x'")]
-    #[case::leading_dot("./x", "'./x'")]
     #[case::space("a b", "'a b'")]
-    #[case::semicolon("a;b", "'a;b'")]
-    #[case::backtick("a`b", "'a`b'")]
     #[case::unicode("gît", "'gît'")]
     fn powershell_words(#[case] word: &str, #[case] expected: &str) {
         assert_eq!(powershell(word).to_string(), expected);

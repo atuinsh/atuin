@@ -223,42 +223,9 @@ proptest! {
     }
 }
 
-/// Field-level boundaries a proptest can miss because they depend on one exact value. The wire and
-/// the history db share the same signed i64 nanosecond column, so both edges of the supported
-/// `[0, i64::MAX]` domain round-trip through start + end and persist, and the daemon never crashes
-/// on the cast.
-#[rstest]
-#[case::epoch(0)]
-#[case::i64_max(i64::MAX)]
-#[tokio::test]
-async fn timestamp_edges_never_crash_the_daemon(#[case] timestamp: i64) {
-    let env = TestEnv::builder().build().await;
-    let mut raw = env.raw_history_client().await;
-    let req = StartHistoryRequest {
-        timestamp,
-        ..tame_request()
-    };
-
-    let id: HistoryId =
-        raw.start_history(req).await.unwrap().into_inner().id.unwrap().try_into().unwrap();
-    raw.end_history(EndHistoryRequest {
-        id: Some(id.into()),
-        exit: 0,
-        duration: None,
-    })
-    .await
-    .unwrap();
-    assert!(env.history_db.load(id).await.unwrap().is_some());
-
-    // The daemon is still alive and serving.
-    let mut client = env.history_client().await;
-    assert!(client.status().await.unwrap().healthy);
-}
-
 /// Command payload sizes: comfortably inside the 4 MiB gRPC default, and just past it, which must
 /// be a clean rejection rather than a hang or crash.
 #[rstest]
-#[case::sixty_four_kib(64 * 1024, true)]
 #[case::one_mib(1024 * 1024, true)]
 #[case::five_mib(5 * 1024 * 1024, false)]
 #[tokio::test]

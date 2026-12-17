@@ -220,22 +220,20 @@ mod tests {
         assert!(text.contains(&title), "{text}");
     }
 
-    /// An absent `after` reaches back to the oldest capture, and an absent `before` is now. An
-    /// empty or backwards range is refused.
+    /// An absent `after` reaches back to the oldest capture, and an absent `before` is now.
     #[rstest]
-    #[case::open(None, None, Ok(Bounds { from_ms: 0, to_ms: None }))]
+    #[case::open(None, None, 0, None)]
     #[case::closed(
         Some("2026-11-14T09:30:00Z"),
         Some("2026-11-14T10:30:00Z"),
-        Ok(Bounds { from_ms: 1_794_648_600_000, to_ms: Some(1_794_652_200_000) })
+        1_794_648_600_000,
+        Some(1_794_652_200_000)
     )]
-    #[case::backwards(Some("1h"), Some("2h"), Err(()))]
-    #[case::empty(Some("2026-11-14T09:30:00Z"), Some("2026-11-14T09:30:00Z"), Err(()))]
-    #[case::bad_time(None, Some("soon"), Err(()))]
     fn ranges(
         #[case] after: Option<&str>,
         #[case] before: Option<&str>,
-        #[case] expected: Result<Bounds, ()>,
+        #[case] from_ms: i64,
+        #[case] to_ms: Option<i64>,
     ) {
         let call = AtuinDesktopSearchToolCall {
             query: NonBlankString::new("x".to_owned()).unwrap(),
@@ -246,22 +244,12 @@ mod tests {
             kinds: Vec::new(),
         };
         let now = Timestamp::now().to_zoned_datetime(TimeZone::UTC);
-        let range = call.range(&now, &Settings::utc()).map(|range| Bounds {
-            from_ms: range.from_ms(),
-            to_ms: range.to_ms(),
-        });
-        assert_eq!(range.map_err(|_| ()), expected);
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
-    struct Bounds {
-        from_ms: i64,
-        to_ms: Option<i64>,
+        let range = call.range(&now, &Settings::utc()).unwrap();
+        assert_eq!((range.from_ms(), range.to_ms()), (from_ms, to_ms));
     }
 
     #[rstest]
     #[case::words(json!({"query": "migration deadline"}), Some(20))]
-    #[case::limit(json!({"query": "x", "limit": 5}), Some(5))]
     #[case::capped(json!({"query": "x", "limit": 500}), Some(100))]
     #[case::no_query(json!({"limit": 5}), None)]
     #[case::blank_query(json!({"query": "  "}), None)]

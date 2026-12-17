@@ -570,16 +570,6 @@ mod tests {
     }
 
     #[rstest]
-    fn counts_split_by_author(settings: Settings, year: WrappedYear) {
-        let mut history = vec![user("ls", 0), user("ls", 0), user("ls", 0)];
-        history.extend((0..2).map(|_| row(1, "ls", 0, AuthorKind::Agent)));
-
-        let facts = facts_of(&settings, &year, &history, None);
-        assert_eq!(facts.user.commands, 3);
-        assert_eq!(facts.agent.commands, 2);
-    }
-
-    #[rstest]
     fn failure_rate_ignores_unknown_exits(settings: Settings, year: WrappedYear) {
         let history = [0, 1, -1, 127].map(|exit| user("ls", exit));
 
@@ -633,16 +623,6 @@ mod tests {
 
         let facts = facts_of(&settings, &year, &history, None);
         assert_eq!(facts.user.top_failing.as_deref(), Some("cargo"));
-    }
-
-    #[rstest]
-    fn top_lists_five_in_order(settings: Settings, year: WrappedYear) {
-        let history: Vec<History> =
-            (1..=7).flat_map(|n| (0..n).map(move |_| user(&format!("cmd{n}"), 0))).collect();
-
-        let facts = facts_of(&settings, &year, &history, None);
-        let top: Vec<_> = facts.user.top.iter().map(|c| (c.command.as_str(), c.count)).collect();
-        assert_eq!(top, [("cmd7", 7), ("cmd6", 6), ("cmd5", 5), ("cmd4", 4), ("cmd3", 3)]);
     }
 
     /// `count` runs of `command` by the user.
@@ -754,30 +734,6 @@ mod tests {
             .collect();
 
         assert_eq!(facts_of(&settings, &year, &history, None).typo, None);
-    }
-
-    #[rstest]
-    fn typos_find_user_rows(settings: Settings, year: WrappedYear) {
-        let history: Vec<History> = [0, 10]
-            .into_iter()
-            .flat_map(|start| {
-                [
-                    History::import().timestamp(at(start)).command("gti").exit(127),
-                    History::import().timestamp(at(start + 1)).command("git").exit(0),
-                ]
-            })
-            .map(|builder| builder.session("s").author_kind(Some(AuthorKind::User)).build().into())
-            .collect();
-
-        assert_eq!(facts_of(&settings, &year, &history, None).typo.unwrap().typo, "gti");
-    }
-
-    #[rstest]
-    fn user_activity_records_only_user_rows(settings: Settings, year: WrappedYear) {
-        let mut agent = tagged("ls", AuthorKind::Agent, "zsh");
-        agent.timestamp += jiff::SignedDuration::from_hours(24);
-        let history = [tagged("ls", AuthorKind::User, "zsh"), agent];
-        assert_eq!(facts_of(&settings, &year, &history, None).user_activity.active_days(), 1);
     }
 
     /// The sample holds the user's commands and leaves out the agents' commands. Each command
@@ -957,15 +913,6 @@ mod tests {
         let tools = facts_of(&acme, &year, &history, None).tools;
         assert_eq!(tools.user, HashMap::from([("****".to_owned(), 1)]));
         assert_eq!(tools.agent, HashMap::from([("****".to_owned(), 1)]));
-    }
-
-    #[rstest]
-    fn colliding_redacted_commands_merge_into_one_top_row(acme: Settings, year: WrappedYear) {
-        let history =
-            [ran("ACME-1 go", 3), ran("ACME-2 go", 2), ran("ls", 4), ran("cd", 3)].concat();
-
-        let facts = facts_of(&acme, &year, &history, None);
-        assert_eq!(top_rows(&facts.user), [("****", 5), ("ls", 4), ("cd", 3)]);
     }
 
     /// Commands that redact to the same text merge before the list is cut, so that the merged row

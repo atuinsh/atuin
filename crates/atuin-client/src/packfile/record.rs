@@ -399,35 +399,10 @@ impl<'a> PackManifestRecordView<'a> {
 
 #[cfg(test)]
 mod tests {
-    use atuin_common::utils::uuid_v7;
-    use atuin_domain::record::Host;
-    use easy_cast::Conv;
-    use rstest::{fixture, rstest};
+    use rstest::rstest;
     use uuid::Uuid;
 
     use super::*;
-
-    #[fixture]
-    fn key() -> paseto_v4::Key {
-        paseto_v4::Key::from([7u8; 32])
-    }
-
-    /// A run of `n` identical decrypted records (defaults to 3; override per-test with `#[with(N)]`).
-    #[fixture]
-    fn records(#[default(3)] n: usize) -> Vec<Record<DecryptedData>> {
-        let host = Host::new(HostId(uuid_v7()));
-        (0..n)
-            .map(|i| {
-                Record::builder()
-                    .host(host.clone())
-                    .version("v1".into())
-                    .tag("history".into())
-                    .idx(u64::conv(i))
-                    .data(DecryptedData(b"ls -la /very/repetitive/path".to_vec()))
-                    .build()
-            })
-            .collect()
-    }
 
     /// Do *not* modify this test if it fails! It means the serialization of [`PackIA`] changed
     /// which **must not happen**.

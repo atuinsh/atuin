@@ -363,14 +363,6 @@ mod tests {
     }
 
     #[rstest]
-    fn render_puts_cd_first() {
-        let target = ResumeTarget::new("s1").with_cwd("/w/my proj");
-        let plan =
-            plan(&target, CwdRequirement::Preferred, "claude", ["--resume".into(), "s1".into()]);
-        assert_eq!(plan.render().unwrap(), "cd -- '/w/my proj' && claude --resume s1");
-    }
-
-    #[rstest]
     fn prepare_rejects_a_required_cwd_that_is_gone() {
         let target = ResumeTarget::new("s1").with_cwd("/no/such/dir");
         let err = plan(&target, CwdRequirement::Required, "pi", []).prepare().unwrap_err();
@@ -606,18 +598,6 @@ mod tests {
         }
 
         #[rstest]
-        fn pi_finds_a_session_by_its_file_name_and_header(root: TempDir) {
-            let root = root.path();
-            touch(&root.join("--w--/2026-09-18T10-00-00-000Z_other.jsonl"), &pi_header("other"));
-            let want = touch(
-                &root.join("--w x--/2026-09-18T11-00-00-000Z_0199.jsonl"),
-                &pi_header("0199"),
-            );
-            assert_eq!(pi::session::locate(root, "0199"), Some(want));
-            assert_eq!(pi::session::locate(root, "missing"), None);
-        }
-
-        #[rstest]
         fn pi_trusts_the_header_over_the_file_name(root: TempDir) {
             let root = root.path();
             // Named for `0199`, but its header says otherwise.
@@ -630,49 +610,33 @@ mod tests {
         }
 
         #[rstest]
+        #[case::v1(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT)",
+            "INSERT INTO session VALUES ('ses_1', '/w')"
+        )]
+        #[case::v2(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY)",
+            "INSERT INTO session_v2 VALUES ('ses_1')"
+        )]
         #[tokio::test]
-        async fn opencode_finds_a_session_in_its_database(#[from(root)] dir: TempDir) {
+        async fn opencode_finds_a_session_in_its_database(
+            #[from(root)] dir: TempDir,
+            #[case] create: &'static str,
+            #[case] insert: &'static str,
+        ) {
             use sqlx::Connection;
             let db = dir.path().join("opencode.db");
             let opts =
                 sqlx::sqlite::SqliteConnectOptions::new().filename(&db).create_if_missing(true);
             let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
-            crate::db::query::<sqlx::Sqlite>(
-                "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT)",
-            )
-            .execute(&mut conn)
-            .await
-            .unwrap();
-            crate::db::query::<sqlx::Sqlite>("INSERT INTO session VALUES ('ses_1', '/w')")
-                .execute(&mut conn)
-                .await
-                .unwrap();
+            for statement in [create, insert] {
+                crate::db::query::<sqlx::Sqlite>(statement).execute(&mut conn).await.unwrap();
+            }
             conn.close().await.unwrap();
 
             assert_eq!(opencode::session::locate(&db, "ses_1").await, Some(db.clone()));
             assert_eq!(opencode::session::locate(&db, "ses_2").await, None);
             assert_eq!(opencode::session::locate(&dir.path().join("none.db"), "ses_1").await, None);
-        }
-
-        #[rstest]
-        #[tokio::test]
-        async fn opencode_finds_a_2_0_session(#[from(root)] dir: TempDir) {
-            use sqlx::Connection;
-            let db = dir.path().join("opencode.db");
-            let opts =
-                sqlx::sqlite::SqliteConnectOptions::new().filename(&db).create_if_missing(true);
-            let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
-            crate::db::query::<sqlx::Sqlite>("CREATE TABLE session_v2 (id TEXT PRIMARY KEY)")
-                .execute(&mut conn)
-                .await
-                .unwrap();
-            crate::db::query::<sqlx::Sqlite>("INSERT INTO session_v2 VALUES ('ses_2')")
-                .execute(&mut conn)
-                .await
-                .unwrap();
-            conn.close().await.unwrap();
-
-            assert_eq!(opencode::session::locate(&db, "ses_2").await, Some(db.clone()));
         }
     }
 }

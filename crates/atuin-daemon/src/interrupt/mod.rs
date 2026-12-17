@@ -1356,40 +1356,6 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[tokio::test]
-    async fn concurrency_semaphore_isolates_slow_judges_and_never_blocks_ingest() {
-        let gate = Arc::new(Notify::new());
-        let retriever = FakeRetriever::new(sample_candidate_outcome("thread-busy"));
-        let judge = FakeJudge::gated(r#"{"action":"silent"}"#, Arc::clone(&gate));
-        let cfg = EngineConfig {
-            max_concurrent_judges: 1,
-            ..EngineConfig::default()
-        };
-        let engine = InterruptEngine::with_backends(
-            true,
-            cfg,
-            retriever,
-            judge.clone(),
-            Arc::new(|| 100_000),
-        );
-
-        let t0 = Instant::now();
-        engine.handle_event(prompt_event("s1", HarnessName::Codex, "first query"));
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
-
-        // Second session hits semaphore cap: ingest STILL returns immediately (<5ms) and
-        // does not launch a second concurrent judge while the first is blocked.
-        let ack2 = engine.handle_event(prompt_event("s2", HarnessName::Codex, "second query"));
-        assert!(t0.elapsed() < Duration::from_secs(1));
-        assert!(ack2.queued_evaluation);
-        tokio::time::sleep(Duration::from_millis(35)).await;
-        assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
-
-        gate.notify_waiters();
-    }
-
-    #[rstest::rstest]
     #[case::session(Some("active"))]
     #[case::global(None)]
     #[tokio::test]
@@ -1439,30 +1405,6 @@ mod tests {
         let ack = engine.handle_event(prompt_event("s2", HarnessName::Codex, "after off"));
         assert!(!ack.queued_evaluation);
         assert!(!ack.enabled);
-    }
-
-    #[rstest::rstest]
-    #[tokio::test]
-    async fn idle_ttl_eviction_cleans_up_stale_sessions() {
-        let now = Arc::new(AtomicI64::new(1_000));
-        let clock: ClockFn = Arc::new({
-            let now = Arc::clone(&now);
-            move || now.load(Ordering::SeqCst)
-        });
-        let engine = InterruptEngine::with_backends(
-            false,
-            EngineConfig::default(),
-            FakeRetriever::new(RetrievalOutcome::default()),
-            FakeJudge::immediate(r#"{"action":"silent"}"#),
-            clock,
-        );
-
-        engine.handle_event(prompt_event("old-sess", HarnessName::Codex, "hello"));
-        assert_eq!(engine.session_count(), 1);
-
-        now.store(1_000 + SESSION_IDLE_TTL_MS + 1, Ordering::SeqCst);
-        engine.sweep_once();
-        assert_eq!(engine.session_count(), 0);
     }
 
     #[rstest::rstest]

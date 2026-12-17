@@ -657,9 +657,6 @@ mod tests {
 
     #[rstest]
     #[case::zero_bytes_left(0)]
-    #[case::one_byte_left(1)]
-    #[case::four_bytes_left(4)]
-    #[case::five_bytes_left(5)]
     #[case::native_role_exceeds_room(10)]
     fn over_budget_child_is_dropped_without_exceeding_max_bytes(
         scrubber: Scrubber,

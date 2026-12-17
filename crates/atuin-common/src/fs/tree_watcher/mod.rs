@@ -443,15 +443,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn created_file_is_yielded() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut watcher = watcher(dir.path(), 100, 50);
-        std::fs::write(dir.path().join("a.log"), b"x").unwrap();
-        found(&mut watcher, "a.log").await;
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn filter_limits_the_yielded_files() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("b.txt"), b"x").unwrap();

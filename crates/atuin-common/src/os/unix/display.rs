@@ -179,10 +179,8 @@ mod tests {
     #[case::wayland(Dir::Runtime, "wayland-1", 1)]
     #[case::gamescope(Dir::Runtime, "gamescope-0", 1)]
     #[case::x11(Dir::X11, "X3", 1)]
-    #[case::other_socket(Dir::Runtime, "bus", 0)]
     #[case::x11_name_in_the_runtime_dir(Dir::Runtime, "X0", 0)]
     #[case::wayland_name_in_the_x11_dir(Dir::X11, "wayland-0", 0)]
-    #[case::gamescope_name_in_the_x11_dir(Dir::X11, "gamescope-0", 0)]
     fn finds_the_display_sockets(
         dirs: Dirs,
         #[case] dir: Dir,

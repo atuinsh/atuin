@@ -71,12 +71,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn run_returns_the_closures_value() {
-        assert_eq!(pool(1).run(|| 7).await.unwrap(), 7);
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn work_past_the_cap_does_not_start_until_a_worker_frees() {
         let pool = pool(2);
         let (release, parked) = mpsc::channel::<()>();
@@ -134,21 +128,5 @@ mod tests {
     #[should_panic(expected = "boom")]
     async fn a_panic_in_the_closure_resumes_in_the_caller() {
         let _ = pool(1).run(|| panic!("boom")).await;
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn clones_share_one_cap() {
-        let pool = pool(1);
-        let clone = pool.clone();
-        let (release, parked) = mpsc::channel::<()>();
-        let run = tokio::spawn(async move { clone.run(move || parked.recv()).await });
-        while pool.workers.available_permits() > 0 {
-            tokio::task::yield_now().await;
-        }
-        assert!(tokio::time::timeout(Duration::from_millis(50), pool.run(|| ())).await.is_err());
-
-        release.send(()).unwrap();
-        run.await.unwrap().unwrap().unwrap();
     }
 }

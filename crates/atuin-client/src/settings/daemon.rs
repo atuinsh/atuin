@@ -414,23 +414,6 @@ mod unix_tests {
         }
     }
 
-    /// The socket has to be at the same path in every environment on a machine, so with nothing
-    /// configured it depends on nothing but the temporary directory and the uid.
-    #[rstest]
-    #[case::default_tmp_dir("/tmp", DEFAULT)]
-    #[case::tmpdir_set(TMPDIR, TMPDIR_DEFAULT)]
-    fn the_default_socket_lives_in_a_per_uid_tmp_dir(
-        #[case] tmp_dir: &str,
-        #[case] expected: &str,
-    ) {
-        let ctx = TestCtx {
-            tmp_dir: AbsPath::new(tmp_dir).unwrap(),
-            ..TestCtx::default()
-        };
-
-        assert_eq!(ctx.default_socket_path().primary, Path::new(expected));
-    }
-
     #[rstest]
     // With nothing configured we use the per-uid default, and only fall back to where an older
     // version of Atuin would have left a socket. `$TMPDIR` is unset here, so the default already

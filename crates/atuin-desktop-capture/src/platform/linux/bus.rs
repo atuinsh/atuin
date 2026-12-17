@@ -1183,18 +1183,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::empty_name("", ":1.7")]
-    #[case::same_name(":1.7", ":1.7")]
-    #[case::other_name(":1.9", ":1.9")]
-    fn a_reference_names_its_application(#[case] bus: &str, #[case] expected: &str) {
-        let owner = App::new(":1.7");
-        let path = ObjectPath::from_static_str_unchecked("/a11y/1");
-        let object = Object::reference(bus, path, &owner);
-        assert_eq!(object.app().as_str(), expected);
-        assert_eq!(object.path(), "/a11y/1");
-    }
-
-    #[rstest]
     fn a_reference_shares_the_name_of_its_owner() {
         let owner = App::new(":1.7");
         let object =

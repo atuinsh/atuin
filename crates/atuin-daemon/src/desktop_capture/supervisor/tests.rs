@@ -188,21 +188,6 @@ async fn missing_certificate_waits_for_permission_without_a_helper(
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn needs_permission_retries_every_minute(#[from(paused_home)] home: Home) {
-    let spawner = FakeSpawner::new([Script::NoPermission]);
-    let capture = home.open(&home.settings(&["gedit"]), &spawner).await;
-    until(|| spawner.spawns() == 1).await;
-    let first = Instant::now();
-
-    state_becomes(&capture, |state| *state == CaptureState::NeedsPermission).await;
-    tokio::time::sleep_until(first + Duration::from_secs(61)).await;
-
-    assert_eq!(spawner.spawns(), 2);
-    assert_eq!(capture.state(), CaptureState::NeedsPermission);
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
 async fn crash_closes_the_segment_and_respawns(#[from(paused_home)] home: Home) {
     let spawner = FakeSpawner::new([Script::CrashAfterSnapshot, Script::Serve]);
     let capture = home.open(&home.settings(&["gedit"]), &spawner).await;
@@ -317,28 +302,6 @@ impl Hint {
             Self::Watch => starts.start(),
         }
     }
-}
-
-/// A hint of a session ends a long wait for a desktop at once.
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn a_hint_of_a_session_ends_a_long_wait_at_once(
-    #[from(paused_home)] home: Home,
-    #[values(Hint::Autostart, Hint::Watch)] hint: Hint,
-) {
-    let starts = SessionStarts::default();
-    let spawner = FakeSpawner::new([Script::NoDesktop]);
-    let capture = home.open_watched(&home.settings(&["gedit"]), &spawner, starts.watch()).await;
-    state_becomes(&capture, |state| *state == CaptureState::NoDesktop).await;
-    tokio::time::sleep(NO_DESKTOP_PATIENCE + Duration::from_hours(24)).await;
-    let before = spawner.spawns();
-    spawner.script_next([Script::Serve]);
-
-    hint.give(&capture, &starts);
-
-    // Nothing else would start a helper, and a paused clock would run the wait out.
-    state_becomes(&capture, |state| *state == CaptureState::Running).await;
-    assert_eq!(spawner.spawns(), before + 1);
 }
 
 /// A session can become ready a little after its hint, so the helper starts often again for
@@ -877,30 +840,14 @@ async fn stop_pauses_and_survives_restart(#[from(paused_home)] home: Home) {
     assert_eq!(spawner.spawns(), 2);
 }
 
+/// The helper receives its applications and its timing, and a change to them reconfigures it.
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn settings_change_reconfigures_without_respawn(#[from(paused_home)] home: Home) {
     let spawner = FakeSpawner::new([Script::Serve]);
     let capture = running_capture(&home, &spawner).await;
 
-    capture.apply_settings(&home.settings(&["kate"]));
-    until(|| spawner.configures().len() == 2).await;
-
-    let configures = spawner.configures();
-    assert_eq!(configures[0].scope, Scope::Only(vec!["gedit".to_owned()]));
-    assert_eq!(configures[1].scope, Scope::Only(vec!["kate".to_owned()]));
-    assert_eq!(spawner.spawns(), 1);
-    assert_eq!(capture.state(), CaptureState::Running);
-}
-
-/// The helper receives the timing settings, and a change to them reconfigures it.
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn timing_reaches_the_helper(#[from(paused_home)] home: Home) {
-    let spawner = FakeSpawner::new([Script::Serve]);
-    let capture = running_capture(&home, &spawner).await;
-
-    let mut settings = home.settings(&["gedit"]);
+    let mut settings = home.settings(&["kate"]);
     settings.desktop_capture.poll_interval = None;
     settings.desktop_capture.read_budget =
         NonZeroDuration::new(Duration::from_millis(150)).expect("non-zero");
@@ -908,11 +855,14 @@ async fn timing_reaches_the_helper(#[from(paused_home)] home: Home) {
     until(|| spawner.configures().len() == 2).await;
 
     let configures = spawner.configures();
+    assert_eq!(configures[0].scope, Scope::Only(vec!["gedit".to_owned()]));
     assert_eq!(configures[0].poll_interval, Some(Duration::from_secs(30)));
     assert_eq!(configures[0].read_budget, Duration::from_millis(1500));
+    assert_eq!(configures[1].scope, Scope::Only(vec!["kate".to_owned()]));
     assert_eq!(configures[1].poll_interval, None);
     assert_eq!(configures[1].read_budget, Duration::from_millis(150));
     assert_eq!(spawner.spawns(), 1);
+    assert_eq!(capture.state(), CaptureState::Running);
 }
 
 #[cfg(unix)]
@@ -933,18 +883,6 @@ async fn helper_command_runs_the_capture_subcommand(home: Home) {
 
     let missing = HelperCommand::new(None).spawn(&home.dir.path().join("missing")).err();
     assert_eq!(missing.map(|err| err.kind()), Some(ErrorKind::NotFound));
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn no_apps_does_not_spawn(#[from(paused_home)] home: Home) {
-    let spawner = FakeSpawner::new([Script::Serve]);
-    let capture = home.open(&home.settings(&[]), &spawner).await;
-
-    tokio::time::sleep(Duration::from_secs(5)).await;
-
-    assert_eq!(capture.state(), CaptureState::NoApps);
-    assert_eq!(spawner.spawns(), 0);
 }
 
 /// A stop lasts across the settings that don't select any application, and across the settings

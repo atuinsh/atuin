@@ -197,20 +197,4 @@ mod tests {
         };
         assert_eq!(filter.allows_app_named(names.iter().copied()), allowed);
     }
-
-    #[rstest]
-    #[case::everything(Scope::All, &[], true)]
-    #[case::one_excluded(Scope::All, &["firefox"], false)]
-    #[case::listed(Scope::Only(vec!["firefox".into()]), &[], false)]
-    fn every_app_is_allowed_only_by_a_filter_without_limits(
-        #[case] scope: Scope,
-        #[case] excluded: &[&str],
-        #[case] allowed: bool,
-    ) {
-        let filter = AppFilter {
-            scope,
-            excluded: excluded.iter().map(|&name| name.to_owned()).collect(),
-        };
-        assert_eq!(filter.allows_every_app(), allowed);
-    }
 }

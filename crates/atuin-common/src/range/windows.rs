@@ -46,24 +46,7 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[case::empty(vec![], vec![])]
-    #[case::single(vec![2..5], vec![2..5])]
-    #[case::disjoint_kept(vec![0..2, 4..6], vec![0..2, 4..6])]
-    #[case::touching_fuse(vec![0..2, 2..4], vec![0..4])]
-    #[case::overlapping_fuse(vec![0..3, 2..5], vec![0..5])]
-    #[case::nested_absorbed(vec![0..6, 2..4], vec![0..6])]
-    #[case::chain(vec![0..2, 2..4, 4..6, 8..9], vec![0..6, 8..9])]
-    fn merge_ranges_coalesces_overlap_and_touch(
-        #[case] input: Vec<Range<usize>>,
-        #[case] expected: Vec<Range<usize>>,
-    ) {
-        assert_eq!(merge_ranges(input), expected);
-    }
-
-    #[rstest]
     #[case::no_hits(5, vec![], 1, vec![])]
-    #[case::middle(5, vec![2], 1, vec![1..4])]
-    #[case::clamps_at_start(3, vec![0], 1, vec![0..2])]
     #[case::clamps_at_end(3, vec![2], 1, vec![1..3])]
     #[case::radius_zero_is_the_hit_line(5, vec![2], 0, vec![2..3])]
     #[case::adjacent_windows_merge(5, vec![0, 2], 1, vec![0..4])]

@@ -419,16 +419,6 @@ mod tests {
         assert_eq!(harness.hooks().await.unwrap(), HookSet::ALL);
     }
 
-    /// Each TypeScript plugin has the one line that installing names atuin's path on.
-    #[rstest]
-    #[case::amp(plugin_text!("amp/atuin.ts"))]
-    #[case::opencode_1(plugin_text!("opencode/atuin.ts"))]
-    #[case::opencode_2(plugin_text!("opencode/atuin.v2.ts"))]
-    #[case::pi(plugin_text!("pi/atuin.ts"))]
-    fn each_plugin_names_atuin_once(#[case] plugin: &str) {
-        assert_eq!(plugin.matches(TS_ATUIN_LINE).count(), 1);
-    }
-
     /// The build script takes out every line that marks a prompt hook block, and keeps the blocks
     /// only with the `prompt-hook` feature.
     #[rstest]

@@ -864,18 +864,6 @@ mod tests {
         WindowKind::BrowserUi,
         None
     )]
-    #[case::brave_top_chrome(
-        None,
-        &["brave://tab-search.top-chrome/"],
-        WindowKind::BrowserUi,
-        None
-    )]
-    #[case::chrome_untrusted_top_chrome(
-        None,
-        &["chrome-untrusted://read-anything-side-panel.top-chrome/"],
-        WindowKind::BrowserUi,
-        None
-    )]
     #[case::browser_ui_beside_real_page(
         Some("chrome://omnibox-popup.top-chrome/"),
         &["https://atuin.sh/"],

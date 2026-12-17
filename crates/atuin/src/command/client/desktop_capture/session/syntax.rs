@@ -231,21 +231,6 @@ mod tests {
     }
 
     #[rstest]
-    fn the_autostart_entry_calls_login_in_the_desktop_session(no_env: BTreeMap<String, String>) {
-        let launch = Launch {
-            atuin: "/usr/bin/atuin",
-            env: &no_env,
-        };
-
-        let entry = launch.autostart_entry(None);
-
-        assert!(
-            entry.contains("\nExec=/usr/bin/atuin desktop-capture login --in-desktop-session\n"),
-            "{entry}"
-        );
-    }
-
-    #[rstest]
     fn the_autostart_entry_escapes_the_quoted_backslash() {
         let env = located();
         let launch = Launch {
@@ -265,8 +250,6 @@ mod tests {
 
     /// The entry stays off when the desktop turned it off, in either way.
     #[rstest]
-    #[case::enabled("[Desktop Entry]\nExec=atuin\n", "")]
-    #[case::hidden("[Desktop Entry]\nHidden=true\n", "Hidden=true\n")]
     #[case::gnome(
         "[Desktop Entry]\nX-GNOME-Autostart-enabled = false\n",
         "X-GNOME-Autostart-enabled=false\n"

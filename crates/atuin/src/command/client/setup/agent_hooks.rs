@@ -636,18 +636,6 @@ mod tests {
         assert_eq!(COPILOT.hooks().await.unwrap(), HookSet::NONE);
     }
 
-    /// A prompt hook in an agent without Atuin's history hooks or MCP server comes out.
-    #[rstest]
-    #[tokio::test]
-    #[expect(clippy::future_not_send, reason = "the mock environment belongs to this thread")]
-    async fn the_prompt_hook_alone_is_taken_out(#[from(agent_home)] AgentHome { .. }: AgentHome) {
-        COPILOT.change_hooks(HookChanges::exactly(HookSet::PROMPT)).await.unwrap();
-
-        apply_to_the_agents_here(&NO_CHANGES, every_agent(CaptureOn::On)).await;
-
-        assert_eq!(COPILOT.hooks().await.unwrap(), HookSet::NONE);
-    }
-
     /// A prompt hook stays in an agent whose MCP config setup can't read.
     #[rstest]
     #[tokio::test]

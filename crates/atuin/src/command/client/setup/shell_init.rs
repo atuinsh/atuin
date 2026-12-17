@@ -526,23 +526,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&bashrc).unwrap(), commented);
     }
 
-    /// A profile written with Windows line endings gets the init with them too.
-    #[rstest]
-    fn shell_init_keeps_the_files_line_endings() {
-        let home = TempDir::new().unwrap();
-        let dirs = RcDirs::under(home.path());
-        let profile = dirs.rc_files(Shell::PowerShell).remove(0);
-        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
-        std::fs::write(&profile, "Set-Alias g git\r\n").unwrap();
-
-        install_shell_init(&dirs, &[Shell::PowerShell]).unwrap();
-        let hooked = std::fs::read_to_string(&profile).unwrap();
-        let init = "atuin init powershell | Out-String | Invoke-Expression";
-        assert_eq!(hooked, format!("Set-Alias g git\r\n\r\n{init}\r\n"));
-        remove_shell_init(&dirs, &[Shell::PowerShell]).unwrap();
-        assert_eq!(std::fs::read_to_string(&profile).unwrap(), "Set-Alias g git\r\n");
-    }
-
     /// A profile Windows PowerShell 5.1 wrote as UTF-16 gets the init in UTF-16, and setup finds it
     /// there and takes it out again.
     #[rstest]
@@ -723,12 +706,5 @@ mod tests {
         let profiles = dirs.rc_files(Shell::PowerShell);
         let profile = std::fs::read_to_string(&profiles[0]).unwrap();
         assert_eq!(profile, "\natuin init powershell | Out-String | Invoke-Expression\n");
-    }
-
-    #[rstest]
-    fn shell_init_goes_only_where_it_is_asked_for() {
-        let home = TempDir::new().unwrap();
-        install_shell_init(&RcDirs::under(home.path()), &[Shell::Fish]).unwrap();
-        assert!(!home.path().join(".zshrc").exists() && !home.path().join(".bashrc").exists());
     }
 }

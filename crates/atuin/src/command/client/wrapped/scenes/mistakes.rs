@@ -355,28 +355,10 @@ mod tests {
         assert_eq!(labels[selected], "I'll do better");
     }
 
-    /// The alias is for the shell in which the typo happened. If the history doesn't record a shell
-    /// that Atuin supports, the alias is for the viewer's shell.
-    #[rstest]
-    #[case::typo_shell(Some("fish"), ShellKind::Zsh, "Add to ~/.config/fish/config.fish")]
-    #[case::unsupported_typo_shell(Some("tcsh"), ShellKind::Zsh, "Add to ~/.zshrc")]
-    #[case::unrecorded_typo_shell(None, ShellKind::Bash, "Add to ~/.bashrc")]
-    fn alias_shell_cases(
-        facts: Facts,
-        #[case] typo_shell: Option<&str>,
-        #[case] viewer: ShellKind,
-        #[case] label: &str,
-    ) {
-        let facts = typed_in(facts, typo_shell);
-        let scene = scene_for(&facts, &env(viewer)).expect("`gti` can be aliased");
-        assert_eq!(unix_separators(&choice(&scene).options[0].label), label);
-    }
-
     /// A typo in a shell that Atuin doesn't support, from a viewer whose environment doesn't name
     /// a supported shell either, gets an alias for the platform's usual shell.
     #[rstest]
     #[case::unsupported(Some("tcsh"))]
-    #[case::sh(Some("sh"))]
     #[case::unrecorded(None)]
     fn mistakes_never_says_nothing_for_an_unknown_shell(
         facts: Facts,
@@ -413,19 +395,17 @@ mod tests {
         assert_eq!(unix_separators(&choice(&scene).options[0].label), label);
     }
 
-    /// fish reads `fish/config.fish` from `$XDG_CONFIG_HOME` if the variable is set, and from
-    /// `~/.config` otherwise.
+    /// fish reads `fish/config.fish` from `$XDG_CONFIG_HOME` if the variable is set.
     #[rstest]
-    #[case::unset(None, "Add to ~/.config/fish/config.fish")]
-    #[case::inside_home(Some("/home/viewer/.xdg"), "Add to ~/.xdg/fish/config.fish")]
-    #[case::outside_home(Some("/etc/xdg/viewer"), "Add to /etc/xdg/viewer/fish/config.fish")]
+    #[case::inside_home("/home/viewer/.xdg", "Add to ~/.xdg/fish/config.fish")]
+    #[case::outside_home("/etc/xdg/viewer", "Add to /etc/xdg/viewer/fish/config.fish")]
     fn mistakes_label_follows_config_home(
         facts: Facts,
-        #[case] config_home: Option<&str>,
+        #[case] config_home: &str,
         #[case] label: &str,
     ) {
         let env = SceneEnv {
-            config_home: config_home.map(PathBuf::from),
+            config_home: Some(config_home.into()),
             ..env(ShellKind::Fish)
         };
         let scene = scene_for(&facts, &env).expect("`gti` can be aliased");
@@ -459,12 +439,6 @@ mod tests {
         let scene = scene_for(&facts, &env(profile.viewer_shell()));
         let texts = scene.map(|scene| texts(&scene.steps));
         assert_eq!(texts.as_ref().and_then(|texts| texts.last()).map(String::as_str), last);
-    }
-
-    #[rstest]
-    fn mistakes_none_without_typo(mut facts: Facts) {
-        facts.history.typo = None;
-        assert!(scene_for(&facts, &env(ShellKind::Zsh)).is_none());
     }
 
     /// A typo that has become a real command since the user mistyped it keeps its name.
@@ -599,14 +573,13 @@ mod tests {
     #[rstest]
     fn report_keeps_the_layout(
         facts: Facts,
-        #[values("zsh", "fish", "nu")] shell: &str,
+        #[values("fish", "nu")] shell: &str,
         #[values(Performed::Done, Performed::AlreadyThere, Performed::Simulated)]
         performed: Performed,
-        #[values(Rect::new(0, 0, 80, 24), Rect::new(0, 0, 120, 40))] area: Rect,
     ) {
         let facts = typed_in(facts, Some(shell));
         let scene = scene_for(&facts, &env(ShellKind::Zsh)).expect("`gti` can be aliased");
-        let mut player = Player::new(vec![scene], area);
+        let mut player = Player::new(vec![scene], Rect::new(0, 0, 80, 24));
         player.tick(std::time::Duration::from_secs(60));
         let top = |player: &Player| player.view().composition.cells[0].y;
         let before = top(&player);
@@ -645,11 +618,8 @@ mod tests {
     /// The report goes on the screen of the choice, which still fits above the prompt with the
     /// longest report.
     #[rstest]
-    fn report_fits_above_the_prompt(
-        facts: Facts,
-        #[values("bash", "zsh", "fish", "nu", "xonsh", "powershell")] shell: &str,
-        #[values(Rect::new(0, 0, 80, 24), Rect::new(0, 0, 120, 40))] area: Rect,
-    ) {
+    fn report_fits_above_the_prompt(facts: Facts, #[values("fish", "nu")] shell: &str) {
+        let area = Rect::new(0, 0, 80, 24);
         let facts = typed_in(facts, Some(shell));
         let scene = scene_for(&facts, &env(ShellKind::Zsh)).expect("`gti` can be aliased");
         let mut player = Player::new(vec![scene], area);

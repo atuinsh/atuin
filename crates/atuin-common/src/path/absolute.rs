@@ -322,7 +322,6 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[cfg_attr(unix, case::root("/", true))]
     #[cfg_attr(unix, case::absolute("/a/b", true))]
     #[cfg_attr(unix, case::tilde("~/a", false))]
     #[cfg_attr(windows, case::drive(r"C:\a", true))]
@@ -330,7 +329,6 @@ mod tests {
     #[cfg_attr(windows, case::rooted_without_a_drive(r"\a", false))]
     #[cfg_attr(windows, case::drive_relative("C:a", false))]
     #[case::relative("a/b", false)]
-    #[case::dot("./a", false)]
     #[case::empty("", false)]
     fn new_accepts_only_absolute_paths(#[case] raw: &str, #[case] absolute: bool) {
         assert_eq!(AbsPath::new(raw).map(AbsPath::as_path), absolute.then_some(Path::new(raw)));

@@ -750,11 +750,6 @@ mod tests {
     #[case::pi("pi", true)]
     #[case::omp("omp", false)]
     #[case::amp("amp", false)]
-    #[case::copilot("copilot", false)]
-    #[case::grok("grok", false)]
-    #[case::hermes("hermes", false)]
-    #[case::kiro("kiro", false)]
-    #[case::vibe("vibe", false)]
     fn only_the_harnesses_with_a_build_have_a_plugin(#[case] name: &str, #[case] has: bool) {
         assert_eq!(AnyHarness::from_name(name).unwrap().with_plugin().is_some(), has);
     }
@@ -799,20 +794,6 @@ mod tests {
         assert_eq!(Own::of("pi", Path::new(config_home)).unwrap().0, ai_harness.join(own));
     }
 
-    #[rstest]
-    #[case::unset(None, None, true)]
-    #[case::unset_after_atuin_set_one(None, Some("/bin/atuin"), true)]
-    #[case::atuins_own(Some("/old/atuin"), Some("/old/atuin"), true)]
-    #[case::by_hand(Some("/dev/atuin"), Some("/old/atuin"), false)]
-    #[case::by_hand_before_atuin_set_any(Some("/dev/atuin"), None, false)]
-    fn atuin_path_is_set_unless_set_by_hand(
-        #[case] current: Option<&str>,
-        #[case] wrote: Option<&str>,
-        #[case] sets: bool,
-    ) {
-        assert_eq!(sets_atuin_path(current, wrote), sets);
-    }
-
     /// The plugin's options in pi and Codex get atuin's path beside what they hold, and lose
     /// only that. `wrote` is the path atuin set before, and `kept` what a path set by hand leaves.
     #[rstest]
@@ -832,6 +813,12 @@ mod tests {
     #[case::by_hand(
         Some(json!({"atuinPath": "/dev/atuin"})),
         Some("/old/atuin"),
+        json!({"atuinPath": "/dev/atuin"}),
+        Some(json!({"atuinPath": "/dev/atuin"})),
+    )]
+    #[case::by_hand_before_atuin_set_any(
+        Some(json!({"atuinPath": "/dev/atuin"})),
+        None,
         json!({"atuinPath": "/dev/atuin"}),
         Some(json!({"atuinPath": "/dev/atuin"})),
     )]

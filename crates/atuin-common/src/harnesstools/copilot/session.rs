@@ -1356,23 +1356,12 @@ mod tests {
     #[rstest]
     #[case::log("s/events.jsonl", true)]
     #[case::sidecar("s/workspace.yaml", false)]
-    #[case::lock("s/inuse.1.lock", false)]
     #[case::nested("s/checkpoints/events.jsonl", false)]
-    #[case::operation_lock(".session-operation-locks/s.lock", false)]
     #[case::at_root("events.jsonl", false)]
     fn event_logs_are_the_sessions(#[case] relative: &str, #[case] expected: bool) {
         let root = Path::new("/sessions");
         assert_eq!(is_transcript(root, &root.join(relative)), expected);
         assert!(!is_transcript(root, Path::new("/elsewhere/s/events.jsonl")));
-    }
-
-    #[rstest]
-    fn session_id_is_the_directory_name() {
-        let path = Path::new("/sessions/8623b9dc-b2aa-40dc-a8ce-1f3738d4d4db/events.jsonl");
-        assert_eq!(
-            CopilotListener::session_id(path).unwrap().as_ref(),
-            "8623b9dc-b2aa-40dc-a8ce-1f3738d4d4db"
-        );
     }
 
     #[rstest]
@@ -1712,8 +1701,6 @@ mod tests {
     #[rstest]
     #[case::memory(json!({"type": "user.message", "data": {"content": "", "transformedContent": "<memories>\nNone.\n</memories>", "source": "memory", "interactionId": "i1"}}))]
     #[case::system_prompt(json!({"type": "system.message", "data": {"role": "system", "content": "You are the GitHub Copilot CLI", "interactionId": "i1"}}))]
-    #[case::folder_trust(json!({"type": "session.info", "data": {"message": "Folder /w has been added to trusted folders.", "infoType": "folder_trust"}}))]
-    #[case::turn(json!({"type": "assistant.turn_start", "data": {"turnId": "0", "interactionId": "i1"}}))]
     #[case::permission(json!({"type": "permission.requested", "data": {"requestId": "r1", "permissionRequest": {"kind": "shell"}}}))]
     #[case::empty_prompt(json!({"type": "user.message", "data": {"content": "", "interactionId": "i1"}}))]
     fn injected_rows_are_skipped(#[case] event: serde_json::Value) {

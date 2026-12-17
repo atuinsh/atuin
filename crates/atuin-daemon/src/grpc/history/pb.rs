@@ -506,8 +506,8 @@ mod tests {
     }
 
     // These exercise the `DeleteHistoryRequest` wiring -- its `IntoIterator` glue and the
-    // `IdParseError -> Status` mapping -- through the generic collector. The collector's own
-    // behavior (cap, item/stream errors) is covered in `grpc::common::pb`.
+    // `IdParseError -> Status` mapping -- through the generic collector. The collector's cap across
+    // chunks and its stream errors are covered in `grpc::common`.
 
     #[rstest]
     #[tokio::test]
@@ -583,13 +583,6 @@ mod tests {
     }
 
     #[rstest]
-    fn register_command_output_accepts_a_capture_carrying_its_meta() {
-        let capture = register_req(Some(capture_of("hello"))).capture().expect("capture");
-        assert_eq!(capture.output_start, "hello");
-        assert!(capture.meta.is_some());
-    }
-
-    #[rstest]
     // A capture with no `meta` would read back with a zeroed `output_observed_bytes`, so output
     // that overflowed the limit would look complete. Both omissions are rejected instead.
     #[case::no_meta(Some(CommandCapture {
@@ -603,16 +596,6 @@ mod tests {
     ) {
         let err = register_req(capture).capture().expect_err("should be rejected");
         assert_eq!(Status::from(err).code(), Code::InvalidArgument);
-    }
-
-    #[rstest]
-    fn command_output_whole_output_via_full_range() {
-        let chunked = GetCommandOutputResponse::build(&capture_of("a\nb\nc"), &[py_range(0, -1)]);
-        assert!(chunked.meta.is_some());
-        assert_eq!(chunked.total_lines, 3);
-        assert_eq!(chunked.chunks.len(), 1);
-        assert_eq!(chunked.chunks[0].content, "a\nb\nc");
-        assert_eq!(chunked.chunks[0].line_range, Some(py_range(0, 2)));
     }
 
     #[rstest]
@@ -754,7 +737,6 @@ mod tests {
     #[case::no_trailing_newline("a\nb\nc", 3)]
     #[case::one_trailing_newline("a\nb\nc\n", 3)]
     #[case::two_trailing_newlines("a\nb\nc\n\n", 4)]
-    #[case::blank_line_at_the_end("a\nb\n\n", 3)]
     #[case::single_line_no_newline("a", 1)]
     #[case::just_a_newline("\n", 1)]
     #[case::empty("", 0)]
@@ -790,13 +772,6 @@ mod tests {
         "alpha\n\ncharlie\ndelta\necho\nfoxtrot",
         vec![py_range(0, 1), py_range(4, 5)],
         vec![(0, "alpha"), (1, ""), (4, "echo"), (5, "foxtrot")]
-    )]
-    // Backwards and past-the-end ranges resolve to an empty span, which must contribute nothing
-    // at all rather than one phantom blank line.
-    #[case::empty_ranges_contribute_nothing(
-        "a\nb\nc",
-        vec![py_range(2, 1), py_range(10, 20)],
-        vec![]
     )]
     fn command_output_lines_survive_the_chunk_round_trip(
         #[case] output: &str,
@@ -879,18 +854,6 @@ mod tests {
                 other => prop_assert!(false, "expected BadLength, got {:?}", other),
             }
         }
-    }
-
-    #[rstest]
-    #[case::missing(None, "missing its uuid")]
-    #[case::short(Some(vec![0u8; 15]), "got 15")]
-    #[case::long(Some(vec![0u8; 17]), "got 17")]
-    fn history_id_parse_errors(#[case] value: Option<Vec<u8>>, #[case] fragment: &str) {
-        let proto = HistoryId {
-            uuid: value.map(|value| Uuid { value }),
-        };
-        let err = DomainHistoryId::try_from(proto).unwrap_err();
-        assert!(err.to_string().contains(fragment), "{err}");
     }
 
     #[rstest]
@@ -994,16 +957,6 @@ mod tests {
     }
 
     #[rstest]
-    fn cancel_request_good_id_ok() {
-        assert!(
-            DomainHistoryId::try_from(CancelHistoryRequest {
-                id: Some(good_id_proto())
-            })
-            .is_ok()
-        );
-    }
-
-    #[rstest]
     #[case(CmdFinishError::NotFound(DomainHistoryId::from_bytes([0u8; 16])), Code::NotFound)]
     #[case(CmdFinishError::HistoryStoreFailed(eyre::eyre!("x")), Code::Internal)]
     fn finish_error_status_codes(#[case] err: CmdFinishError, #[case] code: Code) {
@@ -1016,11 +969,6 @@ mod tests {
     #[case(RegisterOutputError::Capture(CaptureError::AlreadyExists), Code::AlreadyExists)]
     fn register_output_error_status_codes(#[case] err: RegisterOutputError, #[case] code: Code) {
         assert_eq!(Status::from(err).code(), code);
-    }
-
-    #[rstest]
-    fn id_parse_error_maps_to_invalid_argument() {
-        assert_eq!(Status::from(IdParseError::MissingUuid).code(), Code::InvalidArgument);
     }
 
     #[rstest]

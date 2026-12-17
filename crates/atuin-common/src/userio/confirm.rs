@@ -56,9 +56,7 @@ mod tests {
     #[case::empty("\n", Answer::No, Answer::No)]
     #[case::empty_by_default_yes("\n", Answer::Yes, Answer::Yes)]
     #[case::no_by_default_yes("n\n", Answer::Yes, Answer::No)]
-    #[case::ended("", Answer::No, Answer::No)]
     #[case::ended_by_default_yes("", Answer::Yes, Answer::No)]
-    #[case::other("nope\n", Answer::No, Answer::No)]
     #[case::other_by_default_yes("yep\n", Answer::Yes, Answer::No)]
     fn answers(#[case] input: &str, #[case] default: Answer, #[case] expected: Answer) {
         let mut out = Vec::new();

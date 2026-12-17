@@ -658,11 +658,12 @@ mod tests {
             "hooks": {
                 "PreToolUse": [{"matcher": "Bash", "hooks": [atuin, theirs]}],
                 "PostToolUse": [{"matcher": "^Bash$", "hooks": [atuin]}],
+                "UserPromptSubmit": [{"hooks": [atuin]}, {"hooks": [theirs]}],
             },
         });
         std::fs::write(&path, config.to_string()).unwrap();
 
-        assert_eq!(installed(&path, "claude-code").await.unwrap(), HookSet::HISTORY);
+        assert_eq!(installed(&path, "claude-code").await.unwrap(), HookSet::ALL);
         assert_eq!(installed(&path, "codex").await.unwrap(), HookSet::NONE);
         let config = shared(&path, "claude-code");
         assert_eq!(
@@ -670,35 +671,12 @@ mod tests {
             HookSet::NONE
         );
 
-        let theirs_alone = json!([{"matcher": "Bash", "hooks": [theirs]}]);
-        assert_eq!(
-            read_json(&path),
-            json!({"model": "opus", "hooks": {"PreToolUse": theirs_alone}})
-        );
-        assert_eq!(installed(&path, "claude-code").await.unwrap(), HookSet::NONE);
-    }
-
-    /// Taking Atuin's hooks out also takes Atuin's prompt hook out, and leaves the user's prompt
-    /// hooks behind.
-    #[rstest]
-    #[tokio::test]
-    async fn taking_the_hooks_out_takes_the_prompt_hook_out(dir: TempDir) {
-        let path = dir.path().join("settings.json");
-        let atuin = json!({"type": "command", "command": "/opt/atuin/bin/atuin hook claude-code"});
-        let theirs = json!({"type": "command", "command": "printf keep-me"});
-        let config = json!({
-            "hooks": {
-                "PreToolUse": [{"matcher": "^Bash$", "hooks": [atuin]}],
-                "UserPromptSubmit": [{"hooks": [atuin]}, {"hooks": [theirs]}],
-            },
+        let left = json!({
+            "PreToolUse": [{"matcher": "Bash", "hooks": [theirs]}],
+            "UserPromptSubmit": [{"hooks": [theirs]}],
         });
-        std::fs::write(&path, config.to_string()).unwrap();
-
-        change(&shared(&path, "claude-code"), WITH_PROMPT, HookChanges::exactly(HookSet::NONE))
-            .await
-            .unwrap();
-
-        assert_eq!(read_json(&path), json!({"hooks": {"UserPromptSubmit": [{"hooks": [theirs]}]}}));
+        assert_eq!(read_json(&path), json!({"model": "opus", "hooks": left}));
+        assert_eq!(installed(&path, "claude-code").await.unwrap(), HookSet::NONE);
     }
 
     /// Taking every hook out of a missing config doesn't create the config.
@@ -716,34 +694,12 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// What this `atuin` installs is found and taken out, regardless of what its executable is
-    /// called.
-    #[rstest]
-    #[tokio::test]
-    async fn the_hooks_this_atuin_installs_come_out(
-        dir: TempDir,
-        #[values(HookStyle::Shell, HookStyle::Exec)] style: HookStyle,
-    ) {
-        let path = dir.path().join("hooks.json");
-        let config = HookConfig {
-            style,
-            ..shared(&path, "grok")
-        };
-        let events = tool_events("^Bash$");
-        change(&config, &events, HookChanges::exactly(HookSet::HISTORY)).await.unwrap();
-
-        assert_eq!(installed(&path, "grok").await.unwrap(), HookSet::HISTORY);
-        change(&config, &events, HookChanges::exactly(HookSet::NONE)).await.unwrap();
-        assert_eq!(installed(&path, "grok").await.unwrap(), HookSet::NONE);
-    }
-
     /// The config runs the history hooks for their events and the prompt hook for the prompt's
     /// event. History hooks that include the prompt's event run the prompt hook too.
     #[rstest]
     #[case::history_with_prompt(WITH_PROMPT, HookSet::HISTORY, HookSet::ALL)]
     #[case::prompt_beside_history_with_prompt(WITH_PROMPT, HookSet::ALL, HookSet::ALL)]
     #[case::prompt_alone(WITH_PROMPT, HookSet::PROMPT, HookSet::PROMPT)]
-    #[case::none(WITH_PROMPT, HookSet::NONE, HookSet::NONE)]
     #[case::tools(&[BASH_PRE_TOOL_USE], HookSet::HISTORY, HookSet::HISTORY)]
     #[case::tools_and_prompt(&[BASH_PRE_TOOL_USE], HookSet::ALL, HookSet::ALL)]
     #[case::no_history_events(&[], HookSet::ALL, HookSet::PROMPT)]

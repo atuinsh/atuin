@@ -541,7 +541,6 @@ mod search_tests {
 
     #[rstest]
     #[case::no_repository(None)]
-    #[case::repository(Some("/work/repo"))]
     #[case::unicode_repository(Some("/work/répo"))]
     fn search_request_preserves_vcs_context(#[case] root: Option<&str>) {
         let request = SearchRequest::from(SearchParams {

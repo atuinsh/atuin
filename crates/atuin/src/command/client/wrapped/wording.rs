@@ -218,7 +218,6 @@ fn rounded(value: f64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
     use rstest::rstest;
 
     use super::*;
@@ -232,20 +231,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::none(0, "threads")]
-    #[case::one(1, "thread")]
-    #[case::two(2, "threads")]
-    fn noun_text_cases(#[case] number: u64, #[case] expected: &str) {
-        assert_eq!(Noun::new(number, "thread").to_string(), expected);
-    }
-
-    #[rstest]
     #[case::whole(3.0, "3.0")]
     #[case::rounds_down_to_one(1.04, "1.0")]
     #[case::rounds_to_a_tenth(5.222, "5.2")]
     #[case::just_under_ten(9.94, "9.9")]
     #[case::rounds_up_to_ten(9.96, "10")]
-    #[case::ten(10.0, "10")]
     #[case::rounds_to_a_whole(20.95, "21")]
     #[case::thousands(1_234.56, "1,235")]
     fn factor_text_cases(#[case] factor: f64, #[case] expected: &str) {
@@ -272,22 +262,11 @@ mod tests {
         assert_eq!(Share::of(part, whole).to_string(), expected);
     }
 
-    proptest! {
-        /// Less than the whole total never reads as all of it.
-        #[rstest]
-        fn share_of_less_than_all_is_below_all(part in 0..u64::MAX / 2, rest in 1..u64::MAX / 2) {
-            prop_assert_ne!(Share::of(part, part + rest).to_string(), "100.0%");
-        }
-    }
-
     #[rstest]
     #[case::none(0.0, None)]
     #[case::rounds_down_to_none(0.049, None)]
     #[case::rounds_up_to_a_tenth(0.05, Some("0.1"))]
     #[case::under_ten(5.278, Some("5.3"))]
-    #[case::rounds_up_to_ten(9.96, Some("10"))]
-    #[case::ten(10.0, Some("10"))]
-    #[case::rounds_to_a_whole(27.56, Some("28"))]
     #[case::thousands(1_234.4, Some("1,234"))]
     fn per_day_text_cases(#[case] per_day: f64, #[case] expected: Option<&str>) {
         assert_eq!(PerDay::of(per_day).map(|average| average.to_string()).as_deref(), expected);

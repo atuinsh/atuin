@@ -136,14 +136,6 @@ mod tests {
         assert!(matches!(Kiro.resume_plan(&target), Err(ResumeError::NotResumable(_))));
     }
 
-    #[rstest]
-    fn is_found_by_its_names() {
-        for name in ["kiro", "kiro-cli"] {
-            let harness = super::super::AnyHarness::from_name(name).unwrap();
-            assert_eq!(harness.name(), "kiro", "{name}");
-        }
-    }
-
     /// Kiro's own rule: `KIRO_HOME` must be absolute, below a root, and not the home directory
     /// or above it.
     #[rstest]

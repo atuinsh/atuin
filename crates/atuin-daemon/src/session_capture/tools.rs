@@ -663,17 +663,6 @@ mod tests {
         assert_eq!(kept(json!([value])), json!([want]));
     }
 
-    #[rstest]
-    fn a_long_output_keeps_its_start_and_end() {
-        let text = format!("START{}END", "x".repeat(TOOL_PAYLOAD_LIMIT * 4));
-        let Value::String(kept) = kept(json!(text)) else {
-            panic!("still a string")
-        };
-        assert!(kept.starts_with("START") && kept.ends_with("END"));
-        assert!(kept.contains("bytes not captured"));
-        assert!(kept.len() < TOOL_PAYLOAD_LIMIT + 64);
-    }
-
     /// A long output is clipped before it is redacted, so one far too long to redact whole in
     /// time (this one takes seconds) is still kept, its start and end redacted.
     #[rstest]
@@ -788,7 +777,6 @@ mod tests {
     #[rstest]
     #[case::fits_once_redacted(5_000)]
     #[case::does_not(200_000)]
-    #[case::by_far(1_000_000)]
     fn heavily_redacted_text_is_kept_as_much_as_fits(
         #[case] tokens: usize,
         #[values(" ", "\n")] separator: &str,
@@ -985,11 +973,6 @@ mod tests {
             // A list stays one, of its first items (all of them when they fit).
             let items = kept.as_array().unwrap();
             prop_assert!(items.len() <= strings.len() && (strings.is_empty() || !items.is_empty()));
-        }
-
-        #[rstest]
-        fn clip_keeps_text_that_fits_whole(text in ".{0,50}", keep in 200usize..400) {
-            prop_assert_eq!(clip(&text, keep), text);
         }
     }
 

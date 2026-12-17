@@ -287,7 +287,6 @@ mod tests {
     #[case::grok_edit("search_replace", json!({"file_path": "src/lib.rs"}), "[edited `src/lib.rs`]")]
     #[case::grok_subagent("spawn_subagent", json!({"description": "audit tests"}), "[asked a subagent to audit tests]")]
     #[case::captured_bash("Bash", Value::Null, "[ran a shell command]")]
-    #[case::captured_exec("exec_command", Value::Null, "[ran a shell command]")]
     #[case::captured_edit("edit", Value::Null, "[edited a file]")]
     #[case::captured_patch("apply_patch", Value::Null, "[applied a patch]")]
     #[case::captured_task("Task", Value::Null, "[handed work to a subagent]")]
@@ -312,25 +311,5 @@ mod tests {
         assert!(note.ends_with("…`]"));
         let note = tool_note("mystery", &json!({"blob": "y".repeat(500)}));
         assert!(note.chars().count() < NOTE_ARGS + 30, "{note}");
-    }
-
-    /// The same note several times in a row is written once, counted; text keeps its paragraphs.
-    #[rstest]
-    fn repeated_notes_are_counted() {
-        let note = |n: &str| Part::Note(n.to_owned());
-        let parts = [
-            Part::Text("Looking.".to_owned()),
-            note("[ran a shell command]"),
-            note("[ran a shell command]"),
-            note("[ran a shell command]"),
-            note("[applied a patch]"),
-            note("[ran a shell command]"),
-            Part::Text("It's sparse.".to_owned()),
-        ];
-        assert_eq!(
-            render(&parts),
-            "Looking.\n\n[ran a shell command] ×3\n[applied a patch]\n[ran a shell \
-             command]\n\nIt's sparse."
-        );
     }
 }

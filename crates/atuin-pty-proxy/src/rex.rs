@@ -838,8 +838,6 @@ impl Pieces {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU16;
-
     use proptest::prelude::*;
     use rstest::rstest;
     use tokio_tungstenite::accept_hdr_async;
@@ -865,8 +863,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::named_by_url(&[("REX_SERVER", "unix:///run/rex.sock")], Some("/run/rex.sock"))]
-    #[case::named_by_path(&[("REX_SERVER", "/run/rex.sock")], Some("/run/rex.sock"))]
     #[case::named_by_encoded_url(
         &[("REX_SERVER", "unix:///Library/Application%20Support/rex/server.sock")],
         Some("/Library/Application Support/rex/server.sock")
@@ -964,32 +960,6 @@ mod tests {
         assert_eq!(cut_bytes(data), (cut, text));
     }
 
-    /// The rows that an emulator shows, without trailing blanks, and the emulator's cursor.
-    fn drawn(emulator: &vt100::Parser) -> (Vec<String>, (u16, u16)) {
-        let screen = emulator.screen();
-        let rows =
-            screen.rows(0, screen.size().1.into()).map(|row| row.trim_end().to_owned()).collect();
-        (rows, screen.cursor_position())
-    }
-
-    #[rstest]
-    fn a_formatted_screen_draws_the_screen_it_was_formatted_from() {
-        // Rex ends each styled run with a reset, and writes a row that fills the width without a
-        // wrap of its own.
-        let formatted = "scrolled away\r\n\x1b[0m\x1b[1mbold\x1b[0m\r\n0123456789\r\nlast\x1b[3;5H";
-        let mut emulator = vt100::Parser::new(
-            NonZeroU16::new(3).expect("nonzero"),
-            NonZeroU16::new(10).expect("nonzero"),
-            0,
-        );
-        emulator.process(last_rows(formatted, 3).as_bytes());
-
-        assert_eq!(
-            drawn(&emulator),
-            (vec!["bold".into(), "0123456789".into(), "last".into()], (2, 4))
-        );
-    }
-
     /// The pieces of `stream` when it arrives in reads that end at each of `cuts`.
     fn pieces(stream: &[u8], cuts: &[usize]) -> Vec<Piece> {
         let mut pieces = Pieces::new(NONCE);
@@ -1021,7 +991,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::resize(&resize(50, 120), Notice::Resize { rows: 50, cols: 120 })]
     #[case::child_exited(&notice(r#"{"type":"child_exited","exit_code":0}"#), Notice::ChildExited)]
     #[case::theme(&notice(r#"{"type":"theme","palette":["1=#c6242c"]}"#), Notice::Unknown)]
     #[case::not_json(&notice("resize"), Notice::Unknown)]

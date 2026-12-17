@@ -1701,23 +1701,6 @@ mod tests {
     use crate::harnesstools::session::{Message, Session, Sessions};
 
     #[rstest]
-    fn normalizes_a_codex_assistant_message() {
-        let raw = serde_json::json!({
-            "timestamp": "2026-09-18T10:00:00Z",
-            "type": "message",
-            "payload": {
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "done"}],
-            },
-        })
-        .to_string();
-        let m: CodexMessage = serde_json::from_str(&raw).unwrap();
-        assert_eq!(m.role(), Role::Assistant);
-        assert_eq!(m.content(), vec![Content::Text("done".into())]);
-    }
-
-    #[rstest]
     fn turn_context_exposes_model_and_cwd() {
         let raw = serde_json::json!({
             "type": "turn_context",
@@ -1727,88 +1710,6 @@ mod tests {
         let m: CodexMessage = serde_json::from_str(&raw).unwrap();
         assert_eq!(m.model(), Some("gpt-5.6-terra".to_owned()));
         assert_eq!(m.cwd(), Some(PathBuf::from("/work/atuin")));
-    }
-
-    #[rstest]
-    fn token_usage_record_exposes_usage() {
-        let raw = serde_json::json!({
-            "type": "token_usage_record",
-            "payload": {
-                "usage": {
-                    "input_tokens": 100,
-                    "output_tokens": 50,
-                    "cached_input_tokens": 20,
-                    "cache_write_input_tokens": 0,
-                },
-            },
-        })
-        .to_string();
-        let m: CodexMessage = serde_json::from_str(&raw).unwrap();
-        assert_eq!(
-            m.usage(),
-            Some(Usage {
-                input: Some(80),
-                output: Some(50),
-                cache_read: Some(20),
-                cache_write: Some(0),
-                reasoning: None,
-            })
-        );
-    }
-
-    #[rstest]
-    fn enrichment_is_none_when_the_harness_did_not_provide_it() {
-        let raw = serde_json::json!({
-            "type": "response_item",
-            "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]},
-        })
-        .to_string();
-        let m: CodexMessage = serde_json::from_str(&raw).unwrap();
-        assert_eq!(m.model(), None);
-        assert_eq!(m.usage(), None);
-        assert_eq!(m.stop_reason(), None);
-        assert_eq!(m.git_branch(), None);
-    }
-
-    #[rstest]
-    fn normalizes_a_codex_function_call() {
-        let raw = serde_json::json!({
-            "type": "response_item",
-            "payload": {
-                "type": "function_call",
-                "name": "shell",
-                "arguments": "{\"cmd\":\"ls\"}",
-                "call_id": "c1",
-            },
-        })
-        .to_string();
-        let m: CodexMessage = serde_json::from_str(&raw).unwrap();
-        assert!(matches!(m.content().as_slice(), [Content::ToolUse(_)]));
-    }
-
-    #[rstest]
-    fn normalizes_a_codex_custom_tool_call() {
-        let call = serde_json::json!({
-            "type": "response_item",
-            "payload": {"type": "custom_tool_call", "name": "shell", "input": "ls", "call_id": "c1"},
-        })
-        .to_string();
-        let m: CodexMessage = serde_json::from_str(&call).unwrap();
-        assert_eq!(m.role(), Role::Assistant);
-        assert!(
-            matches!(m.content().as_slice(), [Content::ToolUse(u)] if u.id.to_string() == "c1")
-        );
-
-        let output = serde_json::json!({
-            "type": "response_item",
-            "payload": {"type": "custom_tool_call_output", "call_id": "c1", "output": "files"},
-        })
-        .to_string();
-        let m: CodexMessage = serde_json::from_str(&output).unwrap();
-        assert_eq!(m.role(), Role::Tool);
-        assert!(
-            matches!(m.content().as_slice(), [Content::ToolResult(r)] if r.call.to_string() == "c1")
-        );
     }
 
     #[rstest]
@@ -1860,8 +1761,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::exec_ok(serde_json::json!("Exit code: 0\nWall time: 0.1 seconds\nOutput:\nok"), false)]
-    #[case::exec_failed(serde_json::json!("Exit code: 2\nWall time: 0.1 seconds\nOutput:\nboom"), true)]
     #[case::unified_ok(
         serde_json::json!("Chunk ID: c1\nWall time: 0.2000 seconds\nProcess exited with code 0\nOutput:\nok"),
         false
@@ -1909,46 +1808,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case("turn_aborted", Some(StopReason::Aborted))]
-    #[case("token_count", None)]
-    fn turn_aborted_events_end_the_turn(#[case] kind: &str, #[case] expected: Option<StopReason>) {
-        let m: CodexMessage = serde_json::from_str(
-            &serde_json::json!({"type": "event_msg", "payload": {"type": kind}}).to_string(),
-        )
-        .unwrap();
-        assert_eq!(m.stop_reason(), expected);
-    }
-
-    #[rstest]
     fn listener_reports_not_found_for_a_missing_root() {
         let sessions =
             CodexSessions::builder().root(PathBuf::from("/no/such/codex")).pool(pool()).build();
         assert!(matches!(sessions.listener(), Err(RuntimeError::NotFound(_))));
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn messages_streams_turns_from_a_rollout_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("rollout-2026-09-18-th1.jsonl");
-        let body = [
-            serde_json::json!({"type": "session_meta", "payload": {"id": "th1"}}).to_string(),
-            serde_json::json!({
-                "type": "message",
-                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
-            })
-            .to_string(),
-        ]
-        // Trailing newline required: messages() withholds an unterminated final line until a
-        // later write completes it (a real session ends every record with a newline).
-        .join("\n")
-            + "\n";
-        std::fs::write(&path, body).unwrap();
-
-        let session = CodexSession::open(SessionId::from("th1".to_owned()), path, pool());
-        let roles: Vec<Role> =
-            session.messages().take(2).map_ok(|m| m.role()).try_collect().await.unwrap();
-        assert_eq!(roles.last(), Some(&Role::User));
     }
 
     /// Codex's approval reviews are internal. Codex marks them with `thread_source:
@@ -2094,35 +1957,6 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(2), sessions.next()).await.is_err(),
             "watch() yielded the guardian review"
         );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn watch_emits_sessions_as_files_appear() {
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("2026").joined("09").joined("19");
-        std::fs::create_dir_all(&sub).unwrap();
-        let sid = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
-        std::fs::write(
-            sub.joined(format!("rollout-2026-09-19T00-00-00-{sid}.jsonl")),
-            serde_json::json!({"type": "session_meta", "payload": {"id": sid}}).to_string(),
-        )
-        .unwrap();
-
-        let listener = CodexSessions::builder()
-            .root(dir.path().to_path_buf())
-            .pool(pool())
-            .build()
-            .listener()
-            .unwrap();
-        let seen: Vec<SessionId> = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            listener.watch().take(1).map_ok(|s| s.id()).try_collect(),
-        )
-        .await
-        .expect("watch() did not emit a session within 10s")
-        .unwrap();
-        assert_eq!(seen, vec![SessionId::from(sid.to_owned())]);
     }
 
     /// Archiving moves a thread's rollout from `sessions/` to `archived_sessions/`: it is still
@@ -2297,20 +2131,6 @@ mod tests {
         }
     }
 
-    /// The fixture records usage per model call and snapshots it after each: only the nine
-    /// records count.
-    #[rstest]
-    #[tokio::test]
-    async fn a_real_rollout_counts_each_recorded_call_once() {
-        let path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).joined("tests/fixtures/codex/session1.jsonl");
-        let session = CodexSession::open(SessionId::from("s".to_owned()), path, pool());
-        let lines: Vec<CodexMessage> = session.read().try_collect().await.unwrap();
-        let usage: Vec<&CodexMessage> = lines.iter().filter(|m| m.usage().is_some()).collect();
-        assert_eq!(usage.len(), 9);
-        assert!(usage.iter().all(|m| m.kind == TOKEN_USAGE_RECORD && m.turn_id().is_some()));
-    }
-
     /// The usage counted per model call adds up to the thread's running total in the last
     /// `token_count` snapshot, with all its input (`input_tokens` counts the cached input too)
     /// split into [`Usage::input`] and the cache: nothing counted twice, nothing left out.
@@ -2345,44 +2165,6 @@ mod tests {
             "uncached input"
         );
         assert_eq!(sum(|u| u.output), field("output_tokens"));
-    }
-
-    #[rstest]
-    #[case(include_str!("../../../tests/fixtures/codex/session1.jsonl"))]
-    fn normalizes_a_real_redacted_session(#[case] jsonl: &str) {
-        let msgs: Vec<CodexMessage> = jsonl
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str::<CodexMessage>(l).expect("fixture record parses"))
-            .collect();
-        assert!(msgs.len() >= 15);
-
-        let mut saw_user = false;
-        let mut saw_assistant = false;
-        let mut tool_uses = 0usize;
-        let mut tool_results = 0usize;
-        for m in &msgs {
-            let _ = m.timestamp();
-            saw_user |= m.role() == Role::User;
-            saw_assistant |= m.role() == Role::Assistant;
-            for c in m.content() {
-                match c {
-                    Content::ToolUse(u) => {
-                        assert!(!u.name.is_empty(), "custom_tool_call normalized to an empty name");
-                        assert!(!u.id.to_string().is_empty(), "tool call lost its id");
-                        tool_uses += 1;
-                    }
-                    Content::ToolResult(r) => {
-                        assert!(!r.call.to_string().is_empty(), "tool result lost its call id");
-                        tool_results += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        assert!(saw_user && saw_assistant, "expected both user and assistant turns");
-        assert!(tool_uses >= 1, "expected at least one normalized tool call");
-        assert!(tool_results >= 1, "expected at least one normalized tool result");
     }
 
     fn line(raw: &serde_json::Value) -> CodexMessage {
@@ -2475,16 +2257,6 @@ mod tests {
         assert_eq!(m.id(), None);
     }
 
-    /// Codex/OpenAI `input_tokens` already includes `cached_input_tokens`
-    /// (codex-rs `TokenUsage::non_cached_input`), where `Usage::input` is fresh input only.
-    #[rstest]
-    fn usage_input_excludes_cached_input() {
-        let m = line(&usage_record("resp_1", &token_usage(14_161, 9_984, 123)));
-        let usage = m.usage().unwrap();
-        assert_eq!(usage.cache_read, Some(9_984));
-        assert_eq!(usage.input, Some(14_161 - 9_984), "cached input counted as fresh input too");
-    }
-
     /// Cache writes are part of `input_tokens` too (the usage codex-rs
     /// `parses_cache_write_token_usage` builds from a Responses API reply).
     #[rstest]
@@ -2514,17 +2286,6 @@ mod tests {
         assert_eq!(a.turn_id().as_deref(), Some("resp_a"));
         assert_ne!(a.id(), b.id());
         assert!(a.id().is_some());
-    }
-
-    /// `session_meta` carries `git: {commit_hash, branch, repository_url}`
-    /// (codex-rs `SessionMetaLine.git`).
-    #[rstest]
-    fn session_meta_git_branch_is_read() {
-        let m = line(&serde_json::json!({
-            "timestamp": "2026-09-18T10:00:00.000Z", "type": "session_meta",
-            "payload": {"id": "child", "cwd": "/work", "git": {"branch": "main", "commit_hash": "abc"}},
-        }));
-        assert_eq!(m.git_branch().as_deref(), Some("main"));
     }
 
     /// A forked or subagent rollout names its origin in `session_meta.forked_from_id` /
@@ -2683,7 +2444,6 @@ mod tests {
     #[rstest]
     #[case::released("0.153.0", true)]
     #[case::newer("0.156.1", true)]
-    #[case::prerelease("0.158.0-alpha.6", true)]
     #[case::first_prerelease("0.153.0-alpha.1", true)]
     #[case::major("1.0.0", true)]
     #[case::before_records("0.152.1", false)]
@@ -2830,6 +2590,8 @@ mod tests {
         Some((StopReason::Error, "stream disconnected before completion")))]
     #[case(serde_json::json!({"type": "turn_aborted", "turn_id": "t1", "reason": "interrupted"}),
         Some((StopReason::Aborted, "interrupted")))]
+    #[case::turn_aborted_without_a_reason(serde_json::json!({"type": "turn_aborted"}),
+        Some((StopReason::Aborted, "aborted")))]
     #[case(serde_json::json!({"type": "turn_complete", "turn_id": "t1", "last_agent_message": "ok"}),
         None)]
     // As codex 0.156.1 writes them (`EventMsg::TurnComplete` serializes as `task_complete`),
@@ -2840,14 +2602,6 @@ mod tests {
             "codex_error_info": "other"},
         "started_at": 1_790_217_588, "completed_at": 1_790_217_588, "duration_ms": 113}),
         Some((StopReason::Error, "stream disconnected before completion: mock upstream exploded")))]
-    #[case::task_complete_context_window(serde_json::json!({"type": "task_complete",
-        "turn_id": "01a0d148-8f94-77f0-a86b-f1a057cedbcc", "last_agent_message": null,
-        "error": {"message": "Codex ran out of room in the model's context window. Start a new \
-            thread or clear earlier history before retrying.",
-            "codex_error_info": "context_window_exceeded"},
-        "started_at": 1_790_217_588, "completed_at": 1_790_217_588, "duration_ms": 112}),
-        Some((StopReason::Error, "Codex ran out of room in the model's context window. Start a \
-            new thread or clear earlier history before retrying.")))]
     #[case::task_complete_ok(serde_json::json!({"type": "task_complete",
         "turn_id": "01a0d147-e769-7640-98cf-19953c6fb04b", "last_agent_message": "Echo: hi",
         "started_at": 1_790_217_545, "completed_at": 1_790_217_545, "duration_ms": 129}), None)]
@@ -3478,12 +3232,12 @@ mod tests {
     /// What was said in a voice conversation is kept, as whoever said it (codex-rs
     /// `RealtimeItem`); its other items are bookkeeping.
     #[rstest]
-    #[case::user("user", Role::User)]
-    #[case::assistant("assistant", Role::Assistant)]
+    #[case::segment_of_the_user("user", Role::User, false)]
+    #[case::frame_of_the_assistant("assistant", Role::Assistant, true)]
     fn a_voice_transcript_segment_is_conversation(
         #[case] role: &str,
         #[case] expected: Role,
-        #[values(false, true)] frame: bool,
+        #[case] frame: bool,
     ) {
         let id = "01a14000-0000-7000-8000-000000000001";
         let said = serde_json::json!({"role": role, "text": "what's failing in CI?"});

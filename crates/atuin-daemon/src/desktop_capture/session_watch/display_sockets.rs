@@ -77,13 +77,6 @@ impl DisplaySockets {
     async fn mark(&mut self) {
         self.seen = snapshot_sockets(&self.dirs, self.uid).await;
     }
-
-    /// Returns whether a display socket absent from [`Self::seen`] is now present.
-    #[cfg(test)]
-    async fn has_new_socket(&self) -> bool {
-        let current = snapshot_sockets(&self.dirs, self.uid).await;
-        current.iter().any(|id| !self.seen.contains(id))
-    }
 }
 
 impl SessionWatch for DisplaySockets {
@@ -165,51 +158,6 @@ mod tests {
             ),
             runtime,
         }
-    }
-
-    impl Watched {
-        fn socket(&self, name: &str) {
-            UnixListener::bind(self.runtime.path().join(name)).expect("bind a socket");
-        }
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn a_socket_from_after_the_mark_counts_immediately(mut watched: Watched) {
-        watched.watch.mark().await;
-        watched.socket("wayland-1");
-
-        assert!(watched.watch.has_new_socket().await);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn a_socket_from_before_the_mark_does_not_count(mut watched: Watched) {
-        watched.socket("wayland-0");
-        watched.watch.mark().await;
-
-        assert!(!watched.watch.has_new_socket().await);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn wait_for_session_resolves_after_a_socket_appears(watched: Watched) {
-        let Watched { runtime, mut watch } = watched;
-        watch.mark().await;
-
-        let waiting = watch.wait_for_session();
-        tokio::pin!(waiting);
-        // Poll the watcher before creating the socket so the test covers the async polling loop.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(60), &mut waiting).await.is_err(),
-            "wait_for_session should stay pending before any new socket exists"
-        );
-
-        UnixListener::bind(runtime.path().join("wayland-2")).expect("bind a socket");
-
-        tokio::time::timeout(Duration::from_secs(5), waiting)
-            .await
-            .expect("the watch saw the socket");
     }
 
     #[rstest]

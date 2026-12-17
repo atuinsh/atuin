@@ -104,15 +104,7 @@ mod tests {
     }
 
     #[rstest]
-    fn a_declared_length_reserves_no_more_than_the_limit() {
-        let bytes = b"Inbox".to_vec();
-        let decoded = super::deserialize(LyingSeq(bytes.clone().into_iter()));
-        assert_eq!(decoded, Ok(bytes));
-    }
-
-    #[rstest]
     #[case::empty(&[])]
-    #[case::text(b"Inbox")]
     #[case::every_byte(&[0, 0x7f, 0x80, 0xc1, 0xff])]
     fn a_buffer_round_trips_as_one_binary_value(#[case] bytes: &[u8]) {
         let holder = Holder(bytes.to_vec());

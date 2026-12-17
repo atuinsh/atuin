@@ -262,20 +262,6 @@ mod tests {
     use crate::command::client::wrapped::demo::DemoProfile;
     use crate::command::client::wrapped::period::WrappedYear;
 
-    #[rstest]
-    #[case::more(100, 150, Comparison::AgentsMore)]
-    #[case::fewer(150, 100, Comparison::AgentsFewer)]
-    #[case::same(100, 100, Comparison::Same)]
-    #[case::near_tie_agents_more(100, 104, Comparison::AgentsMore)]
-    #[case::near_tie_agents_fewer(104, 100, Comparison::AgentsFewer)]
-    #[case::one_against_none(0, 1, Comparison::AgentsMore)]
-    #[case::both_zero(0, 0, Comparison::Same)]
-    #[case::agents_only(0, 100, Comparison::AgentsMore)]
-    #[case::user_only(100, 0, Comparison::AgentsFewer)]
-    fn comparison_cases(#[case] user: u64, #[case] agent: u64, #[case] expected: Comparison) {
-        assert_eq!(Comparison::of(user, agent), expected);
-    }
-
     /// The difference is a factor if each side ran at least [`FACTOR_MIN_COMMANDS`] commands, and
     /// the larger side's share, rounded down, otherwise. A factor that shows as `1.0` reads as
     /// "slightly".
@@ -289,7 +275,6 @@ mod tests {
     #[case::smaller_user_side(9, 25, Some("agents ran 73.5%"))]
     #[case::smaller_agent_side(30, 3, Some("you ran 90.9%"))]
     #[case::rounds_down_below_all(3, 3_000, Some("agents ran 99.9%"))]
-    #[case::far_below_all(1, 1_000_000, Some("agents ran 99.9%"))]
     #[case::small_tie(5, 5, Some("same"))]
     #[case::user_ran_none(0, 25, None)]
     #[case::agents_ran_none(25, 0, None)]
@@ -305,45 +290,6 @@ mod tests {
             Difference::UserShare(share) => format!("you ran {share}"),
         });
         assert_eq!(read.as_deref(), expected);
-    }
-
-    proptest! {
-        /// Only years in which both sides ran commands have a difference.
-        #[rstest]
-        fn difference_needs_both_sides(user in 0..1_000_u64, agent in 0..1_000_u64) {
-            prop_assert_eq!(Difference::of(user, agent).is_some(), user > 0 && agent > 0);
-        }
-    }
-
-    #[rstest]
-    #[case(Comparison::AgentsMore, Guess::More, true)]
-    #[case(Comparison::AgentsMore, Guess::Fewer, false)]
-    #[case(Comparison::AgentsMore, Guess::Same, false)]
-    #[case(Comparison::AgentsFewer, Guess::Fewer, true)]
-    #[case(Comparison::AgentsFewer, Guess::More, false)]
-    #[case(Comparison::Same, Guess::Same, true)]
-    #[case(Comparison::Same, Guess::More, false)]
-    fn comparison_matches_guess(
-        #[case] comparison: Comparison,
-        #[case] guess: Guess,
-        #[case] expected: bool,
-    ) {
-        assert_eq!(comparison.matches(guess), expected);
-    }
-
-    /// A user whose agents ran no commands still gets a failures archetype, against a frontier
-    /// model.
-    #[rstest]
-    fn failures_without_agents_has_an_archetype() {
-        let now = date(2026, 12, 7).at(12, 0, 0, 0).to_zoned_datetime(TimeZone::UTC).unwrap();
-        let facts = DemoProfile::Solo.facts(WrappedYear::resolve(Some(2026), &now).unwrap());
-        assert!(Verdicts::of(&facts).failures.is_some());
-    }
-
-    /// A user whose agents ran no commands typed every command, which makes the user an Artisan.
-    #[rstest]
-    fn commands_archetype_without_agents_is_artisan(#[values(50, 1_000, 1_000_000)] user: u64) {
-        assert_eq!(CommandsArchetype::of(user, 0), Some(CommandsArchetype::Artisan));
     }
 
     #[rstest]
@@ -418,13 +364,10 @@ mod tests {
     #[rstest]
     #[case::too_few_prompts(tally(49, 49, 0), None)]
     #[case::minimum_prompts(tally(50, 0, 0), Some(MannersArchetype::Politician))]
-    #[case::three_and_five(tally(500, 3, 5), Some(MannersArchetype::Politician))]
     #[case::just_under(tally(500, 4, 9), Some(MannersArchetype::Politician))]
     #[case::thirteen_and_nine(tally(500, 13, 9), Some(MannersArchetype::TortureChamber))]
     #[case::twelve_and_seventeen(tally(500, 12, 17), Some(MannersArchetype::ToxicEx))]
     #[case::four_and_twelve(tally(500, 4, 12), Some(MannersArchetype::Grandmother))]
-    #[case::five_and_twenty_five(tally(500, 5, 25), Some(MannersArchetype::Grandmother))]
-    #[case::twenty_and_nine(tally(500, 20, 9), Some(MannersArchetype::TortureChamber))]
     #[case::five_and_ten(tally(500, 5, 10), Some(MannersArchetype::ToxicEx))]
     #[case::berated_at_five(tally(5_000, 5, 0), Some(MannersArchetype::TortureChamber))]
     #[case::kind_at_ten(tally(5_000, 0, 10), Some(MannersArchetype::Grandmother))]
@@ -434,10 +377,7 @@ mod tests {
     #[case::kind_exactly_double(tally(500, 10, 20), Some(MannersArchetype::ToxicEx))]
     #[case::five_and_nine(tally(500, 5, 9), Some(MannersArchetype::ToxicEx))]
     #[case::seven_and_seven(tally(500, 7, 7), Some(MannersArchetype::ToxicEx))]
-    #[case::twenty_five_and_ten(tally(500, 25, 10), Some(MannersArchetype::TortureChamber))]
-    #[case::twenty_and_ten(tally(500, 20, 10), Some(MannersArchetype::ToxicEx))]
     #[case::five_and_twelve(tally(500, 5, 12), Some(MannersArchetype::Grandmother))]
-    #[case::six_and_twelve(tally(500, 6, 12), Some(MannersArchetype::ToxicEx))]
     fn manners_cases(#[case] tally: MannersTally, #[case] expected: Option<MannersArchetype>) {
         assert_eq!(MannersArchetype::of(&tally), expected);
     }

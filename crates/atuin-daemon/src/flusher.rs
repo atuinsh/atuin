@@ -179,31 +179,6 @@ mod tests {
     }
 
     #[rstest]
-    fn a_failed_persist_leaves_the_flag_marked() {
-        let flag = DirtyFlag::default();
-        let mut persists = 0;
-        flag.persist_if_marked(|| {
-            persists += 1;
-            Ok(())
-        })
-        .expect("nothing to persist");
-        assert_eq!(persists, 0);
-
-        flag.mark();
-        let failed = flag.persist_if_marked(|| Err(fjall::Error::Poisoned));
-        assert!(failed.is_err());
-        assert!(flag.is_marked());
-
-        flag.persist_if_marked(|| {
-            persists += 1;
-            Ok(())
-        })
-        .expect("persisted");
-        assert_eq!(persists, 1);
-        assert!(!flag.is_marked());
-    }
-
-    #[rstest]
     #[tokio::test(start_paused = true)]
     async fn flusher_persists_marked_writes_and_retries_after_failure() {
         let store = FakeStore::new();

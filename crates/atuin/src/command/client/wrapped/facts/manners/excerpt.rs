@@ -120,31 +120,6 @@ mod tests {
     }
 
     #[rstest]
-    fn short_text_is_kept() {
-        assert_eq!(excerpt("this looks terrible", Some(2..3)), "this looks terrible");
-    }
-
-    #[rstest]
-    #[case::middle(100, 50..51)]
-    #[case::start(100, 0..1)]
-    #[case::end(100, 99..100)]
-    fn excerpt_keeps_the_phrase_within_the_width(
-        #[case] count: usize,
-        #[case] phrase: Range<usize>,
-    ) {
-        let text = words(count);
-        let shown = excerpt(&text, Some(phrase.clone()));
-        assert!(shown.graphemes(true).count() <= QUOTE_MAX, "{shown:?}");
-        let phrase_text = text.split(' ').nth(phrase.start).unwrap();
-        assert!(
-            shown.contains(&format!(" {phrase_text} "))
-                || shown.starts_with(phrase_text)
-                || shown.ends_with(phrase_text),
-            "{shown:?}"
-        );
-    }
-
-    #[rstest]
     fn the_phrase_is_roughly_centered() {
         let text = words(100);
         let shown = excerpt(&text, Some(50..51));

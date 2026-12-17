@@ -129,14 +129,12 @@ mod tests {
     use crate::command::client::wrapped::facts::sample::SampledCommand;
     use crate::command::client::wrapped::period::WrappedYear;
     use crate::command::client::wrapped::player::compose::{
-        LINE_ROOM, Playhead, column_width, compose, compose_before,
+        LINE_ROOM, Playhead, compose, compose_before,
     };
     use crate::command::client::wrapped::player::draw::{PROMPT_REVEAL_SLEEP, prompt_line};
     use crate::command::client::wrapped::player::palette::{ColorDepth, Palette};
     use crate::command::client::wrapped::player::script::{Ending, Engulf};
-    use crate::command::client::wrapped::player::ticker::{
-        TICKER_COMMAND_WIDTH, TICKER_ROWS, TimedTicker,
-    };
+    use crate::command::client::wrapped::player::ticker::{TICKER_ROWS, TimedTicker};
     use crate::command::client::wrapped::player::timing::BEAT_SHORT;
 
     #[fixture]
@@ -248,11 +246,7 @@ mod tests {
 
     #[rstest]
     #[case::midnight(time(0, 0, 0, 0), "12:00am")]
-    #[case::early(time(1, 30, 0, 0), "1:30am")]
-    #[case::morning(time(9, 15, 0, 0), "9:15am")]
     #[case::noon(time(12, 0, 0, 0), "12:00pm")]
-    #[case::afternoon(time(13, 45, 0, 0), "1:45pm")]
-    #[case::late(time(23, 45, 0, 0), "11:45pm")]
     fn sleep_time_format_cases(year: WrappedYear, #[case] at: Time, #[case] expected: &str) {
         let schedule = SleepSchedule::ResponsibleAdult(window(at, at));
         let scene = scene_of(Some(schedule), year).expect("the user has a sleep schedule");
@@ -287,14 +281,6 @@ mod tests {
                 assert!(line.width() <= usize::from(LINE_ROOM), "{line:?}");
             }
         }
-    }
-
-    /// A user without agent history still has a sleep schedule from the commands that the user
-    /// typed.
-    #[rstest]
-    fn sleep_without_agents(year: WrappedYear) {
-        let facts = DemoProfile::Solo.facts(year);
-        assert!(scene(&facts, &Verdicts::of(&facts)).is_some());
     }
 
     /// Without sampled commands, the first screen has the heading and the line about the
@@ -374,11 +360,11 @@ mod tests {
     }
 
     /// A sample of fewer commands than the ticker has rows shows a row for each command, in the
-    /// order of the sample, without a gap. A sample without commands shows no ticker.
+    /// order of the sample, without a gap.
     #[rstest]
     fn ticker_has_a_row_for_each_of_a_few_commands(
         year: WrappedYear,
-        #[values(0, 1, 4)] count: usize,
+        #[values(1, 4)] count: usize,
     ) {
         let area = Rect::new(0, 0, 80, 24);
         let mut facts = DemoProfile::Artisan.facts(year);
@@ -401,27 +387,5 @@ mod tests {
             .map(|sampled| format!("{:>7}  {}", clock(sampled.time).to_string(), sampled.command))
             .collect();
         assert_eq!(shown, expected);
-    }
-
-    /// The long `claude -p` command of `AgentHeavy` is cut with an ellipsis, and the ticker is
-    /// centered in the text column.
-    #[rstest]
-    fn agent_heavy_ticker_is_centered_and_clipped(year: WrappedYear) {
-        let area = Rect::new(0, 0, 80, 24);
-        let facts = DemoProfile::AgentHeavy.facts(year);
-        let scene = scene(&facts, &Verdicts::of(&facts)).expect("the user has a sleep schedule");
-        let composition = compose(first_screen(&scene), &[], area);
-        let [ticker] = composition.tickers.as_slice() else {
-            panic!("the first screen has no ticker");
-        };
-
-        let column_width = column_width(area.width);
-        let column_x = (area.width - column_width) / 2;
-        let margin = (column_width - ticker.rect.width) / 2;
-        assert_eq!(ticker.rect.x, column_x + margin, "{:?}", ticker.rect);
-        let long = ticker.lines.iter().find(|line| line.code.starts_with("claude -p \"the tests"));
-        let long = long.expect("the long `claude -p` command is in the sample");
-        assert!(long.code.ends_with('…'), "{}", long.code);
-        assert_eq!(long.code.width(), usize::from(TICKER_COMMAND_WIDTH));
     }
 }

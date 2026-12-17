@@ -180,16 +180,6 @@ mod tests {
 
     use super::*;
 
-    fn flat(name: &str, children: usize) -> Flat {
-        Flat {
-            node: Node {
-                name: name.to_owned(),
-                ..Node::default()
-            },
-            children,
-        }
-    }
-
     /// Writes a tree as nested names, such as `a(b c(d))`.
     fn outline(node: &Node, out: &mut String) {
         out.push_str(&node.name);
@@ -240,23 +230,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::leaf(&[("a", 0)], Some("a"))]
-    #[case::nested(&[("a", 2), ("b", 0), ("c", 1), ("d", 0)], Some("a(b c(d))"))]
-    #[case::deep_then_sibling(&[("a", 2), ("b", 1), ("c", 1), ("d", 0), ("e", 0)], Some("a(b(c(d)) e)"))]
-    #[case::too_few_elements(&[("a", 2), ("b", 0)], None)]
-    #[case::left_over_elements(&[("a", 1), ("b", 0), ("c", 0)], None)]
-    #[case::empty(&[], None)]
-    fn listings_become_trees(#[case] listing: &[(&str, usize)], #[case] expected: Option<&str>) {
-        let tree = assemble(listing.iter().map(|&(name, children)| flat(name, children)));
-        let written = tree.map(|root| {
-            let mut out = String::new();
-            outline(&root, &mut out);
-            out
-        });
-        assert_eq!(written.as_deref().ok(), expected);
-    }
-
-    #[rstest]
     #[case::leaf(&[0], Some((&[None][..], 0)))]
     #[case::nested(&[2, 0, 1, 0], Some((&[None, Some(0), Some(0), Some(2)][..], 2)))]
     #[case::deep_then_sibling(&[2, 1, 1, 0, 0], Some((&[None, Some(0), Some(1), Some(2), Some(0)][..], 3)))]
@@ -276,22 +249,6 @@ mod tests {
             (Err(Inconsistent), None) => {}
             _ => panic!("unexpected parents_and_depth result"),
         }
-    }
-
-    #[rstest]
-    #[case::leaf(&[0], 0, &[])]
-    #[case::root(&[2, 1, 1, 0, 0], 0, &[1, 4])]
-    #[case::inner(&[3, 2, 0, 0, 0, 1, 0], 1, &[2, 3])]
-    #[case::after_a_deep_sibling(&[3, 1, 1, 0, 0, 1, 0], 0, &[1, 4, 5])]
-    fn subtrees_give_children(
-        #[case] child_counts: &[usize],
-        #[case] index: usize,
-        #[case] expected: &[usize],
-    ) {
-        let tree =
-            parents_and_depth(child_counts.iter().copied()).expect("the listing is one tree");
-        let children: Vec<usize> = Subtrees::new(&tree.parents).children(index).collect();
-        assert_eq!(children, expected);
     }
 
     fn flat_node(

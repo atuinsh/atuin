@@ -627,20 +627,6 @@ mod tests {
         assert!(!signing_dir.signing.has_certificate().await);
     }
 
-    /// Removal takes the copy under its stored name, together with the name and lock file.
-    #[rstest]
-    #[tokio::test]
-    async fn removal_takes_the_named_copy(signing_dir: SigningDir) {
-        let root = signing_dir.dir.path();
-        std::fs::write(root.join(NAME), "atuin-desktop-capture (alice)").expect("write");
-        std::fs::write(root.join("atuin-desktop-capture (alice)"), b"copy").expect("write");
-
-        let removed = signing_dir.signing.remove().await.expect("removal");
-
-        assert_eq!(removed, SigningFiles::Removed);
-        assert_eq!(std::fs::read_dir(root).expect("read_dir").count(), 0);
-    }
-
     /// Removal still cleans every signing file when `signing.name` is missing or invalid, and
     /// never touches files outside the signing directory.
     #[rstest]

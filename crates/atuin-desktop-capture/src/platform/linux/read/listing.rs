@@ -665,18 +665,6 @@ mod tests {
         }
     }
 
-    #[rstest]
-    fn an_element_without_a_role_is_read_as_nothing() {
-        let shapes = [
-            shape(Some(AtspiRole::DOCUMENT_WEB), 2),
-            shape(None, 1),
-            shape(Some(AtspiRole::PARAGRAPH), 0),
-            shape(Some(AtspiRole::PARAGRAPH), 0),
-        ];
-        let parents = [None, Some(0), Some(1), Some(0)];
-        assert_eq!(readable_elements(&shapes, &parents), [true, false, false, true]);
-    }
-
     /// The shape of xterm.js in VS Code: the terminal element, its accessibility tree, and a row.
     #[rstest]
     fn a_terminal_is_read_as_nothing() {

@@ -235,20 +235,21 @@ mod tests {
     #[case::all(
         ThreadUploads::All,
         "-- atuin:version=1\n\natuin.config = {\n  upload = {\n    -- Every agent thread goes up \
-         to Atuin for Teams.\n    threads = true,\n  },\n}\n"
+         to Atuin for Teams.\n    threads = true,\n  },\n}\n",
+        ThreadUploads::Off
     )]
     #[case::workspaces(
         ThreadUploads::Workspaces,
         "-- atuin:version=1\n\natuin.config = {\n  upload = {\n    -- The agent threads started \
          in a workspace, at or under a project's atuin.lua, go\n    -- up to Atuin for Teams.\n    \
-         threads = function(thread)\n      return thread.workspace ~= nil\n    end,\n  },\n}\n"
+         threads = function(thread)\n      return thread.workspace ~= nil\n    end,\n  },\n}\n",
+        ThreadUploads::Workspaces
     )]
     fn setup_reads_a_file_of_18_25_as_its_own(
         home: TempDir,
         #[case] uploads: ThreadUploads,
         #[case] of_18_25: &str,
-        #[values(ThreadUploads::All, ThreadUploads::Workspaces, ThreadUploads::Off)]
-        changed_to: ThreadUploads,
+        #[case] changed_to: ThreadUploads,
     ) {
         let path = home.path().join("atuin.lua");
         fs::write(&path, of_18_25).expect("write");

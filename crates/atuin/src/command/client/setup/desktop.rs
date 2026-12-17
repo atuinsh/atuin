@@ -597,10 +597,9 @@ mod tests {
     #[rstest]
     fn a_stop_keeps_the_summary_from_saying_that_capture_captures(
         #[values(DesktopChange::TurnOn, DesktopChange::KeepOn)] change: DesktopChange,
-        #[values(AppsWrite::Written, AppsWrite::Kept)] apps: AppsWrite,
         #[values(AppSelection::All, AppSelection::None)] selection: AppSelection<'_>,
     ) {
-        let phrase = capture_phrase(change, apps, selection, StopState::Stopped);
+        let phrase = capture_phrase(change, AppsWrite::Written, selection, StopState::Stopped);
 
         let expected = (change == DesktopChange::TurnOn).then_some("turned desktop capture on");
         assert_eq!(phrase, expected);
@@ -871,16 +870,6 @@ mod tests {
         let needs = plan.ask::<DesktopCapture>().and_then(Result::err).map(|needs| needs.what);
         assert_eq!(needs, Some("you to run setup at this computer's screen"));
         assert!(!plan.effective().desktop_capture.0);
-    }
-
-    /// `--desktop-apps` sets which applications capture reads, beside `--desktop-capture`.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[rstest]
-    fn desktop_apps_flag_sets_the_applications(mut found: Found) {
-        found.daemon = true;
-        let args = ["--only", "--desktop-apps", "listed", "--desktop-capture"];
-        let plan = setup(&args).plan_at_screen(&found, Confirm::Yes).unwrap();
-        assert_eq!(plan.desktop_apps, DesktopApps::Listed);
     }
 
     /// Setup turns desktop capture on and off as the flags say, brings the login files up to

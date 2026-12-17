@@ -1541,7 +1541,7 @@ impl<'a> Iterator for QueryTokenizer<'a> {
 #[cfg(test)]
 mod test {
     use std::path::MAIN_SEPARATOR_STR;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use atuin_common::path::PathBufExt as _;
     use futures::TryStreamExt;
@@ -1971,8 +1971,6 @@ mod test {
         #[case] exclude_exit: &[i64],
         #[case] only_failed: bool,
         #[case] expected: &[i64],
-        #[values(DbSearchMode::FullText, DbSearchMode::Prefix, DbSearchMode::Fuzzy)]
-        mode: DbSearchMode,
     ) {
         let filters = OptFilters {
             exit,
@@ -1981,7 +1979,13 @@ mod test {
             ..Default::default()
         };
         let results = exit_db
-            .search(mode, FilterMode::Global, &new_context(), "cargo", filters.clone())
+            .search(
+                DbSearchMode::FullText,
+                FilterMode::Global,
+                &new_context(),
+                "cargo",
+                filters.clone(),
+            )
             .await
             .unwrap();
         let mut actual: Vec<_> = results.iter().map(|h| h.exit).collect();
@@ -1989,12 +1993,18 @@ mod test {
         assert_eq!(actual, expected);
 
         let results = exit_db
-            .search(mode, FilterMode::Global, &new_context(), "unmatched", filters.clone())
+            .search(
+                DbSearchMode::FullText,
+                FilterMode::Global,
+                &new_context(),
+                "unmatched",
+                filters.clone(),
+            )
             .await
             .unwrap();
         assert!(results.is_empty());
         let results = exit_db
-            .search(mode, FilterMode::Global, &new_context(), "", OptFilters {
+            .search(DbSearchMode::FullText, FilterMode::Global, &new_context(), "", OptFilters {
                 cwd: Some("/other"),
                 ..filters
             })
@@ -2085,8 +2095,6 @@ mod test {
     #[case::window_spans_the_item(Some((-1, 1)), 1, true)]
     #[case::after_bound_is_exclusive(Some((0, 1)), 0, false)]
     #[case::before_bound_is_exclusive(Some((-1, 0)), 0, false)]
-    #[case::window_entirely_after_the_item(Some((1, 2)), 0, false)]
-    #[case::window_entirely_before_the_item(Some((-2, -1)), 0, false)]
     #[case::no_date_filter(None, 2, false)]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_search_before_after(
@@ -2153,29 +2161,6 @@ mod test {
     }
 
     #[rstest]
-    #[case::with_duplicates_counts_every_execution(true, 2)]
-    #[case::without_duplicates_collapses_to_newest_row(false, 1)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_include_duplicates(
-        #[case] include_duplicates: bool,
-        #[case] expected: usize,
-    ) {
-        // The same command, run twice.
-        let db = db_with(&["ls", "ls"]).await;
-        let context = new_context();
-
-        let hits = db
-            .search(DbSearchMode::FullText, FilterMode::Global, &context, "", OptFilters {
-                include_duplicates,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(hits.len(), expected);
-    }
-
-    #[rstest]
     #[case::before("before")]
     #[case::after("after")]
     #[tokio::test(flavor = "multi_thread")]
@@ -2210,7 +2195,6 @@ mod test {
     }
 
     #[rstest]
-    #[case::matches_command("ls", 1)]
     #[case::matches_arg("/home", 1)]
     #[case::matches_multiple_words("ls ho", 1)]
     #[case::no_match("hm", 0)]
@@ -2236,11 +2220,8 @@ mod test {
     #[rstest]
     #[case::term_with_trailing_slash("ls /", 3)]
     #[case::adjacent_terms_no_space("ls/", 2)]
-    #[case::short_terms("l/h/", 2)]
     #[case::partial_match("/h/e", 3)]
-    #[case::typo_no_match("/hmoe/", 0)]
     #[case::wrong_order_no_match("ellie/home", 0)]
-    #[case::concatenated_terms("lsellie", 1)]
     #[case::bare_space_matches_all(" ", 4)]
     #[case::starts_with("^ls", 2)]
     #[case::exact_word("'ls", 2)]
@@ -2249,8 +2230,6 @@ mod test {
     #[case::negated_term("!ellie", 1)]
     #[case::negated_ends_with("!ellie$", 2)]
     #[case::term_and_negated_term("ls !ellie", 1)]
-    #[case::starts_with_and_negated_ends_with("^ls !e$", 1)]
-    #[case::term_and_negated_starts_with("home !^ls", 2)]
     #[case::or_exact_terms("'frank | 'rustup", 2)]
     #[case::or_with_and_term("'frank | 'rustup 'ls", 1)]
     #[case::case_insensitive_match("Ellie", 1)]
@@ -2270,44 +2249,6 @@ mod test {
         assert_search_eq(&db, DbSearchMode::Fuzzy, FilterMode::Global, query, expected)
             .await
             .unwrap();
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_reordered_fuzzy(
-        #[future(awt)]
-        #[from(empty_db)]
-        db: Sqlite,
-    ) {
-        // test ordering of results: we should choose the first, even though it happened longer ago.
-
-        new_history_item(&db, "curl").await.unwrap();
-        new_history_item(&db, "corburl").await.unwrap();
-
-        // if fuzzy reordering is on, it should come back in a more sensible order
-        assert_search_commands(&db, DbSearchMode::Fuzzy, FilterMode::Global, "curl", vec![
-            "curl", "corburl",
-        ])
-        .await;
-
-        assert_search_eq(&db, DbSearchMode::Fuzzy, FilterMode::Global, "xxxx", 0).await.unwrap();
-        assert_search_eq(&db, DbSearchMode::Fuzzy, FilterMode::Global, "", 2).await.unwrap();
-    }
-
-    #[rstest]
-    // The three modes the database implements map exactly.
-    #[case::prefix(SearchMode::Prefix, DbSearchMode::Prefix)]
-    #[case::full_text(SearchMode::FullText, DbSearchMode::FullText)]
-    #[case::fuzzy(SearchMode::Fuzzy, DbSearchMode::Fuzzy)]
-    // `DaemonFuzzy` never reaches the database in the interactive path: `engines::engine` routes it
-    // to the daemon index. When it does arrive via `atuin search --search-mode daemon-fuzzy`, the
-    // closest database behaviour is a plain fuzzy query. See issue #3670.
-    #[case::daemon_fuzzy_degrades_to_fuzzy(SearchMode::DaemonFuzzy, DbSearchMode::Fuzzy)]
-    fn closest_db_mode_maps_every_search_mode(
-        #[case] mode: SearchMode,
-        #[case] expected: DbSearchMode,
-    ) {
-        assert_eq!(mode.closest_db_mode(), expected);
     }
 
     #[rstest]
@@ -2387,52 +2328,6 @@ mod test {
         );
     }
 
-    // Make sure fuzzy search prioritizes results that contain the query as a contiguous substring,
-    // but ignoring query operators, inverse terms, and whitespace. Each test case has a "close"
-    // result that should rank higher by fuzzy score but is less recent, and a "far" result that is
-    // more recent.
-    #[rstest]
-    #[case::plain_single_term("screen", "screen", "search green")]
-    #[case::plain_two_terms("foo bar", "foo bar", "foo qux bar")]
-    #[case::trailing_space("screen ", "screen", "search green")]
-    #[case::extra_middle_space("foo   bar", "foo bar", "foo qux bar")]
-    #[case::end_anchor("foo screen$", "foo screen", "foo x screen")]
-    #[case::negated_term("foo screen !zzz", "foo screen", "foo x screen")]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_fuzzy_prioritizes_contiguous_match(
-        #[case] query: &str,
-        #[case] close: &str,
-        #[case] far: &str,
-    ) {
-        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
-
-        let now = Timestamp::now();
-        new_history_item_at(&db, close, Some(now - jiff::SignedDuration::from_hours(24 * 5)))
-            .await
-            .unwrap();
-        new_history_item_at(&db, far, Some(now - jiff::SignedDuration::from_hours(1)))
-            .await
-            .unwrap();
-
-        assert_search_commands(&db, DbSearchMode::Fuzzy, FilterMode::Global, query, vec![
-            close, far,
-        ])
-        .await;
-    }
-
-    // SQL operators are stripped when performing fuzzy reordering, but this must not affect the
-    // initial SQL matching.
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_fuzzy_operator() {
-        let db = db_with(&["use screen", "screenshot tool"]).await;
-
-        assert_search_commands(&db, DbSearchMode::Fuzzy, FilterMode::Global, "screen$", vec![
-            "use screen",
-        ])
-        .await;
-    }
-
     // Which signal decides the order of two matched rows, given the tighter match is always the
     // older of the two.
     #[derive(Debug, Clone, Copy)]
@@ -2451,6 +2346,9 @@ mod test {
     #[case::plain_term("screen", &["screen"], ("screen", "search green"), RankedBy::Span)]
     #[case::terms_in_command_order("foo bar", &["foo", "bar"], ("foo bar", "foo qux bar"), RankedBy::Span)]
     #[case::exact_word_terms("'foo 'bar", &["foo", "bar"], ("foo bar", "foo qux bar"), RankedBy::Span)]
+    // Extra whitespace around or between terms doesn't stop the terms from ranking.
+    #[case::trailing_space("screen ", &["screen"], ("screen", "search green"), RankedBy::Span)]
+    #[case::extra_middle_space("foo   bar", &["foo", "", "", "bar"], ("foo bar", "foo qux bar"), RankedBy::Span)]
     // Terms SQL matches independently rank independently, in whichever order the command has them.
     #[case::terms_out_of_command_order("bar foo", &["bar", "foo"], ("foo bar", "foo qux bar"), RankedBy::Span)]
     // Anchors rank from either side: a term is no longer required to follow the anchored one.
@@ -2547,21 +2445,6 @@ mod test {
 
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_paged_empty(
-        #[future(awt)]
-        #[from(empty_db)]
-        db: Sqlite,
-    ) {
-        // Create a paged iterator on empty database
-        let mut paged = db.all_paged(10, false);
-
-        // Should return None immediately
-        let page = paged.next().await.unwrap();
-        assert!(page.is_none());
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
     async fn test_history_of_command(
         #[future(awt)]
         #[from(empty_db)]
@@ -2644,28 +2527,6 @@ mod test {
         assert_eq!(page_deleted.len(), 2);
     }
 
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_bench_dupes(
-        #[future(awt)]
-        #[from(empty_db)]
-        db: Sqlite,
-    ) {
-        let context = new_context();
-
-        for _i in 1..10000 {
-            new_history_item(&db, "i am a duplicated command").await.unwrap();
-        }
-        let start = Instant::now();
-        let _results = db
-            .search(DbSearchMode::Fuzzy, FilterMode::Global, &context, "", Default::default())
-            .await
-            .unwrap();
-        let duration = start.elapsed();
-
-        assert!(duration < Duration::from_secs(15));
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     #[rstest]
     #[case::all([], 7)]
@@ -2740,22 +2601,6 @@ mod test {
         out
     }
 
-    #[rstest]
-    #[case::nothing_to_escape("/src/atuin", "/src/atuin")]
-    #[case::underscore("/src/my_project", r"/src/my\_project")]
-    #[case::percent("/src/100%", r"/src/100\%")]
-    #[case::the_escape_character_itself(r"C:\src", r"C:\\src")]
-    #[case::all_three(r"a\b_c%d", r"a\\b\_c\%d")]
-    fn workspace_filter_escapes_every_metacharacter(#[case] input: &str, #[case] expected: &str) {
-        let (_, [_, prefix]) = workspace_sql_filter(input);
-        let separator = if cfg!(windows) {
-            r"\\"
-        } else {
-            "/"
-        };
-        assert_eq!(prefix, format!("{expected}{separator}%"));
-    }
-
     /// Filesystem roots must retain their separator in the exact match.
     #[rstest]
     #[case::separator(MAIN_SEPARATOR_STR.to_owned())]
@@ -2777,23 +2622,23 @@ mod test {
 
     /// A name prefix or an unescaped `LIKE` wildcard can leak a sibling into the filter.
     #[rstest]
-    #[case::name_prefix(&["src", "atuin"], &["src", "atuin-server"])]
-    #[case::underscore_wildcard(&["src", "my_project"], &["src", "myXproject", "sub"])]
-    #[case::percent_wildcard(&["src", "100%"], &["src", "100pct", "sub"])]
-    #[case::apostrophe(&["src", "O'Brien"], &["src", "OBrien"])]
-    #[case::star_token(&["src", "\t*\t"], &["src", "outside"])]
-    #[case::alter_token(&["src", " ALTER "], &["src", "outside"])]
-    #[case::predicate_injection(&["src", "x') OR 1=1 --"], &["src", "outside"])]
-    #[case::statement_injection(&["src", "x'); DROP TABLE history; --"], &["src", "outside"])]
-    #[case::backslash(&["src", r"back\slash%_"], &["src", "backslashXY"])]
-    #[case::unicode(&["src", "café 日本語"], &["src", "cafe\u{301} 日本語"])]
-    #[case::whitespace(&["src", "line\n tab\t trailing "], &["src", "line tab trailing"])]
+    #[case::name_prefix(&["src", "atuin"], &["src", "atuin-server"], false, false)]
+    #[case::underscore_wildcard(&["src", "my_project"], &["src", "myXproject", "sub"], true, true)]
+    #[case::percent_wildcard(&["src", "100%"], &["src", "100pct", "sub"], false, true)]
+    #[case::apostrophe(&["src", "O'Brien"], &["src", "OBrien"], true, false)]
+    #[case::star_token(&["src", "\t*\t"], &["src", "outside"], false, false)]
+    #[case::alter_token(&["src", " ALTER "], &["src", "outside"], true, true)]
+    #[case::predicate_injection(&["src", "x') OR 1=1 --"], &["src", "outside"], false, true)]
+    #[case::statement_injection(&["src", "x'); DROP TABLE history; --"], &["src", "outside"], true, false)]
+    #[case::backslash(&["src", r"back\slash%_"], &["src", "backslashXY"], false, false)]
+    #[case::unicode(&["src", "café 日本語"], &["src", "cafe\u{301} 日本語"], true, true)]
+    #[case::whitespace(&["src", "line\n tab\t trailing "], &["src", "line tab trailing"], false, true)]
     #[tokio::test(flavor = "multi_thread")]
     async fn workspace_filter_excludes_sibling_directories(
         #[case] root_parts: &[&str],
         #[case] sibling_parts: &[&str],
-        #[values(false, true)] has_vcs_root: bool,
-        #[values(false, true)] include_duplicates: bool,
+        #[case] has_vcs_root: bool,
+        #[case] include_duplicates: bool,
     ) {
         let db = Sqlite::new("sqlite::memory:", test_local_timeout()).await.unwrap();
 

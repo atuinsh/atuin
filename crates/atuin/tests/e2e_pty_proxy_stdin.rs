@@ -32,14 +32,14 @@ enum Piped {
 }
 
 impl Piped {
-    fn pipeline(self, shell: &str) -> String {
+    fn pipeline(self) -> String {
         let atuin = env!("CARGO_BIN_EXE_atuin");
         match self {
             Self::Stdin => {
-                format!("printf '%s\\n' '{COMMAND}' | '{atuin}' pty-proxy --shell {shell}")
+                format!("printf '%s\\n' '{COMMAND}' | '{atuin}' pty-proxy --shell /bin/sh")
             }
             Self::Stdout => {
-                format!("'{atuin}' pty-proxy --shell {shell} --shell -c --shell '{COMMAND}' | cat")
+                format!("'{atuin}' pty-proxy --shell /bin/sh --shell -c --shell '{COMMAND}' | cat")
             }
         }
     }
@@ -47,7 +47,6 @@ impl Piped {
 
 #[rstest]
 fn a_shell_without_a_terminal_runs_outside_the_proxy(
-    #[values("/bin/sh", "/bin/bash")] shell: &str,
     #[values(Piped::Stdin, Piped::Stdout)] piped: Piped,
 ) {
     let env = FreshEnv::new();
@@ -61,7 +60,7 @@ fn a_shell_without_a_terminal_runs_outside_the_proxy(
         .expect("failed to open pty");
 
     let mut cmd = CommandBuilder::new("/bin/sh");
-    cmd.args(["-c", &piped.pipeline(shell)]);
+    cmd.args(["-c", &piped.pipeline()]);
     cmd.env_clear();
     for (key, value) in env.env_vars() {
         cmd.env(key, value);

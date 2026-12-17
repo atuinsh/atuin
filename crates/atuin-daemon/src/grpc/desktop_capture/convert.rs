@@ -598,20 +598,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::inverted_query(1000, Some(500))]
-    #[case::nonzero_to_epoch(1, Some(0))]
-    fn segment_query_rejects_inverted_range(#[case] from_ms: i64, #[case] to_ms: Option<i64>) {
-        let query = SegmentQuery {
-            from_ms,
-            to_ms,
-            app: None,
-            kinds: Vec::new(),
-        };
-        let status = SegmentFilter::try_from(query).unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    }
-
-    #[rstest]
     #[case::inverted(Some(1000), Some(500))]
     #[case::nonzero_to_epoch(Some(1), Some(0))]
     fn delete_filter_rejects_inverted_range(

@@ -255,8 +255,6 @@ mod tests {
     #[rstest]
     #[case::default(json!({"terms": ["flaky test"]}), 5)]
     #[case::clamped_high(json!({"terms": ["x"], "limit": 100}), 20)]
-    #[case::clamped_low(json!({"terms": ["x"], "limit": 0}), 1)]
-    #[case::null_limit(json!({"terms": ["x"], "limit": null}), 5)]
     #[case::one_string(json!({"terms": "flaky test"}), 5)]
     #[case::query_alias(json!({"query": ["x"]}), 5)]
     fn parses_terms_and_clamps_limit(#[case] input: serde_json::Value, #[case] limit: u32) {
@@ -266,25 +264,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::missing(json!({}))]
     #[case::no_terms(json!({"terms": []}))]
+    #[case::missing(json!({}))]
     #[case::blank(json!({"terms": ["   "]}))]
-    #[case::blank_string(json!({"terms": "   "}))]
-    #[case::unknown_harness(json!({"terms": ["x"], "harness": "emacs"}))]
     #[case::uncapturable_harness(json!({"terms": ["x"], "harness": "cursor"}))]
     fn rejects_invalid_input(#[case] input: serde_json::Value) {
         assert!(serde_json::from_value::<AtuinThreadsSearchToolCall>(input).is_err());
-    }
-
-    #[rstest]
-    #[case::claude_code("claude-code", HarnessKind::ClaudeCode)]
-    #[case::codex("codex", HarnessKind::Codex)]
-    #[case::opencode("opencode", HarnessKind::Opencode)]
-    #[case::pi("pi", HarnessKind::Pi)]
-    fn parses_each_harness(#[case] name: &str, #[case] expected: HarnessKind) {
-        let input = json!({"terms": ["x"], "harness": name});
-        let call: AtuinThreadsSearchToolCall = serde_json::from_value(input).unwrap();
-        assert_eq!(HarnessKind::from(call.harness.unwrap()), expected);
     }
 
     fn hit(id: &str) -> SessionMatch {

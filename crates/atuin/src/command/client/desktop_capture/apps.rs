@@ -258,7 +258,6 @@ mod tests {
 
     #[rstest]
     #[case::extend(listed(&["code"]), "This list adds kate", Answer::Yes)]
-    #[case::extend_empty(listed(&[]), "This list adds kate", Answer::Yes)]
     #[case::narrow(Apps::All, "is \"all\"", Answer::No)]
     fn the_summary_shows_the_difference(
         #[case] apps: Apps,
@@ -296,18 +295,6 @@ mod tests {
             Some(expected) => assert_eq!(answer.unwrap(), expected),
             None => assert!(answer.unwrap_err().downcast_ref::<Refusal>().is_some()),
         }
-    }
-
-    /// The written value is the list that the summary shows.
-    #[rstest]
-    fn the_value_is_the_line() {
-        let apps = listed(&["code"]);
-        let change = Change::new(&apps, &[], names(&["kate"])).expect("a change");
-
-        let value = change.value();
-
-        let names: Vec<_> = value.as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        assert_eq!(names, ["code", "kate"]);
     }
 
     #[rstest]

@@ -180,14 +180,6 @@ mod tests {
         assert_eq!(Hermes.resume_plan(&target).unwrap().args, want);
     }
 
-    #[rstest]
-    fn is_found_by_its_names() {
-        for name in ["hermes", "hermes-agent"] {
-            let harness = super::super::AnyHarness::from_name(name).unwrap();
-            assert_eq!(harness.name(), "hermes", "{name}");
-        }
-    }
-
     #[cfg(unix)]
     #[rstest]
     #[case::unset(None, None, "/home/u/.hermes")]

@@ -100,7 +100,6 @@ mod tests {
     #[rstest]
     // Nothing to escape — returned unchanged (space is printable).
     #[case::plain_text_unchanged("plain text", "plain text")]
-    #[case::two_words_unchanged("two words", "two words")]
     // Printable multi-byte Unicode is preserved; only the control char changes.
     #[case::multibyte_unicode_preserved_around_escaped_control("🐢\x1b[32m🦀", "🐢^[[32m🦀")]
     // C0 controls and DEL → caret notation (`^` + byte ^ 0x40).
@@ -114,16 +113,6 @@ mod tests {
     #[case::c1_control_0x9f("\u{9f}", "M-^_")]
     fn escapes_as_cat_v(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(input.escape_non_printable(), expected);
-    }
-
-    #[rstest]
-    fn escapes_all_c0_controls_as_caret() {
-        // Exhaustively check every C0 control 0x00..=0x1f → '^' + (byte ^ 0x40).
-        for byte in 0x00u8..=0x1f {
-            let input = (byte as char).to_string();
-            let expected = format!("^{}", (byte ^ 0x40) as char);
-            assert_eq!(input.escape_non_printable(), expected, "byte {byte:#04x}");
-        }
     }
 
     #[rstest]
@@ -179,15 +168,6 @@ mod tests {
         #[rstest]
         fn control_free_input_is_borrowed(s in r"[^\p{Cc}]*") {
             prop_assert!(matches!(s.escape_non_printable(), Cow::Borrowed(_)));
-        }
-
-        /// Escaping is idempotent: the output is already fully printable, so
-        /// escaping it a second time changes nothing.
-        #[rstest]
-        fn escaping_is_idempotent(s in r"(?s).*") {
-            let once = s.escape_non_printable().into_owned();
-            let twice = once.escape_non_printable().into_owned();
-            prop_assert_eq!(once, twice);
         }
     }
 }

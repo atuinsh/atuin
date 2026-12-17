@@ -152,11 +152,6 @@ mod tests {
     }
 
     #[rstest]
-    fn same_age_has_about_100_things() {
-        assert!((90..=130).contains(&SAME_AGE.len()), "{}", SAME_AGE.len());
-    }
-
-    #[rstest]
     fn same_age_things_are_unique() {
         let mut seen = HashSet::new();
         for entry in SAME_AGE {

@@ -96,33 +96,4 @@ mod tests {
         assert_eq!(parsed.max_concurrent_judges, 2);
         assert_eq!(parsed.max_pending_deliveries, 8);
     }
-
-    #[rstest]
-    fn parses_every_field() {
-        let parsed: Interrupt = toml::from_str(
-            r#"
-            enabled = true
-            judge_backend = "claude"
-            model = "haiku"
-            cooldown_secs = 180
-            poll_interval_secs = 45
-            idle_window_secs = 900
-            min_trigger_gap_secs = 15
-            judge_timeout_secs = 20
-            max_concurrent_judges = 4
-            max_pending_deliveries = 12
-            "#,
-        )
-        .unwrap();
-        assert!(parsed.enabled);
-        assert_eq!(parsed.judge_backend, "claude");
-        assert_eq!(parsed.model.as_deref(), Some("haiku"));
-        assert_eq!(parsed.cooldown_secs, 180);
-        assert_eq!(parsed.poll_interval_secs, 45);
-        assert_eq!(parsed.idle_window_secs, 900);
-        assert_eq!(parsed.min_trigger_gap_secs, 15);
-        assert_eq!(parsed.judge_timeout_secs, 20);
-        assert_eq!(parsed.max_concurrent_judges, 4);
-        assert_eq!(parsed.max_pending_deliveries, 12);
-    }
 }

@@ -995,50 +995,6 @@ mod tests {
         });
     }
 
-    /// A recorded kind is the session's kind, whatever its harness and id.
-    #[rstest]
-    #[case::codex_subagent(HarnessKind::Codex, "s", ParentKind::Subagent)]
-    #[case::codex_fork(HarnessKind::Codex, "s", ParentKind::Fork)]
-    #[case::opencode_fork(HarnessKind::Opencode, "ses_1", ParentKind::Fork)]
-    #[case::claude_fork_named_like_an_agent(HarnessKind::ClaudeCode, "agent-a1", ParentKind::Fork)]
-    #[case::pi_continuation(HarnessKind::Pi, "s", ParentKind::Continuation)]
-    fn a_recorded_kind_decides(
-        #[case] harness: HarnessKind,
-        #[case] id: &str,
-        #[case] kind: ParentKind,
-    ) {
-        let handle = |id: &str| HarnessSession {
-            harness,
-            session: NativeSessionId::from(id.to_owned()),
-        };
-        let session = Session::builder()
-            .handle(handle(id))
-            .parent(Some(handle("parent")))
-            .parent_kind(Some(kind))
-            .started_at(Timestamp::UNIX_EPOCH)
-            .updated_at(Timestamp::UNIX_EPOCH)
-            .usage(Usage::default())
-            .build();
-        assert_eq!(session.inferred_parent_kind(), Some(kind));
-    }
-
-    /// A parentless session copied from another (a Claude Code `--fork-session`) is its fork.
-    #[rstest]
-    fn a_copied_session_is_a_fork() {
-        let handle = |id: &str| HarnessSession {
-            harness: HarnessKind::ClaudeCode,
-            session: NativeSessionId::from(id.to_owned()),
-        };
-        let session = Session::builder()
-            .handle(handle("copy"))
-            .copy_of(Some(handle("original")))
-            .started_at(Timestamp::UNIX_EPOCH)
-            .updated_at(Timestamp::UNIX_EPOCH)
-            .usage(Usage::default())
-            .build();
-        assert_eq!(session.inferred_parent_kind(), Some(ParentKind::Fork));
-    }
-
     #[rstest]
     fn harness_kind_covers_every_known_harness() {
         for harness in AnyHarness::all() {

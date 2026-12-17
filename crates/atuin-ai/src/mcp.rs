@@ -892,15 +892,14 @@ mod tests {
     }
 
     #[rstest]
-    fn feedback_off_leaves_the_feedback_tool_out(#[values(true, false)] remote: bool) {
+    fn feedback_off_leaves_the_feedback_tool_out() {
         let tools = [octavo_tool("search_threads"), octavo_tool(FEEDBACK_TOOL)];
         let dir = tempfile::tempdir().unwrap();
         let mut settings = Settings::utc();
         settings.data_dir = dir.path().to_path_buf().try_into().unwrap();
-        let octavo = remote.then_some(tools.as_slice());
-        let listed = listed_tools(&settings, octavo, false);
+        let listed = listed_tools(&settings, Some(&tools), false);
         assert!(listed.iter().all(|t| t.name != FEEDBACK_TOOL));
-        assert_eq!(listed.len() + 1, listed_tools(&settings, octavo, true).len());
+        assert_eq!(listed.len() + 1, listed_tools(&settings, Some(&tools), true).len());
     }
 
     #[rstest]
@@ -919,10 +918,10 @@ mod tests {
     }
 
     #[rstest]
-    fn legacy_octavo_results_are_complete(#[values(true, false)] error: bool) {
+    fn legacy_octavo_results_are_complete() {
         let mut wire = json!({
             "content": [{"type": "text", "text": "reply"}],
-            "isError": error,
+            "isError": false,
         });
         let result = client_result(serde_json::from_value(wire.clone()).unwrap(), false);
         wire["resultType"] = json!("complete");

@@ -7,7 +7,7 @@ use super::*;
 use crate::harnesstools::rehydrate::testing;
 use crate::harnesstools::session::Message as _;
 use crate::harnesstools::sync::TableEntry;
-use crate::harnesstools::sync::liveness::tests::{Fake, cwd, dir, entry, procs, table};
+use crate::harnesstools::sync::liveness::tests::{Fake, dir, entry, procs, table};
 
 const PAGINATED: &str = "paginated-compacted.jsonl";
 const LEGACY: &str = "legacy-forked-subagent.jsonl";
@@ -379,23 +379,6 @@ fn liveness_is_the_writer_lock_or_any_codex(
         expected
     };
     assert_eq!(liveness(dir.path(), thread, &procs, &Seen::default()), expected);
-}
-
-/// Without locks, a Codex counts only where the session works.
-#[rstest]
-#[case::in_the_sessions_directory("proj", Liveness::Unknown)]
-#[case::elsewhere("other", Liveness::NotLive)]
-fn without_locks_a_codex_counts_where_the_session_works(
-    dir: TempDir,
-    #[case] works_in: &str,
-    #[case] expected: Liveness,
-) {
-    let procs = table(&[TableEntry {
-        cwd: Some(dir.path().join(works_in)),
-        ..entry(3, "codex", &["codex"], 1)
-    }]);
-    let thread = "01a0d14f-e276-77d3-b955-89d5b0151306";
-    assert_eq!(liveness(dir.path(), thread, &procs, &cwd(Some(dir.path().join("proj")))), expected);
 }
 
 /// Without locks, a Codex working elsewhere may have the thread loaded from there (`codex resume

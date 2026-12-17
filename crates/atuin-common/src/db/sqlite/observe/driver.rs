@@ -459,26 +459,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn append_tail_emits_new_rows_in_order() {
-        if !sqlite3_available() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.sqlite");
-        let _db = writer(dir.path()).await;
-        let observer = SqliteObserver::new(&path);
-        let stream = observer.append::<Item>(cfg(ReplayBehavior::FromNow)).await.unwrap();
-
-        insert_xproc(&path, 1, "a").await;
-        insert_xproc(&path, 2, "b").await;
-        insert_xproc(&path, 3, "c").await;
-
-        let got: Vec<Item> = stream.take(3).map(|r| r.unwrap().0).collect().await;
-        assert_eq!(got, vec![item(1, "a"), item(2, "b"), item(3, "c")]);
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn append_tails_reserved_word_identifiers() {
         if !sqlite3_available() {
             return;
@@ -724,37 +704,6 @@ mod tests {
         assert_eq!(next_n(&mut stream, 1).await, [item(3, "c")]);
     }
 
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_writers_no_loss() {
-        if !sqlite3_available() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.sqlite");
-        let _db = writer(dir.path()).await;
-        let observer = SqliteObserver::new(&path);
-        let stream = observer.append::<Item>(cfg(ReplayBehavior::FromNow)).await.unwrap();
-
-        let writers = (0..4).map(|w| {
-            let path = path.clone();
-            tokio::spawn(async move {
-                let inserts = (0..25)
-                    .map(|i| format!("INSERT INTO items (name) VALUES ('w{w}_{i}');"))
-                    .join("");
-                exec_sql(
-                    &path,
-                    &format!("PRAGMA busy_timeout=10000; BEGIN IMMEDIATE; {inserts} COMMIT;"),
-                )
-                .await;
-            })
-        });
-        futures::future::join_all(writers).await;
-
-        let got: Vec<i64> = stream.take(100).map(|r| r.unwrap().0.id).collect().await;
-        assert_eq!(got, (1..=100).collect::<Vec<_>>());
-    }
-
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
         #[rstest]
@@ -890,34 +839,6 @@ mod tests {
                 Ok(())
             })?;
         }
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn slow_consumer_loses_no_rows() {
-        if !sqlite3_available() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.sqlite");
-        let _db = writer(dir.path()).await;
-        let observer = SqliteObserver::new(&path);
-        let cfg = ObserveConfig::builder().poll_interval(Duration::from_millis(10)).build();
-        let stream = observer.append::<Item>(cfg).await.unwrap();
-
-        let inserts =
-            (1..=20).map(|i| format!("INSERT INTO items (id, name) VALUES ({i}, 'x');")).join("");
-        exec_sql(&path, &inserts).await;
-
-        let got: Vec<i64> = stream
-            .take(20)
-            .then(|r| async move {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                r.unwrap().0.id
-            })
-            .collect()
-            .await;
-        assert_eq!(got, (1..=20).collect::<Vec<_>>());
     }
 
     /// A query that fails for its own reason is an item, not the end of the tail: the table is

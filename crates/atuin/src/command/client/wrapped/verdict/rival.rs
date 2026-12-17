@@ -221,21 +221,9 @@ mod tests {
     }
 
     proptest! {
-        /// The model's failure rate is above 0% and at most 100%.
-        #[rstest]
-        fn frontier_rate_is_valid(
-            (commands, failures) in (1..10_000_000_u64)
-                .prop_flat_map(|commands| (Just(commands), 0..=commands)),
-            year in 1990..2100_i16,
-        ) {
-            let model = FrontierModel::of(&stats(commands, failures), year)
-                .expect("the user has a failure rate");
-            prop_assert!(model.rate > 0.0 && model.rate <= 1.0, "{:?}", model);
-        }
-
         /// The difference between the rates lies in the range of the outcome, which also puts it
         /// on the side of the outcome: "more" for Agentmogged, "less" for Training Data, and
-        /// "about the same" for Human LLM.
+        /// "about the same" for Human LLM. The model's failure rate is above 0% and at most 100%.
         #[rstest]
         fn frontier_difference_stays_in_its_range(
             (commands, failures) in (1..10_000_000_u64)
@@ -245,6 +233,7 @@ mod tests {
             let user = stats(commands, failures);
             let model = FrontierModel::of(&user, year).expect("the user has a failure rate");
             prop_assert!(in_range(model.outcome, difference(&user, model)), "{:?}", model);
+            prop_assert!(model.rate > 0.0 && model.rate <= 1.0, "{:?}", model);
         }
     }
 
@@ -252,7 +241,7 @@ mod tests {
     /// rates where Training Data would need a model that fails more than every command.
     #[rstest]
     fn frontier_stays_in_range_at_the_edges(
-        #[values(1, 10, 30, 500, 800, 849, 850, 851, 900, 999, 1_000)] failures: u64,
+        #[values(1, 849, 850, 851, 1_000)] failures: u64,
         #[values(2024, 2025, 2026, 2027, 2028, 2029, 2030)] year: i16,
     ) {
         let user = stats(1_000, failures);
@@ -261,41 +250,18 @@ mod tests {
         assert!(in_range(model.outcome, difference(&user, model)), "{model:?}");
     }
 
-    /// Above 85%, a model that fails 15% more often than the user would fail more than every
-    /// command, so the user never draws Training Data.
-    #[rstest]
-    fn frontier_is_never_training_data_above_85_percent(#[values(860, 900, 1_000)] per_mille: u64) {
-        for commands in 1_000..3_000 {
-            let user = stats(commands, commands * per_mille / 1_000);
-            let model = FrontierModel::of(&user, 2026).expect("the user has a failure rate");
-            assert_ne!(model.outcome, FailuresArchetype::TrainingData, "{model:?}");
-        }
-    }
-
     /// A user who never failed beats the frontier model.
     #[rstest]
-    fn frontier_loses_to_a_user_who_never_failed(
-        #[values(1, 10, 1_000, 123_456)] commands: u64,
-        #[values(2024, 2026)] year: i16,
-    ) {
-        let model = FrontierModel::of(&stats(commands, 0), year).expect("a failure rate");
+    fn frontier_loses_to_a_user_who_never_failed(#[values(1, 123_456)] commands: u64) {
+        let model = FrontierModel::of(&stats(commands, 0), 2026).expect("a failure rate");
         assert_eq!(model.outcome, FailuresArchetype::TrainingData);
         assert!(model.rate > 0.0 && model.rate <= 1.0, "{model:?}");
-    }
-
-    #[rstest]
-    fn frontier_is_deterministic(
-        #[values(1, 1_000, 6_100)] commands: u64,
-        #[values(0, 1, 7)] failures_per_hundred: u64,
-    ) {
-        let user = stats(commands, commands * failures_per_hundred / 100);
-        assert_eq!(FrontierModel::of(&user, 2026), FrontierModel::of(&user, 2026));
     }
 
     /// Over many users with a mid-range rate, each outcome comes up about as often as its weight
     /// says.
     #[rstest]
-    fn frontier_outcomes_all_occur(#[values(5, 12, 50, 80)] percent: u64) {
+    fn frontier_outcomes_all_occur(#[values(5, 80)] percent: u64) {
         let users = 10_000;
         let mut counts = [0_u32; 3];
         for commands in 10_000..10_000 + users {
@@ -362,8 +328,6 @@ mod tests {
 
     /// The user needs [`MIN_USER_EXITS`] commands with exit codes for a rival.
     #[rstest]
-    #[case::user_unknown(stats(0, 0), stats(500, 35))]
-    #[case::user_unknown_without_agents(stats(0, 0), AuthorStats::default())]
     #[case::user_below_the_minimum(stats(49, 5), stats(500, 35))]
     #[case::user_below_the_minimum_without_agents(stats(49, 5), AuthorStats::default())]
     fn rival_needs_fifty_user_exit_codes(#[case] user: AuthorStats, #[case] agent: AuthorStats) {

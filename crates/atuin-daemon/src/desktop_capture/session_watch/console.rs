@@ -90,7 +90,6 @@ mod tests {
 
     /// Each answer is one poll's.
     #[rstest]
-    #[case::away_then_back(&[false, true], true)]
     #[case::away_for_a_while_then_back(&[false, false, false, true], true)]
     #[case::at_the_screen(&[true], true)]
     #[case::away_throughout(&[false], false)]

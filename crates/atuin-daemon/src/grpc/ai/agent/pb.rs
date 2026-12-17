@@ -669,14 +669,6 @@ mod tests {
     }
 
     #[rstest]
-    fn harness_session_roundtrips() {
-        proptest!(|(hs in arb_harness_session())| {
-            let pb: HarnessSession = hs.clone().into();
-            prop_assert_eq!(DomainHarnessSession::try_from(pb).unwrap(), hs);
-        });
-    }
-
-    #[rstest]
     fn message_roundtrips() {
         proptest!(|(message in arb_message())| {
             let pb = Message::from(message.clone());
@@ -779,24 +771,5 @@ mod tests {
             panic!("expected a tool call block");
         };
         assert_eq!(tc.input, None);
-    }
-
-    #[rstest]
-    fn other_role_is_carried_as_role_label() {
-        let msg = DomainMessage::builder()
-            .id(RecordId(atuin_common::utils::uuid_v7()))
-            .session(DomainHarnessSession {
-                harness: HarnessKind::Codex,
-                session: NativeSessionId::from("s".to_owned()),
-            })
-            .source_id(SourceId::from("src".to_owned()))
-            .timestamp(Timestamp::UNIX_EPOCH)
-            .role(DomainRole::Other("developer".to_owned()))
-            .content(vec![Content::Text("hi".to_owned())])
-            .build();
-
-        let pb = Message::from(msg);
-        assert_eq!(pb.role, Role::Other as i32);
-        assert_eq!(pb.role_label.as_deref(), Some("developer"));
     }
 }

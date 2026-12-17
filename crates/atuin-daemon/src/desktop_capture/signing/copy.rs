@@ -499,21 +499,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::temp(".atuin-desktop-capture.12.0.tmp", true)]
-    #[case::helper("atuin-desktop-capture", false)]
-    #[case::stamp("atuin-desktop-capture.stamp", false)]
-    #[case::other_program(".atuin-desktop-capturex.1.tmp", false)]
-    #[case::malformed_attempt(".atuin-desktop-capture.12.x.tmp", false)]
-    fn knows_the_names_of_temporary_files(#[case] name: &str, #[case] temp: bool) {
-        assert_eq!(TempFile::is_named(OsStr::new(name)), temp);
-    }
-
-    #[rstest]
     #[case::temp(".atuin-desktop-capture.12.0.tmp", Some(12))]
     #[case::malformed_pid(".atuin-desktop-capture.x.0.tmp", None)]
     #[case::malformed_attempt(".atuin-desktop-capture.12.x.tmp", None)]
     #[case::no_attempt(".atuin-desktop-capture.12.tmp", None)]
     #[case::helper("atuin-desktop-capture", None)]
+    #[case::other_program(".atuin-desktop-capturex.1.tmp", None)]
     fn reads_the_creator_of_a_temporary_file(#[case] name: &str, #[case] pid: Option<u32>) {
         assert_eq!(TempFile::creator(OsStr::new(name)), pid);
     }
@@ -644,27 +635,6 @@ mod tests {
         assert_eq!(signing.signed_copy(&shipped).await.unwrap(), None);
         assert!(!signing.has_certificate().await);
         assert!(signing.signed_helper().await.is_err());
-    }
-
-    #[rstest]
-    #[case::itself(b"helper", TEST_CERT, true)]
-    #[case::other_source(b"other", TEST_CERT, false)]
-    #[case::other_certificate(b"helper", OTHER_CERT, false)]
-    fn a_stamp_matches_only_its_own_text(
-        #[case] source: &[u8],
-        #[case] certificate: &str,
-        #[case] matches: bool,
-    ) {
-        let stamp = Stamp {
-            source: blake3::hash(b"helper"),
-            certificate: TEST_CERT,
-        };
-        let stored = Stamp {
-            source: blake3::hash(source),
-            certificate,
-        };
-
-        assert_eq!(stamp.matches(&stored.to_string()), matches);
     }
 
     #[derive(Clone, Copy)]

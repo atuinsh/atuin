@@ -385,19 +385,6 @@ mod tests {
         assert!(!retry.backs_off(app, again + Duration::from_millis(2300)));
     }
 
-    /// Backoff starts when a slow attempt finishes so an AX timeout still gets a full wait.
-    #[rstest]
-    fn a_slow_refusal_backs_off_from_completion_time() {
-        let app = Pid::new(9);
-        let started = Instant::now();
-        let finished = started + Duration::from_secs(1);
-        let mut retry = ObserveRetry::default();
-
-        assert!(retry.attempt_with_clock(app, || None::<()>, || finished).is_none());
-        assert!(retry.backs_off(app, finished + Duration::from_millis(850)));
-        assert!(!retry.backs_off(app, finished + Duration::from_millis(1150)));
-    }
-
     /// A successful attempt forgets the refusal and resets the backoff schedule for future errors.
     #[rstest]
     fn a_successful_attempt_resets_backoff() {

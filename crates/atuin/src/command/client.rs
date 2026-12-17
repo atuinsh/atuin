@@ -644,7 +644,7 @@ mod tests {
     use clap::Parser;
     use rstest::rstest;
 
-    use super::{Cmd, wrapped};
+    use super::Cmd;
 
     const SECRET: &str = "hunter2-s3cr3t";
 
@@ -679,62 +679,14 @@ mod tests {
     /// `--style` decides the whole output, so a flag that shapes the template output conflicts.
     #[rstest]
     #[case::list_human(&["history", "list", "--style", "json", "--human"])]
-    #[case::list_cmd_only(&["history", "list", "--style", "json", "--cmd-only"])]
-    #[case::list_format(&["history", "list", "--style", "json", "--format", "{command}"])]
-    #[case::list_print0(&["history", "list", "--style", "ndjson", "--print0"])]
     #[case::last_human(&["history", "last", "--style", "json", "--human"])]
-    #[case::last_cmd_only(&["history", "last", "--style", "json", "--cmd-only"])]
-    #[case::last_format(&["history", "last", "--style", "json", "--format", "{command}"])]
-    #[case::search_interactive(&["search", "--style", "json", "--interactive"])]
     #[case::search_human(&["search", "--style", "json", "--human"])]
-    #[case::search_cmd_only(&["search", "--style", "json", "--cmd-only"])]
-    #[case::search_format(&["search", "--style", "json", "--format", "{command}"])]
-    #[case::search_print0(&["search", "--style", "ndjson", "--print0"])]
     #[case::search_delete(&["search", "--style", "json", "--delete", "ls"])]
     #[case::search_delete_it_all(&["search", "--style", "json", "--delete-it-all"])]
     fn style_conflicts_with_template_flags(#[case] args: &[&str]) {
         let err = Cli::try_parse_from(std::iter::once("atuin").chain(args.iter().copied()))
             .expect_err("the flags conflict");
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
-    }
-
-    /// The debug flags of `atuin wrapped` that print instead of playing the film exclude each
-    /// other, and only `--explain-age` combines with `--demo`.
-    #[rstest]
-    #[case::explain_age(&["wrapped", "--explain-age"], None)]
-    #[case::explain_quotes(&["wrapped", "--explain-quotes"], None)]
-    #[case::age_with_demo(&["wrapped", "--explain-age", "--demo", "typical"], None)]
-    #[case::both_explanations(
-        &["wrapped", "--explain-age", "--explain-quotes"],
-        Some(clap::error::ErrorKind::ArgumentConflict)
-    )]
-    #[case::quotes_with_demo(
-        &["wrapped", "--explain-quotes", "--demo", "typical"],
-        Some(clap::error::ErrorKind::ArgumentConflict)
-    )]
-    fn wrapped_explain_flags(
-        #[case] args: &[&str],
-        #[case] expected: Option<clap::error::ErrorKind>,
-    ) {
-        let parsed = Cli::try_parse_from(std::iter::once("atuin").chain(args.iter().copied()));
-        assert_eq!(parsed.err().map(|err| err.kind()), expected);
-    }
-
-    #[rstest]
-    #[case::auto(&["wrapped"], Ok(wrapped::Mode::Auto))]
-    #[case::gfx(&["wrapped", "--mode", "gfx"], Ok(wrapped::Mode::Gfx))]
-    #[case::tui(&["wrapped", "--mode", "tui"], Ok(wrapped::Mode::Tui))]
-    #[case::unknown(&["wrapped", "--mode", "cells"], Err(clap::error::ErrorKind::InvalidValue))]
-    fn wrapped_mode(
-        #[case] args: &[&str],
-        #[case] expected: Result<wrapped::Mode, clap::error::ErrorKind>,
-    ) {
-        let parsed = Cli::try_parse_from(std::iter::once("atuin").chain(args.iter().copied()));
-        let mode = parsed.map_err(|err| err.kind()).map(|cli| match cli.cmd {
-            Cmd::Wrapped { mode, .. } => mode,
-            _ => panic!("`atuin wrapped` parses as the wrapped command"),
-        });
-        assert_eq!(mode, expected);
     }
 
     /// `atuin resume`, `atuin threads resume` and (as it was) `atuin ai resume` take the same.

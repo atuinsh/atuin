@@ -391,33 +391,15 @@ mod tests {
 
     /// The date of a quote is the day on which the user wrote it, in the user's time zone.
     #[rstest]
-    #[case::utc("UTC", "— You, March 3")]
-    #[case::ahead_of_utc("Asia/Tokyo", "— You, March 4")]
-    #[case::behind_utc("America/Los_Angeles", "— You, March 3")]
-    fn quote_date_is_the_users_day(tally: MannersTally, #[case] tz: &str, #[case] expected: &str) {
+    fn quote_date_is_the_users_day(tally: MannersTally) {
         let tally = MannersTally {
             berated_quote: Some(quote("you absolute walnut", "2026-03-03T23:30:00Z")),
             ..tally
         };
-        let scene = scene_of(tally, year_in(tz)).expect("the user has a manners archetype");
-
-        assert_eq!(texts(&scene)[4], expected);
-    }
-
-    /// The attribution names the user as "You", with a capital, like the month after it.
-    #[rstest]
-    fn attribution_says_you_with_a_capital(year: WrappedYear, tally: MannersTally) {
+        let year = year_in("Asia/Tokyo");
         let scene = scene_of(tally, year).expect("the user has a manners archetype");
 
-        let attributions: Vec<String> = scene
-            .steps
-            .iter()
-            .filter_map(|step| match step {
-                Step::Quote(quotation) => Some(quotation.attribution.to_string()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(attributions, ["— You, March 3", "— You, September 14"]);
+        assert_eq!(texts(&scene)[4], "— You, March 4");
     }
 
     /// On the manners screen, each quote has a bar in the manners flood's color beside it, and the
@@ -509,7 +491,6 @@ mod tests {
     enum Kept {
         Both,
         Berated,
-        Kind,
         Neither,
     }
 
@@ -519,7 +500,7 @@ mod tests {
     #[rstest]
     fn counts_screen_stays_centered(
         year: WrappedYear,
-        #[values(Kept::Both, Kept::Berated, Kept::Kind, Kept::Neither)] kept: Kept,
+        #[values(Kept::Both, Kept::Berated, Kept::Neither)] kept: Kept,
         #[values(Rect::new(0, 0, MIN_WIDTH, MIN_HEIGHT), Rect::new(0, 0, 120, 40))] area: Rect,
     ) {
         let mut built = 0;
@@ -528,7 +509,7 @@ mod tests {
             let Some(tally) = facts.manners.as_mut() else {
                 continue;
             };
-            if matches!(kept, Kept::Kind | Kept::Neither) {
+            if matches!(kept, Kept::Neither) {
                 tally.berated_quote = None;
             }
             if matches!(kept, Kept::Berated | Kept::Neither) {

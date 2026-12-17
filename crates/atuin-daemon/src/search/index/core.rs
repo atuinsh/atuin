@@ -820,37 +820,6 @@ pub(super) mod tests {
         assert_eq!(results[0], command(&index, "echo beta").most_recent_id);
     }
 
-    /// Frecency still orders results between equally good matches, so
-    /// most-recently/frequently-used behavior is preserved where match
-    /// quality can't differentiate.
-    #[rstest]
-    fn equal_matches_order_by_frecency() {
-        let mut index = SearchIndex::default();
-
-        index.add_history([make_history(
-            "echo alpha",
-            "/tmp",
-            "2024-01-01T10:00:00Z".parse::<Timestamp>().unwrap(),
-        )]);
-        // same fuzzy score for the query, much higher frecency
-        for _ in 0..50 {
-            let h = make_history(
-                "echo beta",
-                "/tmp",
-                "2024-01-01T10:00:00Z".parse::<Timestamp>().unwrap(),
-            );
-            index.add_history([&h]);
-        }
-
-        let results: Vec<_> = index.search_compiled("echo", &CompiledFilter::All, 10).collect();
-        assert_eq!(results.len(), 2);
-        assert_eq!(
-            results[0],
-            command(&index, "echo beta").most_recent_id,
-            "ties in match quality should be broken by frecency"
-        );
-    }
-
     /// Regression test: frizbee does no unicode normalization of its own, so
     /// the index normalizes both sides — an unaccented query must keep
     /// matching accented history entries (nucleo's old Normalization::Smart

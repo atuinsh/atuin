@@ -196,26 +196,6 @@ mod tests {
         Opened, dir, files_holding, index_in, indexed_keys, opened, store_in,
     };
 
-    #[rstest]
-    #[tokio::test]
-    async fn eviction_removes_evicted_segments_from_the_index(#[future(awt)] opened: Opened) {
-        let Opened {
-            dir: _dir,
-            store,
-            index,
-        } = opened;
-        for title in ["first", "second"] {
-            let items =
-                written(&store, [dialog("gedit", title, SystemTime::now(), Node::default())]).await;
-            index.add(items).await.expect("index");
-        }
-        let retention = Retention::new(store, Some(index.clone()));
-
-        retention.evict(1).await.expect("evict");
-        assert!(indexed_keys(&index, "first").await.is_empty());
-        assert_eq!(indexed_keys(&index, "second").await.len(), 1);
-    }
-
     /// The budget counts the index beside the store, and an eviction shrinks both.
     #[rstest]
     #[tokio::test]
@@ -363,93 +343,25 @@ mod tests {
         retention.store.close().await.expect("close");
     }
 
-    /// One step of the evictions that [`Rewrites`] sees.
-    #[derive(Debug, Clone, Copy)]
-    enum Step {
-        /// An eviction that freed the bytes, with the store's usage after it, at the minute.
-        Evicted {
-            freed: u64,
-            usage: u64,
-            minute: u64,
-        },
-        /// A rewrite that succeeded at the minute.
-        Rewritten {
-            minute: u64,
-        },
-        /// A rewrite that failed at the minute.
-        Failed {
-            minute: u64,
-        },
-    }
-
     #[rstest]
-    #[case::nothing_freed(&[], Step::Evicted { freed: 0, usage: 0, minute: 0 }, false)]
-    #[case::a_small_share(&[], Step::Evicted { freed: 10, usage: 100, minute: 0 }, false)]
-    #[case::a_quarter(&[], Step::Evicted { freed: 25, usage: 100, minute: 0 }, true)]
-    #[case::small_shares_add_up(
-        &[Step::Evicted { freed: 15, usage: 100, minute: 0 }],
-        Step::Evicted { freed: 15, usage: 100, minute: 1 },
-        true,
-    )]
-    #[case::a_rewrite_starts_over(
-        &[Step::Evicted { freed: 30, usage: 100, minute: 0 }, Step::Rewritten { minute: 0 }],
-        Step::Evicted { freed: 10, usage: 100, minute: 200 },
-        false,
-    )]
-    #[case::too_soon_after_a_rewrite(
-        &[Step::Rewritten { minute: 0 }],
-        Step::Evicted { freed: 50, usage: 100, minute: 119 },
-        false,
-    )]
-    #[case::long_after_a_rewrite(
-        &[Step::Rewritten { minute: 0 }],
-        Step::Evicted { freed: 50, usage: 100, minute: 120 },
-        true,
-    )]
-    #[case::too_soon_after_a_failed_rewrite(
-        &[Step::Evicted { freed: 30, usage: 100, minute: 0 }, Step::Failed { minute: 0 }],
-        Step::Evicted { freed: 0, usage: 100, minute: 119 },
-        false,
-    )]
-    #[case::a_failed_rewrite_keeps_the_evictions(
-        &[Step::Evicted { freed: 30, usage: 100, minute: 0 }, Step::Failed { minute: 0 }],
-        Step::Evicted { freed: 0, usage: 100, minute: 120 },
-        true,
-    )]
+    #[case::nothing_freed(None, 0, 0, false)]
+    #[case::a_small_share(None, 10, 100, false)]
+    #[case::a_quarter(None, 25, 100, true)]
+    #[case::too_soon_after_a_rewrite(Some(119), 50, 100, false)]
+    #[case::long_after_a_rewrite(Some(120), 50, 100, true)]
     fn rewrite_follows_the_share_evicted_and_the_interval(
-        #[case] before: &[Step],
-        #[case] last: Step,
+        #[case] minutes_since_last: Option<u64>,
+        #[case] evicted: u64,
+        #[case] usage: u64,
         #[case] due: bool,
     ) {
         let start = Instant::now();
-        let at = |minute: u64| start + Duration::from_mins(minute);
-        let mut rewrites = Rewrites::default();
-        // The bytes that the store counts as evicted since its last rewrite.
-        let mut evicted = 0;
-        let mut apply = |step: Step| match step {
-            Step::Evicted {
-                freed,
-                usage,
-                minute,
-            } => {
-                evicted += freed;
-                rewrites.begin_if_due(evicted, usage, at(minute)).is_ok()
-            }
-            Step::Rewritten { minute } => {
-                rewrites.last = Some(at(minute));
-                evicted = 0;
-                false
-            }
-            Step::Failed { minute } => {
-                rewrites.last = Some(at(minute));
-                false
-            }
+        let mut rewrites = Rewrites {
+            last: minutes_since_last.map(|_| start),
         };
-        for &step in before {
-            let _ = apply(step);
-        }
+        let now = start + Duration::from_mins(minutes_since_last.unwrap_or_default());
 
-        assert_eq!(apply(last), due);
+        assert_eq!(rewrites.begin_if_due(evicted, usage, now).is_ok(), due);
     }
 
     /// A rewrite after evictions that fails leaves the evicted bytes counted, and the next

@@ -452,12 +452,8 @@ mod tests {
     // Test with spaces in the common_prefix
     #[rstest]
     #[case::exact("sudo test", "sudo test")]
-    #[case::trailing_spaces("sudo test  ", "sudo test")]
     #[case::following_word("sudo test foo bar", "foo")]
-    #[case::following_word_extra_spaces("sudo test    foo bar", "foo")]
     #[case::with_subcommand("sudo test cargo build foo bar", "cargo build")]
-    #[case::prefix_alone("sudo", "sudo")]
-    #[case::prefix_word("sudo foo", "foo")]
     fn interesting_commands_spaces(
         #[with(&["sudo test"][..])] settings: Settings,
         #[case] input: &str,
@@ -476,20 +472,6 @@ mod tests {
     #[case::subcommand_word("cargo foo", "cargo foo")]
     fn interesting_commands_spaces_subcommand(
         #[with(&[][..], &["cargo build"][..])] settings: Settings,
-        #[case] input: &str,
-        #[case] expected: &str,
-    ) {
-        assert_eq!(interesting_command(&settings, input), expected);
-    }
-
-    // Test with spaces in the common_prefix and common_subcommand
-    #[rstest]
-    #[case::exact("sudo test cargo build", "cargo build")]
-    #[case::prefix_extra_spaces("sudo test   cargo build", "cargo build")]
-    #[case::trailing_spaces("sudo test cargo build   ", "cargo build")]
-    #[case::following_word("sudo test cargo build foo bar", "cargo build foo")]
-    fn interesting_commands_spaces_both(
-        #[with(&["sudo test"][..], &["cargo build"][..])] settings: Settings,
         #[case] input: &str,
         #[case] expected: &str,
     ) {

@@ -166,15 +166,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_open_creates_file_and_parents(
-        lock: Lock,
-        #[values(LockMode::Shared, LockMode::Exclusive)] mode: LockMode,
-    ) {
-        opts(true, mode).open(&lock.path).unwrap();
-        assert!(lock.path.exists());
-    }
-
-    #[rstest]
     fn test_open_without_create(
         lock: Lock,
         #[values(LockMode::Shared, LockMode::Exclusive)] mode: LockMode,

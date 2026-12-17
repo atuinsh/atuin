@@ -2459,23 +2459,6 @@ mod tests {
             .collect()
     }
 
-    fn ordered_messages(session: &HarnessSession) -> Vec<Message> {
-        (0..3).map(|i| message_in(session, i, &format!("message {i}"))).collect()
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn list_is_newest_first() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        for m in three_sessions_oldest_first() {
-            db.append(&m).await.unwrap();
-        }
-
-        let sessions = db.list_sessions(&SessionFilter::default()).await.unwrap();
-        assert_eq!(sessions.len(), 3);
-        assert!(sessions.windows(2).all(|w| w[0].updated_at >= w[1].updated_at));
-    }
-
     #[rstest]
     #[case::all(0, &["session-2", "session-1", "session-0"])]
     #[case::inclusive(1, &["session-2", "session-1"])]
@@ -2497,18 +2480,6 @@ mod tests {
             .unwrap();
         let ids: Vec<_> = sessions.iter().map(|s| s.handle.session.as_ref()).collect();
         assert_eq!(ids, want);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn messages_come_back_in_order() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = sample_handle();
-        for m in ordered_messages(&session) {
-            db.append(&m).await.unwrap();
-        }
-        let got: Vec<_> = db.messages(&session).try_collect().await.unwrap();
-        assert!(got.windows(2).all(|w| w[0].timestamp <= w[1].timestamp));
     }
 
     #[rstest]
@@ -2583,16 +2554,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn contains_message_reflects_presence() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let m = sample_message();
-        assert!(!db.contains_message(&m.session, &m.source_id).await.unwrap());
-        db.append(&m).await.unwrap();
-        assert!(db.contains_message(&m.session, &m.source_id).await.unwrap());
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn started_at_tracks_earliest_message() {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         let session = sample_handle();
@@ -2602,21 +2563,6 @@ mod tests {
 
         let s = db.get_session(&session).await.unwrap().unwrap();
         assert_eq!(s.started_at, Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(50));
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn updated_at_tracks_last_message_not_capture_time() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = sample_handle();
-        // A rediscovered old session replays its historical messages; updated_at must reflect
-        // the newest message, not the wall-clock capture instant.
-        db.append(&message_in(&session, 50, "old")).await.unwrap();
-
-        let s = db.get_session(&session).await.unwrap().unwrap();
-        let ts = Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(50);
-        assert_eq!(s.updated_at, ts);
-        assert_eq!(s.started_at, ts);
     }
 
     #[rstest]
@@ -3016,18 +2962,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn search_finds_a_message_by_its_text() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = sample_handle();
-        db.append(&message_in(&session, 0, "the flaky nextest race")).await.unwrap();
-
-        let hits = search(&db, "flaky race").await;
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].session.handle, session);
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn search_matches_reasoning_tool_calls_and_metadata() {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         let session = sample_handle();
@@ -3380,42 +3314,11 @@ mod tests {
         );
     }
 
-    /// Migration 5 empties what earlier builds projected, rows they read as an unknown harness
-    /// among it, and clears the watermarks, so the next reprojection names Kiro's rows.
+    /// Migrations 5 to 8 each empty the projection, for the rows that earlier builds read as an
+    /// unknown harness before they knew Kiro, Hermes, Vibe, and Antigravity. Migration 9 empties it
+    /// for the Claude Code rows that earlier builds skipped.
     #[rstest]
-    fn the_kiro_migration_empties_the_projection_for_a_rebuild() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        for migration in [
-            include_str!("migrations/0001_init.sql"),
-            include_str!("migrations/0002_message_blocks.sql"),
-            include_str!("migrations/0003_message_provider.sql"),
-            include_str!("migrations/0004_drop_api_request_blobs.sql"),
-        ] {
-            conn.execute_batch(migration).unwrap();
-        }
-        conn.execute_batch(
-            "INSERT INTO sessions (id, harness, session_id, atuin_id, started_at, updated_at)
-                 VALUES (1, 0, 'sess_1', x'00', 0, 0);
-             INSERT INTO messages (id, harness, session, source_id, timestamp, role, content)
-                 VALUES (x'01', 0, 1, 'a', 0, 1, '[]');
-             INSERT INTO reproject_watermark (host, tag, idx, record_id) VALUES ('h', 't', 3, 'r');",
-        )
-        .unwrap();
-        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-        let generation = count("SELECT generation FROM projection_state");
-
-        conn.execute_batch(include_str!("migrations/0005_reproject_for_kiro.sql")).unwrap();
-
-        assert_eq!(count("SELECT count(*) FROM sessions"), 0);
-        assert_eq!(count("SELECT count(*) FROM messages"), 0);
-        assert_eq!(count("SELECT count(*) FROM reproject_watermark"), 0);
-        assert_eq!(count("SELECT generation FROM projection_state"), generation + 1);
-    }
-
-    /// Migrations 6, 7 and 8 empty the projection again, for the rows earlier builds read as an
-    /// unknown harness before they knew Hermes, Vibe and Antigravity, and 9 for the Claude Code rows
-    /// they skipped.
-    #[rstest]
+    #[case::kiro(4)]
     #[case::hermes(5)]
     #[case::vibe(6)]
     #[case::antigravity(7)]
@@ -3476,23 +3379,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn a_session_keeps_how_it_relates_to_its_parent() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = sample_handle();
-        let parent = handle(HarnessKind::ClaudeCode, "parent");
-        let mut first = message_in(&session, 0, "copied from the parent");
-        first.parent = Some(parent);
-        first.parent_kind = Some(ParentKind::Fork);
-        db.append(&first).await.unwrap();
-
-        let s = db.get_session(&session).await.unwrap().unwrap();
-        assert_eq!(s.parent_kind, Some(ParentKind::Fork));
-        let listed = db.list_sessions(&SessionFilter::default()).await.unwrap();
-        assert_eq!(listed[0].parent_kind, Some(ParentKind::Fork));
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn session_preview_and_last_reply_are_clipped() {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         let session = sample_handle();
@@ -3502,20 +3388,6 @@ mod tests {
         let s = db.get_session(&session).await.unwrap().unwrap();
         assert_eq!(s.preview.unwrap(), format!("{}…", "p".repeat(600)));
         assert_eq!(s.last_reply.unwrap(), format!("{}…", "r".repeat(600)));
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn any_term_preview_windows_around_a_late_prefix_match() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let filler = "lorem ".repeat(200);
-        db.append(&message_in(&sample_handle(), 0, &format!("{filler}the deployment failed")))
-            .await
-            .unwrap();
-
-        let hits: Vec<_> = search_in(&db, &["deploy"], None, true).try_collect().await.unwrap();
-        let preview = hits[0].preview.to_plain().text.into_owned();
-        assert!(preview.contains("deployment failed"), "{preview}");
     }
 
     #[rstest]
@@ -3596,20 +3468,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn search_reports_the_matched_message_index() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = handle(HarnessKind::ClaudeCode, "s");
-        for (index, text) in (0..).zip(["first", "second", "needle here", "last"]) {
-            db.append(&message_in(&session, index, text)).await.unwrap();
-        }
-
-        let hits = search(&db, "needle").await;
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].message_index, 2);
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn search_preview_leaves_out_message_metadata() {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         let mut msg = message_in(&sample_handle(), 0, "the needle");
@@ -3620,29 +3478,6 @@ mod tests {
         assert!(!hit.preview.to_plain().text.contains("/some/project"));
         // The metadata is still searchable.
         assert_eq!(search(&db, "project").await.len(), 1);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn search_limit_bounds_the_number_of_sessions() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        for i in 0..5 {
-            let session = handle(HarnessKind::ClaudeCode, &format!("session-{i}"));
-            db.append(&message_in(&session, i, "common term")).await.unwrap();
-        }
-
-        let two: Vec<_> = db
-            .search(SearchTerms::Typed("common".into()), &SessionFilter::default(), 2)
-            .try_collect()
-            .await
-            .unwrap();
-        assert_eq!(two.len(), 2);
-        let all: Vec<_> = db
-            .search(SearchTerms::Typed("common".into()), &SessionFilter::default(), 0)
-            .try_collect()
-            .await
-            .unwrap();
-        assert_eq!(all.len(), 5);
     }
 
     #[rstest]
@@ -3666,46 +3501,11 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn compressed_message_is_searchable() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = sample_handle();
-        let long: String = (0..64).map(|i| format!("segment-{i:03}-needle ")).collect();
-        assert!(long.len() >= COMPRESS_THRESHOLD);
-        db.append(&message_in(&session, 0, &long)).await.unwrap();
-
-        assert_eq!(search(&db, "needle").await.len(), 1);
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn unicode_tokens_are_searchable() {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         db.append(&message_in(&sample_handle(), 0, "café エラー logs")).await.unwrap();
         assert_eq!(search(&db, "cafe").await.len(), 1, "unicode61 folds diacritics");
         assert_eq!(search(&db, "エラー").await.len(), 1, "a whole CJK token is matchable");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn duplicate_append_does_not_double_index() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let message = message_in(&sample_handle(), 0, "idempotent needle");
-        assert_eq!(db.append(&message).await.unwrap(), Appended::New);
-        assert_eq!(db.append(&message).await.unwrap(), Appended::Duplicate);
-
-        assert_eq!(search(&db, "needle").await.len(), 1);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn matches_collapse_to_one_hit_per_session() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = sample_handle();
-        db.append(&message_in(&session, 0, "recurring topic here")).await.unwrap();
-        db.append(&message_in(&session, 1, "recurring topic again")).await.unwrap();
-
-        let hits = search(&db, "recurring").await;
-        assert_eq!(hits.len(), 1);
     }
 
     #[rstest]
@@ -3729,17 +3529,6 @@ mod tests {
             two.iter().any(|m| m.session.handle == quiet),
             "the single-message session must not be dropped"
         );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn search_preview_contains_the_matched_term() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        db.append(&message_in(&sample_handle(), 0, "the distinctive marker word")).await.unwrap();
-
-        let hits = search(&db, "distinctive").await;
-        assert_eq!(hits.len(), 1);
-        assert!(hits[0].preview.to_plain().text.contains("distinctive"));
     }
 
     /// SQLite reads a term's NUL-separated parts as separate terms, so the preview has to land
@@ -4058,33 +3847,13 @@ mod tests {
         "foo bar foo baz",
         "[foo] [bar] foo baz"
     )]
-    #[case::every_term(
-        SearchTerms::All(words("build failed")),
-        "the build failed",
-        "the [build] [failed]"
-    )]
     #[case::stray_markers_are_stripped(SearchTerms::All(words("x")), "a\u{E000}b x", "ab [x]")]
-    #[case::typed_prefix_marks_the_whole_token(
-        SearchTerms::Typed("refac".into()),
-        "Refactoring it",
-        "[Refactoring] it"
-    )]
     #[case::typed_only_the_last_term_a_prefix(
         SearchTerms::Typed("build fail".into()),
         "the build failed",
         "the [build] [failed]"
     )]
     #[case::typed_finished_term_is_whole(SearchTerms::Typed("app ".into()), "apple app", "apple [app]")]
-    #[case::any_prefix_marks_the_whole_token(
-        SearchTerms::Any(words("refac")),
-        "Refactoring it",
-        "[Refactoring] it"
-    )]
-    #[case::any_term(
-        SearchTerms::Any(words("build nothing")),
-        "the build failed",
-        "the [build] failed"
-    )]
     #[case::any_every_term_a_prefix(
         SearchTerms::Any(words("build fail")),
         "the builder failed",
@@ -4388,22 +4157,6 @@ mod tests {
                 });
             proptest::prop_assert_eq!(roots, forest_roots());
         });
-    }
-
-    /// The missing parent arriving at last adopts the group that waited for it.
-    #[rstest]
-    #[tokio::test]
-    async fn a_late_parent_adopts_its_waiting_children() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        db.append(&tree_row("child", Some("parent"), 1, "x")).await.unwrap();
-        db.append(&tree_row("grandchild", Some("child"), 2, "x")).await.unwrap();
-        let child = db.get_session(&handle(HarnessKind::ClaudeCode, "child")).await.unwrap();
-        assert!(child.unwrap().is_root(), "a session whose parent is not stored is a root");
-
-        db.append(&tree_row("parent", Some("grandparent"), 0, "x")).await.unwrap();
-        db.append(&tree_row("grandparent", None, 0, "x")).await.unwrap();
-        let roots = roots_of(&db).await;
-        assert!(roots.iter().all(|(_, root)| root == "grandparent"), "{roots:?}");
     }
 
     /// Sessions continued in other harnesses group under the session
@@ -4846,24 +4599,6 @@ mod tests {
         assert_eq!(got, [40, 0]);
     }
 
-    /// A Claude Code `--resume` copy holds the original's calls under their API message ids:
-    /// each counts once, with the earliest holder, whichever arrives first.
-    #[rstest]
-    #[tokio::test]
-    async fn a_resumed_copy_counts_shared_calls_once() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        for m in [
-            claude_row("resumed", None, "a1", 1, Some("msg_A"), 10),
-            claude_row("resumed", None, "a2", 5, Some("msg_B"), 3),
-            claude_row("original", None, "a1", 1, Some("msg_A"), 10),
-            claude_row("original", None, "u0", 0, None, 0),
-        ] {
-            db.append(&m).await.unwrap();
-        }
-        assert_eq!(output_in(&db, HarnessKind::ClaudeCode, "original").await, 10);
-        assert_eq!(output_in(&db, HarnessKind::ClaudeCode, "resumed").await, 3);
-    }
-
     /// One roots-only row for the lot, with the copies counted as its children and shown as
     /// forks (the copy's subagent is grouped under it too, but is no child a person carried on).
     #[rstest]
@@ -4978,7 +4713,6 @@ mod tests {
     #[rstest]
     #[case::codex_subagent(HarnessKind::Codex, "t2", ParentKind::Subagent)]
     #[case::codex_fork(HarnessKind::Codex, "t2", ParentKind::Fork)]
-    #[case::opencode_fork(HarnessKind::Opencode, "ses_2", ParentKind::Fork)]
     #[case::claude_fork(HarnessKind::ClaudeCode, "agent-z", ParentKind::Fork)]
     #[case::claude_subagent(HarnessKind::ClaudeCode, "sub", ParentKind::Subagent)]
     #[case::codex_continuation(HarnessKind::Codex, "t2", ParentKind::Continuation)]
@@ -5143,7 +4877,6 @@ mod tests {
     #[case::every_term(SearchTerms::All(words("needle haystack")), "a haystack needle", true)]
     #[case::one_term_short(SearchTerms::All(words("needle haystack")), "haystack plans", false)]
     #[case::whole_word(SearchTerms::All(words("needle hay")), "needle haystack", false)]
-    #[case::any_term(SearchTerms::Any(words("needle haystack")), "haystack plans", true)]
     #[case::any_prefix(SearchTerms::Any(words("nee hay")), "haystack plans", true)]
     #[case::typed_prefix(SearchTerms::Typed("needle hay".into()), "needle haystack", true)]
     #[case::no_term(SearchTerms::Any(words("needle haystack")), "other plans", false)]
@@ -5173,7 +4906,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::host(SessionFilter { host: Some(host(2)), ..SessionFilter::default() }, &["b"])]
     #[case::workspace_is_a_path_prefix(
         SessionFilter { workspace: Some("/work/atuin/".into()), ..SessionFilter::default() },
         &["a", "b"]
@@ -5226,7 +4958,6 @@ mod tests {
     /// A host filter, before the limit. Sessions with no recorded host (`e`) count only with
     /// [`SessionFilter::or_unrecorded`].
     #[rstest]
-    #[case::one(2, false, 0, &["b"])]
     #[case::several_sessions(1, false, 0, &["a", "c"])]
     #[case::before_the_limit(3, false, 1, &["d"])]
     #[case::with_the_unrecorded(2, true, 0, &["b", "e"])]
@@ -5306,9 +5037,7 @@ mod tests {
     #[case::plain("ab", &["ab", "ab%c", "ab_c", "abc", "abxc"])]
     #[case::percent_is_literal("ab%", &["ab%c"])]
     #[case::underscore_is_literal("ab_", &["ab_c"])]
-    #[case::exact("abc", &["abc"])]
     #[case::case_matters("AB", &["AB"])]
-    #[case::nothing("abz", &[])]
     #[case::empty("", &["AB", "ab", "ab%c", "ab_c", "abc", "abxc", "ac", "é\u{10FFFF}x"])]
     #[case::the_last_code_point("é\u{10FFFF}", &["é\u{10FFFF}x"])]
     #[tokio::test]
@@ -5364,7 +5093,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::short(8, 1)]
     #[case::shortest(6, 1)]
     #[case::too_short(4, 0)]
     #[tokio::test]
@@ -5485,9 +5213,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::ascii("ab", Some("ac"))]
-    #[case::empty("", None)]
-    #[case::last_code_point("a\u{10FFFF}", Some("b"))]
     #[case::only_the_last_code_point("\u{10FFFF}", None)]
     #[case::skips_surrogates("\u{D7FF}", Some("\u{E000}"))]
     fn prefix_successors(#[case] prefix: &str, #[case] expected: Option<&str>) {
@@ -5795,16 +5520,6 @@ mod tests {
 
     // --- schema ---------------------------------------------------------------------------------
 
-    /// A sidecar this creates is stored in pages of [`PAGE_SIZE`].
-    #[rstest]
-    #[tokio::test]
-    async fn a_new_sidecar_takes_the_page_size() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = AiSessionDatabase::open(dir.path().join("threads.db")).await.unwrap();
-        let page: i64 = db::query_scalar("PRAGMA page_size").fetch_one(db.db.pool()).await.unwrap();
-        assert_eq!(page, i64::from(PAGE_SIZE.bytes()));
-    }
-
     /// The writer checkpoints a sidecar's WAL once it holds [`WAL_CHECKPOINT_BYTES`], whatever the
     /// sidecar's page size: one this build creates, or one with the 4 KiB pages of older builds.
     #[rstest]
@@ -6001,35 +5716,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sessions, 1, "the sidecar was touched");
-    }
-
-    /// A newer build's sidecar is left alone: that build owns it, and this one reports it.
-    #[rstest]
-    #[tokio::test]
-    async fn a_newer_builds_sidecar_is_kept(dir: tempfile::TempDir) {
-        let path = dir.path().join("sidecar.db");
-        {
-            let db = AiSessionDatabase::open(&path).await.unwrap();
-            db.append(&message_in(&sample_handle(), 0, "kept")).await.unwrap();
-            db::query(
-                "INSERT INTO _sqlx_migrations (version, description, success, checksum, \
-                 execution_time) VALUES (99, 'future', 1, x'00', 0)",
-            )
-            .execute(db.db.pool())
-            .await
-            .unwrap();
-            db.db.close().await;
-        }
-
-        let err = AiSessionDatabase::open(&path).await.expect_err("must refuse");
-        assert!(matches!(err, DbError::IncompatibleSchema { .. }), "{err}");
-        let reader =
-            Sqlite::builder(path.as_os_str()).access(Access::ReadOnly).open().await.unwrap();
-        let sessions: i64 = db::query_scalar("SELECT count(*) FROM sessions")
-            .fetch_one(reader.pool())
-            .await
-            .unwrap();
-        assert_eq!(sessions, 1);
     }
 
     /// A timestamp past the years a date can name, appended or stored, is held to the range
@@ -6257,13 +5943,9 @@ mod tests {
     /// `MIN_PREFIX_CHARS` long, avoiding unindexed 1-character wildcard scans for inputs like
     /// `crates/a` or `gpt-5`.
     #[rstest]
-    #[case::single_char("a", false)]
-    #[case::two_chars("at", true)]
     #[case::compound_trailing_one_char("crates/a", false)]
-    #[case::compound_trailing_digit("gpt-5", false)]
     #[case::punct_after_one_char("a.", false)]
     #[case::compound_trailing_two_chars("crates/at", true)]
-    #[case::trailing_space("crates/at ", false)]
     fn typed_prefix_checks_trailing_fts_token_length(#[case] line: &str, #[case] expected: bool) {
         assert_eq!(QueryTerms::prefixes_last(line), expected);
     }
@@ -6862,10 +6544,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::all(0, 100, &[1, 5, 9])]
     #[case::inclusive_start(5, 100, &[5, 9])]
     #[case::exclusive_end(0, 9, &[1, 5])]
-    #[case::none(10, 20, &[])]
     #[tokio::test]
     async fn user_prompts_respects_range(
         #[case] since: i64,

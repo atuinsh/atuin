@@ -289,6 +289,7 @@ mod tests {
     #[case("AXCheckBox", Some("AXSegment"), Context::Application, Role::Controls)]
     #[case("AXCheckBox", None, Context::Application, Role::Label)]
     #[case("AXGroup", Some("AXCodeStyleGroup"), Context::Document, Role::InlineText)]
+    #[case("AXGroup", Some("AXLandmarkMain"), Context::Document, Role::Container)]
     #[case("AXListMarker", None, Context::Document, Role::Controls)]
     #[case("AXGroup", None, Context::Document, Role::Container)]
     fn ax_roles_map_to_roles(

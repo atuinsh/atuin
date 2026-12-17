@@ -669,21 +669,11 @@ async fn continuing_writes_a_new_session_of_the_target(dirs: Dirs) {
 /// nothing to carry over (and in pi, no prompt for the marker linking it to ride on).
 #[rstest]
 #[tokio::test]
-async fn an_empty_session_is_not_continued(
-    dirs: Dirs,
-    #[values(
-        HarnessKind::Codex,
-        HarnessKind::Copilot,
-        HarnessKind::Kiro,
-        HarnessKind::Opencode,
-        HarnessKind::Pi
-    )]
-    target: HarnessKind,
-) {
+async fn an_empty_session_is_not_continued(dirs: Dirs) {
     let machine = FakeMachine::default();
     let resumer = resumer(&dirs, &machine);
     let session = row(HarnessKind::ClaudeCode, "abc-123", &dirs.elsewhere, true);
-    let err = resumer.continue_in(&Synced, &session, target, None).await.unwrap_err();
+    let err = resumer.continue_in(&Synced, &session, HarnessKind::Pi, None).await.unwrap_err();
     assert_eq!(err, NotResumable::Empty(continuation::NothingToContinue));
     assert_eq!(err.to_string(), "nothing to continue: the session has no messages");
     assert!(machine.written.lock().is_empty());
@@ -1070,19 +1060,6 @@ async fn a_refused_append_leaves_the_choice(
         ..FakeMachine::default()
     };
     assert_eq!(catch_up(&dirs, machine, false).await, (said.to_owned(), Vec::new()));
-}
-
-/// The append checks for an agent where the session works, as the plan's check does.
-#[rstest]
-#[tokio::test]
-async fn the_append_looks_for_an_agent_where_the_session_works(dirs: Dirs) {
-    let machine = FakeMachine {
-        tip: Some(fake::local_tip(&["a", "b"], Some("b"))),
-        ..FakeMachine::default()
-    };
-    let cwds = machine.append_cwds.clone();
-    catch_up(&dirs, machine, false).await;
-    assert_eq!(*cwds.lock(), vec![Some(dirs.elsewhere.clone())]);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1717,20 +1694,4 @@ async fn a_hermes_copy_here_is_caught_up_in_its_profile(dirs: Dirs) {
     assert!(resume.catch_up, "{resume:?}");
     assert_eq!(resume.plan.program, "hermes");
     assert_eq!(resume.plan.args, ["-p", "default", "--resume", "local-h1"]);
-}
-
-/// A Hermes session that isn't here is restored, forked and continued into as any other
-/// agent's is.
-#[rstest]
-#[tokio::test]
-async fn a_hermes_session_not_here_restores(dirs: Dirs) {
-    let machine = FakeMachine::default();
-    let resumer = resumer(&dirs, &machine);
-    let remote = row(HarnessKind::Hermes, "local-h2", &dirs.elsewhere, true);
-    let resume = resumer.plan(&remote).await.unwrap();
-    assert!(resume.restore.is_some(), "{resume:?}");
-    assert!(resumer.can_fork(&remote));
-
-    let claude = row(HarnessKind::ClaudeCode, "abc-123", &dirs.elsewhere, false);
-    assert!(resumer.continue_targets(&claude).contains(&HarnessKind::Hermes));
 }

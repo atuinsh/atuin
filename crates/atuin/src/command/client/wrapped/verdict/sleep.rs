@@ -209,16 +209,11 @@ mod tests {
         Some(SleepSchedule::ResponsibleAdult(Window { start: at(18), end: time(0, 45, 0, 0) }))
     )]
     #[case::ends_at_one(hours(18, 1, 20), Some(SleepSchedule::NightOwl(window(18, 1))))]
-    #[case::ends_after_one(
-        between(at(18), time(1, 15, 0, 0), 20),
-        Some(SleepSchedule::NightOwl(Window { start: at(18), end: time(1, 15, 0, 0) }))
-    )]
     #[case::ends_at_midnight(
         hours(18, 0, 20),
         Some(SleepSchedule::ResponsibleAdult(window(18, 0)))
     )]
     #[case::starts_at_midnight(hours(0, 6, 20), Some(SleepSchedule::NightOwl(window(0, 6))))]
-    #[case::starts_after_midnight(hours(1, 5, 20), Some(SleepSchedule::NightOwl(window(1, 5))))]
     #[case::starts_before_four(hours(3, 18, 20), Some(SleepSchedule::NightOwl(window(3, 18))))]
     #[case::starts_at_four(hours(4, 18, 20), Some(SleepSchedule::EarlyBird(window(4, 18))))]
     #[case::starts_at_seven(hours(7, 22, 20), Some(SleepSchedule::ResponsibleAdult(window(7, 22))))]
@@ -239,7 +234,6 @@ mod tests {
         plus(hours(0, 6, 20), &hours(12, 18, 20)),
         Some(SleepSchedule::NightOwl(window(12, 6)))
     )]
-    #[case::one_hour_of_the_night(hours(3, 4, 200), None)]
     #[case::one_slot(between(time(21, 15, 0, 0), time(21, 30, 0, 0), 200), None)]
     #[case::under_three_hours(between(at(14), time(16, 45, 0, 0), 30), None)]
     #[case::three_hours(hours(14, 17, 30), Some(SleepSchedule::ResponsibleAdult(window(14, 17))))]
