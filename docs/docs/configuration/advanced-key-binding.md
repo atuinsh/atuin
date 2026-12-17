@@ -202,6 +202,7 @@ Note: `select-next` and `select-previous` respect the `invert` setting. When `in
 | `return-original` | Close the TUI and return the original command line text |
 | `return-query` | Close the TUI and return the current search query |
 | `copy` | Copy the selected entry to the clipboard |
+| `edit-accept` | Open the selected entry in `$FCEDIT`/`$VISUAL`/`$EDITOR` (fc-style); executes the edited command on save |
 | `delete` | Delete the selected entry from history |
 | `delete-all` | Delete **all** history entries matching the selected command text |
 | `exit` | Exit the TUI (behavior depends on the `exit_mode` setting) |
@@ -213,6 +214,8 @@ Note: `select-next` and `select-previous` respect the `invert` setting. When `in
 | `clear-context` | Return to the initial [context](../guide/advanced-usage.md#context-switch) |
 
 The difference between `accept` and `return-selection`: `accept` runs the command immediately when the TUI closes, while `return-selection` places it on your command line for further editing before you press enter. The `enter_accept` setting controls which of these the default `enter` key uses.
+
+`edit-accept` opens the selected command in your editor, like `fc`. Save and quit to run the edited command. To cancel, exit the editor with a non-zero status (`:cq` in vim) or empty the file, and nothing runs.
 
 `accept-cd` and `return-cd` are bound to `g` and `G` in prefix mode (`ctrl-a g`, `ctrl-a G`); see [Jumping to a command's directory](#jumping-to-a-commands-directory). They act like `accept` and `return-selection`, but return a command changing to the entry's directory:
 
