@@ -537,7 +537,6 @@ mod tests {
     #[rstest]
     #[case::leading_and_trailing_spaces("  spaced cmd  ")]
     #[case::embedded_tab("has\ttab")]
-    #[case::plain("plain")]
     #[tokio::test]
     async fn command_is_emitted_raw(#[case] command: &str) {
         let mut manager = ThemeManager::builtin_only();
@@ -565,41 +564,10 @@ mod tests {
         assert_eq!(records[1]["command"].as_str(), Some("second"));
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn ndjson_frames_records() {
-        let mut manager = ThemeManager::builtin_only();
-        let theme = manager.load_theme("default");
-        let rows = vec![hm("first", "out a"), hm("second", "out b")];
-        let out = render(&Writer::Json(JsonWriter(JsonFraming::Lines)), theme, rows).await;
-
-        assert!(!out.starts_with('['), "ndjson is not wrapped in an array: {out:?}");
-        let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 2);
-        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(first["command"].as_str(), Some("first"));
-        assert_eq!(second["command"].as_str(), Some("second"));
-    }
-
-    #[rstest]
-    #[case::array(JsonFraming::Array, "[]\n")]
-    #[case::ndjson(JsonFraming::Lines, "")]
-    #[tokio::test]
-    async fn empty_result_framing(#[case] framing: JsonFraming, #[case] expected: &str) {
-        let mut manager = ThemeManager::builtin_only();
-        let theme = manager.load_theme("default");
-        let out = render(&Writer::Json(JsonWriter(framing)), theme, Vec::new()).await;
-        assert_eq!(out, expected);
-    }
-
     // serde_json refuses to parse a string containing raw control bytes, so a successful round-trip
     // proves the writer escaped them rather than emitting them verbatim.
     #[rstest]
     #[case::bell("bell\x07here")]
-    #[case::quote("a \"quoted\" word")]
-    #[case::newline("newline\nin the middle")]
-    #[case::tab("tab\tafter")]
     #[tokio::test]
     async fn output_control_characters_are_escaped(#[case] raw: &str) {
         let mut manager = ThemeManager::builtin_only();

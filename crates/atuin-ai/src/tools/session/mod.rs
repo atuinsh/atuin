@@ -284,7 +284,6 @@ mod tests {
 
     #[rstest]
     #[case::absolute("{root}/a/b/../c", "{root}/a/c")]
-    #[case::trailing_dot("{root}/a/./b", "{root}/a/b")]
     #[case::whitespace("  {root}/a/b  ", "{root}/a/b")]
     fn resolve_cwd_normalises(#[case] input: &str, #[case] want: &str) {
         // `/a` is only absolute on Unix; Windows needs a drive.

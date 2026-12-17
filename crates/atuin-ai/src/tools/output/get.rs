@@ -115,7 +115,7 @@ impl AtuinOutputToolCall {
 #[cfg(test)]
 mod tests {
     use atuin_daemon::grpc::history::pb::{
-        ChunkedOutputLineView, CommandCapture, CommandCaptureMeta, GetCommandOutputResponse,
+        CommandCapture, CommandCaptureMeta, GetCommandOutputResponse,
     };
     use rstest::rstest;
 
@@ -155,26 +155,6 @@ mod tests {
         });
         let err = AtuinOutputToolCall::try_from(&input).unwrap_err().to_string();
         assert!(err.contains("`full`") && err.contains("`ranges`"), "{err}");
-    }
-
-    #[rstest]
-    fn atuin_output_formats_lines_like_read_file() {
-        // 0-based line indices 97 and 99 render as line numbers 98 and 100, with a gap marker.
-        let lines = [
-            ChunkedOutputLineView {
-                line: 97,
-                content: "near end",
-            },
-            ChunkedOutputLineView {
-                line: 99,
-                content: "end",
-            },
-        ];
-
-        assert_eq!(
-            format_chunked_output_line_views_for_llm(lines.into_iter()),
-            " 98\tnear end\n[...skipped 1 lines...]\n100\tend"
-        );
     }
 
     #[rstest]

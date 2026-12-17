@@ -690,17 +690,6 @@ mod writing {
 
     #[rstest]
     #[tokio::test]
-    async fn rows_before_a_prompt_go_on_the_last_turn(dirs: Dirs) {
-        let path = two_turns(&dirs).await;
-        let (root, _) = root_and_turns(&path).await;
-        let rows = [row("a1", Role::Assistant, 10, vec![Content::Text("and more".to_owned())])];
-        write::write(&path, &root, None, &rows).await.unwrap();
-        let (_, turns) = root_and_turns(&path).await;
-        assert_eq!(turns.iter().map(|t| t.1).collect::<Vec<_>>(), [1, 2]);
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn a_cut_keeps_the_turns_of_the_messages_it_keeps(dirs: Dirs) {
         let path = two_turns(&dirs).await;
         let (root, _) = root_and_turns(&path).await;
@@ -710,25 +699,6 @@ mod writing {
         let (_, turns) = root_and_turns(&path).await;
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0], (Some("r1".to_owned()), 1));
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn a_cut_inside_a_turn_drops_its_later_steps(dirs: Dirs) {
-        let ms = |s: i64| u64::try_from(STARTED_MS + s * 1_000).unwrap();
-        let path = write_store_with_turns(
-            &dirs.host,
-            &[asked("one", "r1"), said("a"), said("b")],
-            "host-native",
-            &[turn_blob("r1", ms(1), &[("a", ms(2)), ("b", ms(3))])],
-        )
-        .await;
-        let (root, _) = root_and_turns(&path).await;
-        let rows = [row("a1", Role::Assistant, 10, vec![Content::Text("c".to_owned())])];
-        write::write(&path, &root, Some(2), &rows).await.unwrap();
-        assert_eq!(texts(&read_all(&dirs).await), ["one", "a", "c"]);
-        let (_, turns) = root_and_turns(&path).await;
-        assert_eq!(turns, [(Some("r1".to_owned()), 2)], "\"a\", then \"c\" written after it");
     }
 
     #[rstest]

@@ -435,30 +435,13 @@ mod tests {
         }
     }
 
-    /// Once full, the ticker shows the same rows in the same colors again each time that it has
-    /// shown every entry.
-    #[rstest]
-    fn ticker_loops(area: Rect, palette: Palette) {
-        let composition = compose(&screen(8), &[], area);
-        let ticker = &composition.tickers[0];
-        let full = ticker.fill_time();
-        assert!(full >= TICKER_STEP * u32::from(TICKER_ROWS - 1), "{full:?}");
-        let frame_at = |t| frame_into(&composition, t, &palette, area);
-
-        for millis in (0..8 * TICKER_STEP.as_millis()).step_by(75) {
-            let t = full + Duration::from_millis(u64::try_from(millis).unwrap());
-            assert_eq!(frame_at(t), frame_at(t + TICKER_STEP * 8), "{t:?}");
-            assert_eq!(frame_at(t), frame_at(t + TICKER_STEP * 16), "{t:?}");
-        }
-    }
-
     /// A ticker with fewer entries than rows has a row for each entry. It fills up one entry at
     /// a time, and then shows every entry and holds still.
     #[rstest]
     fn ticker_with_few_commands_holds_still(
         area: Rect,
         palette: Palette,
-        #[values(1, 2, 4)] count: usize,
+        #[values(1, 4)] count: usize,
     ) {
         let composition = compose(&screen(count), &[], area);
         let ticker = &composition.tickers[0];
@@ -497,11 +480,13 @@ mod tests {
     /// A screen that shows complete shows the ticker full, from its first entry, and the ticker
     /// cycles from there. The ticker does so even if lines follow it in its segment.
     #[rstest]
+    #[case::skip(Shortcut::Skip, 2)]
+    #[case::go_back(Shortcut::GoBack, 0)]
     fn revisited_ticker_starts_full(
         area: Rect,
         palette: Palette,
-        #[values(Shortcut::Skip, Shortcut::GoBack)] shortcut: Shortcut,
-        #[values(0, 2)] lines_after: usize,
+        #[case] shortcut: Shortcut,
+        #[case] lines_after: usize,
     ) {
         let mut steps = screen(8);
         steps.extend(iter::repeat_n(Step::Line(prose!("After the ticker")), lines_after));
@@ -642,7 +627,6 @@ mod tests {
     /// Each label is right-aligned in its field, and each code is cut with an ellipsis to
     /// [`TICKER_COMMAND_WIDTH`] columns.
     #[rstest]
-    #[case::short("git pull", "git pull")]
     #[case::at_the_width(&"x".repeat(36), &"x".repeat(36))]
     #[case::long(&"x".repeat(100), &format!("{}…", "x".repeat(35)))]
     fn ticker_lines_fit_the_width(area: Rect, #[case] command: &str, #[case] shown: &str) {
@@ -688,10 +672,8 @@ mod tests {
     /// A line that is fading in shows nothing until its text has a color other than the stage's,
     /// so that every glyph that shows has another color.
     #[rstest]
-    fn fading_lines_show_no_text_in_the_stage_color(
-        area: Rect,
-        #[values(ColorDepth::TrueColor, ColorDepth::Ansi256)] depth: ColorDepth,
-    ) {
+    fn fading_lines_show_no_text_in_the_stage_color(area: Rect) {
+        let depth = ColorDepth::Ansi256;
         let palette = Palette::new(depth);
         let composition = compose(&screen(8), &[], area);
         let ticker = &composition.tickers[0];

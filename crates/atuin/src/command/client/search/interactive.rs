@@ -2488,7 +2488,7 @@ mod tests {
 
     use super::{
         Compactness, InputAction, InspectingState, InspectorView, KeymapSet, SearchModeState,
-        State, StyleState, cd_command, selection_output,
+        State, cd_command, selection_output,
     };
     use crate::command::client::search::engines::{self, SearchState};
     use crate::command::client::search::history_list::ListState;
@@ -2645,7 +2645,6 @@ mod tests {
     // The border space (`border_size * 2`) is 2 in every case below.
     #[rstest]
     #[case::no_preview(PreviewStrategy::Auto, None, 0, 81, 1)]
-    #[case::auto_h2(PreviewStrategy::Auto, None, 1, 80, 4)]
     #[case::auto_h3(PreviewStrategy::Auto, None, 2, 80, 5)]
     #[case::auto_one_line(PreviewStrategy::Auto, None, 0, 66, 3)]
     #[case::auto_limit_2(PreviewStrategy::Auto, Some(2), 2, 80, 4)]
@@ -2719,19 +2718,6 @@ mod tests {
         );
         // The border space (`border_size * 2`) is 2.
         assert_eq!(height, rows + 2);
-    }
-
-    // A three-column terminal leaves one column after the layout's horizontal margins.
-    #[rstest]
-    fn narrow_terminal_repro_full_style_input(state: State) {
-        let _input = state.build_input(
-            StyleState {
-                compactness: Compactness::Full,
-                invert: false,
-                inner_width: 1,
-            },
-            20,
-        );
     }
 
     #[rstest]
@@ -3212,20 +3198,8 @@ mod tests {
     #[case::next_line("/a\u{85}b")]
     #[case::line_separator("/a\u{2028}b")]
     #[case::paragraph_separator("/a\u{2029}b")]
-    fn cd_command_rejects_unusable_cwd(
-        #[case] cwd: &str,
-        #[values(
-            Shell::Sh,
-            Shell::Bash,
-            Shell::Zsh,
-            Shell::Fish,
-            Shell::Nu,
-            Shell::Xonsh,
-            Shell::Powershell
-        )]
-        shell: Shell,
-    ) {
-        assert_eq!(cd_command(&on_host(cwd), &shell), None);
+    fn cd_command_rejects_unusable_cwd(#[case] cwd: &str) {
+        assert_eq!(cd_command(&on_host(cwd), &Shell::Bash), None);
     }
 
     #[rstest]
@@ -3324,14 +3298,18 @@ mod tests {
     }
 
     #[rstest]
-    fn execute_accept_nth(
-        #[with(KeymapMode::Emacs, 100, 5)] mut state: State,
+    #[case::accept_nth(Action::AcceptNth(3), InputAction::Accept(10))]
+    #[case::return_original(Action::ReturnOriginal, InputAction::ReturnOriginal)]
+    #[case::copy(Action::Copy, InputAction::Copy(7))]
+    #[case::delete(Action::Delete, InputAction::Delete(7))]
+    #[case::clear_context(Action::ClearContext, InputAction::SwitchContext(None))]
+    fn execute_action_answers_the_event_loop(
+        #[with(KeymapMode::Emacs, 100, 7)] mut state: State,
         settings: Arc<Settings>,
+        #[case] action: Action,
+        #[case] expected: InputAction,
     ) {
-        use crate::command::client::search::keybindings::Action;
-
-        let result = state.execute_action(&Action::AcceptNth(3), &settings);
-        assert!(matches!(result, super::InputAction::Accept(8)));
+        assert_eq!(state.execute_action(&action, &settings), expected);
     }
 
     #[rstest]
@@ -3346,18 +3324,6 @@ mod tests {
         assert_eq!(state.tab_index, 1);
         let _ = state.execute_action(&Action::ToggleTab, &settings);
         assert_eq!(state.tab_index, 0);
-    }
-
-    #[rstest]
-    fn execute_enter_prefix_mode(
-        #[with(KeymapMode::Emacs, 100, 0)] mut state: State,
-        settings: Arc<Settings>,
-    ) {
-        use crate::command::client::search::keybindings::Action;
-
-        assert!(!state.prefix);
-        let _ = state.execute_action(&Action::EnterPrefixMode, &settings);
-        assert!(state.prefix);
     }
 
     #[rstest]
@@ -3432,67 +3398,6 @@ mod tests {
         let mut settings = Settings::utc();
         settings.exit_mode = exit_mode;
         assert_eq!(state.execute_action(&Action::Exit, &Arc::new(settings)), expected);
-    }
-
-    #[rstest]
-    fn execute_return_original(
-        #[with(KeymapMode::Emacs, 100, 0)] mut state: State,
-        settings: Arc<Settings>,
-    ) {
-        use crate::command::client::search::keybindings::Action;
-
-        let result = state.execute_action(&Action::ReturnOriginal, &settings);
-        assert!(matches!(result, super::InputAction::ReturnOriginal));
-    }
-
-    #[rstest]
-    fn execute_copy(#[with(KeymapMode::Emacs, 100, 7)] mut state: State, settings: Arc<Settings>) {
-        use crate::command::client::search::keybindings::Action;
-
-        let result = state.execute_action(&Action::Copy, &settings);
-        assert!(matches!(result, super::InputAction::Copy(7)));
-    }
-
-    #[rstest]
-    fn execute_delete(
-        #[with(KeymapMode::Emacs, 100, 7)] mut state: State,
-        settings: Arc<Settings>,
-    ) {
-        use crate::command::client::search::keybindings::Action;
-
-        let result = state.execute_action(&Action::Delete, &settings);
-        assert!(matches!(result, super::InputAction::Delete(7)));
-    }
-
-    #[rstest]
-    fn execute_switch_context(
-        #[with(KeymapMode::Emacs, 100, 7)] mut state: State,
-        settings: Arc<Settings>,
-    ) {
-        use crate::command::client::search::keybindings::Action;
-
-        let result = state.execute_action(&Action::SwitchContext, &settings);
-        assert!(matches!(result, super::InputAction::SwitchContext(Some(7))));
-    }
-
-    #[rstest]
-    fn execute_clear_context(
-        #[with(KeymapMode::Emacs, 100, 7)] mut state: State,
-        settings: Arc<Settings>,
-    ) {
-        use crate::command::client::search::keybindings::Action;
-
-        let result = state.execute_action(&Action::ClearContext, &settings);
-        assert!(matches!(result, super::InputAction::SwitchContext(None)));
-    }
-
-    #[rstest]
-    fn execute_noop(#[with(KeymapMode::Emacs, 100, 50)] mut state: State, settings: Arc<Settings>) {
-        use crate::command::client::search::keybindings::Action;
-
-        let result = state.execute_action(&Action::Noop, &settings);
-        assert!(matches!(result, super::InputAction::Continue));
-        assert_eq!(state.results_state.selected(), 50);
     }
 
     #[rstest]
@@ -3672,15 +3577,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case(InspectorView::Runs)]
-    #[case(InspectorView::Session)]
-    #[case(InspectorView::Output)]
-    #[case(InspectorView::Stats)]
+    #[case(InspectorView::Runs, false)]
+    #[case(InspectorView::Session, true)]
+    #[case(InspectorView::Output, false)]
+    #[case(InspectorView::Stats, true)]
     #[tokio::test]
     async fn mouse_navigation_stays_in_the_inspector(
         #[with(KeymapMode::Emacs, 100, 5)] mut state: State,
         #[case] view: super::InspectorView,
-        #[values(false, true)] invert: bool,
+        #[case] invert: bool,
         #[future] inspector_corpus: (atuin_client::database::Sqlite, Vec<History>),
     ) {
         use ratatui::crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};

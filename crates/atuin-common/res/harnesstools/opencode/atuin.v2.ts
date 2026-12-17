@@ -4,6 +4,10 @@
  * Tracks shell commands executed by opencode in Atuin history with author
  * `opencode`. (opencode 1.x takes a plugin of another shape: `atuin hook
  * install opencode` installs the one for the opencode it finds.)
+ * atuin:prompt-hook:begin
+ *
+ * It also adds recent desktop activity to each prompt that the user submits.
+ * atuin:prompt-hook:end
  *
  * Install with:
  *   atuin setup --only --agent-history
@@ -18,6 +22,10 @@ const ATUIN_AUTHOR = "opencode";
 // the shell's PATH.
 const ATUIN = "atuin";
 const ATUIN_TIMEOUT_MS = 10_000;
+// atuin:prompt-hook:begin
+// Each prompt waits for this long at most, so a stuck `atuin` can't hold up the prompt.
+const PROMPT_CONTEXT_TIMEOUT_MS = 2_000;
+// atuin:prompt-hook:end
 
 const SHELL_TOOL = "shell";
 
@@ -73,6 +81,28 @@ interface OpencodeEvent {
 	data?: unknown;
 }
 
+// atuin:prompt-hook:begin
+// What opencode hands the session's `prompt` hook, as far as desktop context needs it.
+interface SessionPrompt {
+	readonly sessionID: string;
+	readonly delivery: "steer" | "queue";
+}
+
+// The session API as desktop context uses it, which offers more than `Hooks` declares.
+interface PromptSession {
+	get(input: { sessionID: string }): Promise<{
+		parentID?: string;
+		location: { directory: string };
+	}>;
+	synthetic(input: {
+		sessionID: string;
+		text: string;
+		delivery: "steer" | "queue";
+		resume: boolean;
+	}): Promise<unknown>;
+}
+
+// atuin:prompt-hook:end
 interface Hooks {
 	session: {
 		get(input: { sessionID: string }): Promise<{ location: { directory: string } }>;
@@ -138,6 +168,65 @@ async function sessionStarted(sessionId: string, cwd: string): Promise<void> {
 	await atuin(["hook", ATUIN_AUTHOR], cwd, JSON.stringify(event));
 }
 
+// atuin:prompt-hook:begin
+// Asks Atuin for the desktop activity since the session's last prompt. Resolves
+// to an empty string when Atuin has nothing to add, fails, or takes longer than
+// PROMPT_CONTEXT_TIMEOUT_MS, and never rejects.
+function promptContext(sessionId: string, cwd: string): Promise<string> {
+	return new Promise((resolve) => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const settle = (text: string) => {
+			clearTimeout(timer);
+			resolve(text);
+		};
+		try {
+			let output = "";
+			const child = spawn(ATUIN, ["hook", ATUIN_AUTHOR], {
+				cwd,
+				stdio: ["pipe", "pipe", "ignore"],
+			});
+			// Settles before the kill because a child that left the pipe to a
+			// grandchild closes only once the grandchild exits.
+			timer = setTimeout(() => {
+				settle("");
+				child.kill("SIGKILL");
+			}, PROMPT_CONTEXT_TIMEOUT_MS);
+			child.stdout?.setEncoding("utf8");
+			child.stdout?.on("data", (chunk: string) => {
+				output += chunk;
+			});
+			child.stdout?.on("error", () => {});
+			child.on("error", () => settle(""));
+			child.on("close", (code) => settle(code === 0 ? output.trim() : ""));
+			child.stdin?.on("error", () => {});
+			child.stdin?.end(
+				JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: sessionId, cwd }),
+			);
+		} catch {
+			// Ignore Atuin failures so the prompt is never blocked.
+			settle("");
+		}
+	});
+}
+
+// Adds the desktop activity since the session's last prompt to the session as a
+// hidden message ahead of the prompt. Subagent sessions get nothing.
+async function addPromptContext(sessions: PromptSession, event: SessionPrompt): Promise<void> {
+	const session = await sessions.get({ sessionID: event.sessionID });
+	if (session.parentID) return;
+
+	const text = await promptContext(event.sessionID, session.location.directory);
+	if (text.length === 0) return;
+
+	await sessions.synthetic({
+		sessionID: event.sessionID,
+		text,
+		delivery: event.delivery,
+		resume: false,
+	});
+}
+
+// atuin:prompt-hook:end
 // Only poll tools for sessions where the prompt hook returned an opt-in response.
 const interruptSessions = new Set<string>();
 
@@ -224,6 +313,19 @@ function exitCodeOf(call: ToolCall): number {
 function setup(ctx: Hooks) {
 	void followSessions(ctx);
 
+	// atuin:prompt-hook:begin
+	// A rejected prompt hook fails the user's prompt. opencode hands the hook, and offers the
+	// session API, with more than `Hooks` declares.
+	ctx.session.hook("prompt", (event) =>
+		swallowFailures(() =>
+			addPromptContext(
+				ctx.session as unknown as PromptSession,
+				event as unknown as SessionPrompt,
+			),
+		),
+	);
+
+	// atuin:prompt-hook:end
 	ctx.session.hook("prompt", ({ sessionID, prompt }) =>
 		swallowFailures(async () => {
 			if (!prompt.text?.trim()) return;

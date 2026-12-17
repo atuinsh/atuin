@@ -1,10 +1,10 @@
 //! Integrations and utilities for interacting with claude code.
 use std::path::PathBuf;
 
-use super::json_hooks::HookStyle;
+use super::json_hooks::{ConfigFile, HookConfig, HookEvent, HookStyle};
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
-use super::{Harness, InstallHookError, json_hooks};
+use super::{Harness, HookChanges, HookSet, InstallHookError, json_hooks};
 use crate::dirs::home_dir;
 use crate::env::var_nonempty;
 use crate::path::PathBufExt as _;
@@ -13,13 +13,13 @@ use crate::path::PathBufExt as _;
 /// - `PreToolUse` / `PostToolUse` on shell & edit tools (shell history + interrupt drain/edit tracking)
 /// - `PostToolUseFailure` on shell tools (shell failure exit code + interrupt error context)
 /// - `SessionStart`, `UserPromptSubmit`, `Stop` (thread sharing + interrupt prompt/turn lifecycle)
-const CLAUDE_HOOK_EVENTS: &[(&str, Option<&str>)] = &[
-    ("PreToolUse", Some("^(Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit)$")),
-    ("PostToolUse", Some("^(Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit)$")),
-    ("PostToolUseFailure", Some("^(Bash|PowerShell)$")),
-    ("SessionStart", Some(".*")),
-    ("UserPromptSubmit", None),
-    ("Stop", None),
+const CLAUDE_HOOK_EVENTS: &[HookEvent<'static>] = &[
+    HookEvent::matching("PreToolUse", "^(Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit)$"),
+    HookEvent::matching("PostToolUse", "^(Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit)$"),
+    HookEvent::matching("PostToolUseFailure", "^(Bash|PowerShell)$"),
+    HookEvent::matching("SessionStart", ".*"),
+    HookEvent::unmatched("UserPromptSubmit"),
+    HookEvent::unmatched("Stop"),
 ];
 
 pub mod rehydrate;
@@ -66,26 +66,25 @@ impl Harness for Ccode {
         &["claude"]
     }
 
-    /// Install the hooks on the current active user's machine
-    async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        let config_path = settings_path();
-        json_hooks::install_events(
-            &config_path,
-            CLAUDE_HOOK_EVENTS,
-            self.name(),
-            HookStyle::Shell,
-            serde_json::json!({}),
-        )
-        .await?;
-        Ok(config_path)
+    fn offered_hooks(&self) -> HookSet {
+        HookSet::ALL
     }
 
-    async fn has_hooks(&self) -> Result<bool, InstallHookError> {
-        json_hooks::has(&settings_path(), self.name()).await
+    /// The history hooks include the prompt hook, which Atuin Interrupt also needs. The prompt
+    /// hook on its own serves a Claude Code that has Atuin's MCP server without the history hooks.
+    async fn change_hooks(&self, changes: HookChanges) -> Result<HookSet, InstallHookError> {
+        let path = settings_path();
+        let config = HookConfig {
+            path: &path,
+            harness: self.name(),
+            style: HookStyle::Shell,
+            file: ConfigFile::Shared,
+        };
+        json_hooks::change(&config, CLAUDE_HOOK_EVENTS, changes).await
     }
 
-    async fn uninstall_hooks(&self) -> Result<bool, InstallHookError> {
-        json_hooks::uninstall(&settings_path(), self.name()).await
+    async fn hooks(&self) -> Result<HookSet, InstallHookError> {
+        json_hooks::installed(&settings_path(), self.name()).await
     }
 
     /// `claude --resume <id>`. Claude Code finds the id from any directory, but the session
@@ -147,9 +146,12 @@ mod tests {
         let custom = dir.path().join("custom");
         env.set("CLAUDE_CONFIG_DIR", &custom);
 
-        let path = Ccode::new().install_hooks().await.unwrap();
+        assert_eq!(
+            Ccode::new().change_hooks(HookChanges::exactly(HookSet::HISTORY)).await.unwrap(),
+            HookSet::ALL
+        );
 
-        assert_eq!(path, custom.join("settings.json"));
+        let path = custom.join("settings.json");
         let settings: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(settings["hooks"]["PreToolUse"].is_array(), "{settings}");
@@ -181,7 +183,7 @@ mod tests {
         )
         .unwrap();
 
-        Ccode::new().install_hooks().await.unwrap();
+        Ccode::new().change_hooks(HookChanges::exactly(HookSet::HISTORY)).await.unwrap();
 
         let settings: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

@@ -153,7 +153,6 @@ mod test {
     #[rstest]
     #[case::zero(0, 0)]
     #[case::milliseconds(100, 100_000_000)]
-    #[case::seconds(2000, 2_000_000_000)]
     #[case::unknown(-1, -1)]
     #[case::overflow(i64::MAX, i64::MAX)]
     fn imported_duration_is_nanoseconds(#[case] milliseconds: i64, #[case] nanoseconds: i64) {

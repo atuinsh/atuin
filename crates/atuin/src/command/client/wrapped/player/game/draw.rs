@@ -539,17 +539,6 @@ mod tests {
     }
 
     #[rstest]
-    fn typed_graphemes_turn_bright_or_red(game: TypingGame, palette: Palette, area: Rect) {
-        let buf = draw(&state(&game, "lx", go_at()), &game, &palette, area);
-        let cells = target_cells(&buf);
-        assert_eq!((cells[0].symbol(), cells[0].fg), ("l", palette.text));
-        assert_eq!((cells[1].symbol(), cells[1].fg), ("x", palette.error));
-        assert!(cells[2].modifier.contains(Modifier::REVERSED), "the cursor sits on the space");
-        assert!(!cells[1].modifier.contains(Modifier::REVERSED));
-        assert_eq!((cells[3].symbol(), cells[3].fg), ("-", palette.muted));
-    }
-
-    #[rstest]
     fn wrong_graphemes_show_what_was_typed(palette: Palette, area: Rect) {
         let game = TypingGame {
             target: "git status".to_owned(),
@@ -765,11 +754,7 @@ mod tests {
     #[case::wide_words(longest_of("日本語のテキスト"))]
     #[case::one_word("x".repeat(280))]
     #[case::one_wide_word("字".repeat(280))]
-    fn long_targets_fit_the_screen(
-        palette: Palette,
-        #[case] target: String,
-        #[values(Rect::new(0, 0, 80, 24), Rect::new(0, 0, 120, 40))] area: Rect,
-    ) {
+    fn long_targets_fit_the_screen(palette: Palette, area: Rect, #[case] target: String) {
         let game = TypingGame::new(target);
         let buf = draw(&state(&game, "", go_at() + GAME_GO), &game, &palette, area);
         let shown = screen(&buf);

@@ -11,6 +11,10 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
+[features]
+# Adds the MCP tools that read what the daemon's desktop capture stored.
+desktop-capture = ["atuin-daemon/desktop-capture", "dep:imara-diff"]
+
 [dependencies]
 atuin-client = { workspace = true, features = ["ai"] }
 atuin-common = { workspace = true, features = ["ai", "clipboard", "sqlite", "unicode"] }
@@ -26,6 +30,7 @@ eyre = { workspace = true }
 fs-err = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+imara-diff = { workspace = true, optional = true }
 i18n-embed = { workspace = true }
 jiff = { workspace = true }
 parking_lot = { workspace = true }
@@ -56,6 +61,7 @@ strum_macros = { workspace = true }
 atuin-common = { workspace = true, features = ["test-utils"] }
 proptest = { workspace = true }
 rstest = { workspace = true }
+tonic = { workspace = true }
 
 [lints]
 workspace = true

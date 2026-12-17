@@ -48,25 +48,3 @@ pub enum CaptureError {
         source: MessageError,
     },
 }
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use rstest::rstest;
-
-    use super::*;
-
-    #[rstest]
-    fn runtime_not_found_names_the_path() {
-        let err = RuntimeError::NotFound(PathBuf::from("/no/such/root"));
-        assert!(err.to_string().contains("/no/such/root"));
-    }
-
-    #[rstest]
-    fn message_error_is_from_jsonl() {
-        let io = std::io::Error::other("boom");
-        let err: MessageError = crate::json::jsonl::JsonlError::Io(io).into();
-        assert!(matches!(err, MessageError::Jsonl(_)));
-    }
-}

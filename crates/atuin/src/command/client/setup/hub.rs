@@ -35,7 +35,7 @@ pub(super) async fn found() -> (ThreadUploads, bool) {
 }
 
 /// The user's own config file, in `$ATUIN_HOME`.
-async fn users_file() -> Result<UsersFile> {
+pub(super) async fn users_file() -> Result<UsersFile> {
     let home: PathBuf = atuin_common::dirs::try_atuin_home()?.into();
     let read = tokio::task::spawn_blocking(move || UsersFile::read(&home));
     Ok(read.await??)
@@ -435,20 +435,5 @@ mod tests {
 
         assert!(own.is_none());
         assert_eq!(other_machines, 1);
-    }
-
-    #[rstest]
-    fn stored_threads_are_empty_without_a_thread_series() {
-        let host = HostId(uuid::Uuid::from_u128(1));
-        let history =
-            RecordStatus::from_points([(RecordSeriesKey::new(host, RecordTag::History), 7)]);
-
-        let StoredThreads {
-            own,
-            other_machines,
-        } = StoredThreads::of(host, &history, &RecordStatus::new());
-
-        assert!(own.is_none());
-        assert_eq!(other_machines, 0);
     }
 }

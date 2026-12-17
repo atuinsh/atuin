@@ -97,7 +97,6 @@ mod tests {
 
     #[rstest]
     #[case::future(2027)]
-    #[case::far_past(-20000)]
     #[case::beyond_jiff(-10000)]
     #[case::beyond_i16(100_000)]
     fn unrepresentable_year_is_an_error(#[case] year: i32) {

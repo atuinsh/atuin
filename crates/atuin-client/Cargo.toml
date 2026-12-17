@@ -17,11 +17,13 @@ sync = ["reqwest", "dep:reqwest-middleware", "dep:http"]
 hub = ["reqwest"]
 daemon = []
 check-update = []
-ai = ["atuin-common/ai"]
+ai = ["atuin-common/ai", "dep:bytesize", "dep:smolqlite"]
 octavo = ["ai", "dep:mlua"]
 # Derive the protobuf enum traits on domain enums the daemon and atuin-octavo extern-path into
 # their codegen.
 proto = ["dep:prost"]
+# The `[desktop_capture]` settings. A build without it skips that section of the config.
+desktop-capture = []
 # Statically link (vendor) OpenSSL for native-tls instead of using the system
 # libssl. Used for portable release artifacts; a no-op on macOS/Windows.
 vendored-tls = ["reqwest?/native-tls-vendored"]
@@ -34,6 +36,7 @@ atuin-vt100 = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
+bytesize = { workspace = true, optional = true }
 clap = { workspace = true }
 config = { workspace = true }
 derive_more = { workspace = true }
@@ -66,6 +69,7 @@ serde_json = { workspace = true }
 serde_regex = { workspace = true }
 schemars = { workspace = true }
 serde_with = { workspace = true }
+smolqlite = { workspace = true, optional = true }
 sql-builder = { workspace = true }
 sqlx = { workspace = true, features = ["sqlite", "regexp"] }
 rusqlite = { workspace = true }

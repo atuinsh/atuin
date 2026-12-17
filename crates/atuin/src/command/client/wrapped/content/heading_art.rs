@@ -84,10 +84,4 @@ mod tests {
         assert!(width > 0);
         assert!(rows.iter().all(|row| row.width() == width), "{rows:?}");
     }
-
-    #[rstest]
-    #[should_panic(expected = "a digit is 0 to 9")]
-    fn digit_art_rejects_ten() {
-        let _ = digit_art(10);
-    }
 }

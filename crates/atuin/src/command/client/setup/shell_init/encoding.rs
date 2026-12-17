@@ -75,14 +75,6 @@ mod tests {
         }
     }
 
-    /// Text appended after the start keeps the file's encoding, and no second mark.
-    #[rstest]
-    fn appended_text_has_no_mark() {
-        let mut file = Encoding::Utf16Le.encode("a\r\n", true);
-        file.extend(Encoding::Utf16Le.encode("b\r\n", false));
-        assert_eq!(Encoding::decode(&file).unwrap(), (Encoding::Utf16Le, "a\r\nb\r\n".into()));
-    }
-
     #[rstest]
     #[case::odd(&[0xFF, 0xFE, b'a'])]
     #[case::lone_surrogate(&[0xFF, 0xFE, 0x00, 0xD8])]

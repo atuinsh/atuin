@@ -69,6 +69,9 @@ commit_parsers = [
   # Commits scoped to `hub`, or to its earlier names `octavo` and `teams`, are about uploading to
   # Atuin Hub, so they stay out of the changelog until uploading ships.
   { message = "^\\w+\\((hub|octavo|teams)\\)", skip = true },
+  # Desktop capture is an unadvertised preview behind a cargo feature, so commits scoped to it stay
+  # out of the changelog until it ships.
+  { message = "^\\w+\\(desktop-capture\\)", skip = true },
   { message = "^feat", group = "Features" },
   { message = "^fix", group = "Bug Fixes" },
   { message = "^doc", group = "Documentation" },

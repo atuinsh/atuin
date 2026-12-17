@@ -1469,49 +1469,57 @@ mod tests {
         DemoProfile::Typical,
         Comparison::AgentsFewer,
         CommandsArchetype::Symbiosis,
-        AgeRange::From25To44
+        AgeRange::From25To44,
+        SleepSchedule::ResponsibleAdult(hours(9, 18))
     )]
     #[case::agent_heavy(
         DemoProfile::AgentHeavy,
         Comparison::AgentsMore,
         CommandsArchetype::PromptEngineer,
-        AgeRange::Under25
+        AgeRange::Under25,
+        SleepSchedule::NightOwl(hours(14, 3))
     )]
     #[case::artisan(
         DemoProfile::Artisan,
         Comparison::AgentsFewer,
         CommandsArchetype::Artisan,
-        AgeRange::Over65
+        AgeRange::Over65,
+        SleepSchedule::EarlyBird(hours(5, 14))
     )]
     #[case::ancient(
         DemoProfile::Ancient,
         Comparison::AgentsFewer,
         CommandsArchetype::Artisan,
-        AgeRange::Over65
+        AgeRange::Over65,
+        SleepSchedule::EarlyBird(hours(5, 13))
     )]
     #[case::toddler(
         DemoProfile::Toddler,
         Comparison::AgentsFewer,
         CommandsArchetype::Symbiosis,
-        AgeRange::Under25
+        AgeRange::Under25,
+        SleepSchedule::AllHours
     )]
     #[case::insomniac(
         DemoProfile::Insomniac,
         Comparison::AgentsFewer,
         CommandsArchetype::Symbiosis,
-        AgeRange::From45To64
+        AgeRange::From45To64,
+        SleepSchedule::NeedsHelp(hours(6, 2))
     )]
     #[case::tie(
         DemoProfile::Tie,
         Comparison::Same,
         CommandsArchetype::Symbiosis,
-        AgeRange::From25To44
+        AgeRange::From25To44,
+        SleepSchedule::ResponsibleAdult(hours(10, 19))
     )]
     #[case::solo(
         DemoProfile::Solo,
         Comparison::AgentsFewer,
         CommandsArchetype::Artisan,
-        AgeRange::Over65
+        AgeRange::Over65,
+        SleepSchedule::ResponsibleAdult(hours(8, 17))
     )]
     fn profile_tells_its_story(
         year: WrappedYear,
@@ -1519,11 +1527,13 @@ mod tests {
         #[case] comparison: Comparison,
         #[case] commands: CommandsArchetype,
         #[case] range: AgeRange,
+        #[case] sleep: SleepSchedule,
     ) {
         let verdicts = Verdicts::of(&profile.facts(year));
         assert_eq!(verdicts.comparison, Some(comparison));
         assert_eq!(verdicts.commands, Some(commands));
         assert_eq!(verdicts.age.map(|age| age.range), Some(range));
+        assert_eq!(verdicts.sleep, Some(sleep));
     }
 
     fn hours(start: i8, end: i8) -> Window {
@@ -1531,24 +1541,6 @@ mod tests {
             start: jiff::civil::time(start, 0, 0, 0),
             end: jiff::civil::time(end, 0, 0, 0),
         }
-    }
-
-    /// Each profile keeps the sleep schedule that its story tells, over its active hours.
-    #[rstest]
-    #[case::typical(DemoProfile::Typical, SleepSchedule::ResponsibleAdult(hours(9, 18)))]
-    #[case::agent_heavy(DemoProfile::AgentHeavy, SleepSchedule::NightOwl(hours(14, 3)))]
-    #[case::artisan(DemoProfile::Artisan, SleepSchedule::EarlyBird(hours(5, 14)))]
-    #[case::ancient(DemoProfile::Ancient, SleepSchedule::EarlyBird(hours(5, 13)))]
-    #[case::toddler(DemoProfile::Toddler, SleepSchedule::AllHours)]
-    #[case::insomniac(DemoProfile::Insomniac, SleepSchedule::NeedsHelp(hours(6, 2)))]
-    #[case::tie(DemoProfile::Tie, SleepSchedule::ResponsibleAdult(hours(10, 19)))]
-    #[case::solo(DemoProfile::Solo, SleepSchedule::ResponsibleAdult(hours(8, 17)))]
-    fn profile_sleeps_as_its_story_tells(
-        year: WrappedYear,
-        #[case] profile: DemoProfile,
-        #[case] expected: SleepSchedule,
-    ) {
-        assert_eq!(Verdicts::of(&profile.facts(year)).sleep, Some(expected));
     }
 
     /// Each phrase of a profile's slang is in `SLANG`, so that the profile's tally counts it.

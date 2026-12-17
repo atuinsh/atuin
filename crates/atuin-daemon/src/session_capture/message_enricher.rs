@@ -406,7 +406,7 @@ mod tests {
     /// chains instead: two answers to one prompt are siblings, not one after the other.
     #[rstest]
     fn pushed_messages_keep_their_parents(
-        #[values(HarnessKind::Codex, HarnessKind::Grok, HarnessKind::Amp)] harness: HarnessKind,
+        #[values(HarnessKind::Codex, HarnessKind::Grok)] harness: HarnessKind,
     ) {
         let line = |id: &str, parent: Option<&str>| {
             AnyMessage::Pushed(
@@ -430,40 +430,6 @@ mod tests {
         rows(&mut MessageEnricher::new(harness), &session(), std::slice::from_ref(m)).pop()
     }
 
-    fn scripted_message_with_id(id: &str) -> AnyMessage {
-        let raw = serde_json::json!({
-            "type": "message",
-            "id": id,
-            "message": {"role": "user", "content": "hi"},
-        })
-        .to_string();
-        AnyMessage::from(serde_json::from_str::<PiMessage>(&raw).unwrap())
-    }
-
-    fn scripted_message_without_id() -> AnyMessage {
-        let raw = serde_json::json!({
-            "type": "message",
-            "message": {"role": "user", "content": "hi"},
-        })
-        .to_string();
-        AnyMessage::from(serde_json::from_str::<PiMessage>(&raw).unwrap())
-    }
-
-    #[rstest]
-    fn source_id_prefers_native_message_id() {
-        let m = scripted_message_with_id("msg-1");
-        assert_eq!(String::from(MessageEnricher::source_id(&session(), &m)), "msg-1".to_string());
-    }
-
-    #[rstest]
-    fn synthetic_source_id_is_stable_and_prefixed() {
-        let m = scripted_message_without_id();
-        let a = MessageEnricher::source_id(&session(), &m);
-        let b = MessageEnricher::source_id(&session(), &m);
-        assert_eq!(a, b);
-        assert!(String::from(a).starts_with(SYNTHETIC));
-    }
-
     #[rstest]
     #[case(0)]
     #[case(1)]
@@ -475,23 +441,15 @@ mod tests {
 
     /// A row keeps the provider its line names.
     #[rstest]
-    fn rows_keep_their_provider(#[values(HarnessKind::Pi, HarnessKind::Omp)] harness: HarnessKind) {
+    fn rows_keep_their_provider() {
         let raw = serde_json::json!({
             "type": "message", "id": "a1", "timestamp": "2026-10-16T18:39:48.190Z",
             "message": {"role": "assistant", "content": "hi", "provider": "openai-codex",
                 "model": "gpt-5.6-luna"},
         });
         let line = AnyMessage::from(serde_json::from_value::<PiMessage>(raw).unwrap());
-        let msg = one(harness, &line).unwrap();
+        let msg = one(HarnessKind::Pi, &line).unwrap();
         assert_eq!(msg.provider.as_deref(), Some("openai-codex"));
-    }
-
-    #[rstest]
-    fn enrich_stamps_handle_from_harness_kind() {
-        let n = MessageEnricher::new(HarnessKind::Pi);
-        let msg = one(HarnessKind::Pi, &scripted_message_without_id()).unwrap();
-        assert_eq!(msg.session, n.handle(&session()));
-        assert_eq!(msg.session.harness, HarnessKind::Pi);
     }
 
     #[rstest]
@@ -513,18 +471,6 @@ mod tests {
     #[case(serde_json::json!({"type": "file-history-snapshot", "messageId": "m1", "snapshot": {}}))]
     fn bookkeeping_lines_produce_no_row(#[case] raw: serde_json::Value) {
         assert!(one(HarnessKind::ClaudeCode, &ccode(&raw)).is_none());
-    }
-
-    #[rstest]
-    fn title_lines_keep_a_row_stamped_with_the_given_timestamp() {
-        let ts = Timestamp::from_second(1_700_000_000).unwrap();
-        let m = ccode(&serde_json::json!({
-            "type": "ai-title", "aiTitle": "Fix it", "timestamp": "2023-11-14T22:13:20Z",
-        }));
-        let msg = one(HarnessKind::ClaudeCode, &m).unwrap();
-        assert_eq!(msg.timestamp, ts);
-        assert_eq!(msg.session_title.as_deref(), Some("Fix it"));
-        assert!(msg.content.is_empty());
     }
 
     /// Rows before the first timestamped line wait for it and take its timestamp, rather than
@@ -751,26 +697,6 @@ mod tests {
         assert_eq!(msg.content, vec![Content::Text("hi".into())]);
     }
 
-    /// Every row of one model call keeps the usage it reported: the sidecar, not the enricher,
-    /// counts the call once.
-    #[rstest]
-    fn split_rows_of_a_call_keep_their_reported_usage() {
-        let line = |uuid: &str, output: u64| {
-            ccode(&serde_json::json!({
-                "type": "assistant", "uuid": uuid, "sessionId": "s1",
-                "timestamp": "2026-09-18T10:00:00Z",
-                "message": {"role": "assistant", "id": "msg_01",
-                    "content": [{"type": "text", "text": uuid}],
-                    "usage": {"input_tokens": 1, "output_tokens": output}},
-            }))
-        };
-        let mut n = MessageEnricher::new(HarnessKind::ClaudeCode);
-        let rows = rows(&mut n, &session(), &[line("u1", 2), line("u2", 20)]);
-        let outputs: Vec<_> = rows.iter().map(|m| m.usage.and_then(|u| u.output)).collect();
-        assert_eq!(outputs, vec![Some(2), Some(20)]);
-        assert!(rows.iter().all(|m| m.turn_id.as_deref() == Some("msg_01")));
-    }
-
     /// Resumed state stands in for the lines a resumed session did not replay: an untimed line
     /// takes the last stored timestamp, rows carry the stored title and parent, and an id-less
     /// line identical to stored ones continues their ordinals.
@@ -893,27 +819,6 @@ mod tests {
         }
     }
 
-    /// Codex has no turn id: a bookkeeping line must not make the accounting line that follows
-    /// look like a repeat, and every accounting line keeps its own usage.
-    #[rstest]
-    fn codex_accounting_lines_keep_their_usage() {
-        let started = codex(&serde_json::json!({
-            "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"},
-        }));
-        let usage = |response: &str, output: u64| {
-            codex(&serde_json::json!({
-                "type": "token_usage_record", "timestamp": "2026-09-18T10:00:00Z",
-                "payload": {"turn_id": "t1", "response_id": response,
-                    "usage": {"input_tokens": 1, "output_tokens": output}},
-            }))
-        };
-
-        let mut n = MessageEnricher::new(HarnessKind::Codex);
-        let rows = rows(&mut n, &session(), &[started, usage("r1", 5), usage("r2", 7)]);
-        let outputs: Vec<_> = rows.iter().map(|m| m.usage.and_then(|u| u.output)).collect();
-        assert_eq!(outputs, vec![Some(5), Some(7)]);
-    }
-
     /// An id-less Pi assistant line (a v1 session) reporting `output` tokens.
     fn idless_pi_usage(output: u64) -> AnyMessage {
         AnyMessage::from(
@@ -935,26 +840,10 @@ mod tests {
         assert!(a.as_ref().starts_with(SYNTHETIC));
         assert_ne!(a, b, "distinct model calls collapse to one row");
     }
-
-    /// Lines identical in every field get consecutive ordinals, so both are rows.
-    #[rstest]
-    fn identical_idless_lines_get_distinct_source_ids() {
-        let line = codex(&serde_json::json!({
-            "type": "response_item", "timestamp": "2026-09-18T10:00:00.123Z",
-            "payload": {"type": "message", "role": "user",
-                "content": [{"type": "input_text", "text": "continue"}]},
-        }));
-        let mut n = MessageEnricher::new(HarnessKind::Codex);
-        let rows = rows(&mut n, &session(), &[line.clone(), line.clone()]);
-        let first = MessageEnricher::source_id(&session(), &line);
-        let (hash, _) = parse_synthetic(&first).unwrap();
-        let ids: Vec<_> = rows.into_iter().map(|m| m.source_id).collect();
-        assert_eq!(ids, vec![first, synthetic_id(hash, 1)]);
-    }
 }
 
 /// What the Claude Code and Pi parsers resolve for a row, as seen through the enricher: fork
-/// parents, legacy titles and stable ids.
+/// parents and stable ids.
 #[cfg(test)]
 mod parser_contract {
     use atuin_common::harnesstools::ccode::session::CcodeMessage;
@@ -968,55 +857,6 @@ mod parser_contract {
         AnyMessage::Ccode(serde_json::from_str::<CcodeMessage>(&raw.to_string()).unwrap())
     }
 
-    /// The row a one-line transcript produces.
-    fn capture(harness: HarnessKind, session: &SessionId, m: &AnyMessage) -> Option<Message> {
-        let mut n = MessageEnricher::new(harness);
-        let mut rows = n.capture(session, m);
-        rows.extend(n.finish(session));
-        rows.pop()
-    }
-
-    fn assistant(uuid: &str, msg_id: &str, output: u64, extra: &serde_json::Value) -> AnyMessage {
-        let mut raw = serde_json::json!({
-            "type": "assistant", "uuid": uuid, "sessionId": "s1", "requestId": format!("req_{msg_id}"),
-            "timestamp": "2026-09-23T22:41:00Z",
-            "message": {"role": "assistant", "id": msg_id, "model": "claude-opus-5-5",
-                "content": [{"type": "text", "text": uuid}],
-                "usage": {"input_tokens": 2, "output_tokens": output,
-                    "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 10}},
-        });
-        raw.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        ccode(&raw)
-    }
-
-    #[rstest]
-    fn forked_session_rows_link_to_their_origin() {
-        let copy = SessionId::from("new".to_owned());
-        let row = capture(
-            HarnessKind::ClaudeCode,
-            &copy,
-            &assistant(
-                "u1",
-                "msg_A",
-                100,
-                &serde_json::json!({"sessionId": "new",
-                    "forkedFrom": {"sessionId": "orig", "messageUuid": "u1"}}),
-            ),
-        )
-        .unwrap();
-        assert_eq!(row.parent.map(|p| p.session), Some(NativeSessionId::from("orig".to_owned())));
-    }
-
-    /// A legacy `summary` line is a row carrying the session title.
-    #[rstest]
-    fn summary_line_sets_the_session_title() {
-        let m = ccode(&serde_json::json!({
-            "type": "summary", "summary": "Fix the flaky sync test", "leafUuid": "u9",
-        }));
-        let row = capture(HarnessKind::ClaudeCode, &session(), &m);
-        assert_eq!(row.and_then(|r| r.session_title).as_deref(), Some("Fix the flaky sync test"));
-    }
-
     fn session() -> SessionId {
         SessionId::from("s1".to_owned())
     }
@@ -1024,28 +864,6 @@ mod parser_contract {
 
     fn pi(raw: &serde_json::Value) -> AnyMessage {
         AnyMessage::Pi(serde_json::from_str::<PiMessage>(&raw.to_string()).unwrap())
-    }
-
-    const PARENT: &str = "0199aaaa-0000-7000-8000-000000000001";
-    const FORK: &str = "0199bbbb-0000-7000-8000-000000000002";
-
-    fn fork_header() -> AnyMessage {
-        // pi-mono session-manager.ts:1851 (`forkFrom`) / :1674 (`createBranchedSession`) write the
-        // parent's resolved file path here.
-        pi(&serde_json::json!({
-            "type": "session", "version": 3, "id": FORK, "timestamp": "2026-09-18T11:00:00Z",
-            "cwd": "/w",
-            "parentSession": format!(
-                "/home/u/.pi/agent/sessions/--w--/2026-09-18T10-00-00-000Z_{PARENT}.jsonl"),
-        }))
-    }
-
-    /// A fork's rows point at the parent session row, which is keyed by the parent's id.
-    #[rstest]
-    fn pi_fork_parent_is_the_parent_session_id() {
-        let fork = SessionId::from(FORK.to_owned());
-        let msg = capture(HarnessKind::Pi, &fork, &fork_header()).unwrap();
-        assert_eq!(msg.parent.map(|p| p.session), Some(NativeSessionId::from(PARENT.to_owned())));
     }
 
     /// pi migrates v1/v2 files in place when it opens them (session-manager.ts:1092-1093

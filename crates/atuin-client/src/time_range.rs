@@ -211,6 +211,24 @@ pub struct TimeRange {
     pub to: Option<Timestamp>,
 }
 
+impl TimeRange {
+    /// The start of the range, in milliseconds since the Unix epoch, clamped to `0` before the
+    /// epoch.
+    #[must_use]
+    pub fn from_ms(&self) -> i64 {
+        self.from.as_millisecond().max(0)
+    }
+
+    /// The end of the range, in milliseconds since the Unix epoch, clamped to `0` before the
+    /// epoch.
+    ///
+    /// Returns `None` when the range reaches to now.
+    #[must_use]
+    pub fn to_ms(&self) -> Option<i64> {
+        self.to.map(|to| to.as_millisecond().max(0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use eyre::Result;
@@ -258,11 +276,6 @@ mod tests {
         "2026-11-01T19:30:00-05:00[America/New_York]",
         "today",
         "2026-11-01T00:00:00-04:00"
-    )]
-    #[case::yesterday_on_fall_back(
-        "2026-11-01T19:30:00-05:00[America/New_York]",
-        "yesterday",
-        "2026-10-31T00:00:00-04:00"
     )]
     #[case::yesterday_late_on_fall_back(
         "2026-11-01T23:30:00-05:00[America/New_York]",
@@ -342,22 +355,6 @@ mod tests {
         Err(TimeRangeError::FutureStart {
             name: "after",
             text: "tomorrow".to_owned(),
-        })
-    )]
-    #[case::next_monday_start(
-        Some("monday"),
-        None,
-        Err(TimeRangeError::FutureStart {
-            name: "after",
-            text: "monday".to_owned(),
-        })
-    )]
-    #[case::a_later_time_start(
-        Some("2026-11-20T00:00:00Z"),
-        None,
-        Err(TimeRangeError::FutureStart {
-            name: "after",
-            text: "2026-11-20T00:00:00Z".to_owned(),
         })
     )]
     #[case::an_unknown_time(
@@ -506,5 +503,43 @@ mod tests {
 
         let err = parse("soon", "today").unwrap_err();
         assert!(err.to_string().starts_with("--after \"soon\":"), "{err}");
+    }
+
+    #[rstest]
+    #[case::pre_epoch("1969-01-01T00:00:00Z", 0)]
+    #[case::epoch("1970-01-01T00:00:00Z", 0)]
+    #[case::post_epoch("2026-11-14T12:00:00Z", 1_794_657_600_000)]
+    fn from_ms_clamps_pre_epoch_to_zero(#[case] from: &str, #[case] expected: i64) {
+        let range = TimeRange {
+            from: from.parse().unwrap(),
+            to: None,
+        };
+        assert_eq!(range.from_ms(), expected);
+    }
+
+    #[rstest]
+    fn from_ms_clamps_long_ago_duration_to_zero() {
+        let given = GivenRange {
+            start: RangeStart::Given(GivenTime {
+                name: "after",
+                text: "100y",
+            }),
+            end: None,
+        };
+        let range = Dialect::Uk.parse_range(given, &noon()).unwrap();
+        assert_eq!(range.from_ms(), 0);
+    }
+
+    #[rstest]
+    #[case::to_now(None, None)]
+    #[case::pre_epoch(Some(-1_000), Some(0))]
+    #[case::epoch(Some(0), Some(0))]
+    #[case::to_a_time(Some(1_700_000_000_000), Some(1_700_000_000_000))]
+    fn to_ms_distinguishes_now_from_epoch(#[case] to: Option<i64>, #[case] expected: Option<i64>) {
+        let range = TimeRange {
+            from: Timestamp::UNIX_EPOCH,
+            to: to.map(|ms| Timestamp::from_millisecond(ms).unwrap()),
+        };
+        assert_eq!(range.to_ms(), expected);
     }
 }

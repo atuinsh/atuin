@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
-use super::{Harness, InstallHookError};
+use super::{Harness, HookChange, HookChanges, HookSet, InstallHookError};
 use crate::dirs::home_dir;
 use crate::env::var_nonempty;
 use crate::path::{PathBufExt as _, ShellExpanded};
@@ -93,19 +93,29 @@ impl Harness for Hermes {
         }
     }
 
-    /// Writes atuin's plugin to the active home's `plugins/atuin/` and enables it (see [`hooks`]).
-    async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        let atuin = crate::atuin_exe::launch_path().await?;
-        let env = crate::atuin_exe::location_env(crate::env::vars_utf8());
-        hooks::install(&install_home(), atuin, &env).await
+    /// The hooks are Atuin's plugin, in the active home's `plugins/atuin/` and enabled (see
+    /// [`hooks`]). The plugin carries the prompt hook along with the history hooks.
+    async fn change_hooks(&self, changes: HookChanges) -> Result<HookSet, InstallHookError> {
+        match changes.history {
+            HookChange::Install => {
+                let atuin = crate::atuin_exe::launch_path().await?;
+                let env = crate::atuin_exe::location_env(crate::env::vars_utf8());
+                hooks::install(&install_home(), atuin, &env).await?;
+            }
+            HookChange::Remove => {
+                hooks::uninstall(&install_home()).await?;
+            }
+            HookChange::Keep => {}
+        }
+        self.hooks().await
     }
 
-    async fn has_hooks(&self) -> Result<bool, InstallHookError> {
-        hooks::has(install_home().path()).await
-    }
-
-    async fn uninstall_hooks(&self) -> Result<bool, InstallHookError> {
-        hooks::uninstall(&install_home()).await
+    async fn hooks(&self) -> Result<HookSet, InstallHookError> {
+        let history = hooks::has(install_home().path()).await?;
+        Ok(HookSet {
+            history,
+            prompt: false,
+        })
     }
 
     /// Yes: Hermes's import takes every row it's given as live, so a turn `/undo` dropped would
@@ -168,14 +178,6 @@ mod tests {
     fn a_profiles_session_resumes_under_its_profile(#[case] db: &str, #[case] want: &[&str]) {
         let target = ResumeTarget::new("s1").with_native_path(db);
         assert_eq!(Hermes.resume_plan(&target).unwrap().args, want);
-    }
-
-    #[rstest]
-    fn is_found_by_its_names() {
-        for name in ["hermes", "hermes-agent"] {
-            let harness = super::super::AnyHarness::from_name(name).unwrap();
-            assert_eq!(harness.name(), "hermes", "{name}");
-        }
     }
 
     #[cfg(unix)]

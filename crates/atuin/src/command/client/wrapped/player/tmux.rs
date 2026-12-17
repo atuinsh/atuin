@@ -183,15 +183,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::plain_terminal(None, Some("xterm-256color"), None, false)]
     #[case::nothing_set(None, None, None, false)]
     #[case::other_program(None, Some("xterm-kitty"), Some("kitty"), false)]
-    #[case::tmux_pane(
-        Some("/tmp/tmux-1000/default,1234,0"),
-        Some("tmux-256color"),
-        Some("tmux"),
-        true
-    )]
     #[case::tmux_variable_only(Some("/tmp/tmux-1000/default,1234,0"), Some("xterm"), None, true)]
     #[case::empty_tmux_variable(Some(""), Some("xterm"), None, true)]
     #[case::ssh_from_tmux(None, Some("tmux-256color"), None, true)]

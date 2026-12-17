@@ -264,7 +264,7 @@ async fn import(hermes: &impl HermesCli, row: &Value) -> Result<(), Refusal> {
     drop(file);
     match output {
         Ok(output) => verdict(&output),
-        Err(HermesCliError::NotFound) => Err(Refusal::Other("`hermes` is not on your PATH".into())),
+        Err(HermesCliError::NotFound) => Err(Refusal::Other("`hermes` is not in your PATH".into())),
         Err(err) => Err(Refusal::Other(err.to_string())),
     }
 }

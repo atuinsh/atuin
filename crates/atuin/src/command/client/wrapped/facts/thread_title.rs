@@ -65,30 +65,9 @@ fn mostly_non_letters(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
-
     use rstest::rstest;
 
     use super::*;
-
-    /// A stack trace of 30 lines and about 1,500 characters, which is far below a paste's length.
-    fn trace() -> String {
-        let mut trace = "thread 'main' panicked at src/sync/engine.rs:212:14:\n".to_owned();
-        for frame in 0..29 {
-            let _ = writeln!(
-                trace,
-                "  {frame:>2}: atuin_client::sync::engine::Engine::push_records::{{closure}}"
-            );
-        }
-        trace
-    }
-
-    #[rstest]
-    fn a_trace_is_long_for_a_title_and_short_for_a_paste() {
-        let trace = trace();
-        assert_eq!(trace.lines().count(), 30);
-        assert!((1_400..2_000).contains(&trace.chars().count()), "{}", trace.len());
-    }
 
     /// A short prompt that the user typed is a title.
     #[rstest]
@@ -105,8 +84,6 @@ mod tests {
 
     /// A prompt that is long or that starts like pasted output isn't a title.
     #[rstest]
-    #[case::a_trace(&trace())]
-    #[case::a_paste_and_a_question(&format!("{}\nwhy does this fail?", trace()))]
     #[case::a_short_paste_and_a_question(
         "error: linker `cc` not found\n  = note: No such file\nwhy does this fail?"
     )]

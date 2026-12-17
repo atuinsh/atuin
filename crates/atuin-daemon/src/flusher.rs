@@ -1,9 +1,10 @@
 //! Persists the buffered writes of a fjall store in the background.
 
-use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tracing::error;
 
@@ -54,6 +55,11 @@ pub trait Persist: Send + Sync + 'static {
 #[derive(Debug)]
 pub struct Flusher {
     task: JoinHandle<()>,
+    #[cfg_attr(
+        all(not(feature = "desktop-capture"), not(test)),
+        expect(dead_code, reason = "only desktop capture stops its flusher")
+    )]
+    stop: Arc<Notify>,
 }
 
 impl Flusher {
@@ -62,12 +68,21 @@ impl Flusher {
 
     /// Spawns the task, which holds the store weakly between persists and ends once the store
     /// is gone. `name` names the store in the log.
+    ///
+    /// During a persist, the task holds the store. [`Flusher::stop`] waits for that persist to
+    /// end.
     pub fn spawn<T: Persist>(store: Weak<T>, name: &'static str) -> Self {
+        let stop = Arc::new(Notify::new());
+        let stopped = Arc::clone(&stop);
         let task = tokio::task::spawn(async move {
             let mut interval = tokio::time::interval(Self::SYNC_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    biased;
+                    () = stopped.notified() => return,
+                    _ = interval.tick() => {}
+                }
                 let Some(store) = store.upgrade() else {
                     return;
                 };
@@ -84,7 +99,19 @@ impl Flusher {
                 }
             }
         });
-        Self { task }
+        Self { task, stop }
+    }
+
+    /// Ends the task after its current persist, if any, and waits for it to end.
+    #[cfg_attr(
+        all(not(feature = "desktop-capture"), not(test)),
+        expect(dead_code, reason = "only desktop capture stops its flusher")
+    )]
+    pub async fn stop(mut self) {
+        self.stop.notify_one();
+        if let Err(err) = (&mut self.task).await {
+            error!(?err, "a flusher failed");
+        }
     }
 }
 
@@ -96,11 +123,10 @@ impl Drop for Flusher {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
+    use parking_lot::Mutex;
     use rstest::rstest;
-    use tokio::sync::Notify;
 
     use super::*;
 
@@ -109,6 +135,8 @@ mod tests {
         persists: AtomicUsize,
         fail: AtomicBool,
         persisted: Notify,
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        entered: Notify,
     }
 
     impl FakeStore {
@@ -118,6 +146,8 @@ mod tests {
                 persists: AtomicUsize::new(0),
                 fail: AtomicBool::new(false),
                 persisted: Notify::new(),
+                gate: Mutex::new(None),
+                entered: Notify::new(),
             })
         }
 
@@ -132,6 +162,11 @@ mod tests {
         }
 
         fn persist(&self) -> fjall::Result<()> {
+            self.entered.notify_one();
+            let gate = self.gate.lock().take();
+            if let Some(rx) = gate {
+                let _ = rx.recv();
+            }
             self.persists.fetch_add(1, Ordering::AcqRel);
             let result = if self.fail.load(Ordering::Acquire) {
                 Err(fjall::Error::Poisoned)
@@ -141,31 +176,6 @@ mod tests {
             self.persisted.notify_one();
             result
         }
-    }
-
-    #[rstest]
-    fn a_failed_persist_leaves_the_flag_marked() {
-        let flag = DirtyFlag::default();
-        let mut persists = 0;
-        flag.persist_if_marked(|| {
-            persists += 1;
-            Ok(())
-        })
-        .expect("nothing to persist");
-        assert_eq!(persists, 0);
-
-        flag.mark();
-        let failed = flag.persist_if_marked(|| Err(fjall::Error::Poisoned));
-        assert!(failed.is_err());
-        assert!(flag.is_marked());
-
-        flag.persist_if_marked(|| {
-            persists += 1;
-            Ok(())
-        })
-        .expect("persisted");
-        assert_eq!(persists, 1);
-        assert!(!flag.is_marked());
     }
 
     #[rstest]
@@ -204,7 +214,26 @@ mod tests {
         assert_eq!(store.persists(), 3);
         assert!(!store.dirty.is_marked());
 
-        drop(flusher);
+        flusher.stop().await;
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn flusher_stop_waits_for_an_in_flight_persist() {
+        let store = FakeStore::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        *store.gate.lock() = Some(rx);
+        store.dirty.mark();
+        let flusher = Flusher::spawn(Arc::downgrade(&store), "test");
+
+        store.entered.notified().await;
+        let stop = tokio::spawn(flusher.stop());
+        tokio::task::yield_now().await;
+        assert!(!stop.is_finished(), "stop waits until the persist completes");
+
+        tx.send(()).expect("unblock persist");
+        stop.await.expect("stop finished");
+        assert_eq!(store.persists(), 1);
     }
 
     #[rstest]

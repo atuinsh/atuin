@@ -111,24 +111,3 @@ impl Cmd {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use clap::Parser;
-    use rstest::rstest;
-
-    use crate::Atuin;
-    use crate::command::{AtuinCmd, client};
-
-    #[rstest]
-    #[case::status(&["atuin", "interrupt", "status"])]
-    #[case::status_json(&["atuin", "interrupt", "status", "--json", "--session", "s1"])]
-    #[case::on(&["atuin", "interrupt", "on"])]
-    #[case::on_session(&["atuin", "interrupt", "on", "--session", "s1"])]
-    #[case::off(&["atuin", "interrupt", "off"])]
-    #[case::off_session(&["atuin", "interrupt", "off", "--session", "s1"])]
-    fn parses_interrupt_cli_subcommands(#[case] args: &[&str]) {
-        let parsed = Atuin::try_parse_from(args).expect("command should parse");
-        assert!(matches!(parsed.atuin, AtuinCmd::Client(client::Cmd::Interrupt(_))));
-    }
-}

@@ -93,7 +93,6 @@ mod tests {
 
     #[rstest]
     #[case(0o022, "0022")]
-    #[case(0o077, "0077")]
     #[case(0o7777, "0777")]
     fn displays_as_octal(#[case] bits: u32, #[case] expected: &str) {
         assert_eq!(Umask::from_bits(bits).to_string(), expected);

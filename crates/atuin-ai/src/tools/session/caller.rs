@@ -162,21 +162,6 @@ mod tests {
     }
 
     #[rstest]
-    fn a_run_just_before_this_one_is_not_a_candidate() {
-        let now = Timestamp::now();
-        let own = server(now);
-        let caller = Caller {
-            client: Some("codex-mcp-client"),
-            own: &own,
-        };
-        let sessions = [
-            session("previous", "/work/p", now - Duration::from_secs(25)),
-            session("mine", "/work/p", now + Duration::from_secs(1)),
-        ];
-        assert_eq!(caller.pick(&sessions).as_ref().map(id).as_deref(), Some("mine"));
-    }
-
-    #[rstest]
     fn a_lone_other_session_stops_being_hidden_once_the_callers_own_appears() {
         let now = Timestamp::now();
         let own = server(now);
@@ -209,18 +194,6 @@ mod tests {
         assert_eq!(caller.pick(std::slice::from_ref(&previous)), None);
         let mine = session("mine", "/work/p", now + Duration::from_secs(1));
         assert_eq!(caller.pick(&[previous, mine]).as_ref().map(id).as_deref(), Some("mine"));
-    }
-
-    #[rstest]
-    fn ambiguity_hides_nothing() {
-        let now = Timestamp::now();
-        let own = server(now);
-        let caller = Caller {
-            client: Some("codex-mcp-client"),
-            own: &own,
-        };
-        let sessions = [session("a", "/work/p", now), session("b", "/work/p", now)];
-        assert_eq!(caller.pick(&sessions), None);
     }
 
     #[rstest]

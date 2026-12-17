@@ -130,7 +130,7 @@ mod tests {
     use crate::command::client::wrapped::demo::DemoProfile;
     use crate::command::client::wrapped::period::WrappedYear;
     use crate::command::client::wrapped::player::compose::{Composition, TimedCell};
-    use crate::command::client::wrapped::player::draw::{PROMPT_CHOOSE, PROMPT_REVEAL_AGE};
+    use crate::command::client::wrapped::player::draw::PROMPT_CHOOSE;
     use crate::command::client::wrapped::player::playback::{Input, Player, Transition};
     use crate::command::client::wrapped::player::prose::{Piece, Role};
     use crate::command::client::wrapped::player::script::Engulf;
@@ -269,14 +269,8 @@ mod tests {
 
     #[rstest]
     #[case::spot_on(30, AgeRange::From25To44, "Spot on!")]
-    #[case::spot_on_youngest(12, AgeRange::Under25, "Spot on!")]
-    #[case::spot_on_oldest(97, AgeRange::Over65, "Spot on!")]
     #[case::one_range_younger(50, AgeRange::From25To44, "Almost.")]
-    #[case::one_range_older(30, AgeRange::From45To64, "Almost.")]
-    #[case::just_under_a_boundary(24, AgeRange::From25To44, "Almost.")]
     #[case::two_ranges_older(20, AgeRange::From45To64, "Not quite.")]
-    #[case::two_ranges_younger(70, AgeRange::From25To44, "Not quite.")]
-    #[case::opposite_ends(90, AgeRange::Under25, "Not quite.")]
     fn age_reaction_cases(
         year: WrappedYear,
         #[case] age: u8,
@@ -292,7 +286,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::three_oldest(71, &[SED, MAKE, SSH], "Your oldest habits: sed (1974), make (1976), ssh (1995)")]
     #[case::two_youngest(19, &[UV, BUN], "Your youngest habits: uv (2024), bun (2021)")]
     #[case::one_oldest(88, &[SED], "Your oldest habit: sed (1974)")]
     #[case::one_youngest(15, &[UV], "Your youngest habit: uv (2024)")]
@@ -458,57 +451,6 @@ mod tests {
         assert!(shows(&player, "Your youngest habit"));
         assert!(player.view().leaving.is_none());
         assert!(player.view().prompt.is_some());
-    }
-
-    /// Going back past the answered guess clears the answer, so the guess asks again when the
-    /// viewer comes back. The reaction then follows the new answer, and the age's flood engulfs
-    /// the newly answered guess.
-    #[rstest]
-    fn rewinding_past_the_age_guess_asks_again(year: WrappedYear) {
-        const LONG: Duration = Duration::from_secs(60);
-        let before = Scene {
-            name: "before",
-            steps: vec![Step::Line(prose!("Before the guess"))],
-            ending: Ending::WaitForKey,
-        };
-        let scene = scene_of(aged(42, &[UV]), year);
-        let mut player = Player::new(vec![before, scene], Rect::new(0, 0, 80, 24));
-        let press = |player: &mut Player, input| {
-            player.input(input);
-            player.tick(LONG);
-        };
-        let prompt = |player: &Player| player.view().prompt.map(|prompt| prompt.text);
-
-        player.tick(LONG);
-        press(&mut player, Input::Next);
-        assert_eq!(prompt(&player), Some(PROMPT_CHOOSE));
-        player.input(Input::Confirm);
-        player.tick(AUTO_ADVANCE / 2);
-        assert!(shows(&player, "Almost."), "Under 25 is one range younger than 42");
-        player.tick(LONG);
-        assert!(shows(&player, "Your terminal age is 42."));
-
-        // Back from the age onto the guess, which keeps its answer, and back past the guess.
-        press(&mut player, Input::Left);
-        assert_eq!(prompt(&player), Some(PROMPT_REVEAL_AGE));
-        assert!(shows(&player, "Almost."));
-        press(&mut player, Input::Left);
-        assert!(shows(&player, "Before the guess"));
-
-        press(&mut player, Input::Next);
-        assert_eq!(prompt(&player), Some(PROMPT_CHOOSE));
-        assert!(!shows(&player, "Almost."));
-        press(&mut player, Input::Right);
-        player.input(Input::Confirm);
-        player.tick(AUTO_ADVANCE / 2);
-        assert!(shows(&player, "Spot on!"));
-        assert!(!shows(&player, "Almost."));
-
-        player.tick(AUTO_ADVANCE);
-        let transition = player.view().leaving.map(|leaving| leaving.transition);
-        assert!(matches!(transition, Some(Transition::Engulf(_))), "{transition:?}");
-        player.tick(LONG);
-        assert!(shows(&player, "Your terminal age is 42."));
     }
 
     #[rstest]

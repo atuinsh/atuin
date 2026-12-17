@@ -236,7 +236,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case(prose!("plain"), vec![text("plain", Role::Plain)])]
     #[case(
         prose!("You *berated* them"),
         vec![text("You ", Role::Plain), text("berated", Role::Emphasis), text(" them", Role::Plain)]

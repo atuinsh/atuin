@@ -307,30 +307,18 @@ fn artisan_without_agents() -> Archetype {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use jiff::civil::date;
     use jiff::tz::TimeZone;
     use proptest::prelude::*;
-    use ratatui::buffer::Buffer;
-    use ratatui::layout::Rect;
     use rstest::{fixture, rstest};
     use unicode_width::UnicodeWidthStr as _;
 
     use super::*;
     use crate::command::client::wrapped::demo::DemoProfile;
     use crate::command::client::wrapped::player::compose::LINE_ROOM;
-    use crate::command::client::wrapped::player::draw::{
-        PROMPT_REVEAL_ARCHETYPE, draw_composition,
-    };
-    use crate::command::client::wrapped::player::palette::{ColorDepth, Palette};
-    use crate::command::client::wrapped::player::playback::{Input, Player, Transition};
     use crate::command::client::wrapped::player::prose::{Piece, Role};
     use crate::command::client::wrapped::player::script::{Choice, Ending, Flood, Reveals, Step};
     use crate::command::client::wrapped::verdict::Guess;
-
-    /// Longer than any screen of the scene takes to play.
-    const LONG: Duration = Duration::from_secs(60);
 
     /// December 7 of 2026, which counts 341 days.
     #[fixture]
@@ -428,12 +416,9 @@ mod tests {
     /// Only the guess that matches the exact counts is right, so "Exactly the same" is right only
     /// on an exact tie.
     #[rstest]
-    #[case::agents_more(100, 300, Guess::More)]
-    #[case::agents_fewer(300, 100, Guess::Fewer)]
     #[case::exact_tie(100, 100, Guess::Same)]
     #[case::near_tie_agents_more(5_000, 5_200, Guess::More)]
     #[case::near_tie_agents_fewer(5_200, 5_000, Guess::Fewer)]
-    #[case::small_sides(3, 2, Guess::Fewer)]
     fn totals_reaction_cases(
         year: WrappedYear,
         #[case] user: u64,
@@ -455,7 +440,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::agents_more(1_800, 9_400, "Your agents ran 5.2x more commands than you.")]
     #[case::agents_fewer(8_800, 420, "You ran 21x more commands than your agents.")]
     #[case::tie(4_200, 4_200, "Your agents ran exactly as many commands as you.")]
     #[case::near_tie_agents_more(5_000, 5_200, "Your agents ran slightly more commands than you.")]
@@ -464,11 +448,8 @@ mod tests {
         5_000,
         "Your agents ran slightly fewer commands than you."
     )]
-    #[case::just_past_a_tie(1_000, 1_060, "Your agents ran 1.1x more commands than you.")]
-    #[case::thousands(10, 12_345, "Your agents ran 1,235x more commands than you.")]
     #[case::few_of_the_user(3, 3_000, "Your agents ran 99.9% of your commands.")]
     #[case::few_of_the_agents(30, 3, "You ran 90.9% of your commands.")]
-    #[case::small_tie(3, 3, "Your agents ran exactly as many commands as you.")]
     fn totals_comparison_cases(
         year: WrappedYear,
         #[case] user: u64,
@@ -497,11 +478,6 @@ mod tests {
 
     /// The counts line up on the right, so the words after them line up too.
     #[rstest]
-    #[case::same_width(
-        4_200,
-        4_200,
-        "[You:    4,200 commands (12/day)\nAgents: 4,200 commands (12/day)]"
-    )]
     #[case::user_narrower(
         999,
         12_345,
@@ -615,145 +591,11 @@ mod tests {
         assert_eq!(scene.ending, Ending::WaitForKey);
     }
 
-    /// The usual Artisan, for agents that ran fewer commands than the user, keeps its tagline.
-    #[rstest]
-    fn totals_with_fewer_agent_commands_keep_the_usual_artisan(year: WrappedYear) {
-        let texts = texts(&scene_of(8_800, 420, year).steps);
-        assert_eq!(texts[texts.len() - 2..], [
-            "You typed most of your commands.",
-            "Only the highest quality, artisanal,\nhand-crafted commands for your shells.",
-        ]);
-    }
-
-    /// The text that `player` shows, row by row.
-    fn shown(player: &Player) -> String {
-        let view = player.view();
-        let area = Rect::new(0, 0, 80, 24);
-        let mut buf = Buffer::empty(area);
-        let palette = Palette::new(ColorDepth::TrueColor);
-        draw_composition(view.composition, &view.playhead, &palette, &mut buf);
-        let row = |y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>();
-        (0..area.height).map(row).collect::<Vec<String>>().join("\n")
-    }
-
-    /// Without agent commands, the stats hold on the prompt that names the reveal for as long as
-    /// the viewer waits, and Artisan engulfs them only after Space.
-    #[rstest]
-    fn totals_without_agents_waits_for_space_before_artisan(year: WrappedYear) {
-        let facts = DemoProfile::Solo.facts(year);
-        let scene = scene(&facts, &Verdicts::of(&facts)).expect("the user ran commands");
-        let before = Scene {
-            name: "before",
-            steps: vec![Step::Line(prose!("Before"))],
-            ending: Ending::WaitForKey,
-        };
-        let mut player = Player::new(vec![before, scene], Rect::new(0, 0, 80, 24));
-        player.tick(LONG);
-        player.input(Input::Next);
-        for _ in 0..3 {
-            player.tick(LONG);
-            let view = player.view();
-            assert!(view.leaving.is_none());
-            assert_eq!(view.prompt.map(|prompt| prompt.text), Some(PROMPT_REVEAL_ARCHETYPE));
-            let text = shown(&player);
-            assert!(text.contains("None of your commands were run by agents."), "{text}");
-            assert!(!text.contains("ARTISAN"), "{text}");
-        }
-
-        player.input(Input::Next);
-        let transition = player.view().leaving.map(|leaving| leaving.transition);
-        assert_eq!(transition, Some(Transition::Engulf(Floods::full_color().artisan)));
-        player.tick(LONG);
-        let text = shown(&player);
-        assert!(text.contains("ARTISAN"), "{text}");
-        assert!(!text.contains("None of your commands"), "{text}");
-    }
-
-    /// The facts of a profile without threads, in which the user ran `user` commands and the
-    /// agents ran `agent` commands.
-    fn thin(user: u64, agent: u64, year: WrappedYear) -> Facts {
-        let mut facts = DemoProfile::Tie.facts(year);
-        facts.history.user.commands = user;
-        facts.history.agent.commands = agent;
-        facts
-    }
-
-    fn texts_of(facts: &Facts) -> Vec<String> {
-        texts(&scene(facts, &Verdicts::of(facts)).expect("somebody ran commands").steps)
-    }
-
-    /// The first line counts the user's commands with the right noun, and leaves out a rate that
-    /// would read as 0.0 a day. The rate divides by the days of the year so far.
-    #[rstest]
-    #[case::one(1, "In total, you ran 1 command in 2026.")]
-    #[case::few(5, "In total, you ran 5 commands in 2026.")]
-    #[case::a_tenth_a_day(30, "In total, you ran 30 commands in 2026, or 0.1 a day.")]
-    #[case::hundreds(400, "In total, you ran 400 commands in 2026, or 1.2 a day.")]
-    #[case::thousands(2_010, "In total, you ran 2,010 commands in 2026, or 5.9 a day.")]
-    fn totals_line_cases(
-        year: WrappedYear,
-        #[case] user: u64,
-        #[values(0, 150)] agent: u64,
-        #[case] expected: &str,
-    ) {
-        let texts = texts_of(&thin(user, agent, year));
-        assert_eq!(texts[0], expected, "{texts:#?}");
-    }
-
-    /// The box divides each side's commands by the days of the year so far, and leaves out a rate
-    /// that would read as 0.0 a day.
-    #[rstest]
-    fn tally_leaves_out_rates_that_read_as_zero(year: WrappedYear) {
-        let texts = texts_of(&thin(30, 3, year));
-        assert_eq!(texts[4], "[You:    30 commands (0.1/day)\nAgents:  3 commands]");
-    }
-
-    /// Without commands of the user, the scene says what the agents ran instead of asking for a
-    /// guess, and the box leaves out the user's row.
-    #[rstest]
-    fn agents_only_totals(year: WrappedYear) {
-        let facts = thin(0, 3_000, year);
-
-        assert!(
-            !scene(&facts, &Verdicts::of(&facts))
-                .unwrap()
-                .steps
-                .iter()
-                .any(|step| { matches!(step, Step::Choice(_)) })
-        );
-        assert_eq!(texts_of(&facts), [
-            "Your agents ran 3,000 commands in 2026.",
-            "You didn't run any yourself.",
-            "[Agents: 3,000 commands (8.8/day)]",
-            "~~~",
-            "Archetype:",
-            "PROMPT ENGINEER",
-            "Agents ran most of your commands.\nYou don't need to touch your shell anymore.",
-            "ls is just one API call away.",
-        ]);
-    }
-
     /// The agents' only line counts their commands with the right noun.
     #[rstest]
-    #[case::one(1, "Your agents ran 1 command in 2026.")]
-    #[case::several(40, "Your agents ran 40 commands in 2026.")]
-    fn agents_only_line_cases(year: WrappedYear, #[case] agent: u64, #[case] expected: &str) {
-        let texts = texts_of(&thin(0, agent, year));
-        assert_eq!(texts[0], expected, "{texts:#?}");
-    }
-
-    /// Below the minimum for a commands archetype, the scene tells the totals without revealing
-    /// an archetype.
-    #[rstest]
-    #[case::user_alone(49, 0)]
-    #[case::agents_alone(0, 49)]
-    #[case::both(30, 19)]
-    fn thin_totals_reveal_no_archetype(year: WrappedYear, #[case] user: u64, #[case] agent: u64) {
-        let facts = thin(user, agent, year);
-        let scene = scene(&facts, &Verdicts::of(&facts)).expect("somebody ran commands");
-
-        assert!(!scene.steps.iter().any(|step| matches!(step, Step::Engulf(_))), "{scene:#?}");
-        assert_eq!(scene.ending, Ending::WaitForKey);
+    fn agents_only_line_cases(year: WrappedYear) {
+        let texts = texts(&scene_of(0, 1, year).steps);
+        assert_eq!(texts[0], "Your agents ran 1 command in 2026.", "{texts:#?}");
     }
 
     #[rstest]

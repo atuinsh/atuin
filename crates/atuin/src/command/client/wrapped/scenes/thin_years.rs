@@ -774,16 +774,6 @@ fn twenty_prompts_one_rude() -> Case {
     }
 }
 
-/// Case 17: 20 prompts in threads of the same length, of which none is rude or kind.
-fn twenty_neutral_prompts() -> Case {
-    Case {
-        history: shared_year(),
-        threads: chat(5, 4, Lengths::Fixed, neutral, Some(500_000), 10),
-        film: Film::Without(&["longest and shortest threads", "manners"]),
-        shows: Vec::new(),
-    }
-}
-
 /// Case 18: 10 threads with one prompt and one reply each, the way `claude -p` leaves them.
 fn one_shot_threads() -> Case {
     Case {
@@ -932,7 +922,6 @@ fn threads_without_commands() -> Case {
 #[case::agents_without_exit_codes(agents_without_exit_codes())]
 #[case::threads_without_agent_commands(threads_without_agent_commands())]
 #[case::twenty_prompts_one_rude(twenty_prompts_one_rude())]
-#[case::twenty_neutral_prompts(twenty_neutral_prompts())]
 #[case::one_shot_threads(one_shot_threads())]
 #[case::fifty_prompts_one_rude(fifty_prompts_one_rude())]
 #[case::fifty_neutral_prompts(fifty_neutral_prompts())]

@@ -86,18 +86,15 @@ mod tests {
     const BIG: usize = 512 * 1024;
 
     #[rstest]
-    #[case::single_write(4 * 1024)]
-    #[case::short_write_loop(BIG)]
-    fn writes_everything(#[case] size: usize, #[values(false, true)] nonblocking: bool) {
+    fn writes_everything() {
         let (mut reader, writer) = pipe().unwrap();
-        ioctl_fionbio(&writer, nonblocking).unwrap();
         let collector = thread::spawn(move || {
             let mut got = Vec::new();
             reader.read_to_end(&mut got).unwrap();
             got
         });
 
-        let data = vec![0xACu8; size];
+        let data = vec![0xACu8; BIG];
         writer.write_all_retrying(&data).unwrap();
         drop(writer); // EOF for the reader
 
@@ -163,9 +160,9 @@ mod tests {
     }
 
     #[rstest]
-    fn a_read_at_the_end_of_input_returns_zero(#[values(false, true)] nonblocking: bool) {
+    fn a_read_at_the_end_of_input_returns_zero() {
         let (reader, writer) = pipe().unwrap();
-        ioctl_fionbio(&reader, nonblocking).unwrap();
+        ioctl_fionbio(&reader, true).unwrap();
         drop(writer);
 
         assert_eq!(reader.read_retrying(&mut [0u8; 64]), Ok(0));

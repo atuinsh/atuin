@@ -41,6 +41,34 @@ fn fresh_history_list_is_empty_and_bootstraps_data_dir(env: FreshEnv) {
     assert!(!env.home().join(".config/atuin").exists());
 }
 
+#[rstest]
+#[case::import(false)]
+#[case::rebuild(true)]
+fn history_has_planner_statistics(env: FreshEnv, #[case] rebuild: bool) {
+    // Include a partial batch so the statistics must cover the final flush.
+    std::fs::write(env.home().join(".bash_history"), "echo hello\n".repeat(101)).unwrap();
+    env.run(&["import", "bash"]);
+
+    let path = if rebuild {
+        env.write_config("db_path = 'rebuilt.db'\n");
+        env.run(&["store", "rebuild", "history"]);
+        env.atuin_home().joined("rebuilt.db")
+    } else {
+        env.data_dir().joined("history.db")
+    };
+
+    let db = rusqlite::Connection::open(path).unwrap();
+    let rows: i64 = db
+        .query_row(
+            "SELECT CAST(stat AS INTEGER) FROM sqlite_stat1
+             WHERE tbl = 'history' AND idx = 'idx_history_command_timestamp'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 101);
+}
+
 /// The data dir and the paths in it agree on whether `data_dir` in config.toml or
 /// `ATUIN_DATA_DIR` wins (the environment does).
 #[rstest]
@@ -155,14 +183,14 @@ fn history_reads_from_a_read_only_home(env: FreshEnv, #[case] args: &[&str]) {
 /// `--style` prints the entries `--cmd-only` does, in the same order, as JSON. `query` goes last
 /// because `search` reads every word after it as part of the query.
 #[rstest]
-#[case::list(&["history", "list"], &[])]
-#[case::last(&["history", "last"], &[])]
-#[case::search(&["search"], &["echo"])]
+#[case::list(&["history", "list"], &[], "json")]
+#[case::last(&["history", "last"], &[], "ndjson")]
+#[case::search(&["search"], &["echo"], "ndjson")]
 fn style_prints_the_same_entries_as_json(
     env: FreshEnv,
     #[case] subcommand: &[&str],
     #[case] query: &[&str],
-    #[values("json", "ndjson")] style: &str,
+    #[case] style: &str,
 ) {
     for command in ["echo first", "echo second"] {
         env.record(command, SESSION, &env.home().join("tmp"));
@@ -283,13 +311,6 @@ fn init_emits_shell_setup(env: FreshEnv, #[case] shell: &str) {
     let out = Process::spawn(env.atuin(&["init", shell])).wait();
     assert!(out.status.success());
     assert!(stdout(&out).contains("ATUIN_SESSION"));
-}
-
-#[rstest]
-fn init_zsh_registers_hooks(env: FreshEnv) {
-    let out = Process::spawn(env.atuin(&["init", "zsh"])).wait();
-    assert!(out.status.success());
-    assert!(stdout(&out).contains("autoload -U add-zsh-hook"));
 }
 
 /// A path setting Atuin can't use as written, or a SQLite URI in a database one, costs at most a

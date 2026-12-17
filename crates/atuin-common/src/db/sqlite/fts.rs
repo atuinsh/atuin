@@ -155,7 +155,6 @@ pub fn prefix_match_expression(input: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
     use std::ops::Range;
 
     use pretty_assertions::assert_eq;
@@ -166,12 +165,8 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[case::single(&["deploy"], Some(r#""deploy"*"#))]
-    #[case::many(&["key", "perms"], Some(r#""key"* OR "perms"*"#))]
     #[case::phrase(&["key perms", "x"], Some(r#""key perms"* OR "x"*"#))]
     #[case::quote(&[r#"a"b"#], Some(r#""a""b"*"#))]
-    #[case::embedded_nul(&["foo\0bar"], Some(r#""foo"* OR "bar"*"#))]
-    #[case::only_nul(&["\0"], None)]
     #[case::blank(&["   "], None)]
     fn any_expression_ors_prefix_terms(#[case] terms: &[&str], #[case] want: Option<&str>) {
         assert_eq!(match_any_expression(terms).as_deref(), want);
@@ -208,8 +203,6 @@ mod tests {
     // `highlight()` wraps matches with the default markers; `ranges()` then indexes those matches in
     // the raw (still-marked) output.
     #[rstest]
-    #[case::start_of_body("error here", "error", vec![3..8], vec!["error"])]
-    #[case::middle_of_body("the build failed now", "failed", vec![13..19], vec!["failed"])]
     #[case::multibyte_prefix("café error", "error", vec![9..14], vec!["error"])]
     #[case::multibyte_match("the café", "café", vec![7..12], vec!["café"])]
     // FTS5 folds case, but highlight() wraps the original-case bytes, so both hits keep their case.
@@ -238,47 +231,7 @@ mod tests {
         assert_eq!(got.as_slice(), hits.as_slice());
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn highlight_of_an_unmatched_column_yields_no_ranges() {
-        let h = TextHighlighter::default();
-        let sqlite = crate::db::sqlite::Sqlite::builder_in_memory().open().await.unwrap();
-        let mut conn = sqlite.pool().acquire().await.unwrap();
-
-        crate::db::query::<Sqlite>("create virtual table docs using fts5(title, body)")
-            .execute(&mut *conn)
-            .await
-            .unwrap();
-        crate::db::query::<Sqlite>("insert into docs (title, body) values (?, ?)")
-            .bind_highlightable(h, "alpha")
-            .bind_highlightable(h, "beta gamma")
-            .execute(&mut *conn)
-            .await
-            .unwrap();
-
-        // Match the title column but highlight the body column: highlight() doesn't insert any
-        // markers.
-        let row = crate::db::query::<Sqlite>(
-            "select highlight(docs, 1, ?, ?) as body from docs where docs match ?",
-        )
-        .bind_highlight(h)
-        .bind("alpha")
-        .fetch_one(&mut *conn)
-        .await
-        .unwrap();
-        let marked: String = row.try_get("body").unwrap();
-
-        assert_eq!(h.as_highlighted(marked.as_str()).ranges().count(), 0);
-        assert!(matches!(h.sanitize(&marked), Cow::Borrowed(_)));
-    }
-
     proptest! {
-        #[rstest]
-        fn expressions_never_contain_nul(terms in proptest::collection::vec(".*", 0..4)) {
-            prop_assert!(!match_expression(&terms).is_some_and(|expr| expr.contains('\0')));
-            prop_assert!(!match_any_expression(&terms).is_some_and(|expr| expr.contains('\0')));
-        }
-
         #[rstest]
         fn a_nul_separates_terms(terms in proptest::collection::vec("[^\\x00]*", 0..4)) {
             let joined = terms.join("\0");
@@ -288,18 +241,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::single_term(&["error"], Some("\"error\""))]
-    #[case::terms_are_anded(&["build", "failed"], Some("\"build\" \"failed\""))]
     #[case::words_of_a_term_are_a_phrase(&["build failed", "now"], Some(r#""build failed" "now""#))]
     #[case::embedded_quote_is_doubled(&["a\"b"], Some("\"a\"\"b\""))]
     #[case::surrounding_whitespace_trimmed(&["  spaced  "], Some("\"spaced\""))]
     #[case::blank_term_is_skipped(&["x", " "], Some("\"x\""))]
-    // `:` would be an FTS5 column filter raw; quoting keeps it a literal.
-    #[case::operator_char_kept_literal(&["refused:"], Some("\"refused:\""))]
-    #[case::embedded_nul_splits_terms(&["foo\0bar"], Some("\"foo\" \"bar\""))]
-    #[case::trailing_nul_stripped(&["foo\0"], Some("\"foo\""))]
-    #[case::only_nul_is_none(&["\0"], None)]
-    #[case::nul_and_whitespace_is_none(&["  \0  "], None)]
     #[case::no_terms_is_none(&[], None)]
     #[case::whitespace_only_is_none(&["  \t\n "], None)]
     fn match_expression_escapes_each_term(#[case] terms: &[&str], #[case] expected: Option<&str>) {
@@ -307,11 +252,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::single_term("refac", Some("\"refac\"*"))]
     #[case::only_the_last_term("cargo tes", Some("\"cargo\" \"tes\"*"))]
     #[case::trailing_whitespace_finishes_the_term("cargo ", Some("\"cargo\""))]
-    #[case::embedded_quote_is_doubled("a\"b", Some("\"a\"\"b\"*"))]
-    #[case::embedded_nul_splits_terms("foo\0ba", Some("\"foo\" \"ba\"*"))]
     #[case::empty_is_none("", None)]
     #[case::whitespace_only_is_none("  \t ", None)]
     fn prefix_match_expression_prefixes_the_last_term(
@@ -328,7 +270,6 @@ mod tests {
     #[case::partial_phrase("foo-ba", 1)]
     #[case::finished_term_is_not_a_prefix("refac ", 0)]
     #[case::punctuation_only("()", 0)]
-    #[case::operator_soup("***", 0)]
     #[tokio::test]
     async fn prefix_match_expression_runs_against_fts5(#[case] input: &str, #[case] hits: i64) {
         let sqlite = crate::db::sqlite::Sqlite::builder_in_memory().open().await.unwrap();

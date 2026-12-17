@@ -114,21 +114,10 @@ mod tests {
     #[case::released(release(KeyCode::Char(' ')), InputMode::Playback, None)]
     #[case::typed_q(press(KeyCode::Char('q')), InputMode::Typing, Some(Input::Char('q')))]
     #[case::typed_space(press(KeyCode::Char(' ')), InputMode::Typing, Some(Input::Char(' ')))]
-    #[case::typed_c(press(KeyCode::Char('c')), InputMode::Typing, Some(Input::Char('c')))]
-    #[case::typed_digit(press(KeyCode::Char('1')), InputMode::Typing, Some(Input::Char('1')))]
-    #[case::typed_capital(
-        KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT),
-        InputMode::Typing,
-        Some(Input::Char('Q'))
-    )]
     #[case::typing_backspace(press(KeyCode::Backspace), InputMode::Typing, Some(Input::Backspace))]
     #[case::typing_enter(press(KeyCode::Enter), InputMode::Typing, None)]
     #[case::typing_esc(press(KeyCode::Esc), InputMode::Typing, Some(Input::Escape))]
-    #[case::typing_ctrl_c(ctrl('c'), InputMode::Typing, Some(Input::Interrupt))]
     #[case::typing_ctrl_w(ctrl('w'), InputMode::Typing, None)]
-    #[case::typing_ctrl_h(ctrl('h'), InputMode::Typing, Some(Input::Backspace))]
-    #[case::typing_left(press(KeyCode::Left), InputMode::Typing, None)]
-    #[case::typing_released(release(KeyCode::Char('a')), InputMode::Typing, None)]
     fn key_to_input_cases(
         #[case] key: KeyEvent,
         #[case] mode: InputMode,

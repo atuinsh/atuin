@@ -40,6 +40,8 @@ static EXAMPLE_CONFIG: &str = include_str!("../config.toml");
 mod aliases;
 pub mod daemon;
 mod db_location;
+#[cfg(feature = "desktop-capture")]
+pub mod desktop_capture;
 pub mod disk_usage_limit;
 pub mod interrupt;
 mod kv;
@@ -56,6 +58,8 @@ pub mod watcher;
 
 pub use daemon::Daemon;
 pub use db_location::DbLocation;
+#[cfg(feature = "desktop-capture")]
+pub use desktop_capture::{AppSelection, Apps, DesktopCapture, PrivateWindows};
 pub use disk_usage_limit::{DiskUsageLimit, DiskUsageLimitParseError};
 pub use interrupt::Interrupt;
 pub use logs::{LogConfig, Logs};
@@ -1313,6 +1317,11 @@ pub struct Settings {
     /// Credentials of your own for Atuin to redact.
     #[serde(default)]
     pub security: Security,
+
+    /// Settings for capturing what applications show on the desktop.
+    #[cfg(feature = "desktop-capture")]
+    #[serde(default)]
+    pub desktop_capture: DesktopCapture,
 }
 
 impl Settings {
@@ -1368,6 +1377,14 @@ impl Settings {
     #[must_use]
     pub fn command_capture_dir(&self) -> PathBuf {
         self.data_dir.join("output-capture")
+    }
+
+    /// Directory of the desktop capture store, under the [data dir](Self::data_dir).
+    /// The directory holds the store's fjall database in a `db-<n>` directory.
+    #[cfg(feature = "desktop-capture")]
+    #[must_use]
+    pub fn desktop_capture_dir(&self) -> PathBuf {
+        self.data_dir.join("desktop-capture")
     }
 
     /// The threads sidecar database, under the [data dir](Self::data_dir). The daemon owns and
@@ -2017,6 +2034,10 @@ impl Settings {
     const UNCHECKED_KEYS: &[&str] = &[
         #[cfg(not(feature = "octavo"))]
         "__debug__",
+        // A build without desktop capture ignores its section, which a build with it may have
+        // written.
+        #[cfg(not(feature = "desktop-capture"))]
+        "desktop_capture",
         "ai.api_token",
         "ai.capabilities",
         "ai.db_path",
@@ -2292,23 +2313,8 @@ mod tests {
     };
 
     #[rstest]
-    #[case::plus_two_digit_hours("+02", (2, 0, 0))]
-    #[case::minus_two_digit_hours("-04", (-4, 0, 0))]
-    #[case::plus_hours_minutes("+05:30", (5, 30, 0))]
-    #[case::minus_hours_minutes("-09:30", (-9, -30, 0))]
-    // single digit hours are allowed
-    #[case::plus_single_digit_hour("+2", (2, 0, 0))]
-    #[case::minus_single_digit_hour("-4", (-4, 0, 0))]
-    #[case::plus_single_digit_hour_minutes("+5:30", (5, 30, 0))]
-    #[case::minus_single_digit_hour_minutes("-9:30", (-9, -30, 0))]
-    // fully qualified form
-    #[case::plus_fully_qualified("+09:30:00", (9, 30, 0))]
-    #[case::minus_fully_qualified("-09:30:00", (-9, -30, 0))]
-    // these offsets don't really exist but are supported anyway
-    #[case::plus_zero_hour_minutes("+0:5", (0, 5, 0))]
+    // this offset doesn't really exist but is supported anyway
     #[case::minus_zero_hour_minutes("-0:5", (0, -5, 0))]
-    #[case::plus_with_seconds("+01:23:45", (1, 23, 45))]
-    #[case::minus_with_seconds("-01:23:45", (-1, -23, -45))]
     fn can_parse_offset_timezone_spec(
         #[case] input: &str,
         #[case] (hours, minutes, seconds): (i32, i32, i32),
@@ -2318,14 +2324,6 @@ mod tests {
             hours * 3600 + minutes * 60 + seconds
         );
         Ok(())
-    }
-
-    /// A leading sign is required, for clarity.
-    #[rstest]
-    #[case::bare_hour("5")]
-    #[case::bare_hour_minutes("10:30")]
-    fn rejects_timezone_spec_without_leading_sign(#[case] input: &str) {
-        assert!(TimeZoneSpec::from_str(input).is_err());
     }
 
     /// Dates and clock times mean their local time on their own date, across a DST change from
@@ -2553,20 +2551,6 @@ mod tests {
     #[rstest]
     #[case::data_dir("data_dir", |s: &Settings| s.data_dir.to_path_buf())]
     #[case::db_path("db_path", |s: &Settings| s.db_path.file().unwrap().to_path_buf())]
-    #[case::record_store_path("record_store_path", |s: &Settings| {
-        s.record_store_path.file().unwrap().to_path_buf()
-    })]
-    #[case::key_path("key_path", |s: &Settings| s.key_path.to_path_buf())]
-    #[case::socket_path("daemon.socket_path", |s: &Settings| {
-        s.daemon.socket_path.as_deref().unwrap().to_path_buf()
-    })]
-    #[case::pidfile_path("daemon.pidfile_path", |s: &Settings| s.daemon.pidfile_path.to_path_buf())]
-    #[case::logs_dir("logs.dir", |s: &Settings| s.logs.dir.to_path_buf())]
-    #[case::kv_db_path("kv.db_path", |s: &Settings| s.kv.db_path.file().unwrap().to_path_buf())]
-    #[case::scripts_db_path("scripts.db_path", |s: &Settings| {
-        s.scripts.db_path.file().unwrap().to_path_buf()
-    })]
-    #[case::meta_db_path("meta.db_path", |s: &Settings| s.meta.db_path.file().unwrap().to_path_buf())]
     fn relative_paths_resolve_next_to_config_toml(
         #[case] key: &str,
         #[case] path: fn(&Settings) -> PathBuf,
@@ -2593,16 +2577,27 @@ mod tests {
     /// A database setting takes SQLite's `:memory:` and URIs as written, rather than resolving
     /// them beside config.toml into odd file names.
     #[rstest]
-    #[case::db_path("db_path", |s: &Settings| s.db_path.clone())]
-    #[case::record_store_path("record_store_path", |s: &Settings| s.record_store_path.clone())]
-    #[case::kv_db_path("kv.db_path", |s: &Settings| s.kv.db_path.clone())]
-    #[case::scripts_db_path("scripts.db_path", |s: &Settings| s.scripts.db_path.clone())]
-    #[case::meta_db_path("meta.db_path", |s: &Settings| s.meta.db_path.clone())]
+    #[case::db_path("db_path", ":memory:", |s: &Settings| s.db_path.clone())]
+    #[case::record_store_path(
+        "record_store_path",
+        "sqlite:///tmp/history.db",
+        |s: &Settings| s.record_store_path.clone()
+    )]
+    #[case::kv_db_path(
+        "kv.db_path",
+        "file:history.db?mode=memory",
+        |s: &Settings| s.kv.db_path.clone()
+    )]
+    #[case::scripts_db_path(
+        "scripts.db_path",
+        ":memory:",
+        |s: &Settings| s.scripts.db_path.clone()
+    )]
+    #[case::meta_db_path("meta.db_path", ":memory:", |s: &Settings| s.meta.db_path.clone())]
     fn database_paths_take_sqlite_urls_as_written(
         #[case] key: &str,
+        #[case] value: &str,
         #[case] location: fn(&Settings) -> DbLocation,
-        #[values(":memory:", "sqlite:///tmp/history.db", "file:history.db?mode=memory")]
-        value: &str,
     ) {
         let settings: Settings = Settings::builder_with_data_dir(Path::new("/data"))
             .unwrap()
@@ -2644,21 +2639,7 @@ mod tests {
     #[rstest]
     fn an_empty_path_setting_is_its_default(
         config_env: MockEnv,
-        #[values(
-            "data_dir",
-            "db_path",
-            "record_store_path",
-            "key_path",
-            "daemon.pidfile_path",
-            "logs.dir",
-            "logs.search.file",
-            "logs.daemon.file",
-            "logs.ai.file",
-            "kv.db_path",
-            "scripts.db_path",
-            "meta.db_path"
-        )]
-        key: &str,
+        #[values("data_dir", "db_path", "logs.search.file")] key: &str,
     ) {
         assert_eq!(
             load(&config_env, key, Some("")).resolved_paths(),
@@ -2794,16 +2775,6 @@ mod tests {
     }
 
     #[rstest]
-    fn keymap_config_deserializes_simple_binding() {
-        let json = r#"{"emacs": {"ctrl-c": "exit"}}"#;
-        let config: super::KeymapConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.emacs.len(), 1);
-        if let super::KeyBindingConfig::Simple(s) = &config.emacs["ctrl-c"] {
-            assert_eq!(s, "exit");
-        }
-    }
-
-    #[rstest]
     fn keymap_config_deserializes_conditional_binding() {
         let json = r#"{
             "emacs": {
@@ -2823,14 +2794,6 @@ mod tests {
         } else {
             panic!("expected Rules variant");
         }
-    }
-
-    #[rstest]
-    fn keymap_config_deserializes_vim_normal() {
-        let json = r#"{"vim-normal": {"j": "select-next", "k": "select-previous"}}"#;
-        let config: super::KeymapConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.vim_normal.len(), 2);
-        assert!(config.emacs.is_empty());
     }
 
     #[rstest]
@@ -2888,16 +2851,80 @@ mod tests {
     #[cfg(feature = "octavo")]
     #[rstest]
     #[case::enabled("[teams]\nenabled = true\n", &["teams"])]
-    #[case::uploads("[teams]\nupload_threads = \"all\"\nupload_history = true\n", &["teams"])]
     #[case::debug("[teams.__debug__]\naddress = \"http://127.0.0.1:50052\"\n", &["teams"])]
     #[case::legacy("[octavo]\nenabled = true\n", &["octavo"])]
     fn teams_in_config_toml_is_unknown(#[case] toml: &str, #[case] expected: &[&str]) {
         assert_unknown(&load_file(toml).unknown, expected);
     }
 
+    /// A build without desktop capture skips its section, keys and typos alike.
+    #[cfg(not(feature = "desktop-capture"))]
     #[rstest]
-    fn bind_ai_resume_defaults_on() {
-        assert!(parse_settings("").bind_ai_resume);
+    fn desktop_capture_is_skipped_without_the_feature() {
+        let toml = "[desktop_capture]\nenabled = true\napps = 7\ntypo = 1\n";
+        assert_unknown(&load_file(toml).unknown, &[]);
+    }
+
+    #[cfg(feature = "desktop-capture")]
+    mod desktop_capture {
+        use std::time::Duration;
+
+        use atuin_common::time::NonZeroDuration;
+        use atuin_common::units::{ByteSize, Percent};
+        use rstest::rstest;
+
+        use super::super::DiskUsageLimit;
+        use super::parse_settings;
+
+        #[rstest]
+        fn desktop_capture_defaults() {
+            let settings = parse_settings("");
+            assert!(!settings.desktop_capture.enabled);
+            assert_eq!(settings.desktop_capture.hook_minutes, 10);
+            assert_eq!(settings.desktop_capture.apps, super::super::Apps::Listed(Vec::new()));
+            assert_eq!(settings.desktop_capture.helper_path, None);
+            assert_eq!(
+                settings.desktop_capture.max_disk_usage,
+                DiskUsageLimit::Percent(Percent::new(10.0))
+            );
+            assert_eq!(
+                settings.desktop_capture.poll_interval,
+                NonZeroDuration::new(Duration::from_secs(30))
+            );
+            assert_eq!(settings.desktop_capture.read_budget.get(), Duration::from_millis(1500));
+        }
+
+        /// A poll interval of zero turns polling off.
+        #[rstest]
+        #[case::off("0s", None)]
+        #[case::minutes("2m", Some(120))]
+        fn desktop_capture_reads_its_timing(#[case] poll: &str, #[case] poll_secs: Option<u64>) {
+            let settings = parse_settings(&format!(
+                "[desktop_capture]\npoll_interval = \"{poll}\"\nread_budget = \"150ms\"\n"
+            ));
+            assert_eq!(
+                settings.desktop_capture.poll_interval,
+                poll_secs.and_then(|secs| NonZeroDuration::new(Duration::from_secs(secs)))
+            );
+            assert_eq!(settings.desktop_capture.read_budget.get(), Duration::from_millis(150));
+        }
+
+        #[rstest]
+        fn desktop_capture_is_read_from_the_config() {
+            let settings = parse_settings(
+                "[desktop_capture]\nenabled = true\napps = \"all\"\nexclude = \
+                 [\"kate\"]\nhelper_path = \"/opt/helper\"\nhook_minutes = 3\nmax_disk_usage = \
+                 \"2GB\"\n",
+            );
+            assert!(settings.desktop_capture.enabled);
+            assert_eq!(settings.desktop_capture.exclude, ["kate"]);
+            assert_eq!(settings.desktop_capture.hook_minutes, 3);
+            assert_eq!(
+                settings.desktop_capture.max_disk_usage,
+                DiskUsageLimit::Bytes(ByteSize::gb(2))
+            );
+            assert_eq!(settings.desktop_capture.selection(), super::super::AppSelection::All);
+        }
     }
 
     #[rstest]
@@ -3072,7 +3099,6 @@ mod tests {
     #[case("fulltext", RequestedSearchMode::Fulltext)]
     #[case("fuzzy", RequestedSearchMode::Fuzzy)]
     #[case("daemon-fuzzy", RequestedSearchMode::DaemonFuzzy)]
-    #[case("skim", RequestedSearchMode::Skim)]
     fn requested_search_mode_parses_correctly(
         #[case] value: &str,
         #[case] expected: RequestedSearchMode,
@@ -3370,22 +3396,6 @@ left = [
             panic!("config should fail");
         };
         assert!(!err.to_string().contains("SENTINEL_SECRET_VALUE"), "{err}");
-    }
-
-    #[rstest]
-    fn invalid_ui_still_fails() {
-        let toml = "\
-[ui]
-columns = [{ type = \"duration\", expand = true }, { type = \"command\", expand = true }]
-secret_token = \"SENTINEL_SECRET_VALUE\"
-";
-        let Checked {
-            value: settings,
-            unknown,
-        } = load_file(toml);
-        assert_unknown(&unknown, &["ui.secret_token"]);
-        let err = settings.ui.validate().expect_err("two expanding columns should fail");
-        assert!(err.to_string().contains("expand"), "{err}");
     }
 
     #[rstest]

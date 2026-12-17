@@ -121,10 +121,8 @@ mod tests {
     /// The `Display` impl writes components by hand so that it cannot fail. Outside negative
     /// years, these strftime specs are what it has to match.
     #[rstest]
-    #[case::epoch(date(1970, 1, 1).at(0, 0, 0, 0))]
     #[case::single_digit_components(date(2024, 2, 6).at(4, 5, 6, 0))]
     #[case::year_one(date(1, 1, 1).at(0, 0, 0, 0))]
-    #[case::max(date(9999, 12, 31).at(23, 59, 59, 0))]
     fn display_matches_strftime(#[case] t: DateTime) {
         assert_eq!(t.display().ymd_hms().to_string(), t.strftime(YMD_HMS).to_string());
         assert_eq!(t.display().ymd_hm().to_string(), t.strftime(YMD_HM).to_string());

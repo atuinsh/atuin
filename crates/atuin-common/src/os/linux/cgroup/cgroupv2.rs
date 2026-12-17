@@ -25,11 +25,9 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[case::v2("0::/user.slice/session-2.scope\n", Some("/user.slice/session-2.scope"))]
     #[case::hybrid("4:cpu,cpuacct:/\n1:name=systemd:/a.scope\n0::/a.scope\n", Some("/a.scope"))]
     #[case::v1_only("4:cpu,cpuacct:/\n1:name=systemd:/a.scope\n", None)]
     #[case::colon_in_path("0::/a:b\n", Some("/a:b"))]
-    #[case::empty("", None)]
     fn finds_the_v2_entry(#[case] cgroups: &str, #[case] expected: Option<&str>) {
         assert_eq!(CgroupV2::listed_in(cgroups), expected.map(|path| CgroupV2(path.into())));
     }

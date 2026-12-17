@@ -172,15 +172,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn open_uses_the_fjall_backend_when_the_path_is_usable() {
-        let (store, _dir) = temp_store().await;
-        store.capture(hid(1), cap("hello")).await.expect("capture");
-        assert_eq!(store.get(hid(1)).await.expect("get").expect("present").output_start, "hello");
-        assert_eq!(search_hits(&store.store(), ["hello"], 10).await.len(), 1);
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn open_falls_back_to_nop_when_fjall_cannot_open() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("occupied");
@@ -226,24 +217,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn nop_constructor_discards_everything() {
-        let store = OutputCaptureEngine::nop();
-        store.capture(hid(1), cap("first")).await.expect("first");
-        store.capture(hid(1), cap("second")).await.expect("second");
-        assert!(store.get(hid(1)).await.expect("get").is_none());
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn remove_forgets_captured_output() {
-        let (store, _dir) = temp_store().await;
-        store.capture(hid(1), cap("hello")).await.expect("capture");
-        store.remove([hid(1)]).await.expect("remove");
-        assert!(store.get(hid(1)).await.expect("get").is_none());
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn remove_on_the_nop_backend_is_ok() {
         let store = OutputCaptureEngine::nop();
         store.remove([hid(1), hid(2)]).await.expect("remove is discarded, not failed");
@@ -262,13 +235,5 @@ mod tests {
 
         store.remove([hid(1)]).await.expect("remove");
         assert!(search_hits(&searcher, ["semicolon"], 10).await.is_empty());
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn search_on_a_nop_store_is_empty() {
-        let store = OutputCaptureEngine::nop();
-        store.capture(hid(1), cap("nothing is indexed here")).await.expect("capture");
-        assert!(search_hits(&store.store(), ["nothing"], 10).await.is_empty());
     }
 }

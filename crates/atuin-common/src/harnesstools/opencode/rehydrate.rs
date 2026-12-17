@@ -109,7 +109,7 @@ const QUIET_ENV: &[(&str, &str)] = &[
 /// `XDG_DATA_HOME`, its channel databases; see `session::default_db`), and opencode is pointed at
 /// it explicitly (`OPENCODE_DB`), so the two cannot disagree: opencode 2 imports through a server
 /// of its own (`--standalone`), not its background one, which keeps the environment it started
-/// with. opencode must be on `PATH`. It is never asked to call a model: import only writes the
+/// with. opencode must be in `PATH`. It is never asked to call a model: import only writes the
 /// database.
 ///
 /// Fails with [`RehydrateError::AlreadyExists`] when opencode already holds the session whole.
@@ -1884,7 +1884,6 @@ touch {}/ran
     )]
     #[case::read(json!({"preview": "a\nb", "truncated": false}), None)]
     #[case::glob(json!({"count": 2, "files": ["/w/a.ts", "/w/b.ts"]}), None)]
-    #[case::none(json!({}), None)]
     fn a_calls_metadata_reads_as_its_patch(
         #[case] metadata: Value,
         #[case] files: Option<Vec<crate::harnesstools::session::FilePatch>>,

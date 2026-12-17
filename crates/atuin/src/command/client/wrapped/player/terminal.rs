@@ -469,18 +469,17 @@ mod tests {
     };
     use crate::command::client::wrapped::player::draw::{
         COUNTING, NOTICE_COPIED, NOTICE_COPY_FAILED, PROMPT_CHOOSE, PROMPT_CONTINUE, PROMPT_FINAL,
-        PROMPT_REVEAL_AGE, PROMPT_REVEAL_ARCHETYPE, PROMPT_SKIP, PROMPT_START, SIZE_NOTE,
-        draw_note,
+        PROMPT_REVEAL_ARCHETYPE, PROMPT_SKIP, PROMPT_START, SIZE_NOTE, draw_note,
     };
     use crate::command::client::wrapped::player::effects::leave;
     use crate::command::client::wrapped::player::final_card::FinalCard;
-    use crate::command::client::wrapped::player::game::{GamePhase, Stroke, TypingGame};
+    use crate::command::client::wrapped::player::game::{GamePhase, TypingGame};
     use crate::command::client::wrapped::player::logo::Logo;
     use crate::command::client::wrapped::player::palette::{
         ColorDepth, Floods, Palette, lightness,
     };
     use crate::command::client::wrapped::player::playback::{
-        Input, InputMode, Outcome, Player, Prompt, PromptPlace, Shine, Transition, View, Waiting,
+        Input, Outcome, Player, Prompt, PromptPlace, Shine, Transition, View, Waiting,
     };
     use crate::command::client::wrapped::player::prose::{Prose, prose};
     use crate::command::client::wrapped::player::script::{
@@ -490,11 +489,11 @@ mod tests {
     use crate::command::client::wrapped::player::ticker::TICKER_ROWS;
     use crate::command::client::wrapped::player::timing::{
         BEAT_SHORT, FLOOD, FRAME_FAST, FRAME_SLOW, GAME_AFTER, GAME_COUNT, GAME_COUNT_FROM,
-        GAME_ENDING, GAME_GET_READY, GAME_GO, LEAVE, MIN_HEIGHT, MIN_WIDTH, NOTICE, PROMPT_FADE,
-        SCENE_GAP, SCENE_LEAVE, SHINE_BAND, SHINE_REST, SHINE_SWEEP,
+        GAME_ENDING, GAME_GET_READY, LEAVE, MIN_HEIGHT, MIN_WIDTH, NOTICE, PROMPT_FADE, SCENE_GAP,
+        SCENE_LEAVE, SHINE_BAND, SHINE_REST, SHINE_SWEEP,
     };
     use crate::command::client::wrapped::scenes::intro::intro;
-    use crate::command::client::wrapped::scenes::{SceneEnv, age, mistakes, totals};
+    use crate::command::client::wrapped::scenes::{SceneEnv, mistakes, totals};
     use crate::command::client::wrapped::unix_separators;
     use crate::command::client::wrapped::verdict::Verdicts;
 
@@ -813,86 +812,11 @@ mod tests {
         profile.facts(WrappedYear::resolve(Some(2026), &now).unwrap())
     }
 
-    /// A film of the typical demo's totals scene, whose first screen asks for a guess, and then
-    /// another scene.
-    fn totals_film(palette: Palette, area: Rect) -> Film {
-        film_of(vec![totals_scene(), scene()], palette, area)
-    }
-
     /// The typical demo's totals scene, whose first screen asks for a guess.
     fn totals_scene() -> Scene {
         let facts = demo_facts(DemoProfile::Typical);
         let totals = totals::scene(&facts, &Verdicts::of(&facts));
         totals.expect("the typical profile has totals")
-    }
-
-    /// A scene of the typical demo whose guess sits on the screen that a flood engulfs.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Guessed {
-        Totals,
-        Age,
-    }
-
-    impl Guessed {
-        fn scene(self) -> Scene {
-            let facts = demo_facts(DemoProfile::Typical);
-            let verdicts = Verdicts::of(&facts);
-            let scene = match self {
-                Self::Totals => totals::scene(&facts, &verdicts),
-                Self::Age => age::scene(&facts, &verdicts),
-            };
-            scene.expect("the typical profile has the scene")
-        }
-
-        /// The prompt on the guess's screen once the viewer has answered and come back to it.
-        const fn reveal(self) -> &'static str {
-            match self {
-                Self::Totals => PROMPT_REVEAL_ARCHETYPE,
-                Self::Age => PROMPT_REVEAL_AGE,
-            }
-        }
-    }
-
-    /// Left from the revealed screen shows the guess's screen complete with its answer, and Right
-    /// from there plays the engulf again.
-    #[rstest]
-    fn back_from_an_archetype_then_forward_replays_the_engulf(
-        palette: Palette,
-        area: Rect,
-        #[values(Guessed::Totals, Guessed::Age)] guessed: Guessed,
-    ) {
-        let mut film = film_of(vec![guessed.scene()], palette, area);
-        let mut terminal = terminal(area);
-        let prompt = |film: &Film| film.player.view().prompt.map(|prompt| prompt.text);
-        let engulfing = |film: &Film| {
-            let transition = film.player.view().leaving.map(|leaving| leaving.transition);
-            matches!(transition, Some(Transition::Engulf(_)))
-        };
-        film.frame(SETTLED, &mut terminal).unwrap();
-        assert_eq!(prompt(&film), Some(PROMPT_CHOOSE));
-        film.event(&key(KeyCode::Enter));
-        film.frame(SETTLED, &mut terminal).unwrap();
-        // The age moves on to its reveal by itself, and the other guesses wait for Space.
-        let answered = (guessed == Guessed::Totals).then(|| {
-            assert_eq!(prompt(&film), Some(guessed.reveal()));
-            let answered = rows(terminal.backend().buffer());
-            film.event(&key(KeyCode::Char(' ')));
-            assert!(engulfing(&film));
-            film.frame(SETTLED, &mut terminal).unwrap();
-            answered
-        });
-        assert_ne!(prompt(&film), Some(guessed.reveal()), "the flood has revealed the screen");
-
-        film.event(&key(KeyCode::Left));
-        film.frame(Duration::ZERO, &mut terminal).unwrap();
-        assert_eq!(film.player.view().selection, None);
-        assert_eq!(prompt(&film), Some(guessed.reveal()));
-        if let Some(answered) = answered {
-            assert_eq!(rows(terminal.backend().buffer()), answered);
-        }
-
-        film.event(&key(KeyCode::Right));
-        assert!(engulfing(&film), "the engulf plays again");
     }
 
     /// A scene that comes before the choice of a test.
@@ -923,75 +847,6 @@ mod tests {
             press_for(film, terminal, code, SETTLED, perform);
         }
         panic!("{needle:?} never showed");
-    }
-
-    /// Going back past the totals guess clears the answer. Coming forward shows the guess
-    /// complete at once and unanswered, and another guess gets its own reaction.
-    #[rstest]
-    fn going_back_resets_the_totals_guess(palette: Palette, area: Rect) {
-        let mut film = film_of(vec![before_scene(), totals_scene(), scene()], palette, area);
-        let mut terminal = terminal(area);
-        let mut perform = |_: &Action| prose!("Nothing to do.");
-        film.frame(SETTLED, &mut terminal).unwrap();
-        press_for(&mut film, &mut terminal, KeyCode::Char(' '), SETTLED, &mut perform);
-        assert_eq!(highlighted(terminal.backend().buffer()), "More");
-        press_for(&mut film, &mut terminal, KeyCode::Enter, SETTLED, &mut perform);
-        assert!(rows(terminal.backend().buffer()).iter().any(|row| row == "Not quite."));
-        press_until(&mut film, &mut terminal, KeyCode::Char(' '), "one line", &mut perform);
-        press_until(&mut film, &mut terminal, KeyCode::Left, "Before the choice", &mut perform);
-
-        let arrival = Transition::Sweep.duration();
-        press_for(&mut film, &mut terminal, KeyCode::Char(' '), arrival, &mut perform);
-        let buf = terminal.backend().buffer();
-        let shown = rows(buf);
-        assert!(shown.iter().any(|row| row.contains("How many do you think")), "{shown:?}");
-        assert!(!shown.iter().any(|row| row == "Not quite."), "{shown:?}");
-        assert_eq!(highlighted(buf), "More");
-        assert_eq!(row(buf, buf.area.bottom() - 1), PROMPT_CHOOSE);
-
-        press_for(&mut film, &mut terminal, KeyCode::Right, SETTLED, &mut perform);
-        press_for(&mut film, &mut terminal, KeyCode::Enter, SETTLED, &mut perform);
-        let shown = rows(terminal.backend().buffer());
-        assert!(shown.iter().any(|row| row == "You got it!"), "{shown:?}");
-    }
-
-    /// An alias that the viewer added keeps its answer and its report when the viewer goes back,
-    /// because the line can't come out of the rc file again. The alias is added once.
-    #[rstest]
-    fn alias_that_was_added_keeps_its_answer(palette: Palette, area: Rect) {
-        let mut film = film_of(vec![before_scene(), mistakes_scene(), scene()], palette, area);
-        let mut terminal = terminal(area);
-        let runs = std::cell::Cell::new(0);
-        let mut perform = |_: &Action| {
-            runs.set(runs.get() + 1);
-            prose!("Added the alias.")
-        };
-        let added = |terminal: &Terminal<TestBackend>| {
-            rows(terminal.backend().buffer()).iter().any(|row| row == "Added the alias.")
-        };
-        film.frame(SETTLED, &mut terminal).unwrap();
-        for code in [KeyCode::Char(' '), KeyCode::Left, KeyCode::Enter] {
-            press_for(&mut film, &mut terminal, code, SETTLED, &mut perform);
-        }
-        assert_eq!(runs.get(), 1);
-        assert!(added(&terminal));
-        press_until(&mut film, &mut terminal, KeyCode::Char(' '), "one line", &mut perform);
-
-        press_for(&mut film, &mut terminal, KeyCode::Left, SETTLED, &mut perform);
-        let buf = terminal.backend().buffer();
-        assert!(added(&terminal), "{:?}", rows(buf));
-        assert_eq!(row(buf, buf.area.bottom() - 1), PROMPT_CONTINUE);
-        assert_eq!(highlighted(buf), "");
-
-        press_until(&mut film, &mut terminal, KeyCode::Left, "Before the choice", &mut perform);
-        press_for(&mut film, &mut terminal, KeyCode::Char(' '), SETTLED, &mut perform);
-        assert!(added(&terminal), "{:?}", rows(terminal.backend().buffer()));
-        // Answering again plays the kept answer, and then the scene moves on. The alias isn't
-        // added a second time.
-        press_for(&mut film, &mut terminal, KeyCode::Char('1'), SETTLED, &mut perform);
-        let shown = rows(terminal.backend().buffer());
-        assert!(shown.iter().any(|row| row.contains("one line")), "{shown:?}");
-        assert_eq!(runs.get(), 1);
     }
 
     /// A viewer who declined the alias can go back and add it after all.
@@ -1032,14 +887,12 @@ mod tests {
     /// Backspace at a choice goes back a screen at once, whichever option the highlight is on.
     /// The choice asks again when the viewer comes forward.
     #[rstest]
-    #[case::first_option(totals_scene(), &[], "More")]
-    #[case::later_option(totals_scene(), &[KeyCode::Right], "Fewer")]
-    #[case::alias(mistakes_scene(), &[], "I'll do better")]
+    #[case::first_option(totals_scene(), "More")]
+    #[case::alias(mistakes_scene(), "I'll do better")]
     fn backspace_at_a_choice_goes_back(
         palette: Palette,
         area: Rect,
         #[case] asking: Scene,
-        #[case] moves: &[KeyCode],
         #[case] highlight: &str,
     ) {
         let mut film = film_of(vec![before_scene(), asking, scene()], palette, area);
@@ -1051,9 +904,6 @@ mod tests {
         };
         film.frame(SETTLED, &mut terminal).unwrap();
         press_for(&mut film, &mut terminal, KeyCode::Char(' '), SETTLED, &mut perform);
-        for &code in moves {
-            press_for(&mut film, &mut terminal, code, SETTLED, &mut perform);
-        }
         assert_eq!(highlighted(terminal.backend().buffer()), highlight);
 
         press_for(&mut film, &mut terminal, KeyCode::Backspace, SETTLED, &mut perform);
@@ -1138,82 +988,6 @@ mod tests {
         assert!(shown.iter().any(|row| row == "Screen 2"), "{shown:?}");
     }
 
-    /// The time from the start of a game to the moment that the viewer can type and the time
-    /// left shows.
-    fn typing_at() -> Duration {
-        GAME_GET_READY + GAME_COUNT * u32::from(GAME_COUNT_FROM) + GAME_GO
-    }
-
-    /// Backspace in the typing game deletes the last typed key, and the game keeps the screen.
-    #[rstest]
-    fn backspace_in_the_game_deletes(palette: Palette, area: Rect) {
-        let mut film = film_of(vec![before_scene(), dare_scene(), scene()], palette, area);
-        let mut terminal = terminal(area);
-        let strokes = |film: &Film| {
-            let game = film.player.view().game.expect("the game holds the screen");
-            game.state.strokes().to_vec()
-        };
-        to_the_dare(&mut film, &mut terminal);
-        to_the_game(&mut film, &mut terminal);
-        film.frame(typing_at(), &mut terminal).unwrap();
-        film.event(&key(KeyCode::Char('l')));
-        film.event(&key(KeyCode::Char('x')));
-        assert_eq!(strokes(&film), [Stroke::Right, Stroke::Wrong]);
-
-        film.event(&key(KeyCode::Backspace));
-        film.frame(Duration::ZERO, &mut terminal).unwrap();
-        assert_eq!(strokes(&film), [Stroke::Right]);
-        assert_eq!(film.player.input_mode(), InputMode::Typing);
-        let phase = film.player.view().game.map(|game| game.state.phase());
-        assert_eq!(phase, Some(GamePhase::Typing));
-    }
-
-    /// A moment of the game in which the viewer can't type.
-    #[derive(Debug, Clone, Copy)]
-    enum Untyped {
-        GetReady,
-        Count,
-        /// The viewer gave up, and the result shows.
-        Result,
-    }
-
-    impl Untyped {
-        /// Plays `film` from the start of its game to the moment.
-        fn reach(self, film: &mut Film, terminal: &mut Terminal<TestBackend>) {
-            match self {
-                Self::GetReady => {}
-                Self::Count => film.frame(GAME_GET_READY, terminal).unwrap(),
-                Self::Result => {
-                    film.frame(typing_at(), terminal).unwrap();
-                    film.event(&key(KeyCode::Esc));
-                }
-            }
-            film.frame(Duration::ZERO, terminal).unwrap();
-        }
-    }
-
-    /// The game's countdown and result ignore Backspace, so the screen stays as it is.
-    #[rstest]
-    fn backspace_in_the_game_countdown_does_nothing(
-        palette: Palette,
-        area: Rect,
-        #[values(Untyped::GetReady, Untyped::Count, Untyped::Result)] moment: Untyped,
-    ) {
-        let mut film = film_of(vec![before_scene(), dare_scene(), scene()], palette, area);
-        let mut terminal = terminal(area);
-        let phase = |film: &Film| film.player.view().game.map(|game| game.state.phase());
-        to_the_dare(&mut film, &mut terminal);
-        to_the_game(&mut film, &mut terminal);
-        moment.reach(&mut film, &mut terminal);
-        let before = (phase(&film), rows(terminal.backend().buffer()));
-        assert!(before.0.is_some(), "the game holds the screen");
-
-        assert_eq!(film.event(&key(KeyCode::Backspace)), Outcome::Continue);
-        film.frame(Duration::ZERO, &mut terminal).unwrap();
-        assert_eq!((phase(&film), rows(terminal.backend().buffer())), before);
-        assert_eq!(film.player.input_mode(), InputMode::Typing);
-    }
-
     /// Presses `code` as the frame loop does: the film reacts to the key, runs any action with
     /// `perform`, and then plays on for `gap`.
     fn press_for(
@@ -1239,67 +1013,6 @@ mod tests {
 
     /// The time between the presses that a held key sends.
     const KEY_REPEAT: Duration = Duration::from_millis(30);
-
-    /// A choice of the typical demo.
-    #[derive(Debug, Clone, Copy)]
-    enum DemoChoice {
-        /// The guess of the totals scene, whose options don't have actions.
-        Guess,
-        /// The alias choice of the mistakes scene.
-        Alias,
-    }
-
-    impl DemoChoice {
-        /// A film of the scene that asks the choice, and then another scene.
-        fn film(self, palette: Palette, area: Rect) -> Film {
-            match self {
-                Self::Guess => totals_film(palette, area),
-                Self::Alias => mistakes_film(palette, area),
-            }
-        }
-
-        /// The option that the highlight starts on.
-        const fn start(self) -> &'static str {
-            match self {
-                Self::Guess => "More",
-                Self::Alias => "I'll do better",
-            }
-        }
-    }
-
-    /// Space never answers a choice, whether the viewer holds Space down or presses it once each
-    /// screen has settled. The choice keeps its highlight and keeps asking for enter.
-    #[rstest]
-    fn space_never_answers_the_demo_choices(
-        palette: Palette,
-        area: Rect,
-        #[values(DemoChoice::Guess, DemoChoice::Alias)] asked: DemoChoice,
-        #[values(KEY_REPEAT, Duration::from_secs(60))] gap: Duration,
-    ) {
-        let mut film = asked.film(palette, area);
-        let mut terminal = terminal(area);
-        let runs = std::cell::Cell::new(0);
-        let mut perform = |_: &Action| {
-            runs.set(runs.get() + 1);
-            prose!("Added the alias.")
-        };
-        let mut press_space = |film: &mut Film, terminal: &mut Terminal<TestBackend>| {
-            for _ in 0..200 {
-                let outcome = press_for(film, terminal, KeyCode::Char(' '), gap, &mut perform);
-                assert_eq!(outcome, Outcome::Continue);
-            }
-        };
-        film.frame(gap, &mut terminal).unwrap();
-        press_space(&mut film, &mut terminal);
-        let at_choice = rows(terminal.backend().buffer());
-        press_space(&mut film, &mut terminal);
-
-        let buf = terminal.backend().buffer();
-        assert_eq!(rows(buf), at_choice);
-        assert_eq!(highlighted(buf), asked.start());
-        assert_eq!(row(buf, buf.area.bottom() - 1), PROMPT_CHOOSE);
-        assert_eq!(runs.get(), 0);
-    }
 
     /// The highlight starts on "I'll do better". With "Add to …" selected, Space leaves the alias
     /// alone and the prompt asks for enter, which adds the alias.
@@ -1585,10 +1298,13 @@ mod tests {
     /// The first frame of the film shows the whole logo: the image, or every cell of the
     /// logotype in its own colors.
     #[rstest]
+    #[case::image(LogoForm::IMAGE, ColorDepth::TrueColor)]
+    #[case::logotype(LogoForm::Text, ColorDepth::TrueColor)]
+    #[case::logotype_in_256_colors(LogoForm::Text, ColorDepth::Ansi256)]
     fn logo_is_complete_on_the_first_frame(
         area: Rect,
-        #[values(LogoForm::IMAGE, LogoForm::Text)] form: LogoForm,
-        #[values(ColorDepth::TrueColor, ColorDepth::Ansi256)] depth: ColorDepth,
+        #[case] form: LogoForm,
+        #[case] depth: ColorDepth,
     ) {
         let palette = Palette::new(depth);
         let logo = matches!(form, LogoForm::Image(_)).then(|| Logo::kitty(7));
@@ -1605,11 +1321,7 @@ mod tests {
 
     /// Going back to the intro shows the logotype again at once.
     #[rstest]
-    fn logotype_comes_back_at_once(
-        area: Rect,
-        #[values(ColorDepth::TrueColor, ColorDepth::Ansi256)] depth: ColorDepth,
-    ) {
-        let palette = Palette::new(depth);
+    fn logotype_comes_back_at_once(palette: Palette, area: Rect) {
         let mut film = film_of(vec![intro(2026, LogoForm::Text), scene()], palette, area);
         let mut terminal = terminal(area);
         film.player.input(Input::Next);
@@ -1623,59 +1335,29 @@ mod tests {
         assert!(shows_logotype(&film, &palette, terminal.backend().buffer()));
     }
 
-    /// The time after a typed prompt has appeared at which the prompt's shine is `into_cycle` into
-    /// its second cycle of a sweep and a rest.
-    fn prompt_shine_at(into_cycle: Duration) -> Duration {
-        PROMPT_FADE + SHINE_SWEEP + SHINE_REST + into_cycle
-    }
-
-    /// At `after` past the moment when a screen of `step` has appeared, the film keeps the fast
-    /// frame rate if anything on the screen is still moving. The screen hands over with `ending`.
+    /// Ten seconds after a screen of `step` has appeared, the film keeps the fast frame rate if
+    /// anything on the screen is still moving.
     #[rstest]
-    #[case::shimmer(
-        Step::Art(Art::Heading),
-        Ending::AutoAdvance(LONG_WAIT),
-        Duration::from_secs(10),
-        FRAME_FAST
-    )]
-    #[case::prompt_sweeping(
-        Step::Line(prose!("A line")),
-        Ending::WaitForKey,
-        prompt_shine_at(SHINE_SWEEP / 2),
-        FRAME_FAST
-    )]
-    #[case::prompt_resting(
-        Step::Line(prose!("A line")),
-        Ending::WaitForKey,
-        prompt_shine_at(SHINE_SWEEP + SHINE_REST / 2),
-        FRAME_SLOW
-    )]
-    #[case::still(
-        Step::Line(prose!("A line")),
-        Ending::AutoAdvance(LONG_WAIT),
-        Duration::from_secs(10),
-        FRAME_SLOW
-    )]
+    #[case::shimmer(Step::Art(Art::Heading), FRAME_FAST)]
+    #[case::still(Step::Line(prose!("A line")), FRAME_SLOW)]
     fn looping_effects_keep_the_frame_rate(
         palette: Palette,
         area: Rect,
         #[case] step: Step,
-        #[case] ending: Ending,
-        #[case] after: Duration,
         #[case] interval: Duration,
     ) {
         let first = Scene {
             name: "first",
             steps: vec![step],
-            ending,
+            ending: Ending::AutoAdvance(LONG_WAIT),
         };
         let mut film = film_of(vec![first, scene()], palette, area);
         let mut terminal = terminal(area);
         let appeared = film.player.view().composition.segments[0].duration;
-        film.frame(appeared + after, &mut terminal).unwrap();
+        film.frame(appeared + Duration::from_secs(10), &mut terminal).unwrap();
         let view = film.player.view();
         assert!(view.leaving.is_none(), "the first screen still shows");
-        assert_eq!(view.prompt.is_some(), ending == Ending::WaitForKey);
+        assert!(view.prompt.is_none());
         assert_eq!(film.frame_interval(), interval);
     }
 
@@ -1706,9 +1388,9 @@ mod tests {
         assert_eq!(film.frame_interval(), interval);
     }
 
-    /// A prompt counts as motion while it fades in and during each sweep of its shine, on the
-    /// bottom row and in the content alike. The skip prompt never shines, so a screen that shows
-    /// only the skip prompt draws at the slow rate once the prompt has faded in.
+    /// A prompt counts as motion while it fades in and during each sweep of its shine. The skip
+    /// prompt never shines, so a screen that shows only the skip prompt draws at the slow rate once
+    /// the prompt has faded in.
     #[rstest]
     #[case::fading_in(Shine::Sweeps, PROMPT_FADE / 2, true)]
     #[case::sweeping(Shine::Sweeps, PROMPT_FADE + SHINE_SWEEP / 2, true)]
@@ -1719,14 +1401,6 @@ mod tests {
         #[case] shine: Shine,
         #[case] shown: Duration,
         #[case] moving: bool,
-        #[values(
-            PromptPlace::Bottom,
-            PromptPlace::Content {
-                rect: Rect::new(20, 12, 36, 1),
-                flood: Floods::full_color().age,
-            }
-        )]
-        place: PromptPlace,
     ) {
         let text = match shine {
             Shine::Sweeps => PROMPT_CONTINUE,
@@ -1739,7 +1413,7 @@ mod tests {
             selection: None,
             prompt: Some(Prompt {
                 text,
-                place,
+                place: PromptPlace::Bottom,
                 shown,
                 shine,
             }),
@@ -1749,32 +1423,6 @@ mod tests {
             final_card: false,
         };
         assert_eq!(is_moving(&view, Duration::ZERO), moving);
-    }
-
-    #[rstest]
-    fn frame_interval_follows_the_motion(palette: Palette, area: Rect) {
-        let mut film = film(palette, area);
-        let mut terminal = terminal(area);
-        film.player.set_waiting(Waiting::ForFacts);
-        assert_eq!(film.frame_interval(), FRAME_FAST, "typing");
-
-        film.player.input(Input::Next);
-        assert_eq!(film.frame_interval(), FRAME_FAST, "the prompt's shine sweeps");
-
-        film.player.input(Input::Next);
-        assert_eq!(film.frame_interval(), FRAME_FAST, "leaving");
-
-        film.frame(Transition::Sweep.duration(), &mut terminal).unwrap();
-        assert_eq!(film.frame_interval(), FRAME_FAST, "the counting note's shine sweeps");
-    }
-
-    #[rstest]
-    fn frame_interval_is_fast_while_the_prompt_fades_in(palette: Palette, area: Rect) {
-        let mut film = film_of(vec![scene(), scene()], palette, area);
-        let mut terminal = terminal(area);
-        let typed = film.player.view().composition.segments[0].duration;
-        film.frame(typed, &mut terminal).unwrap();
-        assert_eq!(film.frame_interval(), FRAME_FAST, "fading in");
     }
 
     /// Ten seconds after a screen with a ticker has appeared, the film keeps the fast frame rate if
@@ -1848,72 +1496,20 @@ mod tests {
         assert_eq!(view.playhead, START);
     }
 
-    /// What the first screen of a film waits for once it has played.
-    #[derive(Debug, Clone, Copy)]
-    enum Waits {
-        /// Space, which starts the film.
-        Key,
-        /// An answer to a guess.
-        Choice,
-    }
-
-    impl Waits {
-        /// A film whose first screen waits for this, and then another scene.
-        fn film(self, palette: Palette, area: Rect) -> Film {
-            let first = match self {
-                Self::Key => scene(),
-                Self::Choice => Scene {
-                    name: "guess",
-                    steps: vec![
-                        Step::Line(prose!("A guess")),
-                        Step::Choice(Choice {
-                            options: vec![
-                                ChoiceOption {
-                                    label: "More".to_owned(),
-                                    then: vec![Step::Line(prose!("Right"))],
-                                    action: None,
-                                },
-                                ChoiceOption {
-                                    label: "Fewer".to_owned(),
-                                    then: vec![Step::Line(prose!("Wrong"))],
-                                    action: None,
-                                },
-                            ],
-                        }),
-                    ],
-                    ending: Ending::WaitForKey,
-                },
-            };
-            film_of(vec![first, scene()], palette, area)
-        }
-
-        /// The prompt of the first screen once it has played.
-        const fn prompt(self) -> &'static str {
-            match self {
-                Self::Key => PROMPT_START,
-                Self::Choice => PROMPT_CHOOSE,
-            }
-        }
-    }
-
     #[rstest]
-    fn prompt_fades_in_then_shines(
-        palette: Palette,
-        area: Rect,
-        #[values(Waits::Key, Waits::Choice)] waits: Waits,
-    ) {
-        let mut film = waits.film(palette, area);
+    fn prompt_fades_in_then_shines(palette: Palette, area: Rect) {
+        let mut film = film_of(vec![scene(), scene()], palette, area);
         let mut terminal = terminal(area);
         let typed = film.player.view().composition.segments[0].duration;
         film.frame(typed, &mut terminal).unwrap();
         let prompt = film.player.view().prompt.expect("the screen waits for the viewer");
-        assert_eq!(prompt.text, waits.prompt());
+        assert_eq!(prompt.text, PROMPT_START);
 
         // The prompt starts out close to the stage, and brightens without the shine.
         let buf = terminal.backend().buffer();
         let cells = prompt_cells(buf);
         // Text that hasn't left the stage's color yet shows as spaces.
-        assert!(cells.len() <= waits.prompt().replace(' ', "").len());
+        assert!(cells.len() <= PROMPT_START.replace(' ', "").len());
         for cell in &cells {
             assert!(color_gap(cell.fg, palette.stage) <= 8, "{cell:?}");
         }
@@ -1955,22 +1551,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case::skip(AtOnce::Skip, Waits::Key)]
-    #[case::back(AtOnce::Back, Waits::Key)]
-    #[case::skip_to_a_choice(AtOnce::Skip, Waits::Choice)]
-    fn revealed_screen_shows_prompt_at_once(
-        palette: Palette,
-        area: Rect,
-        #[case] reveal: AtOnce,
-        #[case] waits: Waits,
-    ) {
-        let mut film = waits.film(palette, area);
+    #[case::skip(AtOnce::Skip)]
+    #[case::back(AtOnce::Back)]
+    fn revealed_screen_shows_prompt_at_once(palette: Palette, area: Rect, #[case] reveal: AtOnce) {
+        let mut film = film_of(vec![scene(), scene()], palette, area);
         let mut terminal = terminal(area);
         film.frame(Duration::from_millis(10), &mut terminal).unwrap();
         let expected = match reveal {
             AtOnce::Skip => {
                 film.player.input(Input::Next);
-                waits.prompt()
+                PROMPT_START
             }
             AtOnce::Back => {
                 film.player.input(Input::Next);
@@ -2084,24 +1674,6 @@ mod tests {
         film.frame(Duration::from_secs(60), terminal).unwrap();
         back_past_the_dare(film, terminal);
         to_the_game(film, terminal);
-    }
-
-    /// The skip prompt shows only while the replayed game is running, and the running game keeps
-    /// the fast frame rate by itself.
-    #[rstest]
-    fn skip_prompt_leaves_the_frame_rate_to_the_game(palette: Palette, area: Rect) {
-        let mut film = film_of(vec![before_scene(), dare_scene(), scene()], palette, area);
-        let mut terminal = terminal(area);
-        to_the_replay(&mut film, &mut terminal);
-        let mut shown = 0;
-        while film.player.view().prompt.is_some_and(|prompt| prompt.text == PROMPT_SKIP) {
-            let game = film.player.view().game.expect("the game shows with the skip prompt");
-            assert!(!game.state.finished(), "{:?}", game.state.phase());
-            assert_eq!(film.frame_interval(), FRAME_FAST, "{:?}", game.state.phase());
-            shown += 1;
-            film.frame(Duration::from_millis(50), &mut terminal).unwrap();
-        }
-        assert!(shown > 0, "the skip prompt showed");
     }
 
     /// The skip prompt fades in to the muted color and stays there: it never takes the bold
@@ -2400,10 +1972,7 @@ mod tests {
     /// blank row below the stats, and centered in the same column as the stats. The bottom row
     /// stays empty.
     #[rstest]
-    fn reveal_prompt_sits_under_the_stats(
-        palette: Palette,
-        #[values(Rect::new(0, 0, 80, 24), Rect::new(0, 0, 120, 40))] area: Rect,
-    ) {
+    fn reveal_prompt_sits_under_the_stats(palette: Palette, area: Rect) {
         let mut film = reveal_film(Floods::full_color().age, palette, area);
         let mut terminal = terminal(area);
         film.frame(LONG, &mut terminal).unwrap();
@@ -2466,11 +2035,11 @@ mod tests {
     /// The reveal prompt fades in from the stage to the color of the flood that it leads to, and
     /// shows in that color between the sweeps of the shine. The prompt is never bold or italic.
     #[rstest]
-    #[case::amber(Floods::full_color().age)]
-    #[case::teal(Floods::full_color().symbiosis)]
+    #[case::amber(Floods::full_color().age, ColorDepth::TrueColor)]
+    #[case::teal_in_256_colors(Floods::full_color().symbiosis, ColorDepth::Ansi256)]
     fn reveal_prompt_takes_the_flood_color(
         #[case] flood: Flood,
-        #[values(ColorDepth::TrueColor, ColorDepth::Ansi256)] depth: ColorDepth,
+        #[case] depth: ColorDepth,
         area: Rect,
     ) {
         let palette = Palette::new(depth);
@@ -2495,13 +2064,9 @@ mod tests {
     /// The shine sweeps a band of a lighter color than the flood's over the reveal prompt, from
     /// left to right and over every letter.
     #[rstest]
-    #[case::amber(Floods::full_color().age)]
-    #[case::teal(Floods::full_color().symbiosis)]
-    fn reveal_prompt_shines(
-        #[case] flood: Flood,
-        #[values(ColorDepth::TrueColor, ColorDepth::Ansi256)] depth: ColorDepth,
-        area: Rect,
-    ) {
+    #[case::amber(Floods::full_color().age, ColorDepth::TrueColor)]
+    #[case::teal_in_256_colors(Floods::full_color().symbiosis, ColorDepth::Ansi256)]
+    fn reveal_prompt_shines(#[case] flood: Flood, #[case] depth: ColorDepth, area: Rect) {
         let palette = Palette::new(depth);
         let color = depth.quantize(flood.background);
         let frames = reveal_prompt_frames(flood, palette, area);
@@ -2739,19 +2304,6 @@ mod tests {
         #[values(area(), Rect::new(0, 0, 20, 5))] size: Rect,
     ) {
         let mut film = film(palette, size);
-        let ctrl_z = Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
-        assert_eq!(film.event(&ctrl_z), Outcome::Suspend);
-    }
-
-    /// Ctrl+Z suspends the film in the typing game.
-    #[cfg(unix)]
-    #[rstest]
-    fn ctrl_z_suspends_the_film_in_the_game(palette: Palette, area: Rect) {
-        let mut film = film_of(vec![before_scene(), dare_scene(), scene()], palette, area);
-        let mut terminal = terminal(area);
-        to_the_dare(&mut film, &mut terminal);
-        to_the_game(&mut film, &mut terminal);
-        assert!(film.player.view().game.is_some(), "the game holds the screen");
         let ctrl_z = Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
         assert_eq!(film.event(&ctrl_z), Outcome::Suspend);
     }

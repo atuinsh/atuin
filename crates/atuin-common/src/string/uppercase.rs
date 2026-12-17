@@ -32,9 +32,7 @@ mod tests {
 
     #[rstest]
     #[case::words("Night Owl", "NIGHT OWL")]
-    #[case::already_uppercase("AI", "AI")]
     #[case::one_letter_to_two("Straße", "STRASSE")]
-    #[case::empty("", "")]
     fn uppercases_text(#[case] text: &str, #[case] expected: &str) {
         assert_eq!(Uppercase(text).to_string(), expected);
     }

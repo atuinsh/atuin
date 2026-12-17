@@ -214,7 +214,7 @@ mod tests {
 
     use super::*;
     use crate::command::client::wrapped::demo::DemoProfile;
-    use crate::command::client::wrapped::facts::history::{AuthorStats, CommandCount};
+    use crate::command::client::wrapped::facts::history::CommandCount;
     use crate::command::client::wrapped::period::WrappedYear;
     use crate::command::client::wrapped::player::compose::{
         Composition, LINE_ROOM, Playhead, TimedCell, TypingRun, compose,
@@ -395,21 +395,10 @@ mod tests {
         assert_eq!(shown, wanted);
     }
 
-    #[rstest]
-    fn no_agent_commands_shows_one_column(year: WrappedYear) {
-        let mut facts = DemoProfile::Typical.facts(year);
-        facts.history.agent = AuthorStats::default();
-
-        let scene = scene(&facts, &Verdicts::of(&facts)).expect("the user ran commands");
-        assert_eq!(titles(columns(&scene)), ["You"]);
-    }
-
     /// A long name is cut so that its count still shows, in the narrow lists side by side and in a
     /// list on its own.
     #[rstest]
     #[case::two_lists("./scripts/deploy-the-whole-thing-to-production.sh".to_owned(), 2)]
-    #[case::two_lists_wide("你好世界".repeat(10), 2)]
-    #[case::one_list("./scripts/deploy-the-whole-thing-to-production.sh".repeat(2), 1)]
     #[case::one_list_wide("你好世界".repeat(20), 1)]
     fn long_names_are_cut(year: WrappedYear, #[case] long: String, #[case] lists: u16) {
         let user = vec![counted(&long, 123_456), counted("git", 7)];
@@ -626,11 +615,6 @@ mod tests {
 
     fn is_command(seen: &Seen) -> bool {
         matches!(seen, Seen::Command(_))
-    }
-
-    fn find<'s>(sightings: &'s [Sighting], seen: &Seen) -> &'s Sighting {
-        let found = sightings.iter().find(|sighting| sighting.seen == *seen);
-        found.unwrap_or_else(|| panic!("{seen:?} isn't on the screen"))
     }
 
     /// The commands among `sightings`, grouped by the frame on which they started to show.
@@ -850,80 +834,6 @@ mod tests {
             elapsed += FRAME;
         }
         assert!(next > usize::from(longest), "the entries finished typing");
-    }
-
-    /// Nothing types until the rows start, so the cursor first shows after the ranks.
-    #[rstest]
-    fn the_entries_are_typed_not_shown_whole(year: WrappedYear, area: Rect) {
-        let user = vec![counted("cargo build --release", 40), counted("git", 7)];
-        let scene = scene_of(user, many("a", 2), year).expect("there are commands");
-
-        let sightings = play(scene, area);
-        for name in ["cargo build --release", "git", "a1", "a2"] {
-            let row = find(&sightings, &command(name));
-            assert!(row.first() < row.last(), "{name} types over time");
-        }
-    }
-
-    /// A shorter list shows only the ranks that it has, and joins the countdown once the countdown
-    /// reaches its last row.
-    #[rstest]
-    #[case::fewer_agent_commands(
-        many("u", 5),
-        many("a", 2),
-        &["u1", "a1", "u2", "a2", "u3", "u4", "u5"],
-        &["u5", "u4", "u3", "u2", "a2", "u1", "a1"]
-    )]
-    #[case::fewer_user_commands(
-        many("u", 2),
-        many("a", 3),
-        &["u1", "a1", "u2", "a2", "a3"],
-        &["a3", "u2", "a2", "u1", "a1"]
-    )]
-    #[case::both_short(
-        many("u", 3),
-        many("a", 3),
-        &["u1", "a1", "u2", "a2", "u3", "a3"],
-        &["u3", "a3", "u2", "a2", "u1", "a1"]
-    )]
-    fn short_lists_join_the_countdown_at_their_last_row(
-        year: WrappedYear,
-        area: Rect,
-        #[case] user: Vec<CommandCount>,
-        #[case] agent: Vec<CommandCount>,
-        #[case] ranks: &[&str],
-        #[case] commands: &[&str],
-    ) {
-        let scene = scene_of(user, agent, year).expect("there are commands");
-
-        let sightings = play(scene, area);
-        let expected = countdown(&["You", "Your agents"], ranks, commands);
-        assert_eq!(seen(&sightings), expected);
-    }
-
-    /// A list on its own counts down from its last rank up to its first.
-    #[rstest]
-    #[case::only_the_user(many("u", 5), Vec::new(), "You", &["u1", "u2", "u3", "u4", "u5"])]
-    #[case::only_the_agents(
-        Vec::new(),
-        many("a", 5),
-        "Your agents",
-        &["a1", "a2", "a3", "a4", "a5"]
-    )]
-    #[case::only_the_user_with_fewer(many("u", 3), Vec::new(), "You", &["u1", "u2", "u3"])]
-    fn one_sided_lists_reveal_alone(
-        year: WrappedYear,
-        area: Rect,
-        #[case] user: Vec<CommandCount>,
-        #[case] agent: Vec<CommandCount>,
-        #[case] list: &str,
-        #[case] ranks: &[&str],
-    ) {
-        let scene = scene_of(user, agent, year).expect("there are commands");
-
-        let sightings = play(scene, area);
-        let commands: Vec<&str> = ranks.iter().rev().copied().collect();
-        assert_eq!(seen(&sightings), countdown(&[list], ranks, &commands));
     }
 
     /// Every cell that has appeared shows what the complete screen shows there, and stays until

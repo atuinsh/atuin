@@ -410,6 +410,10 @@ mod tests {
         vec![line(), Step::NewScreen, engulf(), line()],
         vec![0..1, 2..4]
     )]
+    #[case::empty_screens(
+        vec![Step::NewScreen, line(), Step::NewScreen, Step::NewScreen, line(), Step::NewScreen],
+        vec![1..2, 4..5]
+    )]
     #[case::engulf_first(vec![engulf(), line(), Step::NewScreen], vec![0..2])]
     #[case::nothing(vec![], vec![])]
     fn screens_split_at_screen_changes(

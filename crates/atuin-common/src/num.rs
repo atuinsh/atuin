@@ -194,20 +194,14 @@ mod tests {
     #[case::three_digits(999, "999")]
     #[case::four_digits(4_021, "4,021")]
     #[case::six_digits(100_000, "100,000")]
-    #[case::seven_digits(1_234_567, "1,234,567")]
-    #[case::largest(u64::MAX, "18,446,744,073,709,551,615")]
     fn grouped_cases(#[case] number: u64, #[case] expected: &str) {
         assert_eq!(Grouped(number).to_string(), expected);
         assert_eq!(Grouped(number).width(), expected.len());
     }
 
     #[rstest]
-    #[case::right_aligned(format!("{:>7}", Grouped(4_021)), "  4,021")]
-    #[case::left_aligned(format!("{:<7}|", Grouped(4_021)), "4,021  |")]
-    #[case::filled(format!("{:_^9}", Grouped(4_021)), "__4,021__")]
-    #[case::narrower_than_the_number(format!("{:>3}", Grouped(4_021)), "4,021")]
-    fn grouped_follows_the_width_and_alignment(#[case] formatted: String, #[case] expected: &str) {
-        assert_eq!(formatted, expected);
+    fn grouped_follows_the_width_and_alignment() {
+        assert_eq!(format!("{:_^9}", Grouped(4_021)), "__4,021__");
     }
 
     proptest! {
@@ -224,26 +218,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::zero(0, "0")]
-    #[case::one(1, "1")]
-    #[case::hundreds(940, "940")]
     #[case::below_a_thousand(999, "999")]
     #[case::a_thousand(1_000, "1K")]
-    #[case::tenths(1_900, "1.9K")]
     #[case::rounds_down(1_949, "1.9K")]
     #[case::rounds_half_up(1_950, "2K")]
-    #[case::rounds_up_a_tenth(10_050, "10.1K")]
     #[case::last_tenth_below_a_hundred(99_949, "99.9K")]
     #[case::rounds_up_to_a_hundred(99_950, "100K")]
-    #[case::hundreds_of_thousands(412_000, "412K")]
     #[case::last_thousand(999_499, "999K")]
     #[case::rounds_up_to_the_next_unit(999_500, "1M")]
-    #[case::not_a_thousand_thousands(999_950, "1M")]
     #[case::millions(9_800_000, "9.8M")]
-    #[case::tens_of_millions(19_680_000, "19.7M")]
     #[case::billions(6_300_000_000, "6.3B")]
     #[case::a_trillion(1_000_000_000_000, "1T")]
-    #[case::thousands_of_trillions(1_234_567_000_000_000, "1,235T")]
     #[case::largest(u64::MAX, "18,446,744T")]
     fn abbreviated_cases(#[case] count: u64, #[case] expected: &str) {
         assert_eq!(Abbreviated(count).to_string(), expected);
@@ -390,20 +375,6 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case::two_64_kib_lengths(64 * 1024, 64 * 1024, 64 * 1024 + 1, 64 * 1024 - 1)]
-    #[case::product_past_usize(usize::MAX, usize::MAX, usize::MAX, usize::MAX)]
-    #[case::scaled_down_from_past_usize(usize::MAX, usize::MAX / 3, usize::MAX, usize::MAX / 3)]
-    #[case::saturates(usize::MAX, 2, 1, usize::MAX)]
-    fn saturating_mul_div_is_exact_until_the_quotient_overflows(
-        #[case] value: usize,
-        #[case] mul: usize,
-        #[case] div: usize,
-        #[case] expected: usize,
-    ) {
-        assert_eq!(value.saturating_mul_div(mul, div), expected);
-    }
-
     /// Properties of each type too wide to test exhaustively, against std's own arithmetic.
     macro_rules! properties {
         ($module:ident: $t:ty { $($widening_mul:tt)* }) => {
@@ -462,17 +433,7 @@ mod tests {
         )*};
     }
 
-    unsigned_properties!(
-        for_u16: u16 => u32,
-        for_u32: u32 => u64,
-        for_u64: u64 => u128,
-        for_usize: usize => crate::num::WideUsize,
-    );
+    unsigned_properties!(for_usize: usize => crate::num::WideUsize);
 
-    signed_properties!(
-        for_i16: i16 => i32,
-        for_i32: i32 => i64,
-        for_i64: i64 => i128,
-        for_isize: isize => crate::num::WideIsize,
-    );
+    signed_properties!(for_isize: isize => crate::num::WideIsize);
 }

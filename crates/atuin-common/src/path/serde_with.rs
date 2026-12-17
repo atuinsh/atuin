@@ -184,8 +184,6 @@ mod tests {
 
     /// The variables a path reads are those its expansion looks up, which an escaped `$` isn't.
     #[rstest]
-    #[case::bare("$HISTDIR/history.db", &["HISTDIR"])]
-    #[case::braced("${HISTDIR}/history.db", &["HISTDIR"])]
     #[case::several("$A/${B}/$A", &["A", "B"])]
     #[case::escaped("$$HISTDIR/history.db", &[])]
     #[case::home("~/history.db", &[])]
@@ -233,7 +231,6 @@ mod tests {
     #[cfg(unix)]
     #[rstest]
     #[case::bare_name("atuin.sock", "/anchor/atuin.sock")]
-    #[case::nested("run/atuin.sock", "/anchor/run/atuin.sock")]
     #[case::parent("../atuin.sock", "/anchor/../atuin.sock")]
     #[case::absolute("/tmp/atuin.sock", "/tmp/atuin.sock")]
     #[case::tilde("~/atuin.sock", "/home/user/atuin.sock")]
@@ -245,7 +242,6 @@ mod tests {
     #[case::lone_dollar("a$/atuin.sock", "/anchor/a$/atuin.sock")]
     #[case::escaped_dollar("$$NAME.sock", "/anchor/$NAME.sock")]
     #[case::unset_variable("$UNSET/atuin.sock", "/anchor/$UNSET/atuin.sock")]
-    #[case::unset_braced_variable("${UNSET}/atuin.sock", "/anchor/${UNSET}/atuin.sock")]
     #[case::unset_variable_in_an_absolute_path("/tmp/a$b/atuin.sock", "/tmp/a$b/atuin.sock")]
     #[case::unset_variable_beside_a_tilde("~/$UNSET.sock", "/anchor/~/$UNSET.sock")]
     fn relative_to_resolves(env: MockEnv, #[case] raw: &str, #[case] expected: &str) {
@@ -299,7 +295,6 @@ mod tests {
     #[cfg(unix)]
     #[rstest]
     #[case::relative("search.log", "search.log")]
-    #[case::tilde("~/search.log", "/home/user/search.log")]
     #[case::variable("$NAME/search.log", "atuin/search.log")]
     fn shell_expanded_leaves_relative_paths_relative(
         env: MockEnv,

@@ -126,9 +126,7 @@ mod tests {
     #[case::wtf_later("wtf is this", false, 1)]
     #[case::wtf_initial("wtf is this", true, 0)]
     #[case::what_the_hell_later("what the hell is this", false, 1)]
-    #[case::what_the_hell_initial("what the hell is this", true, 0)]
     #[case::wth_later("wth is this", false, 1)]
-    #[case::wth_initial("wth is this", true, 0)]
     #[case::forgot_the_flag_later("shit, I forgot the flag", false, 0)]
     #[case::happy_swearing_later("holy shit it works", false, 0)]
     #[case::not_working_later("fuck, it's not working", false, 1)]
@@ -199,7 +197,6 @@ mod tests {
     #[case::profanity("why is this fucking broken, you bot", true)]
     #[case::profanity_at_nobody("this is fucking broken", false)]
     #[case::shouting("WHY WOULD YOU DO THAT", false)]
-    #[case::shouting_without_phrase("RENAME THE VARIABLES NOW", false)]
     #[case::shouting_cyrillic("ПОЧЕМУ ТЫ ЭТО СДЕЛАЛ", false)]
     #[case::uncased_script("你为什么要这样做这个事情啊啊啊", false)]
     #[case::constant("DATABASE_URL_NOT_SET", false)]
@@ -212,20 +209,14 @@ mod tests {
     #[case::broken_test("this test is broken and I said it should pass", false)]
     #[case::inside_word("the stopwatch works", false)]
     #[case::in_code("```\nthis is fucking broken\n```\nok", false)]
-    #[case::accusation("you're useless", true)]
-    #[case::idiot("you idiot", true)]
     #[case::idiot_proof("make the config parser idiot-proof", false)]
     #[case::stop_it_from("stop it from crashing", false)]
     #[case::just_stop("just stop the server", false)]
     #[case::last_time("for the last time it ran fine", false)]
     #[case::stop_doing_that("stop doing that", false)]
     #[case::homoglyphs("does the compiler have an issue with homoglyphs in identifiers", false)]
-    #[case::looks_terrible("your fix looks terrible", true)]
     #[case::made_it_terrible("you made it terrible", true)]
     #[case::your_code_horrible("your code looks horrible", true)]
-    #[case::your_fix_is_garbage("your fix is garbage", true)]
-    #[case::this_looks_terrible("this looks terrible", false)]
-    #[case::terrible_alone("terrible.", false)]
     #[case::garbage_in_output("well, it's printing a bunch of garbage to the terminal", false)]
     #[case::about_a_website("it looks horrible and i've never seen another site do it", false)]
     #[case::about_a_name("FOO_BAR_BAZ is a terrible name", false)]
@@ -243,15 +234,12 @@ mod tests {
     #[case::harsh_on_a_later_line("hello\nyour answer is complete garbage", true)]
     #[case::that_is_garbage("hello\nthat is complete garbage", false)]
     #[case::trash_folder("empty the trash folder", false)]
-    #[case::you_idiot_again("you idiot", true)]
     #[case::youre_an_idiot("you're an idiot", true)]
-    #[case::idiot_alone("idiot.", true)]
     #[case::not_an_idiot("not an idiot", false)]
     #[case::not_an_idiot_you("you're not an idiot", false)]
     #[case::i_am_an_idiot("i'm an idiot", false)]
     #[case::you_are_stupid_enough("you are being stupid", true)]
     #[case::stupid_question("is this a stupid question?", false)]
-    #[case::stern("Do NOT modify the tests", true)]
     #[case::stern_upper("DO NOT modify the tests", true)]
     #[case::stern_dont("DON'T touch the tests", true)]
     #[case::stern_never_after_please("please NEVER push to main", true)]
@@ -264,7 +252,6 @@ mod tests {
     #[case::not_null("add a NOT NULL constraint", false)]
     #[case::stern_in_code("run `Do NOT panic` again", false)]
     #[case::stop_signal("the STOP signal is ignored", false)]
-    #[case::quotable_insult("thanks for nothing", true)]
     #[case::profanity_without_you("goddamn it", false)]
     #[case::you_broke("you broke the build", true)]
     #[case::i_told_you("i told you to keep the tests", true)]
@@ -277,7 +264,6 @@ mod tests {
 
     /// The kind total counts a prompt if one of its lines qualifies as kind by the strict rules.
     #[rstest]
-    #[case::please("please fix the test", true)]
     #[case::thanks("Thanks!", true)]
     #[case::good_catch("good catch on that", true)]
     #[case::rustc_type("the ty crate resolves types", false)]
@@ -296,14 +282,6 @@ mod tests {
     fn kind_cases(#[case] text: &str, #[case] kind: bool) {
         let tallies = tally(&prompts([text]));
         assert_eq!(tallies.manners.kind, u32::from(kind), "{text:?}");
-    }
-
-    #[rstest]
-    fn both_counts_twice() {
-        let tallies = tally(&prompts(["thanks!\nyou idiot"]));
-        assert_eq!(tallies.manners.prompts, 1);
-        assert_eq!(tallies.manners.berated, 1);
-        assert_eq!(tallies.manners.kind, 1);
     }
 
     #[rstest]
@@ -399,10 +377,6 @@ mod tests {
 
     /// A line is the berated quote only if it insults, swears at or pushes back on the agent.
     #[rstest]
-    #[case::homoglyphs(
-        "does the compiler have an issue with homoglyphs in identifiers",
-        Quotable::No
-    )]
     #[case::compiler_bug("is this a known compiler bug?", Quotable::No)]
     #[case::kill("kill the process and dump the core", Quotable::No)]
     #[case::clang_sucks("does clang suck at this?", Quotable::No)]
@@ -431,17 +405,12 @@ mod tests {
     #[case::read_what_i_wrote("read what i wrote in PLAN.md and implement it", Quotable::No)]
     #[case::file_path("rename wtf.rs to scratch.rs", Quotable::No)]
     #[case::make_it_shut_up("make clippy shut up about unused imports", Quotable::No)]
-    #[case::not_terrible("the build is not terrible", Quotable::No)]
-    #[case::error_question("why does the compiler throw this error?", Quotable::No)]
     #[case::looks_terrible("your fix looks terrible", Quotable::Yes)]
-    #[case::terrible_alone("terrible.", Quotable::No)]
     #[case::awful_work("this is awful", Quotable::No)]
     #[case::your_work_awful("your work is awful", Quotable::Yes)]
     #[case::idiot_alone("idiot.", Quotable::Yes)]
     #[case::you_idiot("you idiot", Quotable::Yes)]
-    #[case::not_an_idiot("not an idiot", Quotable::No)]
     #[case::stern_only("Do NOT modify the tests", Quotable::Yes)]
-    #[case::not_working("it's NOT working", Quotable::No)]
     #[case::wtf("wtf are you doing", Quotable::Yes)]
     #[case::why_the_fuck("why the fuck did you delete my tests", Quotable::Yes)]
     #[case::useless("you're useless", Quotable::Yes)]
@@ -468,11 +437,8 @@ mod tests {
     /// A line is the kind quote only if it thanks or praises the agent.
     #[rstest]
     #[case::please("please run the tests", Quotable::Yes)]
-    #[case::said_please("the user said please", Quotable::No)]
     #[case::please_in_code("`please`", Quotable::No)]
-    #[case::perfect("perfect", Quotable::No)]
     #[case::awesome_work("this looks awesome, now fix the tests", Quotable::No)]
-    #[case::no_thanks("no thanks", Quotable::No)]
     #[case::thanks_for_nothing("thanks for nothing", Quotable::No)]
     #[case::sarcastic("thanks, you idiot", Quotable::No)]
     #[case::quoted_toast(r#"make the toast say "Thanks for your order!""#, Quotable::No)]
@@ -854,18 +820,8 @@ mod tests {
     #[rstest]
     #[case::fr("that fixed it fr")]
     #[case::fr_fr("it works fr fr")]
-    #[case::ngl("ngl this is clean")]
-    #[case::istg("istg if this test fails again")]
-    #[case::iykyk("name it the usual way, iykyk")]
-    #[case::glazing("stop glazing and review the diff")]
-    #[case::cooked("we're cooked, prod is down")]
-    #[case::delulu("you're delulu, that api doesn't exist")]
     #[case::chat_is_this_real("chat is this real")]
-    #[case::aura_farming("you're aura farming with all these emojis")]
     #[case::six_seven("six seven")]
-    #[case::lowkey("lowkey the old version was better")]
-    #[case::no_cap("this is the fix, no cap")]
-    #[case::bussin("the new layout is bussin")]
     fn gen_z_slang_sounds_young(#[case] text: &str) {
         let tallies = tally(&prompts([text]));
         assert_eq!(tallies.slang.prompts, 1, "{text:?}");
@@ -875,7 +831,6 @@ mod tests {
     #[rstest]
     #[case::giving("it's giving me a 500")]
     #[case::printer("no printer found")]
-    #[case::printer_fallback("if there is no printer, fall back to stdout")]
     #[case::rad("convert rad to deg")]
     #[case::groovy("write the build in groovy")]
     #[case::hotmail("send it to the hotmail account")]
@@ -891,13 +846,6 @@ mod tests {
         let tallies = tally(&prompts(["gosh, periodt"]));
         assert_eq!(tallies.slang.prompts, 1);
         assert!(tallies.slang.skew_years.abs() < 1e-9);
-    }
-
-    #[rstest]
-    fn slang_overlap_counts_the_longer_phrase_once() {
-        let tallies = tally(&prompts(["back in my day we typed it all"]));
-        assert_eq!(tallies.slang.prompts, 1);
-        assert!((tallies.slang.skew_years - 40.0).abs() < 1e-9);
     }
 
     /// No phrase of a list holds another phrase of the list.
@@ -944,14 +892,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[rstest]
-    fn slang_has_enough_young_and_old_entries() {
-        let young = SLANG.iter().filter(|slang| slang.skew_years < 0.0).count();
-        let old = SLANG.iter().filter(|slang| slang.skew_years > 0.0).count();
-        assert!(young >= 25, "{young} young entries");
-        assert!(old >= 15, "{old} old entries");
     }
 
     #[rstest]

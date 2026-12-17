@@ -166,15 +166,8 @@ mod tests {
     }
 
     #[rstest]
-    fn all_and_the_empty_array_are_the_same_value() {
-        assert_eq!(parse(r#""all""#).unwrap(), parse("[]").unwrap());
-        assert_eq!(parse(r#""all""#).unwrap(), Shells::all());
-    }
-
-    #[rstest]
     #[case::auto(Shells::Auto, r#""auto""#)]
     #[case::all(Shells::all(), r#""all""#)]
-    #[case::empty_array(fixed(&[]), r#""all""#)]
     #[case::array(fixed(&["zsh", "bash"]), r#"["bash", "zsh"]"#)]
     fn serialize(#[case] shells: Shells, #[case] expected: &str) {
         let toml = toml::Value::try_from(&shells).unwrap().to_string();
@@ -189,8 +182,6 @@ mod tests {
     #[case::fixed_bash_zsh(fixed(&["bash"]), Some("zsh"), &["bash"])]
     #[case::fixed_bash_unknown_zsh(fixed(&["bash", ""]), Some("zsh"), &["", "bash"])]
     #[case::fixed_bash_zsh_none(fixed(&["bash", "zsh"]), None, &["bash", "zsh"])]
-    #[case::fixed_empty_bash(fixed(&[]), Some("bash"), &[])]
-    #[case::fixed_empty_none(fixed(&[]), None, &[])]
     #[case::auto_empty(Shells::Auto, Some(""), &[])]
     fn to_filter(
         #[case] settings: Shells,

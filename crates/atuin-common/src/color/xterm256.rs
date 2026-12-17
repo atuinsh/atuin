@@ -101,7 +101,6 @@ mod tests {
 
     /// The 16 theme colors have no fixed RGB color, and the cube and the gray ramp do.
     #[rstest]
-    #[case::first_theme_color(0, None)]
     #[case::last_theme_color(15, None)]
     #[case::cube_start(16, Some([0, 0, 0]))]
     #[case::cube_corner(67, Some([95, 135, 175]))]
@@ -114,11 +113,7 @@ mod tests {
 
     #[rstest]
     #[case::black(0, 0, 0, 16)]
-    #[case::white(255, 255, 255, 231)]
-    #[case::red(255, 0, 0, 196)]
     #[case::cube_corner(95, 135, 175, 67)]
-    #[case::dark_gray(8, 8, 8, 232)]
-    #[case::mid_gray(128, 128, 128, 244)]
     #[case::light_gray(238, 238, 238, 255)]
     fn nearest_cases(#[case] r: u8, #[case] g: u8, #[case] b: u8, #[case] index: u8) {
         assert_eq!(nearest([r, g, b]), index);

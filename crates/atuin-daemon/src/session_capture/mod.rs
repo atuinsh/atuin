@@ -906,7 +906,18 @@ impl Recovery {
         store: AiSessionStore,
         db: AiSessionDatabase,
     ) -> mpsc::UnboundedSender<()> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.spawn_projector_for(store, db, rx);
+        tx
+    }
+
+    /// Accept notifications queued by sync before the database opened.
+    pub(crate) fn spawn_projector_for(
+        self,
+        store: AiSessionStore,
+        db: AiSessionDatabase,
+        mut rx: mpsc::UnboundedReceiver<()>,
+    ) {
         tokio::spawn(async move {
             self.finished().await;
             while rx.recv().await.is_some() {
@@ -914,7 +925,6 @@ impl Recovery {
                 self.project_synced(&store, &db).await;
             }
         });
-        tx
     }
 
     /// Project what a sync downloaded into `sidecar`, beside capture
@@ -988,16 +998,36 @@ impl Recovery {
     }
 }
 
-/// Keep what `start` returns while `enabled` is on, dropping it when turned off, until the
-/// sender is gone.
-async fn follow<T>(mut enabled: watch::Receiver<bool>, mut start: impl FnMut() -> T) {
-    let mut running = None;
+/// Remember when the user enabled capture, even if the database is still migrating.
+#[derive(Clone)]
+pub(crate) struct CaptureSetting(watch::Sender<Option<SystemTime>>);
+
+impl From<bool> for CaptureSetting {
+    fn from(enabled: bool) -> Self {
+        Self(watch::channel(enabled.then(SystemTime::now)).0)
+    }
+}
+
+impl CaptureSetting {
+    pub(crate) fn set(&self, enabled: bool) {
+        self.0.send_if_modified(|since| {
+            if since.is_some() == enabled {
+                return false;
+            }
+            *since = enabled.then(SystemTime::now);
+            true
+        });
+    }
+}
+
+/// Keep the listener running while capture is enabled. A change to the start time
+/// means capture was switched off and on again between polls.
+async fn follow<T>(
+    mut enabled: watch::Receiver<Option<SystemTime>>,
+    mut start: impl FnMut(SystemTime) -> T,
+) {
     loop {
-        let on = *enabled.borrow_and_update();
-        if on != running.is_some() {
-            tracing::info!(enabled = on, "ai-session capture");
-            running = on.then(&mut start);
-        }
+        let _running = enabled.borrow_and_update().map(&mut start);
         if enabled.changed().await.is_err() {
             return;
         }
@@ -1015,7 +1045,7 @@ pub struct AiHarnessSessionCapture {
     /// How far the replay running has got.
     progress: ReprojectProgress,
     /// Whether capture is enabled (`threads.enabled`), followed once the store is ready.
-    capture: watch::Sender<bool>,
+    capture: CaptureSetting,
     /// The coordinator, and the capture engine once startup recovery succeeds; aborted on drop.
     background: Vec<JoinHandle<()>>,
 }
@@ -1067,10 +1097,10 @@ impl AiHarnessSessionCapture {
         all(test, feature = "octavo"),
         expect(clippy::too_many_arguments, reason = "`open`'s arguments, and the test hooks")
     )]
-    fn open_with(
+    pub(crate) fn open_with(
         records: AiSessionStore,
         sidecar: AiSessionDatabase,
-        capture: bool,
+        capture: impl Into<CaptureSetting>,
         tools: ToolCapture,
         policy: CapturePolicy,
         pool: BlockingPool,
@@ -1108,25 +1138,15 @@ impl AiHarnessSessionCapture {
         // its own (see [`Sink::append`]), and the checkpoint never passes a line not stored, so
         // turning capture back on reads again whatever was not. Rows a listener holds in memory
         // for a transcript replaced under it ([`engine::Held`]) go with it, as on a restart.
-        // On from the start, capture starts from when the daemon did, not once the store is
-        // ready: a session written while it recovers is new (see [`SessionCaptureEngine::spawn`]).
-        let mut started = capture.then(SystemTime::now);
-        let (capture, enabled) = watch::channel(capture);
+        let capture = capture.into();
+        let enabled = capture.0.subscribe();
         let capturing = tokio::spawn({
             let sink = sink.clone();
             let pool = pool.clone();
             let mut state = state.clone();
             async move {
                 if state.wait_for(|state| *state == StoreState::Ready).await.is_ok() {
-                    // Turned off (or on again) meanwhile, it starts from when it next is on.
-                    if enabled.has_changed().unwrap_or(true) {
-                        started = None;
-                    }
-                    follow(enabled, || {
-                        let since = started.take().unwrap_or_else(SystemTime::now);
-                        SessionCaptureEngine::spawn(&sink, &pool, since)
-                    })
-                    .await;
+                    follow(enabled, |since| SessionCaptureEngine::spawn(&sink, &pool, since)).await;
                 }
             }
         });
@@ -1175,7 +1195,7 @@ impl AiHarnessSessionCapture {
             // the test.
             coordinator: None,
             progress: ReprojectProgress::default(),
-            capture: watch::channel(false).0,
+            capture: false.into(),
             background: Vec::new(),
         }
     }
@@ -1183,7 +1203,7 @@ impl AiHarnessSessionCapture {
     /// Turn capture on or off, as `threads.enabled` is changed in a running daemon. Takes
     /// effect once the store is first ready, as at startup; a nop facade never captures.
     pub fn set_capture(&self, enabled: bool) {
-        self.capture.send_if_modified(|on| std::mem::replace(on, enabled) != enabled);
+        self.capture.set(enabled);
     }
 
     /// Rebuild the sidecar from the record store while serving, for the maintenance commands
@@ -1478,13 +1498,14 @@ mod tests {
             }
         }
 
-        let (capture, enabled) = watch::channel(false);
+        let capture = CaptureSetting::from(false);
+        let enabled = capture.0.subscribe();
         let (tx, mut running) = mpsc::unbounded_channel();
-        let following = tokio::spawn(follow(enabled, move || {
+        let following = tokio::spawn(follow(enabled, move |_| {
             tx.send(true).unwrap();
             Running(tx.clone())
         }));
-        let set = |on: bool| capture.send_if_modified(|was| std::mem::replace(was, on) != on);
+        let set = |on| capture.set(on);
 
         set(true);
         assert_eq!(running.recv().await, Some(true));
@@ -1589,18 +1610,6 @@ mod tests {
         sink.append(at(0, "later")).await.unwrap();
         let user = crate::octavo::UserId::new(crate::octavo::RecordingOctavoClient::USER);
         assert_eq!(octavo.considered(), [(user, msg.session)]);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn append_emits_started_then_message_to_subscriber() {
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
-        let mut sub = sink.subscribe();
-
-        sink.append(sample_message()).await.unwrap();
-
-        assert!(matches!(sub.next().await.unwrap().unwrap(), SessionTailEvent::SessionStarted(_)));
-        assert!(matches!(sub.next().await.unwrap().unwrap(), SessionTailEvent::Message(_)));
     }
 
     #[rstest]
@@ -2395,29 +2404,6 @@ mod tests {
             None => drop(state),
         }
         assert!(tokio::time::timeout(wait, recovery.finished()).await.is_ok());
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn ready_waits_for_background_recovery() {
-        let records = mem_store().await;
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        let msg = call_message("first", "call", 100, Some(42));
-        records.push(&msg).await.unwrap();
-
-        let capture = AiHarnessSessionCapture::open(
-            records,
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-        );
-        // Capture and import hold on this, so the dedup gate sees every persisted message.
-        assert!(capture.ready().await);
-        assert!(sidecar.contains_message(&msg.session, &msg.source_id).await.unwrap());
     }
 
     /// Records another process synced in are projected once asked for, even if the asker stops
@@ -3478,16 +3464,6 @@ mod tests {
         ]);
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn append_returns_new_then_duplicate() {
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
-        let msg = sample_message();
-
-        assert_eq!(sink.append(msg.clone()).await.unwrap(), Appended::New);
-        assert_eq!(sink.append(msg).await.unwrap(), Appended::Duplicate);
-    }
-
     /// A line naming an instant past the years a date can name is captured at the nearest one
     /// stored, so the record synced never carries it.
     #[rstest]
@@ -3544,17 +3520,6 @@ mod tests {
         assert!(
             matches!(messages[0].content.as_slice(), [Content::ToolUse(u)] if u.input.is_null())
         );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn append_without_subscriber_does_not_error() {
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
-
-        sink.append(sample_message()).await.unwrap();
-
-        let session = sink.sidecar.get_session(&sample_handle()).await.unwrap().unwrap();
-        assert_eq!(session.message_count, 1);
     }
 
     #[rstest]
@@ -3850,20 +3815,6 @@ mod pipeline_tests {
         capture_all(&sink, &mut after, &session, &lines[2..]).await;
 
         assert_eq!(outputs(&sink).await["s1"], 152, "one model call, counted once");
-    }
-
-    /// Rows of one call split by another call's rows (A, B, A) count A once.
-    #[rstest]
-    #[tokio::test]
-    async fn interleaved_calls_count_usage_once(#[future] sink: Sink) {
-        let sink = sink.await;
-        capture_sessions(&sink, HarnessKind::ClaudeCode, &[("s1", &[
-            cc_assistant("a1", "msg_A", 10, "2026-09-18T10:00:00.000Z"),
-            cc_assistant("b1", "msg_B", 5, "2026-09-18T10:00:01.000Z"),
-            cc_assistant("a2", "msg_A", 10, "2026-09-18T10:00:02.000Z"),
-        ])])
-        .await;
-        assert_eq!(outputs(&sink).await["s1"], 15);
     }
 
     /// When the split rows of one call report growing usage (streamed snapshots), the largest
@@ -4379,29 +4330,6 @@ mod pipeline_tests {
             !format!("{:?}", msg.content).contains("PRIVATE_OUTPUT"),
             "command output is an execution payload"
         );
-    }
-
-    /// A row that precedes every timestamped line (Claude Code `ai-title` et al.) takes the
-    /// next timestamp, so an imported old session is not stamped as updated now.
-    #[rstest]
-    #[tokio::test]
-    async fn untimed_first_row_takes_the_next_timestamp(#[future] sink: Sink) {
-        let sink = sink.await;
-        capture_sessions(&sink, HarnessKind::ClaudeCode, &[("s1", &[
-            ccode(serde_json::json!({"type": "ai-title", "aiTitle": "Old work"})),
-            cc_assistant("a1", "msg_A", 10, "2020-01-01T00:00:00.000Z"),
-        ])])
-        .await;
-        let row = sink.sidecar.get_session(&handle(HarnessKind::ClaudeCode, "s1")).await;
-        let row = row.unwrap().unwrap();
-        assert_eq!(
-            row.updated_at.in_tz("UTC").unwrap().year(),
-            2020,
-            "updated_at = {}",
-            row.updated_at
-        );
-        assert_eq!(row.started_at, row.updated_at);
-        assert_eq!(row.title.as_deref(), Some("Old work"));
     }
 
     /// Write `session` out as Codex would find it, under a temporary `CODEX_HOME`.

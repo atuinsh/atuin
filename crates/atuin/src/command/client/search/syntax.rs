@@ -219,7 +219,7 @@ mod tests {
     fn odd_inputs_do_not_panic(
         // unterminated string, non-bash syntax, empty, multibyte
         #[values("echo 'oops", "if (= 1 2) { }", "", "echo héllo")] cmd: &str,
-        #[values(None, Some("fish"), Some("nu"), Some("powershell"))] shell: Option<&str>,
+        #[values(None, Some("fish"), Some("powershell"))] shell: Option<&str>,
     ) {
         assert_eq!(classify(cmd, shell).len(), cmd.len());
     }

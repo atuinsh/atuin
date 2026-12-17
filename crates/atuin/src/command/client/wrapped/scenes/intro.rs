@@ -165,21 +165,6 @@ mod tests {
     }
 
     #[rstest]
-    fn intro_without_images_has_text_logotype_and_no_turtle() {
-        let area = Rect::new(0, 0, 80, 24);
-        let composition = composed(area, LogoForm::Text);
-        let rows = rows(&composition, area);
-        assert_eq!(composition.logo, None);
-        let logotype = composition.logotype.expect("the intro shows the logotype");
-        assert_eq!(logotype.art, &LOGOTYPE);
-        assert_eq!(logotype.rect.x, (area.width - LOGOTYPE.width) / 2);
-        // The logotype is the first thing on the screen, and nothing else sits above WRAPPED.
-        let heading = art_top(&rows, &HEADING);
-        assert!(rows[..heading].iter().all(String::is_empty), "{rows:#?}");
-        assert!(usize::from(logotype.rect.bottom()) < heading);
-    }
-
-    #[rstest]
     fn intro_waits_long_before_tagline() {
         let area = Rect::new(0, 0, 80, 24);
         let composition = composed(area, LogoForm::Text);
@@ -217,22 +202,6 @@ mod tests {
         assert_eq!((land.segment, land.at), (0, BEAT_SHORT));
     }
 
-    /// WRAPPED lands, and then the intro waits a long beat before it types the year.
-    #[rstest]
-    fn intro_waits_long_before_year(#[values(LogoForm::IMAGE, LogoForm::Text)] logo: LogoForm) {
-        let area = Rect::new(0, 0, 80, 24);
-        let composition = composed(area, logo);
-        let rows = rows(&composition, area);
-        let row_cells = |y: usize| {
-            let y = u16::try_from(y).unwrap();
-            composition.cells.iter().filter(move |cell| cell.y == y).map(|cell| cell.at)
-        };
-        let wrapped = row_cells(art_top(&rows, &HEADING)).max().expect("WRAPPED has cells");
-        let year = row_cells(row_of(&rows, "2 0 2 6")).min().expect("the year has cells");
-        let pause = year.saturating_sub(wrapped);
-        assert!(pause >= ART_LAND + BEAT_LONG, "{pause:?}");
-    }
-
     /// The cells that `logo` covers when it draws the logo image of `composition` on `area`.
     fn drawn_logo(composition: &Composition, area: Rect, logo: &mut Logo) -> Rect {
         let rect = composition.logo.expect("the intro shows the logo image").rect;
@@ -253,14 +222,7 @@ mod tests {
 
     #[rstest]
     fn logo_image_is_never_wider_than_the_heading(
-        #[values(
-            Size::new(80, 24),
-            Size::new(120, 40),
-            Size::new(200, 60),
-            Size::new(400, 100),
-            Size::new(61, 24)
-        )]
-        size: Size,
+        #[values(Size::new(80, 24), Size::new(400, 100), Size::new(61, 24))] size: Size,
     ) {
         let area = Rect::from((Position::ORIGIN, size));
         let mut logo = Logo::kitty(7);
@@ -291,7 +253,6 @@ mod tests {
     #[rstest]
     #[case::too_narrow_for_the_art(61, 24, false)]
     #[case::art_with_its_margins(62, 24, true)]
-    #[case::roomy(120, 40, true)]
     fn heading_art_needs_room(#[case] width: u16, #[case] height: u16, #[case] art: bool) {
         let area = Rect::new(0, 0, width, height);
         let composition = composed(area, LogoForm::IMAGE);

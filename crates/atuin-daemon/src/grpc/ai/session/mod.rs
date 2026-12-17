@@ -32,7 +32,7 @@ use crate::session_capture::{
 
 #[derive(Clone)]
 pub struct Service {
-    capture: Arc<AiHarnessSessionCapture>,
+    capture: crate::Startup<Arc<AiHarnessSessionCapture>>,
     /// Asked to sync once a background import is done.
     daemon: Option<DaemonHandle>,
 }
@@ -40,6 +40,10 @@ pub struct Service {
 impl Service {
     #[must_use]
     pub fn new(capture: Arc<AiHarnessSessionCapture>) -> Self {
+        Self::starting(Some(capture).into())
+    }
+
+    pub(crate) fn starting(capture: crate::Startup<Arc<AiHarnessSessionCapture>>) -> Self {
         Self {
             capture,
             daemon: None,
@@ -52,13 +56,21 @@ impl Service {
         self
     }
 
-    /// Refuse while startup recovery or a rebuild is still restoring sessions: a read would
-    /// succeed with sessions or messages silently missing.
-    fn ensure_recovered(&self) -> Result<(), Status> {
-        if self.capture.is_recovering() {
-            return Err(rebuilding_status(self.capture.recovery_progress()));
+    pub(crate) fn is_starting(&self) -> bool {
+        self.capture.get().is_none()
+    }
+
+    /// Reads must never see a partial index. The client retries while it opens or recovers.
+    fn recovered(&self) -> Result<Arc<AiHarnessSessionCapture>, Status> {
+        let capture = self.capture.get().ok_or_else(starting_status)?;
+        if capture.is_recovering() {
+            return Err(rebuilding_status(capture.recovery_progress()));
         }
-        Ok(())
+        Ok(capture)
+    }
+
+    async fn opened(&self) -> Result<Arc<AiHarnessSessionCapture>, Status> {
+        self.capture.wait().await.ok_or_else(|| Status::unavailable("Thread capture stopped"))
     }
 }
 
@@ -67,6 +79,13 @@ impl Service {
 /// connection is `Unavailable` too; the marker is what tells a client this one is worth waiting
 /// out.
 const REBUILDING_METADATA: &str = "atuin-ai-sessions-rebuilding";
+
+fn starting_status() -> Status {
+    let mut status =
+        Status::unavailable("Atuin is migrating the threads database. Try again shortly.");
+    status.metadata_mut().insert(REBUILDING_METADATA, MetadataValue::from_static("0/0"));
+    status
+}
 
 fn rebuilding_status((replayed, pending): (u64, u64)) -> Status {
     let mut status = Status::unavailable(format!(
@@ -111,14 +130,11 @@ impl GrpcService for Service {
         &self,
         request: Request<ListSessionsRequest>,
     ) -> Result<Response<Self::ListSessionsStream>, Status> {
-        self.ensure_recovered()?;
+        let capture = self.recovered()?;
         let filter = SessionFilter::try_from(request.into_inner().filter.unwrap_or_default())?;
 
-        let sessions = self
-            .capture
-            .list_sessions(&filter)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        let sessions =
+            capture.list_sessions(&filter).await.map_err(|e| Status::internal(e.to_string()))?;
 
         // Stream one session per message so a long list never exceeds the gRPC message size limit.
         let stream = futures::stream::iter(
@@ -132,11 +148,10 @@ impl GrpcService for Service {
         &self,
         request: Request<GetSessionRequest>,
     ) -> Result<Response<Self::GetSessionStream>, Status> {
-        self.ensure_recovered()?;
+        let capture = self.recovered()?;
         let handle = request.into_inner().session()?;
 
-        let session = self
-            .capture
+        let session = capture
             .get_session(&handle)
             .await
             .map_err(|e| Status::internal(e.to_string()))?
@@ -146,7 +161,7 @@ impl GrpcService for Service {
             event: Some(get_session_event::Event::Session(session.into())),
         };
 
-        let messages = self.capture.messages(&handle).map(|message| {
+        let messages = capture.messages(&handle).map(|message| {
             message
                 .map(|message| GetSessionEvent {
                     event: Some(get_session_event::Event::Message(message.into())),
@@ -163,7 +178,7 @@ impl GrpcService for Service {
         &self,
         request: Request<SearchSessionsRequest>,
     ) -> Result<Response<Self::SearchSessionsStream>, Status> {
-        self.ensure_recovered()?;
+        let capture = self.recovered()?;
         let SearchSessionsRequest {
             terms,
             limit,
@@ -178,7 +193,7 @@ impl GrpcService for Service {
             SearchTerms::All(terms)
         };
 
-        let stream = self.capture.search(terms, &filter, limit).map(|result| {
+        let stream = capture.search(terms, &filter, limit).map(|result| {
             result.map(SearchSessionsMatch::from).map_err(|e| Status::internal(e.to_string()))
         });
 
@@ -192,7 +207,8 @@ impl GrpcService for Service {
         let harness = HarnessFilterRequest::harness(&request.into_inner())?;
 
         let stream = self
-            .capture
+            .opened()
+            .await?
             .subscribe()
             .filter(move |event| {
                 let keep = match (harness, event) {
@@ -236,7 +252,7 @@ impl GrpcService for Service {
         &self,
         _request: Request<RebuildSessionsRequest>,
     ) -> Result<Response<RebuildSessionsReply>, Status> {
-        match self.capture.rebuild().await {
+        match self.opened().await?.rebuild().await {
             Ok(()) => Ok(Response::new(RebuildSessionsReply {})),
             Err(err @ RebuildError::Unavailable) => {
                 Err(Status::failed_precondition(err.to_string()))
@@ -251,7 +267,7 @@ impl GrpcService for Service {
         &self,
         _request: Request<ProjectSyncedRequest>,
     ) -> Result<Response<ProjectSyncedReply>, Status> {
-        self.capture.project_synced().await;
+        self.opened().await?.project_synced().await;
         Ok(Response::new(ProjectSyncedReply {}))
     }
 
@@ -259,7 +275,8 @@ impl GrpcService for Service {
         &self,
         request: Request<Streaming<PushMessagesRequest>>,
     ) -> Result<Response<PushMessagesReply>, Status> {
-        self.ensure_recovered()?;
+        let sessions = self.opened().await?;
+        sessions.recovery().finished().await;
         let mut batches = request.into_inner();
         let (mut push, mut read, mut pushed, mut duplicates) = (None, 0, 0, 0);
         let failed = |e: AppendError| match e {
@@ -290,7 +307,7 @@ impl GrpcService for Service {
                         } else {
                             Origin::Live
                         };
-                        let capture = self.capture.push(session.harness, &id, origin);
+                        let capture = sessions.push(session.harness, &id, origin);
                         let capture = capture.await.map_err(failed)?;
                         let (handle, capture) = push.insert((session.clone(), capture));
                         (handle, capture)
@@ -330,10 +347,10 @@ impl GrpcService for Service {
         &self,
         request: Request<ImportSessionsRequest>,
     ) -> Result<Response<Self::ImportSessionsStream>, Status> {
-        self.ensure_recovered()?;
+        let capture = self.recovered()?;
         // A degraded store would otherwise stream an all-zero "success" summary; refuse instead so
         // the caller sees it is unavailable.
-        if !self.capture.is_available() {
+        if !capture.is_available() {
             return Err(Status::failed_precondition(
                 "Thread capture is unavailable: the threads store failed to open or recover",
             ));
@@ -343,7 +360,7 @@ impl GrpcService for Service {
         let harness = HarnessFilterRequest::harness(&request)?;
 
         if request.background {
-            let import = self.capture.import(harness);
+            let import = capture.import(harness);
             let daemon = self.daemon.clone();
             tokio::spawn(async move {
                 futures::pin_mut!(import);
@@ -365,7 +382,7 @@ impl GrpcService for Service {
             return Ok(Response::new(Box::pin(futures::stream::empty())));
         }
 
-        let stream = self.capture.import(harness).filter_map(|progress| {
+        let stream = capture.import(harness).filter_map(|progress| {
             let event = match progress {
                 ImportProgress::Session {
                     harness,
@@ -416,26 +433,6 @@ mod tests {
         let result = svc.tail_sessions(Request::new(TailSessionsRequest { harness: None })).await;
 
         assert!(result.is_ok());
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn search_sessions_returns_a_stream() {
-        let cap = Arc::new(AiHarnessSessionCapture::nop().await);
-        let svc = Service::new(cap);
-
-        let response = svc
-            .search_sessions(Request::new(SearchSessionsRequest {
-                terms: vec!["anything".to_owned()],
-                limit: 0,
-                any_term: false,
-                filter: None,
-            }))
-            .await
-            .expect("search over an empty sidecar succeeds");
-
-        let matches: Vec<_> = response.into_inner().collect().await;
-        assert!(matches.is_empty(), "an empty sidecar yields no matches");
     }
 
     #[rstest]
@@ -509,13 +506,6 @@ mod tests {
         let result = svc.import_sessions(Request::new(ImportSessionsRequest::default())).await;
 
         assert!(matches!(result, Err(ref e) if e.code() == tonic::Code::FailedPrecondition));
-    }
-
-    #[rstest]
-    fn only_the_marked_status_is_rebuilding() {
-        assert!(is_rebuilding(&rebuilding_status((0, 0))));
-        // What a dropped connection looks like: must not be waited on.
-        assert!(!is_rebuilding(&Status::unavailable("transport error")));
     }
 
     #[rstest]

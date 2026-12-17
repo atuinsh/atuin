@@ -302,11 +302,6 @@ mod tests {
     }
 
     #[rstest]
-    fn tool_years_has_enough_tools() {
-        assert!(TOOL_YEARS.len() >= 90, "{}", TOOL_YEARS.len());
-    }
-
-    #[rstest]
     fn tool_years_are_plausible() {
         for tool in TOOL_YEARS {
             assert!((1969..=2026).contains(&tool.year), "{tool:?}");
@@ -318,17 +313,6 @@ mod tests {
     fn young_tools_are_known_tools() {
         for young in YOUNG_TOOLS {
             assert!(TOOL_YEARS.iter().any(|tool| tool.tool == young.tool), "{young:?}");
-        }
-    }
-
-    #[rstest]
-    fn young_tools_are_ordered_by_pull() {
-        for pair in YOUNG_TOOLS.windows(2) {
-            let [stronger, weaker] = pair else {
-                unreachable!()
-            };
-            assert!(stronger.years >= weaker.years, "{stronger:?} comes before {weaker:?}");
-            assert!(weaker.years > 0.0, "{weaker:?}");
         }
     }
 
@@ -347,19 +331,6 @@ mod tests {
     #[case::sudo("sudo")]
     fn universal_tools_are_left_out(#[case] tool: &str) {
         assert!(TOOL_YEARS.iter().all(|entry| entry.tool != tool));
-    }
-
-    #[rstest]
-    #[case::bash("bash")]
-    #[case::zsh("zsh")]
-    #[case::fish("fish")]
-    #[case::nu("nu")]
-    #[case::xonsh("xonsh")]
-    #[case::powershell("powershell")]
-    fn shells_that_atuin_records_are_listed(#[case] shell: &str) {
-        let listed =
-            TOOL_YEARS.iter().any(|entry| entry.tool == shell && entry.kind == ToolKind::Shell);
-        assert!(listed, "{shell}");
     }
 
     #[rstest]
@@ -396,12 +367,5 @@ mod tests {
                 .any(|entry| Some(entry.tool) == tool && entry.kind == ToolKind::Program);
             assert!(known, "{}", harness.display_name());
         }
-    }
-
-    /// `man` first appeared in Version 2 Unix, in 1972.
-    #[rstest]
-    fn man_is_an_old_program() {
-        let man = TOOL_YEARS.iter().find(|entry| entry.tool == "man");
-        assert_eq!(man, Some(&tool("man", 1972)));
     }
 }

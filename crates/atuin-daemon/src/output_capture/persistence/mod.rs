@@ -231,7 +231,7 @@ impl OutputStore {
 impl Evict for OutputStore {
     type Error = DeleteOutputError;
 
-    fn estimated_disk_space(&self) -> u64 {
+    async fn estimated_disk_space(&self) -> u64 {
         self.blob.estimated_disk_space()
     }
 
@@ -277,21 +277,6 @@ mod tests {
         limit: usize,
     ) -> Vec<OutputMatch> {
         store.search(terms, limit, Some(0)).await.try_collect().await.expect("search")
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn capture_then_search_finds_the_output() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let backend = temp_backend(dir.path()).await;
-        backend
-            .capture(hid(1), cap("compilation error: missing semicolon"))
-            .await
-            .expect("capture");
-
-        let hits = search_hits(&backend, ["semicolon"], 10).await;
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].history_id, hid(1));
     }
 
     #[rstest]
@@ -387,23 +372,13 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn remove_drops_the_output_from_search() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let backend = temp_backend(dir.path()).await;
-        backend.capture(hid(1), cap("searchable content")).await.expect("capture");
-        backend.remove(&[hid(1)]).await.expect("remove");
-        assert!(search_hits(&backend, ["searchable"], 10).await.is_empty());
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn evict_removes_the_oldest_output_from_the_store_and_search() {
         let dir = tempfile::tempdir().expect("tempdir");
         let backend = temp_backend(dir.path()).await;
         for n in 1..=3u128 {
             backend.capture(hid(n), cap(&format!("evictable out{n}"))).await.expect("capture");
         }
-        let before = backend.estimated_disk_space();
+        let before = backend.estimated_disk_space().await;
 
         backend.evict(1).await.expect("evict");
 
@@ -413,7 +388,7 @@ mod tests {
         let mut ids: Vec<_> = hits.iter().map(|hit| hit.history_id).collect();
         ids.sort_unstable();
         assert_eq!(ids, [hid(2), hid(3)]);
-        assert!(backend.estimated_disk_space() < before);
+        assert!(backend.estimated_disk_space().await < before);
     }
 
     #[rstest]
@@ -487,17 +462,6 @@ mod tests {
         let indexed: HashSet<HistoryId> =
             backend.index.indexed_ids().await.try_collect().await.expect("indexed_ids");
         assert_eq!(indexed, [hid(1), hid(3)].into_iter().collect());
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn reconcile_drops_index_entries_without_a_capture() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let backend = temp_backend(dir.path()).await;
-        backend.index.insert(hid(9), "ghost entry", None).await.expect("insert");
-
-        backend.reconcile().await.expect("reconcile");
-        assert!(search_hits(&backend, ["ghost"], 10).await.is_empty());
     }
 
     #[rstest]

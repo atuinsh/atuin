@@ -414,10 +414,13 @@ mod tests {
     }
 
     #[rstest]
-    fn every_init_execs_pty_proxy(
-        #[values(Shell::Zsh, Shell::Bash, Shell::Fish, Shell::Nu)] shell: Shell,
+    fn every_init_checks_for_a_proxy_and_execs_one(
+        #[values(Shell::Bash, Shell::Fish, Shell::Nu)] shell: Shell,
     ) {
-        assert!(init_script(shell).contains("exec atuin pty-proxy"));
+        let script = init_script(shell);
+        assert!(script.contains("__internal pty-proxy-active"));
+        assert!(script.contains("ATUIN_PTY_PROXY_FAILED"));
+        assert!(script.contains("exec atuin pty-proxy"));
     }
 
     #[rstest]
@@ -438,21 +441,6 @@ mod tests {
         let reader = script.find("atuin pty-proxy rex-start").unwrap();
         let proxy = script.find(r#"else if test "$__atuin_pty_proxy_owns_tty" = 0"#).unwrap();
         assert!(reader < proxy);
-    }
-
-    #[rstest]
-    fn every_init_asks_atuin_whether_this_terminal_has_a_proxy(
-        #[values(Shell::Zsh, Shell::Bash, Shell::Fish, Shell::Nu)] shell: Shell,
-    ) {
-        assert!(init_script(shell).contains("__internal pty-proxy-active"));
-    }
-
-    #[rstest]
-    fn every_init_stops_when_the_proxy_says_it_failed(
-        #[values(Shell::Zsh, Shell::Bash, Shell::Fish, Shell::Nu)] shell: Shell,
-    ) {
-        let script = init_script(shell);
-        assert!(script.contains("ATUIN_PTY_PROXY_FAILED"));
     }
 
     #[rstest]

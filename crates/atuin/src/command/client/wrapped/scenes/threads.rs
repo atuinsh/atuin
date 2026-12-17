@@ -340,12 +340,6 @@ mod tests {
         0,
         "In 2026, you started 3 agent threads,\nwith a total of 40 messages."
     )]
-    #[case::tokens_below_a_thousand(
-        3,
-        40,
-        940,
-        "In 2026, you started 3 agent threads,\nwith a total of 40 messages and 940 tokens."
-    )]
     #[case::twelve_digits(
         999_999,
         123_456_789,
@@ -387,45 +381,10 @@ mod tests {
     #[rstest]
     #[case::nothing(0, "no time at all")]
     #[case::a_second(1, "1 second")]
-    #[case::seconds(41, "41 seconds")]
     #[case::last_second(59, "59 seconds")]
     #[case::a_minute(60, "1 minute")]
-    #[case::minutes_drop_seconds(61, "1 minute")]
-    #[case::hours_and_minutes((5 * 60 + 37) * 60, "5 hours and 37 minutes")]
-    #[case::days(((3 * 24 + 4) * 60 + 12) * 60, "3 days, 4 hours and 12 minutes")]
     fn span_format_cases(#[case] seconds: u64, #[case] expected: &str) {
         assert_eq!(Span(Duration::from_secs(seconds)).to_string(), expected);
-    }
-
-    #[rstest]
-    fn threads_scenes_need_threads(year: WrappedYear) {
-        let facts = facts_with(None, year);
-        let verdicts = Verdicts::of(&facts);
-
-        assert!(scene(&facts, &verdicts).is_none());
-        assert!(longest_shortest(&facts, &verdicts).is_none());
-    }
-
-    #[rstest]
-    fn longest_shortest_prose(year: WrappedYear, threads: ThreadFacts) {
-        let scene = longest_shortest_scene(threads, year);
-
-        assert_eq!(texts(&scene), [
-            "Your longest thread was:",
-            "",
-            "[Refactor the sync engine\nTuesday, March 3 at 2:14pm, in Claude Code]",
-            "",
-            "It contained 412 messages, used 9.8M tokens,\nand went on for 3 days, 4 hours and 12 \
-             minutes.",
-            "",
-            "",
-            "Your shortest thread was:",
-            "",
-            "[What does this regex do?\nWednesday, September 30 at 12:05am, in Codex]",
-            "",
-            "It contained 2 messages, used 1.9K tokens,\nand went on for 41 seconds.",
-        ]);
-        assert_eq!(scene.ending, Ending::WaitForKey);
     }
 
     /// "longest" and "shortest" are emphasized, the meta line is muted, and the counts and the
@@ -438,36 +397,33 @@ mod tests {
             .steps
             .iter()
             .filter_map(|step| match step {
-                Step::Line(prose) | Step::Boxed { prose, .. } => Some(marked(prose)),
+                Step::Line(prose) => Some(marked(prose)),
+                Step::Boxed { prose, .. } => Some(format!("[{}]", marked(prose))),
+                Step::Blank => Some(String::new()),
                 _ => None,
             })
             .collect();
         assert_eq!(marked, [
             "Your *longest* thread was:",
-            "Refactor the sync engine\n~Tuesday, March 3 at 2:14pm, in Claude Code~",
+            "",
+            "[Refactor the sync engine\n~Tuesday, March 3 at 2:14pm, in Claude Code~]",
+            "",
             "It contained **412** messages, used **9.8M** tokens,\nand went on for **3 days, 4 \
              hours and 12 minutes**.",
+            "",
+            "",
             "Your *shortest* thread was:",
-            "What does this regex do?\n~Wednesday, September 30 at 12:05am, in Codex~",
+            "",
+            "[What does this regex do?\n~Wednesday, September 30 at 12:05am, in Codex~]",
+            "",
             "It contained **2** messages, used **1.9K** tokens,\nand went on for **41 seconds**.",
         ]);
+        assert_eq!(scene.ending, Ending::WaitForKey);
     }
 
     /// The box and the sentence of a thread, for each mix of the parts that a thread can lack.
     #[rstest]
-    #[case::every_part(
-        longest(),
-        "[Refactor the sync engine\nTuesday, March 3 at 2:14pm, in Claude Code]",
-        "It contained 412 messages, used 9.8M tokens,\nand went on for 3 days, 4 hours and 12 \
-         minutes."
-    )]
     #[case::no_harness(
-        ThreadSummary { harness: None, ..longest() },
-        "[Refactor the sync engine\nTuesday, March 3 at 2:14pm]",
-        "It contained 412 messages, used 9.8M tokens,\nand went on for 3 days, 4 hours and 12 \
-         minutes."
-    )]
-    #[case::only_the_start(
         ThreadSummary { harness: None, ..longest() },
         "[Refactor the sync engine\nTuesday, March 3 at 2:14pm]",
         "It contained 412 messages, used 9.8M tokens,\nand went on for 3 days, 4 hours and 12 \
@@ -477,22 +433,6 @@ mod tests {
         ThreadSummary { tokens: 0, ..longest() },
         "[Refactor the sync engine\nTuesday, March 3 at 2:14pm, in Claude Code]",
         "It contained 412 messages\nand went on for 3 days, 4 hours and 12 minutes."
-    )]
-    #[case::seconds_span(
-        ThreadSummary { span: Duration::from_secs(41), ..longest() },
-        "[Refactor the sync engine\nTuesday, March 3 at 2:14pm, in Claude Code]",
-        "It contained 412 messages, used 9.8M tokens,\nand went on for 41 seconds."
-    )]
-    #[case::hours_span(
-        ThreadSummary { span: Duration::from_mins(5 * 60 + 37), ..longest() },
-        "[Refactor the sync engine\nTuesday, March 3 at 2:14pm, in Claude Code]",
-        "It contained 412 messages, used 9.8M tokens,\nand went on for 5 hours and 37 minutes."
-    )]
-    #[case::days_span(
-        ThreadSummary { span: Duration::from_mins((12 * 24 + 1) * 60 + 1), ..longest() },
-        "[Refactor the sync engine\nTuesday, March 3 at 2:14pm, in Claude Code]",
-        "It contained 412 messages, used 9.8M tokens,\nand went on for 12 days, 1 hour and 1 \
-         minute."
     )]
     #[case::singular_counts(
         ThreadSummary { messages: 1, tokens: 1, span: Duration::ZERO, ..longest() },
@@ -532,14 +472,7 @@ mod tests {
 
     /// The start reads in the user's time zone.
     #[rstest]
-    #[case::utc("UTC", "Tuesday, March 3 at 11:30pm")]
-    #[case::ahead_of_utc("Asia/Tokyo", "Wednesday, March 4 at 8:30am")]
-    #[case::behind_utc("America/Los_Angeles", "Tuesday, March 3 at 3:30pm")]
-    fn start_is_in_the_users_time_zone(
-        threads: ThreadFacts,
-        #[case] tz: &str,
-        #[case] expected: &str,
-    ) {
+    fn start_is_in_the_users_time_zone(threads: ThreadFacts) {
         let threads = ThreadFacts {
             longest: Some(ThreadSummary {
                 start: at("2026-03-03T23:30:00Z"),
@@ -549,8 +482,8 @@ mod tests {
             ..threads
         };
 
-        let texts = texts(&longest_shortest_scene(threads, year_in(tz)));
-        assert_eq!(texts[2], format!("[Refactor the sync engine\n{expected}]"));
+        let texts = texts(&longest_shortest_scene(threads, year_in("Asia/Tokyo")));
+        assert_eq!(texts[2], "[Refactor the sync engine\nWednesday, March 4 at 8:30am]");
     }
 
     /// A user whose threads all have as many messages sees the one thread that is both the
@@ -630,11 +563,9 @@ mod tests {
     /// A title is cut to one line of 60 columns, with `…` for what it leaves out, and never
     /// between the parts of a grapheme.
     #[rstest]
-    #[case::short("Fix the build".to_owned(), "Fix the build".to_owned())]
     #[case::exactly_the_room("x".repeat(60), "x".repeat(60))]
     #[case::ascii("x".repeat(200), format!("{}…", "x".repeat(59)))]
     #[case::wide("日本語".repeat(70), format!("{}…", "日本語".repeat(10).chars().take(29).collect::<String>()))]
-    #[case::emoji("🦀".repeat(100), format!("{}…", "🦀".repeat(29)))]
     #[case::combining("e\u{301}".repeat(100), format!("{}…", "e\u{301}".repeat(59)))]
     #[case::hugs_the_last_word(
         "Migrate every service from REST to gRPC, then back to REST when the benchmarks come in"

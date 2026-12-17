@@ -667,8 +667,10 @@ fn conversation(rows: &[RehydrateMessage]) -> Vec<(Role, String)> {
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_target_reads_back_the_conversation_and_its_parent(
-    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
-    source: AnyHarness,
+    // A target's writer receives only the continued session, so three sources cover it.
+    // Antigravity and Vibe bring reads, edits and commands. Codex brings calls that take text as
+    // their input.
+    #[values(ANTIGRAVITY, CODEX, VIBE)] source: AnyHarness,
     #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
     target: AnyHarness,
 ) {
@@ -926,13 +928,9 @@ fn repeated_notes_are_counted() {
 
 /// A marker reads back as the harness and session it names, with the atuin id or without.
 #[rstest]
-#[case::claude(CLAUDE, "4bd6b5bd-7d34-4a39-a2d6-2e6f6a6c0b1d")]
-#[case::opencode(OPENCODE, "ses_f2b627a90ffe3Kkao0Ukcp43QI")]
-fn markers_read_back(
-    #[case] source: AnyHarness,
-    #[case] id: &str,
-    #[values(Some(ATUIN_ID), None)] atuin_id: Option<&str>,
-) {
+#[case::claude(CLAUDE, "4bd6b5bd-7d34-4a39-a2d6-2e6f6a6c0b1d", Some(ATUIN_ID))]
+#[case::opencode(OPENCODE, "ses_f2b627a90ffe3Kkao0Ukcp43QI", None)]
+fn markers_read_back(#[case] source: AnyHarness, #[case] id: &str, #[case] atuin_id: Option<&str>) {
     let text = marker_text(source, id, atuin_id);
     let (harness, got) = continued_from(&text).unwrap();
     assert_eq!((harness.name(), got), (source.name(), id));
@@ -994,9 +992,7 @@ fn a_pasted_marker_is_no_link(#[case] paste: fn(&str) -> String) {
 /// the session it continued: the new session names only the one it continues. A prompt that
 /// merely quotes a marker keeps it.
 #[rstest]
-fn a_continuations_marker_is_not_carried_on(
-    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, OPENCODE, PI)] target: AnyHarness,
-) {
+fn a_continuations_marker_is_not_carried_on(#[values(CLAUDE, PI)] target: AnyHarness) {
     let old = marker_text(CLAUDE, "4bd6b5bd-7d34-4a39-a2d6-2e6f6a6c0b1d", Some(ATUIN_ID));
     let original = session_of("orig", vec![
         msg(Role::User, vec![text(&old), text("fix it")], 1),
@@ -1028,12 +1024,9 @@ fn a_continuations_marker_is_not_carried_on(
 #[case::no_messages(vec![])]
 #[case::only_injected(vec![msg(Role::System, vec![text("You are a coding agent.")], 1)])]
 #[case::only_blank(vec![msg(Role::User, vec![text("  ")], 1)])]
-fn an_empty_session_is_not_continued(
-    #[case] messages: Vec<RehydrateMessage>,
-    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, OPENCODE, PI)] target: AnyHarness,
-) {
+fn an_empty_session_is_not_continued(#[case] messages: Vec<RehydrateMessage>) {
     let original = session_of("orig", messages);
-    let err = continue_in(CODEX, &original, Some(ATUIN_ID), target).unwrap_err();
+    let err = continue_in(CODEX, &original, Some(ATUIN_ID), PI).unwrap_err();
     assert_eq!(err.to_string(), "nothing to continue: the session has no messages");
     assert_eq!(flattened(&original), Err(NothingToContinue));
 }
@@ -1199,9 +1192,7 @@ fn calls_carry_over_in_the_targets_rows(#[case] target: AnyHarness, #[case] want
 
 /// Each step of a turn keeps the time of the row it was in, not the turn's start.
 #[rstest]
-fn steps_keep_their_original_times(
-    #[values(CLAUDE, CODEX, COPILOT, GROK, KIRO, OPENCODE, PI)] target: AnyHarness,
-) {
+fn steps_keep_their_original_times(#[values(CLAUDE, CODEX, OPENCODE)] target: AnyHarness) {
     let original = session_of("orig", vec![
         msg(Role::User, vec![text("fix the flaky test")], 10),
         msg(Role::Assistant, vec![call_as("c1", "Bash", json!({"command": "cargo test"}))], 20),

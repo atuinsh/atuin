@@ -15,6 +15,7 @@ pub mod copilot;
 pub mod fork;
 pub mod grok;
 pub mod hermes;
+mod hook_set;
 mod json_hooks;
 pub mod kiro;
 pub mod mcp;
@@ -47,6 +48,7 @@ use sync::{
 };
 use vibe::Vibe;
 
+pub use self::hook_set::{HookChange, HookChanges, HookSet};
 use crate::sync::BlockingPool;
 
 /// Defines a generic harness trait that all implementations need to implement.
@@ -83,7 +85,7 @@ pub trait Harness: std::fmt::Debug {
     /// Build".
     fn display_name(&self) -> &'static str;
 
-    /// The command that runs the harness. It is looked up on `PATH`.
+    /// The command that runs the harness. It is looked up in `PATH`.
     fn program(&self) -> &'static str;
 
     /// The environment variables that move where the harness keeps its sessions and config, as
@@ -91,24 +93,21 @@ pub trait Harness: std::fmt::Debug {
     /// agent; without them it would read the harness's default home.
     fn home_vars(&self) -> &'static [&'static str];
 
-    /// Whether this harness offers hooks for atuin to record the commands it runs.
-    fn supports_hooks(&self) -> bool {
-        true
+    /// The hooks of Atuin's that setup can give this harness.
+    fn offered_hooks(&self) -> HookSet {
+        HookSet::HISTORY
     }
 
-    /// Install this harness's hooks on the current user's machine, returning the path written.
+    /// Makes `changes` to Atuin's hooks in this harness, and returns the hooks that it runs then.
+    ///
+    /// A change to a hook that the harness doesn't offer (see [`Self::offered_hooks`]) does
+    /// nothing. The rest of the harness's config stays as it is.
     #[allow(async_fn_in_trait)]
-    async fn install_hooks(&self) -> Result<PathBuf, InstallHookError>;
+    async fn change_hooks(&self, changes: HookChanges) -> Result<HookSet, InstallHookError>;
 
-    /// Whether this harness runs atuin's hooks here, as any atuin's [`Self::install_hooks`]
-    /// wrote them.
+    /// Atuin's hooks that this harness runs here, as any `atuin` wrote them.
     #[allow(async_fn_in_trait)]
-    async fn has_hooks(&self) -> Result<bool, InstallHookError>;
-
-    /// Take out what [`Self::install_hooks`] wrote, leaving the rest of the harness's config as
-    /// it is. `false` when there was nothing to take out.
-    #[allow(async_fn_in_trait)]
-    async fn uninstall_hooks(&self) -> Result<bool, InstallHookError>;
+    async fn hooks(&self) -> Result<HookSet, InstallHookError>;
 
     /// How this harness itself reopens `target`: its own resume command, and whether that has to
     /// run from the session's directory. `Err` for a session the harness cannot reopen.
@@ -149,12 +148,23 @@ async fn own_file_exists(path: &Path) -> Result<bool, InstallHookError> {
     Ok(tokio::fs::try_exists(path).await?)
 }
 
-/// Remove atuin's own file at `path`, `false` when there was none.
-async fn remove_own_file(path: &Path) -> Result<bool, InstallHookError> {
+/// Writes `contents` to atuin's own file at `path`, unless the file holds them already.
+async fn write_own_file(path: &Path, contents: &str) -> Result<(), InstallHookError> {
+    if tokio::fs::read_to_string(path).await.is_ok_and(|existing| existing == contents) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(path, contents).await?;
+    Ok(())
+}
+
+/// Remove atuin's own file at `path`, if it is there.
+async fn remove_own_file(path: &Path) -> Result<(), InstallHookError> {
     match tokio::fs::remove_file(path).await {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err.into()),
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+        _ => Ok(()),
     }
 }
 
@@ -212,13 +222,16 @@ pub enum InstallHookError {
         #[source]
         source: shlex::QuoteError,
     },
-
-    #[error("hook already installed")]
-    AlreadyInstalled,
-
-    #[error("this agent offers no hooks for atuin to record its commands with")]
-    Unsupported,
 }
+
+/// The text of the agent plugin at `path` under `res/harnesstools`, as the build script wrote it:
+/// with the prompt hook only if the `prompt-hook` feature is on.
+macro_rules! plugin_text {
+    ($path:literal) => {
+        include_str!(concat!(env!("OUT_DIR"), "/harnesstools/", $path))
+    };
+}
+use plugin_text;
 
 /// The line of a TypeScript plugin that names atuin, for [`plugin_with_executable`].
 const TS_ATUIN_LINE: &str = r#"const ATUIN = "atuin";"#;
@@ -231,7 +244,7 @@ const TS_ATUIN_LINE: &str = r#"const ATUIN = "atuin";"#;
 /// # Panics
 ///
 /// If `plugin` lacks `line`, or `line` lacks `"atuin"`: the plugin would run whatever `atuin` the
-/// harness finds on its `PATH`.
+/// harness finds in its `PATH`.
 fn plugin_with_executable(
     plugin: &str,
     line: &str,
@@ -296,11 +309,12 @@ mod tests {
     use std::collections::BTreeSet;
     use std::num::NonZeroUsize;
 
-    use rstest::rstest;
+    use rstest::{fixture, rstest};
 
     use super::*;
     use crate::env::MockEnv;
     use crate::harnesstools::session::any::SessionsExt as _;
+    use crate::path::PathBufExt as _;
 
     /// Each agent's hooks are found once installed, and not once taken out. Hermes's need its CLI
     /// and opencode's its version, so their own tests have them.
@@ -321,22 +335,104 @@ mod tests {
         env.set("HOME", home.path());
         let harness = AnyHarness::from_name(name).unwrap();
 
-        assert!(!harness.has_hooks().await.unwrap());
-        harness.install_hooks().await.unwrap();
-        assert!(harness.has_hooks().await.unwrap());
-        assert!(harness.uninstall_hooks().await.unwrap());
-        assert!(!harness.has_hooks().await.unwrap());
-        assert!(!harness.uninstall_hooks().await.unwrap());
+        assert_eq!(harness.hooks().await.unwrap(), HookSet::NONE);
+        let runs = harness.change_hooks(HookChanges::exactly(HookSet::HISTORY)).await.unwrap();
+        assert!(runs.history);
+        assert_eq!(harness.hooks().await.unwrap(), runs);
+        assert_eq!(
+            harness.change_hooks(HookChanges::exactly(HookSet::NONE)).await.unwrap(),
+            HookSet::NONE
+        );
+        assert_eq!(harness.hooks().await.unwrap(), HookSet::NONE);
     }
 
-    /// Each TypeScript plugin has the one line that installing names atuin's path on.
+    /// A home for the harnesses, which their configs resolve into for as long as it lives.
+    struct Home {
+        dir: tempfile::TempDir,
+        _env: MockEnv,
+    }
+
+    #[fixture]
+    fn home() -> Home {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MockEnv::install();
+        env.set("HOME", dir.path());
+        Home { dir, _env: env }
+    }
+
+    /// The config file of the hooks of Claude Code or Codex, under the home `home`.
+    fn hook_config(harness: AnyHarness, home: &Path) -> PathBuf {
+        match harness {
+            AnyHarness::ClaudeCode(_) => home.join(".claude").joined("settings.json"),
+            AnyHarness::Codex(_) => home.join(".codex").joined("hooks.json"),
+            _ => unreachable!("only Claude Code's and Codex's history hooks include the prompt's"),
+        }
+    }
+
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// The prompt hook goes in without the history hooks, and comes out on its own.
     #[rstest]
-    #[case::amp(include_str!("../../res/harnesstools/amp/atuin.ts"))]
-    #[case::opencode_1(include_str!("../../res/harnesstools/opencode/atuin.ts"))]
-    #[case::opencode_2(include_str!("../../res/harnesstools/opencode/atuin.v2.ts"))]
-    #[case::pi(include_str!("../../res/harnesstools/pi/atuin.ts"))]
-    fn each_plugin_names_atuin_once(#[case] plugin: &str) {
-        assert_eq!(plugin.matches(TS_ATUIN_LINE).count(), 1);
+    #[tokio::test]
+    async fn the_prompt_hook_goes_in_alone(
+        home: Home,
+        #[values(AnyHarness::ClaudeCode(Ccode), AnyHarness::Codex(Codex))] harness: AnyHarness,
+    ) {
+        let path = hook_config(harness, home.dir.path());
+
+        assert_eq!(
+            harness.change_hooks(HookChanges::exactly(HookSet::PROMPT)).await.unwrap(),
+            HookSet::PROMPT
+        );
+
+        let config = read_json(&path);
+        let events: Vec<_> = config["hooks"].as_object().unwrap().keys().collect();
+        assert_eq!(events, ["UserPromptSubmit"]);
+        assert_eq!(harness.hooks().await.unwrap(), HookSet::PROMPT);
+        harness.change_hooks(HookChanges::exactly(HookSet::NONE)).await.unwrap();
+        assert_eq!(read_json(&path)["hooks"], serde_json::json!({}));
+    }
+
+    /// The history hooks of Claude Code and Codex hold the prompt's event, so they run the prompt
+    /// hook without it, and taking the prompt hook out leaves them as they are.
+    #[rstest]
+    #[tokio::test]
+    async fn the_history_hooks_keep_their_prompt_event(
+        home: Home,
+        #[values(AnyHarness::ClaudeCode(Ccode), AnyHarness::Codex(Codex))] harness: AnyHarness,
+    ) {
+        let path = hook_config(harness, home.dir.path());
+        assert_eq!(
+            harness.change_hooks(HookChanges::exactly(HookSet::ALL)).await.unwrap(),
+            HookSet::ALL
+        );
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        assert_eq!(
+            harness.change_hooks(HookChanges::exactly(HookSet::HISTORY)).await.unwrap(),
+            HookSet::ALL
+        );
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(harness.hooks().await.unwrap(), HookSet::ALL);
+    }
+
+    /// The build script takes out every line that marks a prompt hook block, and keeps the blocks
+    /// only with the `prompt-hook` feature.
+    #[rstest]
+    #[case::amp(plugin_text!("amp/atuin.ts"), "UserPromptSubmit")]
+    #[case::hermes(plugin_text!("hermes/__init__.py"), "pre_llm_call")]
+    #[case::hermes_manifest(plugin_text!("hermes/plugin.yaml"), "pre_llm_call")]
+    #[case::opencode_2(plugin_text!("opencode/atuin.v2.ts"), "synthetic(")]
+    #[case::pi(plugin_text!("pi/atuin.ts"), "UserPromptSubmit")]
+    fn each_plugin_has_the_prompt_hook_only_with_the_feature(
+        #[case] plugin: &str,
+        #[case] prompt_event: &str,
+    ) {
+        assert!(!plugin.contains("atuin:prompt-hook"), "{plugin}");
+        assert_eq!(plugin.contains(prompt_event), cfg!(feature = "prompt-hook"), "{plugin}");
     }
 
     #[rstest]

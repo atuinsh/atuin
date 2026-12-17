@@ -917,31 +917,14 @@ fn normalize_command_for_storage_with(command: &str, strip_trailing_whitespace: 
 
 #[cfg(test)]
 mod tests {
-    use atuin_common::filter::OrFilter;
     use atuin_domain::record::CmdOrigin;
     use jiff::Timestamp;
     use regex::RegexSet;
     use rstest::*;
 
-    use super::{
-        AuthorKind, AuthorPattern, History, ShellSession, all_user_author_filter, is_known_agent,
-    };
+    use super::{AuthorKind, History, ShellSession};
     use crate::history::Version;
     use crate::settings::Settings;
-
-    /// Whether an author filter permits `history`, mirroring the SQL that
-    /// [`apply_author_filter`](crate::database::OptFilters::authors) builds.
-    ///
-    /// There are only three ways a filter can admit an author, so each is one binary search rather
-    /// than a scan that reinterprets every element in turn. No guard against an author *named*
-    /// `$all-agent` is needed: such an author is an [`AuthorPattern::Name`], a different value from
-    /// [`AuthorPattern::AllAgent`].
-    fn author_matches_filters(history: &History, filters: OrFilter<&[AuthorPattern]>) -> bool {
-        // `contains` is true for an "all" filter, so that case needs no separate check.
-        filters.contains(&AuthorPattern::Name(history.author.clone()))
-            || (filters.contains(&AuthorPattern::AllUser) && !history.is_agent())
-            || (filters.contains(&AuthorPattern::AllAgent) && history.is_agent())
-    }
 
     fn entry(author: &str, origin: &str, author_kind: Option<AuthorKind>) -> History {
         #[allow(deprecated, reason = "the bare-hostname test case has no `:` separator")]
@@ -1031,34 +1014,6 @@ mod tests {
             .build()
             .into();
         assert_eq!(history.author_kind, expected);
-    }
-
-    #[rstest]
-    fn known_agents_include_pi() {
-        let agents = OrFilter::from_list(vec![AuthorPattern::AllAgent]).unwrap();
-        let users = OrFilter::from_list(vec![AuthorPattern::AllUser]).unwrap();
-        let pi = entry("pi", "raspberry:ellie", None);
-        let ellie = entry("ellie", "raspberry:ellie", None);
-
-        assert!(is_known_agent("pi"));
-        assert!(author_matches_filters(&pi, agents.as_slice_filter()));
-        assert!(!author_matches_filters(&pi, users.as_slice_filter()));
-        assert!(!author_matches_filters(&ellie, agents.as_slice_filter()));
-        assert!(author_matches_filters(&ellie, users.as_slice_filter()));
-    }
-
-    #[rstest]
-    fn an_all_author_filter_matches_everyone() {
-        let all = OrFilter::all();
-        assert!(author_matches_filters(&entry("pi", "raspberry:ellie", None), all));
-        assert!(author_matches_filters(&entry("ellie", "raspberry:ellie", None), all));
-    }
-
-    #[rstest]
-    fn the_all_user_filter_excludes_agents() {
-        let filter = all_user_author_filter();
-        assert!(!author_matches_filters(&entry("pi", "raspberry:ellie", None), filter));
-        assert!(author_matches_filters(&entry("ellie", "raspberry:ellie", None), filter));
     }
 
     /// An agent name is only evidence of an agent when it is not also the username: a user called

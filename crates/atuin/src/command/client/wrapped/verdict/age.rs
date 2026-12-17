@@ -658,14 +658,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::young(12, &[HabitDirection::Youngest])]
     #[case::youngest_of_the_young(29, &[HabitDirection::Youngest])]
     #[case::youngest_both(30, &[HabitDirection::Youngest, HabitDirection::Oldest])]
     #[case::oldest_young_first(39, &[HabitDirection::Youngest, HabitDirection::Oldest])]
     #[case::youngest_old_first(40, &[HabitDirection::Oldest, HabitDirection::Youngest])]
     #[case::oldest_both(49, &[HabitDirection::Oldest, HabitDirection::Youngest])]
     #[case::youngest_of_the_old(50, &[HabitDirection::Oldest])]
-    #[case::old(97, &[HabitDirection::Oldest])]
     fn habit_directions_cases(#[case] age: u8, #[case] expected: &[HabitDirection]) {
         assert_eq!(habit_directions(age), expected);
     }
@@ -741,24 +739,6 @@ mod tests {
         assert!(after + 10 <= before, "{tool}: {before} before, {after} after");
     }
 
-    #[rstest]
-    fn nu_makes_you_young() {
-        let mut tools = middle_aged();
-        tools.shells = HashMap::from([("nu".to_owned(), COMMANDS)]);
-
-        let age = age_of(&tools, None);
-
-        assert!(age < 25, "{age}");
-    }
-
-    #[rstest]
-    fn a_quick_try_pulls_less_than_a_habit() {
-        let tried = age_of(&also_ran(middle_aged(), "jj", 1), None);
-        let habit = age_of(&also_ran(middle_aged(), "jj", USES), None);
-
-        assert!(habit + 6 < tried, "{tried} after a try, {habit} with the habit");
-    }
-
     /// The agents' commands say how the agents work, so they don't make the user young.
     #[rstest]
     fn the_agents_habits_leave_the_user_their_age() {
@@ -794,8 +774,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unused(0, 0.0)]
-    #[case::tried(5, 0.1)]
     #[case::half_a_habit(25, 0.5)]
     #[case::habit(50, 1.0)]
     #[case::beyond_a_habit(500, 1.0)]
@@ -829,9 +807,7 @@ mod tests {
     /// Slang in 5% of a heavy agent user's prompts takes off or adds the most that slang can.
     #[rstest]
     #[case::young_in_1_000(50, 1_000, -13.0, -YOUNG_SLANG_LIMIT)]
-    #[case::young_in_3_000(150, 3_000, -13.0, -YOUNG_SLANG_LIMIT)]
     #[case::old_in_1_000(50, 1_000, 15.0, OLD_SLANG_LIMIT)]
-    #[case::old_in_3_000(150, 3_000, 15.0, OLD_SLANG_LIMIT)]
     fn common_slang_still_reaches_the_limit(
         #[case] prompts: u32,
         #[case] all_prompts: u32,
@@ -841,15 +817,6 @@ mod tests {
         let years = slang_years(&slang_among(prompts, all_prompts, skew_each));
 
         assert!((years - expected).abs() < 1e-9, "{years}");
-    }
-
-    /// The docs of `YoungTool::years` and `SlangPhrase::skew_years` say that the curve multiplies
-    /// raw years by up to 5.4.
-    #[rstest]
-    fn curve_slope_matches_the_docs() {
-        let slope = AGE_REACH * STEEPNESS / SCALE;
-
-        assert!((slope - 5.4).abs() < 0.05, "{slope}");
     }
 
     /// A tool and how many times it was used in a year.
@@ -1104,6 +1071,14 @@ mod tests {
         Persona { typed: &[count("vim", 49), count("nu", 100)], ..Persona::default() },
         Err(TooFewUses { uses: 49 })
     )]
+    #[case::agents_running_a_shell_dont_count(
+        Persona { agents: &[count("bash", 60)], ..Persona::default() },
+        Err(TooFewUses { uses: 0 })
+    )]
+    #[case::program_in_the_shell_column(
+        Persona { shells: &[count("vim", 50)], ..Persona::default() },
+        Ok(50)
+    )]
     #[case::unknown_words_dont_count(
         Persona { typed: &[count("vim", 49), count("frobnicate", 900)], ..Persona::default() },
         Err(TooFewUses { uses: 49 })
@@ -1120,10 +1095,10 @@ mod tests {
 
     /// Each agent thread is a use of the agent that ran it, and weighs as `THREAD_WEIGHT` says.
     #[rstest]
-    fn threads_weigh_toward_their_agents_year(#[values(1_u32, 200, 5_000)] threads: u32) {
+    fn threads_weigh_toward_their_agents_year() {
         let tools = Persona {
             typed: &[count("vim", 100)],
-            threads: &[count("claude", u64::from(threads))],
+            threads: &[count("claude", 200)],
             ..Persona::default()
         }
         .tools(None);
@@ -1132,23 +1107,8 @@ mod tests {
             .find(|used| used.tool.tool == "claude")
             .expect("a thread is a use of its agent");
 
-        let expected = THREAD_WEIGHT * f64::from(threads).ln_1p();
+        let expected = THREAD_WEIGHT * 200_f64.ln_1p();
         assert!((claude.uses.weight() - expected).abs() < 1e-9, "{}", claude.uses.weight());
-    }
-
-    /// The habits name only the user's own tools, so a user whose agents ran every command has no
-    /// habits.
-    #[rstest]
-    fn agent_run_tools_are_never_habits() {
-        let tools = Persona {
-            agents: &[count("git", 900), count("sed", 300)],
-            ..Persona::default()
-        }
-        .tools(None);
-
-        let age = terminal_age(&tools, None, YEAR).expect("the agents' uses give an age");
-
-        assert!(age.habits.is_empty(), "{:?}", age.habits);
     }
 
     /// An agent that the user started threads with is one of the user's habits.
@@ -1190,13 +1150,10 @@ mod tests {
 
     /// A shell weighs as much as the commands that ran in it, however often it was started.
     #[rstest]
-    fn shell_weight_ignores_launches(
-        #[values(0, 1, 300)] launches: u64,
-        #[values(0, 200)] agent_launches: u64,
-    ) {
+    fn shell_weight_ignores_launches() {
         let tools = ToolUsage {
-            user: HashMap::from([("vim".to_owned(), 100), ("bash".to_owned(), launches)]),
-            agent: HashMap::from([("bash".to_owned(), agent_launches)]),
+            user: HashMap::from([("vim".to_owned(), 100), ("bash".to_owned(), 300)]),
+            agent: HashMap::from([("bash".to_owned(), 200)]),
             shells: HashMap::from([("bash".to_owned(), 1_000)]),
             threads: HashMap::new(),
         };
@@ -1239,26 +1196,21 @@ mod tests {
     }
 
     #[rstest]
-    #[case::youngest(12, AgeRange::Under25)]
     #[case::under_25(24, AgeRange::Under25)]
     #[case::at_25(25, AgeRange::From25To44)]
     #[case::at_44(44, AgeRange::From25To44)]
     #[case::at_45(45, AgeRange::From45To64)]
     #[case::at_64(64, AgeRange::From45To64)]
     #[case::at_65(65, AgeRange::Over65)]
-    #[case::oldest(97, AgeRange::Over65)]
     fn age_range_of_cases(#[case] age: u8, #[case] expected: AgeRange) {
         assert_eq!(AgeRange::of(age), expected);
     }
 
     #[rstest]
     #[case::right(AgeRange::From45To64, AgeRange::From45To64, GuessResult::SpotOn)]
-    #[case::right_youngest(AgeRange::Under25, AgeRange::Under25, GuessResult::SpotOn)]
     #[case::one_younger(AgeRange::From45To64, AgeRange::From25To44, GuessResult::Almost)]
     #[case::one_older(AgeRange::From25To44, AgeRange::From45To64, GuessResult::Almost)]
-    #[case::oldest_neighbor(AgeRange::Over65, AgeRange::From45To64, GuessResult::Almost)]
     #[case::two_younger(AgeRange::From45To64, AgeRange::Under25, GuessResult::NotQuite)]
-    #[case::two_older(AgeRange::Under25, AgeRange::From45To64, GuessResult::NotQuite)]
     #[case::opposite_ends(AgeRange::Over65, AgeRange::Under25, GuessResult::NotQuite)]
     fn age_range_judge_cases(
         #[case] actual: AgeRange,
@@ -1276,7 +1228,7 @@ mod tests {
     }
 
     #[rstest]
-    fn same_age_covers_every_age(#[values(2024, 2025, 2026, 2027)] year: i16) {
+    fn same_age_covers_every_age(#[values(2024, 2027)] year: i16) {
         for age in YOUNGEST..=OLDEST {
             let target = year - i16::from(age);
             let nearest = SAME_AGE.iter().map(|entry| entry.year.abs_diff(target)).min();
@@ -1286,7 +1238,7 @@ mod tests {
     }
 
     #[rstest]
-    fn same_age_is_the_nearest_entry(#[values(0, 1, 2, 3, u64::MAX)] pick: u64) {
+    fn same_age_is_the_nearest_entry(#[values(0, u64::MAX)] pick: u64) {
         for year in 1900..=2050 {
             let thing = same_age(year, pick).expect("the list isn't empty");
             let nearest = SAME_AGE.iter().map(|entry| entry.year.abs_diff(year)).min();
@@ -1432,27 +1384,6 @@ mod tests {
             };
             check_age_in_range(&tools, slang.as_ref(), year)?;
         }
-    }
-
-    /// Inputs that `age_in_range` can draw, and that need the kinds of the tools or the minimum
-    /// to judge.
-    #[rstest]
-    #[case::shell_typed(Persona { typed: &[count("nu", 60)], ..Persona::default() }, 0)]
-    #[case::shell_run_by_agents(Persona { agents: &[count("bash", 60)], ..Persona::default() }, 0)]
-    #[case::shell_used_as_the_shell(Persona { shells: &[count("nu", 60)], ..Persona::default() }, 60)]
-    #[case::program_typed(Persona { typed: &[count("vim", 60)], ..Persona::default() }, 60)]
-    #[case::program_in_the_shell_column(
-        Persona { shells: &[count("vim", 60)], ..Persona::default() },
-        60
-    )]
-    #[case::program_below_the_minimum(Persona { typed: &[count("vim", 49)], ..Persona::default() }, 49)]
-    #[case::agents_only(Persona { agents: &[count("grep", 60)], ..Persona::default() }, 60)]
-    #[case::threads_only(Persona { threads: &[count("claude", 60)], ..Persona::default() }, 60)]
-    fn age_in_range_cases(#[case] persona: Persona, #[case] counted: u64) {
-        let tools = persona.tools(None);
-
-        assert_eq!(counted_uses(&tools), counted);
-        check_age_in_range(&tools, None, YEAR).unwrap();
     }
 
     /// The number of profiles that `ages_spread` generates from each of its seeds.

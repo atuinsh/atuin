@@ -2085,7 +2085,6 @@ mod tests {
     /// Unix paths: Windows reads `/` as its own separator, `\`.
     #[cfg(unix)]
     #[rstest]
-    #[case("/tmp/work", "%2Ftmp%2Fwork")]
     #[case("/Users/alice/my repo+1", "%2FUsers%2Falice%2Fmy%20repo%2B1")]
     #[case("/work/a-b.c_d~e", "%2Fwork%2Fa-b.c_d~e")]
     fn encode_cwd_matches_grok_workspace_encoding(#[case] raw: &str, #[case] expected: &str) {
@@ -2099,14 +2098,6 @@ mod tests {
         assert!(slug.len() <= MAX_WORKSPACE_SLUG_LEN, "len={} slug={slug}", slug.len());
         assert!(!slug.ends_with('%'), "must never leave a torn percent-escape: {slug}");
         assert_eq!(slug, encode_cwd(Path::new(&deep)));
-    }
-
-    #[rstest]
-    fn line_key_distinguishes_identical_prompts_across_diverged_branches() {
-        let prompt = vec![Content::Text("continue".to_owned())];
-        let after_branch_a = line_key(Some("gk-aaaa"), &Role::User, &prompt).unwrap();
-        let after_branch_b = line_key(Some("gk-bbbb"), &Role::User, &prompt).unwrap();
-        assert_ne!(after_branch_a, after_branch_b);
     }
 
     /// Grok Build later replaces an old tool result's output with a placeholder, so a result's

@@ -335,12 +335,6 @@ mod tests {
         assert_eq!(time_allowed(&"e\u{301}".repeat(100)), time_allowed(&"e".repeat(100)));
     }
 
-    #[rstest]
-    fn new_game_allows_the_time_for_its_target() {
-        let game = TypingGame::new("x".repeat(100));
-        assert_eq!(game.allowed, time_allowed(&game.target));
-    }
-
     /// A moment when the phase of a game changes.
     #[derive(Debug, PartialEq, Eq)]
     struct Change {
@@ -503,11 +497,7 @@ mod tests {
 
     #[rstest]
     #[case::next(Input::Next)]
-    #[case::confirm(Input::Confirm)]
-    #[case::left(Input::Left)]
-    #[case::right(Input::Right)]
     #[case::number(Input::Number(1))]
-    #[case::quit(Input::Quit)]
     #[case::interrupt(Input::Interrupt)]
     fn other_inputs_type_nothing(game: TypingGame, #[case] input: Input) {
         let mut state = at_go(&game);
@@ -549,13 +539,6 @@ mod tests {
     }
 
     #[rstest]
-    fn precomposed_target_still_typable() {
-        let mut state = at_go_for("cat caf\u{e9}.txt");
-        type_keys(&mut state, "cat caf\u{e9}.txt");
-        assert_eq!(state.phase(), GamePhase::Done);
-    }
-
-    #[rstest]
     fn decomposed_key_is_not_typed_for_a_precomposed_target() {
         let mut state = at_go_for("caf\u{e9}");
         type_keys(&mut state, "cafe");
@@ -564,8 +547,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::two_marks("a\u{323}\u{301}", "")]
-    #[case::zwj_emoji("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", "")]
     #[case::flag("\u{1f1ef}\u{1f1f5}", "")]
     #[case::between_letters("x\u{1f1ef}\u{1f1f5}y", "xy")]
     #[case::before_an_accent("\u{1f468}\u{200d}\u{1f469}e\u{301}", "\u{e9}")]

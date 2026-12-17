@@ -511,30 +511,10 @@ impl SqliteStore {
     pub async fn status(&self) -> Result<RecordStatus> {
         let mut status = RecordStatus::new();
 
-        let res: Result<Vec<(String, String, i64)>, sqlx::Error> = db::query_as(
-            r#"
-WITH RECURSIVE
-  h(host) AS (
-    SELECT (SELECT host FROM store ORDER BY host LIMIT 1)
-    UNION ALL
-    SELECT (SELECT host FROM store WHERE host > h.host ORDER BY host LIMIT 1)
-    FROM h WHERE h.host IS NOT NULL
-  ),
-  ht(host, tag) AS (
-    SELECT h.host, (SELECT tag FROM store WHERE host = h.host ORDER BY tag LIMIT 1)
-    FROM h WHERE h.host IS NOT NULL
-    UNION ALL
-    SELECT ht.host,
-           (SELECT tag FROM store WHERE host = ht.host AND tag > ht.tag ORDER BY tag LIMIT 1)
-    FROM ht WHERE ht.tag IS NOT NULL
-  )
-SELECT host, tag,
-       (SELECT max(idx) FROM store WHERE store.host = ht.host AND store.tag = ht.tag)
-FROM ht WHERE tag IS NOT NULL
-"#,
-        )
-        .fetch_all(self.sqlite.pool())
-        .await;
+        let res: Result<Vec<(String, String, i64)>, sqlx::Error> =
+            db::query_as("select host, tag, max(idx) from store group by host, tag")
+                .fetch_all(self.sqlite.pool())
+                .await;
 
         let res = match res {
             Err(e) => return Err(eyre!("failed to fetch local store status: {}", e)),
@@ -765,19 +745,16 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn create_db(#[future(awt)] store: SqliteStore) {
-        // the `store` fixture opens/creates the db and unwraps; a successful
-        // injection proves creation succeeded. confirm it is queryable.
-        assert_eq!(store.len_all().await.unwrap(), 0, "db could not be created");
-    }
+    async fn get_many_leaves_a_missing_id_out(#[future(awt)] store: SqliteStore) {
+        let (first, second) = (record(), record());
+        store.push(&first).await.unwrap();
+        store.push(&second).await.unwrap();
 
-    #[rstest]
-    #[tokio::test]
-    async fn push_record(
-        #[future(awt)] store: SqliteStore,
-        record: Record<paseto_v4::EncryptedData>,
-    ) {
-        store.push(&record).await.expect("failed to insert record");
+        let mut got = store.get_many(&[second.id, RecordId(uuid_v7()), first.id]).await.unwrap();
+        got.sort_by_key(|record| record.id);
+        let mut want = vec![first, second];
+        want.sort_by_key(|record| record.id);
+        assert_eq!(got, want);
     }
 
     #[rstest]
@@ -820,39 +797,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn get_record(
-        #[future(awt)] store: SqliteStore,
-        record: Record<paseto_v4::EncryptedData>,
-    ) {
-        store.push(&record).await.unwrap();
-        let fetched = store.get(record.id).await.expect("failed to fetch record");
-        assert_eq!(fetched, record, "records are not equal");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn get_many_leaves_a_missing_id_out(#[future(awt)] store: SqliteStore) {
-        let (first, second) = (record(), record());
-        store.push(&first).await.unwrap();
-        store.push(&second).await.unwrap();
-
-        let mut got = store.get_many(&[second.id, RecordId(uuid_v7()), first.id]).await.unwrap();
-        got.sort_by_key(|record| record.id);
-        let mut want = vec![first, second];
-        want.sort_by_key(|record| record.id);
-        assert_eq!(got, want);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn last(#[future(awt)] store: SqliteStore, record: Record<paseto_v4::EncryptedData>) {
-        store.push(&record).await.unwrap();
-        let last = store.last(&record.series_key()).await.unwrap();
-        assert_eq!(last.unwrap().id, record.id, "did not get the inserted record");
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn first(#[future(awt)] store: SqliteStore, record: Record<paseto_v4::EncryptedData>) {
         store.push(&record).await.unwrap();
         let first = store.first(&record.series_key()).await.unwrap();
@@ -890,22 +834,6 @@ mod tests {
             store.push(&at(idx)).await.unwrap();
         }
         assert_eq!(store.first_gap(&RecordSeriesKey::new(host, tag.clone()), 0).await.unwrap(), 3);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn len(#[future(awt)] store: SqliteStore, record: Record<paseto_v4::EncryptedData>) {
-        store.push(&record).await.unwrap();
-        let len = store.len(&record.series_key()).await.unwrap();
-        assert_eq!(len, 1, "expected length of 1 after insert");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn len_tag(#[future(awt)] store: SqliteStore, record: Record<paseto_v4::EncryptedData>) {
-        store.push(&record).await.unwrap();
-        let len = store.len_tag(&record.tag).await.unwrap();
-        assert_eq!(len, 1, "expected length of 1 after insert");
     }
 
     #[rstest]

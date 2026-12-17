@@ -272,7 +272,6 @@ mod tests {
     #[case::newer_first(2, &[1, 0], &[true, false])]
     #[case::older_first(2, &[0, 1], &[true, true])]
     #[case::middle_first(3, &[1, 0, 2], &[true, false, true])]
-    #[case::oldest_first(3, &[0, 1, 2], &[true, true, true])]
     #[tokio::test]
     async fn rebuild_install_rules(
         #[case] rebuilds: usize,

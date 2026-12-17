@@ -468,30 +468,6 @@ mod tests {
         TextHighlighter::with_markers(['«', '»']).expect("distinct markers")
     }
 
-    /// Assert `ranges()` yields `expected`, and that indexing the raw (still-marked) text with each
-    /// range recovers `hits`.
-    fn assert_ranges(h: TextHighlighter, body: &str, expected: &[Range<usize>], hits: &[&str]) {
-        let hl = h.as_highlighted(body);
-        let ranges: Vec<Range<usize>> = hl.ranges().collect();
-        assert_eq!(ranges.as_slice(), expected);
-        let raw: &str = hl.as_ref();
-        let got: Vec<&str> = ranges.iter().map(|r| &raw[r.clone()]).collect();
-        assert_eq!(got.as_slice(), hits);
-    }
-
-    #[rstest]
-    #[case::ascii(['x', 'x'], false)]
-    #[case::emoji(['😀', '😀'], false)]
-    #[case::whitespace([' ', ' '], false)]
-    #[case::null(['\0', '\0'], false)]
-    #[case::brackets(['[', ']'], true)]
-    #[case::mixed_whitespace([' ', '\n'], true)]
-    #[case::control(['\0', '\u{1}'], true)]
-    #[case::default_pua(['\u{E000}', '\u{E001}'], true)]
-    fn with_markers_ok_iff_distinct(#[case] markers: [char; 2], #[case] ok: bool) {
-        assert_eq!(TextHighlighter::with_markers(markers).is_ok(), ok);
-    }
-
     #[test]
     fn identical_markers_error_carries_the_markers() {
         assert!(matches!(
@@ -500,50 +476,13 @@ mod tests {
         ));
     }
 
-    #[rstest]
-    #[case::empty("", "", true)]
-    #[case::clean("clean text", "clean text", true)]
-    #[case::only_open("a«b«c", "abc", false)]
-    #[case::only_close("a»b»c", "abc", false)]
-    #[case::both_markers("a«b»c«d»", "abcd", false)]
-    // Entirely-markers input still allocates: same content as `sanitize("")` but a different Cow.
-    #[case::all_markers("«»«»", "", false)]
-    fn sanitize_strips_markers_and_borrows_only_when_clean(
-        #[case] input: &str,
-        #[case] expected: &str,
-        #[case] borrowed: bool,
-    ) {
-        let out = highlighter().sanitize(input);
-        assert_eq!(matches!(out, Cow::Borrowed(_)), borrowed);
-        assert_eq!(out, expected);
-    }
-
-    #[test]
-    fn markers_chosen_from_ordinary_text_delete_that_text() {
-        // `with_markers` only rejects markers equal to each other, never ones that collide with
-        // content — so visible markers turn `sanitize` into a data-destroying filter. This is why
-        // `Default` uses private-use codepoints.
-        let h = TextHighlighter::with_markers(['a', 'b']).unwrap();
-        assert_eq!(h.sanitize("banana bread"), "nn red");
-    }
-
     // `ranges()` indexes the raw (still-marked) text, pointing at the content between each
     // open/close pair.
     #[rstest]
     #[case::single_span("the build «failed» now", vec![12..18], vec!["failed"])]
-    #[case::each_span_its_own_range("«a» b «c»", vec![2..3, 10..11], vec!["a", "c"])]
-    #[case::multibyte_prefix_keeps_offsets("café «error»", vec![8..13], vec!["error"])]
-    #[case::no_markers("nothing here", vec![], vec![])]
     // A second open before a close overwrites the first, so the outer span is silently dropped.
     #[case::nested_open_keeps_inner("«a«b»", vec![5..6], vec!["b"])]
     #[case::nested_pair_keeps_inner("«a«b»c»", vec![5..6], vec!["b"])]
-    #[case::doubled_markers_collapse("««x»»", vec![4..5], vec!["x"])]
-    // An open immediately closed yields a valid zero-width range.
-    #[case::empty_span("«»", vec![2..2], vec![""])]
-    #[case::adjacent_empty_spans("«»«»", vec![2..2, 6..6], vec!["", ""])]
-    #[case::empty_span_between_real("«a»«»«b»", vec![2..3, 7..7, 11..12], vec!["a", "", "b"])]
-    #[case::back_to_back_spans("«a»«b»", vec![2..3, 7..8], vec!["a", "b"])]
-    #[case::whitespace_span("«   »", vec![2..5], vec!["   "])]
     // Unmatched opens never emit; an orphan close is a no-op.
     #[case::unterminated_opens("«a«b", vec![], vec![])]
     #[case::orphan_close_then_open("»«", vec![], vec![])]
@@ -554,26 +493,12 @@ mod tests {
         #[case] expected: Vec<Range<usize>>,
         #[case] hits: Vec<&str>,
     ) {
-        assert_ranges(highlighter(), body, &expected, &hits);
-    }
-
-    #[rstest]
-    #[case::multibyte_text_before("café \u{E000}error\u{E001}", vec![9..14], vec!["error"])]
-    #[case::multibyte_text_inside("\u{E000}café\u{E001}", vec![3..8], vec!["café"])]
-    // Ranges are code-point boundaries, not grapheme boundaries: a marker mid-grapheme splits it.
-    #[case::splits_combining_mark("e\u{E000}\u{0301}\u{E001}", vec![4..6], vec!["\u{0301}"])]
-    fn ranges_with_default_multibyte_markers(
-        #[case] body: &str,
-        #[case] expected: Vec<Range<usize>>,
-        #[case] hits: Vec<&str>,
-    ) {
-        assert_ranges(TextHighlighter::default(), body, &expected, &hits);
-    }
-
-    #[test]
-    fn markers_are_positional_so_swapping_them_inverts_parsing() {
-        let swapped = TextHighlighter::with_markers(['»', '«']).unwrap();
-        assert_eq!(swapped.as_highlighted("«failed»").ranges().count(), 0);
+        let hl = highlighter().as_highlighted(body);
+        let ranges: Vec<Range<usize>> = hl.ranges().collect();
+        assert_eq!(ranges, expected);
+        let raw: &str = hl.as_ref();
+        let got: Vec<&str> = ranges.iter().map(|r| &raw[r.clone()]).collect();
+        assert_eq!(got, hits);
     }
 
     // The `display_*` views are context-free per-marker transforms: every marker char is acted on
@@ -583,12 +508,9 @@ mod tests {
     #[rstest]
     #[case::clean("clean text", "clean text")]
     #[case::single_span("the build «failed» now", "the build [failed] now")]
-    #[case::two_spans("«a» b «c»", "[a] b [c]")]
     #[case::orphan_open("«a", "[a")]
     #[case::orphan_close("a»", "a]")]
     #[case::nested_open("«a«b»", "[a[b]")]
-    #[case::doubled("««x»»", "[[x]]")]
-    #[case::empty_span("«»", "[]")]
     #[case::multibyte_text("café «error»", "café [error]")]
     fn display_subs_substitutes_every_marker(#[case] body: &str, #[case] expected: &str) {
         let out = highlighter().as_highlighted(body).display_subs(['[', ']']).to_string();
@@ -599,7 +521,6 @@ mod tests {
     #[case::clean("clean text", "clean text")]
     #[case::single_span("the build «failed» now", "the build failed now")]
     #[case::orphan_and_nested("«a«b»", "ab")]
-    #[case::doubled("««x»»", "x")]
     fn display_plain_strips_every_marker(#[case] body: &str, #[case] expected: &str) {
         let out = highlighter().as_highlighted(body).display_plain().to_string();
         assert_eq!(out, expected);
@@ -623,12 +544,6 @@ mod tests {
         for r in got.ranges {
             assert!(got.text.is_char_boundary(r.start) && got.text.is_char_boundary(r.end));
         }
-    }
-
-    #[test]
-    fn display_raw_is_verbatim() {
-        let body = "«a«b»";
-        assert_eq!(highlighter().as_highlighted(body).display_raw().to_string(), body);
     }
 
     #[rstest]

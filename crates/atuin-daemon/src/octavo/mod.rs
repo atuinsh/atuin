@@ -178,11 +178,11 @@ pub struct Octavo {
 impl Octavo {
     /// Opens the client for `settings`, reading queued thread messages from `records`, and where
     /// threads started from `sidecar`, if there is one.
-    pub async fn open(
+    pub(crate) async fn open(
         settings: &Settings,
         handle: DaemonHandle,
         records: AiSessionStore,
-        sidecar: Option<AiSessionDatabase>,
+        sidecar: crate::Startup<AiSessionDatabase>,
     ) -> Self {
         // Once Atuin for Teams has been on here, the client opens with it off too. Its passes
         // read the config files again, so turning threads back on, or fixing a file that fails to

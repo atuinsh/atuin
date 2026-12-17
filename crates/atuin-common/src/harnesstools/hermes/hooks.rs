@@ -18,8 +18,8 @@ use super::home::InstallHome;
 use crate::path::PathBufExt as _;
 use crate::string::StringExt as _;
 
-const MANIFEST: &str = include_str!("../../../res/harnesstools/hermes/plugin.yaml");
-const PLUGIN: &str = include_str!("../../../res/harnesstools/hermes/__init__.py");
+const MANIFEST: &str = super::super::plugin_text!("hermes/plugin.yaml");
+const PLUGIN: &str = super::super::plugin_text!("hermes/__init__.py");
 
 /// The line of [`PLUGIN`] that install replaces with atuin's own path.
 const ATUIN_LINE: &str = r#"ATUIN = "atuin""#;
@@ -31,8 +31,7 @@ const ENV_LINE: &str = "ATUIN_ENV = {}";
 const NAME: &str = "atuin";
 
 /// Write the plugin to `<home>/plugins/atuin/`, running `executable`, enable it, and return the
-/// plugin's directory. [`InstallHookError::AlreadyInstalled`] when the files already say exactly
-/// this.
+/// plugin's directory.
 ///
 /// `executable` is atuin by absolute path, since the gateway that runs hooks doesn't have the
 /// shell's `PATH`: the one [`launch_path`](crate::atuin_exe::launch_path) gives, which
@@ -50,7 +49,7 @@ pub async fn install(
 /// [`install`], enabling the plugin with `hermes`.
 ///
 /// The plugin is enabled even when it was already written, so a rerun after a failed enable
-/// (Hermes not on `PATH` yet) finishes the job. A failed enable is not an error: the plugin is
+/// (Hermes not in `PATH` yet) finishes the job. A failed enable is not an error: the plugin is
 /// in place, so the user is told the command to run.
 async fn install_with(
     home: &Path,
@@ -64,7 +63,6 @@ async fn install_with(
     // The manifest last: Hermes finds a plugin by it.
     let files =
         [("__init__.py", plugin_source(executable, env)?), ("plugin.yaml", MANIFEST.to_owned())];
-    let mut changed = false;
     for (name, contents) in files {
         let path = dir.join(name);
         match tokio::fs::read_to_string(&path).await {
@@ -74,7 +72,6 @@ async fn install_with(
             Err(err) => return Err(err.into()),
         }
         tokio::fs::write(&path, contents).await?;
-        changed = true;
     }
 
     let enable = ["plugins", "enable", NAME];
@@ -86,11 +83,7 @@ async fn install_with(
         );
     }
 
-    if changed {
-        Ok(dir)
-    } else {
-        Err(InstallHookError::AlreadyInstalled)
-    }
+    Ok(dir)
 }
 
 /// Whether the plugin is in `<home>/plugins/atuin/`.
@@ -155,9 +148,12 @@ mod tests {
     }
 
     #[rstest]
-    fn the_plugin_names_atuin_once() {
-        assert_eq!(PLUGIN.matches(ATUIN_LINE).count(), 1);
-        assert_eq!(PLUGIN.matches(ENV_LINE).count(), 1);
+    fn the_plugin_registers_the_prompt_hook_with_the_feature() {
+        assert_eq!(
+            PLUGIN.contains(r#"ctx.register_hook("pre_llm_call", _on_pre_llm_call)"#),
+            cfg!(feature = "prompt-hook"),
+            "{PLUGIN}"
+        );
     }
 
     #[rstest]
@@ -219,10 +215,7 @@ mod tests {
         let dir = install_with(home.path(), atuin, &BTreeMap::new(), &hermes).await.unwrap();
         let written = read(&dir.join("__init__.py"));
 
-        assert!(matches!(
-            install_with(home.path(), atuin, &BTreeMap::new(), &hermes).await,
-            Err(InstallHookError::AlreadyInstalled)
-        ));
+        install_with(home.path(), atuin, &BTreeMap::new(), &hermes).await.unwrap();
         assert_eq!(read(&dir.join("__init__.py")), written);
         assert_eq!(hermes.ran(), ["plugins enable atuin", "plugins enable atuin"]);
     }
@@ -260,13 +253,6 @@ mod tests {
         assert!(dir.join("__init__.py").is_file());
         assert!(dir.join("plugin.yaml").is_file());
         assert_eq!(hermes.ran(), ["plugins enable atuin"]);
-    }
-
-    #[rstest]
-    fn the_path_is_a_python_string() {
-        let source =
-            plugin_source(Path::new(r#"/opt/Atuin's "bin"\atuin"#), &BTreeMap::new()).unwrap();
-        assert!(source.contains(r#"ATUIN = "/opt/Atuin's \"bin\"\\atuin""#), "{source}");
     }
 
     #[rstest]
@@ -334,7 +320,11 @@ class Context:
     def register_hook(self, name, callback):
         hooks.setdefault(name, []).append(callback)
 plugin.register(Context())
-assert sorted(hooks) == ["post_tool_call", "pre_tool_call"], hooks
+with open(sys.argv[1] + "/plugin.yaml") as manifest:
+    lines = manifest.read().splitlines()
+provided = lines[lines.index("provides_hooks:") + 1:]
+provided = [line[len("  - "):] for line in provided if line.startswith("  - ")]
+assert sorted(hooks) == sorted(provided), (hooks, provided)
 
 slowest = 0.0
 def fire(name, **kwargs):

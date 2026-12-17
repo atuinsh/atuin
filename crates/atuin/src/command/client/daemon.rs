@@ -300,6 +300,7 @@ enum StatusReport {
         pid: u32,
         version: String,
         healthy: bool,
+        threads_starting: bool,
         address: DaemonAddress,
     },
     /// A daemon of another build, which this client can't use.
@@ -311,11 +312,12 @@ impl StatusReport {
         if let Err(reason) = service.ensure_our_build() {
             return Ok(Self::OtherBuild(reason));
         }
-        let status = service.history_client().status().await?;
+        let (status, threads_starting) = service.history_client().status_with_threads().await?;
         Ok(Self::Running {
             pid: status.pid,
             version: status.version,
             healthy: status.healthy,
+            threads_starting,
             address: service.address().clone(),
         })
     }
@@ -329,6 +331,7 @@ impl fmt::Display for StatusReport {
                 pid,
                 version,
                 healthy,
+                threads_starting,
                 address,
             } => {
                 writeln!(f, "Daemon running")?;
@@ -336,6 +339,9 @@ impl fmt::Display for StatusReport {
                 writeln!(f, "  Version:  {version}")?;
                 writeln!(f, "  Build:    {BUILD_STR}")?;
                 writeln!(f, "  Healthy:  {healthy}")?;
+                if *threads_starting {
+                    writeln!(f, "  Threads:  migrating database, please try again shortly")?;
+                }
                 write!(f, "  Address:  {address}")
             }
             Self::OtherBuild(reason) if reason.peer_is_newer() => {

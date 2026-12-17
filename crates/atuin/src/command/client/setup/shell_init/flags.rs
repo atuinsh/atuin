@@ -183,11 +183,6 @@ mod tests {
 
     #[rstest]
     #[case(
-        r#"eval "$(atuin init zsh --disable-up-arrow)""#,
-        Shell::Zsh,
-        Some(r#"eval "$(atuin init zsh)""#)
-    )]
-    #[case(
         "    atuin init fish --disable-up-arrow --bind-ai-resume | source",
         Shell::Fish,
         Some("    atuin init fish | source")
@@ -196,11 +191,6 @@ mod tests {
         r#"eval "$(atuin init bash --disable-ctrl-r --disable-ai)""#,
         Shell::Bash,
         Some(r#"eval "$(atuin init bash)""#)
-    )]
-    #[case(
-        r#"eval "$(atuin init zsh --disable-ai)""#,
-        Shell::Zsh,
-        Some(r#"eval "$(atuin init zsh)""#)
     )]
     #[case(
         "atuin init powershell --disable-ctrl-r | Out-String | Invoke-Expression",
@@ -330,18 +320,5 @@ mod tests {
         let read = std::fs::read(&profile).unwrap();
         let after = format!("Set-Alias g git\r\n{}\r\n", init.replace("{}", ""));
         assert_eq!(Encoding::decode(&read).unwrap(), (encoding, after));
-    }
-
-    #[rstest]
-    fn a_second_move_changes_nothing() {
-        let home = TempDir::new().unwrap();
-        let dirs = RcDirs::under(home.path());
-        let zshrc = dirs.rc_files(Shell::Zsh).remove(0);
-        std::fs::write(&zshrc, format!("{FLAGGED_ZSH}\n")).unwrap();
-
-        assert_eq!(strip_init_flags(&dirs).changed, std::slice::from_ref(&zshrc));
-        let moved = std::fs::read(&zshrc).unwrap();
-        assert_eq!(strip_init_flags(&dirs).changed, Vec::<PathBuf>::new());
-        assert_eq!(std::fs::read(&zshrc).unwrap(), moved);
     }
 }

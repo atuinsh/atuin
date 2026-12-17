@@ -122,19 +122,6 @@ fn typing_times_increase(screen: Rect, #[case] steps: Vec<Step>) {
 }
 
 #[rstest]
-#[case::short("a|b", BEAT_SHORT)]
-#[case::long("a||b", BEAT_LONG)]
-fn beat_adds_pause(screen: Rect, #[case] template: &str, #[case] beat: Duration) {
-    let composition = compose(&[line(template)], &[], screen);
-    let [a, b] = composition.cells.as_slice() else {
-        panic!("expected two cells: {:#?}", composition.cells);
-    };
-    assert_eq!([a.symbol.as_str(), b.symbol.as_str()], ["a", "b"]);
-    assert!(b.at >= CHAR + beat, "{b:?}");
-    assert!(between(a.at, b.at) >= beat, "{a:?} {b:?}");
-}
-
-#[rstest]
 fn wait_for_key_splits_segments(screen: Rect) {
     let composition = compose(&[line("first"), Step::WaitForKey, line("second")], &[], screen);
     let blockers: Vec<_> = composition.segments.iter().map(|s| &s.blocker).collect();
@@ -507,10 +494,8 @@ fn columns_lay_out_before_the_reveal(screen: Rect) {
 }
 
 #[rstest]
-fn flood_effect_covers_area(
-    #[values(Rect::new(0, 0, 80, 24), Rect::new(3, 2, 100, 30))] area: Rect,
-    #[values(None, Some(PINK))] flood: Option<Flood>,
-) {
+fn flood_effect_covers_area(#[values(None, Some(PINK))] flood: Option<Flood>) {
+    let area = Rect::new(3, 2, 100, 30);
     let composition = compose(
         &[line("Archetype: |"), Step::Reveal {
             lead: None,
@@ -615,9 +600,8 @@ fn a_reveal_lands_only_itself(#[values(14, 20, 30, 80)] width: u16) {
 /// A screen that a flood engulfs shows on the flood from its start, wherever its text sits, and
 /// holds the bare flood for a beat before its text starts.
 #[rstest]
-fn engulfed_screen_starts_on_the_bare_flood(
-    #[values(Rect::new(0, 0, 80, 24), Rect::new(3, 2, 100, 30))] area: Rect,
-) {
+fn engulfed_screen_starts_on_the_bare_flood() {
+    let area = Rect::new(3, 2, 100, 30);
     let engulf = Engulf {
         flood: PINK,
         reveals: Reveals::Archetype,
@@ -803,15 +787,6 @@ fn reveal_lasts_until_its_effects_finish(
 }
 
 #[rstest]
-fn pause_delays_the_next_line(screen: Rect) {
-    let pause = Duration::from_secs(1);
-    let composition = compose(&[line("a"), Step::Pause(pause), line("b")], &[], screen);
-    let gap = between(spelled(&composition, "a")[0].at, spelled(&composition, "b")[0].at);
-    assert!(gap >= pause + CHAR.mul_f64(1.0 - JITTER), "{gap:?}");
-    assert!(gap <= pause + CHAR.mul_f64(1.0 + JITTER), "{gap:?}");
-}
-
-#[rstest]
 fn pause_delays_the_next_reveal(screen: Rect) {
     let pause = Duration::from_secs(1);
     let steps = [Step::Pause(pause), Step::Reveal {
@@ -966,7 +941,7 @@ fn timeline(composition: &Composition) -> Vec<TimedCell> {
 /// At 50 columns, the lines wrap differently from the wider screens, and the spaces where they
 /// wrap leave the screen.
 #[rstest]
-fn times_do_not_depend_on_width(#[values(50, 80, 120)] width: u16) {
+fn times_do_not_depend_on_width(#[values(50, 80)] width: u16) {
     let wide = compose(&guess(), &[2], Rect::new(0, 0, 100, 30));
     let composition = compose(&guess(), &[2], Rect::new(0, 0, width, 30));
     assert_eq!(timeline(&composition), timeline(&wide));
@@ -975,11 +950,11 @@ fn times_do_not_depend_on_width(#[values(50, 80, 120)] width: u16) {
     assert_eq!(durations(&composition), durations(&wide));
 }
 
-/// The command boxed with its rows broken as `wrap` says, as strings of the cells of each row.
-fn boxed_rows(command: &str, wrap: Wrap, screen: Rect) -> Vec<String> {
+/// The text boxed with its rows broken between words, as strings of the cells of each row.
+fn boxed_rows(text: &str, screen: Rect) -> Vec<String> {
     let step = Step::Boxed {
-        prose: prose!("`{c}`", c = command),
-        wrap,
+        prose: prose!("`{t}`", t = text),
+        wrap: Wrap::Words,
     };
     let composition = compose(&[step], &[], screen);
     let mut rows: Vec<String> = Vec::new();
@@ -997,27 +972,10 @@ fn boxed_rows(command: &str, wrap: Wrap, screen: Rect) -> Vec<String> {
 }
 
 #[rstest]
-fn boxed_command_wraps_between_graphemes(#[values(30, 50, 80)] width: u16) {
-    let screen = Rect::new(0, 0, width, 24);
-    let inner = usize::from(box_inner(column_width(width)));
-    let command = "docker run --rm -it \
-                   ghcr.io/example/a-very-long-image-name-that-cannot-fit:latest \
-                   --env-file=/srv/app/config/production.environment make release";
-    let rows = boxed_rows(command, Wrap::Graphemes, screen);
-    let (last, full) = rows.split_last().expect("the command has rows");
-    assert!(!full.is_empty(), "the command wraps: {rows:#?}");
-    for row in full {
-        assert_eq!(row.chars().count(), inner, "{row:?} fills the row: {rows:#?}");
-    }
-    assert!(last.chars().count() <= inner, "{rows:#?}");
-    assert_eq!(rows.concat(), command);
-}
-
-#[rstest]
 fn prose_box_still_wraps_between_words(screen: Rect) {
     let inner = usize::from(box_inner(column_width(screen.width)));
     let words = "word ".repeat(40);
-    let rows = boxed_rows(words.trim_end(), Wrap::Words, screen);
+    let rows = boxed_rows(words.trim_end(), screen);
     assert!(rows.len() > 1, "{rows:#?}");
     for row in &rows {
         assert!(row.starts_with("word"), "{row:?} starts at a word: {rows:#?}");

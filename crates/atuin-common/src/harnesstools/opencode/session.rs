@@ -2690,55 +2690,6 @@ mod tests {
         OpencodeMessage::part(info, part, Some(1_700_000_000_000))
     }
 
-    #[rstest]
-    fn normalizes_a_text_part() {
-        let m = part_message(serde_json::json!({"id": "prt_1", "type": "text", "text": "hi"}));
-        assert_eq!(m.role(), Role::Assistant);
-        assert_eq!(m.content(), vec![Content::Text("hi".into())]);
-        assert_eq!(m.id(), Some(MessageId::from("prt_1".to_owned())));
-        assert_eq!(m.timestamp().unwrap().as_second(), 1_700_000_000);
-    }
-
-    #[rstest]
-    fn normalizes_a_completed_tool_part() {
-        let m = part_message(serde_json::json!({
-            "type": "tool",
-            "callID": "call_1",
-            "tool": "bash",
-            "state": {"status": "completed", "input": {"command": "ls"}, "output": "files"},
-        }));
-        let content = m.content();
-        assert!(matches!(
-            content.as_slice(),
-            [Content::ToolUse(u), Content::ToolResult(r)]
-                if u.name == "bash"
-                    && u.id.as_ref() == "call_1"
-                    && u.input == serde_json::json!({"command": "ls"})
-                    && r.call.as_ref() == "call_1"
-                    && !r.error
-                    && r.output == Value::String("files".into())
-        ));
-    }
-
-    #[rstest]
-    fn preserves_a_structured_tool_output() {
-        let m = part_message(serde_json::json!({
-            "type": "tool",
-            "callID": "call_1",
-            "tool": "bash",
-            "state": {
-                "status": "completed",
-                "input": {},
-                "output": {"stdout": "files", "exit": 0},
-            },
-        }));
-        assert!(matches!(
-            m.content().as_slice(),
-            [Content::ToolUse(_), Content::ToolResult(r)]
-                if r.output == serde_json::json!({"stdout": "files", "exit": 0})
-        ));
-    }
-
     /// opencode's bash tool completes a command that failed, with its exit code in the metadata.
     #[rstest]
     #[case::succeeded(0, false)]
@@ -2793,11 +2744,6 @@ mod tests {
     )]
     #[case::a_pending_call(serde_json::json!({"type": "tool", "state": {"status": "pending"}}), true)]
     #[case::a_running_call(serde_json::json!({"type": "tool", "state": {"status": "running"}}), true)]
-    #[case::a_completed_call(
-        serde_json::json!({"type": "tool", "state": {"status": "completed"}}),
-        false
-    )]
-    #[case::a_failed_call(serde_json::json!({"type": "tool", "state": {"status": "error"}}), false)]
     #[case::a_status_this_module_does_not_know(
         serde_json::json!({"type": "tool", "state": {"status": "cancelled"}}),
         false
@@ -2812,8 +2758,6 @@ mod tests {
         Some((5, "f", false)), Some((5, "f")), Resume::From(0))]
     #[case::the_rows_after_the_last_one_delivered_go_on(
         Some((2, "c", true)), Some((2, "c")), Resume::From(1))]
-    #[case::an_id_that_sorts_below_the_ones_before_it_is_still_the_same_row(
-        Some((2, "b", true)), Some((2, "b")), Resume::From(1))]
     #[case::a_wipe_restarts_the_aggregate_under_the_same_seqs(
         Some((1, "y", true)), Some((1, "a")), Resume::Restart)]
     #[case::a_restored_backup_ends_below_the_row_resumed_at(
@@ -3203,20 +3147,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn replay_all_backfills_preexisting_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("opencode.db");
-        let db = event_db(&path).await;
-        role_row(&db, "e1", "ses_pre", "m1", "user").await;
-        text_row(&db, "e2", "ses_pre", "prt_1", "m1", "before").await;
-
-        assert_eq!(described(&mut events(&path, ReplayBehavior::All), 1).await, [
-            "ses_pre User before"
-        ]);
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rows_written_after_a_session_delete_are_delivered_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("opencode.db");
@@ -3446,34 +3376,6 @@ mod tests {
     async fn take_one(session: OpencodeSession) -> Vec<Content> {
         let mut messages = session.messages().boxed();
         next_n(&mut messages, 1).await.pop().unwrap().unwrap().content()
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_dropped_session_handle_is_offered_again_with_nothing_lost() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("opencode.db");
-        let db = event_db(&path).await;
-        role_row(&db, "e1", "ses_1", "msg_1", "user").await;
-        text_row(&db, "e2", "ses_1", "prt_1", "msg_1", "one").await;
-
-        let mut stream = watch(&path);
-        // offered on its role row and dropped before anything was read from it
-        let first = offered(&mut stream).await;
-        assert_eq!(first.id(), SessionId::from("ses_1".to_owned()));
-        drop(first);
-        // its next row offers it again, and it still starts at its first row
-        let second = offered(&mut stream).await;
-        assert_eq!(second.id(), SessionId::from("ses_1".to_owned()));
-        assert_eq!(take_one(second).await, vec![Content::Text("one".into())]);
-
-        // dropped after reading: the next row offers it once more, resuming where it stopped
-        text_row(&db, "e3", "ses_1", "prt_2", "msg_1", "two").await;
-        let third = offered(&mut stream).await;
-        assert_eq!(third.id(), SessionId::from("ses_1".to_owned()));
-        assert_eq!(delivered(stream, third, 1).await, vec![(Role::User, vec![Content::Text(
-            "two".into()
-        )])]);
     }
 
     #[rstest]

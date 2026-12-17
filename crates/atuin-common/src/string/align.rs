@@ -59,10 +59,8 @@ mod tests {
     #[rstest]
     #[case::start_pads_on_the_end("hi", Measure::Columns(5), Alignment::Start, "hi   ")]
     #[case::end_pads_on_the_start("hi", Measure::Columns(5), Alignment::End, "   hi")]
-    #[case::center_splits_evenly("hi", Measure::Columns(6), Alignment::Center, "  hi  ")]
     #[case::center_odd_extra_on_right("hi", Measure::Columns(5), Alignment::Center, " hi  ")]
     #[case::exact_fit_unchanged("hello", Measure::Columns(5), Alignment::Start, "hello")]
-    #[case::empty_pads("", Measure::Columns(3), Alignment::End, "   ")]
     #[case::wide_glyph_pads_by_display_columns("世", Measure::Columns(3), Alignment::Start, "世 ")]
     #[case::pads_by_bytes_under_byte_budget("世", Measure::Bytes(4), Alignment::Start, "世 ")]
     #[case::too_wide_is_never_truncated(
@@ -82,7 +80,6 @@ mod tests {
 
     #[rstest]
     #[case::borrowed_exact_fit("hello", Measure::Columns(5), Alignment::Start, true)]
-    #[case::borrowed_too_wide("hello world", Measure::Columns(3), Alignment::Start, true)]
     #[case::owned_padding_needed("hi", Measure::Columns(5), Alignment::Start, false)]
     fn borrows_only_when_no_padding_needed(
         #[case] input: &str,

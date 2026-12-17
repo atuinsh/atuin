@@ -90,6 +90,7 @@ pub struct SqliteBuilder<'a> {
     foreign_keys: bool,
     restrict_permissions: bool,
     regexp: bool,
+    secure_delete: bool,
     access: Access,
     page_size: Option<PageSize>,
 }
@@ -142,6 +143,7 @@ impl<'a> SqliteBuilder<'a> {
             foreign_keys: true,
             restrict_permissions: false,
             regexp: false,
+            secure_delete: false,
             access: Access::ReadWrite,
             page_size: None,
         }
@@ -194,6 +196,14 @@ impl<'a> SqliteBuilder<'a> {
     #[must_use]
     pub fn regexp(mut self) -> Self {
         self.regexp = true;
+        self
+    }
+
+    /// Makes every connection overwrite the content that a deletion frees with zeros, so that
+    /// the database's files don't keep a copy of deleted rows once the WAL is checkpointed.
+    #[must_use]
+    pub fn secure_delete(mut self) -> Self {
+        self.secure_delete = true;
         self
     }
 
@@ -282,6 +292,9 @@ impl<'a> SqliteBuilder<'a> {
         if self.regexp {
             opts = opts.with_regexp();
         }
+        if self.secure_delete {
+            opts = opts.pragma("secure_delete", "ON");
+        }
 
         let is_memory = self.is_memory();
         let on_disk = (!is_memory).then(|| opts.get_filename().to_path_buf());
@@ -299,10 +312,11 @@ impl<'a> SqliteBuilder<'a> {
             }
         }
 
-        let mut sqlite = Sqlite::connect(opts.clone(), self.timeout).await?;
+        let mut sqlite = Sqlite::connect(opts, self.timeout).await?;
 
         if matches!(self.journal, Some(Journaling::Wal { .. })) && !is_memory && !read_only {
-            sqlite.compactor = Compactor::spawn_active(opts, sqlite.info.clone()).await;
+            let compactor_opts = SqliteConnectOptions::clone(&sqlite.pool().connect_options());
+            sqlite.compactor = Compactor::spawn_active(compactor_opts, sqlite.info.clone()).await;
         }
 
         #[cfg(unix)]

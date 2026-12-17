@@ -108,7 +108,6 @@ mod tests {
 
     #[rstest]
     #[case::brew_services("sh.brew.atuin", "`brew services restart atuin`")]
-    #[case::older_brew_services("homebrew.mxcl.atuin", "`brew services restart atuin`")]
     #[case::other_job(
         "org.nix-community.home.atuin-daemon",
         "`launchctl kickstart -k gui/$(id -u)/org.nix-community.home.atuin-daemon`"

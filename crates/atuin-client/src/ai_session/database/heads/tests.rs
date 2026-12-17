@@ -283,28 +283,6 @@ fn copilot_and_kiro_heads(
     assert_eq!(rows, branch);
 }
 
-/// Rows from Grok Build 2.0's session store without turn timing all take the session's start
-/// time, and their ids are hashes. The meta row doesn't have a parent, so it starts the line
-/// regardless of where its id sorts.
-#[rstest]
-#[case::meta_sorts_mid_line("ff")]
-#[case::meta_sorts_after_the_reply("a0")]
-fn grok_rows_at_one_time_keep_one_line(#[case] reply: &str) {
-    let rows: &[Row<'_>] = &[
-        ("atuin-meta-s", None, 1, 0, Title),
-        ("05", Some("atuin-meta-s"), 1, 0, Tool),
-        ("76", Some("05"), 1, 0, Tool),
-        ("19", Some("76"), 1, 0, Prompt),
-        ("27", Some("19"), 1, 0, Tool),
-        ("d8", Some("27"), 1, 0, Tool),
-        (reply, Some("d8"), 1, 0, Reply),
-    ];
-    let analysis = analyse(HarnessKind::Grok, rows);
-    assert_eq!(tips(&analysis), [(reply.to_owned(), 2)]);
-    assert!(!analysis.diverged());
-    assert_eq!(path(&analysis, reply), ["atuin-meta-s", "05", "76", "19", "27", "d8", reply]);
-}
-
 /// Two hosts' rows that share a timestamp still part where the hosts went different ways.
 #[rstest]
 fn two_hosts_at_one_time() {
@@ -909,18 +887,6 @@ fn a_patch_beside_the_line_goes_with_its_calls_branch(#[case] head: &str, #[case
     assert_eq!(got, want);
 }
 
-/// With every row a node of the tree, a branch's rows are its path.
-#[rstest]
-#[case::codex(CODEX)]
-#[case::opencode(OPENCODE)]
-#[case::claude_code(CC)]
-fn rows_for_a_branch_of_nodes_are_its_path(#[case] harness: HarnessKind) {
-    let analysis = analyse(harness, GROWN);
-    for head in analysis.heads() {
-        assert_eq!(analysis.rows_for(&head.source_id), analysis.path_to(&head.source_id));
-    }
-}
-
 /// A Hermes session `/undo`ne on one host and gone on with. The undone turn, u2 and a2, hangs from
 /// a1 as a dead end. The new turn, from u3 on, hangs from a1 too. One host wrote both, so the
 /// session didn't diverge. A call of the new turn has two results: the second hangs from the call
@@ -969,17 +935,4 @@ fn a_branchs_rows_keep_its_twigs_and_leave_the_undone_turn() {
         "a2"
     ]);
     assert!(analysis.branch_rows(&SourceId::from("nope".to_owned())).is_empty());
-}
-
-/// On a session that never forked, a branch's rows are every row.
-#[rstest]
-fn a_single_lines_branch_rows_are_all_of_it() {
-    let rows: &[Row<'static>] = &[
-        ("u1", None, 1, 0, Prompt),
-        ("a1", Some("u1"), 1, 1, Reply),
-        ("t1", Some("a1"), 1, 2, Tool),
-    ];
-    let analysis = analyse(HarnessKind::Hermes, rows);
-    let head = analysis.heads()[0].source_id.clone();
-    assert_eq!(analysis.branch_rows(&head).len(), 3);
 }

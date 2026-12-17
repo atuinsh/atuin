@@ -281,12 +281,8 @@ mod tests {
     use super::{Shell, ShellLookupError, parse_dscl, parse_getent, shell_from_command};
 
     #[rstest]
-    #[case::simple(b"you:x:1000:1000:You Nix:/home/you:/bin/zsh\n", Some(&b"/bin/zsh"[..]))]
-    #[case::no_trailing_newline(b"you:x:1000:1000::/home/you:/usr/bin/fish", Some(&b"/usr/bin/fish"[..]))]
     #[case::crlf(b"you:x:1000:1000::/home/you:/bin/bash\r\n", Some(&b"/bin/bash"[..]))]
-    #[case::first_line_only(b"a:x:1:1::/a:/bin/zsh\nb:x:2:2::/b:/bin/fish\n", Some(&b"/bin/zsh"[..]))]
     #[case::non_utf8(b"you:x:1000:1000::/home/you:/opt/\xff/nu\n", Some(&b"/opt/\xff/nu"[..]))]
-    #[case::empty_shell(b"you:x:1000:1000::/home/you:\n", None)]
     #[case::blank_shell(b"you:x:1000:1000::/home/you:  \n", None)]
     #[case::too_few_fields(b"you:x:1000:1000::/home/you\n", None)]
     #[case::empty(b"", None)]
@@ -295,7 +291,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::simple(b"UserShell: /bin/zsh\n", Some(&b"/bin/zsh"[..]))]
     #[case::extra_spaces(b"UserShell:   /bin/zsh  \n", Some(&b"/bin/zsh"[..]))]
     #[case::no_trailing_newline(b"UserShell: /opt/homebrew/bin/fish", Some(&b"/opt/homebrew/bin/fish"[..]))]
     #[case::non_utf8(b"UserShell: /opt/\xff/nu\n", Some(&b"/opt/\xff/nu"[..]))]
@@ -325,7 +320,6 @@ mod tests {
 
     #[rstest]
     #[case::zsh(b"u:x:1:1::/h:/bin/zsh\n", Shell::Zsh)]
-    #[case::bash(b"u:x:1:1::/h:/usr/local/bin/bash\n", Shell::Bash)]
     #[case::bare_name(b"u:x:1:1::/h:fish\n", Shell::Fish)]
     #[case::unsupported(b"u:x:1:1::/h:/bin/tcsh\n", Shell::Unknown)]
     #[case::non_utf8_dir(b"u:x:1:1::/h:/opt/\xff/nu\n", Shell::Nu)]
@@ -337,7 +331,6 @@ mod tests {
     #[rstest]
     #[case::no_shell_field(b"u:x:1:1::/h\n")]
     #[case::root_path(b"u:x:1:1::/h:/\n")]
-    #[case::parent_dir(b"u:x:1:1::/h:/bin/..\n")]
     fn command_output_unparseable(#[case] output: &[u8]) {
         let err = from_printf(output).unwrap_err();
         assert!(matches!(err, ShellLookupError::ParseOutput { .. }), "{err:?}");

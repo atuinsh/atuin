@@ -199,6 +199,7 @@ async fn import_from<I: Importer + Send>(
     let mut loader = HistoryImporter::new(db, len);
     importer.load(&mut loader).await?;
     loader.flush().await?;
+    db.analyze_history().await;
 
     userio::log::info!("import-complete");
     Ok(())

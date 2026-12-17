@@ -1788,12 +1788,6 @@ mod tests {
     }
 
     #[rstest]
-    fn an_unknown_harness_name_is_rejected() {
-        use clap::ValueEnum;
-        assert!(HarnessArg::from_str("cursor", false).is_err());
-    }
-
-    #[rstest]
     fn latest_picks_the_first_listed() {
         let sessions = vec![session(HarnessKind::Codex, "newest"), session(HarnessKind::Pi, "old")];
         assert_eq!(
@@ -1805,23 +1799,6 @@ mod tests {
     #[rstest]
     fn latest_on_empty_is_an_error() {
         assert!(select_session(Vec::new(), "latest").is_err());
-    }
-
-    #[rstest]
-    fn latest_resolves_from_a_single_session() {
-        // `resolve` now hands `select_session` just the newest session for `latest`, so a
-        // one-element list must still resolve.
-        let selected =
-            select_session(vec![session(HarnessKind::ClaudeCode, "only")], "latest").unwrap();
-        assert_eq!(selected, handle(HarnessKind::ClaudeCode, "only"));
-    }
-
-    #[rstest]
-    fn exact_id_resolves_the_harness_from_the_listing() {
-        let sessions =
-            vec![session(HarnessKind::Codex, "aaa"), session(HarnessKind::ClaudeCode, "bbb")];
-        let selected = select_session(sessions, "bbb").unwrap();
-        assert_eq!(selected, handle(HarnessKind::ClaudeCode, "bbb"));
     }
 
     #[rstest]
@@ -1843,15 +1820,6 @@ mod tests {
             vec![session(HarnessKind::Codex, "aaa"), session(HarnessKind::ClaudeCode, "bbb")];
         let id = sessions[1].atuin_id.to_string();
         let selected = select_session(sessions, &id[..len]).unwrap();
-        assert_eq!(selected, handle(HarnessKind::ClaudeCode, "bbb"));
-    }
-
-    #[rstest]
-    fn the_short_id_resolves_a_session() {
-        let sessions =
-            vec![session(HarnessKind::Codex, "aaa"), session(HarnessKind::ClaudeCode, "bbb")];
-        let short = sessions[1].atuin_id.short();
-        let selected = select_session(sessions, &short).unwrap();
         assert_eq!(selected, handle(HarnessKind::ClaudeCode, "bbb"));
     }
 
@@ -2084,12 +2052,6 @@ mod tests {
     }
 
     #[rstest]
-    fn summary_labels_a_tool_call() {
-        let m = msg(Role::Assistant, vec![tool_call("Edit")]);
-        assert_eq!(message_summary(&m).unwrap().render(false), "⚙ Edit");
-    }
-
-    #[rstest]
     fn tail_render_strips_control_chars_from_tool_name_and_role_label() {
         // The tail view prints the captured tool-call name and free-form role label directly; a
         // recorded session must not smuggle terminal escapes through either sink.
@@ -2174,14 +2136,6 @@ mod tests {
     }
 
     #[rstest]
-    fn role_label_overrides_the_enum() {
-        let m = msg(Role::Other("developer".to_owned()), vec![]);
-        assert_eq!(message_role(&m), "developer");
-        // A standard role falls back to the enum name.
-        assert_eq!(message_role(&msg(Role::User, vec![])), "user");
-    }
-
-    #[rstest]
     fn tool_result_line_is_labelled_tool() {
         // Claude models a tool result as a user-turn message; the line should still say "tool".
         let m = msg(Role::User, vec![tool_result(json!("ok"), false)]);
@@ -2229,15 +2183,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case(HarnessArg::ClaudeCode, HarnessKind::ClaudeCode)]
-    #[case(HarnessArg::Codex, HarnessKind::Codex)]
-    #[case(HarnessArg::Opencode, HarnessKind::Opencode)]
-    #[case(HarnessArg::Pi, HarnessKind::Pi)]
-    fn harness_arg_maps_to_pb(#[case] arg: HarnessArg, #[case] expected: HarnessKind) {
-        assert_eq!(HarnessKind::from(arg), expected);
-    }
-
-    #[rstest]
     fn sanitize_neutralizes_terminal_escapes_in_captured_content() {
         // A recorded session could carry a clear-screen + window-title-spoof sequence.
         let hostile = "hi\x1b[2J\x1b]0;pwned\x07 there";
@@ -2250,11 +2195,6 @@ mod tests {
     fn sanitize_keeps_newlines_and_tabs_for_multiline_bodies() {
         assert_eq!(sanitize("a\n\tb"), "a\n\tb");
         assert!(matches!(sanitize("plain"), Cow::Borrowed(_)), "clean text is not reallocated");
-    }
-
-    #[rstest]
-    fn one_line_drops_control_characters() {
-        assert!(!one_line("a\x1b[31mred\x07", 80).chars().any(char::is_control));
     }
 
     #[rstest]

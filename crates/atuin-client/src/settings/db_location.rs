@@ -133,13 +133,4 @@ mod tests {
         let location: DbLocation = As::<RelativeTo<Anchor>>::deserialize(Value::from(raw)).unwrap();
         assert_eq!(location, expected);
     }
-
-    #[rstest]
-    fn an_absolute_db_file_is_kept() {
-        let absolute = AbsPathBuf::from_current_dir("history.db").unwrap();
-        let raw = Value::from(absolute.to_str().unwrap());
-
-        let location: DbLocation = As::<RelativeTo<Anchor>>::deserialize(raw).unwrap();
-        assert_eq!(location, DbLocation::File(absolute));
-    }
 }

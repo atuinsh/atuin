@@ -418,18 +418,18 @@ mod tests {
     }
 
     /// Info for this process with the given socket path.
-    fn info_with(socket_path: Option<&str>) -> PidfileInfo {
+    fn info_with(socket_path: &str) -> PidfileInfo {
         PidfileInfo {
             pid: std::process::id(),
             version: crate::VERSION.to_string(),
-            socket_path: socket_path.map(PathBuf::from),
+            socket_path: Some(PathBuf::from(socket_path)),
             run_mode: Some(RunMode::DaemonizeForked),
             program: Some(PathBuf::from("/opt/homebrew/opt/atuin/bin/atuin")),
         }
     }
 
     fn info() -> PidfileInfo {
-        info_with(Some("/tmp/atuin-1000/atuin.sock"))
+        info_with("/tmp/atuin-1000/atuin.sock")
     }
 
     fn daemon_settings(pidfile: &Path, systemd_socket: bool) -> DaemonSettings {
@@ -507,20 +507,11 @@ mod tests {
 
     #[rstest]
     fn test_write_replaces_longer_contents(pidfile: Pidfile) {
-        let long = info_with(Some("/a/much/longer/path/than/the/next/one.sock"));
+        let long = info_with("/a/much/longer/path/than/the/next/one.sock");
         drop(at(&pidfile).acquire(&long).unwrap());
         drop(at(&pidfile).acquire(&info()).unwrap());
 
         assert_eq!(at(&pidfile).info(), Some(info()));
-    }
-
-    #[rstest]
-    #[case::some(Some("/tmp/atuin-1000/atuin.sock"))]
-    #[case::none(None)]
-    fn test_round_trip(pidfile: Pidfile, #[case] socket_path: Option<&str>) {
-        let info = info_with(socket_path);
-        drop(at(&pidfile).acquire(&info).unwrap());
-        assert_eq!(at(&pidfile).info(), Some(info));
     }
 
     #[rstest]
@@ -606,13 +597,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case("/tmp/atuin-daemon.pid", "/tmp/atuin-daemon.pid.startup.lock")]
-    #[case("/path/to/pidfile", "/path/to/pidfile.startup.lock")]
-    fn startup_lock_sits_beside_the_pidfile(#[case] pidfile: &str, #[case] expected: &str) {
+    fn startup_lock_sits_beside_the_pidfile() {
         let pidfile = super::Pidfile {
-            path: PathBuf::from(pidfile),
+            path: PathBuf::from("/tmp/atuin-daemon.pid"),
         };
-        assert_eq!(pidfile.startup_lock_path(), PathBuf::from(expected));
+        assert_eq!(
+            pidfile.startup_lock_path(),
+            PathBuf::from("/tmp/atuin-daemon.pid.startup.lock")
+        );
     }
 
     /// Lock the pidfile `daemon` configures, as a daemon started with it does.

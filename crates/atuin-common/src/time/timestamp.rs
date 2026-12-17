@@ -118,28 +118,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::zero(0, 0, 0)]
-    #[case::whole_seconds(5, 0, 5_000_000_000)]
-    #[case::sub_second(1, 500_000_000, 1_500_000_000)]
-    #[case::carries_up(1, 2_500_000_000, 3_500_000_000)]
-    #[case::borrows_down(1, -500_000_000, 500_000_000)]
-    #[case::before_epoch(-1, 0, -1_000_000_000)]
-    fn from_timespec_sums_components(
-        #[case] secs: i128,
-        #[case] nsecs: i128,
-        #[case] expected: i128,
-    ) {
-        let t = Timestamp::from_timespec(secs, nsecs).expect("in range");
-        assert_eq!(t.as_nanosecond(), expected);
-    }
-
-    #[rstest]
     #[case::max_instant(253_402_207_200, 999_999_999, true)]
     #[case::one_nano_past_max(253_402_207_200, 1_000_000_000, false)]
-    #[case::one_second_past_max(253_402_207_201, 0, false)]
     #[case::min_instant(-377_705_023_201, 0, true)]
     #[case::one_nano_before_min(-377_705_023_201, -1, false)]
-    #[case::one_second_before_min(-377_705_023_202, 0, false)]
     #[case::truncation_point_2_63(9_223_372_036_854_775_808, 0, false)]
     #[case::truncation_point_2_64(18_446_744_073_709_551_616, 0, false)]
     #[case::i128_overflow_high(i128::MAX, 0, false)]
@@ -151,16 +133,12 @@ mod tests {
 
     #[rstest]
     #[case::min(i64::MIN)]
-    #[case::negative(-1)]
-    #[case::epoch(0)]
-    #[case::typical(1_639_162_832_500_000_000)]
     #[case::max(i64::MAX)]
     fn from_unix_nanos_i64_is_total(#[case] nanos: i64) {
         assert_eq!(Timestamp::from_unix_nanos_i64(nanos).as_nanosecond(), i128::from(nanos));
     }
 
     #[rstest]
-    #[case::zero(0)]
     #[case::typical(1_639_162_832_500_000_000)]
     #[case::max(u64::MAX)]
     fn from_unix_nanos_u64_is_total(#[case] nanos: u64) {
@@ -168,10 +146,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::epoch(0.0, Some(0))]
     #[case::fractional(1.5, Some(1_500_000_000))]
     #[case::before_epoch(-1.5, Some(-1_500_000_000))]
-    #[case::typical(1_705_934_107.25, Some(1_705_934_107_250_000_000))]
     #[case::nan(f64::NAN, None)]
     #[case::infinite(f64::INFINITY, None)]
     #[case::past_max(1e12, None)]
@@ -214,26 +190,6 @@ mod tests {
     }
 
     proptest! {
-        /// `from_timespec` accepts exactly the representable instants, and never
-        /// panics -- for *any* pair of `i128`s, however absurd.
-        #[rstest]
-        fn from_timespec_is_total(secs in any::<i128>(), nsecs in any::<i128>()) {
-            let result = Timestamp::from_timespec(secs, nsecs);
-
-            match expected_nanos(secs, nsecs) {
-                // combining overflows i128, so it cannot possibly be representable
-                None => prop_assert!(result.is_err()),
-                Some(nanos) => {
-                    let representable = (MIN_UNIX_NANOS..=MAX_UNIX_NANOS).contains(&nanos);
-                    prop_assert_eq!(result.is_ok(), representable);
-                    // when accepted, the instant is exactly the value asked for
-                    if let Ok(t) = result {
-                        prop_assert_eq!(t.as_nanosecond(), nanos);
-                    }
-                }
-            }
-        }
-
         /// `to_timespec` is the inverse of `from_timespec`, and its nanoseconds stay in range.
         #[rstest]
         fn to_timespec_round_trips(

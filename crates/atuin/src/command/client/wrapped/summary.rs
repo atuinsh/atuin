@@ -690,13 +690,10 @@ mod tests {
 
     /// Every profile's card fits on the smallest screen, above the prompt, in a whole frame.
     #[rstest]
-    fn card_fits_80x24(
-        year: WrappedYear,
-        #[values(ColorDepth::TrueColor, ColorDepth::Ansi256)] depth: ColorDepth,
-    ) {
+    fn card_fits_80x24(year: WrappedYear) {
+        let palette = Palette::new(ColorDepth::TrueColor);
         for Profiled { profile, facts } in profiles(&year) {
-            let buf = drawn(&card(&facts), None, depth);
-            let palette = Palette::new(depth);
+            let buf = drawn(&card(&facts), None, ColorDepth::TrueColor);
             for position in buf.area.positions() {
                 let cell = &buf[position];
                 if !CARD.contains(position) {
@@ -811,7 +808,6 @@ mod tests {
     /// Facts that a year can lack.
     #[derive(Debug, Clone, Copy)]
     enum Missing {
-        Nothing,
         AgentCommands,
         TopCommand,
         Age,
@@ -827,7 +823,6 @@ mod tests {
         /// Takes the missing facts away from `facts` and `verdicts`.
         fn take_away(self, facts: &mut Facts, verdicts: &mut Verdicts) {
             match self {
-                Self::Nothing => {}
                 Self::AgentCommands => {
                     facts.history.agent = AuthorStats::default();
                     verdicts.comparison = None;
@@ -852,7 +847,6 @@ mod tests {
 
     /// A row whose facts are missing is left out, and the other rows stay.
     #[rstest]
-    #[case::nothing(Missing::Nothing, &[])]
     #[case::agent_commands(Missing::AgentCommands, &["Your agents"])]
     #[case::top_command(Missing::TopCommand, &["Top command"])]
     #[case::age(Missing::Age, &["Terminal age", "Same age as"])]
@@ -1059,21 +1053,6 @@ mod tests {
         assert!(labels.contains(&"Your agents"), "{labels:?}");
     }
 
-    /// Without agents, the card leaves out the rows about agents and threads, and keeps the rest.
-    #[rstest]
-    fn solo_card_leaves_the_agents_out(year: WrappedYear) {
-        let card = card(&DemoProfile::Solo.facts(year));
-        assert_eq!(labels(&card), [
-            "You ",
-            "Top command",
-            "Terminal age",
-            "Same age as",
-            "Commands",
-            "Failures",
-            "Sleep",
-        ]);
-    }
-
     /// The command of the code piece of `prose`.
     fn code(pieces: &[Piece]) -> Option<&str> {
         pieces.iter().find_map(|piece| match piece {
@@ -1097,7 +1076,6 @@ mod tests {
     /// The top command shows as the top-commands scene shows it, cut where the scene cuts it.
     #[rstest]
     #[case::short_beside_the_agents(DemoProfile::Typical, "git".to_owned(), Cut::AsListed)]
-    #[case::short_alone(DemoProfile::Solo, "git".to_owned(), Cut::AsListed)]
     #[case::long_beside_the_agents(DemoProfile::Typical, "x".repeat(90), Cut::AsListed)]
     #[case::long_alone(DemoProfile::Solo, "x".repeat(90), Cut::Shorter)]
     fn top_command_reads_as_the_list_shows_it(

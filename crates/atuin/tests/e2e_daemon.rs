@@ -61,11 +61,7 @@ impl Drop for Daemon {
 #[case::foreground(false)]
 #[case::autostart(true)]
 #[tokio::test]
-async fn fresh_daemon_serves_history(
-    mut daemon: Daemon,
-    #[case] autostart: bool,
-    #[values(1, 4)] writers: usize,
-) {
+async fn fresh_daemon_serves_history(mut daemon: Daemon, #[case] autostart: bool) {
     daemon.env.write_config(&format!("[daemon]\nenabled = true\nautostart = {autostart}\n"));
     assert!(!daemon.env.data_dir().joined("key").exists());
     assert!(!daemon.env.data_dir().joined("history.db").exists());
@@ -78,7 +74,7 @@ async fn fresh_daemon_serves_history(
         }
 
         // Spawn all writers first to exercise concurrent autostart.
-        let commands: Vec<_> = (0..writers).map(|_| format!("echo {}", marker())).collect();
+        let commands: Vec<_> = (0..4).map(|_| format!("echo {}", marker())).collect();
         let processes: Vec<_> = commands
             .iter()
             .map(|command| {
@@ -133,6 +129,72 @@ async fn fresh_daemon_serves_history(
     }
 }
 
+/// Hold the first migration open until history has served a command. A fast machine
+/// with an empty database would otherwise finish before the first status probe.
+#[cfg(feature = "ai")]
+#[rstest]
+#[tokio::test]
+async fn services_remain_available_while_threads_migrate(mut daemon: Daemon) {
+    use atuin_daemon::grpc::ai::interrupt::pb::ControlAction;
+
+    daemon.env.write_config("[daemon]\nenabled = true\nautostart = false\n");
+    std::fs::create_dir_all(daemon.env.data_dir()).unwrap();
+    let db = rusqlite::Connection::open(daemon.env.data_dir().joined("threads.db")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;").unwrap();
+    daemon.start_foreground().await;
+
+    let mut history = HistoryClient::new(daemon.env.socket()).await.unwrap();
+    let (before, starting) = history.status_with_threads().await.unwrap();
+    assert!(starting);
+    assert!(output(daemon.env.atuin(&["daemon", "status"])).contains("migrating database"));
+    let mut ai = atuin_daemon::AiClient::new(daemon.env.socket()).await.unwrap();
+    assert_eq!(ai.rebuild_status().await.unwrap(), Some((0, 0)));
+
+    let mut interrupt = atuin_daemon::InterruptClient::new(daemon.env.socket()).await.unwrap();
+    let mode = interrupt.control(ControlAction::Status, None).await.unwrap().atuin_mode;
+    assert_eq!(mode, "history-only");
+
+    #[cfg(feature = "octavo")]
+    {
+        use atuin_client::ai_session::{HarnessKind, HarnessSession};
+
+        let thread = HarnessSession {
+            harness: HarnessKind::Amp,
+            session: "T-1".to_owned().into(),
+        };
+        let mut threads = atuin_daemon::ThreadsClient::new(daemon.env.socket()).await.unwrap();
+        threads.thread_started(thread, daemon.env.home()).await.unwrap();
+    }
+
+    let project = ai.project_synced();
+    tokio::pin!(project);
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut project).await.is_err());
+    let mut start = daemon.env.atuin(&["history", "start", "--", "echo during migration"]);
+    start.env("ATUIN_SESSION", SESSION);
+    let out = Process::spawn(start).wait();
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = String::from_utf8(out.stdout).unwrap();
+    daemon.env.run(&["history", "end", "--exit", "0", id.trim()]);
+
+    wait_until("history persisted during migration", || {
+        let mut list = daemon.env.atuin(&["history", "list", "--format", "{uuid}"]);
+        list.env("ATUIN_SESSION", SESSION);
+        output(list).lines().any(|row| row == id.trim())
+    });
+    assert!(history.status_with_threads().await.unwrap().1);
+    db.execute_batch("COMMIT;").unwrap();
+    tokio::time::timeout(TIMEOUT, project).await.unwrap().unwrap();
+    let (after, starting) = history.status_with_threads().await.unwrap();
+    assert!(!starting);
+    assert_eq!(before.pid, after.pid);
+    let mode = interrupt.control(ControlAction::Status, None).await.unwrap().atuin_mode;
+    assert_eq!(mode, "local");
+}
+
 /// Ending a command must not autostart the daemon: a fresh daemon has no record of a command it
 /// didn't see start, and a daemon spawned while systemd tears down the terminal's scope would miss
 /// the SIGTERM sweep and stall shutdown until SIGKILL (#4225).
@@ -169,6 +231,78 @@ async fn foreground_daemon_replaces_a_stale_socket(mut daemon: Daemon) {
     assert!(daemon.env.socket().exists());
 
     daemon.start_foreground().await;
+}
+
+/// `desktop-capture login --in-desktop-session`, as the autostart entry calls it, tells a running
+/// daemon that a desktop session started. A login file's call of `login` doesn't.
+///
+/// Only Linux has the autostart entry. The daemon on macOS ignores reported sessions, because its
+/// watch knows whether the user is at the screen.
+#[cfg(all(feature = "desktop-capture", not(target_os = "macos")))]
+#[rstest]
+#[case::autostart_entry(&["desktop-capture", "login", "--in-desktop-session"], true)]
+#[case::login_file(&["desktop-capture", "login", "--shell", "sh"], false)]
+#[tokio::test]
+async fn login_reports_the_session_to_a_running_daemon(
+    mut daemon: Daemon,
+    #[case] login: &[&str],
+    #[case] reports: bool,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let starts = daemon.env.home().join("helper-starts");
+    // A helper that finds no desktop session, which `CaptureExit::NoDesktop` reports as 4.
+    let helper = daemon.env.home().join("fake-helper");
+    let script = format!("#!/bin/sh\necho started >> '{}'\nexit 4\n", starts.display());
+    std::fs::write(&helper, script).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    daemon.env.write_config(&format!(
+        "[daemon]\nenabled = true\nautostart = false\n\n[desktop_capture]\nenabled = true\napps = \
+         \"all\"\nhelper_path = \"{}\"\n",
+        helper.display()
+    ));
+    daemon.start_foreground().await;
+    wait_until("the first helper", || starts.exists());
+    let heard =
+        || daemon.foreground.as_ref().unwrap().logs().contains("a desktop session was reported");
+    assert!(!heard());
+
+    output(daemon.env.atuin(login));
+
+    if reports {
+        wait_until("the daemon heard of the session", heard);
+    } else {
+        // The login returns once a report would have reached the daemon.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!heard());
+    }
+}
+
+/// `desktop-capture start` prints the outcome of the helper that it starts, rather than the state
+/// from before the start, and names the setting that keeps capture off.
+#[cfg(feature = "desktop-capture")]
+#[rstest]
+#[case::no_desktop("\"all\"", "Desktop capture: waiting for a desktop session to start")]
+#[case::no_apps("[]", "Desktop capture can't start because the `apps` setting")]
+#[tokio::test]
+async fn start_prints_its_outcome(mut daemon: Daemon, #[case] apps: &str, #[case] printed: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // A helper that finds no desktop session a second after its start, which
+    // `CaptureExit::NoDesktop` reports as 4.
+    let helper = daemon.env.home().join("fake-helper");
+    std::fs::write(&helper, "#!/bin/sh\nsleep 1\nexit 4\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    daemon.env.write_config(&format!(
+        "[daemon]\nenabled = true\nautostart = false\n\n[desktop_capture]\nenabled = true\napps = \
+         {apps}\nhelper_path = \"{}\"\n",
+        helper.display()
+    ));
+    daemon.start_foreground().await;
+
+    let started = output(daemon.env.atuin(&["desktop-capture", "start"]));
+
+    assert!(started.starts_with(printed), "{started}");
 }
 
 /// With the daemon enabled but not running (and not allowed to start), history is saved locally

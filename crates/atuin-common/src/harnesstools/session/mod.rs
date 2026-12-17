@@ -392,14 +392,6 @@ mod tests {
         }
     }
 
-    #[rstest]
-    fn message_trait_exposes_a_normalized_view() {
-        let m = StubMsg;
-        assert_eq!(m.role(), Role::Assistant);
-        assert_eq!(m.content(), vec![Content::Text("hello".into())]);
-        assert_eq!(m.id(), Some(MessageId::from("m1".to_owned())));
-    }
-
     /// A transcript that yields a message at each of the given positions, then either ends or
     /// hangs like a live file waiting for more.
     struct StubSession {

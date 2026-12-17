@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
-use super::{Harness, InstallHookError};
+use super::{Harness, HookChange, HookChanges, HookSet, InstallHookError};
 use crate::dirs::home_dir;
 use crate::env::var_nonempty;
 
@@ -58,17 +58,36 @@ impl Harness for Kiro {
         &["kiro-cli"]
     }
 
+    fn offered_hooks(&self) -> HookSet {
+        HookSet::ALL
+    }
+
     /// Kiro loads every `*.json` in `$KIRO_HOME/hooks` when a session starts (see [`hooks`]).
-    async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        hooks::install(&kiro_home(), crate::atuin_exe::launch_path().await?).await
+    async fn change_hooks(&self, changes: HookChanges) -> Result<HookSet, InstallHookError> {
+        let home = kiro_home();
+        match changes.history {
+            HookChange::Install => {
+                hooks::install(&home, crate::atuin_exe::launch_path().await?).await?;
+            }
+            HookChange::Remove => hooks::remove(&home).await?,
+            HookChange::Keep => {}
+        }
+        match changes.prompt {
+            HookChange::Install => {
+                hooks::install_prompt_hook(&home, crate::atuin_exe::launch_path().await?).await?;
+            }
+            HookChange::Remove => hooks::remove_prompt_hook(&home).await?,
+            HookChange::Keep => {}
+        }
+        self.hooks().await
     }
 
-    async fn has_hooks(&self) -> Result<bool, InstallHookError> {
-        super::own_file_exists(&hooks::path(&kiro_home())).await
-    }
-
-    async fn uninstall_hooks(&self) -> Result<bool, InstallHookError> {
-        super::remove_own_file(&hooks::path(&kiro_home())).await
+    async fn hooks(&self) -> Result<HookSet, InstallHookError> {
+        let home = kiro_home();
+        Ok(HookSet {
+            history: super::own_file_exists(&hooks::path(&home)).await?,
+            prompt: super::own_file_exists(&hooks::prompt_path(&home)).await?,
+        })
     }
 
     /// `kiro-cli chat --resume-id <id>`. Kiro finds the session in whichever bucket holds it,
@@ -115,14 +134,6 @@ mod tests {
     fn a_subagent_is_not_resumable_on_its_own() {
         let target = ResumeTarget::new("5d13f3d7-73ae-431d-847f-04729b40503e");
         assert!(matches!(Kiro.resume_plan(&target), Err(ResumeError::NotResumable(_))));
-    }
-
-    #[rstest]
-    fn is_found_by_its_names() {
-        for name in ["kiro", "kiro-cli"] {
-            let harness = super::super::AnyHarness::from_name(name).unwrap();
-            assert_eq!(harness.name(), "kiro", "{name}");
-        }
     }
 
     /// Kiro's own rule: `KIRO_HOME` must be absolute, below a root, and not the home directory

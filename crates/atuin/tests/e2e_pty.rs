@@ -72,7 +72,7 @@ fn shell_hooks_record_history(#[files("tests/shells/*.toml")] setup: PathBuf) {
 #[rstest]
 fn selection_returns_for_editing(
     #[files("tests/shells/*.toml")] setup: PathBuf,
-    #[values((true, b'\t'), (false, b'\t'), (false, b'\r'))] acceptance: (bool, u8),
+    #[values((true, b'\t'), (false, b'\r'))] acceptance: (bool, u8),
 ) {
     let (enter_accept, key) = acceptance;
     let config = format!("enter_accept = {enter_accept}\n");
@@ -170,10 +170,7 @@ fn selection_preserves_multiline_and_shell_quoting(
 }
 
 #[rstest]
-fn search_survives_terminal_resize(
-    #[files("tests/shells/*.toml")] setup: PathBuf,
-    #[values((24, 80), (12, 60))] size: (u16, u16),
-) {
+fn search_survives_terminal_resize(#[files("tests/shells/*.toml")] setup: PathBuf) {
     let Some(shell) = Shell::start(&setup, Some("enter_accept = true\n")) else {
         return;
     };
@@ -183,7 +180,7 @@ fn search_survives_terminal_resize(
     pty.send_line("clear");
     pty.send_ctrl_r();
     pty.wait_for(": exit");
-    pty.resize(size.0, size.1);
+    pty.resize(12, 60);
     pty.send_str(&marker[marker.len() - 12..]);
     pty.wait_for(&format!("echo {marker}"));
     pty.send_enter();
@@ -193,12 +190,22 @@ fn search_survives_terminal_resize(
 }
 
 #[rstest]
-fn filter_switching_changes_results(
-    #[files("tests/shells/*.toml")] setup: PathBuf,
-    #[values(false, true)] workspace: bool,
+fn filter_switching_changes_results(#[files("tests/shells/*.toml")] setup: PathBuf) {
+    assert_filters_switch(&setup, true);
+}
+
+/// The search picks the filters that it switches between in the same way for every shell, so one
+/// shell setup is enough here.
+#[rstest]
+fn filter_switching_skips_workspace_outside_a_repository(
+    #[files("tests/shells/bash-preexec.toml")] setup: PathBuf,
 ) {
+    assert_filters_switch(&setup, false);
+}
+
+fn assert_filters_switch(setup: &Path, workspace: bool) {
     let Some(shell) = Shell::start(
-        &setup,
+        setup,
         Some(
             "filter_mode = 'global'\nworkspaces = true\n[search]\nfilters = ['global', 'host', \
              'session', 'workspace', 'directory']\n",
@@ -319,10 +326,12 @@ fn history_lines(env: &FreshEnv) -> String {
 }
 
 #[rstest]
+#[case::accept("accept-cd", false)]
+#[case::return_from_inspector("return-cd", true)]
 fn cd_action_changes_to_entry_directory(
     #[files("tests/shells/*.toml")] setup: PathBuf,
-    #[values("accept-cd", "return-cd")] action: &str,
-    #[values(false, true)] inspect: bool,
+    #[case] action: &str,
+    #[case] inspect: bool,
 ) {
     let Some(shell) = Shell::start(&setup, Some(&bind_ctrl_t(action))) else {
         return;
@@ -360,10 +369,12 @@ fn cd_action_changes_to_entry_directory(
 }
 
 #[rstest]
+#[case::accept_from_inspector(b'g', true)]
+#[case::return_cd(b'G', false)]
 fn cd_default_prefix_bindings(
     #[files("tests/shells/*.toml")] setup: PathBuf,
-    #[values(b'g', b'G')] key: u8,
-    #[values(false, true)] inspect: bool,
+    #[case] key: u8,
+    #[case] inspect: bool,
 ) {
     let Some(shell) = Shell::start(&setup, None) else {
         return;

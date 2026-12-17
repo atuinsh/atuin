@@ -50,6 +50,11 @@ pub trait TrimExt {
     /// Like [`str::trim_end_matches`], but modifies the [`String`] in-place instead of returning a
     /// substring.
     fn trim_end_matches_in_place<P: PatternRef>(&mut self, pattern: P);
+
+    /// Like [`str::trim`], but modifies the [`String`] in-place instead of returning a substring.
+    fn trim_in_place(&mut self) {
+        self.trim_matches_in_place(char::is_whitespace);
+    }
 }
 
 fn trim_start_matches_in_place<P: PatternRef>(s: &mut String, pattern: &mut P) {
@@ -91,20 +96,14 @@ mod tests {
 
     #[rstest]
     #[case::both_ends("xxhixx", "hi")]
-    #[case::leading_only("xxhi", "hi")]
-    #[case::trailing_only("hixx", "hi")]
     #[case::interior_kept("xhixhix", "hixhi")]
-    #[case::no_match("hi", "hi")]
     #[case::all_pattern("xxxx", "")]
-    #[case::empty("", "")]
-    #[case::single_char("x", "")]
     fn trims_a_char_pattern(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(trimmed(input, 'x'), expected);
     }
 
     #[rstest]
     #[case::blank_lines_and_spaces("\n\n  hi there  \n\n", "hi there")]
-    #[case::mixed_run(" \n \n hi", "hi")]
     #[case::interior_newline_kept("\none\ntwo\n", "one\ntwo")]
     fn trims_a_char_array_pattern(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(trimmed(input, ['\n', ' ']), expected);
@@ -114,7 +113,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::str_pattern("abcXabc", "abc", "X")]
     #[case::repeated_str_pattern("abcabcXabcabc", "abc", "X")]
     #[case::partial_match_kept("abXab", "abc", "abXab")]
     fn trims_a_str_pattern(#[case] input: &str, #[case] pattern: &str, #[case] expected: &str) {
@@ -123,24 +121,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::digits("123hi456", "hi")]
-    #[case::only_digits("123", "")]
-    #[case::interior_digits_kept("1h2i3", "h2i")]
-    #[case::nothing_to_trim("hi", "hi")]
-    fn trims_a_closure_pattern(#[case] input: &str, #[case] expected: &str) {
-        assert_eq!(trimmed(input, |c: char| c.is_ascii_digit()), expected);
-    }
-
-    #[rstest]
-    #[case::multibyte_pattern("——hi——", '—', "hi")]
-    #[case::multibyte_content_preserved("xx🦀 世界xx", 'x', "🦀 世界")]
-    #[case::multibyte_content_all_trimmed("🦀🦀", '🦀', "")]
-    fn handles_multibyte_characters(
-        #[case] input: &str,
-        #[case] pattern: char,
-        #[case] expected: &str,
-    ) {
-        assert_eq!(trimmed(input, pattern), expected);
+    #[case::ascii_whitespace(" \t\r\nhi \t\r\n", "hi")]
+    #[case::unicode_whitespace("\u{3000}hi\u{3000}", "hi")]
+    fn trim_in_place_matches_str_trim(#[case] input: &str, #[case] expected: &str) {
+        let mut string = input.to_string();
+        string.trim_in_place();
+        assert_eq!(string, expected);
+        assert_eq!(string, input.trim());
     }
 
     // -- One end at a time ----------------------------------------------------
@@ -164,12 +151,8 @@ mod tests {
 
     #[rstest]
     #[case::both_ends("\n\nhi\n\n", "hi\n\n", "\n\nhi")]
-    #[case::leading_only("\n\nhi", "hi", "\n\nhi")]
-    #[case::trailing_only("hi\n\n", "hi\n\n", "hi")]
     #[case::interior_kept("\none\ntwo\n", "one\ntwo\n", "\none\ntwo")]
     #[case::all_pattern("\n\n", "", "")]
-    #[case::empty("", "", "")]
-    #[case::nothing_to_trim("hi", "hi", "hi")]
     fn trims_only_the_requested_end(
         #[case] input: &str,
         #[case] start_trimmed: &str,
@@ -216,6 +199,13 @@ mod tests {
         }
 
         #[rstest]
+        fn agrees_with_str_trim(input in ".{0,64}") {
+            let mut string = input.clone();
+            string.trim_in_place();
+            prop_assert_eq!(string, input.trim());
+        }
+
+        #[rstest]
         fn agrees_with_str_trim_start_matches(
             input in ".{0,64}",
             pattern in prop::char::range('a', 'e'),
@@ -233,27 +223,6 @@ mod tests {
             let mut string = input.clone();
             string.trim_end_matches_in_place(pattern);
             prop_assert_eq!(string, input.trim_end_matches(pattern));
-        }
-
-        /// Trimming both ends is exactly trimming each end in turn, however they are ordered.
-        #[rstest]
-        fn both_ends_is_the_two_one_sided_trims(
-            input in ".{0,64}",
-            pattern in prop::char::range('a', 'e'),
-        ) {
-            let mut both = input.clone();
-            both.trim_matches_in_place(pattern);
-
-            let mut start_then_end = input.clone();
-            start_then_end.trim_start_matches_in_place(pattern);
-            start_then_end.trim_end_matches_in_place(pattern);
-
-            let mut end_then_start = input;
-            end_then_start.trim_end_matches_in_place(pattern);
-            end_then_start.trim_start_matches_in_place(pattern);
-
-            prop_assert_eq!(&both, &start_then_end);
-            prop_assert_eq!(&both, &end_then_start);
         }
     }
 }

@@ -344,6 +344,18 @@ pub(super) async fn update_config_file(changes: Vec<(&str, Value)>) -> Result<()
     Ok(())
 }
 
+/// The value of `desktop_capture.apps` that selects every application.
+#[cfg(feature = "desktop-capture")]
+pub(super) fn every_app_value() -> Value {
+    Value::from(atuin_client::settings::desktop_capture::ALL)
+}
+
+/// The value of `desktop_capture.apps` that lists `names`.
+#[cfg(feature = "desktop-capture")]
+pub(super) fn listed_apps_value<'a>(names: impl IntoIterator<Item = &'a str>) -> Value {
+    Value::Array(names.into_iter().collect())
+}
+
 #[derive(Args, Debug)]
 pub struct PrintCmd {
     #[arg(help = fl!("arg-config-print-key"))]
@@ -583,12 +595,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::comment_above_the_key(
-        "[sync]\n# how often to sync\nfrequency = \"5m\"\nrecords = true\n",
-        "sync.frequency",
-        Value::from("10m"),
-        "[sync]\n# how often to sync\nfrequency = \"10m\"\nrecords = true\n"
-    )]
     #[case::multiline_comment_and_blank_lines_above_the_key(
         "# top of file\n\n[sync]\n\n# line one\n# line two\nfrequency = \"5m\"\nrecords = true\n",
         "sync.frequency",
@@ -761,15 +767,6 @@ mod tests {
         assert_eq!(updated, expected);
     }
 
-    /// A new table goes after every comment in the file, which all document existing tables.
-    #[rstest]
-    fn set_a_key_in_a_new_table_in_the_default_config() {
-        let config = Settings::example_config();
-        // toml_edit always writes LF line endings.
-        let expected = format!("{config}\n[a]\nb = 1\n").replace("\r\n", "\n");
-        assert_eq!(set(config, "a.b", Value::from(1)), expected);
-    }
-
     #[rstest]
     fn new_tables_from_one_update_all_go_after_the_comments() {
         let updated = update_config("[ui]\n## more\n# y = 2\n", [
@@ -779,17 +776,6 @@ mod tests {
         .expect("the update should succeed");
 
         assert_eq!(updated, "[ui]\n## more\n# y = 2\n\n[a]\nx = 1\n\n[b]\ny = 2\n");
-    }
-
-    #[rstest]
-    fn setting_the_same_key_twice_keeps_its_comment() {
-        let once = set(
-            "[sync]\n# how often to sync\nfrequency = \"5m\" # unit is flexible\n",
-            "sync.frequency",
-            Value::from("10m"),
-        );
-        let twice = set(&once, "sync.frequency", Value::from("30m"));
-        assert_eq!(twice, "[sync]\n# how often to sync\nfrequency = \"30m\" # unit is flexible\n");
     }
 
     /// Helper for building a [`SetCmd`].

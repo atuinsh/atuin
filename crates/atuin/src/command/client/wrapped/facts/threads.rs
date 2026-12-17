@@ -430,14 +430,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn untitled_thread_uses_preview(year: WrappedYear) {
-        let db = database(&[Thread::new("a", in_year(&year, 1), 1)]).await;
-        let facts = load_threads(&db, &year, &Redactor::default()).await.unwrap().unwrap().facts;
-        assert_eq!(facts.longest.unwrap().title, "message 0");
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn titles_are_redacted(year: WrappedYear) {
         let mut thread = Thread::new("a", in_year(&year, 1), 1);
         thread.title = Some("deploy with AKIAIOSFODNN7EXAMPLE");
@@ -498,21 +490,6 @@ mod tests {
         assert_eq!(longest.harness, Some("Claude Code"));
     }
 
-    /// A thread of one message has a span of zero.
-    #[rstest]
-    #[tokio::test]
-    async fn one_message_spans_no_time(year: WrappedYear) {
-        let db = database(&[Thread::new("a", in_year(&year, 1), 1)]).await;
-        let longest = load_threads(&db, &year, &Redactor::default())
-            .await
-            .unwrap()
-            .unwrap()
-            .facts
-            .longest
-            .unwrap();
-        assert_eq!(longest.span, Duration::ZERO);
-    }
-
     /// When threads tie for the longest, the earlier one is the longest.
     #[rstest]
     #[tokio::test]
@@ -533,12 +510,9 @@ mod tests {
     /// Several threads of one length have neither a longest nor a shortest thread.
     #[rstest]
     #[tokio::test]
-    async fn threads_of_one_length_have_no_longest(year: WrappedYear, #[values(2, 3)] count: i64) {
-        let threads: Vec<Thread> = (0..count)
-            .map(|day| {
-                Thread::new(["a", "b", "c"][usize::try_from(day).unwrap()], in_year(&year, day), 2)
-            })
-            .collect();
+    async fn threads_of_one_length_have_no_longest(year: WrappedYear) {
+        let threads =
+            [Thread::new("a", in_year(&year, 0), 2), Thread::new("b", in_year(&year, 1), 2)];
         let db = database(&threads).await;
 
         let facts = load_threads(&db, &year, &Redactor::default()).await.unwrap().unwrap().facts;

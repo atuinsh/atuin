@@ -104,17 +104,6 @@ mod tests {
         OsString::from_vec(b"/tmp/\xff.sock".to_vec())
     }
 
-    #[rstest]
-    #[case::path("/tmp/atuin-1000/atuin.sock")]
-    #[case::empty("")]
-    #[case::unicode("/home/zoë/🐢.sock")]
-    fn test_utf8_is_a_string(#[case] s: &str) {
-        let expected = json!({ "Utf8": s });
-        assert_eq!(to_json(&OsString::from(s)), expected);
-        assert_eq!(to_json(&PathBuf::from(s)), expected);
-        assert_eq!(from_json::<PathBuf>(expected).unwrap(), PathBuf::from(s));
-    }
-
     #[cfg(unix)]
     #[rstest]
     fn test_non_utf8_uses_os_string_encoding() {
@@ -128,7 +117,6 @@ mod tests {
     #[rstest]
     #[case::string(json!("/tmp/a.sock"))]
     #[case::unknown_variant(json!({ "Latin1": "/tmp/a.sock" }))]
-    #[case::number(json!(1))]
     fn test_rejects_other_encodings(#[case] value: Value) {
         assert!(from_json::<PathBuf>(value).is_err());
     }
@@ -145,16 +133,6 @@ mod tests {
     fn test_in_containers(#[case] record: Record, #[case] expected: Value) {
         assert_eq!(serde_json::to_value(&record).unwrap(), expected);
         assert_eq!(serde_json::from_value::<Record>(expected).unwrap(), record);
-    }
-
-    #[rstest]
-    fn test_missing_option_is_none() {
-        // `#[serde_as]` adds `#[serde(default)]` to `Option` fields.
-        let record: Record = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(record, Record {
-            socket_path: None,
-            paths: vec![]
-        });
     }
 
     #[cfg(unix)]

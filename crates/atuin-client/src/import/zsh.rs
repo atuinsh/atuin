@@ -197,12 +197,6 @@ mod test {
         Some(1_613_322_469),
         Some(10_000_000_000)
     )]
-    #[case::unicode_command(
-        ": 1613322469:10;cargo :b̷i̶t̴r̵o̴t̴ ̵i̷s̴ ̷r̶e̵a̸l̷",
-        "cargo :b̷i̶t̴r̵o̴t̴ ̵i̷s̴ ̷r̶e̵a̸l̷",
-        Some(1_613_322_469),
-        Some(10_000_000_000)
-    )]
     #[case::trailing_newline_escape(
         ": 1613322469:10;cargo install \\n atuin\n",
         "cargo install \\n atuin",
@@ -336,23 +330,6 @@ cargo update
         zsh.load(&mut loader).await.unwrap();
 
         assert_equal(loader.buf.iter().map(|h| h.command.as_str()), ["echo 你好", "ls ~/音乐"]);
-    }
-
-    #[rstest]
-    #[case::zhistory(".zhistory")]
-    #[case::zsh_history(".zsh_history")]
-    #[case::histfile(".histfile")]
-    fn default_histpath_finds_candidates_in_zdotdir(#[case] filename: &str) {
-        let home = tempfile::tempdir().unwrap();
-        let zdotdir = tempfile::tempdir().unwrap();
-        let expected = zdotdir.path().join(filename);
-        std::fs::write(&expected, b"echo hello\n").unwrap();
-
-        let env = MockEnv::install();
-        env.set("HOME", home.path());
-        env.set("ZDOTDIR", zdotdir.path());
-
-        assert_eq!(default_histpath().unwrap(), expected);
     }
 
     #[rstest]

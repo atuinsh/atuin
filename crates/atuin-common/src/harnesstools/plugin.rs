@@ -175,6 +175,28 @@ pub enum PluginHarness {
     Pi(Pi),
 }
 
+impl PluginHarness {
+    /// Returns whether the agent already lists the mod, including disabled registrations.
+    pub fn is_registered(self) -> Result<bool, InstallPluginError> {
+        match self {
+            Self::ClaudeCode(_) => Ccode::plugin_registered(),
+            Self::Codex(_) => Codex::plugin_registered(),
+            Self::Pi(pi) => pi.plugin_registered(),
+            Self::Opencode(agent) => {
+                let Some((path, read)) = read_config(&opencode_config())? else {
+                    return Ok(false);
+                };
+                let root = parse_json(&path, &read)?;
+                let dir = agent.own()?.build();
+                Ok(root
+                    .get("plugins")
+                    .and_then(Value::as_array)
+                    .is_some_and(|entries| entries.iter().any(|entry| names_dir(entry, &dir))))
+            }
+        }
+    }
+}
+
 impl AnyHarness {
     /// This harness as one atuin's plugin has a build for, `None` for the rest.
     #[must_use]
@@ -728,11 +750,6 @@ mod tests {
     #[case::pi("pi", true)]
     #[case::omp("omp", false)]
     #[case::amp("amp", false)]
-    #[case::copilot("copilot", false)]
-    #[case::grok("grok", false)]
-    #[case::hermes("hermes", false)]
-    #[case::kiro("kiro", false)]
-    #[case::vibe("vibe", false)]
     fn only_the_harnesses_with_a_build_have_a_plugin(#[case] name: &str, #[case] has: bool) {
         assert_eq!(AnyHarness::from_name(name).unwrap().with_plugin().is_some(), has);
     }
@@ -777,20 +794,6 @@ mod tests {
         assert_eq!(Own::of("pi", Path::new(config_home)).unwrap().0, ai_harness.join(own));
     }
 
-    #[rstest]
-    #[case::unset(None, None, true)]
-    #[case::unset_after_atuin_set_one(None, Some("/bin/atuin"), true)]
-    #[case::atuins_own(Some("/old/atuin"), Some("/old/atuin"), true)]
-    #[case::by_hand(Some("/dev/atuin"), Some("/old/atuin"), false)]
-    #[case::by_hand_before_atuin_set_any(Some("/dev/atuin"), None, false)]
-    fn atuin_path_is_set_unless_set_by_hand(
-        #[case] current: Option<&str>,
-        #[case] wrote: Option<&str>,
-        #[case] sets: bool,
-    ) {
-        assert_eq!(sets_atuin_path(current, wrote), sets);
-    }
-
     /// The plugin's options in pi and Codex get atuin's path beside what they hold, and lose
     /// only that. `wrote` is the path atuin set before, and `kept` what a path set by hand leaves.
     #[rstest]
@@ -810,6 +813,12 @@ mod tests {
     #[case::by_hand(
         Some(json!({"atuinPath": "/dev/atuin"})),
         Some("/old/atuin"),
+        json!({"atuinPath": "/dev/atuin"}),
+        Some(json!({"atuinPath": "/dev/atuin"})),
+    )]
+    #[case::by_hand_before_atuin_set_any(
+        Some(json!({"atuinPath": "/dev/atuin"})),
+        None,
         json!({"atuinPath": "/dev/atuin"}),
         Some(json!({"atuinPath": "/dev/atuin"})),
     )]
@@ -840,18 +849,6 @@ mod tests {
         };
         unset_modkit_atuin(&path, wrote).unwrap();
         assert_eq!(settings(), unset);
-    }
-
-    fn registered(harness: PluginHarness) -> bool {
-        match harness {
-            PluginHarness::ClaudeCode(_) => Ccode::plugin_registered(),
-            PluginHarness::Codex(_) => Codex::plugin_registered(),
-            PluginHarness::Pi(pi) => pi.plugin_registered(),
-            PluginHarness::Opencode(_) => {
-                unreachable!("atuin writes opencode's registration, which has a test of its own")
-            }
-        }
-        .unwrap()
     }
 
     /// Each harness's registration is found in its config as its own CLI wrote it there (Claude
@@ -889,9 +886,9 @@ mod tests {
         std::fs::create_dir_all(&build).unwrap();
         let build = build.strip_prefix(home.path()).unwrap().to_str().unwrap();
 
-        assert!(!registered(harness));
+        assert!(!harness.is_registered().unwrap());
         std::fs::write(&config, registration.replace("BUILD", &build.replace('\\', "/"))).unwrap();
-        assert!(registered(harness));
+        assert!(harness.is_registered().unwrap());
     }
 
     /// Taking the plugin out of one opencode configuration leaves another's build and

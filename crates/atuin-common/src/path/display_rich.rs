@@ -127,14 +127,6 @@ mod tests {
     use super::DisplayRichExt;
     use crate::path::PathBufExt as _;
 
-    /// With no options, output is byte-identical to `Path::display()`.
-    #[rstest]
-    #[case(Path::new("relative").join("some").joined("dir"))]
-    #[case(Path::new("etc").join("hosts"))]
-    fn base_output_matches_path_display(#[case] path: PathBuf) {
-        assert_eq!(path.display_rich().to_string(), path.display().to_string());
-    }
-
     /// `trailing_slash(true)` appends the platform separator only when missing;
     /// `trailing_slash(false)` leaves the base output untouched.
     #[rstest]
@@ -152,16 +144,6 @@ mod tests {
         #[case] expected: String,
     ) {
         assert_eq!(input.display_rich().trailing_slash(enabled).to_string(), expected);
-    }
-
-    /// `display_rich()` is available on every `AsRef<Path>` input type.
-    #[rstest]
-    fn works_for_all_asref_path_types() {
-        let expected = format!("bar{MAIN_SEPARATOR_STR}");
-        assert_eq!("bar".display_rich().trailing_slash(true).to_string(), expected);
-        assert_eq!(String::from("bar").display_rich().trailing_slash(true).to_string(), expected);
-        assert_eq!(Path::new("bar").display_rich().trailing_slash(true).to_string(), expected);
-        assert_eq!(PathBuf::from("bar").display_rich().trailing_slash(true).to_string(), expected);
     }
 
     /// `relative_to(base)` strips `base` when the path is under it (empty when

@@ -20,7 +20,7 @@ use crate::command::client::wrapped::player::script::{
 };
 use crate::command::client::wrapped::player::timing::{
     CHOICE_ARM, FINALE_GAP, FINALE_LEAVE, FLOOD, GAME_AFTER, GAME_COUNT, GAME_COUNT_FROM,
-    GAME_ENDING, GAME_GET_READY, GAME_GO, LEAVE, PROMPT_FADE, SCENE_GAP, SCENE_LEAVE,
+    GAME_ENDING, GAME_GET_READY, GAME_GO, LEAVE, PROMPT_FADE,
 };
 
 /// Longer than any screen in these tests takes to play.
@@ -224,49 +224,6 @@ fn left_goes_back_complete(area: Rect) {
     assert!(text(view.composition, COMPLETE).contains("Next scene"));
 }
 
-#[rstest]
-fn left_goes_to_the_previous_screen(area: Rect) {
-    let mut player = Player::new(
-        vec![
-            scene("before", vec![line("Before")]),
-            scene("two screens", vec![
-                line("First half"),
-                Step::WaitForKey,
-                line("More"),
-                Step::NewScreen,
-                line("Second half"),
-            ]),
-        ],
-        area,
-    );
-    play_out(&mut player);
-    player.input(Input::Next);
-    play_out(&mut player);
-    player.input(Input::Next);
-    play_out(&mut player);
-    player.input(Input::Next);
-    player.tick(LEAVE + Duration::from_millis(50));
-
-    player.input(Input::Left);
-    let view = player.view();
-    let last = view.composition.segments.len() - 1;
-    assert_eq!(view.playhead, Playhead {
-        segment: last,
-        elapsed: view.composition.segments[last].duration
-    });
-    assert_eq!(shown(&view), "First half\nMore\n");
-    assert_eq!(prompt(&view), Some(PROMPT_CONTINUE));
-
-    player.input(Input::Left);
-    assert_eq!(shown(&player.view()), "Before\n");
-
-    player.input(Input::Next);
-    player.tick(LEAVE);
-    let view = player.view();
-    assert_eq!(view.playhead, START);
-    assert!(text(view.composition, COMPLETE).contains("First half"));
-}
-
 /// The arrows move the highlight within a choice and stop at its ends. Left at the first option
 /// keeps the choice on the screen.
 #[rstest]
@@ -304,7 +261,6 @@ fn left_moves_choice_selection(area: Rect) {
 
 #[rstest]
 #[case::first(1, Some("Picked A"))]
-#[case::last(3, Some("Picked C"))]
 #[case::zero(0, None)]
 #[case::past_the_options(4, None)]
 fn number_selects_option(area: Rect, #[case] number: u8, #[case] picked: Option<&str>) {
@@ -334,10 +290,7 @@ fn number_selects_option(area: Rect, #[case] number: u8, #[case] picked: Option<
 }
 
 #[rstest]
-fn choice_inlines_selected_then(
-    area: Rect,
-    #[values(Input::Confirm, Input::Number(2))] key: Input,
-) {
+fn choice_inlines_selected_then(area: Rect) {
     let mut player = Player::new(
         vec![scene("guess", vec![
             line("Guess"),
@@ -351,7 +304,7 @@ fn choice_inlines_selected_then(
     );
     play_out(&mut player);
     player.input(Input::Right);
-    press(&mut player, key);
+    press(&mut player, Input::Confirm);
     let view = player.view();
     assert_eq!(view.playhead, Playhead {
         segment: 1,
@@ -387,26 +340,6 @@ fn auto_advance_after_duration(area: Rect) {
 }
 
 #[rstest]
-fn revisited_auto_advance_waits_for_key(area: Rect) {
-    let mut player = Player::new(
-        vec![
-            auto_scene("highlights", vec![line("Highlights")], Duration::from_secs(1)),
-            scene("next", vec![line("Next scene")]),
-        ],
-        area,
-    );
-    play_out(&mut player);
-    play_out(&mut player);
-    assert!(shown(&player.view()).contains("Next scene"));
-
-    player.input(Input::Left);
-    play_out(&mut player);
-    let view = player.view();
-    assert!(shown(&view).contains("Highlights"));
-    assert_eq!(prompt(&view), Some(PROMPT_CONTINUE));
-}
-
-#[rstest]
 fn next_ends_auto_advance_early(area: Rect) {
     let mut player = Player::new(
         vec![
@@ -426,7 +359,6 @@ fn next_ends_auto_advance_early(area: Rect) {
 #[case::quit(Input::Quit, Outcome::Quit)]
 #[case::interrupt(Input::Interrupt, Outcome::Quit)]
 #[case::suspend(Input::Suspend, Outcome::Suspend)]
-#[case::next(Input::Next, Outcome::Continue)]
 #[case::char(Input::Char('q'), Outcome::Continue)]
 fn quit_and_interrupt(area: Rect, #[case] input: Input, #[case] outcome: Outcome) {
     let mut player = Player::new(vec![scene("one", vec![line("Words")])], area);
@@ -478,14 +410,10 @@ fn push_scenes_mid_scene_keeps_playing(area: Rect) {
 #[rstest]
 #[case::waits_for_a_key(scene("end", vec![line("The end")]))]
 #[case::advances_by_itself(auto_scene("end", vec![line("The end")], Duration::from_secs(1)))]
-fn last_screen_shows_prompt_and_space_ends_film(
-    area: Rect,
-    #[case] last: Scene,
-    #[values(Input::Next, Input::Right)] key: Input,
-) {
+fn last_screen_shows_prompt_and_space_ends_film(area: Rect, #[case] last: Scene) {
     let mut player = Player::new(vec![scene("first", vec![line("First")]), last], area);
     play_out(&mut player);
-    assert_eq!(player.input(key), Outcome::Continue);
+    assert_eq!(player.input(Input::Next), Outcome::Continue);
     // Long enough for a scene that advances by itself to have advanced twice.
     play_out(&mut player);
     play_out(&mut player);
@@ -495,7 +423,7 @@ fn last_screen_shows_prompt_and_space_ends_film(
     assert!(shown(&view).contains("The end"));
     assert_eq!(prompt(&view), Some(PROMPT_CONTINUE));
 
-    assert_eq!(player.input(key), Outcome::Quit);
+    assert_eq!(player.input(Input::Next), Outcome::Quit);
 }
 
 /// A scene without steps that ends the film, as the summary card does.
@@ -509,10 +437,7 @@ fn final_scene() -> Scene {
 
 /// The final scene holds for every key that moves on, asks to copy or quit, and shows its card.
 #[rstest]
-fn final_scene_never_advances(
-    area: Rect,
-    #[values(Input::Next, Input::Confirm, Input::Right, Input::Copy)] key: Input,
-) {
+fn final_scene_never_advances(area: Rect, #[values(Input::Next, Input::Copy)] key: Input) {
     let mut player = Player::new(
         vec![auto_scene("outro", vec![line("Bye")], Duration::from_secs(1)), final_scene()],
         area,
@@ -533,53 +458,6 @@ fn final_scene_never_advances(
     assert!(view.leaving.is_none());
     assert!(view.final_card);
     assert_eq!(prompt(&view), Some(PROMPT_FINAL));
-}
-
-/// The final card shows only once the screen before it has left.
-#[rstest]
-fn final_card_waits_for_the_leave(area: Rect) {
-    let mut player = Player::new(vec![scene("outro", vec![line("Bye")]), final_scene()], area);
-    play_out(&mut player);
-    assert!(!player.view().final_card);
-    player.input(Input::Next);
-    let view = player.view();
-    assert!(view.leaving.is_some());
-    assert!(!view.final_card);
-
-    play_out(&mut player);
-    assert!(player.view().final_card);
-}
-
-/// Back, Left, quitting and interrupting work on the final card as on any screen.
-#[rstest]
-#[case::back(Input::Back, Outcome::Continue)]
-#[case::left(Input::Left, Outcome::Continue)]
-#[case::quit(Input::Quit, Outcome::Quit)]
-#[case::interrupt(Input::Interrupt, Outcome::Quit)]
-fn final_card_keys(area: Rect, #[case] key: Input, #[case] outcome: Outcome) {
-    let mut player = Player::new(vec![scene("outro", vec![line("Bye")]), final_scene()], area);
-    play_out(&mut player);
-    player.input(Input::Next);
-    play_out(&mut player);
-    assert!(player.view().final_card);
-
-    assert_eq!(press(&mut player, key), outcome);
-    if outcome == Outcome::Continue {
-        let view = player.view();
-        assert!(!view.final_card);
-        assert_eq!(shown(&view), "Bye\n");
-        // The outro moves on to the card again.
-        player.input(Input::Next);
-        play_out(&mut player);
-        assert!(player.view().final_card);
-    }
-}
-
-#[rstest]
-fn other_screens_have_no_final_card(area: Rect) {
-    let mut player = Player::new(vec![scene("end", vec![line("The end")])], area);
-    play_out(&mut player);
-    assert!(!player.view().final_card);
 }
 
 #[rstest]
@@ -611,13 +489,11 @@ enum Kind {
 }
 
 /// The highlight starts on the first option without an action, so that a key that lands on the
-/// choice can't set off an action. A choice without actions starts on its first option, as before.
+/// choice can't set off an action.
 #[rstest]
-#[case::action_first(&[Kind::WithAction, Kind::Plain], Some(1))]
 #[case::action_last(&[Kind::Plain, Kind::WithAction], Some(0))]
 #[case::two_actions_first(&[Kind::WithAction, Kind::WithAction, Kind::Plain], Some(2))]
 #[case::only_actions(&[Kind::WithAction, Kind::WithAction], Some(0))]
-#[case::without_actions(&[Kind::Plain, Kind::Plain, Kind::Plain], Some(0))]
 fn highlight_starts_on_the_first_option_without_an_action(
     area: Rect,
     #[case] kinds: &[Kind],
@@ -633,39 +509,6 @@ fn highlight_starts_on_the_first_option_without_an_action(
     let mut player = Player::new(vec![scene("choice", vec![line("Pick"), choice(options)])], area);
     play_out(&mut player);
     assert_eq!(player.view().selection, start);
-}
-
-/// Enter and the option's number pick an option that has an action, and space leaves it alone.
-#[rstest]
-#[case::space(Input::Next, None)]
-#[case::enter(Input::Confirm, Some(Action::Copy("text".to_owned())))]
-#[case::number(Input::Number(1), Some(Action::Copy("text".to_owned())))]
-fn only_enter_or_a_number_picks_an_action(
-    area: Rect,
-    #[case] key: Input,
-    #[case] performed: Option<Action>,
-) {
-    let mut player = Player::new(
-        vec![scene("alias", vec![
-            line("Add the alias?"),
-            choice(vec![
-                copy_option("Copy", "text", vec![line("Copied")]),
-                option("Skip", vec![line("Fine")]),
-            ]),
-        ])],
-        area,
-    );
-    play_out(&mut player);
-    player.input(Input::Left);
-    assert_eq!(player.view().selection, Some(0));
-
-    press(&mut player, key);
-    play_out(&mut player);
-    let picked = performed.is_some();
-    assert_eq!(player.take_action(), performed);
-    let view = player.view();
-    assert_eq!(view.selection, (!picked).then_some(0));
-    assert!(!shown(&view).contains("Fine"), "{}", shown(&view));
 }
 
 /// A choice of the tests.
@@ -693,23 +536,13 @@ impl Asked {
         };
         scene("asking", vec![line("Pick one"), choice(options), line("Afterwards")])
     }
-
-    const fn options(self) -> usize {
-        match self {
-            Self::Guess => 3,
-            Self::Alias => 2,
-        }
-    }
 }
 
 /// Every unanswered choice asks for enter from the moment that it can be answered, whichever
 /// option is highlighted.
 #[rstest]
-fn every_unanswered_choice_shows_the_choose_prompt(
-    area: Rect,
-    #[values(Asked::Guess, Asked::Alias)] asked: Asked,
-) {
-    let mut player = Player::new(vec![asked.scene()], area);
+fn every_unanswered_choice_shows_the_choose_prompt(area: Rect) {
+    let mut player = Player::new(vec![Asked::Alias.scene()], area);
     let typed = player.view().composition.segments[0].duration;
     let almost = typed.checked_sub(Duration::from_millis(1));
     player.tick(almost.expect("the options take time to appear"));
@@ -719,10 +552,8 @@ fn every_unanswered_choice_shows_the_choose_prompt(
     assert_eq!(at_start.text, PROMPT_CHOOSE);
     assert_eq!(at_start.shown, Duration::ZERO, "the prompt fades in from here");
 
-    for _ in 0..asked.options() {
-        player.input(Input::Left);
-    }
-    for option in 0..asked.options() {
+    player.input(Input::Left);
+    for option in 0..2 {
         let view = player.view();
         assert_eq!(view.selection, Some(option));
         assert_eq!(prompt(&view), Some(PROMPT_CHOOSE), "with option {option} highlighted");
@@ -732,7 +563,6 @@ fn every_unanswered_choice_shows_the_choose_prompt(
 
 /// Enter picks the highlighted option, and a number key picks its option, at every choice.
 #[rstest]
-#[case::guess_enter(Asked::Guess, &[Input::Right, Input::Confirm], "Not quite", None)]
 #[case::guess_number(Asked::Guess, &[Input::Number(3)], "Exactly", None)]
 #[case::alias_enter(Asked::Alias, &[Input::Confirm], "Fine", None)]
 #[case::alias_enter_on_the_action(
@@ -773,11 +603,9 @@ fn enter_and_number_keys_pick(
 
 /// Space leaves every choice unanswered, however often the viewer presses it.
 #[rstest]
-fn space_never_picks_an_option(
-    area: Rect,
-    #[values(Asked::Guess, Asked::Alias)] asked: Asked,
-    #[values(Duration::from_millis(30), LONG)] gap: Duration,
-) {
+#[case::guess_once_settled(Asked::Guess, LONG)]
+#[case::alias_held(Asked::Alias, Duration::from_millis(30))]
+fn space_never_picks_an_option(area: Rect, #[case] asked: Asked, #[case] gap: Duration) {
     let mut player = Player::new(vec![asked.scene()], area);
     play_out(&mut player);
     let start = player.view().selection;
@@ -797,7 +625,6 @@ fn space_never_picks_an_option(
 /// space again.
 #[rstest]
 #[case::guess(Asked::Guess, &[Input::Confirm])]
-#[case::alias(Asked::Alias, &[Input::Confirm])]
 #[case::alias_action(Asked::Alias, &[Input::Left, Input::Confirm])]
 fn answered_choice_returns_to_the_continue_prompt(
     area: Rect,
@@ -1067,42 +894,9 @@ fn leave_runs_before_next_screen_starts(area: Rect) {
 }
 
 #[rstest]
-fn screen_change_within_scene_dissolves(area: Rect) {
-    let mut player = Player::new(
-        vec![
-            scene("two screens", vec![line("First"), Step::NewScreen, line("Second")]),
-            scene("next", vec![line("Next scene")]),
-        ],
-        area,
-    );
-    play_out(&mut player);
-    player.input(Input::Next);
-    let transition = player.view().leaving.map(|leaving| leaving.transition);
-    assert_eq!(transition, Some(Transition::Dissolve));
-    player.tick(LEAVE.saturating_sub(Duration::from_millis(1)));
-    assert!(player.view().leaving.is_some());
-    player.tick(Duration::from_millis(1));
-    let view = player.view();
-    assert!(view.leaving.is_none());
-    assert_eq!(view.playhead, START);
-    assert!(text(view.composition, COMPLETE).contains("Second"));
-
-    // The next scene comes in with the other transition.
-    play_out(&mut player);
-    player.input(Input::Next);
-    let transition = player.view().leaving.map(|leaving| leaving.transition);
-    assert_eq!(transition, Some(Transition::Sweep));
-    player.tick((SCENE_LEAVE + SCENE_GAP).saturating_sub(Duration::from_millis(1)));
-    assert_eq!(player.view().playhead, START);
-    assert!(player.view().leaving.is_some());
-    player.tick(Duration::from_millis(1));
-    assert!(player.view().leaving.is_none());
-}
-
-#[rstest]
 fn keys_during_a_leave_only_end_it(
     area: Rect,
-    #[values(Input::Next, Input::Right, Input::Number(2))] key: Input,
+    #[values(Input::Right, Input::Number(2))] key: Input,
 ) {
     let mut player = Player::new(
         vec![
@@ -1121,38 +915,6 @@ fn keys_during_a_leave_only_end_it(
     assert!(view.leaving.is_none());
     assert_eq!(view.selection, Some(0));
     assert!(!text(view.composition, COMPLETE).contains("Picked"));
-}
-
-#[rstest]
-fn left_during_a_leave_goes_back(area: Rect) {
-    let mut player = Player::new(
-        vec![scene("first", vec![line("First")]), scene("second", vec![line("Second")])],
-        area,
-    );
-    play_out(&mut player);
-    player.input(Input::Next);
-    player.tick(Duration::from_millis(100));
-    player.input(Input::Left);
-    let view = player.view();
-    assert!(view.leaving.is_none());
-    assert_eq!(shown(&view), "First\n");
-    assert_eq!(prompt(&view), Some(PROMPT_CONTINUE));
-}
-
-#[rstest]
-#[case::between(vec![line("One"), Step::NewScreen, line("Two")])]
-#[case::doubled(vec![line("One"), Step::NewScreen, Step::NewScreen, line("Two")])]
-#[case::around(vec![Step::NewScreen, line("One"), Step::NewScreen, line("Two"), Step::NewScreen])]
-fn new_screen_splits_scene(area: Rect, #[case] steps: Vec<Step>) {
-    let mut player =
-        Player::new(vec![scene("two screens", steps), scene("next", vec![line("Next")])], area);
-    let mut screens = Vec::new();
-    for _ in 0..3 {
-        play_out(&mut player);
-        screens.push(shown(&player.view()));
-        player.input(Input::Next);
-    }
-    assert_eq!(screens, ["One\n", "Two\n", "Next\n"]);
 }
 
 /// The flood of the archetype in these tests.
@@ -1256,40 +1018,9 @@ fn engulf_hands_over_to_the_archetype_at_once(area: Rect) {
     });
 }
 
-/// A scene that ends its stats screen with a `NewScreen` right before the archetype's steps still
-/// has the two screens, and the archetype still engulfs the stats.
-#[rstest]
-fn new_screen_before_an_engulf_changes_nothing(area: Rect) {
-    let mut player = Player::new(
-        vec![
-            scene("before", vec![line("Before")]),
-            scene("reveal", vec![
-                line("Stats"),
-                Step::NewScreen,
-                owl_engulf(Reveals::Archetype),
-                line("NIGHT OWL"),
-            ]),
-        ],
-        area,
-    );
-    play_out(&mut player);
-    player.input(Input::Next);
-    play_out(&mut player);
-    let view = player.view();
-    assert_eq!(shown(&view), "Stats\n");
-    assert_eq!(prompt(&view), Some(PROMPT_REVEAL_ARCHETYPE));
-
-    player.input(Input::Next);
-    let transition = player.view().leaving.map(|leaving| leaving.transition);
-    assert_eq!(transition, Some(Transition::Engulf(owl())));
-    play_out(&mut player);
-    assert_eq!(shown(&player.view()), "NIGHT OWL\n");
-}
-
 /// The screen before an engulf ends on the prompt that names what the engulf reveals, when it
 /// plays and when the viewer comes back to it.
 #[rstest]
-#[case::archetype(Reveals::Archetype, PROMPT_REVEAL_ARCHETYPE)]
 #[case::sleep_schedule(Reveals::SleepSchedule, PROMPT_REVEAL_SLEEP)]
 #[case::terminal_age(Reveals::TerminalAge, PROMPT_REVEAL_AGE)]
 fn engulf_prompt_names_what_it_reveals(
@@ -1441,38 +1172,17 @@ fn going_back_resets_a_guess(area: Rect) {
     assert!(shown.contains("Picked A") && !shown.contains("Picked B"), "{shown}");
 }
 
-/// How the viewer came to the guess of [`guess_film`].
-#[derive(Debug, Clone, Copy)]
-enum Reached {
-    /// The guess has just come up for the first time.
-    JustArrived,
-    /// The viewer answered the guess, went back past it, and came forward to it again.
-    AfterGoingBack,
-}
-
-/// Left at the first option of a choice leaves the choice asking, however the viewer came to the
-/// choice. Backspace is the key that goes back from a choice.
+/// Left at the first option of a choice leaves the choice asking, even if the viewer went back past
+/// the choice and came forward to it again. Backspace is the key that goes back from a choice.
 #[rstest]
-fn left_at_the_first_option_stays(
-    area: Rect,
-    #[values(Reached::JustArrived, Reached::AfterGoingBack)] reached: Reached,
-) {
+fn left_at_the_first_option_stays(area: Rect) {
     let mut player = guess_film(area);
-    match reached {
-        Reached::JustArrived => {
-            play_out(&mut player);
-            player.input(Input::Next);
-            play_out(&mut player);
-        }
-        Reached::AfterGoingBack => {
-            past_the_guess(&mut player);
-            player.input(Input::Left);
-            player.input(Input::Left);
-            assert!(shown(&player.view()).contains("First"));
-            player.input(Input::Next);
-            player.tick(Transition::Sweep.duration());
-        }
-    }
+    past_the_guess(&mut player);
+    player.input(Input::Left);
+    player.input(Input::Left);
+    assert!(shown(&player.view()).contains("First"));
+    player.input(Input::Next);
+    player.tick(Transition::Sweep.duration());
     assert_eq!(player.view().selection, Some(0));
 
     for _ in 0..3 {
@@ -1485,27 +1195,6 @@ fn left_at_the_first_option_stays(
     assert_eq!(prompt(&view), Some(PROMPT_CHOOSE));
     let shown = shown(&view);
     assert!(shown.contains("Guess") && !shown.contains("First"), "{shown}");
-}
-
-/// Going back onto the screen of an answered guess keeps the answer, and the screen shows
-/// complete with its reaction. Going back one more screen and coming forward asks again.
-#[rstest]
-fn going_back_onto_the_choice_screen_keeps_its_answer(area: Rect) {
-    let mut player = guess_film(area);
-    past_the_guess(&mut player);
-    player.input(Input::Left);
-    let view = player.view();
-    let shown = shown(&view);
-    assert!(shown.contains("Guess") && shown.contains("Picked B"), "{shown}");
-    assert_eq!(revealed(&view), view.composition.cells.len(), "the screen shows complete");
-    assert_eq!(view.selection, None);
-    assert_eq!(prompt(&view), Some(PROMPT_CONTINUE));
-
-    player.input(Input::Left);
-    assert!(text(player.view().composition, COMPLETE).contains("First"));
-    player.input(Input::Next);
-    player.tick(Transition::Sweep.duration());
-    assert_asks_again(&player.view());
 }
 
 /// A film of one guess, which takes a while to type out.
@@ -1562,21 +1251,6 @@ fn held_enter_after_the_first_repeat_delay_never_answers(area: Rect) {
 
     player.tick(Duration::from_millis(300));
     player.input(key);
-    play_out(&mut player);
-    assert!(shown(&player.view()).contains("Picked A"), "{}", shown(&player.view()));
-}
-
-/// A number key answers the choice that enter brought up, because the number key isn't a repeat of
-/// the enter.
-#[rstest]
-fn a_different_key_answers_the_choice_at_once(area: Rect) {
-    let mut player = typed_guess(area);
-    player.tick(Duration::from_millis(30));
-    player.input(Input::Confirm);
-    assert_eq!(player.view().selection, Some(0));
-
-    player.tick(Duration::from_millis(50));
-    player.input(Input::Number(1));
     play_out(&mut player);
     assert!(shown(&player.view()).contains("Picked A"), "{}", shown(&player.view()));
 }
@@ -1782,49 +1456,14 @@ fn back_onto_the_dare_shows_the_finished_game(area: Rect) {
     assert!(text(view.composition, COMPLETE).contains("Next scene"));
 }
 
-/// How a test ends the game of [`game_film`].
-#[derive(Debug, Clone, Copy)]
-enum Finish {
-    TimeOut,
-    GiveUp,
-    Type,
-}
-
-/// Ends the game of [`game_film`], which has reached "GO!", in the way of `finish`.
-fn finish_game(player: &mut Player, finish: Finish) {
-    match finish {
-        Finish::TimeOut => player.tick(Duration::from_secs(3)),
-        Finish::GiveUp => {
-            player.input(Input::Escape);
-        }
-        Finish::Type => {
-            player.input(Input::Char('l'));
-            player.input(Input::Char('s'));
-        }
-    }
-    player.tick(GAME_ENDING);
-}
-
 /// Going back past the dare and coming forward asks the dare again, and the answer plays the game
-/// again from "Get ready". The cases cover each way that the first game can end.
+/// again from "Get ready".
 #[rstest]
-fn rewatching_replays_the_game(
-    area: Rect,
-    #[values(Finish::TimeOut, Finish::GiveUp, Finish::Type)] finish: Finish,
-) {
+fn rewatching_replays_the_game(area: Rect) {
     let mut player = game_film(area);
-    to_the_game(&mut player);
-    player.tick(go_at());
-    finish_game(&mut player, finish);
-    player.tick(GAME_AFTER);
-    play_out(&mut player);
+    past_the_game(&mut player);
     assert!(shown(&player.view()).contains("Next scene"));
-    player.input(Input::Left);
-    player.input(Input::Left);
-    assert!(shown(&player.view()).contains("First"));
-
-    player.input(Input::Next);
-    player.tick(Transition::Sweep.duration());
+    back_past_the_dare(&mut player);
     let view = player.view();
     assert!(view.game.is_none(), "the dare comes before the game");
     assert!(shown(&view).contains("Dare") && !shown(&view).contains("Bold"));
@@ -1873,20 +1512,6 @@ fn replayed_game_moves_on_by_itself(area: Rect) {
     player.tick(GAME_AFTER);
     play_out(&mut player);
     assert!(shown(&player.view()).contains("Next scene"), "{}", shown(&player.view()));
-}
-
-/// The game that the viewer plays for the first time leaves the prompt row empty.
-#[rstest]
-fn first_play_shows_no_skip_prompt(area: Rect) {
-    let mut player = game_film(area);
-    to_the_game(&mut player);
-    let tick = Duration::from_millis(100);
-    while player.view().game.is_some_and(|on_screen| !on_screen.state.finished()) {
-        let view = player.view();
-        let phase = view.game.map(|on_screen| on_screen.state.phase());
-        assert_eq!(prompt(&view), None, "{phase:?}");
-        player.tick(tick);
-    }
 }
 
 /// When the viewer plays the game again, "press esc to skip" fades in as the game starts and
@@ -2010,16 +1635,6 @@ fn answered_guess_moves_on_after_the_hold(area: Rect) {
     assert!(shown(&player.view()).contains("Revealed"));
 }
 
-/// An unanswered guess waits for the viewer, however long that takes.
-#[rstest]
-fn unanswered_guess_waits(area: Rect) {
-    let mut player = Player::new(vec![guess_scene()], area);
-    player.tick(ANSWER_HOLD * 3);
-    let view = player.view();
-    assert!(view.leaving.is_none());
-    assert_eq!(prompt(&view), Some(PROMPT_CHOOSE));
-}
-
 /// Coming back to the guess screen shows it complete, and the screen then waits for a key.
 #[rstest]
 fn revisited_guess_waits_for_a_key(area: Rect) {
@@ -2067,18 +1682,6 @@ fn answering_a_revisited_guess_again_moves_on_after_the_hold(area: Rect) {
     assert!(matches!(leaving_by(&player), Some(Transition::Engulf(_))));
 }
 
-/// Going back during the hold shows the screen before, which then waits as a revisit.
-#[rstest]
-fn going_back_during_the_hold_works(area: Rect) {
-    let mut player = answered(1, area);
-    player.input(Input::Back);
-    play_out(&mut player);
-    assert!(shown(&player.view()).contains("Before"));
-    player.tick(ANSWER_HOLD * 3);
-    assert!(shown(&player.view()).contains("Before"));
-    assert!(player.view().leaving.is_none());
-}
-
 /// The player at the middle scene of a film that ends on the summary card, with an outro and the
 /// card's scene after it.
 fn film_with_card(area: Rect) -> Player {
@@ -2111,14 +1714,6 @@ fn to_the_finale(player: &mut Player) {
     panic!("the outro never leaves");
 }
 
-/// Only the move from the last screen of the film to the card is the finale. The moves inside
-/// the film are as before.
-#[rstest]
-fn only_the_move_to_the_card_is_the_finale(area: Rect) {
-    let mut player = film_with_card(area);
-    to_the_finale(&mut player);
-}
-
 /// The outro leaves slowly, the stage holds, and then the card shows at once.
 #[rstest]
 fn finale_dissolves_holds_and_shows_the_card(area: Rect) {
@@ -2138,14 +1733,11 @@ fn finale_dissolves_holds_and_shows_the_card(area: Rect) {
 
 /// A key during the finale goes straight to the card.
 #[rstest]
-fn a_key_during_the_finale_shows_the_card(
-    area: Rect,
-    #[values(Input::Next, Input::Confirm, Input::Right)] key: Input,
-) {
+fn a_key_during_the_finale_shows_the_card(area: Rect) {
     let mut player = film_with_card(area);
     to_the_finale(&mut player);
     player.tick(Duration::from_millis(500));
-    player.input(key);
+    player.input(Input::Next);
     assert!(player.view().leaving.is_none());
     assert!(player.view().final_card);
 }

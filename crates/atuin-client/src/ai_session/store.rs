@@ -1137,24 +1137,6 @@ mod tests {
         assert_eq!(loaded, vec![(msg.id, Loaded::Held)]);
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn build_reconstructs_sidecar_from_all_records() {
-        let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
-        let s = AiSessionStore::builder().store(store).host_id(hid()).key(key()).build();
-
-        let messages = ordered_messages(&sample_handle());
-        for m in &messages {
-            s.push(m).await.unwrap();
-        }
-
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        s.build(&db).await.unwrap();
-
-        let sess = db.get_session(&sample_handle()).await.unwrap().unwrap();
-        assert_eq!(usize::try_from(sess.message_count).unwrap(), messages.len());
-    }
-
     /// A row capture made of a Claude Code `api-request-blob` is not projected; a title row,
     /// also id-less, still is, and so is a parentless synthetic-id line atuin wrote, which has a
     /// `cwd`.

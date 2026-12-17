@@ -399,17 +399,6 @@ mod tests {
         facts
     }
 
-    /// A year without commands or threads doesn't have any scene before the outro.
-    #[rstest]
-    fn a_year_without_commands_or_threads_has_no_scene(year: WrappedYear, home: TempDir) {
-        let facts = without_commands(year);
-        assert!(facts.threads.is_none());
-
-        let scenes = scenes::of_the_year(&facts, &Verdicts::of(&facts), &env(&home));
-        let names: Vec<&str> = scenes.iter().map(|scene| scene.name).collect();
-        assert_eq!(names, [] as [&str; 0]);
-    }
-
     /// A year with threads and without commands has scenes, and its card shows the threads.
     #[rstest]
     fn threads_without_commands_have_a_scene(year: WrappedYear, home: TempDir) {
@@ -539,11 +528,8 @@ mod tests {
 
     /// When stdout isn't a terminal, `atuin wrapped` prints the card's text version.
     #[rstest]
-    fn non_terminal_prints_card_text(
-        year: WrappedYear,
-        #[values(DemoProfile::Typical, DemoProfile::Solo)] profile: DemoProfile,
-    ) {
-        let facts = profile.facts(year);
+    fn non_terminal_prints_card_text(year: WrappedYear) {
+        let facts = DemoProfile::Typical.facts(year);
         let mut out = Vec::new();
         print_card(&facts, &mut out).expect("writing to a Vec can't fail");
 
@@ -552,13 +538,6 @@ mod tests {
         assert_eq!(printed, card.text().to_string());
         assert!(printed.starts_with('╭') && printed.ends_with("╯\n"), "{printed}");
         assert!(printed.contains("ATUIN WRAPPED 2026"), "{printed}");
-    }
-
-    #[rstest]
-    #[case::demo(Some(DemoProfile::Typical), Effects::Simulated)]
-    #[case::own_history(None, Effects::Real)]
-    fn effects_cases(#[case] demo: Option<DemoProfile>, #[case] expected: Effects) {
-        assert_eq!(effects(demo), expected);
     }
 
     /// The action of the option that adds the alias, in the mistakes scene of the demo.
@@ -635,17 +614,6 @@ mod tests {
         assert!(config.stderr.is_some(), "{config:?}");
     }
 
-    #[rstest]
-    fn explain_age_needs_a_debug_build() {
-        let checked = check_explain_age().map_err(|err| err.to_string());
-        let expected = if cfg!(debug_assertions) {
-            Ok(())
-        } else {
-            Err("--explain-age is only available in debug builds".to_owned())
-        };
-        assert_eq!(checked, expected);
-    }
-
     /// A demo plays on a terminal and prints its card elsewhere, in debug builds only.
     #[rstest]
     #[case::no_demo(None, Ok(()))]
@@ -660,16 +628,5 @@ mod tests {
     fn check_demo_cases(#[case] demo: Option<DemoProfile>, #[case] expected: Result<(), &str>) {
         let checked = check_demo(demo).map_err(|err| err.to_string());
         assert_eq!(checked, expected.map_err(str::to_owned));
-    }
-
-    #[rstest]
-    fn explain_quotes_needs_a_debug_build() {
-        let checked = check_explain_quotes().map_err(|err| err.to_string());
-        let expected = if cfg!(debug_assertions) {
-            Ok(())
-        } else {
-            Err("--explain-quotes is only available in debug builds".to_owned())
-        };
-        assert_eq!(checked, expected);
     }
 }

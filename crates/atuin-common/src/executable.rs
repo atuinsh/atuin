@@ -111,13 +111,13 @@ mod tests {
     use crate::env::MockEnv;
 
     #[rstest]
-    fn finds_programs_on_path() {
+    fn finds_programs_in_path() {
         assert!(!is_executable_with_path_search("definitely-not-a-program-atuin"));
     }
 
     #[rstest]
     #[cfg_attr(not(unix), ignore = "unix programs and permissions")]
-    fn finds_programs_on_path_and_by_path_on_unix() {
+    fn finds_programs_in_path_and_by_path_on_unix() {
         assert!(is_executable_with_path_search("sh"));
         assert!(
             resolve_in_path(Path::new("sh"))
@@ -189,7 +189,6 @@ mod tests {
     #[case::extension_not_in_pathext(&["notes.txt"], "notes.txt", None)]
     #[case::no_extension(&["tool"], "tool", None)]
     #[case::dotted_name(&["python3.11.exe"], "python3.11", Some("python3.11.exe"))]
-    #[case::adds_to_another_extension(&["notes.txt.exe"], "notes.txt", Some("notes.txt.exe"))]
     #[case::own_extension_first(&["atuin.exe", "atuin.exe.com"], "atuin.exe", Some("atuin.exe"))]
     #[case::adds_to_an_extension_in_pathext(&["atuin.exe.com"], "atuin.exe", Some("atuin.exe.com"))]
     #[case::missing(&[], "tool", None)]
@@ -207,8 +206,8 @@ mod tests {
 
     #[rstest]
     #[cfg_attr(not(windows), ignore = "Windows programs and PATHEXT")]
-    fn finds_programs_on_path_and_by_path_on_windows() {
-        // `cmd` is found as `cmd.exe` through PATHEXT, on PATH or by its path.
+    fn finds_programs_in_path_and_by_path_on_windows() {
+        // `cmd` is found as `cmd.exe` through PATHEXT, in PATH or by its path.
         assert!(is_executable_with_path_search("cmd"));
         assert!(is_executable_with_path_search("cmd.exe"));
         // What runs is the file the check found, extension and all, which spawning `cmd` would not

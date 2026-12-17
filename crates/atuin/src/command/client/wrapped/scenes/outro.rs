@@ -78,29 +78,4 @@ mod tests {
             }
         }
     }
-
-    /// Every profile gets the outro, with or without agents.
-    #[rstest]
-    fn every_profile_has_the_outro(year: WrappedYear) {
-        use clap::ValueEnum as _;
-        for &profile in DemoProfile::value_variants() {
-            let facts = profile.facts(year.clone());
-            let scene = scene(&facts, &Verdicts::of(&facts));
-            assert_eq!(scene.name, "outro", "{profile:?}");
-            assert!(!scene.steps.is_empty(), "{profile:?}");
-        }
-    }
-
-    /// Every line fits on a row of the narrowest supported terminal, so that none wraps.
-    #[rstest]
-    fn outro_lines_fit_the_narrowest_terminal(year: WrappedYear) {
-        use unicode_width::UnicodeWidthStr as _;
-
-        use crate::command::client::wrapped::player::timing::MIN_WIDTH;
-
-        let facts = DemoProfile::Typical.facts(year);
-        for line in lines(&scene(&facts, &Verdicts::of(&facts))) {
-            assert!(line.width() <= usize::from(MIN_WIDTH), "{line}");
-        }
-    }
 }

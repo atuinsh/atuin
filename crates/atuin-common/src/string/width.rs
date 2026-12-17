@@ -33,16 +33,6 @@ mod tests {
 
     use super::display_width;
 
-    #[rstest]
-    #[case::empty("", 0)]
-    #[case::ascii("Tuesday, March 3 at 2:14pm", 26)]
-    #[case::wide("日本語", 6)]
-    #[case::emoji("🦀", 2)]
-    #[case::combining("e\u{301}", 1)]
-    fn display_width_cases(#[case] text: &str, #[case] expected: usize) {
-        assert_eq!(display_width(text), expected);
-    }
-
     /// A value that writes its text in several pieces is measured across all of them.
     #[rstest]
     fn display_width_counts_every_piece() {

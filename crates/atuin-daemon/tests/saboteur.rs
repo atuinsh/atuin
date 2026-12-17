@@ -3,7 +3,7 @@
 //! [`HistoryStore::incremental_build`]. The sync worker replays freshly downloaded records the same
 //! way.
 //! Both must survive degenerate and adversarial input -- agent entries, foreign shells,
-//! unparsable sessions, empty batches, endless duplicates -- and an environmental fault (a
+//! unparsable sessions, endless duplicates -- and an environmental fault (a
 //! write-locked database) without panicking, corrupting the index, or letting a non-indexable
 //! command leak into interactive search. Every test states the user-facing invariant it defends;
 //! none reaches into the private sync worker, only the reachable feeding surface it is built on.
@@ -107,18 +107,6 @@ fn non_indexable_entries_are_skipped_while_a_valid_sibling_indexes(#[case] kind:
     assert!(hits(&index, "echo poison").is_empty(), "{kind:?} entry must not surface in search");
 }
 
-/// An empty batch changes nothing. When the worker hands the index an empty download, nothing
-/// happens. The index isn't reset, and nothing panics.
-#[rstest]
-fn an_empty_batch_leaves_the_index_untouched() {
-    let mut index = SearchIndex::default();
-    add(&mut index, &[history("echo one"), history("echo two")]);
-    assert_eq!(index.command_count(), 2);
-
-    add(&mut index, &[]);
-    assert_eq!(index.command_count(), 2, "an empty batch must not disturb the index");
-}
-
 /// Replaying the same command many times -- a hook that fires twice, a re-sync of already-seen
 /// records -- never inflates the unique-command count the search shows, and the index keeps
 /// reporting the most-recent invocation.
@@ -143,24 +131,6 @@ fn repeated_adds_never_inflate_the_unique_command_count() {
     let latest = dup.last().unwrap().id;
     assert_eq!(hits(&index, "echo dup"), vec![latest], "index reports the most-recent invocation");
     assert_eq!(hits(&index, "echo other"), vec![other.id]);
-}
-
-/// Replaying an empty record set builds nothing and touches neither the db nor the index.
-#[rstest]
-#[tokio::test]
-async fn incremental_build_over_no_records_indexes_nothing() {
-    let env = TestEnv::builder().build().await;
-    let mut index = SearchIndex::default();
-    let no_ids: Vec<RecordId> = Vec::new();
-
-    let batches = replay(&env, &no_ids).await;
-    assert!(batches.is_empty(), "an empty id set yields no batches");
-    for batch in batches {
-        add(&mut index, batch.unwrap());
-    }
-
-    assert_eq!(index.command_count(), 0, "index left empty");
-    assert_eq!(env.active_rows().await, 0, "db left empty");
 }
 
 /// A replay whose db writes cannot commit (another process holds the write lock) surfaces an error

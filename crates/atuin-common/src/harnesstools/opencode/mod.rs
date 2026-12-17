@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
-use super::{Harness, InstallHookError, TS_ATUIN_LINE, plugin_with_executable};
+use super::{
+    Harness, HookChange, HookChanges, HookSet, InstallHookError, TS_ATUIN_LINE,
+    plugin_with_executable,
+};
 use crate::atuin_exe::launch_path;
 use crate::dirs::home_dir;
 use crate::env::var_nonempty;
@@ -31,9 +34,9 @@ pub(crate) fn config_dir() -> PathBuf {
 }
 
 /// The plugin for opencode 1.x, whose loaders (up to 1.3) call every export of a plugin file.
-const PLUGIN_1: &str = include_str!("../../../res/harnesstools/opencode/atuin.ts");
+const PLUGIN_1: &str = super::plugin_text!("opencode/atuin.ts");
 /// The plugin for opencode 2, which loads a default export's `id` and `setup`.
-const PLUGIN_2: &str = include_str!("../../../res/harnesstools/opencode/atuin.v2.ts");
+const PLUGIN_2: &str = super::plugin_text!("opencode/atuin.v2.ts");
 
 /// The plugin for the opencode of major version `major`: no export shape loads in both. One
 /// whose version can't be told (not installed yet) gets 1.x's, which npm still ships.
@@ -44,29 +47,17 @@ const fn plugin_for(major: Option<u64>) -> &'static str {
     }
 }
 
+/// Atuin's plugin, in the directory that opencode loads plugins from.
+fn plugin_path() -> PathBuf {
+    config_dir().joined("plugins").joined("atuin.ts")
+}
+
 impl Opencode {
-    async fn install_hooks_with(program: &Path) -> Result<PathBuf, InstallHookError> {
-        const PLUGIN_NAME: &str = "atuin.ts";
+    /// Writes the plugin for the opencode that `program` runs.
+    async fn install_plugin_for(program: &Path) -> Result<(), InstallHookError> {
         let plugin = plugin_for(rehydrate::major_version(program).await.ok());
         let plugin = plugin_with_executable(plugin, TS_ATUIN_LINE, launch_path().await?)?;
-
-        let plugins_dir = config_dir().joined("plugins");
-
-        tokio::fs::create_dir_all(&plugins_dir).await?;
-
-        let extension_path = plugins_dir.joined(PLUGIN_NAME);
-
-        let already_installed = tokio::fs::read_to_string(&extension_path)
-            .await
-            .is_ok_and(|existing| existing == plugin);
-
-        if already_installed {
-            return Err(InstallHookError::AlreadyInstalled);
-        }
-
-        tokio::fs::write(&extension_path, plugin).await?;
-
-        Ok(extension_path)
+        super::write_own_file(&plugin_path(), &plugin).await
     }
 }
 
@@ -95,17 +86,22 @@ impl Harness for Opencode {
         &["XDG_CONFIG_HOME", "XDG_DATA_HOME", "OPENCODE_DB", "OPENCODE_DISABLE_CHANNEL_DB"]
     }
 
-    /// Install the hooks on the current active user's machine
-    async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        Self::install_hooks_with(Path::new(self.program())).await
+    /// The hooks are Atuin's plugin, which carries the prompt hook along with the history hooks.
+    async fn change_hooks(&self, changes: HookChanges) -> Result<HookSet, InstallHookError> {
+        match changes.history {
+            HookChange::Install => Self::install_plugin_for(Path::new(self.program())).await?,
+            HookChange::Remove => super::remove_own_file(&plugin_path()).await?,
+            HookChange::Keep => {}
+        }
+        self.hooks().await
     }
 
-    async fn has_hooks(&self) -> Result<bool, InstallHookError> {
-        super::own_file_exists(&config_dir().joined("plugins").joined("atuin.ts")).await
-    }
-
-    async fn uninstall_hooks(&self) -> Result<bool, InstallHookError> {
-        super::remove_own_file(&config_dir().joined("plugins").joined("atuin.ts")).await
+    async fn hooks(&self) -> Result<HookSet, InstallHookError> {
+        let history = super::own_file_exists(&plugin_path()).await?;
+        Ok(HookSet {
+            history,
+            prompt: false,
+        })
     }
 
     /// `opencode --session <id>`. opencode looks the id up in its one global database and serves
@@ -203,7 +199,7 @@ for (const sessionID of ["active","disabled"]) {
   await one["tool.execute.after"]({sessionID,tool:"read"}, output);
   assert.equal(output.output, sessionID === "active" ? "tool\n\nrelated" : "tool");
   const prompt = {text: "private-canary"};
-  await hooks.sessionprompt[0]({sessionID, prompt});
+  for (const fn of hooks.sessionprompt) await fn({sessionID, prompt});
   const result = {content: []};
   for (const fn of hooks["toolexecute.after"]) await fn({sessionID,tool:"read",status:"completed",result});
   assert.deepEqual(result.content, sessionID === "active" ? [{type:"text",text:"related"}] : []);
@@ -219,7 +215,13 @@ for (const sessionID of ["active","disabled"]) {
             .unwrap();
         assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
         let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
-        assert_eq!(calls.lines().count(), 6);
+        // The prompt hook asks for desktop context once for each session.
+        let desktop_context_calls = if cfg!(feature = "prompt-hook") {
+            2
+        } else {
+            0
+        };
+        assert_eq!(calls.lines().count(), 6 + desktop_context_calls);
     }
 
     /// A fake opencode 2 driving the plugin through its hooks as opencode calls them for a shell
@@ -314,7 +316,7 @@ await fire("tool.execute.after", { tool: "read", id: "c6", status: "completed", 
     #[cfg(unix)]
     #[rstest]
     #[tokio::test]
-    async fn install_hooks_upgrades_stale_major_version_while_has_hooks_keeps_it_removable() {
+    async fn the_plugin_follows_the_major_version_and_stays_removable() {
         use std::os::unix::fs::PermissionsExt;
 
         use crate::env::mock::MockEnv;
@@ -333,27 +335,30 @@ await fire("tool.execute.after", { tool: "read", id: "c6", status: "completed", 
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
 
+        let history = |history| HookSet {
+            history,
+            prompt: false,
+        };
         write_stub("1.18.32");
-        assert!(!Opencode.has_hooks().await.unwrap());
-        let installed = Opencode::install_hooks_with(&stub).await.unwrap();
-        assert!(Opencode.has_hooks().await.unwrap());
+        assert_eq!(Opencode.hooks().await.unwrap(), history(false));
+        Opencode::install_plugin_for(&stub).await.unwrap();
+        assert_eq!(Opencode.hooks().await.unwrap(), history(true));
+        let installed = plugin_path();
         assert!(std::fs::read_to_string(&installed).unwrap().contains(PLUGIN_1_EXPORT));
 
         // Upgrading opencode to 2.x leaves the 1.x plugin detectable for removal while
         // reinstalling replaces it with the 2.x plugin shape.
         write_stub("opencode v2.4.3");
-        assert!(Opencode.has_hooks().await.unwrap());
-        Opencode::install_hooks_with(&stub).await.unwrap();
-        assert!(Opencode.has_hooks().await.unwrap());
+        assert_eq!(Opencode.hooks().await.unwrap(), history(true));
+        Opencode::install_plugin_for(&stub).await.unwrap();
+        assert_eq!(Opencode.hooks().await.unwrap(), history(true));
         assert!(std::fs::read_to_string(&installed).unwrap().contains(PLUGIN_2_EXPORT));
-        assert!(matches!(
-            Opencode::install_hooks_with(&stub).await,
-            Err(InstallHookError::AlreadyInstalled)
-        ));
 
         // Removing the plugin leaves no hooks behind.
-        assert!(Opencode.uninstall_hooks().await.unwrap());
-        assert!(!Opencode.has_hooks().await.unwrap());
-        assert!(!Opencode.uninstall_hooks().await.unwrap());
+        assert_eq!(
+            Opencode.change_hooks(HookChanges::exactly(HookSet::NONE)).await.unwrap(),
+            HookSet::NONE
+        );
+        assert_eq!(Opencode.hooks().await.unwrap(), history(false));
     }
 }

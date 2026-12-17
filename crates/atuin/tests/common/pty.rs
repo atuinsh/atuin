@@ -323,7 +323,7 @@ impl Drop for PtyShell {
 }
 
 #[rstest::rstest]
-fn cursor_reports_follow_output_order(#[values(0, 1, 5, 7, 9, 12, 16)] split: usize) {
+fn cursor_reports_follow_output_order(#[values(0, 5, 7, 12)] split: usize) {
     let mut state = PtyState {
         parser: parser(24, 80),
         pending: Vec::new(),

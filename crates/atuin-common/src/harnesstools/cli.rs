@@ -11,7 +11,7 @@ use crate::executable::resolve_in_path;
 /// Errors returned by running a harness's CLI.
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
-    #[error("`{0}` is not on your PATH; install it first")]
+    #[error("`{0}` is not in your PATH; install it first")]
     NotFound(&'static str),
 
     #[error("could not run `{program}`: {cause}")]

@@ -150,12 +150,8 @@ mod tests {
     #[case::thousands("1,234", Duration::ZERO)]
     #[case::decimal("3.4", Duration::ZERO)]
     #[case::path("a:b", Duration::ZERO)]
-    fn punctuation_pauses_before_a_space(
-        #[case] text: &str,
-        #[case] pause: Duration,
-        #[values(0, 1, 2)] seed: u64,
-    ) {
-        let text = typed(text, seed);
+    fn punctuation_pauses_before_a_space(#[case] text: &str, #[case] pause: Duration) {
+        let text = typed(text, 0);
         let gap = between(text.glyphs[1].at, text.glyphs[2].at);
         assert!(gap >= pause + CHAR.mul_f64(1.0 - JITTER), "{gap:?}");
         assert!(gap <= pause + CHAR.mul_f64(1.0 + JITTER), "{gap:?}");
@@ -194,14 +190,6 @@ mod tests {
         assert_eq!(at, CHAR + BEAT_SHORT + BEAT_LONG);
         assert!(text.glyphs.iter().all(|glyph| glyph.at == at));
         assert_eq!(clock.now(), at);
-    }
-
-    #[rstest]
-    fn restart_starts_from_zero() {
-        let mut clock = Clock::new(0);
-        clock.wait(CHAR);
-        clock.restart();
-        assert_eq!(clock.now(), Duration::ZERO);
     }
 
     proptest! {

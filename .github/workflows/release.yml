@@ -176,6 +176,7 @@ jobs:
           tar -xJf "$RUNNER_TEMP/musl.tar.xz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$arch-linux-musl/bin" >> "$GITHUB_PATH"
           echo "CARGO_TARGET_${arch^^}_UNKNOWN_LINUX_MUSL_LINKER=$arch-linux-musl-gcc" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-Clink-arg=-lgcc" >> "$GITHUB_ENV"
         shell: "bash"
       - name: Install dist
         run: ${{ matrix.install_dist.run }}

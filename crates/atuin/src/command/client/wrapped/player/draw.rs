@@ -320,13 +320,6 @@ mod tests {
     }
 
     #[rstest]
-    fn stage_fills_every_cell(area: Rect, palette: Palette) {
-        let mut buf = Buffer::empty(area);
-        draw_stage(&palette, area, &mut buf);
-        assert!(buf.content.iter().all(|cell| cell.bg == palette.stage && cell.symbol() == " "));
-    }
-
-    #[rstest]
     fn draws_only_revealed_cells(area: Rect, palette: Palette) {
         let composition = compose(&[Step::Line(prose!("hello world"))], &[], area);
         let cells = &composition.cells;

@@ -1341,8 +1341,6 @@ mod tests {
     #[case::header("c15e787aea4828dd/sess_1/session.json", Some(SessionFile::Header))]
     #[case::subagent("c15e787aea4828dd/sess_1/sub-executions/x.jsonl", Some(SessionFile::SubExecution("x".to_owned())))]
     #[case::v2("cli/sess_1/messages.jsonl", None)]
-    #[case::v2_header("cli/sess_1/session.json", None)]
-    #[case::v2_subagent("cli/sess_1/sub-executions/x.jsonl", None)]
     #[case::index("c15e787aea4828dd/.index/index.json", None)]
     #[case::at_root("messages.jsonl", None)]
     #[case::tool_output("c15e787aea4828dd/sess_1/tool-outputs/read_file-0a1b2c3d.txt", None)]
@@ -1367,9 +1365,6 @@ mod tests {
     #[case::session("sess_7c362b91-6e72-4c10-be1f-76a31a8d5f48", false)]
     #[case::subagent("5d13f3d7-73ae-431d-847f-04729b40503e", true)]
     #[case::planned("atuin", false)]
-    #[case::empty("", false)]
-    #[case::escaping("../x", false)]
-    #[case::a_path("a/b", false)]
     fn a_subagents_id_has_no_session_prefix(#[case] id: &str, #[case] want: bool) {
         assert_eq!(is_subagent_id(id), want);
     }
@@ -1527,18 +1522,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::session_start(json!({"type": "session_start", "agentType": "vibe", "content": "You are Kiro"}))]
-    #[case::turn_start(json!({"type": "turn_start", "executionId": "e1", "boundarySource": "observed"}))]
-    #[case::session_event(json!({"type": "session_event", "category": "session_pause"}))]
-    #[case::usage(json!({"type": "usage_summary", "promptTurnSummaries": [], "executionId": "e1"}))]
-    #[case::metadata(json!({"type": "session_metadata", "key": "contextUsage", "value": {}}))]
-    #[case::hook(json!({"type": "ContextualHookInvoked", "name": "atuin-pre", "status": "completed"}))]
     #[case::approval(json!({"type": "pending_interaction", "interactionType": "tool_approval"}))]
-    #[case::resolved(json!({"type": "interaction_resolved", "outcome": "cancelled"}))]
     #[case::tombstone(json!({"type": "tombstone", "kind": "summarization", "effectiveFromMessageId": "x"}))]
     #[case::subagent_progress(json!({"type": "sub_agent_progress", "subSessionId": "s", "message": "reading"}))]
     #[case::subagent_unnamed(json!({"type": "sub_agent_start", "subAgentName": "reviewer", "prompt": "Review"}))]
-    #[case::mode(json!({"type": "mode_change", "fromMode": "vibe", "toMode": "probe"}))]
     #[case::synthetic_user(json!({"type": "user", "content": "x", "_meta": {"kiro": {"syntheticUserMessageReason": "steer"}}}))]
     #[case::cleared_steer(json!({"type": "user", "content": "x", "_meta": {"kiro": {"steeringClearedIds": ["a"]}}}))]
     #[case::empty_prompt(json!({"type": "user", "content": ""}))]

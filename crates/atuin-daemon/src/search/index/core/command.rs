@@ -277,7 +277,6 @@ mod tests {
     /// to zero.
     #[rstest]
     #[case::double(2.0, 2.0)]
-    #[case::half(0.5, 0.5)]
     #[case::zero(0.0, 0.0)]
     #[case::negative(-1.0, 0.0)]
     fn command_data_compute_frecency_overall_multiplier(

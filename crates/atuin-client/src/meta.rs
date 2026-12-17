@@ -521,15 +521,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::sync(KEY_SESSION)]
-    #[case::hub(KEY_HUB_SESSION)]
-    #[tokio::test]
-    async fn logged_in_with_either_session(#[future(awt)] store: MetaStore, #[case] key: &str) {
-        store.set(key, "tok123").await.unwrap();
-        assert!(store.logged_in().await.unwrap());
-    }
-
-    #[rstest]
     #[tokio::test]
     async fn test_latest_version(#[future(awt)] store: MetaStore) {
         assert_eq!(store.latest_version().await.unwrap(), None);

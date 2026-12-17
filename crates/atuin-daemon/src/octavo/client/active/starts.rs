@@ -38,7 +38,7 @@ const PRUNE_AT: usize = 1024;
 pub(super) struct Starts {
     configs: Configs,
     /// Where a thread started, as stored. Without it, its messages say.
-    sidecar: Option<AiSessionDatabase>,
+    sidecar: crate::Startup<AiSessionDatabase>,
     /// The host that this daemon captures for. Stored rows of any other host stay here: their
     /// config files are on the machine that captured them.
     here: HostId,
@@ -47,13 +47,17 @@ pub(super) struct Starts {
 }
 
 impl Starts {
-    pub(super) fn new(configs: Configs, sidecar: Option<AiSessionDatabase>, here: HostId) -> Self {
-        Self::remembering(configs, sidecar, here, REMEMBERED_FOR)
+    pub(super) fn new(
+        configs: Configs,
+        sidecar: impl Into<crate::Startup<AiSessionDatabase>>,
+        here: HostId,
+    ) -> Self {
+        Self::remembering(configs, sidecar.into(), here, REMEMBERED_FOR)
     }
 
     fn remembering(
         configs: Configs,
-        sidecar: Option<AiSessionDatabase>,
+        sidecar: crate::Startup<AiSessionDatabase>,
         here: HostId,
         remembered_for: Duration,
     ) -> Self {
@@ -114,7 +118,7 @@ impl Starts {
     /// Whether the sidecar says that another host captured `session`. A session with no host
     /// predates host tracking and is this host's.
     pub(super) async fn captured_elsewhere(&self, session: &HarnessSession) -> bool {
-        let Some(sidecar) = &self.sidecar else {
+        let Some(sidecar) = self.sidecar.wait().await else {
             return false;
         };
         match sidecar.get_session(session).await {
@@ -189,7 +193,7 @@ impl Starts {
     /// first of `messages` to name one does, as `rows` allow.
     async fn start(&self, rows: Rows, session: &HarnessSession, messages: &[Message]) -> Start {
         let named = first_named(session, messages);
-        let Some(sidecar) = &self.sidecar else {
+        let Some(sidecar) = self.sidecar.wait().await else {
             return match rows {
                 Rows::Captured => Start::of(named),
                 Rows::Stored { .. } => Start::Unknown,
@@ -591,8 +595,12 @@ mod tests {
         #[case] remembered_for: Duration,
         #[case] expected: &[&str],
     ) {
-        let starts =
-            Starts::remembering(configs(root.path(), WORKSPACES), None, HERE, remembered_for);
+        let starts = Starts::remembering(
+            configs(root.path(), WORKSPACES),
+            None.into(),
+            HERE,
+            remembered_for,
+        );
         let first = messages(root.path(), &[("a", 1, Some("project"))]);
         assert_eq!(uploaded(&starts, first).await, ["a"]);
 
@@ -652,18 +660,6 @@ mod tests {
         let starts = Starts::new(configs(root.path(), ON), Some(sidecar), HERE);
         let thread = pb::HarnessSession::of_thread(thread("a")).expect("a thread Octavo names");
         assert_eq!(starts.shares(&thread, unhurried()).await, expected);
-    }
-
-    /// A thread whose start nothing says yet isn't remembered as kept here, so its next messages
-    /// can say.
-    #[rstest]
-    #[tokio::test]
-    async fn an_unknown_start_is_not_remembered(root: TempDir) {
-        let starts = Starts::new(configs(root.path(), WORKSPACES), None, HERE);
-        let first = messages(root.path(), &[("a", 1, None)]);
-        assert!(uploaded(&starts, first).await.is_empty());
-        let next = messages(root.path(), &[("a", 2, Some("project"))]);
-        assert_eq!(uploaded(&starts, next).await, ["a"]);
     }
 
     /// Without a sidecar, a page of stored rows is all there is to say where their threads

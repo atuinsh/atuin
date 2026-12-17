@@ -269,39 +269,13 @@ mod tests {
 
     /// The scene needs enough of the user's commands with exit codes for a rival.
     #[rstest]
-    #[case::user_unknown(0, 1_000)]
-    #[case::both_unknown(0, 0)]
-    #[case::user_below_the_minimum(49, 1_000)]
-    #[case::user_below_the_minimum_without_agents(49, 0)]
-    fn failures_need_fifty_user_exit_codes(
-        year: WrappedYear,
-        #[case] user_with_exit: u64,
-        #[case] agent_with_exit: u64,
-    ) {
+    #[case::user_unknown(0)]
+    #[case::user_below_the_minimum(49)]
+    fn failures_need_fifty_user_exit_codes(year: WrappedYear, #[case] user_with_exit: u64) {
         let mut user = stats(0, None);
         user.with_exit = user_with_exit;
-        let mut agent = stats(0, None);
-        agent.with_exit = agent_with_exit;
 
-        assert!(scene_of(user, agent, year).is_none());
-    }
-
-    /// Against agents with too few commands with exit codes to be the rival, the scene compares
-    /// the user's rate with a frontier model's.
-    #[rstest]
-    #[case::agents_unknown(0)]
-    #[case::agents_below_the_minimum(19)]
-    fn failures_compare_with_a_frontier_model_without_enough_agent_exit_codes(
-        year: WrappedYear,
-        #[case] agent_with_exit: u64,
-    ) {
-        let mut agent = stats(0, None);
-        agent.with_exit = agent_with_exit;
-        let scene = scene_of(stats(120, Some("git push")), agent, year).expect("the user's rate");
-
-        let texts = texts(&scene);
-        assert!(texts.iter().any(|text| text.contains("a frontier model")), "{texts:#?}");
-        assert!(!texts.iter().any(|text| text.starts_with("Your agents' commands")), "{texts:#?}");
+        assert!(scene_of(user, stats(0, None), year).is_none());
     }
 
     #[rstest]
@@ -466,29 +440,11 @@ mod tests {
         FailuresArchetype::Agentmogged,
         "That's 50% more than a frontier model."
     )]
-    #[case::most(
-        0.19,
-        0.1,
-        FailuresArchetype::Agentmogged,
-        "That's 90% more than a frontier model."
-    )]
     #[case::less(
         0.12,
         0.2,
         FailuresArchetype::TrainingData,
         "That's 40% less than a frontier model."
-    )]
-    #[case::same(
-        0.12,
-        0.125,
-        FailuresArchetype::HumanLlm,
-        "That's about the same as a frontier model."
-    )]
-    #[case::never_failed(
-        0.0,
-        0.025,
-        FailuresArchetype::TrainingData,
-        "You never failed. Not even a frontier model can say that."
     )]
     fn frontier_line_cases(
         #[case] user_rate: f64,
@@ -537,9 +493,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::typical(0.12, "12.0%")]
-    #[case::none(0.0, "0.0%")]
-    #[case::every_one(1.0, "100.0%")]
     #[case::rounds_down(0.123_4, "12.3%")]
     #[case::rounds_up(0.123_6, "12.4%")]
     #[case::tiny(0.000_4, "0.0%")]

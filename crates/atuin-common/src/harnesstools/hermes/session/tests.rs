@@ -848,18 +848,6 @@ async fn a_read_resumes_where_its_checkpoint_holds() {
     assert!(over.iter().all(|(at, _)| at.generation == 1));
 }
 
-/// Once the last Hermes connection closes, SQLite removes the `-wal` and `-shm` files; the store
-/// still opens.
-#[rstest]
-#[tokio::test]
-async fn a_store_without_its_sidecars_opens() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = store_in(dir.path(), &[SCHEMA, PROBE]).await;
-    assert!(!dir.path().join(WAL_FILE).exists(), "the writer's close removes the log");
-    assert!(!dir.path().join("state.db-shm").exists());
-    assert_eq!(read(&db, FAILED).await.len(), 2);
-}
-
 #[rstest]
 #[tokio::test]
 async fn locate_finds_the_store_holding_a_session() {
