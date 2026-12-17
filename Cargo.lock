@@ -427,6 +427,7 @@ dependencies = [
  "atuin-domain",
  "atuin-vt100",
  "base64 0.22.1",
+ "bytesize",
  "clap",
  "config",
  "crossterm",
@@ -472,6 +473,7 @@ dependencies = [
  "serde_json",
  "serde_regex",
  "serde_with",
+ "smolqlite",
  "sql-builder",
  "sqlx",
  "strum 0.27.2",
@@ -6775,6 +6777,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "smolqlite"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8e327d0cd7b09889edd62fe8e6110ad80c6963a8b24ccd2dca70474620d90ff"
+dependencies = [
+ "cc",
+ "glob",
+ "libsqlite3-sys",
+ "thiserror 2.0.21",
+ "zstd-sys",
 ]
 
 [[package]]

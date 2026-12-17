@@ -36,9 +36,11 @@
     Expand-Archive $zip "$env:RUNNER_TEMP\wix\bin"
     "WIX=$env:RUNNER_TEMP\wix\" >> $env:GITHUB_ENV
     "$env:RUNNER_TEMP\wix\bin" >> $env:GITHUB_PATH
-# Luau is C++, and musl-tools has no musl g++.
+# Luau and smolqlite are C++, and musl-tools has no musl g++.
 # Install a native musl toolchain and link with it.
 # Linking with it takes libstdc++ from musl, not from the host's glibc.
+# GCC 16's std::format needs libgcc, which Rust's musl targets don't link. dist
+# adds its own flags to this RUSTFLAGS.
 - name: Install musl C++ toolchain
   if: contains(join(matrix.targets, ','), 'musl')
   shell: bash
@@ -53,3 +55,4 @@
     tar -xJf "$RUNNER_TEMP/musl.tar.xz" -C "$RUNNER_TEMP"
     echo "$RUNNER_TEMP/$arch-linux-musl/bin" >> "$GITHUB_PATH"
     echo "CARGO_TARGET_${arch^^}_UNKNOWN_LINUX_MUSL_LINKER=$arch-linux-musl-gcc" >> "$GITHUB_ENV"
+    echo "RUSTFLAGS=-Clink-arg=-lgcc" >> "$GITHUB_ENV"

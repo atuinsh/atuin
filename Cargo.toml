@@ -162,6 +162,7 @@ service-manager = { package = "atuin-service-manager", version = "0.12", default
 sha2 = "0.10"
 shellexpand = "3"
 shlex = "2"
+smolqlite = "0.1.2"
 sql-builder = "3"
 sqlx = { version = "0.9", features = ["runtime-tokio", "uuid"] }
 strsim = "0.11"
