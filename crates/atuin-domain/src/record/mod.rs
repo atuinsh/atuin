@@ -246,6 +246,18 @@ impl RecordStatus {
         self.hosts.entry(series.host_id).or_default().insert(series.tag, tail_id);
     }
 
+    /// The number of hosts that have at least one series.
+    #[must_use]
+    pub fn host_count(&self) -> usize {
+        self.hosts.values().filter(|tags| !tags.is_empty()).count()
+    }
+
+    /// The total number of records across all series.
+    #[must_use]
+    pub fn record_count(&self) -> u64 {
+        self.hosts.values().flat_map(HashMap::values).map(|tail_idx| tail_idx + 1).sum()
+    }
+
     #[must_use]
     pub fn get(&self, series: &RecordSeriesKey) -> Option<RecordIdx> {
         self.hosts.get(&series.host_id).and_then(|v| v.get(&series.tag)).copied()
@@ -757,5 +769,23 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(serde_json::to_string(&value).unwrap(), expected);
+    }
+
+    #[rstest]
+    #[case::empty(&[], 0, 0)]
+    #[case::one_series(&[(0, "history", 9)], 1, 10)]
+    #[case::two_hosts(&[(0, "history", 9), (0, "kv", 0), (1, "history", 4)], 2, 16)]
+    fn summary_counts(
+        #[case] points: &[(u8, &str, u64)],
+        #[case] hosts: usize,
+        #[case] records: u64,
+    ) {
+        let status = RecordStatus::from_points(points.iter().map(|&(host, tag, tail_idx)| {
+            let host = HostId(Uuid::from_u128(host.into()));
+            (RecordSeriesKey::new(host, RecordTag::Other(tag.to_owned())), tail_idx)
+        }));
+
+        assert_eq!(status.host_count(), hosts);
+        assert_eq!(status.record_count(), records);
     }
 }

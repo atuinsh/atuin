@@ -725,11 +725,13 @@ impl Full {
                     }));
                     match state["status"].as_str() {
                         Some("completed") => {
-                            let patch = tool_patch(&call, &state["metadata"]);
+                            let metadata = &state["metadata"];
+                            let patch = tool_patch(&call, metadata);
                             content.push(Content::ToolResult(ToolResult {
                                 call,
                                 output: state["content"].clone(),
-                                error: exited_non_zero(&state["metadata"]),
+                                error: exited_non_zero(metadata)
+                                    || (item["name"] == "execute" && code_mode_failed(metadata)),
                             }));
                             content.extend(patch.map(Content::Patch));
                         }
@@ -785,6 +787,14 @@ impl Full {
         };
         (next, self.learned(data, &data["model"], "compaction", state))
     }
+}
+
+/// Code Mode completes even when the script catches a failed tool call.
+fn code_mode_failed(metadata: &Value) -> bool {
+    metadata["error"] == true
+        || metadata["toolCalls"]
+            .as_array()
+            .is_some_and(|calls| calls.iter().any(|call| call["status"] == "error"))
 }
 
 /// A completed compaction's summary: its `summary`, or, for a provider's own compaction, which

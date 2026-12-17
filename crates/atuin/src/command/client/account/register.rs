@@ -107,6 +107,7 @@ impl Cmd {
                     password: None,
                     key: None,
                     totp_code: None,
+                    reset_store: false,
                     from_registration: true,
                 }
                 .run(settings, store)

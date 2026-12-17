@@ -38,9 +38,10 @@ export class Moves {
   async #to(dir: string): Promise<Verdict> {
     const shares = this.#shares
     if (shares === null || Shares.sharing(shares).length === 0) return undefined
-    const looked = await this.#atuin.workspaceOrgs(dir)
+    const looked = await this.#atuin.workspaceOrg(dir)
     if (!looked.isOk) return undefined
-    const dropped = Shares.droppedBy(shares, looked.value.orgs)
+    const { org } = looked.value
+    const dropped = Shares.droppedBy(shares, org === null ? [] : [org])
     if (dropped.length === 0) return undefined
     const whom = dropped.length === 1 ? 'it' : 'them'
     return {

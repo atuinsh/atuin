@@ -73,7 +73,7 @@ impl CapturePolicy {
     }
 
     /// Whether history ignores what runs in `cwd`: then none of a session's calls there are kept.
-    pub(super) fn ignores_dir(&self, cwd: &Path) -> bool {
+    pub(crate) fn ignores_dir(&self, cwd: &Path) -> bool {
         self.cwd_filter.is_match(&cwd.to_string_lossy())
     }
 
@@ -125,7 +125,7 @@ impl CapturePolicy {
     }
 
     /// Whether `path`, as a call made in `cwd` names it, is a file whose contents are credentials.
-    pub(super) fn protects(&self, path: &str, cwd: Option<&Path>) -> bool {
+    pub(crate) fn protects(&self, path: &str, cwd: Option<&Path>) -> bool {
         self.files.matches(path, cwd)
     }
 
@@ -140,7 +140,7 @@ impl CapturePolicy {
 
     /// `text` redacted, or `None` when that takes too long (see [`REDACT_BUDGET`]): then it is
     /// better not kept.
-    pub(super) fn redact<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
+    pub(crate) fn redact<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
         self.redactor.redact_within(text, REDACT_BUDGET)
     }
 

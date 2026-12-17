@@ -9,7 +9,6 @@
 //! memory limit and a time limit of its own.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use atuin_common::harnesstools::Harness as _;
 use mlua::serde::SerializeOptions;
@@ -17,12 +16,8 @@ use mlua::{Function, Lua, LuaSerdeExt as _, Table, Value};
 use serde::Serialize;
 use thiserror::Error;
 
-use super::{LoadError, run, vm};
+use super::{Evaluated, LoadError, vm};
 use crate::ai_session::HarnessSession;
-
-/// The longest one call of a rule may run: a rule compares a few strings, so this only stops one
-/// that never ends, without holding up the capture that asks it for long.
-const CALL_TIME_LIMIT: Duration = Duration::from_millis(50);
 
 /// A config file's `upload`, with the VM its functions run in.
 ///
@@ -38,7 +33,7 @@ impl Upload {
     /// The `upload` of the config file in `dir`, if it has one. Blocks as
     /// [`ConfigFile::in_dir`](super::ConfigFile::in_dir) does.
     pub fn in_dir(dir: &Path) -> Result<Option<Self>, LoadError> {
-        Ok(run(dir)?.map(|(_, upload)| upload))
+        Ok(Evaluated::in_dir(dir)?.map(|evaluated| evaluated.upload))
     }
 
     /// The `upload`s of the config files of the projects at and above `dir`, the nearest first,
@@ -92,7 +87,7 @@ impl Upload {
         // Lua reads a field that's absent as `nil`, which `null` isn't.
         let options = SerializeOptions::new().serialize_none_to_null(false);
         let subject = self.lua.to_value_with(subject, options)?;
-        vm::limit_to(&self.lua, CALL_TIME_LIMIT);
+        vm::limit_to(&self.lua, vm::CALL_TIME_LIMIT);
         match predicate.call(subject)? {
             Value::Boolean(allows) => Ok(allows),
             other => Err(mlua::Error::external(RuleError::NotABoolean(other.type_name()))),
@@ -107,36 +102,16 @@ pub(super) struct Rules {
 }
 
 impl Rules {
-    /// Reads the `upload` of `atuin.config`, where `atuin` is the `atuin` global as a file left
-    /// it, and the rest of `atuin` with `rest`, which serde does and can't for a function.
-    ///
-    /// `upload` is out of `atuin.config` while `rest` runs, and back after, as the file's
-    /// functions may read it. An `atuin` that isn't a table, or whose `config` isn't, has none,
-    /// and fails `rest` instead.
-    pub(super) fn read_beside<T>(
-        atuin: Value,
-        rest: impl FnOnce(Value) -> mlua::Result<T>,
-    ) -> mlua::Result<(T, Self)> {
-        let config = match &atuin {
-            Value::Table(atuin) => atuin.raw_get::<Value>("config")?,
-            _ => Value::Nil,
-        };
-        let Value::Table(config) = config else {
-            return Ok((rest(atuin)?, Self::default()));
-        };
-        let upload = config.raw_get::<Value>("upload")?;
-        config.raw_set("upload", Value::Nil)?;
-        let read = rest(atuin);
-        config.raw_set("upload", upload.clone())?;
-        let rules = match upload {
-            Value::Nil => Self::default(),
-            Value::Table(upload) => Self::read(&upload)?,
-            other => return Err(mlua::Error::external(RuleError::NotATable(other.type_name()))),
-        };
-        Ok((read?, rules))
+    /// Reads `upload`, the value of `atuin.config.upload`.
+    pub(super) fn read(upload: Value) -> mlua::Result<Self> {
+        match upload {
+            Value::Nil => Ok(Self::default()),
+            Value::Table(upload) => Self::read_table(&upload),
+            other => Err(mlua::Error::external(RuleError::NotATable(other.type_name()))),
+        }
     }
 
-    fn read(upload: &Table) -> mlua::Result<Self> {
+    fn read_table(upload: &Table) -> mlua::Result<Self> {
         let mut rules = Self::default();
         upload.for_each(|key: String, value: Value| {
             match key.as_str() {

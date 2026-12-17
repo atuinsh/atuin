@@ -1,8 +1,8 @@
-//! The organizations a config file names.
+//! The organization a config file names.
 //!
-//! Lua shares one string between all the entries that hold it, but Rust copies it into each. So a
-//! list and each slug in it are bounded before they're copied. Otherwise a file could repeat one
-//! long string to make atuin allocate far past the VM's memory limit.
+//! Lua shares one string between all the entries that hold it, but Rust copies it into each. So the
+//! deprecated list and each slug in it are bounded before they're copied. Otherwise a file could
+//! repeat one long string to make atuin allocate far past the VM's memory limit.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -15,29 +15,79 @@ use serde::{Deserialize, Deserializer};
 use serde_with::DeserializeFromStr;
 use thiserror::Error;
 
-/// The organizations a file names: at most [`Orgs::MAX`] of them.
-#[derive(Debug, Clone, PartialEq, Eq, Deref)]
-pub struct Orgs(Vec<OrgSlug>);
-
-impl Orgs {
-    /// The most a file may list. A project belongs to one organization, or to a few.
-    pub const MAX: usize = 64;
+/// The organization a file's `org` names: by its slug, or none as `false`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Org {
+    Slug(OrgSlug),
+    /// Share the threads with no organization.
+    Nobody,
 }
 
-impl TryFrom<Vec<OrgSlug>> for Orgs {
-    type Error = TooManyOrgs;
-
-    fn try_from(orgs: Vec<OrgSlug>) -> Result<Self, Self::Error> {
-        if orgs.len() > Self::MAX {
-            return Err(TooManyOrgs);
+impl Org {
+    /// The organization's slug: `None` for [`Org::Nobody`].
+    #[must_use]
+    pub fn into_slug(self) -> Option<OrgSlug> {
+        match self {
+            Self::Slug(slug) => Some(slug),
+            Self::Nobody => None,
         }
-        Ok(Self(orgs))
+    }
+
+    /// The Lua that sets a file's `org` to this one, as `org = "acme"`.
+    pub(super) fn assignment(&self) -> String {
+        match self {
+            // A slug holds only letters, digits, `-` and `_`, so it needs no escaping in a string.
+            Self::Slug(slug) => format!("org = \"{slug}\""),
+            Self::Nobody => "org = false".to_owned(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Org {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(OrgVisitor)
+    }
+}
+
+struct OrgVisitor;
+
+impl Visitor<'_> for OrgVisitor {
+    type Value = Org;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an organization's slug, or false for none")
+    }
+
+    fn visit_str<E: de::Error>(self, slug: &str) -> Result<Org, E> {
+        slug.parse().map(Org::Slug).map_err(E::custom)
+    }
+
+    fn visit_bool<E: de::Error>(self, org: bool) -> Result<Org, E> {
+        if org {
+            return Err(E::invalid_value(de::Unexpected::Bool(true), &self));
+        }
+        Ok(Org::Nobody)
+    }
+}
+
+/// The organizations of the deprecated `orgs`: at most [`Orgs::MAX`] of them.
+#[derive(Debug, Clone, PartialEq, Eq, Deref)]
+pub(super) struct Orgs(Vec<OrgSlug>);
+
+impl Orgs {
+    /// The most a file may list.
+    pub(super) const MAX: usize = 64;
+
+    /// The organization a file that lists these names, as a project belongs to one: the first of
+    /// them, or none for an empty list.
+    pub(super) fn into_org(self) -> Org {
+        self.0.into_iter().next().map_or(Org::Nobody, Org::Slug)
     }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error("more than {} organizations", Orgs::MAX)]
-pub struct TooManyOrgs;
+struct TooManyOrgs;
 
 impl<'de> Deserialize<'de> for Orgs {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -190,20 +240,5 @@ mod tests {
         let err = orgs(iter::repeat_n("acme", Orgs::MAX + 1)).expect_err("too many orgs");
 
         assert_eq!(err.to_string(), "more than 64 organizations");
-    }
-
-    /// Orgs built in Rust, as `atuin workspace init` builds them, hold to the limit a file does.
-    #[rstest]
-    #[case::at_the_limit(Orgs::MAX, Ok(Orgs::MAX))]
-    #[case::past_the_limit(Orgs::MAX + 1, Err(TooManyOrgs))]
-    fn orgs_built_from_slugs_keep_to_the_limit(
-        #[case] count: usize,
-        #[case] expected: Result<usize, TooManyOrgs>,
-    ) {
-        let slug: OrgSlug = "acme".parse().expect("a slug");
-
-        let orgs = Orgs::try_from(vec![slug; count]);
-
-        assert_eq!(orgs.map(|orgs| orgs.len()), expected);
     }
 }

@@ -19,30 +19,35 @@ use std::borrow::Cow;
 /// left untouched.
 pub trait EscapeNonPrintablePosixExt: AsRef<str> {
     fn escape_non_printable(&self) -> Cow<'_, str> {
-        // Each character escapes to a (possibly empty) prefix followed by a
-        // single payload character, so every branch yields the same iterator
-        // type without any fixed-size padding.
-        let escape_char = |c: char| {
-            let (prefix, payload): (&str, char) = if c.is_ascii_control() {
-                // C0 controls and DEL: `^@`..`^_` and `^?`.
-                ("^", (c as u8 ^ 0x40) as char)
-            } else if c.is_control() {
-                // C1 controls (U+0080..=U+009F): `cat -v` meta+caret notation.
-                ("M-^", ((c as u8 & 0x7f) ^ 0x40) as char)
-            } else {
-                // Printable (including spaces and multi-byte Unicode): unchanged.
-                ("", c)
-            };
-
-            prefix.chars().chain(std::iter::once(payload))
-        };
-
         let s = self.as_ref();
         if !s.contains(|c: char| c.is_control()) {
             return Cow::Borrowed(s);
         }
 
         Cow::Owned(s.chars().flat_map(escape_char).collect())
+    }
+
+    /// Equivalent to [`Self::escape_non_printable`], except that line feeds and tabs stay, so
+    /// that multi-line text keeps its layout.
+    fn escape_non_printable_keeping_layout(&self) -> Cow<'_, str> {
+        let kept = |c: char| matches!(c, '\n' | '\t');
+        let s = self.as_ref();
+        if !s.contains(|c: char| c.is_control() && !kept(c)) {
+            return Cow::Borrowed(s);
+        }
+
+        Cow::Owned(
+            s.chars()
+                .flat_map(|c| {
+                    let (prefix, payload) = if kept(c) {
+                        ("", c)
+                    } else {
+                        escaped(c)
+                    };
+                    prefix.chars().chain(std::iter::once(payload))
+                })
+                .collect(),
+        )
     }
 
     /// Equivalent to [`Self::escape_non_printable`], except that a line feed stays, so that
@@ -59,6 +64,27 @@ pub trait EscapeNonPrintablePosixExt: AsRef<str> {
 }
 
 impl<T: AsRef<str> + ?Sized> EscapeNonPrintablePosixExt for T {}
+
+/// The characters that stand for `c`: a prefix, which is empty for a printable character, and
+/// one payload character. Every character yields the same iterator type.
+fn escape_char(c: char) -> std::iter::Chain<std::str::Chars<'static>, std::iter::Once<char>> {
+    let (prefix, payload) = escaped(c);
+    prefix.chars().chain(std::iter::once(payload))
+}
+
+/// The prefix and the payload character that stand for `c`.
+fn escaped(c: char) -> (&'static str, char) {
+    if c.is_ascii_control() {
+        // C0 controls and DEL: `^@`..`^_` and `^?`.
+        ("^", (c as u8 ^ 0x40) as char)
+    } else if c.is_control() {
+        // C1 controls (U+0080..=U+009F): `cat -v` meta+caret notation.
+        ("M-^", ((c as u8 & 0x7f) ^ 0x40) as char)
+    } else {
+        // Printable (including spaces and multi-byte Unicode): unchanged.
+        ("", c)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -111,7 +137,26 @@ mod tests {
         assert_eq!(input.escape_non_printable_lines(), expected);
     }
 
+    #[rstest]
+    #[case::plain_text_unchanged("plain text", "plain text")]
+    #[case::layout_kept("one\n\ttwo\n", "one\n\ttwo\n")]
+    #[case::osc_52("a\x1b]52;c;aGk=\x07b", "a^[]52;c;aGk=^Gb")]
+    #[case::carriage_return("one\r\ntwo", "one^M\ntwo")]
+    #[case::c1_control("a\u{9b}b", "aM-^[b")]
+    fn escapes_all_but_layout(#[case] input: &str, #[case] expected: &str) {
+        assert_eq!(input.escape_non_printable_keeping_layout(), expected);
+    }
+
     proptest! {
+        /// The layout-keeping variant never outputs a control character other than a line feed
+        /// or a tab, and keeps every line feed and tab.
+        #[rstest]
+        fn layout_escaping_keeps_only_line_feeds_and_tabs(s in r"(?s).*") {
+            let escaped = s.escape_non_printable_keeping_layout();
+            prop_assert!(!escaped.chars().any(|c| c.is_control() && c != '\n' && c != '\t'));
+            prop_assert_eq!(escaped.matches(['\n', '\t']).count(), s.matches(['\n', '\t']).count());
+        }
+
         /// The line-keeping variant never outputs a control character other than a line feed, and
         /// keeps every line feed.
         #[rstest]

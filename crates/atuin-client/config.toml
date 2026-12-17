@@ -393,6 +393,46 @@ enter_accept = true
 # opencode = "opencode --session {id}"
 # pi = "pi --session {id}"
 
+[interrupt]
+## Non-blocking background interrupts powered by local Atuin Threads, Atuin Hub org
+## threads, and shell history across Claude Code, Codex, Antigravity, and OpenCode.
+## Disabled by default until you opt in.
+# enabled = false
+
+## Fast-model CLI judge backend: "auto", "claude", "agy", "codex", or "opencode".
+## "auto" prefers the active harness and falls back across other installed CLIs.
+# judge_backend = "auto"
+
+## Optional override for the judge model name. Unset uses the backend's fast default.
+# model = "haiku"
+
+## Minimum seconds between high-signal interrupt deliveries per session (default: 240s).
+# cooldown_secs = 240
+
+## Seconds between periodic background sweeps over active sessions (default: 30s).
+# poll_interval_secs = 30
+
+## Seconds of session inactivity before periodic sweeps pause (default: 600s).
+# idle_window_secs = 600
+
+## Minimum seconds between repeated turn-complete evaluations with unchanged context.
+# min_trigger_gap_secs = 10
+
+## Maximum seconds a background judge subprocess may run before being killed.
+# judge_timeout_secs = 30
+
+## Maximum concurrent background judge subprocesses across all sessions.
+# max_concurrent_judges = 2
+
+## Maximum queued deliveries buffered per session.
+# max_pending_deliveries = 8
+
+[mcp]
+## Let agents send feedback to the Atuin team with `atuin_submit_feedback`.
+## This only applies when you're signed in and sync automatically with Atuin Hub.
+## Set this to false to disable both the tool and the prompts in tool results.
+# feedback = true
+
 [tmux]
 ## Enable using atuin with tmux popup (requires tmux >= 3.2)
 ## When enabled and running inside tmux, Atuin will use a popup window for interactive search.

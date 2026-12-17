@@ -41,6 +41,34 @@ fn fresh_history_list_is_empty_and_bootstraps_data_dir(env: FreshEnv) {
     assert!(!env.home().join(".config/atuin").exists());
 }
 
+#[rstest]
+#[case::import(false)]
+#[case::rebuild(true)]
+fn history_has_planner_statistics(env: FreshEnv, #[case] rebuild: bool) {
+    // Include a partial batch so the statistics must cover the final flush.
+    std::fs::write(env.home().join(".bash_history"), "echo hello\n".repeat(101)).unwrap();
+    env.run(&["import", "bash"]);
+
+    let path = if rebuild {
+        env.write_config("db_path = 'rebuilt.db'\n");
+        env.run(&["store", "rebuild", "history"]);
+        env.atuin_home().joined("rebuilt.db")
+    } else {
+        env.data_dir().joined("history.db")
+    };
+
+    let db = rusqlite::Connection::open(path).unwrap();
+    let rows: i64 = db
+        .query_row(
+            "SELECT CAST(stat AS INTEGER) FROM sqlite_stat1
+             WHERE tbl = 'history' AND idx = 'idx_history_command_timestamp'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 101);
+}
+
 /// The data dir and the paths in it agree on whether `data_dir` in config.toml or
 /// `ATUIN_DATA_DIR` wins (the environment does).
 #[rstest]

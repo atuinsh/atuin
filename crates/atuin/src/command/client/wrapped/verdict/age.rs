@@ -51,9 +51,7 @@ const STEEPNESS: f64 = 0.9;
 const JITTER_YEARS: u8 = 3;
 const YOUNGEST: u8 = 12;
 const OLDEST: u8 = 97;
-/// The youngest age whose habits are the oldest tools.
-const OLD_HABITS_AGE: u8 = 50;
-/// The most tools that the habits list.
+/// The most tools that one list of habits names.
 const HABITS: usize = 3;
 
 /// The user and their agents used known tools too few times for a terminal age.
@@ -70,11 +68,13 @@ pub struct TerminalAge {
     /// Something from computing history that is as old as `age`, phrased to read after "That's
     /// the same age as".
     pub same_age_as: &'static str,
-    pub habits: Habits,
+    /// Up to 2 lists of the tools that explain `age`, in the order that they're shown. Each list
+    /// names at least 1 tool, and no tool is in both lists.
+    pub habits: Vec<Habits>,
     pub range: AgeRange,
 }
 
-/// The tools that explain the terminal age.
+/// A list of the user's oldest or youngest tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Habits {
     pub direction: HabitDirection,
@@ -416,28 +416,60 @@ fn curved_age(raw_age: f64, jitter: f64) -> u8 {
     (curve(raw_age) + jitter).round().clamp(f64::from(YOUNGEST), f64::from(OLDEST)) as u8
 }
 
-/// The oldest tools that an old user used, or the tools that made a young user young.
+/// The lists of habits that explain `age`, in the order that they're shown.
 ///
-/// A young user's habits start with the young tools that pulled the age the furthest, and go on
-/// with the newest tools. The habits are the tools that the user typed, ran commands in or started
-/// threads with, so they're empty if agents ran every known tool.
-fn habits(tools: &ToolUsage, age: u8) -> Habits {
-    // `TOOL_YEARS` is ordered by year, so the user's tools come oldest first.
-    let used = used_tools(tools).filter(|used| used.uses.by_user()).map(|used| used.tool);
-    if age >= OLD_HABITS_AGE {
-        return Habits {
-            direction: HabitDirection::Oldest,
-            tools: used.take(HABITS).collect(),
+/// A list that comes second leaves out the tools that the first list names. A list without any
+/// tools is left out. The habits are the tools that the user typed, ran commands in or started
+/// threads with, so there aren't any lists if agents ran every known tool.
+fn habits(tools: &ToolUsage, age: u8) -> Vec<Habits> {
+    let mut lists: Vec<Habits> = Vec::with_capacity(2);
+    for &direction in habit_directions(age) {
+        let list = match direction {
+            HabitDirection::Oldest => unshown(user_tools(tools), &lists),
+            HabitDirection::Youngest => unshown(youngest_tools(tools), &lists),
         };
+        if !list.is_empty() {
+            lists.push(Habits {
+                direction,
+                tools: list,
+            });
+        }
     }
+    lists
+}
+
+/// The first `HABITS` of `candidates` that none of `lists` names.
+fn unshown(candidates: impl IntoIterator<Item = ToolYear>, lists: &[Habits]) -> Vec<ToolYear> {
+    let shown = |tool: &ToolYear| lists.iter().any(|list| list.tools.contains(tool));
+    candidates.into_iter().filter(|tool| !shown(tool)).take(HABITS).collect()
+}
+
+/// The directions of the lists of habits for `age`, in the order that they're shown.
+///
+/// A middle-aged user sees both lists, led by the list that is nearer to the user's age.
+const fn habit_directions(age: u8) -> &'static [HabitDirection] {
+    match age {
+        ..30 => &[HabitDirection::Youngest],
+        30..40 => &[HabitDirection::Youngest, HabitDirection::Oldest],
+        40..50 => &[HabitDirection::Oldest, HabitDirection::Youngest],
+        50.. => &[HabitDirection::Oldest],
+    }
+}
+
+/// The tools that the user used, oldest first.
+fn user_tools(tools: &ToolUsage) -> impl DoubleEndedIterator<Item = ToolYear> {
+    // `TOOL_YEARS` is ordered by year.
+    used_tools(tools).filter(|used| used.uses.by_user()).map(|used| used.tool)
+}
+
+/// The tools that the user used, starting with the young tools that pulled the age the furthest
+/// and going on with the newest tools.
+fn youngest_tools(tools: &ToolUsage) -> Vec<ToolYear> {
     let mut pulls: Vec<Pull> = pulls(used_tools(tools)).collect();
     pulls.sort_by(|a, b| b.years.total_cmp(&a.years));
     let pulled = pulls.iter().map(|pull| pull.tool);
-    let newest = used.rev().filter(|tool| pulls.iter().all(|pull| pull.tool != *tool));
-    Habits {
-        direction: HabitDirection::Youngest,
-        tools: pulled.chain(newest).take(HABITS).collect(),
-    }
+    let newest = user_tools(tools).rev().filter(|tool| pulls.iter().all(|pull| pull.tool != *tool));
+    pulled.chain(newest).collect()
 }
 
 /// The thing from `SAME_AGE` whose year is nearest to `year`, with `pick` choosing among ties.
@@ -496,8 +528,31 @@ mod tests {
         }
     }
 
-    fn names(habits: &Habits) -> Vec<&'static str> {
-        habits.tools.iter().map(|tool| tool.tool).collect()
+    /// The names of the tools in every list of `habits`.
+    fn names(habits: &[Habits]) -> impl Iterator<Item = &'static str> {
+        habits.iter().flat_map(|list| list.tools.iter().map(|tool| tool.tool))
+    }
+
+    /// A list of habits by the names of its tools.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Listed {
+        direction: HabitDirection,
+        tools: Vec<&'static str>,
+    }
+
+    fn listed(direction: HabitDirection, tools: &[&'static str]) -> Listed {
+        Listed {
+            direction,
+            tools: tools.to_vec(),
+        }
+    }
+
+    fn lists(habits: &[Habits]) -> Vec<Listed> {
+        let list = |list: &Habits| Listed {
+            direction: list.direction,
+            tools: list.tools.iter().map(|tool| tool.tool).collect(),
+        };
+        habits.iter().map(list).collect()
     }
 
     #[rstest]
@@ -552,41 +607,67 @@ mod tests {
     #[rstest]
     #[case::old(
         usage(&["git", "make", "sed", "awk", "ed"], "tcsh"),
-        HabitDirection::Oldest,
-        &["ed", "sed", "make"]
+        vec![listed(HabitDirection::Oldest, &["ed", "sed", "make"])]
     )]
     #[case::young(
         usage(&["ruff", "claude", "bun", "uv"], "nu"),
-        HabitDirection::Youngest,
-        &["bun", "nu", "claude"]
+        vec![listed(HabitDirection::Youngest, &["bun", "nu", "claude"])]
     )]
     #[case::young_without_young_tools(
         usage(&["ruff", "claude", "gh", "zoxide"], "fish"),
-        HabitDirection::Youngest,
-        &["claude", "ruff", "zoxide"]
+        vec![listed(HabitDirection::Youngest, &["claude", "ruff", "zoxide"])]
     )]
-    #[case::few_tools(usage(&["claude"], "nu"), HabitDirection::Youngest, &["nu", "claude"])]
+    #[case::few_tools(
+        usage(&["claude"], "nu"),
+        vec![listed(HabitDirection::Youngest, &["nu", "claude"])]
+    )]
     #[case::agent_tools_are_left_out(
         with_agents(usage(&["git", "vim", "make"], "bash"), &["ed", "awk"]),
-        HabitDirection::Oldest,
-        &["make", "bash", "vim"]
+        vec![listed(HabitDirection::Oldest, &["make", "bash", "vim"])]
     )]
-    #[case::only_agents(
-        with_agents(ToolUsage::default(), &["ed", "awk", "sed", "git"]),
-        HabitDirection::Oldest,
-        &[]
+    #[case::middle_aged_young_first(
+        usage(&["git", "ssh", "curl", "docker", "rg"], "fish"),
+        vec![
+            listed(HabitDirection::Youngest, &["rg", "docker", "git"]),
+            listed(HabitDirection::Oldest, &["ssh", "curl", "fish"]),
+        ]
     )]
-    fn habits_follow_direction(
-        #[case] tools: ToolUsage,
-        #[case] direction: HabitDirection,
-        #[case] expected: &[&str],
-    ) {
+    #[case::middle_aged_old_first(
+        usage(&["git", "ssh", "curl", "vim", "docker"], "fish"),
+        vec![
+            listed(HabitDirection::Oldest, &["vim", "ssh", "curl"]),
+            listed(HabitDirection::Youngest, &["docker", "git", "fish"]),
+        ]
+    )]
+    #[case::second_list_leaves_out_the_first(
+        usage(&["vim", "docker", "kubectl"], "fish"),
+        vec![
+            listed(HabitDirection::Youngest, &["kubectl", "docker", "fish"]),
+            listed(HabitDirection::Oldest, &["vim"]),
+        ]
+    )]
+    #[case::second_list_without_tools(
+        usage(&["docker"], "fish"),
+        vec![listed(HabitDirection::Youngest, &["docker", "fish"])]
+    )]
+    #[case::only_agents(with_agents(ToolUsage::default(), &["ed", "awk", "sed", "git"]), vec![])]
+    fn habits_follow_age(#[case] tools: ToolUsage, #[case] expected: Vec<Listed>) {
         let age = terminal_age(&tools, None, YEAR).expect("the tools are known");
 
-        assert_eq!(age.habits.direction, direction, "{age:?}");
-        assert_eq!(names(&age.habits), expected);
-        let old = age.age >= OLD_HABITS_AGE;
-        assert_eq!(old, direction == HabitDirection::Oldest, "{age:?}");
+        assert_eq!(lists(&age.habits), expected, "{age:?}");
+    }
+
+    #[rstest]
+    #[case::young(12, &[HabitDirection::Youngest])]
+    #[case::youngest_of_the_young(29, &[HabitDirection::Youngest])]
+    #[case::youngest_both(30, &[HabitDirection::Youngest, HabitDirection::Oldest])]
+    #[case::oldest_young_first(39, &[HabitDirection::Youngest, HabitDirection::Oldest])]
+    #[case::youngest_old_first(40, &[HabitDirection::Oldest, HabitDirection::Youngest])]
+    #[case::oldest_both(49, &[HabitDirection::Oldest, HabitDirection::Youngest])]
+    #[case::youngest_of_the_old(50, &[HabitDirection::Oldest])]
+    #[case::old(97, &[HabitDirection::Oldest])]
+    fn habit_directions_cases(#[case] age: u8, #[case] expected: &[HabitDirection]) {
+        assert_eq!(habit_directions(age), expected);
     }
 
     /// The usage of a user whose tools make them look between 25 and 64.
@@ -707,8 +788,9 @@ mod tests {
 
         let age = terminal_age(&tools, None, YEAR).expect("the tools are known");
 
-        assert_eq!(age.habits.direction, HabitDirection::Youngest, "{age:?}");
-        assert_eq!(names(&age.habits), ["deno", "jj", "claude"]);
+        assert_eq!(lists(&age.habits), [listed(HabitDirection::Youngest, &[
+            "deno", "jj", "claude"
+        ])]);
     }
 
     #[rstest]
@@ -1066,7 +1148,7 @@ mod tests {
 
         let age = terminal_age(&tools, None, YEAR).expect("the agents' uses give an age");
 
-        assert!(age.habits.tools.is_empty(), "{:?}", age.habits);
+        assert!(age.habits.is_empty(), "{:?}", age.habits);
     }
 
     /// An agent that the user started threads with is one of the user's habits.
@@ -1081,7 +1163,7 @@ mod tests {
 
         let age = terminal_age(&tools, None, YEAR).expect("the uses give an age");
 
-        itertools::assert_equal(age.habits.tools.iter().map(|tool| tool.tool), ["claude"]);
+        itertools::assert_equal(names(&age.habits), ["claude"]);
     }
 
     /// A shell's young pull comes only from the commands that ran in it.
@@ -1138,7 +1220,7 @@ mod tests {
         let age = terminal_age(&tools, None, YEAR).unwrap();
 
         assert!(used_tools(&tools).all(|used| used.tool.tool != "nu"));
-        assert!(age.habits.tools.iter().all(|tool| tool.tool != "nu"), "{:?}", age.habits);
+        assert!(names(&age.habits).all(|tool| tool != "nu"), "{:?}", age.habits);
     }
 
     #[rstest]
@@ -1296,6 +1378,23 @@ mod tests {
         })
     }
 
+    /// Checks that the lists of habits follow the directions of the age, that each list names 1 to
+    /// `HABITS` tools, and that no tool is in both lists.
+    fn check_habit_lists(age: &TerminalAge) -> Result<(), TestCaseError> {
+        let directions = habit_directions(age.age);
+        let mut expected = directions.iter();
+        for list in &age.habits {
+            prop_assert!(expected.any(|&direction| direction == list.direction), "{:?}", age);
+            prop_assert!((1..=HABITS).contains(&list.tools.len()), "{:?}", age);
+        }
+        let mut all: Vec<&str> = names(&age.habits).collect();
+        let count = all.len();
+        all.sort_unstable();
+        all.dedup();
+        prop_assert_eq!(all.len(), count, "{:?}", age);
+        Ok(())
+    }
+
     /// Checks that `tools` has an age exactly when one of its uses counts, and that the age is in
     /// range.
     fn check_age_in_range(
@@ -1308,8 +1407,8 @@ mod tests {
         prop_assert_eq!(age.is_some(), counted_uses(tools) >= MIN_USES);
         if let Some(age) = age {
             prop_assert!((YOUNGEST..=OLDEST).contains(&age.age), "{:?}", age);
-            prop_assert_eq!(age.habits.tools.is_empty(), !used_own_tools(tools));
-            prop_assert!(age.habits.tools.len() <= HABITS);
+            prop_assert_eq!(age.habits.is_empty(), !used_own_tools(tools));
+            check_habit_lists(&age)?;
             prop_assert_eq!(age.range, AgeRange::of(age.age));
         }
         Ok(())

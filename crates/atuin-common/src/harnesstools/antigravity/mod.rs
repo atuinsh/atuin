@@ -3,20 +3,99 @@
 //! agy keeps its conversations under `~/.gemini/antigravity-cli`. Atuin reads their transcripts
 //! (see [`session`]), and writes a conversation agy resumes into its store (see [`rehydrate`]).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
 
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
-use super::{Harness, InstallHookError};
+use super::{Harness, HookChange, HookChanges, HookSet, InstallHookError, json_hooks};
 use crate::dirs::home_dir;
 use crate::path::PathBufExt as _;
 
 pub mod rehydrate;
 pub mod session;
 
+/// Top-level hook name Atuin owns inside Antigravity's global `~/.gemini/config/hooks.json`.
+const ATUIN_HOOK_NAME: &str = "atuin";
+
 /// agy's app data directory: `~/.gemini/antigravity-cli`.
 pub(crate) fn app_dir() -> PathBuf {
     home_dir().joined(".gemini").joined("antigravity-cli")
+}
+
+/// Antigravity's global customization hooks file: `~/.gemini/config/hooks.json`.
+fn hooks_path() -> PathBuf {
+    home_dir().joined(".gemini").joined("config").joined("hooks.json")
+}
+
+fn build_atuin_hook_spec(command: &str) -> Value {
+    let handler = json!({
+        "type": "command",
+        "command": command,
+        "timeout": 5,
+    });
+    json!({
+        "SessionStart": [handler],
+        "PreInvocation": [handler],
+        "PostToolUse": [
+            {
+                "matcher": "*",
+                "hooks": [handler],
+            }
+        ],
+        "Stop": [handler],
+    })
+}
+
+async fn read_hooks_file(path: &Path) -> Result<Option<Value>, InstallHookError> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(content) => Ok(Some(serde_json::from_str(&content)?)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Puts Atuin's hook, which runs `atuin hook <harness>`, in Antigravity's hooks file.
+async fn add_hook(harness: &str) -> Result<(), InstallHookError> {
+    let config_path = hooks_path();
+    let command = json_hooks::hook_command(crate::atuin_exe::launch_path().await?, harness)?;
+    let desired = build_atuin_hook_spec(&command);
+
+    let mut root = read_hooks_file(&config_path).await?.unwrap_or_else(|| json!({}));
+    let obj = root
+        .as_object_mut()
+        .ok_or(InstallHookError::Malformed("Antigravity hooks.json root is not an object"))?;
+    if obj.get(ATUIN_HOOK_NAME) == Some(&desired) {
+        return Ok(());
+    }
+    obj.insert(ATUIN_HOOK_NAME.to_owned(), desired);
+    if let Some(parent) = config_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(&config_path, serde_json::to_string_pretty(&root)?).await?;
+    Ok(())
+}
+
+/// Takes Atuin's hook out of Antigravity's hooks file. The file goes with the hook when nothing
+/// else is left in it.
+async fn remove_hook() -> Result<(), InstallHookError> {
+    let config_path = hooks_path();
+    let Some(mut root) = read_hooks_file(&config_path).await? else {
+        return Ok(());
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return Ok(());
+    };
+    if obj.shift_remove(ATUIN_HOOK_NAME).is_none() {
+        return Ok(());
+    }
+    if obj.is_empty() {
+        super::remove_own_file(&config_path).await?;
+    } else {
+        tokio::fs::write(&config_path, serde_json::to_string_pretty(&root)?).await?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -43,20 +122,24 @@ impl Harness for Antigravity {
         &[]
     }
 
-    fn supports_hooks(&self) -> bool {
-        false
+    async fn change_hooks(&self, changes: HookChanges) -> Result<HookSet, InstallHookError> {
+        match changes.history {
+            HookChange::Install => add_hook(self.name()).await?,
+            HookChange::Remove => remove_hook().await?,
+            HookChange::Keep => {}
+        }
+        self.hooks().await
     }
 
-    async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        Err(InstallHookError::Unsupported)
-    }
-
-    async fn has_hooks(&self) -> Result<bool, InstallHookError> {
-        Ok(false)
-    }
-
-    async fn uninstall_hooks(&self) -> Result<bool, InstallHookError> {
-        Ok(false)
+    async fn hooks(&self) -> Result<HookSet, InstallHookError> {
+        let root = read_hooks_file(&hooks_path()).await?;
+        let history = root.is_some_and(|root| {
+            root.as_object().is_some_and(|obj| obj.contains_key(ATUIN_HOOK_NAME))
+        });
+        Ok(HookSet {
+            history,
+            prompt: false,
+        })
     }
 
     /// `agy --conversation <id>`. agy finds a conversation from any directory, and works in the
@@ -108,5 +191,54 @@ mod tests {
         assert_eq!(plan.program, "agy");
         assert_eq!(plan.args, ["--conversation", "c5efc5c4-6406-4ebd-9d32-2f4e90314063"]);
         assert_eq!(plan.cwd.as_deref(), Some(dir.path()));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn installs_and_uninstalls_hooks_preserving_other_named_hooks() {
+        let home = tempfile::tempdir().unwrap();
+        let env = crate::env::MockEnv::install();
+        env.set("HOME", home.path());
+
+        let path = home.path().join(".gemini").join("config").join("hooks.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "user-linter": { "Stop": [{ "type": "command", "command": "echo ok" }] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let history = |history| HookSet {
+            history,
+            prompt: false,
+        };
+        assert_eq!(Antigravity.hooks().await.unwrap(), history(false));
+        assert_eq!(
+            Antigravity.change_hooks(HookChanges::exactly(HookSet::ALL)).await.unwrap(),
+            history(true)
+        );
+        assert_eq!(Antigravity.hooks().await.unwrap(), history(true));
+        let text = std::fs::read_to_string(&path).unwrap();
+        Antigravity.change_hooks(HookChanges::exactly(HookSet::HISTORY)).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved["user-linter"].is_object());
+        assert!(saved["atuin"]["SessionStart"].is_array());
+        assert!(saved["atuin"]["PreInvocation"].is_array());
+        assert!(saved["atuin"]["PostToolUse"].is_array());
+        assert!(saved["atuin"]["Stop"].is_array());
+
+        assert_eq!(
+            Antigravity.change_hooks(HookChanges::exactly(HookSet::NONE)).await.unwrap(),
+            history(false)
+        );
+        assert_eq!(Antigravity.hooks().await.unwrap(), history(false));
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(after["user-linter"].is_object());
+        assert!(after.get("atuin").is_none());
     }
 }

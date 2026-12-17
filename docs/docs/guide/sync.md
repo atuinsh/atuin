@@ -50,6 +50,11 @@ ask you for your key, your password, or the contents of your Atuin directory.
 If you lose your key, we can do nothing to help you. We recommend you store
 this somewhere safe, such as in a password manager.
 
+If you've completely lost your key and you want to start over with a new key,
+run `atuin login --reset-store`. This will delete all of your account's synced
+data. The key on the machine you ran that from will become your account's new
+key; store it somewhere safe.
+
 ## First sync
 By default, Atuin will sync your history once per hour. This can be
 [configured](../configuration/config.md#sync_frequency).

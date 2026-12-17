@@ -2,7 +2,8 @@
 
 use std::fmt::Write as _;
 
-use atuin_client::settings::{Dialect, RangeEnd, Settings};
+use atuin_client::settings::{Dialect, Settings};
+use atuin_client::time_range::{GivenRange, GivenTime, RangeStart};
 use atuin_common::range::Clamped;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
@@ -110,9 +111,17 @@ impl AtuinThreadsListToolCall {
 
 /// Reads `since` as the start of the listing, or returns the error that the model sees.
 fn parse_since(since: &str, now: &ZonedDateTime, dialect: Dialect) -> Result<Timestamp, String> {
+    let given = GivenRange {
+        start: RangeStart::Given(GivenTime {
+            name: "since",
+            text: since,
+        }),
+        end: None,
+    };
     dialect
-        .parse_range_end(since, now, RangeEnd::Start)
-        .map_err(|e| format!("Could not read since {since:?}: {e}."))
+        .parse_range(given, now)
+        .map(|range| range.from)
+        .map_err(|e| format!("Could not read {e}."))
 }
 
 #[cfg(test)]

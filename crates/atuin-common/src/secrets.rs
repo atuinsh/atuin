@@ -898,7 +898,7 @@ pub const REDACT_BUDGET: Duration = if cfg!(debug_assertions) {
 };
 
 /// Whether a [`Redactor`] also removes the secrets that Atuin recognizes by default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BuiltinSecrets {
     On,
     Off,

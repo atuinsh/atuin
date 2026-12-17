@@ -1,7 +1,6 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use atuin_client::api_client::Client;
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::record::sync::{ClientSource, Operation, SyncSession};
 use atuin_client::settings::Settings;
@@ -47,19 +46,7 @@ impl Push {
             userio::log::info!("store-push-force");
             userio::log::info!("store-push-clear");
 
-            let caps = atuin_client::api_client::caps_client(settings)?;
-            let client = Client::new(
-                settings.sync_address.clone(),
-                &settings.sync_auth_token().await?,
-                settings.network_connect_timeout,
-                settings.network_timeout * 10, // we may be deleting a lot of data... so up the
-                // timeout
-                &settings.extra_headers,
-                caps,
-            )
-            .expect("failed to create client");
-
-            client.delete_store().await?;
+            atuin_client::api_client::delete_remote_store(settings).await?;
         }
 
         // We can actually just use the existing diff/etc to push

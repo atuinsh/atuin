@@ -46,6 +46,29 @@ pub fn current_exe() -> std::io::Result<PathBuf> {
     AbsPathBuf::from_current_dir(exe).map(PathBuf::from)
 }
 
+/// The file name of the running executable, by which the user calls it. Returns `None` when the
+/// OS can't say where the running executable is.
+#[must_use]
+pub fn current_exe_name() -> Option<String> {
+    let exe = current_exe().ok()?;
+    Some(exe.file_name()?.to_string_lossy().into_owned())
+}
+
+/// The path of the executable that the parent of this process is running.
+///
+/// Returns `None` when the parent process cannot be inspected, or on non-Unix platforms.
+#[must_use]
+pub fn parent_exe() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        unix::process::parent_exe()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Gracefully (and then forcefully) terminate the process.
 ///
 /// TODO(taylordotfish): On Unix, if the process doesn't exist, this function returns [`Ok`], but on
@@ -66,5 +89,26 @@ pub async fn force_terminate(pid: u32, timeout: Duration) -> Result<(), std::io:
         windows::process::Handle::open(pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE)?
             .force_stop(timeout)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// The name of a test binary starts with the name of its crate.
+    #[rstest]
+    fn the_running_executable_has_a_name() {
+        let name = current_exe_name().expect("the test binary has a path");
+        assert!(name.starts_with("atuin_common"), "{name}");
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    fn parent_exe_returns_a_path_on_unix() {
+        let parent = parent_exe().expect("the test runner process has an executable");
+        assert!(!parent.as_os_str().is_empty());
     }
 }

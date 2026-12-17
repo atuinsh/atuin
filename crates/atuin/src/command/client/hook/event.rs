@@ -74,6 +74,10 @@ pub enum HookEvent {
     Cancel {
         tool_use_id: String,
     },
+    /// The user submitted a prompt in the session, which the hook can add context to.
+    PromptSubmitted {
+        session_id: String,
+    },
 }
 
 impl HookEvent {
@@ -81,14 +85,25 @@ impl HookEvent {
     /// about the given event.
     ///
     /// We **don't** care about:
+    ///   - Prompts without a session.
     ///   - A session's start that names no session or directory.
     ///   - Non-shell tool invocations.
     ///   - Tool invocations which are missing a `tool_use_id`, unless the session and the
     ///     command can stand in for it ([`correlation_key`]).
+    ///   - Prompts of subagents (Codex's `agent_id`) and turns that Vibe starts itself
+    ///     (`input_kind = "context"`).
     ///   - Commands started in the background (Copilot's `mode: async`, Kiro's
     ///     `run_in_background`): their end says only that they started, so recording one would
     ///     give it the wrong exit and duration.
     fn reduce(wire: WireHookEvent, harness: AnyHarness) -> Option<Self> {
+        if wire.hook_event_name == HookEventName::UserPromptSubmit {
+            // Subagents and turns that the harness starts itself get no context.
+            if wire.agent_id.is_some() || wire.input_kind.as_deref() == Some("context") {
+                return None;
+            }
+            let session_id = wire.session_id.filter(|id| !id.is_empty())?;
+            return Some(HookEvent::PromptSubmitted { session_id });
+        }
         if wire.hook_event_name == HookEventName::SessionStart {
             return Some(HookEvent::SessionStart {
                 session_id: wire.session_id.filter(|id| !id.is_empty())?,
@@ -146,8 +161,10 @@ impl HookEvent {
                 transcript: wire.transcript_path,
                 duration: None,
             }),
-            // A session's start returned above.
-            HookEventName::SessionStart | HookEventName::Other => None,
+            // A session's start and a prompt returned above.
+            HookEventName::SessionStart
+            | HookEventName::UserPromptSubmit
+            | HookEventName::Other => None,
         }
     }
 }
@@ -157,6 +174,10 @@ impl HookEvent {
     /// `terminal`, nor about a command started in the background (`background`), whose end comes
     /// when it starts.
     fn reduce_hermes(wire: WireHermesEvent) -> Option<Self> {
+        if wire.hook_event_name == HermesEventName::PreLlmCall {
+            let session_id = wire.session_id.filter(|id| !id.is_empty())?;
+            return Some(HookEvent::PromptSubmitted { session_id });
+        }
         if !matches!(wire.tool_name, HermesToolName::Terminal) {
             return None;
         }
@@ -195,7 +216,7 @@ impl HookEvent {
                     duration,
                 })
             }
-            HermesEventName::Other => None,
+            HermesEventName::PreLlmCall | HermesEventName::Other => None,
         }
     }
 }
@@ -250,6 +271,8 @@ mod tests {
     use atuin_common::harnesstools::codex::Codex;
     use atuin_common::harnesstools::hermes::Hermes;
     use atuin_common::harnesstools::kiro::Kiro;
+    use atuin_common::harnesstools::pi::Pi;
+    use atuin_common::harnesstools::vibe::Vibe;
     use proptest::prelude::*;
     use rstest::rstest;
     use serde_json::json;
@@ -260,6 +283,8 @@ mod tests {
     const CODEX: AnyHarness = AnyHarness::Codex(Codex);
     const HERMES: AnyHarness = AnyHarness::Hermes(Hermes);
     const KIRO: AnyHarness = AnyHarness::Kiro(Kiro);
+    const PI: AnyHarness = AnyHarness::Pi(Pi::PI);
+    const VIBE: AnyHarness = AnyHarness::Vibe(Vibe);
 
     fn non_nul(s: &str) -> NonNulStr {
         NonNulStr::new(s.to_owned()).unwrap()
@@ -764,14 +789,16 @@ mod tests {
             cwd: PathBuf::from("/tmp/kiro-play"),
         })
     )]
-    #[case::kiro_user_prompt_submit_skipped(
+    #[case::kiro_user_prompt_submit(
         json!({
             "session_id": "sess_0550199b-937b-4dd4-94e0-6901bd990fb0",
             "hook_event_name": "UserPromptSubmit",
             "cwd": "/tmp/kiro-play",
             "prompt": "I need the current unix time in nanoseconds from this machine: run the shell command 'date +%s%N' with your shell tool and report the exact number it prints."
         }),
-        None
+        Some(HookEvent::PromptSubmitted {
+            session_id: "sess_0550199b-937b-4dd4-94e0-6901bd990fb0".to_owned(),
+        })
     )]
     #[case::kiro_stop_skipped(
         json!({
@@ -783,6 +810,56 @@ mod tests {
     )]
     fn parses_kiro_event(#[case] input: serde_json::Value, #[case] expected: Option<HookEvent>) {
         assert_eq!(HookEvent::from_json_str(&input.to_string(), KIRO).unwrap(), expected);
+    }
+
+    fn prompt_in(session_id: &str) -> HookEvent {
+        HookEvent::PromptSubmitted {
+            session_id: session_id.to_owned(),
+        }
+    }
+
+    #[rstest]
+    #[case::vibe_pre_agent(
+        VIBE,
+        json!({"hook_event_name": "pre_agent", "session_id": "s", "input_kind": "user", "prompt": "hi"}),
+        Some(prompt_in("s"))
+    )]
+    #[case::vibe_context_turn(
+        VIBE,
+        json!({"hook_event_name": "pre_agent", "session_id": "s", "input_kind": "context", "prompt": "hi"}),
+        None
+    )]
+    #[case::codex_prompt(
+        CODEX,
+        json!({"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt": "hi"}),
+        Some(prompt_in("s"))
+    )]
+    #[case::codex_subagent(
+        CODEX,
+        json!({"hook_event_name": "UserPromptSubmit", "session_id": "s", "agent_id": "a1"}),
+        None
+    )]
+    #[case::hermes_pre_llm_call(
+        HERMES,
+        json!({"hook_event_name": "pre_llm_call", "session_id": "s"}),
+        Some(prompt_in("s"))
+    )]
+    #[case::hermes_pre_llm_call_without_session(
+        HERMES,
+        json!({"hook_event_name": "pre_llm_call", "session_id": ""}),
+        None
+    )]
+    #[case::plugin_prompt(
+        PI,
+        json!({"hook_event_name": "UserPromptSubmit", "session_id": "s", "cwd": "/w"}),
+        Some(prompt_in("s"))
+    )]
+    fn parses_prompt_event(
+        #[case] harness: AnyHarness,
+        #[case] input: serde_json::Value,
+        #[case] expected: Option<HookEvent>,
+    ) {
+        assert_eq!(HookEvent::from_json_str(&input.to_string(), harness).unwrap(), expected);
     }
 
     /// The session the Hermes cases below ran in, a gateway-made id (Hermes v0.23.0).

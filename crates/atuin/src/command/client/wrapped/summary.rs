@@ -954,7 +954,7 @@ mod tests {
         let facts = DemoProfile::Typical.facts(year);
         let mut verdicts = Verdicts::of(&facts);
         let age = verdicts.age.as_mut().unwrap();
-        age.habits.tools.clear();
+        age.habits.clear();
         let years = age.age;
         let thing = age.same_age_as;
         let card = SummaryCard::new(&facts, &verdicts);

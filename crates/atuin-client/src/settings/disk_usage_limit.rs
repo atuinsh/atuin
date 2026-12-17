@@ -73,7 +73,7 @@ impl DiskUsageLimit {
         match self {
             Self::Unlimited => Ok(None),
             Self::Bytes(bytes) => Ok(Some(bytes)),
-            Self::Percent(_) => Ok(self.resolve(Disk::of_path(path)?.total_space())),
+            Self::Percent(_) => Ok(self.resolve(Disk::of_path(path)?.total)),
         }
     }
 }

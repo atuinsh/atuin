@@ -19,9 +19,8 @@
 #
 # Queues: light jobs use the cluster's default queue (linux-small, 2 vCPU).
 # Compile-bound jobs use linux-large (8 vCPU), a default queue in every
-# Buildkite cluster. macOS jobs use atuin-mac-small, our own Mac minis,
-# except the aarch64-darwin Nix build that pushes to Cachix: it holds the
-# Cachix token, so it runs on the hosted macos-large queue. Windows jobs
+# Buildkite cluster. macOS jobs use the hosted macos-large queue for now,
+# while our own Mac minis (atuin-mac-small) are offline. Windows jobs
 # use windows-large (8 vCPU), a hosted Windows queue made for this pipeline.
 # The aarch64-linux Nix builds use linux-arm64-large (8 vCPU), a hosted arm64
 # Linux queue also made for this pipeline.
@@ -69,7 +68,7 @@ common:
     BUILDKITE_TEST_ENGINE_TEST_CMD: "python3 .buildkite/scripts/nextest-bktec.py run {{testExamples}}"
     BUILDKITE_TEST_ENGINE_RESULT_PATH: test-results/test-engine.json
   - &macos
-    queue: atuin-mac-small
+    queue: macos-large
   - &macos-large
     queue: macos-large
   - &windows-large
@@ -114,7 +113,7 @@ steps:
       <<: *test-engine
       RUST_TOOLCHAIN: none
       CARGO_TOOLS: nextest bktec
-      APT_PACKAGES: "zsh fish xz-utils xvfb xclip"
+      APT_PACKAGES: "zsh fish xz-utils dbus-daemon xvfb xclip"
       ATUIN_DB_URI: postgres://atuin:pass@127.0.0.1:5432/atuin
       ATUIN_E2E_REQUIRE_SHELLS: "1"
       # Test databases live in tempdirs; tmpfs keeps concurrent SQLite WAL
@@ -128,6 +127,24 @@ steps:
       - 'section ":shell: Install ble.sh" .buildkite/scripts/install-blesh.sh'
       - .buildkite/scripts/cache-save.sh --name downloads
       - .buildkite/scripts/run-tests.sh linux
+
+  # The tests above leave the desktop-capture feature off. The tests of the
+  # code that the feature gates outside its own crate, which the test archive
+  # leaves out, run here.
+  - label: ":desktop_computer: Tests (Linux, desktop capture)"
+    key: tests-desktop-capture
+    agents: *linux-large
+    timeout_in_minutes: 45
+    env:
+      CARGO_TOOLS: nextest
+      TEST_TMPDIR: /dev/shm
+    command:
+      - *restore
+      - *toolchain
+      - *save-toolchain
+      - 'section ":test_tube: cargo nextest (desktop capture)" cargo nextest run --features atuin/desktop-capture -p atuin -p atuin-ai -p atuin-client -p atuin-common -p atuin-daemon --lib --bins --test e2e_daemon'
+      - *prune
+      - *save-target
 
   # The README demos (demos/*.tape), rendered by betamax with the atuin in
   # the Linux test archive (demos.sh). Runs in mono's CI image, since betamax
@@ -289,6 +306,8 @@ steps:
 
   - label: ":paperclip: Clippy"
     key: clippy
+    # Clippy on the `atuin` bin test runs out of linux-small's 4 GB.
+    agents: *linux-large
     timeout_in_minutes: 45
     env:
       RUST_COMPONENTS: clippy
@@ -318,6 +337,7 @@ steps:
       - *toolchain
       - *save-toolchain
       - 'section ":books: cargo doc" cargo doc --document-private-items --no-deps --workspace'
+      - 'section ":books: cargo doc (desktop capture)" cargo doc --document-private-items --no-deps --workspace --features atuin/desktop-capture'
       - *prune
       - *save-target
 
@@ -557,7 +577,7 @@ steps:
     key: install-macos
     if: build.source == "schedule"
     agents:
-      queue: atuin-mac-small
+      queue: macos-medium
     timeout_in_minutes: 10
     command:
       - source .buildkite/scripts/lib.sh

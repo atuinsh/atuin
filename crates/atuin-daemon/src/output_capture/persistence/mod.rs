@@ -231,7 +231,7 @@ impl OutputStore {
 impl Evict for OutputStore {
     type Error = DeleteOutputError;
 
-    fn estimated_disk_space(&self) -> u64 {
+    async fn estimated_disk_space(&self) -> u64 {
         self.blob.estimated_disk_space()
     }
 
@@ -403,7 +403,7 @@ mod tests {
         for n in 1..=3u128 {
             backend.capture(hid(n), cap(&format!("evictable out{n}"))).await.expect("capture");
         }
-        let before = backend.estimated_disk_space();
+        let before = backend.estimated_disk_space().await;
 
         backend.evict(1).await.expect("evict");
 
@@ -413,7 +413,7 @@ mod tests {
         let mut ids: Vec<_> = hits.iter().map(|hit| hit.history_id).collect();
         ids.sort_unstable();
         assert_eq!(ids, [hid(2), hid(3)]);
-        assert!(backend.estimated_disk_space() < before);
+        assert!(backend.estimated_disk_space().await < before);
     }
 
     #[rstest]

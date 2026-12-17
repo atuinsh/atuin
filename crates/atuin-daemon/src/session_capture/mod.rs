@@ -120,6 +120,10 @@ pub(crate) struct Sink {
     /// Calls seen running a command whose output may carry a credential, and not answered yet:
     /// their results' output is never kept (see [`Self::withhold_unsafe_output`]).
     unsafe_calls: Arc<parking_lot::Mutex<UnsafeCalls>>,
+    /// Sessions identified as internal Atuin Interrupt judge runs (by prompt marker
+    /// `[atuin-judge-thread]` or isolated `atuin-judge-thread` working directory): ignored so
+    /// judge transcripts are never stored, projected, or uploaded to Atuin Hub.
+    ignored_sessions: Arc<parking_lot::Mutex<HashSet<HarnessSession>>>,
     /// Where capture last moved this host's watermark (see [`AiSessionStore::advance_past_capture`]).
     capture_mark: Arc<parking_lot::Mutex<Option<CaptureMark>>>,
     /// Hears of every row this host captures, live or imported.
@@ -156,6 +160,7 @@ impl Sink {
             tools,
             policy: Arc::default(),
             unsafe_calls: Arc::default(),
+            ignored_sessions: Arc::default(),
             capture_mark: Arc::default(),
             #[cfg(feature = "octavo")]
             octavo: Arc::new(Octavo::nop()),
@@ -431,11 +436,33 @@ impl Sink {
         msgs: Vec<Message>,
     ) -> Result<Vec<Appended>, AppendError> {
         self.repair(&mut pending).await?;
+        // Drop internal Atuin Interrupt judge sessions before they can ever enter the record
+        // store, sidecar, or Atuin Hub (prevents feedback loops and leaking judge prompts).
+        {
+            let mut ignored = self.ignored_sessions.lock();
+            for msg in &msgs {
+                if is_judge_thread_message(msg) {
+                    ignored.insert(msg.session.clone());
+                }
+            }
+        }
+        let mut appended = vec![Appended::Duplicate; msgs.len()];
+        let kept: Vec<(usize, Message)> = {
+            let ignored = self.ignored_sessions.lock();
+            msgs.into_iter()
+                .enumerate()
+                .filter(|(_, msg)| !ignored.contains(&msg.session))
+                .collect()
+        };
+        if kept.is_empty() {
+            return Ok(appended);
+        }
+
         // Dedup gate: if this logical message is already projected it is already in the record
         // store too, so there is nothing to do. Stable source ids (see MessageEnricher::source_id)
         // make this reliable across re-captures and keep the record store free of duplicates.
         let mut stored = HashMap::<_, Vec<_>>::new();
-        for msg in &msgs {
+        for (_, msg) in &kept {
             stored.entry(&msg.session).or_default().push(&msg.source_id);
         }
         let mut seen = HashSet::new();
@@ -444,10 +471,8 @@ impl Sink {
                 seen.insert((session.clone(), source_id));
             }
         }
-        let mut appended = vec![Appended::Duplicate; msgs.len()];
-        let (positions, new): (Vec<_>, Vec<_>) = msgs
+        let (positions, new): (Vec<_>, Vec<_>) = kept
             .into_iter()
-            .enumerate()
             .filter(|(_, msg)| seen.insert((msg.session.clone(), msg.source_id.clone())))
             .unzip();
         if new.is_empty() {
@@ -757,6 +782,31 @@ fn bulky(msg: &Message) -> bool {
 
 /// See [`bulky`].
 const BULKY: usize = 256 * 1024;
+
+/// Returns `true` when `msg` belongs to an internal Atuin Interrupt background judge session,
+/// identified either by the `[atuin-judge-thread]` prompt prefix or by running inside the
+/// dedicated `atuin-judge-thread-*` working directory.
+fn is_judge_thread_message(msg: &Message) -> bool {
+    if let Some(cwd) = &msg.cwd
+        && cwd.components().any(|comp| {
+            comp.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.starts_with(crate::interrupt::judge::JUDGE_WORKDIR_PREFIX))
+        })
+    {
+        return true;
+    }
+    if matches!(msg.role, Role::User | Role::System) {
+        for block in &msg.content {
+            if let Content::Text(text) = block
+                && text.trim_start().starts_with(crate::interrupt::evaluator::JUDGE_THREAD_MARKER)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Retain conversation text, and of tool calls what `tools` keeps: their inputs and outputs,
 /// unless `threads.capture_tools` is off, `policy` withholds them, or they are over the size limit
@@ -4725,5 +4775,38 @@ mod pipeline_tests {
         assert_eq!(messages.len(), 4, "both pings are kept");
         let hi = messages.iter().find(|m| m.source_id.as_ref() == "m1").unwrap();
         assert_eq!(hi.timestamp.as_second(), 1_792_144_800, "the first ping's time");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn judge_threads_are_ignored_by_capture() {
+        let (capture, _state) = AiHarnessSessionCapture::with_state(StoreState::Ready).await;
+        let line = |raw: serde_json::Value| serde_json::from_value::<PushedMessage>(raw).unwrap();
+
+        // Marked by `[atuin-judge-thread]` prompt prefix: both user prompt and assistant reply
+        // must be dropped and never stored in the sidecar.
+        let judge_session = SessionId::from("judge-marker-1".to_owned());
+        let mut push =
+            capture.push(HarnessKind::Antigravity, &judge_session, Origin::Live).await.unwrap();
+        push.lines(vec![
+            line(serde_json::json!({
+                "v": 1, "id": "j1", "role": "user", "time": "2026-10-16T10:00:00Z",
+                "content": [{"type": "text", "text": "[atuin-judge-thread]\nYou are a quiet judge"}]
+            })),
+            line(serde_json::json!({
+                "v": 1, "id": "j2", "parent": "j1", "role": "assistant", "time": "2026-10-16T10:00:02Z",
+                "content": [{"type": "text", "text": "{\"action\":\"silent\"}"}]
+            })),
+        ])
+        .await
+        .unwrap();
+        push.finish().await.unwrap();
+
+        let handle = HarnessSession {
+            harness: HarnessKind::Antigravity,
+            session: "judge-marker-1".to_owned().into(),
+        };
+        let messages: Vec<_> = capture.messages(&handle).map(Result::unwrap).collect().await;
+        assert!(messages.is_empty(), "judge thread should never be captured: {messages:?}");
     }
 }

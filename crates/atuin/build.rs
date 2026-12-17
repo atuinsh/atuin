@@ -140,7 +140,7 @@ fn pnpm(dir: &Path, args: &[&str]) {
         .find(|ran| !matches!(ran, Err(err) if err.kind() == std::io::ErrorKind::NotFound));
     let command = format!("pnpm {}", args.join(" "));
     match ran {
-        None => fail(&format!("`{command}` could not run: `pnpm` is not on PATH")),
+        None => fail(&format!("`{command}` could not run: `pnpm` is not in PATH")),
         Some(Err(err)) => fail(&format!("`{command}` could not run: {err}")),
         Some(Ok(output)) if !output.status.success() => fail(&format!(
             "`{command}` failed in {} ({}):\n{}{}",

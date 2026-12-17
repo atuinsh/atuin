@@ -2,9 +2,9 @@
 //! its flags read the same either way.
 
 #[cfg(feature = "ai")]
-pub(super) use atuin_common::harnesstools::{AnyHarness, Harness};
+pub(super) use atuin_common::harnesstools::{AnyHarness, Harness, HookSet};
 #[cfg(not(feature = "ai"))]
-pub(super) use none::{AnyHarness, Harness};
+pub(super) use none::{AnyHarness, Harness, HookSet};
 
 #[cfg(not(feature = "ai"))]
 mod none {
@@ -20,6 +20,13 @@ mod none {
         pub(in super::super) fn from_name(name: &str) -> Result<Self, String> {
             Err(format!("can't set up `{name}`: this atuin was built without AI"))
         }
+    }
+
+    /// What setup reads of `atuin_common`'s `HookSet`: an agent's hooks, of which a build without
+    /// AI finds none.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(in super::super) struct HookSet {
+        pub(in super::super) history: bool,
     }
 
     /// What setup reads of `atuin_common`'s `Harness`.

@@ -446,6 +446,7 @@ impl HistoryStore {
 
         database.save_bulk(&creates).await?;
         database.delete_rows(deletes).await?;
+        database.analyze_history().await;
 
         Ok(())
     }

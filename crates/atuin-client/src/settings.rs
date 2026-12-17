@@ -40,7 +40,10 @@ static EXAMPLE_CONFIG: &str = include_str!("../config.toml");
 mod aliases;
 pub mod daemon;
 mod db_location;
+#[cfg(feature = "desktop-capture")]
+pub mod desktop_capture;
 pub mod disk_usage_limit;
+pub mod interrupt;
 mod kv;
 mod logs;
 pub mod meta;
@@ -50,13 +53,15 @@ pub mod security;
 pub mod shells;
 pub mod sync;
 pub mod threads;
-mod time_range;
 mod unknown_keys;
 pub mod watcher;
 
 pub use daemon::Daemon;
 pub use db_location::DbLocation;
+#[cfg(feature = "desktop-capture")]
+pub use desktop_capture::{AppSelection, Apps, DesktopCapture, PrivateWindows};
 pub use disk_usage_limit::{DiskUsageLimit, DiskUsageLimitParseError};
+pub use interrupt::Interrupt;
 pub use logs::{LogConfig, Logs};
 use output::OutputCaptureConfig;
 pub use output::{CaptureLimits, CommandFilter, OutputCapture};
@@ -64,7 +69,6 @@ pub use security::Security;
 pub use shells::Shells;
 pub use sync::SyncMode;
 pub use threads::{AiSessionFilterMode, AiSessionResume, Threads};
-pub use time_range::{ParseRangeEndError, RangeEnd};
 
 /// Default sync address for Atuin's hosted service, parsed once.
 pub static DEFAULT_SYNC_URL: LazyLock<Url> =
@@ -744,6 +748,19 @@ pub struct Tmux {
     pub height: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+pub struct Mcp {
+    /// Let agents send feedback to the Atuin team when this machine syncs automatically
+    /// with Atuin Hub. Set this to `false` to disable the tool and its prompts.
+    pub feedback: bool,
+}
+
+impl Default for Mcp {
+    fn default() -> Self {
+        Self { feedback: true }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RetiredAi {}
 
@@ -1289,9 +1306,22 @@ pub struct Settings {
     #[serde(default)]
     pub threads: Threads,
 
+    /// Background context interrupts across AI coding harnesses (`atuin interrupt`).
+    #[serde(default)]
+    pub interrupt: Interrupt,
+
+    /// The MCP server behind `atuin mcp`.
+    #[serde(default)]
+    pub mcp: Mcp,
+
     /// Credentials of your own for Atuin to redact.
     #[serde(default)]
     pub security: Security,
+
+    /// Settings for capturing what applications show on the desktop.
+    #[cfg(feature = "desktop-capture")]
+    #[serde(default)]
+    pub desktop_capture: DesktopCapture,
 }
 
 impl Settings {
@@ -1347,6 +1377,14 @@ impl Settings {
     #[must_use]
     pub fn command_capture_dir(&self) -> PathBuf {
         self.data_dir.join("output-capture")
+    }
+
+    /// Directory of the desktop capture store, under the [data dir](Self::data_dir).
+    /// The directory holds the store's fjall database in a `db-<n>` directory.
+    #[cfg(feature = "desktop-capture")]
+    #[must_use]
+    pub fn desktop_capture_dir(&self) -> PathBuf {
+        self.data_dir.join("desktop-capture")
     }
 
     /// The threads sidecar database, under the [data dir](Self::data_dir). The daemon owns and
@@ -1451,6 +1489,21 @@ impl Settings {
             SyncProtocol::Legacy => false,
             SyncProtocol::Auto => Self::is_official_address(&self.sync_address),
         }
+    }
+
+    /// A self-hosted server can also use the Hub protocol.
+    fn allows_mcp_feedback(&self) -> bool {
+        self.mcp.feedback
+            && self.is_hub_sync()
+            && Self::is_official_address(&self.sync_address)
+            && self.auto_sync
+            && self.sync.mode != SyncMode::Off
+            && (!self.daemon.enabled || self.daemon.sync_frequency.is_some())
+    }
+
+    /// Check the session on each request because the user can log out while `atuin mcp` runs.
+    pub async fn mcp_feedback_enabled(&self) -> bool {
+        self.allows_mcp_feedback() && self.logged_in().await.unwrap_or(false)
     }
 
     /// The base URL for the Hub endpoint.
@@ -1820,7 +1873,8 @@ impl Settings {
                 atuin_common::env::var_os("NO_MOTION").is_some(),
             )?
             .set_default("no_mouse", false)?
-            .set_default("pty_proxy.enabled", false)?;
+            .set_default("pty_proxy.enabled", false)?
+            .set_default("mcp.feedback", true)?;
 
         Ok(builder)
     }
@@ -1980,6 +2034,10 @@ impl Settings {
     const UNCHECKED_KEYS: &[&str] = &[
         #[cfg(not(feature = "octavo"))]
         "__debug__",
+        // A build without desktop capture ignores its section, which a build with it may have
+        // written.
+        #[cfg(not(feature = "desktop-capture"))]
+        "desktop_capture",
         "ai.api_token",
         "ai.capabilities",
         "ai.db_path",
@@ -2858,6 +2916,76 @@ mod tests {
         assert_unknown(&load_file(toml).unknown, expected);
     }
 
+    /// A build without desktop capture skips its section, keys and typos alike.
+    #[cfg(not(feature = "desktop-capture"))]
+    #[rstest]
+    fn desktop_capture_is_skipped_without_the_feature() {
+        let toml = "[desktop_capture]\nenabled = true\napps = 7\ntypo = 1\n";
+        assert_unknown(&load_file(toml).unknown, &[]);
+    }
+
+    #[cfg(feature = "desktop-capture")]
+    mod desktop_capture {
+        use std::time::Duration;
+
+        use atuin_common::time::NonZeroDuration;
+        use atuin_common::units::{ByteSize, Percent};
+        use rstest::rstest;
+
+        use super::super::DiskUsageLimit;
+        use super::parse_settings;
+
+        #[rstest]
+        fn desktop_capture_defaults() {
+            let settings = parse_settings("");
+            assert!(!settings.desktop_capture.enabled);
+            assert_eq!(settings.desktop_capture.hook_minutes, 10);
+            assert_eq!(settings.desktop_capture.apps, super::super::Apps::Listed(Vec::new()));
+            assert_eq!(settings.desktop_capture.helper_path, None);
+            assert_eq!(
+                settings.desktop_capture.max_disk_usage,
+                DiskUsageLimit::Percent(Percent::new(10.0))
+            );
+            assert_eq!(
+                settings.desktop_capture.poll_interval,
+                NonZeroDuration::new(Duration::from_secs(30))
+            );
+            assert_eq!(settings.desktop_capture.read_budget.get(), Duration::from_millis(1500));
+        }
+
+        /// A poll interval of zero turns polling off.
+        #[rstest]
+        #[case::off("0s", None)]
+        #[case::minutes("2m", Some(120))]
+        fn desktop_capture_reads_its_timing(#[case] poll: &str, #[case] poll_secs: Option<u64>) {
+            let settings = parse_settings(&format!(
+                "[desktop_capture]\npoll_interval = \"{poll}\"\nread_budget = \"150ms\"\n"
+            ));
+            assert_eq!(
+                settings.desktop_capture.poll_interval,
+                poll_secs.and_then(|secs| NonZeroDuration::new(Duration::from_secs(secs)))
+            );
+            assert_eq!(settings.desktop_capture.read_budget.get(), Duration::from_millis(150));
+        }
+
+        #[rstest]
+        fn desktop_capture_is_read_from_the_config() {
+            let settings = parse_settings(
+                "[desktop_capture]\nenabled = true\napps = \"all\"\nexclude = \
+                 [\"kate\"]\nhelper_path = \"/opt/helper\"\nhook_minutes = 3\nmax_disk_usage = \
+                 \"2GB\"\n",
+            );
+            assert!(settings.desktop_capture.enabled);
+            assert_eq!(settings.desktop_capture.exclude, ["kate"]);
+            assert_eq!(settings.desktop_capture.hook_minutes, 3);
+            assert_eq!(
+                settings.desktop_capture.max_disk_usage,
+                DiskUsageLimit::Bytes(ByteSize::gb(2))
+            );
+            assert_eq!(settings.desktop_capture.selection(), super::super::AppSelection::All);
+        }
+    }
+
     #[rstest]
     fn bind_ai_resume_defaults_on() {
         assert!(parse_settings("").bind_ai_resume);
@@ -3375,6 +3503,43 @@ secret_token = \"SENTINEL_SECRET_VALUE\"
         let Checked { value, unknown } = load_file(toml);
         assert_unknown(&unknown, &[]);
         assert_eq!(value.sync.mode, expected);
+    }
+
+    #[rstest]
+    #[case::default("", true)]
+    #[case::empty_table("[mcp]\n", true)]
+    #[case::on("[mcp]\nfeedback = true\n", true)]
+    #[case::off("[mcp]\nfeedback = false\n", false)]
+    fn mcp_feedback_parses(#[case] toml: &str, #[case] expected: bool) {
+        let Checked { value, unknown } = load_file(toml);
+        assert_unknown(&unknown, &[]);
+        assert_eq!(value.mcp.feedback, expected);
+    }
+
+    #[rstest]
+    #[case::hosted("", true)]
+    #[case::hub("sync_address = 'https://hub.atuin.sh'", true)]
+    #[case::self_hosted("sync_address = 'https://sync.example.com'", false)]
+    #[case::self_hosted_hub(
+        "sync_address = 'https://sync.example.com'\nsync_protocol = 'hub'",
+        false
+    )]
+    #[case::legacy("sync_protocol = 'legacy'", false)]
+    #[case::manual("auto_sync = false", false)]
+    #[case::no_sync("[sync]\nmode = 'off'", false)]
+    #[case::upload("[sync]\nmode = 'upload'", true)]
+    #[case::download("[sync]\nmode = 'download'", true)]
+    #[case::daemon_sync_off("[daemon]\nenabled = true\nsync_frequency = 0", false)]
+    #[case::opt_out("[mcp]\nfeedback = false", false)]
+    fn mcp_feedback_requires_automatic_hosted_sync(#[case] toml: &str, #[case] expected: bool) {
+        assert_eq!(load_file(toml).value.allows_mcp_feedback(), expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn mcp_feedback_stays_off_when_signed_out() {
+        let settings = load_file("[meta]\ndb_path = ':memory:'\n[mcp]\nfeedback = true").value;
+        assert!(!settings.mcp_feedback_enabled().await);
     }
 
     #[rstest]

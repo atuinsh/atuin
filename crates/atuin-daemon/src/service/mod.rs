@@ -36,6 +36,15 @@ use crate::service::address::DaemonAddress;
 use crate::service::backend::{AnyBackend, Backend, Launchd};
 use crate::service::connection::Connection;
 
+/// What [`ActiveService::launch_unless_running`] found or did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Launching {
+    /// A daemon held the pidfile, or another client was starting one, so none was launched.
+    AlreadyRunning,
+    /// No daemon held the pidfile, so a daemon was launched.
+    Launched,
+}
+
 /// Represents an active service.
 pub struct ActiveService {
     daemon: DaemonSettings,
@@ -140,6 +149,15 @@ impl ActiveService {
     ///
     /// TODO(markovejnovic): Do not use the global Settings but pass DaemonSettings.
     pub async fn ready(settings: &Settings) -> Result<Self, ReadyError> {
+        Self::ready_replacing(settings, async |_outdated| {}).await
+    }
+
+    /// [`Self::ready`], which calls `before_replacing` with how a running service's build differs
+    /// before replacing that service.
+    pub async fn ready_replacing(
+        settings: &Settings,
+        before_replacing: impl AsyncFnOnce(VersionMatchError),
+    ) -> Result<Self, ReadyError> {
         let unready = match Self::find(settings).await {
             Ok(None) => ReadyError::NotRunning,
             Ok(Some(service)) => match service.ensure_our_build() {
@@ -159,6 +177,9 @@ impl ActiveService {
         // Without `autostart`, something else manages the service.
         if !settings.daemon.autostart {
             return Err(unready);
+        }
+        if let ReadyError::NeedsRestart(outdated) = unready {
+            before_replacing(outdated).await;
         }
 
         Ok(Self::find_or_spawn(settings).await?)
@@ -213,6 +234,27 @@ impl ActiveService {
             startup,
             timeout,
         })
+    }
+
+    /// Starts the service that `daemon` describes unless a daemon holds its pidfile, without
+    /// waiting for the service to answer.
+    ///
+    /// It neither connects to a running service nor replaces one of another build, and it leaves
+    /// the start to a client that is starting or replacing the service already, so it costs
+    /// little more than a look at the pidfile.
+    pub async fn launch_unless_running(daemon: &DaemonSettings) -> Result<Launching, SpawnError> {
+        let pidfile = Pidfile::new(&daemon.pidfile_path);
+        if pidfile.is_live() {
+            return Ok(Launching::AlreadyRunning);
+        }
+        // A launch without the lock is still safe: a second daemon finds the pidfile taken and
+        // exits.
+        let _held = match pidfile.startup_lock(Duration::ZERO).try_acquire() {
+            Err(held) if held.is_contended() => return Ok(Launching::AlreadyRunning),
+            held => held.ok(),
+        };
+        AnyBackend::new(daemon).launch().await?;
+        Ok(Launching::Launched)
     }
 
     /// Find the service that a daemon holding the pidfile but not yet listening boots, as the
@@ -312,6 +354,13 @@ impl ActiveService {
     #[must_use]
     pub fn history_client(&self) -> HistoryClient {
         self.connection.history_client()
+    }
+
+    /// A client of the service's desktop capture API.
+    #[cfg(feature = "desktop-capture")]
+    #[must_use]
+    pub fn desktop_capture_client(&self) -> crate::DesktopCaptureClient {
+        self.connection.desktop_capture_client()
     }
 
     /// Runs `request`, showing on this process's [`SINK`](atuin_common::userio::log::SINK) what the
@@ -547,5 +596,30 @@ mod tests {
                 assert!(waited >= TIMEOUT, "gave up after {waited:?}");
             }
         }
+    }
+
+    /// `launch_unless_running` leaves the start to a client that holds the startup lock, and
+    /// returns at once instead of waiting for that client.
+    #[cfg(unix)]
+    #[rstest]
+    #[tokio::test]
+    async fn launch_unless_running_leaves_a_start_in_progress_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::default();
+        settings.daemon.pidfile_path =
+            AbsPathBuf::new(dir.path().join("atuin-daemon.pid")).unwrap();
+        settings.daemon.socket_path = Some(AbsPathBuf::new(dir.path().join("atuin.sock")).unwrap());
+        let pidfile = Pidfile::new(&settings.daemon.pidfile_path);
+        let _held = pidfile.startup_lock(Duration::from_secs(5)).acquire().await.unwrap();
+
+        let launched = tokio::time::timeout(
+            Duration::from_millis(100),
+            ActiveService::launch_unless_running(&settings.daemon),
+        )
+        .await
+        .expect("the launch doesn't wait for the startup lock")
+        .unwrap();
+
+        assert_eq!(launched, Launching::AlreadyRunning);
     }
 }

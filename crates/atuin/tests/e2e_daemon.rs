@@ -171,6 +171,78 @@ async fn foreground_daemon_replaces_a_stale_socket(mut daemon: Daemon) {
     daemon.start_foreground().await;
 }
 
+/// `desktop-capture login --in-desktop-session`, as the autostart entry calls it, tells a running
+/// daemon that a desktop session started. A login file's call of `login` doesn't.
+///
+/// Only Linux has the autostart entry. The daemon on macOS ignores reported sessions, because its
+/// watch knows whether the user is at the screen.
+#[cfg(all(feature = "desktop-capture", not(target_os = "macos")))]
+#[rstest]
+#[case::autostart_entry(&["desktop-capture", "login", "--in-desktop-session"], true)]
+#[case::login_file(&["desktop-capture", "login", "--shell", "sh"], false)]
+#[tokio::test]
+async fn login_reports_the_session_to_a_running_daemon(
+    mut daemon: Daemon,
+    #[case] login: &[&str],
+    #[case] reports: bool,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let starts = daemon.env.home().join("helper-starts");
+    // A helper that finds no desktop session, which `CaptureExit::NoDesktop` reports as 4.
+    let helper = daemon.env.home().join("fake-helper");
+    let script = format!("#!/bin/sh\necho started >> '{}'\nexit 4\n", starts.display());
+    std::fs::write(&helper, script).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    daemon.env.write_config(&format!(
+        "[daemon]\nenabled = true\nautostart = false\n\n[desktop_capture]\nenabled = true\napps = \
+         \"all\"\nhelper_path = \"{}\"\n",
+        helper.display()
+    ));
+    daemon.start_foreground().await;
+    wait_until("the first helper", || starts.exists());
+    let heard =
+        || daemon.foreground.as_ref().unwrap().logs().contains("a desktop session was reported");
+    assert!(!heard());
+
+    output(daemon.env.atuin(login));
+
+    if reports {
+        wait_until("the daemon heard of the session", heard);
+    } else {
+        // The login returns once a report would have reached the daemon.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!heard());
+    }
+}
+
+/// `desktop-capture start` prints the outcome of the helper that it starts, rather than the state
+/// from before the start, and names the setting that keeps capture off.
+#[cfg(feature = "desktop-capture")]
+#[rstest]
+#[case::no_desktop("\"all\"", "Desktop capture: waiting for a desktop session to start")]
+#[case::no_apps("[]", "Desktop capture can't start because the `apps` setting")]
+#[tokio::test]
+async fn start_prints_its_outcome(mut daemon: Daemon, #[case] apps: &str, #[case] printed: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // A helper that finds no desktop session a second after its start, which
+    // `CaptureExit::NoDesktop` reports as 4.
+    let helper = daemon.env.home().join("fake-helper");
+    std::fs::write(&helper, "#!/bin/sh\nsleep 1\nexit 4\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    daemon.env.write_config(&format!(
+        "[daemon]\nenabled = true\nautostart = false\n\n[desktop_capture]\nenabled = true\napps = \
+         {apps}\nhelper_path = \"{}\"\n",
+        helper.display()
+    ));
+    daemon.start_foreground().await;
+
+    let started = output(daemon.env.atuin(&["desktop-capture", "start"]));
+
+    assert!(started.starts_with(printed), "{started}");
+}
+
 /// With the daemon enabled but not running (and not allowed to start), history is saved locally
 /// instead of being dropped (#3866). The fallback warns, unless `--hook` silences logging.
 #[rstest]
@@ -297,4 +369,73 @@ async fn ai_session_rebuild_without_the_daemon_fails_and_touches_nothing(
     }
     assert!(!daemon.env.socket().exists(), "the daemon should not have been started");
     assert_eq!(indexed_sessions(&index).await, 1, "the index was touched");
+}
+
+#[cfg(feature = "ai")]
+#[rstest]
+#[tokio::test]
+async fn mcp_starts_the_daemon_only_for_daemon_tools(
+    daemon: Daemon,
+    #[values(false, true)] replacement: bool,
+    #[values(true, false)] autostart: bool,
+) {
+    use std::process::Stdio;
+
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    daemon.env.write_config(&format!("[daemon]\nenabled = true\nautostart = {autostart}\n"));
+    let args: &[&str] = if replacement {
+        &["mcp", "serve-local", "2026-01-01T00:00:00Z"]
+    } else {
+        &["mcp"]
+    };
+    let mut server = tokio::process::Command::from(daemon.env.atuin(args))
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = server.stdin.take().unwrap();
+    let mut output = BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut request = async |id: i32, method: &str, params: Value| {
+        let message = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+        input.write_all(format!("{message}\n").as_bytes()).await.unwrap();
+        let line =
+            tokio::time::timeout(TIMEOUT, output.next_line()).await.unwrap().unwrap().unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], id, "{response}");
+        if id == 1 {
+            input
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                .await
+                .unwrap();
+        }
+        response["result"].clone()
+    };
+    let init = request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion":"2025-06-18", "capabilities":{},
+            "clientInfo":{"name":"test", "version":"1"}
+        }),
+    )
+    .await;
+    assert!(init["serverInfo"].is_object(), "{init}");
+    let history =
+        request(2, "tools/call", json!({"name":"atuin_history", "arguments":{"query":"xyz"}}))
+            .await;
+    assert_ne!(history["isError"], true, "{history}");
+    assert!(!daemon.env.socket().exists());
+
+    let result = request(
+        3,
+        "tools/call",
+        json!({"name":"atuin_output",
+        "arguments":{"history_id":"00000000000000000000000000000001"}}),
+    )
+    .await;
+    assert_eq!(daemon.env.socket().exists(), autostart, "{result}");
+    assert_eq!(result["isError"] == true, !autostart, "{result}");
 }

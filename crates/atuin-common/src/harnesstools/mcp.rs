@@ -51,7 +51,7 @@ pub enum InstallMcpError {
         crate::fs::ReplaceError,
     ),
 
-    #[error("`{0}` is not on your PATH; install it first")]
+    #[error("`{0}` is not in your PATH; install it first")]
     NotFound(&'static str),
 
     #[error("`{0}` failed")]
@@ -124,7 +124,7 @@ pub trait InstallMcp: Harness {
     }
 
     /// The program that [`Self::install_mcp`] runs to register the server. That program has to be
-    /// on `PATH`. By default, it is the harness's own [`Harness::program`]. It is `None` for a
+    /// in `PATH`. By default, it is the harness's own [`Harness::program`]. It is `None` for a
     /// harness whose config atuin writes itself.
     fn mcp_program(&self) -> Option<&'static str> {
         Some(self.program())
@@ -298,7 +298,7 @@ impl InstallMcp for Hermes {
     }
 
     /// Through `hermes config unset` (see [`hermes::mcp::uninstall`]), as atuin can't write
-    /// `config.yaml` itself without losing its comments. A Hermes that can't, as one not on
+    /// `config.yaml` itself without losing its comments. A Hermes that can't, as one not in
     /// `PATH`, or one from before `config unset`, leaves it to the user.
     async fn uninstall_mcp(&self) -> Result<bool, InstallMcpError> {
         if !self.has_mcp().await? {
@@ -367,10 +367,7 @@ impl InstallMcp for Vibe {
         let Some((_, _, doc)) = read_toml(&self.mcp_config_path()).await? else {
             return Ok(false);
         };
-        let servers = doc.get("mcp_servers").and_then(Item::as_array_of_tables);
-        Ok(servers.is_some_and(|servers| {
-            servers.iter().any(|server| server.get("name").and_then(Item::as_str) == Some("atuin"))
-        }))
+        Ok(doc.get("mcp_servers").is_some_and(vibe_has_atuin))
     }
 
     async fn uninstall_mcp(&self) -> Result<bool, InstallMcpError> {
@@ -1052,29 +1049,51 @@ async fn add_to_config(
     key: &'static str,
     server: Value,
 ) -> Result<(), InstallMcpError> {
-    // A config linked from a dotfiles repo is saved there, keeping the link.
-    let path =
-        &AbsPathBuf::canonicalize_async(path).await.map_or_else(|_| path.to_owned(), PathBuf::from);
-    let read = match tokio::fs::read(path).await {
-        Ok(read) => Some(read),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err.into()),
+    let (path, read) = match read_config(path).await? {
+        Some((path, bytes)) => (path, Some(bytes)),
+        None => (path.to_owned(), None),
     };
-    let mut root: Value = match &read {
+    let text = json_registration(&path, read.as_deref(), new, key, &server, true)?
+        .expect("replacing a server always produces a registration");
+    let registration = Registration {
+        path: path.clone(),
+        read,
+        text,
+    };
+    registration.save().await?;
+    crate::userio::log::info!("mcp-server-added", path = path.display().to_string());
+    Ok(())
+}
+
+fn json_registration(
+    path: &Path,
+    read: Option<&[u8]>,
+    new: Value,
+    key: &'static str,
+    server: &Value,
+    replace: bool,
+) -> Result<Option<String>, InstallMcpError> {
+    let mut root: Value = match read {
         Some(read) => {
             parse_json(read).map_err(|err| InstallMcpError::Json(path.to_owned(), err))?
         }
         None => new,
     };
+    if !replace && let Some(existing) = root.get(key).and_then(|servers| servers.get("atuin")) {
+        if !existing.is_object() {
+            return Err(InstallMcpError::Malformed(path.to_owned(), "atuin"));
+        }
+        return Ok(None);
+    }
     root.as_object_mut()
         .and_then(|root| root.entry(key).or_insert_with(|| json!({})).as_object_mut())
         .ok_or_else(|| InstallMcpError::Malformed(path.to_owned(), key))?
         .insert("atuin".to_owned(), server.clone());
 
-    let text = if let Some(read) = &read
+    let text = if let Some(read) = read
         && serde_json::from_slice::<Value>(read).is_err()
         && let Ok(raw) = std::str::from_utf8(read)
-        && let Some(edited) = jsonc_set_server(raw, key, &server, &root)
+        && let Some(edited) = jsonc_set_server(raw, key, server, &root)
     {
         edited
     } else {
@@ -1082,22 +1101,188 @@ async fn add_to_config(
             .map_err(|err| InstallMcpError::Json(path.to_owned(), err))?
             + "\n"
     };
-    // Never written in place, so a failed write can't lose the rest of the config.
-    match &read {
-        // Only over the config read, not one opencode rewrote meanwhile.
-        Some(read) => match crate::fs::replace(path, text.as_bytes(), |now| now == read) {
-            Err(err) if !err.replaced() => return Err(err.into()),
-            _ => {}
-        },
-        None => {
-            if let Some(parent) = path.parent() {
+    Ok(Some(text))
+}
+
+/// A validated user-level MCP registration. Saving fails if the file changed in the meantime.
+pub struct Registration {
+    path: PathBuf,
+    read: Option<Vec<u8>>,
+    text: String,
+}
+
+impl Registration {
+    /// Prepare a local registration without launching the agent. Keep an existing registration
+    /// because the user may have customized its environment or tool permissions.
+    pub async fn prepare(agent: super::AnyHarness) -> Result<Option<Self>, InstallMcpError> {
+        use super::AnyHarness;
+
+        let path = agent.mcp_config_path();
+        let (path, read) = match read_config(&path).await? {
+            Some((path, bytes)) => (path, Some(bytes)),
+            None => (path, None),
+        };
+        let bytes = read.as_deref().unwrap_or_default();
+        let atuin = executable().await?;
+        let text = match agent {
+            AnyHarness::Codex(_) | AnyHarness::Grok(_) | AnyHarness::Vibe(_) => {
+                toml_registration(&path, bytes, atuin, matches!(agent, AnyHarness::Vibe(_)))?
+            }
+            AnyHarness::Hermes(_) => hermes_registration(&path, bytes, atuin)?,
+            _ => {
+                let mut server = json!({"command": atuin, "args": ["mcp"]});
+                let mut new = json!({});
+                let key = match agent {
+                    AnyHarness::Amp(_) => "amp.mcpServers",
+                    AnyHarness::Opencode(_) => {
+                        server =
+                            json!({"type": "local", "command": [atuin, "mcp"], "enabled": true});
+                        new = json!({"$schema": "https://opencode.ai/config.json"});
+                        "mcp"
+                    }
+                    AnyHarness::Copilot(_) => {
+                        server["type"] = json!("local");
+                        server["tools"] = json!(["*"]);
+                        "mcpServers"
+                    }
+                    AnyHarness::Kiro(_) => {
+                        server["env"] = json!({});
+                        "mcpServers"
+                    }
+                    _ => "mcpServers",
+                };
+                json_registration(&path, read.as_deref(), new, key, &server, false)?
+            }
+        };
+        Ok(text.map(|text| Self { path, read, text }))
+    }
+
+    /// Write the prepared registration atomically.
+    pub async fn save(self) -> Result<(), InstallMcpError> {
+        if let Some(read) = self.read {
+            rewrite_config(&self.path, &read, &self.text)?;
+        } else {
+            if let Some(parent) = self.path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            crate::fs::write_new(path, text.as_bytes())?;
+            crate::fs::write_new(&self.path, self.text.as_bytes())?;
         }
+        Ok(())
     }
-    crate::userio::log::info!("mcp-server-added", path = path.display().to_string());
-    Ok(())
+}
+
+fn vibe_has_atuin(servers: &Item) -> bool {
+    if let Some(array) = servers.as_array() {
+        return array.iter().any(|entry| {
+            entry.as_inline_table().and_then(|t| t.get("name")).and_then(toml_edit::Value::as_str)
+                == Some("atuin")
+        });
+    }
+    servers.as_array_of_tables().is_some_and(|tables| {
+        tables.iter().any(|entry| entry.get("name").and_then(Item::as_str) == Some("atuin"))
+    })
+}
+
+fn toml_registration(
+    path: &Path,
+    bytes: &[u8],
+    atuin: &str,
+    vibe: bool,
+) -> Result<Option<String>, InstallMcpError> {
+    use toml_edit::{Array, ArrayOfTables, Table, value};
+
+    let malformed = || InstallMcpError::Malformed(path.to_owned(), "mcp_servers");
+    let mut doc = std::str::from_utf8(bytes)
+        .map_err(|_| malformed())?
+        .parse::<DocumentMut>()
+        .map_err(|e| InstallMcpError::Toml(path.to_owned(), e))?;
+    let mut server = Table::new();
+    server["command"] = value(atuin);
+    server["args"] = value(Array::from_iter(["mcp"]));
+    if vibe {
+        let servers = doc.entry("mcp_servers").or_insert(Item::ArrayOfTables(ArrayOfTables::new()));
+        if vibe_has_atuin(servers) {
+            return Ok(None);
+        }
+        server["name"] = value("atuin");
+        server["transport"] = value("stdio");
+        if let Some(array) = servers.as_array_mut() {
+            if !array.iter().all(toml_edit::Value::is_inline_table) {
+                return Err(malformed());
+            }
+            array.push(server.into_inline_table());
+        } else {
+            servers.as_array_of_tables_mut().ok_or_else(malformed)?.push(server);
+        }
+    } else {
+        let servers = doc
+            .entry("mcp_servers")
+            .or_insert(Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or_else(malformed)?;
+        if let Some(existing) = servers.get("atuin") {
+            if !existing.is_table_like() {
+                return Err(InstallMcpError::Malformed(path.to_owned(), "mcp_servers.atuin"));
+            }
+            return Ok(None);
+        }
+        servers.insert("atuin", Item::Table(server));
+    }
+    Ok(Some(doc.to_string()))
+}
+
+fn hermes_registration(
+    path: &Path,
+    bytes: &[u8],
+    atuin: &str,
+) -> Result<Option<String>, InstallMcpError> {
+    use yaml_rust2::YamlLoader;
+
+    let malformed = || InstallMcpError::Malformed(path.to_owned(), "mcp_servers");
+    let parse = |text: &str| {
+        YamlLoader::load_from_str(text).map_err(|e| InstallMcpError::Yaml(path.to_owned(), e))
+    };
+    let raw = std::str::from_utf8(bytes).map_err(|_| malformed())?;
+    let docs = parse(raw)?;
+    let servers = docs.first().map(|doc| &doc["mcp_servers"]).filter(|v| !v.is_badvalue());
+    if let Some(existing) = servers.map(|v| &v["atuin"]).filter(|v| !v.is_badvalue()) {
+        if existing.as_hash().is_none() {
+            return Err(InstallMcpError::Malformed(path.to_owned(), "mcp_servers.atuin"));
+        }
+        return Ok(None);
+    }
+    let env = atuin_exe::location_env(crate::env::vars_utf8());
+    let server = json!({"command": atuin, "args": ["mcp"], "env": env});
+    // Insert one mapping entry so that comments and unrelated YAML stay intact.
+    let text = if servers.is_some() {
+        let offset = raw
+            .match_indices("mcp_servers:")
+            .find(|(i, _)| *i == 0 || raw[..*i].ends_with('\n'))
+            .ok_or_else(malformed)?
+            .0;
+        let (before, rest) = raw.split_at(offset);
+        let after = &rest["mcp_servers:".len()..];
+        let (head, tail) = after.split_once('\n').unwrap_or((after, ""));
+        let indent = tail
+            .lines()
+            .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+            .map_or(2, |line| line.len() - line.trim_start().len());
+        let flow = head.trim_start();
+        if let Some(comment) = flow.strip_prefix("{}") {
+            format!("{before}mcp_servers:{comment}\n  atuin: {server}\n{tail}")
+        } else if let Some(entries) = flow.strip_prefix('{') {
+            format!("{before}mcp_servers: {{atuin: {server}, {entries}\n{tail}")
+        } else {
+            format!("{before}mcp_servers:{head}\n{:indent$}atuin: {server}\n{tail}", "")
+        }
+    } else {
+        format!("{raw}\nmcp_servers:\n  atuin: {server}\n")
+    };
+    let edited = parse(&text)?;
+    if edited.len() != 1 || edited[0]["mcp_servers"]["atuin"]["command"].as_str() != Some(atuin) {
+        return Err(malformed());
+    }
+    Ok(Some(text))
 }
 
 #[cfg(test)]
@@ -1114,6 +1299,22 @@ mod tests {
         let env = MockEnv::install();
         env.set("HOME", dir.path());
         (dir, env)
+    }
+
+    #[rstest]
+    #[case("mcp_servers: {other: {command: keep}}\n")]
+    #[case("mcp_servers: {}  # none yet\n")]
+    #[case("# mine\nmcp_servers:\n    other:\n        command: keep\n")]
+    #[case("model: o3\n")]
+    fn hermes_registration_keeps_other_servers(#[case] config: &str) {
+        let text = hermes_registration(Path::new("config.yaml"), config.as_bytes(), "/bin/atuin")
+            .unwrap()
+            .unwrap();
+        let doc = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
+        assert_eq!(doc["mcp_servers"]["atuin"]["command"].as_str(), Some("/bin/atuin"));
+        if config.contains("other") {
+            assert_eq!(doc["mcp_servers"]["other"]["command"].as_str(), Some("keep"));
+        }
     }
 
     /// Hermes's default home is `%LOCALAPPDATA%\\hermes` on Windows (here unset, so under the home's

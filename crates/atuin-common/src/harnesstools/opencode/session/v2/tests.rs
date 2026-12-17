@@ -680,6 +680,22 @@ fn a_shell_call_that_exited_non_zero_is_an_error(#[case] metadata: Value, #[case
     ));
 }
 
+#[rstest]
+#[case::success(json!({"toolCalls": [{"status": "completed"}]}), false)]
+#[case::script_error(json!({"error": true, "toolCalls": []}), true)]
+#[case::caught_error(json!({"toolCalls": [{"status": "completed"}, {"status": "error"}]}), true)]
+fn code_mode_reports_failures_inside_completed_runs(#[case] metadata: Value, #[case] error: bool) {
+    let mut data = assistant("", true);
+    data["content"] = json!([{"type": "tool", "id": "call_1", "name": "execute", "state": {
+        "status": "completed", "input": {}, "content": [], "metadata": metadata
+    }}]);
+    let message = normalised("assistant", &data).unwrap();
+    assert!(matches!(
+        message.content().as_slice(),
+        [Content::ToolUse(_), Content::ToolResult(result)] if result.error == error
+    ));
+}
+
 /// An edit opencode 2.0.24 made keeps its diff in the call's metadata (`files[]`:
 /// `{file, patch, status}`), which is the call's patch.
 #[rstest]

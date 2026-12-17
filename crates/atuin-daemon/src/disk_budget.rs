@@ -24,6 +24,14 @@ impl DiskUsage {
         Self(AtomicU64::new(bytes))
     }
 
+    #[cfg_attr(
+        all(not(feature = "desktop-capture"), not(test)),
+        expect(dead_code, reason = "only desktop capture resets usage on reopen")
+    )]
+    pub fn set(&self, bytes: u64) {
+        self.0.store(bytes, Ordering::Relaxed);
+    }
+
     pub fn add(&self, bytes: u64) {
         self.0.fetch_add(bytes, Ordering::Relaxed);
     }
@@ -49,7 +57,7 @@ pub trait Evict: Send + Sync + 'static {
     /// The estimate must shrink as soon as an eviction returns. The disk usage that the
     /// filesystem reports lags behind deletions, and a [`Gc`] that read it would evict the same
     /// space again.
-    fn estimated_disk_space(&self) -> u64;
+    fn estimated_disk_space(&self) -> impl Future<Output = u64> + Send;
 
     /// Deletes the oldest entries until they add up to at least `bytes`, or until nothing that
     /// can be deleted is left.
@@ -81,7 +89,7 @@ impl Gc {
             loop {
                 interval.tick().await;
 
-                let size = store.estimated_disk_space();
+                let size = store.estimated_disk_space().await;
 
                 let trigger = budget * Self::TRIGGER_SHARE;
                 let target = budget * Self::TARGET_SHARE;
@@ -97,6 +105,16 @@ impl Gc {
         });
 
         Self { task }
+    }
+
+    /// Aborts the garbage collector and waits for its task to end.
+    #[cfg_attr(
+        all(not(feature = "desktop-capture"), not(test)),
+        expect(dead_code, reason = "only desktop capture stops its garbage collector")
+    )]
+    pub async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
     }
 }
 
@@ -141,7 +159,7 @@ mod tests {
     impl Evict for FakeStore {
         type Error = &'static str;
 
-        fn estimated_disk_space(&self) -> u64 {
+        async fn estimated_disk_space(&self) -> u64 {
             self.usage.get()
         }
 
@@ -167,6 +185,8 @@ mod tests {
         assert_eq!(usage.get(), 110);
         usage.sub(500);
         assert_eq!(usage.get(), 0);
+        usage.set(42);
+        assert_eq!(usage.get(), 42);
     }
 
     #[rstest]
@@ -185,7 +205,7 @@ mod tests {
             tokio::time::advance(Gc::INTERVAL).await;
             tokio::task::yield_now().await;
         }
-        drop(gc);
+        gc.stop().await;
 
         assert!(store.evictions().is_empty());
     }
@@ -200,14 +220,14 @@ mod tests {
         // The first tick fails to evict, so the usage stays above the trigger.
         store.evicted.notified().await;
         assert_eq!(store.evictions(), [80]);
-        assert_eq!(store.estimated_disk_space(), 980);
+        assert_eq!(store.estimated_disk_space().await, 980);
 
         // The next tick tries again and trims the usage down to the target of 900.
         store.fail.store(false, Ordering::Relaxed);
         tokio::time::advance(Gc::INTERVAL).await;
         store.evicted.notified().await;
         assert_eq!(store.evictions(), [80, 80]);
-        assert_eq!(store.estimated_disk_space(), 900);
+        assert_eq!(store.estimated_disk_space().await, 900);
 
         // A tick doesn't evict when the usage is under the trigger.
         tokio::time::advance(Gc::INTERVAL).await;
@@ -219,8 +239,8 @@ mod tests {
         tokio::time::advance(Gc::INTERVAL).await;
         store.evicted.notified().await;
         assert_eq!(store.evictions(), [80, 80, 60]);
-        assert_eq!(store.estimated_disk_space(), 900);
+        assert_eq!(store.estimated_disk_space().await, 900);
 
-        drop(gc);
+        gc.stop().await;
     }
 }

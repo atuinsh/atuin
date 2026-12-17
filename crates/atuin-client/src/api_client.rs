@@ -320,6 +320,30 @@ pub fn caps_client(settings: &Arc<Settings>) -> Result<Arc<CapClient>> {
     ))
 }
 
+/// Delete the user's entire remote record store.
+pub async fn delete_remote_store(settings: &Arc<Settings>) -> Result<()> {
+    // The store can hold a lot of data, so the delete gets a longer network timeout than usual.
+    session_client(settings, settings.network_timeout * 10).await?.delete_store().await
+}
+
+/// The username of the account that this machine is logged in to.
+pub async fn logged_in_username(settings: &Arc<Settings>) -> Result<String> {
+    let me = session_client(settings, settings.network_timeout).await?.me().await?;
+    Ok(me.username)
+}
+
+/// A client of the sync server with the saved session and a network timeout of `timeout`.
+async fn session_client(settings: &Arc<Settings>, timeout: Duration) -> Result<Client> {
+    Client::new(
+        settings.sync_address.clone(),
+        &settings.sync_auth_token().await?,
+        settings.network_connect_timeout,
+        timeout,
+        &settings.extra_headers,
+        caps_client(settings)?,
+    )
+}
+
 /// Build an anonymous capability reader: every fetch sees the server-global
 /// document. For contexts with no user auth in play (tests, tooling).
 pub fn caps_client_anonymous(

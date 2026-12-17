@@ -391,23 +391,28 @@ impl AtuinInfo {
 }
 
 #[derive(Debug, Serialize)]
-struct DoctorDump {
+struct DoctorDump<'a> {
     pub atuin: AtuinInfo,
     pub shell: ShellInfo,
     pub system: SystemInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desktop_capture: Option<super::desktop_capture::Report<'a>>,
 }
 
-impl DoctorDump {
-    pub async fn new(settings: &Settings) -> Self {
+impl<'a> DoctorDump<'a> {
+    pub async fn new(settings: &'a Settings) -> Self {
+        let (atuin, desktop_capture) =
+            tokio::join!(AtuinInfo::new(settings), super::desktop_capture::report(settings));
         Self {
-            atuin: AtuinInfo::new(settings).await,
+            atuin,
             shell: ShellInfo::new(),
             system: SystemInfo::new(),
+            desktop_capture,
         }
     }
 }
 
-fn checks(info: &DoctorDump, settings: &Settings) {
+fn checks(info: &DoctorDump<'_>, settings: &Settings) {
     println!(); // spacing
     //
     if cfg!(target_os = "openbsd") {
@@ -420,6 +425,12 @@ fn checks(info: &DoctorDump, settings: &Settings) {
     }
 
     info.atuin.setting_paths.verify();
+
+    if let Some(explanation) =
+        info.desktop_capture.as_ref().and_then(super::desktop_capture::Report::conflict)
+    {
+        userio::log::warn!("doctor-desktop-capture-conflict", explanation = explanation);
+    }
     super::config::warn_about_unknown_keys();
 
     if let Some(legacy) = atuin_common::dirs::shadowed_legacy_config() {
@@ -456,7 +467,7 @@ fn checks(info: &DoctorDump, settings: &Settings) {
     }
 }
 
-#[instrument(level = "trace", skip_all, err)]
+#[instrument(level = "trace", skip_all, err(level = "debug"))]
 pub async fn run(settings: &Settings) -> Result<()> {
     println!("{}", "Atuin Doctor".bold());
     println!("Checking for diagnostics");

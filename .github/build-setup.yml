@@ -7,11 +7,18 @@
 - name: Install pnpm
   shell: bash
   run: npm install --global pnpm@12.6.0
-- name: Install pandoc
+# pandoc/actions/setup unpacks pandoc with `unzip`, which the Windows images
+# don't have. pandoc has no Windows on Arm build, and its x64 build runs there.
+- name: Install pandoc 3.12.1
   if: runner.os == 'Windows'
-  uses: pandoc/actions/setup@v1
-  with:
-    version: "3.12.1"
+  shell: pwsh
+  run: |
+    $zip = "$env:RUNNER_TEMP\pandoc-3.12.1-windows-x86_64.zip"
+    Invoke-WebRequest https://github.com/jgm/pandoc/releases/download/3.12.1/pandoc-3.12.1-windows-x86_64.zip -OutFile $zip
+    $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+    if ($sha -ne '6ef431cb20b2c24a0371fc19200dc49d452be54b1b5c9239f3462841ef53e587') { throw "sha256 $sha" }
+    Expand-Archive $zip "$env:RUNNER_TEMP\pandoc"
+    "$env:RUNNER_TEMP\pandoc\pandoc-3.12.1" >> $env:GITHUB_PATH
 - name: Generate the MSI license page
   if: runner.os == 'Windows'
   shell: bash

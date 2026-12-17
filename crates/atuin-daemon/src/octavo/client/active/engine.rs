@@ -657,7 +657,7 @@ impl EngineInner {
         }) {
             tracing::warn!(
                 org = org_slug,
-                "a config file's orgs names an organization this account isn't a member of; not \
+                "a config file's `org` names an organization this account isn't a member of; not \
                  sharing threads with it"
             );
         }

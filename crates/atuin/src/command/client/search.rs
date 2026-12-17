@@ -162,7 +162,7 @@ impl Cmd {
     // clippy: now it has too many lines
     // me: I'll do it later OKAY
     #[allow(clippy::too_many_lines)]
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(
         self,
         db: Sqlite,

@@ -2,6 +2,49 @@
 
 All notable changes to this project will be documented in this file.
 
+## 18.28.0
+
+### Bug Fixes
+
+- *(bash)* Silence stty error when stdin isn't a terminal ([#4950](https://github.com/atuinsh/atuin/issues/4950))
+- *(hermes)* Emit usage rows for cache_write and reasoning tokens ([#4929](https://github.com/atuinsh/atuin/issues/4929))
+- *(login)* Hide the encryption key while it is typed ([#4967](https://github.com/atuinsh/atuin/issues/4967))
+- *(opencode)* Handle pre-1.3 imports, untitled v2 sessions, and JSONC MCP configs ([#4921](https://github.com/atuinsh/atuin/issues/4921))
+- *(sync)* Index gaps result in repeated uploads of the same record ([#4953](https://github.com/atuinsh/atuin/issues/4953))
+- *(threads)* Ordering of rows with the same timestamp ([#4946](https://github.com/atuinsh/atuin/issues/4946))
+- *(threads)* Checkpoint 16 KiB-page sidecars as often as 4 KiB ones ([#4966](https://github.com/atuinsh/atuin/issues/4966))
+- *(wrapped)* Show oldest and youngest habits for ages in the middle ([#4948](https://github.com/atuinsh/atuin/issues/4948))
+- Cli command errors being printed twice ([#4943](https://github.com/atuinsh/atuin/issues/4943))
+
+
+### Features
+
+- *(ai)* Capture and resume Grok Build 2.0 unified sessions ([#4909](https://github.com/atuinsh/atuin/issues/4909))
+- *(client)* Replace atuin.lua's orgs with one org that may be a function ([#4947](https://github.com/atuinsh/atuin/issues/4947))
+- *(common)* Report available disk space ([#4949](https://github.com/atuinsh/atuin/issues/4949))
+- *(mcp)* Add a setting to turn off the feedback tool ([#4960](https://github.com/atuinsh/atuin/issues/4960))
+- Reset your account and start over with a new key ([#4886](https://github.com/atuinsh/atuin/issues/4886))
+
+
+### Miscellaneous Tasks
+
+- Exclude screenshot requirement from greptile rules ([#4952](https://github.com/atuinsh/atuin/issues/4952))
+
+
+### Performance
+
+- *(threads)* Reduce future threads.db usage by 3%. ([#4964](https://github.com/atuinsh/atuin/issues/4964))
+- *(threads)* Save 8.8% of storage in threads.db via binary UUIDs ([#4958](https://github.com/atuinsh/atuin/issues/4958))
+
+
+### Refactor
+
+- *(common)* Add `shell::login_shell_name` ([#4944](https://github.com/atuinsh/atuin/issues/4944))
+- *(deps)* Bump notify from 8.2.0 to 8.2.2 ([#4899](https://github.com/atuinsh/atuin/issues/4899))
+- *(deps)* Bump tree-sitter from 0.27.0 to 0.27.2 ([#4898](https://github.com/atuinsh/atuin/issues/4898))
+- *(deps)* Bump indicatif from 0.18.4 to 0.18.6 ([#4896](https://github.com/atuinsh/atuin/issues/4896))
+
+
 ## 18.27.0
 
 ### Bug Fixes

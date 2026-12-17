@@ -4,6 +4,10 @@
  * Tracks shell commands executed by opencode in Atuin history with author
  * `opencode`. (opencode 1.x takes a plugin of another shape: `atuin hook
  * install opencode` installs the one for the opencode it finds.)
+ * atuin:prompt-hook:begin
+ *
+ * It also adds recent desktop activity to each prompt that the user submits.
+ * atuin:prompt-hook:end
  *
  * Install with:
  *   atuin setup --only --agent-history
@@ -18,6 +22,10 @@ const ATUIN_AUTHOR = "opencode";
 // the shell's PATH.
 const ATUIN = "atuin";
 const ATUIN_TIMEOUT_MS = 10_000;
+// atuin:prompt-hook:begin
+// Each prompt waits for this long at most, so a stuck `atuin` can't hold up the prompt.
+const PROMPT_CONTEXT_TIMEOUT_MS = 2_000;
+// atuin:prompt-hook:end
 
 const SHELL_TOOL = "shell";
 
@@ -51,11 +59,12 @@ interface AtuinResult {
 // What opencode hands its tool hooks: the call (`id`) and its input, and after
 // it ran, how it ended.
 interface ToolCall {
+	sessionID: string;
 	tool: string;
 	id: string;
 	input: unknown;
 	status?: "completed" | "error";
-	result?: { metadata?: { exit?: unknown; status?: unknown; timeout?: unknown } };
+	result?: { content?: unknown[]; metadata?: { exit?: unknown; status?: unknown; timeout?: unknown } };
 }
 
 // What opencode hands `create.before`: the shell it is about to start. Its
@@ -72,7 +81,36 @@ interface OpencodeEvent {
 	data?: unknown;
 }
 
+// atuin:prompt-hook:begin
+// What opencode hands the session's `prompt` hook, as far as desktop context needs it.
+interface SessionPrompt {
+	readonly sessionID: string;
+	readonly delivery: "steer" | "queue";
+}
+
+// The session API as desktop context uses it, which offers more than `Hooks` declares.
+interface PromptSession {
+	get(input: { sessionID: string }): Promise<{
+		parentID?: string;
+		location: { directory: string };
+	}>;
+	synthetic(input: {
+		sessionID: string;
+		text: string;
+		delivery: "steer" | "queue";
+		resume: boolean;
+	}): Promise<unknown>;
+}
+
+// atuin:prompt-hook:end
 interface Hooks {
+	session: {
+		get(input: { sessionID: string }): Promise<{ location: { directory: string } }>;
+		hook(name: "prompt", fn: (event: {
+			sessionID: string;
+			prompt: { text: string };
+		}) => Promise<void>): unknown;
+	};
 	event: {
 		subscribe(): AsyncIterable<OpencodeEvent>;
 	};
@@ -90,7 +128,7 @@ interface Hooks {
  * Spawned without a shell: a recorded command is arbitrary text that has to
  * reach Atuin as a single argv entry unmangled.
  */
-function atuin(args: string[], cwd: string, input?: string): Promise<AtuinResult> {
+function atuin(args: string[], cwd: string, input?: string, timeout = ATUIN_TIMEOUT_MS): Promise<AtuinResult> {
 	return new Promise((resolve) => {
 		let child: ReturnType<typeof spawn>;
 		try {
@@ -105,7 +143,7 @@ function atuin(args: string[], cwd: string, input?: string): Promise<AtuinResult
 
 		let stdout = "";
 		let settled = false;
-		const timer = setTimeout(() => child.kill("SIGKILL"), ATUIN_TIMEOUT_MS);
+		const timer = setTimeout(() => child.kill("SIGKILL"), timeout);
 
 		const settle = (result: AtuinResult) => {
 			if (settled) return;
@@ -128,6 +166,97 @@ function atuin(args: string[], cwd: string, input?: string): Promise<AtuinResult
 async function sessionStarted(sessionId: string, cwd: string): Promise<void> {
 	const event = { hook_event_name: "SessionStart", session_id: sessionId, cwd };
 	await atuin(["hook", ATUIN_AUTHOR], cwd, JSON.stringify(event));
+}
+
+// atuin:prompt-hook:begin
+// Asks Atuin for the desktop activity since the session's last prompt. Resolves
+// to an empty string when Atuin has nothing to add, fails, or takes longer than
+// PROMPT_CONTEXT_TIMEOUT_MS, and never rejects.
+function promptContext(sessionId: string, cwd: string): Promise<string> {
+	return new Promise((resolve) => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const settle = (text: string) => {
+			clearTimeout(timer);
+			resolve(text);
+		};
+		try {
+			let output = "";
+			const child = spawn(ATUIN, ["hook", ATUIN_AUTHOR], {
+				cwd,
+				stdio: ["pipe", "pipe", "ignore"],
+			});
+			// Settles before the kill because a child that left the pipe to a
+			// grandchild closes only once the grandchild exits.
+			timer = setTimeout(() => {
+				settle("");
+				child.kill("SIGKILL");
+			}, PROMPT_CONTEXT_TIMEOUT_MS);
+			child.stdout?.setEncoding("utf8");
+			child.stdout?.on("data", (chunk: string) => {
+				output += chunk;
+			});
+			child.stdout?.on("error", () => {});
+			child.on("error", () => settle(""));
+			child.on("close", (code) => settle(code === 0 ? output.trim() : ""));
+			child.stdin?.on("error", () => {});
+			child.stdin?.end(
+				JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: sessionId, cwd }),
+			);
+		} catch {
+			// Ignore Atuin failures so the prompt is never blocked.
+			settle("");
+		}
+	});
+}
+
+// Adds the desktop activity since the session's last prompt to the session as a
+// hidden message ahead of the prompt. Subagent sessions get nothing.
+async function addPromptContext(sessions: PromptSession, event: SessionPrompt): Promise<void> {
+	const session = await sessions.get({ sessionID: event.sessionID });
+	if (session.parentID) return;
+
+	const text = await promptContext(event.sessionID, session.location.directory);
+	if (text.length === 0) return;
+
+	await sessions.synthetic({
+		sessionID: event.sessionID,
+		text,
+		delivery: event.delivery,
+		resume: false,
+	});
+}
+
+// atuin:prompt-hook:end
+// Only poll tools for sessions where the prompt hook returned an opt-in response.
+const interruptSessions = new Set<string>();
+
+// Prompts stay on stdin. The daemon judges in the background, so a later
+// prompt or tool completion can pick up a result without waiting for a model.
+async function interrupt(sessionID: string, cwd: string, prompt?: string) {
+	if (!sessionID || process.env.ATUIN_INTERRUPT_EVALUATOR === "1") return;
+	if (prompt === undefined && !interruptSessions.has(sessionID)) return;
+	const event = {
+		hook_event_name: prompt === undefined ? "PreToolUse" : "UserPromptSubmit",
+		session_id: sessionID,
+		cwd,
+		prompt,
+	};
+	const result = await atuin(["hook", ATUIN_AUTHOR], cwd, JSON.stringify(event), 500);
+	if (result.code !== 0) return;
+	if (!result.stdout.trim()) {
+		interruptSessions.delete(sessionID);
+		return;
+	}
+	if (prompt !== undefined) {
+		interruptSessions.delete(sessionID);
+		if (interruptSessions.size >= MAX_PROPOSED) {
+			const oldest = interruptSessions.values().next().value;
+			if (oldest !== undefined) interruptSessions.delete(oldest);
+		}
+		interruptSessions.add(sessionID);
+	}
+	const context = JSON.parse(result.stdout)?.hookSpecificOutput?.additionalContext;
+	if (typeof context === "string" && context.length > 0) return context;
 }
 
 async function startHistory(
@@ -183,6 +312,37 @@ function exitCodeOf(call: ToolCall): number {
 // not recorded.
 function setup(ctx: Hooks) {
 	void followSessions(ctx);
+
+	// atuin:prompt-hook:begin
+	// A rejected prompt hook fails the user's prompt. opencode hands the hook, and offers the
+	// session API, with more than `Hooks` declares.
+	ctx.session.hook("prompt", (event) =>
+		swallowFailures(() =>
+			addPromptContext(
+				ctx.session as unknown as PromptSession,
+				event as unknown as SessionPrompt,
+			),
+		),
+	);
+
+	// atuin:prompt-hook:end
+	ctx.session.hook("prompt", ({ sessionID, prompt }) =>
+		swallowFailures(async () => {
+			if (!prompt.text?.trim()) return;
+			const { location } = await ctx.session.get({ sessionID });
+			const context = await interrupt(sessionID, location.directory, prompt.text);
+			if (context) prompt.text += "\n\n" + context;
+		}),
+	);
+
+	ctx.tool.hook("execute.after", (call) =>
+		swallowFailures(async () => {
+			if (!interruptSessions.has(call.sessionID) || call.status !== "completed" || !Array.isArray(call.result?.content)) return;
+			const { location } = await ctx.session.get({ sessionID: call.sessionID });
+			const context = await interrupt(call.sessionID, location.directory);
+			if (context) call.result.content.push({ type: "text", text: context });
+		}),
+	);
 
 	// Commands proposed, keyed by tool call ID.
 	const proposed = new Map<string, Proposal>();

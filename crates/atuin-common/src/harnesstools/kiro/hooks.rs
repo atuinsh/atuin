@@ -20,17 +20,41 @@ const HARNESS: &str = "kiro";
 const MATCHER: &str = "execute_bash";
 
 /// Write atuin's hooks to `<home>/hooks/atuin.json`, running `executable` (atuin, by absolute
-/// path: Kiro doesn't run hooks with the user's `PATH`), and return that path.
-/// [`InstallHookError::AlreadyInstalled`] when the file already says exactly this, so a rerun
-/// after an upgrade or a moved binary rewrites it and nothing else does.
+/// path: Kiro doesn't run hooks with the user's `PATH`), and return that path. The file is
+/// written only when it says something else, so a rerun after an upgrade or a moved binary
+/// rewrites it and nothing else does.
 pub async fn install(home: &Path, executable: &Path) -> Result<PathBuf, InstallHookError> {
-    let path = path(home);
     let wanted = hook_file(&json_hooks::hook_command(executable, HARNESS)?);
+    write_whole(path(home), &wanted).await
+}
 
+/// Write the prompt hook to `<home>/hooks/atuin-prompt.json` and return that path, as [`install`]
+/// writes the other hooks.
+///
+/// The prompt hook has a file of its own so that [`install`] can rewrite `atuin.json` whole.
+pub async fn install_prompt_hook(
+    home: &Path,
+    executable: &Path,
+) -> Result<PathBuf, InstallHookError> {
+    let wanted = prompt_hook_file(&json_hooks::hook_command(executable, HARNESS)?);
+    write_whole(prompt_path(home), &wanted).await
+}
+
+/// Remove the file of the hooks that [`install`] writes.
+pub async fn remove(home: &Path) -> Result<(), InstallHookError> {
+    super::super::remove_own_file(&path(home)).await
+}
+
+/// Remove the prompt hook's file.
+pub async fn remove_prompt_hook(home: &Path) -> Result<(), InstallHookError> {
+    super::super::remove_own_file(&prompt_path(home)).await
+}
+
+async fn write_whole(path: PathBuf, wanted: &Value) -> Result<PathBuf, InstallHookError> {
     match tokio::fs::read_to_string(&path).await {
         // Compared as JSON, so a user's reformatting doesn't count as a change.
-        Ok(existing) if serde_json::from_str::<Value>(&existing).ok() == Some(wanted.clone()) => {
-            return Err(InstallHookError::AlreadyInstalled);
+        Ok(existing) if serde_json::from_str::<Value>(&existing).ok().as_ref() == Some(wanted) => {
+            return Ok(path);
         }
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -40,7 +64,7 @@ pub async fn install(home: &Path, executable: &Path) -> Result<PathBuf, InstallH
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    tokio::fs::write(&path, serde_json::to_string_pretty(&wanted)? + "\n").await?;
+    tokio::fs::write(&path, serde_json::to_string_pretty(wanted)? + "\n").await?;
 
     Ok(path)
 }
@@ -49,6 +73,25 @@ pub async fn install(home: &Path, executable: &Path) -> Result<PathBuf, InstallH
 #[must_use]
 pub fn path(home: &Path) -> PathBuf {
     home.join("hooks").joined("atuin.json")
+}
+
+/// Atuin's prompt hook file under Kiro home `home`.
+#[must_use]
+pub fn prompt_path(home: &Path) -> PathBuf {
+    home.join("hooks").joined("atuin-prompt.json")
+}
+
+/// The hook file for the prompt event. The entry has no matcher because the event isn't a tool
+/// call.
+fn prompt_hook_file(command: &str) -> Value {
+    json!({
+        "version": "v1",
+        "hooks": [{
+            "name": "atuin-prompt",
+            "trigger": "UserPromptSubmit",
+            "action": {"type": "command", "command": command},
+        }],
+    })
 }
 
 /// Kiro's "v2 hook file": one entry each for the start and the end of a shell command. There is
@@ -110,10 +153,7 @@ mod tests {
         let path = install(home.path(), atuin).await.unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
 
-        assert!(matches!(
-            install(home.path(), atuin).await,
-            Err(InstallHookError::AlreadyInstalled)
-        ));
+        install(home.path(), atuin).await.unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
     }
 
@@ -127,10 +167,7 @@ mod tests {
         let compact = serde_json::to_string(&read_json(&path)).unwrap();
         std::fs::write(&path, &compact).unwrap();
 
-        assert!(matches!(
-            install(home.path(), atuin).await,
-            Err(InstallHookError::AlreadyInstalled)
-        ));
+        install(home.path(), atuin).await.unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), compact);
     }
 
@@ -154,6 +191,84 @@ mod tests {
         for hook in hooks {
             assert_eq!(hook["action"]["command"], command);
         }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn prompt_hook_file_has_one_matcherless_entry() {
+        let home = tempfile::tempdir().unwrap();
+
+        let path =
+            install_prompt_hook(home.path(), Path::new("/opt/atuin/bin/atuin")).await.unwrap();
+
+        assert_eq!(path, prompt_path(home.path()));
+        assert_eq!(path, home.path().join("hooks").joined("atuin-prompt.json"));
+        let command = json_hooks::hook_command(Path::new("/opt/atuin/bin/atuin"), HARNESS).unwrap();
+        assert_eq!(
+            read_json(&path),
+            json!({
+                "version": "v1",
+                "hooks": [{
+                    "name": "atuin-prompt",
+                    "trigger": "UserPromptSubmit",
+                    "action": {"type": "command", "command": command},
+                }],
+            })
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn reinstalling_the_prompt_hook_changes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let atuin = Path::new("/opt/atuin/bin/atuin");
+        let path = install_prompt_hook(home.path(), atuin).await.unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+
+        install_prompt_hook(home.path(), atuin).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn installing_tool_hooks_leaves_the_prompt_file() {
+        let home = tempfile::tempdir().unwrap();
+        let atuin = Path::new("/opt/atuin/bin/atuin");
+        install_prompt_hook(home.path(), atuin).await.unwrap();
+
+        install(home.path(), atuin).await.unwrap();
+
+        assert!(path(home.path()).exists());
+        assert!(prompt_path(home.path()).exists());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn removing_the_prompt_hook_keeps_the_tool_hooks() {
+        let home = tempfile::tempdir().unwrap();
+        let atuin = Path::new("/opt/atuin/bin/atuin");
+        install(home.path(), atuin).await.unwrap();
+        install_prompt_hook(home.path(), atuin).await.unwrap();
+
+        remove_prompt_hook(home.path()).await.unwrap();
+        remove_prompt_hook(home.path()).await.unwrap();
+
+        assert!(path(home.path()).exists());
+        assert!(!prompt_path(home.path()).exists());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn removing_the_tool_hooks_keeps_the_prompt_hook() {
+        let home = tempfile::tempdir().unwrap();
+        let atuin = Path::new("/opt/atuin/bin/atuin");
+        install(home.path(), atuin).await.unwrap();
+        install_prompt_hook(home.path(), atuin).await.unwrap();
+
+        remove(home.path()).await.unwrap();
+
+        assert!(!path(home.path()).exists());
+        assert!(prompt_path(home.path()).exists());
     }
 
     #[cfg(not(windows))]

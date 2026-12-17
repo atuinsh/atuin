@@ -62,7 +62,7 @@ interface ToolOutput {
  * reach Atuin as a single argv entry unmangled, which rules out the Bun shell
  * the plugin API hands us.
  */
-function atuin(args: string[], cwd: string, input?: string): Promise<AtuinResult> {
+function atuin(args: string[], cwd: string, input?: string, timeout = ATUIN_TIMEOUT_MS): Promise<AtuinResult> {
 	return new Promise((resolve) => {
 		let child: ReturnType<typeof spawn>;
 		try {
@@ -77,7 +77,7 @@ function atuin(args: string[], cwd: string, input?: string): Promise<AtuinResult
 
 		let stdout = "";
 		let settled = false;
-		const timer = setTimeout(() => child.kill("SIGKILL"), ATUIN_TIMEOUT_MS);
+		const timer = setTimeout(() => child.kill("SIGKILL"), timeout);
 
 		const settle = (result: AtuinResult) => {
 			if (settled) return;
@@ -100,6 +100,38 @@ function atuin(args: string[], cwd: string, input?: string): Promise<AtuinResult
 async function sessionStarted(sessionId: string, cwd: string): Promise<void> {
 	const event = { hook_event_name: "SessionStart", session_id: sessionId, cwd };
 	await atuin(["hook", ATUIN_AUTHOR], cwd, JSON.stringify(event));
+}
+
+// Only poll tools for sessions where the prompt hook returned an opt-in response.
+const interruptSessions = new Set<string>();
+
+// Prompts stay on stdin. The daemon judges in the background, so a later
+// prompt or tool completion can pick up a result without waiting for a model.
+async function interrupt(sessionID: string, cwd: string, prompt?: string) {
+	if (!sessionID || process.env.ATUIN_INTERRUPT_EVALUATOR === "1") return;
+	if (prompt === undefined && !interruptSessions.has(sessionID)) return;
+	const event = {
+		hook_event_name: prompt === undefined ? "PreToolUse" : "UserPromptSubmit",
+		session_id: sessionID,
+		cwd,
+		prompt,
+	};
+	const result = await atuin(["hook", ATUIN_AUTHOR], cwd, JSON.stringify(event), 500);
+	if (result.code !== 0) return;
+	if (!result.stdout.trim()) {
+		interruptSessions.delete(sessionID);
+		return;
+	}
+	if (prompt !== undefined) {
+		interruptSessions.delete(sessionID);
+		if (interruptSessions.size >= MAX_PROPOSED) {
+			const oldest = interruptSessions.values().next().value;
+			if (oldest !== undefined) interruptSessions.delete(oldest);
+		}
+		interruptSessions.add(sessionID);
+	}
+	const context = JSON.parse(result.stdout)?.hookSpecificOutput?.additionalContext;
+	if (typeof context === "string" && context.length > 0) return context;
 }
 
 async function startHistory(
@@ -205,6 +237,18 @@ export const AtuinPlugin: Plugin = async ({ directory }) => {
 	}
 
 	return {
+		"chat.message": ({ sessionID }, { parts }) =>
+			swallowFailures(async () => {
+				const prompt = parts.flatMap((part) =>
+					part.type === "text" && !part.synthetic && !part.ignored ? [part.text] : [],
+				).join("\n");
+				if (!prompt.trim()) return;
+				const context = await interrupt(sessionID, directory, prompt);
+				if (!context) return;
+				const last = parts.findLast((part) => part.type === "text" && !part.synthetic && !part.ignored);
+				if (last?.type === "text") last.text += "\n\n" + context;
+			}),
+
 		// A new session, which opencode 1 announces with its id and directory.
 		event: ({ event }) =>
 			swallowFailures(() => {
@@ -241,9 +285,10 @@ export const AtuinPlugin: Plugin = async ({ directory }) => {
 		// Also fires when the user aborts a command, unlike the error paths,
 		// which skip this hook and leave the entry open.
 		"tool.execute.after": (input, output) =>
-			swallowFailures(() => {
-				if (input.tool !== BASH_TOOL) return;
-				return finish(input.callID, output);
+			swallowFailures(async () => {
+				if (input.tool === BASH_TOOL) await finish(input.callID, output);
+				const context = await interrupt(input.sessionID, directory);
+				if (context) output.output += "\n\n" + context;
 			}),
 	};
 };
