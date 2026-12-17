@@ -511,8 +511,10 @@ impl SqliteStore {
     pub async fn status(&self) -> Result<RecordStatus> {
         let mut status = RecordStatus::new();
 
+        // Seek to each series through `record_uniq`, because `group by host, tag` reads the whole
+        // index.
         let res: Result<Vec<(String, String, i64)>, sqlx::Error> = db::query_as(
-            r#"
+            r"
 WITH RECURSIVE
   h(host) AS (
     SELECT (SELECT host FROM store ORDER BY host LIMIT 1)
@@ -531,7 +533,7 @@ WITH RECURSIVE
 SELECT host, tag,
        (SELECT max(idx) FROM store WHERE store.host = ht.host AND store.tag = ht.tag)
 FROM ht WHERE tag IS NOT NULL
-"#,
+",
         )
         .fetch_all(self.sqlite.pool())
         .await;
