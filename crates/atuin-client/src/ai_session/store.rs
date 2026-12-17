@@ -1328,6 +1328,57 @@ mod tests {
         assert_eq!(count(&db, &sample_handle()).await, Some(3));
     }
 
+    /// An older build stores the sessions of a harness it doesn't know as `Unknown`. Migration 14
+    /// replays only the series that hold those sessions, and the replay names their harness.
+    #[rstest]
+    #[tokio::test]
+    async fn the_gemini_app_migration_replays_only_the_series_of_unknown_sessions() {
+        let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
+        let [a, b] = <[_; 2]>::try_from(writers(&store, 2)).ok().unwrap();
+        let gemini = HarnessSession {
+            harness: HarnessKind::GeminiApp,
+            session: NativeSessionId::from("conversation".to_owned()),
+        };
+        let known = session_named("known");
+        push_range(&a, &gemini, 0..3).await;
+        push_range(&a, &known, 0..1).await;
+        push_range(&b, &known, 1..3).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        assert_eq!(a.reproject(&db).await.unwrap().replayed, 6);
+
+        let raw = atuin_common::db::sqlite::Sqlite::builder(path.as_os_str()).open().await.unwrap();
+        let gemini_app = HarnessKind::GeminiApp as u8;
+        atuin_common::db::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE sessions SET harness = 0, root_harness = 0 WHERE harness = {gemini_app};
+             UPDATE messages SET harness = 0 WHERE harness = {gemini_app};
+             UPDATE messages SET parent_harness = 0 WHERE parent_harness = {gemini_app};"
+        )))
+        .execute(raw.pool())
+        .await
+        .unwrap();
+        assert_eq!(count(&db, &gemini).await, None);
+        let b_mark = mark(&db, &b).await;
+
+        atuin_common::db::query(include_str!("migrations/0014_reproject_for_gemini_app.sql"))
+            .execute(raw.pool())
+            .await
+            .unwrap();
+        assert_eq!(mark(&db, &a).await, None);
+        assert_eq!(mark(&db, &b).await, b_mark);
+
+        assert_eq!(a.reproject(&db).await.unwrap().replayed, 4);
+        assert_eq!(count(&db, &gemini).await, Some(3));
+        assert_eq!(count(&db, &known).await, Some(3));
+        let unknown: i64 =
+            atuin_common::db::query_scalar("SELECT count(*) FROM sessions WHERE harness = 0")
+                .fetch_one(raw.pool())
+                .await
+                .unwrap();
+        assert_eq!(unknown, 0);
+    }
+
     /// `atuin store purge` deletes the records the key cannot decrypt, projected earlier under
     /// the key they were made with. Resetting the sidecar and reprojecting leaves no trace of
     /// them in listings or search, and keeps the rest.

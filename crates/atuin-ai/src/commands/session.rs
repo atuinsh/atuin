@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use atuin_client::ai_session::{
@@ -35,6 +35,7 @@ use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
 use serde::Serialize;
 
+mod gemini_takeout;
 pub(super) mod octavo;
 
 /// How a subcommand's output is rendered.
@@ -138,6 +139,11 @@ pub enum Cmd {
         #[arg(long, value_enum)]
         harness: Option<HarnessArg>,
 
+        /// The archive to import from, for a harness that keeps its threads off this machine:
+        /// the Gemini app's, a Google Takeout of "My Activity" for Gemini Apps.
+        #[arg(long, value_name = "PATH", requires = "harness")]
+        from: Option<PathBuf>,
+
         #[command(flatten)]
         output: Output,
     },
@@ -168,8 +174,10 @@ pub enum Cmd {
 /// place that takes one accepts the same names: the ones [`harness_name`] shows, with `claude`
 /// as a hidden synonym of `claude-code`.
 ///
-/// Only harnesses a capture path can actually produce are offered (see `AnyHarness`): advertising
-/// one without a capture source would return empty for every query.
+/// Only harnesses that atuin can store threads for are offered. Atuin stores a harness's threads
+/// when a capture path produces them (see `AnyHarness`), or when an import reads them, as for the
+/// Gemini app. A harness without either would return nothing for every query. Resuming and
+/// continuing need a capture path, so they refuse a harness that is only imported.
 #[derive(
     Copy, Clone, Debug, PartialEq, Eq, ValueEnum, serde::Deserialize, schemars::JsonSchema,
 )]
@@ -199,6 +207,9 @@ pub enum HarnessArg {
     #[value(alias = "agy")]
     #[serde(alias = "agy")]
     Antigravity,
+    #[value(name = "gemini-app")]
+    #[serde(rename = "gemini-app")]
+    GeminiApp,
 }
 
 impl From<HarnessArg> for HarnessKind {
@@ -216,6 +227,7 @@ impl From<HarnessArg> for HarnessKind {
             HarnessArg::Amp => Self::Amp,
             HarnessArg::Vibe => Self::Vibe,
             HarnessArg::Antigravity => Self::Antigravity,
+            HarnessArg::GeminiApp => Self::GeminiApp,
         }
     }
 }
@@ -327,8 +339,20 @@ pub async fn run(cmd: Cmd, settings: Settings) -> Result<()> {
             search(&mut client, query, harness.map(HarnessKind::from), limit, style).await
         }
         Cmd::Tail { .. } => tail(&mut client, style).await,
-        Cmd::Import { harness, .. } => {
-            import(&mut client, harness.map(HarnessKind::from), style, &mut io::stdout()).await
+        Cmd::Import { harness, from, .. } => {
+            let harness = harness.map(HarnessKind::from);
+            match (harness, from) {
+                (Some(HarnessKind::GeminiApp), Some(from)) => {
+                    let stream = import_gemini_app(&mut client, &from);
+                    print_import(Box::pin(stream), style, &mut io::stdout()).await
+                }
+                (Some(HarnessKind::GeminiApp), None) => Err(eyre!(
+                    "the Gemini app's threads come from a Google Takeout: pass its folder with \
+                     `--from`"
+                )),
+                (_, Some(_)) => Err(eyre!("only `--harness gemini-app` imports `--from` a path")),
+                (harness, None) => import(&mut client, harness, style, &mut io::stdout()).await,
+            }
         }
         Cmd::Push { harness, session } => push(&mut client, harness.into(), session).await,
         Cmd::Resume(_) | Cmd::Enable => unreachable!("returned above"),
@@ -713,20 +737,53 @@ async fn import(
 /// to read, and `amp` is logged in as the user running this, so it runs here.
 fn import_amp(client: &mut AiClient) -> impl Stream<Item = Result<ImportSessionsEvent>> + '_ {
     use atuin_common::harnesstools::amp::export;
+
+    let threads = async_stream::try_stream! {
+        for id in export::threads().await? {
+            let messages = export::export(&id).await.map_err(eyre::Report::from);
+            yield (id, messages);
+        }
+    };
+    push_threads(client, HarnessKind::Amp, threads)
+}
+
+/// Import the Gemini app's conversations from the Google Takeout at `path`. What is already
+/// stored is skipped, so a newer archive adds only what is new.
+fn import_gemini_app<'a>(
+    client: &'a mut AiClient,
+    path: &Path,
+) -> impl Stream<Item = Result<ImportSessionsEvent>> + 'a {
+    let conversations = gemini_takeout::read(path);
+    let threads = async_stream::try_stream! {
+        for conversation in conversations? {
+            yield (conversation.id, Ok(conversation.messages));
+        }
+    };
+    push_threads(client, HarnessKind::GeminiApp, threads)
+}
+
+/// Push each thread of `threads`, an id and its messages, as an import, and report each as the
+/// daemon's import does. A thread whose messages couldn't be read is counted as failed, and the
+/// import goes on.
+fn push_threads<'a>(
+    client: &'a mut AiClient,
+    harness: HarnessKind,
+    threads: impl Stream<Item = Result<(String, Result<Vec<PushedMessage>>)>> + Send + 'a,
+) -> impl Stream<Item = Result<ImportSessionsEvent>> + 'a {
     use atuin_daemon::grpc::ai::session::pb::{ImportSessionsProgress, ImportSessionsSummary};
 
     async_stream::try_stream! {
-        let threads = export::threads().await?;
-        let (mut imported, mut skipped, mut failed) = (0, 0, 0);
-        for id in &threads {
+        let (mut sessions, mut imported, mut skipped, mut failed) = (0, 0, 0, 0);
+        for await thread in threads {
+            let (id, messages) = thread?;
+            sessions += 1;
             let pushed = async {
-                let lines = export::export(id)
-                    .await?
+                let lines = messages?
                     .iter()
                     .map(serde_json::to_string)
                     .collect::<Result<Vec<_>, _>>()?;
                 let handle = HarnessSession {
-                    harness: HarnessKind::Amp,
+                    harness,
                     session: id.clone().into(),
                 };
                 client.push_messages(handle, batches(lines), Origin::Import).await
@@ -743,8 +800,8 @@ fn import_amp(client: &mut AiClient) -> impl Stream<Item = Result<ImportSessions
             (imported, skipped) = (imported + reply.pushed, skipped + reply.duplicates);
             yield ImportSessionsEvent {
                 event: Some(import_sessions_event::Event::Progress(ImportSessionsProgress {
-                    harness: HarnessKind::Amp as i32,
-                    session_id: id.clone(),
+                    harness: harness as i32,
+                    session_id: id,
                     imported: reply.pushed,
                     skipped: reply.duplicates,
                 })),
@@ -752,7 +809,7 @@ fn import_amp(client: &mut AiClient) -> impl Stream<Item = Result<ImportSessions
         }
         yield ImportSessionsEvent {
             event: Some(import_sessions_event::Event::Summary(ImportSessionsSummary {
-                sessions: threads.len() as u64,
+                sessions,
                 imported,
                 skipped,
                 failed,
@@ -1337,6 +1394,7 @@ fn harness_color(harness: HarnessKind) -> Ansi {
         HarnessKind::Hermes => Ansi::Yellow,
         HarnessKind::Vibe => Ansi::Red,
         HarnessKind::Antigravity => Ansi::Blue,
+        HarnessKind::GeminiApp => Ansi::Blue,
         HarnessKind::Opencode => Ansi::Cyan,
         HarnessKind::Pi => Ansi::Yellow,
         HarnessKind::Omp => Ansi::Red,
@@ -1412,6 +1470,7 @@ pub fn harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Hermes => "hermes",
         HarnessKind::Vibe => "vibe",
         HarnessKind::Antigravity => "antigravity",
+        HarnessKind::GeminiApp => "gemini-app",
         HarnessKind::Opencode => "opencode",
         HarnessKind::Pi => "pi",
         HarnessKind::Omp => "omp",

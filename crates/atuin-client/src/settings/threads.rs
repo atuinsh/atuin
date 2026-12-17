@@ -114,7 +114,7 @@ impl AiSessionResume {
             HarnessKind::Hermes => self.hermes.as_deref(),
             HarnessKind::Vibe => self.vibe.as_deref(),
             HarnessKind::Antigravity => self.antigravity.as_deref(),
-            HarnessKind::Unknown => None,
+            HarnessKind::GeminiApp | HarnessKind::Unknown => None,
         }
     }
 }

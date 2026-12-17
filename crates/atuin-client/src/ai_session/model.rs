@@ -25,14 +25,9 @@ use uuid::{Builder, Uuid};
 /// because sessions that older builds stored before they knew the harness are still labeled
 /// [`Self::Unknown`]. The migration has to relabel those sessions with the new variant.
 //
-// Don't copy migrations 5 through 8 (`0008_reproject_for_antigravity.sql` and the ones before it)
-// for this. They empty the whole projection, so every user waits for a full rebuild of threads.db
-// just to relabel the few sessions whose harness was `Unknown` (stored as 0). A new harness should
-// instead delete only the rows of `Unknown` sessions (their messages, calls, FTS entries, and
-// `regrouped` rows, then the sessions), and replay only the records of those sessions. That is
-// far faster. A replay never rewrites a row that it already has, so the targeted replay must still
-// reach those records without clearing every series' watermark. A targeted version was written
-// once and held back only because it was too risky right before a release.
+// Copy `0014_reproject_for_gemini_app.sql` for this. It deletes only the sessions that are grouped
+// with an `Unknown` one, and it replays only the series that hold their rows. Migrations 5 through
+// 8 empty the whole projection, so they make every user wait for a full rebuild of threads.db.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "proto", derive(prost::Enumeration))]
@@ -49,6 +44,9 @@ pub enum HarnessKind {
     Hermes = 10,
     Vibe = 11,
     Antigravity = 12,
+    /// The Gemini app at gemini.google.com. Its conversations are only imported from a Google
+    /// Takeout archive.
+    GeminiApp = 13,
     /// No harness atuin knows: unstated, or one a newer atuin added, whose records name it.
     #[serde(other)]
     Unknown = 0,
@@ -96,7 +94,7 @@ impl HarnessKind {
             Self::Pi => Some(AnyHarness::Pi(pi::Pi::PI)),
             Self::Omp => Some(AnyHarness::Pi(pi::Pi::OMP)),
             Self::Vibe => Some(AnyHarness::Vibe(vibe::Vibe)),
-            Self::Unknown => None,
+            Self::Unknown | Self::GeminiApp => None,
         }
     }
 }
@@ -753,6 +751,7 @@ mod tests {
     #[case::hermes(HarnessKind::Hermes, true)]
     #[case::vibe(HarnessKind::Vibe, true)]
     #[case::antigravity(HarnessKind::Antigravity, true)]
+    #[case::gemini_app(HarnessKind::GeminiApp, false)]
     #[case::unknown(HarnessKind::Unknown, false)]
     fn a_kind_has_harness_tools_only_when_atuin_knows_the_harness(
         #[case] kind: HarnessKind,

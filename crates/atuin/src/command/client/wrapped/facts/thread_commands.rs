@@ -32,7 +32,7 @@ const fn harness_author(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Opencode => Some("opencode"),
         HarnessKind::Pi => Some("pi"),
         HarnessKind::Vibe => Some("vibe"),
-        HarnessKind::Unknown => None,
+        HarnessKind::GeminiApp | HarnessKind::Unknown => None,
     }
 }
 
