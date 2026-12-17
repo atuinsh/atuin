@@ -129,6 +129,72 @@ async fn fresh_daemon_serves_history(mut daemon: Daemon, #[case] autostart: bool
     }
 }
 
+/// Hold the first migration open until history has served a command. A fast machine
+/// with an empty database would otherwise finish before the first status probe.
+#[cfg(feature = "ai")]
+#[rstest]
+#[tokio::test]
+async fn services_remain_available_while_threads_migrate(mut daemon: Daemon) {
+    use atuin_daemon::grpc::ai::interrupt::pb::ControlAction;
+
+    daemon.env.write_config("[daemon]\nenabled = true\nautostart = false\n");
+    std::fs::create_dir_all(daemon.env.data_dir()).unwrap();
+    let db = rusqlite::Connection::open(daemon.env.data_dir().joined("threads.db")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;").unwrap();
+    daemon.start_foreground().await;
+
+    let mut history = HistoryClient::new(daemon.env.socket()).await.unwrap();
+    let (before, starting) = history.status_with_threads().await.unwrap();
+    assert!(starting);
+    assert!(output(daemon.env.atuin(&["daemon", "status"])).contains("migrating database"));
+    let mut ai = atuin_daemon::AiClient::new(daemon.env.socket()).await.unwrap();
+    assert_eq!(ai.rebuild_status().await.unwrap(), Some((0, 0)));
+
+    let mut interrupt = atuin_daemon::InterruptClient::new(daemon.env.socket()).await.unwrap();
+    let mode = interrupt.control(ControlAction::Status, None).await.unwrap().atuin_mode;
+    assert_eq!(mode, "history-only");
+
+    #[cfg(feature = "octavo")]
+    {
+        use atuin_client::ai_session::{HarnessKind, HarnessSession};
+
+        let thread = HarnessSession {
+            harness: HarnessKind::Amp,
+            session: "T-1".to_owned().into(),
+        };
+        let mut threads = atuin_daemon::ThreadsClient::new(daemon.env.socket()).await.unwrap();
+        threads.thread_started(thread, daemon.env.home()).await.unwrap();
+    }
+
+    let project = ai.project_synced();
+    tokio::pin!(project);
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut project).await.is_err());
+    let mut start = daemon.env.atuin(&["history", "start", "--", "echo during migration"]);
+    start.env("ATUIN_SESSION", SESSION);
+    let out = Process::spawn(start).wait();
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = String::from_utf8(out.stdout).unwrap();
+    daemon.env.run(&["history", "end", "--exit", "0", id.trim()]);
+
+    wait_until("history persisted during migration", || {
+        let mut list = daemon.env.atuin(&["history", "list", "--format", "{uuid}"]);
+        list.env("ATUIN_SESSION", SESSION);
+        output(list).lines().any(|row| row == id.trim())
+    });
+    assert!(history.status_with_threads().await.unwrap().1);
+    db.execute_batch("COMMIT;").unwrap();
+    tokio::time::timeout(TIMEOUT, project).await.unwrap().unwrap();
+    let (after, starting) = history.status_with_threads().await.unwrap();
+    assert!(!starting);
+    assert_eq!(before.pid, after.pid);
+    let mode = interrupt.control(ControlAction::Status, None).await.unwrap().atuin_mode;
+    assert_eq!(mode, "local");
+}
+
 /// Ending a command must not autostart the daemon: a fresh daemon has no record of a command it
 /// didn't see start, and a daemon spawned while systemd tears down the terminal's scope would miss
 /// the SIGTERM sweep and stall shutdown until SIGKILL (#4225).

@@ -762,7 +762,7 @@ fn format_hub_tail(
 /// Direct in-process retriever using `atuin-daemon`'s own `AiSessionDatabase`, `HistoryDatabase`,
 /// and (when `octavo` is compiled and enabled in `atuin.lua`) Atuin Hub gRPC search.
 pub struct DaemonRetriever {
-    ai_db: Option<AiSessionDatabase>,
+    ai_db: crate::Startup<AiSessionDatabase>,
     history_db: HistoryDatabase,
     #[cfg_attr(not(feature = "octavo"), allow(dead_code))]
     handle: DaemonHandle,
@@ -776,6 +776,14 @@ impl DaemonRetriever {
     #[must_use]
     pub fn new(
         ai_db: Option<AiSessionDatabase>,
+        history_db: HistoryDatabase,
+        handle: DaemonHandle,
+    ) -> Self {
+        Self::starting(ai_db.into(), history_db, handle)
+    }
+
+    pub(crate) fn starting(
+        ai_db: crate::Startup<AiSessionDatabase>,
         history_db: HistoryDatabase,
         handle: DaemonHandle,
     ) -> Self {
@@ -798,7 +806,7 @@ impl DaemonRetriever {
         handle: DaemonHandle,
     ) -> Self {
         Self {
-            ai_db,
+            ai_db: ai_db.into(),
             history_db,
             handle,
             hub_enabled: false,
@@ -1317,7 +1325,8 @@ impl CandidateRetriever for DaemonRetriever {
 
             // Always search local Threads DB when available (either as primary source in
             // local-only mode, or to catch very fresh local sessions not yet indexed on Hub).
-            if let Some(ai_db) = &self.ai_db {
+            let local = self.ai_db.get();
+            if let Some(ai_db) = &local {
                 #[cfg_attr(not(feature = "octavo"), allow(unused_mut))]
                 let mut local_hits =
                     Self::search_local_threads(ai_db, &primary_query, false, used_octavo_tools)
@@ -1448,7 +1457,7 @@ impl CandidateRetriever for DaemonRetriever {
             // Fetch bounded recent tail messages for the top 2 threads so the judge sees the
             // actual resolution/conclusion without loading whole transcripts into memory.
             for item in ranked.iter_mut().take(TAIL_FETCH_COUNT) {
-                if let (Some(ai_db), Some(handle)) = (&self.ai_db, &item.local_handle)
+                if let (Some(ai_db), Some(handle)) = (&local, &item.local_handle)
                     && let Ok(tail_msgs) = ai_db.conversation_tail(handle, 20).await
                 {
                     let tail =
@@ -1514,7 +1523,7 @@ impl CandidateRetriever for DaemonRetriever {
                     };
                 }
             }
-            let mode = if self.ai_db.is_some() {
+            let mode = if self.ai_db.get().is_some() {
                 "local"
             } else {
                 "history-only"
