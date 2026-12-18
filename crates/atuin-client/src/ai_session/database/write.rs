@@ -106,6 +106,10 @@ impl Writer {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let page_size: NonZeroU32 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
         conn.pragma_update(None, "wal_autocheckpoint", WAL_CHECKPOINT_BYTES / page_size)?;
+        // The writer makes most of the commits that start the WAL over, and a commit truncates the
+        // WAL only if its connection has a limit. Without one, a WAL that a long read or a
+        // `VACUUM` grew would keep its size.
+        conn.pragma_update(None, "journal_size_limit", WAL_CHECKPOINT_BYTES)?;
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),

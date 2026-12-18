@@ -2533,6 +2533,30 @@ mod tests {
         }
     }
 
+    /// This generates texts of hex words that neither compress nor repeat, so that each append
+    /// writes many pages.
+    struct HexWords(u64);
+
+    impl Default for HexWords {
+        fn default() -> Self {
+            Self(0x9e37_79b9_7f4a_7c15)
+        }
+    }
+
+    impl HexWords {
+        fn next(&mut self) -> String {
+            (0..1000)
+                .map(|_| {
+                    self.0 ^= self.0 << 13;
+                    self.0 ^= self.0 >> 7;
+                    self.0 ^= self.0 << 17;
+                    format!("{:016x}", self.0)
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    }
+
     fn three_sessions_oldest_first() -> Vec<Message> {
         (0..3)
             .map(|i| {
@@ -5762,24 +5786,12 @@ mod tests {
         let page: u32 = db::query_scalar("PRAGMA page_size").fetch_one(db.db.pool()).await.unwrap();
         assert_eq!(page, older.unwrap_or(PAGE_SIZE).bytes());
 
-        // Hex words, which neither compress nor repeat, so that each append writes many pages.
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut words = || {
-            (0..1000)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    format!("{state:016x}")
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
+        let mut words = HexWords::default();
         let wal = dir.path().join("threads.db-wal");
         let session = sample_handle();
         let mut largest = 0;
         for i in 0..APPENDS {
-            db.append(&message_in(&session, i, &words())).await.unwrap();
+            db.append(&message_in(&session, i, &words.next())).await.unwrap();
             largest = largest.max(std::fs::metadata(&wal).unwrap().len());
         }
 
@@ -5789,6 +5801,41 @@ mod tests {
             (threshold..threshold * 3 / 2).contains(&largest),
             "the WAL reached {largest} bytes"
         );
+    }
+
+    /// A reader that holds an old snapshot keeps the writer from checkpointing, so the WAL grows.
+    /// Once the reader is done, the writer's next commits truncate the WAL to its usual size.
+    #[rstest]
+    #[tokio::test]
+    async fn the_wal_shrinks_once_a_reader_lets_go_of_it() {
+        /// This many appends grow the WAL to several times its usual size.
+        const APPENDS: i64 = 300;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 =
+            reader.query_row("SELECT count(*) FROM sessions", [], |row| row.get(0)).unwrap();
+
+        let mut words = HexWords::default();
+        let wal = dir.path().join("threads.db-wal");
+        let session = sample_handle();
+        for i in 0..APPENDS {
+            db.append(&message_in(&session, i, &words.next())).await.unwrap();
+        }
+        let threshold = u64::from(WAL_CHECKPOINT_BYTES);
+        let held = std::fs::metadata(&wal).unwrap().len();
+        assert!(held > threshold * 4, "the WAL only reached {held} bytes");
+
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        // The first commit checkpoints the WAL, and the next one starts it over and truncates it.
+        for i in APPENDS..APPENDS + 2 {
+            db.append(&message_in(&session, i, &words.next())).await.unwrap();
+        }
+        let after = std::fs::metadata(&wal).unwrap().len();
+        assert!(after < threshold * 3 / 2, "the WAL stayed at {after} bytes");
     }
 
     /// The schema that Atuin 18.28 reads, which knows nothing of smolqlite.

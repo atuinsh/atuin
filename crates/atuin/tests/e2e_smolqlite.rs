@@ -267,7 +267,8 @@ async fn smolqlite_turns_on_without_a_daemon(#[future(awt)] machine: Machine) {
     assert_eq!(machine.state(), SmolqliteState::Staged);
     machine.assert_keeps_everything("before the daemon starts").await;
     machine.start_daemon();
-    assert_eq!(machine.state(), SmolqliteState::On);
+    // The daemon answers before it opens the threads database and puts the staged copy into use.
+    wait_until("the daemon puts smolqlite into use", || machine.state() == SmolqliteState::On);
     machine.assert_keeps_everything("after the daemon starts").await;
 }
 

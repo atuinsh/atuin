@@ -160,8 +160,18 @@ impl Job {
             let started = Instant::now();
             conn.execute_batch("VACUUM")?;
             // The `VACUUM` wrote the whole database to the WAL.
-            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-            info!(?space, elapsed = ?started.elapsed(), "vacuumed the threads database");
+            let busy: bool =
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+            if busy {
+                // The writer's first commits after the readers finish truncate the WAL instead.
+                warn!(
+                    ?space,
+                    elapsed = ?started.elapsed(),
+                    "vacuumed the threads database, but readers kept its WAL from being truncated"
+                );
+            } else {
+                info!(?space, elapsed = ?started.elapsed(), "vacuumed the threads database");
+            }
         }
         Ok(())
     }
