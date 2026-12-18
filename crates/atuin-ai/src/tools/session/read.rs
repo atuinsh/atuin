@@ -15,12 +15,13 @@ use jiff::tz::TimeZone;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
-use strum_macros::IntoStaticStr;
 
 use super::caller::{Caller, is_own};
 use super::{connect, is_subagent, label, link_lines, parent_line, timestamp};
 use crate::commands::session::{SelectError, harness_name, message_role, one_line, select_session};
 use crate::tools::ToolOutcome;
+
+pub use crate::commands::session::RoleArg;
 
 /// Roughly how much a multi-message page may hold (about 4k tokens) before it ends early.
 const PAGE_CHARS: usize = 16_000;
@@ -82,28 +83,6 @@ pub struct AtuinThreadsReadToolCall {
     /// most. Omit for every role.
     #[serde(default)]
     pub roles: Option<Vec<RoleArg>>,
-}
-
-/// Who a message is from, as `roles` filters it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, IntoStaticStr)]
-#[serde(rename_all = "lowercase")]
-#[strum(serialize_all = "lowercase")]
-pub enum RoleArg {
-    User,
-    Assistant,
-    Tool,
-    Harness,
-}
-
-impl From<RoleArg> for MessageRole {
-    fn from(value: RoleArg) -> Self {
-        match value {
-            RoleArg::User => Self::User,
-            RoleArg::Assistant => Self::Assistant,
-            RoleArg::Tool => Self::Tool,
-            RoleArg::Harness => Self::Harness,
-        }
-    }
 }
 
 /// Which messages a read shows: those from `roles` (any, when empty) containing every term.
