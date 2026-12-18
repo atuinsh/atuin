@@ -483,6 +483,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "toml 1.1.2+spec-1.1.0",
  "tracing",
  "tracing-futures",
@@ -492,6 +493,7 @@ dependencies = [
  "url",
  "uuid",
  "wiremock",
+ "xxhash-rust",
  "zstd",
 ]
 

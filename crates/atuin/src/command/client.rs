@@ -619,6 +619,12 @@ impl Cmd {
             #[cfg(feature = "ai")]
             Self::Ai(cmd) => cmd.log_config(settings),
 
+            // To a file only, because the causes of a failed conversion would only alarm the user.
+            Self::Config(cmd) if cmd.turns_smolqlite() => Some(LogConfig {
+                file: logs::FileConfig::from_settings(&settings.logs, &settings.logs.ai),
+                stderr: None,
+            }),
+
             Self::Internal(cmd) => cmd.log_config(),
 
             Self::Wrapped { .. } => Some(wrapped::log_config()),

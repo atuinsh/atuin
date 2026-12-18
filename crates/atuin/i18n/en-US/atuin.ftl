@@ -173,6 +173,7 @@ cmd-config-check = Check your configuration for settings that Atuin does not rec
 
         Atuin ignores settings it doesn't recognize. This command checks if your config
         contains any unrecognized settings, and prints them and exits with an error if so.
+cmd-config-enable = Turn on a feature that Atuin is still trying out
 cmd-config-types = Print the Luau types of atuin.lua and .atuin.lua config files, for your editor
     .long =
         Print the Luau types of atuin.lua and .atuin.lua config files, for your editor. The types
@@ -476,6 +477,20 @@ daemon-replacing-unresponsive = Daemon isn't answering, replacing it...
 daemon-restarted = Daemon restarted
 config-unknown-keys = { $file } contains unrecognized settings: { $keys }
 config-check-ok = { $file } has no unrecognized settings.
+smolqlite-packing = Packing the threads database...
+smolqlite-already-on = smolqlite is already enabled
+smolqlite-not-adopted = the daemon didn't switch to the packed database. Retry with `atuin config enable smolqlite`
+smolqlite-daemon-not-restarted = Could not restart the daemon ({ $error })
+smolqlite-replacing = the threads index needs to be rebuilt. Run `atuin daemon restart` and try again
+smolqlite-cancelled = packing cancelled. Nothing changed
+smolqlite-already-running = another process is packing the threads database
+smolqlite-no-database = no threads database found. Run `atuin setup --only --threads --daemon` and retry after Atuin captures a thread
+smolqlite-no-space = packing requires { $needed } of disk space. Only { $available } is free
+smolqlite-other-schema = the threads database needs an upgrade. Run `atuin daemon restart` and try again
+smolqlite-unreadable = could not read the threads database. Nothing changed
+smolqlite-failed = could not pack the threads database. Nothing changed
+smolqlite-state-unreadable = could not check whether smolqlite is enabled
+smolqlite-log = See the latest `{ $name }.*` file in `{ $dir }`
 config-managed-daemon-restart-failed = could not restart the Atuin daemon: { $error }
 import-banner =
             Atuin         

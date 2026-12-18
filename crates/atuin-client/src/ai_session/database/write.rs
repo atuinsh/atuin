@@ -15,17 +15,18 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, Row, TransactionBehavior};
 use tracing::{info, warn};
 
+use super::damage::CheckDamage as _;
 use super::query::{FromRow, query, query_as, query_scalar};
 use super::watermark::BUMP_GENERATION;
 use super::{
-    AiSessionDatabase, Appended, CallRow, Claimant, DbError, Generation, IdKey, Inflater,
-    SessionKey, Tokens, WAL_CHECKPOINT_BYTES,
+    AiSessionDatabase, Appended, COMPRESS_THRESHOLD, CallRow, Claimant, ContentFormat, Damage,
+    DbError, Generation, IdKey, Inflater, SessionKey, Tokens, WAL_CHECKPOINT_BYTES, ZSTD_LEVEL,
 };
 use crate::ai_session::{AtuinSessionId, ContentBlocks, Message, ReprojectProgress, SourceId};
 
 /// Content block kinds that [`AiSessionDatabase::searchable_body`] indexes: messages carrying only
 /// other bits (e.g. `TOOL_RESULT`, `REASONING_SUMMARY`) have empty searchable bodies and can be
-/// skipped without reading their content during backfill.
+/// skipped without reading or decompressing their `content_z` overflow blobs during backfill.
 const SEARCHABLE_BLOCKS: i64 = ContentBlocks::TEXT
     | ContentBlocks::REASONING
     | ContentBlocks::TOOL_USE
@@ -40,13 +41,12 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Prepared statements kept per connection: more than the write path has.
 const STATEMENT_CACHE: usize = 64;
 
-const INFLATE_BATCH_ROWS: i64 = 4096;
-
 /// The sidecar's writing connection, shared by clones. Writes take turns on it.
 #[derive(Debug, Clone)]
 pub(super) struct Writer {
     conn: Arc<Mutex<Connection>>,
     interned: Arc<Mutex<Interned>>,
+    damage: Damage,
 }
 
 /// The `interned` ids this writer has looked up or stored, so the few values a session repeats
@@ -99,7 +99,7 @@ impl Interned {
 impl Writer {
     /// Open `location`, a file the sqlx pool has created or a shared in-memory database's URI,
     /// set up as the pool's connections are.
-    pub(super) fn open(location: &str) -> Result<Self, DbError> {
+    pub(super) fn open(location: &str, damage: Damage) -> Result<Self, DbError> {
         let conn = Connection::open(location)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -110,6 +110,7 @@ impl Writer {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             interned: Arc::default(),
+            damage,
         })
     }
 
@@ -138,7 +139,7 @@ impl Writer {
             write(&mut conn)
         });
         match task.await {
-            Ok(result) => result,
+            Ok(result) => result.checked(&self.damage),
             Err(err) => match err.try_into_panic() {
                 Ok(panic) => std::panic::resume_unwind(panic),
                 Err(_) => Err(DbError::WriterCancelled),
@@ -194,12 +195,12 @@ impl FromRow for CallRow {
 }
 
 /// A message made ready to append: what storing it derives from the message alone (its
-/// encodings and search text), worked out ahead of the writer, on any thread.
+/// encodings, compressed content and search text), worked out ahead of the writer, on any thread.
 #[derive(Debug, Clone)]
 pub struct PreparedMessage {
     msg: Message,
     role: String,
-    content: String,
+    content: StoredContent,
     blocks: ContentBlocks,
     stop_reason: Option<String>,
     title_change: Option<String>,
@@ -209,10 +210,11 @@ pub struct PreparedMessage {
 }
 
 impl PreparedMessage {
-    pub fn new(msg: Message) -> Result<Self, DbError> {
+    /// Prepare `msg` for a database in `format` (see [`AiSessionDatabase::format`]).
+    pub fn new(msg: Message, format: ContentFormat) -> Result<Self, DbError> {
         Ok(Self {
             role: serde_json::to_string(&msg.role)?,
-            content: serde_json::to_string(&msg.content)?,
+            content: StoredContent::new(serde_json::to_string(&msg.content)?, format)?,
             blocks: ContentBlocks::of(&msg.content),
             stop_reason: msg.stop_reason.as_ref().map(serde_json::to_string).transpose()?,
             title_change: msg.title_change.as_ref().map(serde_json::to_string).transpose()?,
@@ -221,6 +223,61 @@ impl PreparedMessage {
             last_reply: AiSessionDatabase::reply_text(&msg),
             msg,
         })
+    }
+}
+
+/// The JSON of a message's content, as the `messages` columns of a [`ContentFormat`] hold it.
+#[derive(Debug, Clone)]
+enum StoredContent {
+    /// `content` and `content_z`, one of which holds the content.
+    PerRow(String, Option<Vec<u8>>),
+    /// `content_inline`, where a row waits until smolqlite packs it.
+    Inline(String),
+}
+
+impl StoredContent {
+    fn new(json: String, format: ContentFormat) -> Result<Self, DbError> {
+        match format {
+            ContentFormat::Smolqlite => Ok(Self::Inline(json)),
+            ContentFormat::PerRow if json.len() < COMPRESS_THRESHOLD => {
+                Ok(Self::PerRow(json, None))
+            }
+            ContentFormat::PerRow => {
+                let compressed = zstd::stream::encode_all(json.as_bytes(), ZSTD_LEVEL)
+                    .map_err(DbError::Compress)?;
+                Ok(Self::PerRow(String::new(), Some(compressed)))
+            }
+        }
+    }
+
+    /// The statement that inserts a message, which takes this content as its last parameters.
+    const fn insert(&self) -> &'static str {
+        macro_rules! insert {
+            ($columns:literal, $placeholders:literal) => {
+                concat!(
+                    "INSERT INTO messages (
+                        id, harness, session, source_key, parent_harness, \
+                     parent_session_key,
+                        parent_source_key, timestamp, role, cwd, git_branch, model, \
+                     usage_input,
+                        usage_output, usage_cache_read, usage_cache_write, \
+                     usage_reasoning,
+                        stop_reason, usage_present, turn_id, title_change, host, \
+                     blocks, provider,
+                        ",
+                    $columns,
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                     ?,
+                        ?, ",
+                    $placeholders,
+                    ") ON CONFLICT(session, source_key) DO NOTHING"
+                )
+            };
+        }
+        match self {
+            Self::PerRow(..) => insert!("content, content_z", "?, ?"),
+            Self::Inline(_) => insert!("content_inline", "?"),
+        }
     }
 }
 
@@ -233,63 +290,36 @@ pub struct NewRow {
 }
 
 impl AiSessionDatabase {
-    pub(super) async fn inflate_legacy_content(&self) -> Result<(), DbError> {
-        self.write(Self::inflate_legacy_content_sync).await
-    }
-
-    fn inflate_legacy_content_sync(conn: &mut Connection) -> Result<(), DbError> {
-        let legacy: bool = query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('messages') WHERE name = 'content_z')",
+    /// Undo the per-row compression of up to `limit` messages after the message `after`, in
+    /// `seq` order, and return the last of them, or `None` if there are no more.
+    pub(super) fn inflate_batch(
+        conn: &Connection,
+        inflater: &mut Inflater,
+        after: i64,
+        limit: i64,
+    ) -> Result<Option<i64>, DbError> {
+        let tx = conn.unchecked_transaction()?;
+        let rows: Vec<(i64, Vec<u8>)> = query_as(
+            "SELECT seq, content_z FROM messages WHERE seq > ? AND content_z IS NOT NULL ORDER BY \
+             seq LIMIT ?",
         )
-        .fetch_one(conn)?;
-        if !legacy {
-            return Ok(());
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&tx)?;
+        for (seq, bytes) in &rows {
+            // Content that doesn't inflate becomes empty, which readers skip as they skipped it
+            // before.
+            let content = inflater.inflate(bytes).unwrap_or_else(|err| {
+                warn!(?err, seq, "skipping thread content that does not inflate");
+                ""
+            });
+            query("UPDATE messages SET content = ?, content_z = NULL WHERE seq = ?")
+                .bind(content)
+                .bind(seq)
+                .execute(&tx)?;
         }
-
-        let started = Instant::now();
-        let mut inflater = Inflater::new();
-        let (mut after, mut inflated, mut damaged) = (0_i64, 0_u64, 0_u64);
-        loop {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let rows: Vec<(i64, Vec<u8>)> = query_as(
-                "SELECT seq, content_z FROM messages WHERE seq > ? AND content_z IS NOT NULL \
-                 ORDER BY seq LIMIT ?",
-            )
-            .bind(after)
-            .bind(INFLATE_BATCH_ROWS)
-            .fetch_all(&tx)?;
-            let Some(&(last, _)) = rows.last() else {
-                break;
-            };
-            for (seq, bytes) in &rows {
-                // A row that does not inflate is left for readers to skip, as they skipped it
-                // before: its `content` is empty, which no reader decodes.
-                let content = match inflater.inflate(bytes) {
-                    Ok(content) => content,
-                    Err(err) => {
-                        warn!(?err, seq, "skipping thread content that does not inflate");
-                        damaged += 1;
-                        continue;
-                    }
-                };
-                query("UPDATE messages SET content = ?, content_z = NULL WHERE seq = ?")
-                    .bind(content)
-                    .bind(seq)
-                    .execute(&tx)?;
-                inflated += 1;
-            }
-            tx.commit()?;
-            after = last;
-        }
-        if inflated + damaged > 0 {
-            info!(
-                inflated,
-                damaged,
-                elapsed = ?started.elapsed(),
-                "inflated per-row compressed thread content for smolqlite"
-            );
-        }
-        Ok(())
+        tx.commit()?;
+        Ok(rows.last().map(|&(last, _)| last))
     }
 
     /// If migration 10 left `search_index_ready = 0` on an upgraded schema-9 sidecar, populate
@@ -392,8 +422,9 @@ impl AiSessionDatabase {
         {
             let mut read_stmt = tx.prepare(
                 "SELECT seq, session, role, blocks, CASE WHEN (blocks & ?1) != 0 OR (blocks = 0 \
-                 AND content != '[]') THEN content ELSE '' END, cwd, git_branch, model FROM \
-                 messages ORDER BY seq",
+                 AND content != '[]') THEN content ELSE '' END, CASE WHEN (blocks & ?1) != 0 OR \
+                 (blocks = 0 AND content_z IS NOT NULL) THEN content_z ELSE NULL END, cwd, \
+                 git_branch, model FROM messages ORDER BY seq",
             )?;
             let mut insert_meta = tx.prepare(
                 "INSERT INTO msg_meta (seq, session, role, blocks) VALUES (?1, ?2, ?3, ?4)",
@@ -408,9 +439,10 @@ impl AiSessionDatabase {
                 let role: i64 = row.get(2)?;
                 let blocks: i64 = row.get(3)?;
                 let content: String = row.get(4)?;
-                let cwd: Option<i64> = row.get(5)?;
-                let git_branch: Option<i64> = row.get(6)?;
-                let model: Option<i64> = row.get(7)?;
+                let content_z: Option<Vec<u8>> = row.get(5)?;
+                let cwd: Option<i64> = row.get(6)?;
+                let git_branch: Option<i64> = row.get(7)?;
+                let model: Option<i64> = row.get(8)?;
 
                 if cwd.is_some() || git_branch.is_some() || model.is_some() {
                     let entry = session_meta_ids.entry(session).or_default();
@@ -425,8 +457,8 @@ impl AiSessionDatabase {
                     }
                 }
 
-                if !content.is_empty() {
-                    match Self::body_from_parts(&content, None, None, None) {
+                if !content.is_empty() || content_z.is_some() {
+                    match Self::body_from_parts(content, content_z, None, None, None) {
                         Ok(body) if !body.trim().is_empty() => {
                             insert_meta.execute(rusqlite::params![seq, session, role, blocks])?;
                             insert_fts.execute(rusqlite::params![seq, &body])?;
@@ -590,42 +622,38 @@ impl AiSessionDatabase {
         };
 
         let role_id = interned.id(conn, Some(&prepared.role))?;
-        let inserted = query(
-            "INSERT INTO messages (
-                id, harness, session, source_key, parent_harness, parent_session_key,
-                parent_source_key, timestamp, role, content_inline, cwd, git_branch, model,
-                usage_input, usage_output, usage_cache_read, usage_cache_write,
-                usage_reasoning, stop_reason, usage_present, turn_id, title_change, host, blocks,
-                provider
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(session, source_key) DO NOTHING",
-        )
-        .bind(id)
-        .bind(harness)
-        .bind(session)
-        .bind(IdKey::from(&msg.source_id))
-        .bind(parent_harness)
-        .bind(msg.parent.as_ref().map(|parent| IdKey::from(&parent.session)))
-        .bind(msg.parent_source_id.as_ref().map(IdKey::from))
-        .bind(timestamp)
-        .bind(role_id)
-        .bind(&prepared.content)
-        .bind(interned.id(conn, cwd.as_deref())?)
-        .bind(interned.id(conn, msg.git_branch.as_deref())?)
-        .bind(interned.id(conn, msg.model.as_deref())?)
-        .bind(usage_input)
-        .bind(usage_output)
-        .bind(usage_cache_read)
-        .bind(usage_cache_write)
-        .bind(usage_reasoning)
-        .bind(prepared.stop_reason.as_deref())
-        .bind(i64::from(msg.usage.is_some()))
-        .bind(msg.turn_id.as_deref())
-        .bind(prepared.title_change.as_deref())
-        .bind(interned.id(conn, host.as_deref())?)
-        .bind(prepared.blocks.0)
-        .bind(interned.id(conn, msg.provider.as_deref())?)
-        .execute(conn)?;
+        let insert = query(prepared.content.insert())
+            .bind(id)
+            .bind(harness)
+            .bind(session)
+            .bind(IdKey::from(&msg.source_id))
+            .bind(parent_harness)
+            .bind(msg.parent.as_ref().map(|parent| IdKey::from(&parent.session)))
+            .bind(msg.parent_source_id.as_ref().map(IdKey::from))
+            .bind(timestamp)
+            .bind(role_id)
+            .bind(interned.id(conn, cwd.as_deref())?)
+            .bind(interned.id(conn, msg.git_branch.as_deref())?)
+            .bind(interned.id(conn, msg.model.as_deref())?)
+            .bind(usage_input)
+            .bind(usage_output)
+            .bind(usage_cache_read)
+            .bind(usage_cache_write)
+            .bind(usage_reasoning)
+            .bind(prepared.stop_reason.as_deref())
+            .bind(i64::from(msg.usage.is_some()))
+            .bind(msg.turn_id.as_deref())
+            .bind(prepared.title_change.as_deref())
+            .bind(interned.id(conn, host.as_deref())?)
+            .bind(prepared.blocks.0)
+            .bind(interned.id(conn, msg.provider.as_deref())?);
+        let insert = match &prepared.content {
+            StoredContent::PerRow(content, content_z) => {
+                insert.bind(content).bind(content_z.as_deref())
+            }
+            StoredContent::Inline(content) => insert.bind(content),
+        };
+        let inserted = insert.execute(conn)?;
 
         if inserted.rows_affected() == 0 {
             // A row stored without a host learns it when the reproject replays its record.

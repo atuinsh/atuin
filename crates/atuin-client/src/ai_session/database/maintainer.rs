@@ -2,36 +2,53 @@ use std::time::{Duration, Instant};
 
 use bytesize::ByteSize;
 use futures::future::join_all;
-use rusqlite::Connection;
+use rusqlite::{Connection, ffi};
 use strum::IntoEnumIterator as _;
 use strum_macros::EnumIter;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::DbError;
 use super::query::query_scalar;
+use super::search::Reader;
 use super::write::Writer;
 
+/// Packs the sidecar of [`ContentFormat::Smolqlite`] as it grows, and looks for damage to it.
+///
+/// [`ContentFormat::Smolqlite`]: super::ContentFormat::Smolqlite
 #[derive(Debug)]
 pub(super) struct Maintainer {
-    _task: JoinSet<()>,
+    stop: CancellationToken,
+    task: JoinSet<()>,
 }
 
 impl Maintainer {
-    pub(super) fn spawn(writer: Writer) -> Self {
+    pub(super) fn spawn(writer: Writer, reader: Reader) -> Self {
+        let stop = CancellationToken::new();
         Self {
-            _task: JoinSet::from_iter([Self::maintain(writer)]),
+            task: JoinSet::from_iter([Self::maintain(writer, reader, stop.clone())]),
+            stop,
         }
     }
 
-    async fn maintain(writer: Writer) {
-        // In order, so that a sidecar that was just upgraded shrinks now: the vacuum reclaims the
+    /// Stop once the job that is running has finished, and let go of the database.
+    pub(super) async fn stop(mut self) {
+        self.stop.cancel();
+        while self.task.join_next().await.is_some() {}
+    }
+
+    async fn maintain(writer: Writer, reader: Reader, stop: CancellationToken) {
+        // In order, so that a sidecar that has much to pack shrinks now: the vacuum reclaims the
         // space that packing frees.
         for job in Job::iter() {
-            job.attempt(&writer).await;
+            if stop.is_cancelled() {
+                return;
+            }
+            job.attempt(&writer, &reader, &stop).await;
         }
-        join_all(Job::iter().map(|job| job.repeat(&writer))).await;
+        join_all(Job::iter().map(|job| job.repeat(&writer, &reader, &stop))).await;
     }
 }
 
@@ -39,10 +56,13 @@ impl Maintainer {
 pub(super) enum Job {
     Pack,
     Vacuum,
+    /// Read the whole file for damage, so that the next daemon that starts replaces a damaged
+    /// sidecar.
+    Check,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Progress {
+pub(super) enum Progress {
     Done,
     MoreToDo,
 }
@@ -54,49 +74,87 @@ impl Job {
         match self {
             Self::Pack => Duration::from_mins(1),
             Self::Vacuum => Duration::from_hours(1),
+            Self::Check => Duration::from_hours(24),
         }
     }
 
-    async fn repeat(self, writer: &Writer) {
+    async fn repeat(self, writer: &Writer, reader: &Reader, stop: &CancellationToken) {
         let period = self.period();
         let mut due = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         due.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            due.tick().await;
-            self.attempt(writer).await;
+            tokio::select! {
+                _ = due.tick() => {}
+                () = stop.cancelled() => return,
+            }
+            self.attempt(writer, reader, stop).await;
         }
     }
 
-    async fn attempt(self, writer: &Writer) {
-        if let Err(err) = self.run(writer).await {
+    async fn attempt(self, writer: &Writer, reader: &Reader, stop: &CancellationToken) {
+        if let Err(err) = self.run(writer, reader, stop).await {
             warn!(?err, job = ?self, retry_in = ?self.period(), "threads database maintenance failed");
         }
     }
 
-    pub(super) async fn run(self, writer: &Writer) -> Result<(), DbError> {
-        while writer.run(move |conn| self.step(conn)).await? == Progress::MoreToDo {}
-        Ok(())
-    }
-
-    fn step(self, conn: &Connection) -> Result<Progress, DbError> {
+    async fn run(
+        self,
+        writer: &Writer,
+        reader: &Reader,
+        stop: &CancellationToken,
+    ) -> Result<(), DbError> {
         match self {
-            Self::Pack => Self::pack(conn),
-            Self::Vacuum => Self::vacuum(conn),
+            Self::Pack => Self::pack_all(writer, stop).await,
+            Self::Vacuum => writer.run(|conn| Self::vacuum(conn)).await,
+            Self::Check => reader.run(Self::check).await,
         }
     }
 
-    fn pack(conn: &Connection) -> Result<Progress, DbError> {
+    /// Pack everything, or until `stop` is cancelled.
+    pub(super) async fn pack_all(writer: &Writer, stop: &CancellationToken) -> Result<(), DbError> {
+        while !stop.is_cancelled()
+            && writer.run(|conn| Self::pack(conn)).await? == Progress::MoreToDo
+        {}
+        Ok(())
+    }
+
+    pub(super) fn pack(conn: &Connection) -> Result<Progress, DbError> {
+        Self::pack_within(conn, Self::PACK_BUDGET_MS)
+    }
+
+    /// Pack for about `budget_ms`.
+    pub(super) fn pack_within(conn: &Connection, budget_ms: u16) -> Result<Progress, DbError> {
         let started = Instant::now();
-        conn.query_row("SELECT smolqlite_service(?)", [Self::PACK_BUDGET_MS], |_| Ok(()))?;
+        conn.query_row("SELECT smolqlite_service(?)", [budget_ms], |_| Ok(()))?;
         // `smolqlite_service` doesn't say whether it finished, only stops once its budget is spent.
-        if started.elapsed() < Duration::from_millis(Self::PACK_BUDGET_MS.into()) {
+        if started.elapsed() < Duration::from_millis(budget_ms.into()) {
             Ok(Progress::Done)
         } else {
             Ok(Progress::MoreToDo)
         }
     }
 
-    fn vacuum(conn: &Connection) -> Result<Progress, DbError> {
+    /// Fails with an error that means damage if any of the file or of the packed content is damaged.
+    pub(super) fn check(conn: &Connection) -> Result<(), DbError> {
+        Self::check_file(conn)?;
+        // SQLite can't tell that the bytes of a chunk are wrong.
+        conn.query_row("SELECT sum(length(content)) FROM messages", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// Fails with an error that means damage if SQLite finds any.
+    pub(super) fn check_file(conn: &Connection) -> Result<(), DbError> {
+        let found: String = query_scalar("PRAGMA quick_check(1)").fetch_one(conn)?;
+        if found == "ok" {
+            return Ok(());
+        }
+        Err(DbError::Write(rusqlite::Error::SqliteFailure(
+            ffi::Error::new(ffi::SQLITE_CORRUPT),
+            Some(found),
+        )))
+    }
+
+    fn vacuum(conn: &Connection) -> Result<(), DbError> {
         let space = Space::measure(conn)?;
         if space.worth_vacuuming() {
             let started = Instant::now();
@@ -105,7 +163,7 @@ impl Job {
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
             info!(?space, elapsed = ?started.elapsed(), "vacuumed the threads database");
         }
-        Ok(Progress::Done)
+        Ok(())
     }
 }
 

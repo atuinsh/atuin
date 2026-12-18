@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 #[cfg(feature = "ai")]
-use atuin_client::ai_session::{AiSessionDatabase, AiSessionStore};
+use atuin_client::ai_session::{AiSessionDatabase, AiSessionStore, ThreadsFiles};
 use atuin_client::database::Sqlite as HistoryDatabase;
 use atuin_client::history::store::HistoryStore;
 use atuin_client::record::sqlite_store::SqliteStore;
@@ -50,7 +50,7 @@ pub mod service;
 #[cfg(feature = "ai")]
 pub mod session_capture;
 mod sync;
-
+#[cfg(feature = "ai")]
 // Re-export core daemon types for convenience
 // Re-export client helpers
 #[cfg(feature = "ai")]
@@ -223,7 +223,6 @@ pub async fn boot(
             capture_tx.send_replace(Some(Arc::new(capture)));
         }
     }));
-
     #[cfg(feature = "ai")]
     let interrupt_engine = {
         let retriever = Arc::new(interrupt::retrieve::DaemonRetriever::starting(
@@ -342,28 +341,15 @@ pub async fn boot(
 
 #[cfg(feature = "ai")]
 async fn open_threads(settings: &Settings) -> Option<AiSessionDatabase> {
-    // A rename that failed midway can leave the WAL apart from its database, so open neither.
-    let migrated = atuin_client::ai_session::migrate_sidecar_name(settings);
-    let ai_session_db_path = atuin_client::ai_session::sidecar_path(settings);
-    match migrated {
+    match ThreadsFiles::new(settings).open().await {
+        Ok(db) => Some(db),
         Err(err) => {
             tracing::error!(
                 ?err,
-                "failed to rename ai_session_sidecar.db to threads.db; capture is disabled"
+                "failed to open the ai-session sidecar; ai-session capture is disabled"
             );
             None
         }
-        Ok(()) => match AiSessionDatabase::open(&ai_session_db_path).await {
-            Ok(db) => Some(db),
-            Err(err) => {
-                tracing::error!(
-                    ?err,
-                    path = ?ai_session_db_path,
-                    "failed to open the ai-session sidecar; ai-session capture is disabled"
-                );
-                None
-            }
-        },
     }
 }
 

@@ -135,7 +135,7 @@ async fn read_thread_commands(
     use atuin_client::ai_session::AiSessionDatabase;
     use tracing::debug;
 
-    let path = settings.threads_db_path();
+    let path = atuin_client::ai_session::sidecar_path(settings);
     if !path.exists() {
         return Vec::new();
     }
@@ -222,7 +222,7 @@ async fn read_threads(
 
     use super::threads::load_threads;
 
-    let path = settings.threads_db_path();
+    let path = atuin_client::ai_session::sidecar_path(settings);
     if !path.exists() {
         debug!("no threads database at {}", path.display());
         return Ok(None);

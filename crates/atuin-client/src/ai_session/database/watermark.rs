@@ -21,7 +21,8 @@ use sqlx::SqliteConnection;
 use tracing::warn;
 use uuid::Uuid;
 
-use super::{AiSessionDatabase, DbError};
+use super::damage::CheckDamage as _;
+use super::{AiSessionDatabase, ContentFormat, DbError};
 
 /// Record an invalidation: the statement [`AiSessionDatabase::bump_generation`] runs, for the
 /// writer to run too.
@@ -53,7 +54,8 @@ impl AiSessionDatabase {
              FROM reproject_watermark",
         )
         .fetch_all(self.db.pool())
-        .await?;
+        .await
+        .checked(&self.damage)?;
 
         let mut marks = HashMap::with_capacity(rows.len());
         for (rowid, host, tag, idx, record_id) in rows {
@@ -75,7 +77,8 @@ impl AiSessionDatabase {
                 .bind(&tag)
                 .bind(&record_id)
                 .execute(self.db.pool())
-                .await?;
+                .await
+                .checked(&self.damage)?;
                 continue;
             };
             let (host, record_id, idx) = (host_id, record_uuid, mark_idx);
@@ -93,7 +96,8 @@ impl AiSessionDatabase {
         let generation: i64 =
             db::query_scalar("SELECT generation FROM projection_state WHERE id = 0")
                 .fetch_one(self.db.pool())
-                .await?;
+                .await
+                .checked(&self.damage)?;
         Ok(Generation(generation))
     }
 
@@ -117,22 +121,21 @@ impl AiSessionDatabase {
         // Each statement tests the generation as it writes, so an invalidation lands either
         // before it (and the write does nothing) or after it (and clears what it wrote).
         let done = match from {
-            Some(from) => {
-                db::query(
-                    "UPDATE reproject_watermark SET idx = ?, record_id = ? WHERE host = ? AND tag \
-                     = ? AND idx = ? AND record_id = ? AND (SELECT generation FROM \
-                     projection_state WHERE id = 0) = ?",
-                )
-                .bind(idx)
-                .bind(record_id)
-                .bind(host)
-                .bind(series.tag.as_str())
-                .bind(i64::try_from(from.idx).unwrap_or(i64::MAX))
-                .bind(from.record_id.as_hyphenated().to_string())
-                .bind(generation.0)
-                .execute(self.db.pool())
-                .await?
-            }
+            Some(from) => db::query(
+                "UPDATE reproject_watermark SET idx = ?, record_id = ? WHERE host = ? AND tag = ? \
+                 AND idx = ? AND record_id = ? AND (SELECT generation FROM projection_state WHERE \
+                 id = 0) = ?",
+            )
+            .bind(idx)
+            .bind(record_id)
+            .bind(host)
+            .bind(series.tag.as_str())
+            .bind(i64::try_from(from.idx).unwrap_or(i64::MAX))
+            .bind(from.record_id.as_hyphenated().to_string())
+            .bind(generation.0)
+            .execute(self.db.pool())
+            .await
+            .checked(&self.damage)?,
             None => {
                 // The `WHERE` also settles the upsert's parsing ambiguity after a `SELECT`.
                 db::query(
@@ -146,7 +149,8 @@ impl AiSessionDatabase {
                 .bind(record_id)
                 .bind(generation.0)
                 .execute(self.db.pool())
-                .await?
+                .await
+                .checked(&self.damage)?
             }
         };
 
@@ -205,7 +209,7 @@ impl AiSessionDatabase {
             return Ok(());
         }
 
-        smolqlite::register()?;
+        ContentFormat::of(path)?.load()?;
         let sqlite = Sqlite::builder(path.as_os_str()).restrict_permissions().open().await?;
         let result = Self::invalidate_tables(&sqlite).await;
         sqlite.pool().close().await;
@@ -225,6 +229,11 @@ impl AiSessionDatabase {
     /// each native transcript was read into the record store, which this does not change. Callers
     /// hold [`Self::lock_local_projection`] so no capture is midway.
     pub async fn reset(&self) -> Result<(), DbError> {
+        // First, and durably: the database from before smolqlite still holds what this deletes,
+        // and going back to it would bring that back.
+        if let Some(fallback) = &self.fallback {
+            fallback.remove()?;
+        }
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         // Contentless: their rows cannot be read back to delete, but can be dropped at once.
         db::query("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')")

@@ -136,10 +136,10 @@ impl Sqlite {
         self.info.get().await
     }
 
-    /// Close the underlying connection pool.
-    #[cfg(feature = "test-utils")]
+    /// Close every connection to the database, and wait until they are closed.
     pub async fn close(&self) {
         self.pool.close().await;
+        self.compactor.stop().await;
     }
 }
 

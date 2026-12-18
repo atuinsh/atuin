@@ -658,8 +658,10 @@ impl Sink {
             return Ok(Vec::new());
         }
         let all = Arc::clone(msgs);
-        let prepared =
-            map_parallel((0..msgs.len()).collect(), move |i| PreparedMessage::new(all[i].clone()));
+        let format = self.sidecar.format();
+        let prepared = map_parallel((0..msgs.len()).collect(), move |i| {
+            PreparedMessage::new(all[i].clone(), format)
+        });
         let prepared: Vec<_> = prepared.await.into_iter().collect::<Result<_, _>>()?;
         // An invalidation (`atuin store` rewriting the record store) only asks for a replay, which
         // these rows survive: project them all the same.

@@ -17,7 +17,7 @@ sync = ["reqwest", "dep:reqwest-middleware", "dep:http"]
 hub = ["reqwest"]
 daemon = []
 check-update = []
-ai = ["atuin-common/ai", "dep:bytesize", "dep:smolqlite"]
+ai = ["atuin-common/ai", "dep:bytesize", "dep:smolqlite", "dep:xxhash-rust"]
 octavo = ["ai", "dep:mlua"]
 # Derive the protobuf enum traits on domain enums the daemon and atuin-octavo extern-path into
 # their codegen.
@@ -77,6 +77,7 @@ parking_lot = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-futures = { workspace = true }
 unicode-normalization = { workspace = true }
@@ -103,6 +104,7 @@ strum_macros = { workspace = true }
 terminal-colorsaurus = { workspace = true }
 
 # packfiles, and ai-session record bodies
+xxhash-rust = { workspace = true, optional = true }
 zstd = { workspace = true }
 
 [dev-dependencies]

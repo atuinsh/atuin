@@ -96,16 +96,20 @@ where
 #[macro_export]
 macro_rules! __atuin_db_migrate {
     ($pool:expr, $dir:literal) => {
-        $crate::__atuin_db_migrate!(@ $pool, $dir, run())
+        $crate::__atuin_db_migrate!(
+            $pool,
+            with = {
+                #[allow(clippy::disallowed_macros)]
+                let migrator = ::sqlx::migrate!($dir);
+                migrator
+            }
+        )
     };
-    ($pool:expr, $dir:literal, to = $version:expr) => {
-        $crate::__atuin_db_migrate!(@ $pool, $dir, run_to($version))
-    };
-    (@ $pool:expr, $dir:literal, $run:ident($($version:expr)?)) => {{
+    ($pool:expr,with = $migrator:expr) => {{
         let pool = $pool;
+        let migrator = $migrator;
         async move {
-            #[allow(clippy::disallowed_macros)]
-            ::sqlx::migrate!($dir).$run($($version,)? pool).await?;
+            migrator.run(pool).await?;
             let mut conn = ::sqlx::Acquire::acquire(pool)
                 .await
                 .map_err(::sqlx::migrate::MigrateError::Execute)?;

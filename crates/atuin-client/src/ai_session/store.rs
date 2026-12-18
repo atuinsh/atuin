@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 use typed_builder::TypedBuilder;
 
 use crate::ai_session::database::{
-    AiSessionDatabase, DbError, Generation, NewRow, PreparedMessage, Watermark,
+    AiSessionDatabase, ContentFormat, DbError, Generation, NewRow, PreparedMessage, Watermark,
 };
 use crate::ai_session::{HarnessKind, Message};
 use crate::record::decode::{decode_parallel, map_parallel};
@@ -473,9 +473,15 @@ impl AiSessionStore {
     }
 
     /// [`Self::decode`] `record`, and prepare it for the sidecar, which the caller appends it to.
-    fn project(key: &Key, record: &Record<EncryptedData>) -> Result<Projected, DbError> {
+    fn project(
+        key: &Key,
+        record: &Record<EncryptedData>,
+        format: ContentFormat,
+    ) -> Result<Projected, DbError> {
         Ok(match Self::decode(key, record) {
-            Decoded::Message(msg) => Projected::Append(Box::new(PreparedMessage::new(*msg)?)),
+            Decoded::Message(msg) => {
+                Projected::Append(Box::new(PreparedMessage::new(*msg, format)?))
+            }
             Decoded::Held => Projected::Held,
             Decoded::Skipped => Projected::Skipped,
         })
@@ -759,7 +765,7 @@ impl AiSessionStore {
         // read: as every page after the one replaying is, between pages.
         let mut page = {
             let _local = self.lock_if_local(db, series.host_id).await;
-            self.read_page(series, next).await?
+            self.read_page(series, next, db.format()).await?
         };
         while let Some(&(tail, _, _)) = page.last() {
             let page_len = page.len() as u64;
@@ -787,8 +793,10 @@ impl AiSessionStore {
             // in one transaction (committing each row alone is most of a replay's cost), while
             // the next one is read and decoded.
             let local = self.lock_if_local(db, series.host_id).await;
-            let (new, following) =
-                tokio::join!(db.append_all(msgs, generation), self.read_page(series, next));
+            let (new, following) = tokio::join!(
+                db.append_all(msgs, generation),
+                self.read_page(series, next, db.format())
+            );
             drop(local);
             let Some(new) = new? else {
                 warn!(host = %series.host_id, "ai-session sidecar invalidated under reproject");
@@ -823,11 +831,12 @@ impl AiSessionStore {
         &self,
         series: &RecordSeriesKey,
         from: RecordIdx,
+        format: ContentFormat,
     ) -> Result<Vec<(RecordIdx, RecordId, Result<Projected, DbError>)>, BuildError> {
         let records = self.store.next(series, from, REPROJECT_PAGE).await?;
         let key = self.key.clone();
         Ok(decode_parallel(records, move |record| {
-            (record.idx, record.id, Self::project(&key, &record))
+            (record.idx, record.id, Self::project(&key, &record, format))
         })
         .await)
     }
