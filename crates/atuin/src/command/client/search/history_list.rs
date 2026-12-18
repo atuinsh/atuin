@@ -306,6 +306,7 @@ static SLICES: &str = " > 1 2 3 4 5 6 7 8 9   ";
 
 impl DrawState<'_> {
     fn render_empty_row(&mut self) {
+        self.paint_selected_row_background();
         self.index();
         self.draw(
             self.history_highlighter.search_input,
@@ -568,5 +569,56 @@ impl DrawState<'_> {
 
         let w = usize::conv(self.list_area.width - self.x);
         self.x += self.buf.set_stringn(cx, cy, s, w, style).0 - cx;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use atuin_client::settings::{SearchMode, Settings};
+    use atuin_client::theme::ThemeManager;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    fn empty_ultracompact_prompt_has_a_full_background(#[values(false, true)] inverted: bool) {
+        let mut themes = ThemeManager::builtin_only();
+        let theme = themes.load_theme("default");
+        let engine = super::super::engines::engine(SearchMode::Fuzzy, &Arc::new(Settings::utc()));
+        let background = Color::Rgb(54, 58, 79);
+        let area = Rect::new(2, 2, 32, 2);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 40, 6));
+        HistoryList::new(
+            &[],
+            inverted,
+            false,
+            Some(background),
+            &|| Timestamp::UNIX_EPOCH,
+            &TimeZone::UTC,
+            " > ",
+            theme,
+            HistoryHighlighter {
+                engine: &engine,
+                search_input: "unmatched",
+            },
+            false,
+            true,
+            &[],
+        )
+        .ultracompact(true)
+        .render(area, &mut buffer, &mut ListState::default());
+
+        let y = if inverted {
+            area.top()
+        } else {
+            area.bottom() - 1
+        };
+        assert_eq!(buffer[(5, y)].symbol(), "u");
+        for x in area.left()..area.right() {
+            assert_eq!(buffer[(x, y)].bg, background);
+        }
+        assert_eq!(buffer[(area.right(), y)].bg, Color::Reset);
     }
 }
