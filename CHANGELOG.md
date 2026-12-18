@@ -2,6 +2,66 @@
 
 All notable changes to this project will be documented in this file.
 
+## 18.29.0
+
+### Bug Fixes
+
+- *(common)* Retry opening database when locked by another connection ([#5006](https://github.com/atuinsh/atuin/issues/5006))
+- *(daemon)* Keep history available while the threads database migrates ([#5014](https://github.com/atuinsh/atuin/issues/5014))
+- *(history)* ANALYZE on rebuild ([#5012](https://github.com/atuinsh/atuin/issues/5012))
+- *(mcp)* Forward complete thread results and capture OpenCode tool errors ([#4968](https://github.com/atuinsh/atuin/issues/4968))
+- *(mcp)* Search threads selectively and bound transcript pages
+- *(mcp)* Recover from daemon version mismatches without dropping the session ([#4981](https://github.com/atuinsh/atuin/issues/4981))
+- *(search)* Rank exact terms above spread-out fuzzy matches ([#5019](https://github.com/atuinsh/atuin/issues/5019))
+- *(setup)* Warn when an agent's existing MCP server can't be updated ([#4979](https://github.com/atuinsh/atuin/issues/4979))
+- *(threads)* Keep messages written after a delete from looking idle ([#5022](https://github.com/atuinsh/atuin/issues/5022))
+- *(threads)* Truncate the WAL once readers let go of it ([#5021](https://github.com/atuinsh/atuin/issues/5021))
+
+
+### Documentation
+
+- *(atuin)* Fix Vale spelling error in the MCP guide
+- *(readme)* Introduce shell history and Atuin Threads side by side ([#5009](https://github.com/atuinsh/atuin/issues/5009))
+
+
+### Features
+
+- *(daemon)* Native Atuin Interrupt engine in atuin-daemon
+- *(threads)* Add atuin threads setup to connect MCP, install the mod and import conversations ([#5000](https://github.com/atuinsh/atuin/issues/5000))
+- *(threads)* Compress message content with smolqlite ([#4957](https://github.com/atuinsh/atuin/issues/4957))
+- *(threads)* Runtime feature-flag smolqlite ([#5020](https://github.com/atuinsh/atuin/issues/5020))
+
+
+### Miscellaneous Tasks
+
+- Run macOS jobs on Buildkite hosted queues again ([#4985](https://github.com/atuinsh/atuin/issues/4985))
+- Say "in `PATH`" instead of "on `PATH`" ([#4980](https://github.com/atuinsh/atuin/issues/4980))
+
+
+### Performance
+
+- *(mcp,hub)* Use buffered I/O when writing to tool cache ([#5003](https://github.com/atuinsh/atuin/issues/5003))
+- *(threads)* Drop the unused index on message ids ([#4975](https://github.com/atuinsh/atuin/issues/4975))
+
+
+### Refactor
+
+- *(client)* Add/improve time range parsing utilities ([#4971](https://github.com/atuinsh/atuin/issues/4971))
+- *(deps)* Bump interim from 0.2.1 to 0.2.3 ([#4993](https://github.com/atuinsh/atuin/issues/4993))
+- *(deps)* Bump prost-types from 0.14.3 to 0.14.6 ([#4992](https://github.com/atuinsh/atuin/issues/4992))
+- *(deps)* Bump sqlx from 0.9.0 to 0.9.1 ([#4995](https://github.com/atuinsh/atuin/issues/4995))
+
+
+### Testing
+
+- Trim redundant tests ([#5017](https://github.com/atuinsh/atuin/issues/5017))
+
+
+### Build
+
+- *(deps)* Bump serde to 1.0.230 ([#5016](https://github.com/atuinsh/atuin/issues/5016))
+
+
 ## 18.28.0
 
 ### Bug Fixes
