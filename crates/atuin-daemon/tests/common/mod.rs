@@ -22,6 +22,7 @@ use atuin_client::history::store::{HistoryRecord, HistoryStore};
 use atuin_client::history::{CommandCapture, History, HistoryId};
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::{DiskUsageLimit, FilterMode, Settings};
+use atuin_client::stores::Stores;
 use atuin_common::db::sqlite::Sqlite as CommonSqlite;
 use atuin_common::filter::OrFilter;
 use atuin_common::utils::uuid_v7;
@@ -35,9 +36,7 @@ use atuin_daemon::server::STRICT_VERSION_LAYER;
 use atuin_daemon::{
     Daemon, DaemonEvent, DaemonHandle, HistoryJournal, OutputCaptureEngine, SearchComponent,
 };
-use atuin_domain::record::{CmdOrigin, HostId, RecordTag};
-use atuin_kv::database::Database as KvDatabase;
-use atuin_scripts::database::Database as ScriptsDatabase;
+use atuin_domain::record::{CmdOrigin, HostId, RecordSeriesKey, RecordTag};
 use corpus::{HistoryGen, Seeded};
 use easy_cast::Conv;
 use hyper_util::rt::TokioIo;
@@ -130,11 +129,10 @@ impl TestEnvBuilder {
             settings.daemon.socket_path.clone().expect("the harness sets a socket path"),
         );
 
-        let history_db = Sqlite::new(&settings.db_path, self.db_timeout).await.unwrap();
-        let store = SqliteStore::new(&settings.record_store_path, self.db_timeout).await.unwrap();
-        let kv_db = KvDatabase::new(&settings.kv.db_path, self.db_timeout).await.unwrap();
-        let scripts_db =
-            ScriptsDatabase::new(&settings.scripts.db_path, self.db_timeout).await.unwrap();
+        let store = SqliteStore::new(settings.store_path(), self.db_timeout).await.unwrap();
+        let history_db = Sqlite::from_store(&store);
+        let host_id = HostId(uuid_v7());
+        let history_store = HistoryStore::new(store.clone(), host_id);
 
         let output_capture =
             OutputCaptureEngine::open(tmp.path().join("capture"), DiskUsageLimit::Unlimited).await;
@@ -152,7 +150,7 @@ impl TestEnvBuilder {
         let (seeded, expected_index) = if self.seed_rows > 0 {
             let direct_index = (!self.with_search_component).then_some(&index);
             let seeded = corpus::seed_history_db(
-                &history_db,
+                &history_store,
                 &mut history_gen,
                 self.seed_rows,
                 direct_index,
@@ -164,24 +162,17 @@ impl TestEnvBuilder {
             (Seeded::default(), 0)
         };
 
-        let mut builder = Daemon::builder(settings.clone())
-            .store(store.clone())
-            .history_db(history_db.clone())
-            .kv_db(kv_db)
-            .scripts_db(scripts_db);
+        let stores = Stores::from_parts(store.clone(), host_id);
+        let mut builder = Daemon::builder(settings.clone()).stores(stores);
         if self.with_search_component {
             builder = builder.component(search_component);
         }
         let mut daemon = builder.build().unwrap();
         let handle = daemon.handle();
 
-        let host_id = HostId(uuid_v7());
-        let history_store =
-            HistoryStore::new(store.clone(), host_id, handle.encryption_key().clone());
         let journal = Arc::new(HistoryJournal::new(
             handle.caps().clone(),
-            history_store.clone(),
-            history_db.clone(),
+            handle.stores(),
             index.clone(),
             output_capture,
         ));
@@ -365,15 +356,16 @@ impl TestEnv {
         self.history_db.history_count(false).await.unwrap()
     }
 
-    /// Rows in the history db with exactly this `(timestamp, cwd, command)`: the triple the
-    /// table's unique index dedups on. Uses its own connection because [`Sqlite`] keeps its pool
-    /// private.
+    /// Counts the rows in live history with exactly this `(timestamp, cwd, command)`.
+    ///
+    /// Uses its own connection because [`Sqlite`] keeps its pool private.
     pub async fn rows_with_triple(&self, timestamp: i64, cwd: &str, command: &str) -> i64 {
-        let db = CommonSqlite::builder(self.settings.db_path.as_os_str())
+        let store_path = self.settings.store_path();
+        let db = CommonSqlite::builder(store_path.as_os_str())
             .timeout(Duration::from_secs(5))
             .open()
             .await
-            .expect("open a second connection to the history db");
+            .expect("open a second connection to store.db");
         atuin_common::db::query_scalar(
             "select count(1) from history where timestamp = ?1 and cwd = ?2 and command = ?3",
         )
@@ -383,6 +375,23 @@ impl TestEnv {
         .fetch_one(db.pool())
         .await
         .unwrap()
+    }
+
+    /// Execute `sql` directly against `store.db` on a second connection.
+    pub async fn exec_on_store_db(&self, sql: &'static str) {
+        let store_path = self.settings.store_path();
+        let db = CommonSqlite::builder(store_path.as_os_str())
+            .timeout(Duration::from_secs(5))
+            .open()
+            .await
+            .expect("open a second connection to store.db");
+        atuin_common::db::query(sql).execute(db.pool()).await.unwrap();
+    }
+
+    /// Empty live history and keep the records and their entries, so that a rebuild can derive
+    /// live history again from the store.
+    pub async fn clear_live_history(&self) {
+        self.history_store.forget_live_history().await.unwrap();
     }
 
     pub async fn active_ids(&self) -> HashSet<HistoryId> {
@@ -404,13 +413,12 @@ impl TestEnv {
         corpus::distinct_indexable_commands(&self.history_db).await
     }
 
-    /// Save `histories` to the history db and add them to the live index, the way the sync worker
-    /// does.
+    /// Save `histories` atomically through `history_store` and add them to the live index.
     ///
     /// The entries are registered with the index before they are saved. That way a racing reload
     /// keeps them.
     pub async fn save_and_index(&self, histories: &[History]) {
-        corpus::save_and_index(&self.index, Some(&self.history_db), histories).await;
+        corpus::save_and_index(&self.index, Some(&self.history_store), histories).await;
     }
 
     /// Add `histories` to the live index only, not the history db.
@@ -454,41 +462,58 @@ impl TestEnv {
             .collect()
     }
 
-    /// Every decoded history record in the store, in idx order.
+    /// Every decoded history record in `store.db`, in idx order.
     pub async fn history_records(&self) -> Vec<HistoryRecord> {
-        self.history_store.history().await.unwrap()
+        self.history_store.history_records().await.unwrap()
     }
 
     /// The store's `idx` values for this host's history series, ascending.
     pub async fn record_idxs(&self) -> Vec<u64> {
-        let mut idxs: Vec<u64> = self
-            .store
-            .all_tagged(&RecordTag::History)
+        let series = RecordSeriesKey::new(self.host_id, RecordTag::History);
+        self.store
+            .next_meta(&series, 0, i64::MAX.unsigned_abs())
             .await
             .unwrap()
             .into_iter()
-            .filter(|r| r.host.id == self.host_id)
             .map(|r| r.idx)
-            .collect();
-        idxs.sort_unstable();
-        idxs
+            .collect()
     }
 
-    /// Replay the record store, in idx order, into a brand-new history db: what another machine
+    /// Replay the record store, in idx order, into a brand-new `store.db`: what another machine
     /// syncing this store would end up with.
     pub async fn fresh_db_from_store(&self) -> Sqlite {
-        let fresh = Sqlite::new(
-            self.tmp.path().join(format!("replay-{}.db", uuid_v7())),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        let mut records = self.store.all_tagged(&RecordTag::History).await.unwrap();
-        // One host per test env, so idx alone is the sync order.
-        records.sort_by_key(|r| r.idx);
-        let ids: Vec<_> = records.iter().map(|r| r.id).collect();
-        self.history_store.build_all(&fresh, &ids).await.unwrap();
-        fresh
+        let fresh_store = SqliteStore::in_memory(Duration::from_secs(5)).await.unwrap();
+        let fresh_history_store = HistoryStore::new(fresh_store.clone(), self.host_id);
+        let mut pending_creates = Vec::new();
+        let mut pending_deletes = Vec::new();
+        for record in self.history_records().await {
+            match record {
+                HistoryRecord::Create(history) => {
+                    if !pending_deletes.is_empty() {
+                        fresh_history_store
+                            .delete_batch(pending_deletes.iter().copied())
+                            .await
+                            .unwrap();
+                        pending_deletes.clear();
+                    }
+                    pending_creates.push(history);
+                }
+                HistoryRecord::Delete(id) => {
+                    if !pending_creates.is_empty() {
+                        fresh_history_store.push_batch(&pending_creates).await.unwrap();
+                        pending_creates.clear();
+                    }
+                    pending_deletes.push(id);
+                }
+            }
+        }
+        if !pending_creates.is_empty() {
+            fresh_history_store.push_batch(pending_creates).await.unwrap();
+        }
+        if !pending_deletes.is_empty() {
+            fresh_history_store.delete_batch(pending_deletes).await.unwrap();
+        }
+        Sqlite::from_store(&fresh_store)
     }
 
     /// Wait (up to 30s) for the index to hold exactly `count` commands.
@@ -507,17 +532,11 @@ impl TestEnv {
         }
     }
 
-    /// Hold the history db's write lock so every write the daemon attempts fails with
+    /// Hold the write lock on `store.db` so every write the daemon attempts fails with
     /// "database is locked" after the busy timeout.
-    pub async fn lock_history_db(&self) -> WriteLock {
-        WriteLock::hold(&self.settings.db_path, "delete from history where id = '__no_such_row__'")
-            .await
-    }
-
-    /// Same for the record store.
     pub async fn lock_record_store(&self) -> WriteLock {
         WriteLock::hold(
-            &self.settings.record_store_path,
+            self.settings.store_path(),
             "delete from store where id = '__no_such_row__'",
         )
         .await

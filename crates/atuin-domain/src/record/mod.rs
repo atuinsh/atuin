@@ -187,15 +187,23 @@ impl Record<DecryptedData> {
 }
 
 impl Record<paseto_v4::EncryptedData> {
-    pub fn decrypt(
+    /// Decrypts the payload of this record and returns the plaintext bytes.
+    pub fn decrypt_data(
         &self,
         key: &paseto_v4::Key,
-    ) -> Result<Record<DecryptedData>, paseto_v4::DecryptionError> {
+    ) -> Result<DecryptedData, paseto_v4::DecryptionError> {
         let ad = serde_json::to_string(&AdditionalData::from(self))
             .expect("could not serialize implicit assertions");
         let assertion = paseto_v4::ImplicitAssertion::from(ad.as_str());
         let data = paseto_v4::decrypt_sync(&self.data, Some(assertion), key)?;
-        Ok(self.with_data_clone(data.into()))
+        Ok(data.into())
+    }
+
+    pub fn decrypt(
+        &self,
+        key: &paseto_v4::Key,
+    ) -> Result<Record<DecryptedData>, paseto_v4::DecryptionError> {
+        self.decrypt_data(key).map(|data| self.with_data_clone(data))
     }
 }
 
@@ -368,7 +376,7 @@ mod tests {
             .build()
     }
 
-    #[test]
+    #[rstest]
     fn decrypts_frozen_record_blob() {
         // A record produced by atuin's envelope encryption (PASETO v4 payload + PIE-wrapped CEK),
         // frozen here as a golden fixture. Any change to the encryption format, the implicit
@@ -567,41 +575,6 @@ mod tests {
     }
 
     #[rstest]
-    fn re_encrypt_round_trip(
-        key: paseto_v4::Key,
-        data: DecryptedData,
-        ad_parts: (RecordId, HostId),
-    ) {
-        let key1 = key;
-        let key2 = paseto_v4::Key::new_os_random();
-
-        let (rid, hid) = ad_parts;
-        let ad = AdditionalData {
-            id: rid,
-            version: "v0",
-            tag: "kv",
-            host: hid,
-            idx: 0,
-        };
-        let aj = assertion(&ad);
-
-        let encrypted1 =
-            paseto_v4::encrypt_sync(&data.0, Some(ImplicitAssertion::from(aj.as_str())), &key1)
-                .unwrap();
-        let encrypted2 = paseto_v4::reencrypt_sync(&encrypted1, &key1, &key2).unwrap();
-
-        // we only re-encrypt the content keys
-        assert_eq!(encrypted1.raw, encrypted2.raw);
-        assert_ne!(encrypted1.cek, encrypted2.cek);
-
-        let decrypted =
-            paseto_v4::decrypt_sync(&encrypted2, Some(ImplicitAssertion::from(aj.as_str())), &key2)
-                .unwrap();
-
-        assert_eq!(DecryptedData(decrypted), data);
-    }
-
-    #[rstest]
     fn full_record_round_trip(test_record: Record<DecryptedData>) {
         let key = paseto_v4::Key::from([0x55; 32]);
         let encrypted = test_record.encrypt(&key);
@@ -630,7 +603,38 @@ mod tests {
             enc2.decrypt(&key).expect_err("tampering with the id should result in auth failure");
     }
 
-    #[test]
+    #[rstest]
+    fn decrypt_data_returns_plaintext_bytes(
+        test_record: Record<DecryptedData>,
+        key: paseto_v4::Key,
+    ) {
+        let encrypted = test_record.encrypt(&key);
+
+        let decrypted = encrypted.decrypt_data(&key).expect("record payload decrypts");
+        assert_eq!(decrypted, test_record.data);
+    }
+
+    #[rstest]
+    fn decrypt_data_rejects_wrong_key_and_tampered_metadata(
+        test_record: Record<DecryptedData>,
+        key: paseto_v4::Key,
+    ) {
+        let encrypted = test_record.encrypt(&key);
+
+        let wrong_key = paseto_v4::Key::new_os_random();
+        let wrong_key_err = encrypted
+            .decrypt_data(&wrong_key)
+            .expect_err("decryption with a different key must fail");
+        assert!(wrong_key_err.is_mismatched_key());
+
+        let mut tampered_idx = encrypted;
+        tampered_idx.idx += 1;
+        let tampered_err =
+            tampered_idx.decrypt_data(&key).expect_err("decryption with tampered idx must fail");
+        assert!(!tampered_err.is_mismatched_key());
+    }
+
+    #[rstest]
     fn record_status_serializes_with_bare_string_tag_keys() {
         let host = HostId(Uuid::from_u128(0xabc));
         let mut status = RecordStatus::new();

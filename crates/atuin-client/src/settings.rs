@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use thiserror::Error;
 use tokio::sync::OnceCell;
+#[cfg(feature = "sync")]
 use tracing::instrument;
 use url::Url;
 
@@ -1084,10 +1085,13 @@ pub struct Settings {
     #[serde_as(as = "AsDuration<Seconds>")]
     #[schemars(with = "DurationSchema<Seconds>")]
     pub sync_frequency: Duration,
-    /// The history database.
+    /// Legacy history database path, retained for configuration compatibility and one-time
+    /// migration into `store.db`.
+    ///
+    /// History is stored in `store.db`.
     #[serde_as(as = "RelativeTo<ConfigDir>")]
     pub db_path: DbLocation,
-    /// The record store, which holds what sync sends and receives.
+    /// The record store that earlier versions used. The first open of `store.db` imports it.
     #[serde_as(as = "RelativeTo<ConfigDir>")]
     pub record_store_path: DbLocation,
     /// The key that sync encrypts your data with.
@@ -1379,6 +1383,16 @@ impl Settings {
         self.data_dir.join("output-capture")
     }
 
+    /// Path to `store.db` under the [data dir](Self::data_dir), the store of every record tag and
+    /// what sync sends and receives.
+    ///
+    /// The first open creates `store.db` from the record store at [`Self::record_store_path`],
+    /// which earlier versions used.
+    #[must_use]
+    pub fn store_path(&self) -> PathBuf {
+        self.data_dir.join("store.db")
+    }
+
     /// Directory of the desktop capture store, under the [data dir](Self::data_dir).
     /// The directory holds the store's fjall database in a `db-<n>` directory.
     #[cfg(feature = "desktop-capture")]
@@ -1387,8 +1401,10 @@ impl Settings {
         self.data_dir.join("desktop-capture")
     }
 
-    /// The threads sidecar database, under the [data dir](Self::data_dir). The daemon owns and
-    /// writes it; other readers open it read-only (`AiSessionDatabase::open_read_only`).
+    /// Legacy path to the standalone threads sidecar database under the [data dir](Self::data_dir).
+    ///
+    /// Thread tables live in [`Self::store_path`]. This path is used only during one-time
+    /// migration from older installs.
     #[must_use]
     pub fn threads_db_path(&self) -> PathBuf {
         self.data_dir.join("threads.db")
@@ -2207,17 +2223,13 @@ impl Settings {
         EXAMPLE_CONFIG
     }
 
+    /// Returns whether `key_path` and `meta.db_path` are free of dangling symlinks.
     #[must_use]
     pub fn paths_ok(&self) -> bool {
-        [
-            self.db_path.file(),
-            self.record_store_path.file(),
-            Some(self.key_path.as_abs_path()),
-            self.meta.db_path.file(),
-        ]
-        .into_iter()
-        .flatten()
-        .all(|path| !path.is_dangling_symlink())
+        [Some(self.key_path.as_abs_path()), self.meta.db_path.file()]
+            .into_iter()
+            .flatten()
+            .all(|path| !path.is_dangling_symlink())
     }
 
     /// Check that a TOML string can be successfully deserialized into a [`Settings`] object.
@@ -2750,6 +2762,32 @@ mod tests {
             settings.scripts.db_path,
             DbLocation::File(AbsPathBuf::new(data_dir.join("scripts.db")).unwrap())
         );
+    }
+
+    /// `paths_ok` holds with a dangling symlink at `db_path` or `record_store_path`.
+    ///
+    /// Only the legacy import reads those two paths, and only if a file exists there. `atuin init`
+    /// must still print the shell setup if either path is a dangling symlink.
+    #[cfg(unix)]
+    #[rstest]
+    fn paths_ok_ignores_dangling_legacy_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let dangling = |name: &str| {
+            let link = AbsPathBuf::new(dir.path().join(name)).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("missing"), &link).unwrap();
+            link
+        };
+        let mut settings = Settings::utc();
+        settings.key_path = AbsPathBuf::new(dir.path().join("key")).unwrap();
+        settings.meta.db_path =
+            DbLocation::File(AbsPathBuf::new(dir.path().join("meta.db")).unwrap());
+        settings.db_path = DbLocation::File(dangling("history.db"));
+        settings.record_store_path = DbLocation::File(dangling("records.db"));
+
+        assert!(settings.paths_ok());
+
+        settings.key_path = dangling("dangling-key");
+        assert!(!settings.paths_ok());
     }
 
     #[rstest]

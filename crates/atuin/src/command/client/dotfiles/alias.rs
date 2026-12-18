@@ -1,9 +1,6 @@
-use atuin_client::record::sqlite_store::SqliteStore;
-use atuin_client::settings::Settings;
-use atuin_common::encryption::paseto_v4;
-use atuin_dotfiles::store::AliasStore;
+use atuin_client::dotfiles::AliasStore;
 use clap::{Subcommand, ValueEnum};
-use eyre::{Context, Result};
+use eyre::Result;
 
 use crate::i18n::fl;
 
@@ -46,17 +43,17 @@ impl Cmd {
         store: &AliasStore,
         sort_by: SortBy,
         reverse: bool,
-        name_filter: Option<String>,
-        value_filter: Option<String>,
+        name_filter: Option<&str>,
+        value_filter: Option<&str>,
     ) -> Result<()> {
         let mut aliases = store.aliases().await?;
 
         // Apply filters
-        if let Some(ref name_pattern) = name_filter {
+        if let Some(name_pattern) = name_filter {
             let pattern = name_pattern.to_lowercase();
             aliases.retain(|a| a.name.to_lowercase().contains(&pattern));
         }
-        if let Some(ref value_pattern) = value_filter {
+        if let Some(value_pattern) = value_filter {
             let pattern = value_pattern.to_lowercase();
             aliases.retain(|a| a.value.to_lowercase().contains(&pattern));
         }
@@ -83,7 +80,7 @@ impl Cmd {
         Ok(())
     }
 
-    pub async fn run(&self, settings: &Settings, store: SqliteStore) -> Result<()> {
+    pub async fn run(&self, alias_store: &AliasStore) -> Result<()> {
         let Self::List {
             sort_by,
             reverse,
@@ -91,11 +88,6 @@ impl Cmd {
             value,
         } = self;
 
-        let encryption_key = paseto_v4::Key::try_load_from_path(&settings.key_path)
-            .context("could not load encryption key")?;
-        let host_id = settings.host_id().await?;
-
-        let alias_store = AliasStore::new(store, host_id, encryption_key);
-        self.list(&alias_store, *sort_by, *reverse, name.clone(), value.clone()).await
+        self.list(alias_store, *sort_by, *reverse, name.as_deref(), value.as_deref()).await
     }
 }

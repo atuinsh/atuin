@@ -1,12 +1,9 @@
 use std::sync::Arc;
 
-use atuin_client::database::Sqlite;
-use atuin_client::history::store::HistoryStore;
 use atuin_client::logs::FromSettings;
-use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::Settings;
+use atuin_client::stores::Stores;
 use atuin_client::theme;
-use atuin_common::encryption::paseto_v4;
 use atuin_common::logs::{self, LogConfig};
 use atuin_common::userio;
 use atuin_common::userio::log::{Held, Nop, SINK};
@@ -46,6 +43,7 @@ mod init;
 mod internal;
 #[cfg(all(feature = "ai", feature = "daemon"))]
 mod interrupt;
+mod key;
 mod kv;
 #[cfg(feature = "ai")]
 mod mcp;
@@ -403,7 +401,7 @@ impl Cmd {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn run_async(self, mut settings: Settings, messages: Held) -> Result<()> {
+    async fn run_async(self, settings: Settings, messages: Held) -> Result<()> {
         tracing::trace!(command = ?self, "client command");
         let mut theme_manager = theme::ThemeManager::default();
 
@@ -432,58 +430,56 @@ impl Cmd {
                 userio::log::error!("client-internal-decoy");
                 std::process::exit(1);
             }
+
+            // These commands don't use the store, or open it only for the subcommands that use it.
+            #[cfg(feature = "sync")]
+            Self::Sync(sync) => return sync.run(&Arc::new(settings)).await,
+            #[cfg(feature = "sync")]
+            Self::Account(account) => return account.run(&Arc::new(settings)).await,
+            Self::Info => {
+                info::run(&settings).await;
+                return Ok(());
+            }
+            Self::DefaultConfig => {
+                default_config::run();
+                return Ok(());
+            }
+            // The threads commands read `store.db` beside the daemon, which writes it.
+            #[cfg(feature = "ai")]
+            Self::Ai(cli) => return Box::pin(run_ai(cli, settings)).await,
+            #[cfg(feature = "ai")]
+            Self::Hub(cmd) => {
+                // Hub commands talk to the daemon, as threads commands do.
+                #[cfg(feature = "daemon")]
+                daemon::ready_client(&settings).await?;
+
+                return cmd.run(settings).await;
+            }
             _ => {}
         }
 
-        let db_path = &settings.db_path;
-        let record_store_path = &settings.record_store_path;
-
-        let db = Sqlite::new(db_path, settings.local_timeout).await?;
-        let sqlite_store = SqliteStore::new(record_store_path, settings.local_timeout).await?;
+        let stores = Stores::open(&settings).await?;
+        let db = stores.history_db();
 
         let theme_name = settings.theme.name.clone();
         let theme = theme_manager.load_theme(theme_name.as_str());
 
         match self {
-            Self::Setup(setup) => setup.run(&Arc::new(settings), &db, &sqlite_store).await,
-            Self::Import(import) => {
-                import.run(&db).await?;
-                // Sync sends the record store, and the importers only write the history database.
-                let key = paseto_v4::Key::try_load_or_generate(&settings.key_path)?;
-                let history = HistoryStore::new(sqlite_store, settings.host_id().await?, key);
-                history.init_store(&db, &settings).await
-            }
+            Self::Setup(setup) => setup.run(&Arc::new(settings), &stores).await,
+            Self::Import(import) => import.run(&stores.history()).await,
             Self::Stats(stats) => stats.run(&db, &settings, theme).await,
-            Self::Search(search) => {
-                Box::pin(search.run(db, settings, sqlite_store, theme, &messages)).await
-            }
+            Self::Search(search) => Box::pin(search.run(&stores, settings, theme, &messages)).await,
 
             #[cfg(feature = "daemon")]
             Self::Output(cmd) => cmd.run(&db, &settings, theme).await,
 
-            #[cfg(feature = "sync")]
-            Self::Sync(sync) => sync.run(&Arc::new(settings), &db, sqlite_store).await,
+            Self::Kv(kv) => kv.run(&stores.kv().await?).await,
 
-            #[cfg(feature = "sync")]
-            Self::Account(account) => account.run(&Arc::new(settings), sqlite_store).await,
+            Self::Store(store) => store.run(&Arc::new(settings), &stores).await,
 
-            Self::Kv(kv) => kv.run(&settings, &sqlite_store).await,
+            Self::Dotfiles(dotfiles) => dotfiles.run(&stores).await,
 
-            Self::Store(store) => store.run(&Arc::new(settings), &db, sqlite_store).await,
-
-            Self::Dotfiles(dotfiles) => dotfiles.run(&settings, sqlite_store).await,
-
-            Self::Scripts(scripts) => scripts.run(&settings, sqlite_store, &db).await,
-
-            Self::Info => {
-                info::run(&settings).await;
-                Ok(())
-            }
-
-            Self::DefaultConfig => {
-                default_config::run();
-                Ok(())
-            }
+            Self::Scripts(scripts) => scripts.run(&settings, &stores).await,
 
             Self::Wrapped {
                 year,
@@ -508,9 +504,14 @@ impl Cmd {
             | Self::Doctor
             | Self::Config(_)
             | Self::Internal(_)
-            | Self::InternalDecoy => {
+            | Self::InternalDecoy
+            | Self::Info
+            | Self::DefaultConfig => {
                 unreachable!()
             }
+
+            #[cfg(feature = "sync")]
+            Self::Sync(_) | Self::Account(_) => unreachable!(),
 
             #[cfg(feature = "self-update")]
             Self::Update(_) => unreachable!(),
@@ -525,63 +526,12 @@ impl Cmd {
             Self::Workspace(_) => unreachable!(),
 
             #[cfg(feature = "ai")]
-            Self::Hook(_) | Self::Threads(_) | Self::Resume(_) => unreachable!(),
+            Self::Hook(_) | Self::Threads(_) | Self::Resume(_) | Self::Ai(_) | Self::Hub(_) => {
+                unreachable!()
+            }
 
             #[cfg(all(feature = "ai", feature = "daemon"))]
             Self::Interrupt(_) => unreachable!(),
-
-            #[cfg(feature = "ai")]
-            Self::Ai(cli) => {
-                // Resume is what threads are for, so while capture is off it offers to turn it
-                // on, every time.
-                #[cfg(feature = "daemon")]
-                if let atuin_ai::commands::Command::Resume(cmd) = &cli
-                    && !settings.threads.enabled
-                    && cmd.is_interactive()
-                    && let Some(mut term) = ai_sessions::Terminal::tty()
-                {
-                    match ai_sessions::offer(&settings, &mut term).await {
-                        ai_sessions::Offer::Enabled(enabled) => settings = *enabled,
-                        // Threads captured before capture was turned off can still be resumed.
-                        ai_sessions::Offer::Declined
-                            if !atuin_ai::commands::has_anything_to_resume(&settings).await =>
-                        {
-                            return Ok(());
-                        }
-                        ai_sessions::Offer::Declined => {}
-                        ai_sessions::Offer::Cancelled => return Ok(()),
-                    }
-                }
-
-                // Resume reads the threads database itself, which a daemon of an older build
-                // keeps at an older schema: replace one, as history does, when Atuin manages it.
-                #[cfg(feature = "daemon")]
-                if matches!(cli, atuin_ai::commands::Command::Resume(_))
-                    && settings.daemon.enabled
-                    && settings.daemon.autostart
-                    && let Err(e) = daemon::ready_client(&settings).await
-                {
-                    tracing::debug!(?e, "couldn't make the daemon ready before resuming");
-                }
-
-                // Threads commands talk to the daemon: start or replace it as history does,
-                // instead of failing against a stopped or stale one.
-                #[cfg(feature = "daemon")]
-                if matches!(cli, atuin_ai::commands::Command::Threads(_)) {
-                    daemon::ready_client(&settings).await?;
-                }
-
-                Box::pin(atuin_ai::commands::run(cli, settings)).await
-            }
-
-            #[cfg(feature = "ai")]
-            Self::Hub(cmd) => {
-                // Hub commands talk to the daemon, as threads commands do.
-                #[cfg(feature = "daemon")]
-                daemon::ready_client(&settings).await?;
-
-                cmd.run(settings).await
-            }
 
             #[cfg(feature = "ai")]
             Self::Mcp(cmd) => cmd.run(&db, settings).await,
@@ -619,12 +569,6 @@ impl Cmd {
             #[cfg(feature = "ai")]
             Self::Ai(cmd) => cmd.log_config(settings),
 
-            // To a file only, because the causes of a failed conversion would only alarm the user.
-            Self::Config(cmd) if cmd.turns_smolqlite() => Some(LogConfig {
-                file: logs::FileConfig::from_settings(&settings.logs, &settings.logs.ai),
-                stderr: None,
-            }),
-
             Self::Internal(cmd) => cmd.log_config(),
 
             Self::Wrapped { .. } => Some(wrapped::log_config()),
@@ -643,6 +587,51 @@ impl Cmd {
             _ => false,
         }
     }
+}
+
+/// Runs an `atuin ai` command. `atuin threads` and `atuin resume` also run here.
+#[cfg(feature = "ai")]
+async fn run_ai(cli: atuin_ai::commands::Command, mut settings: Settings) -> Result<()> {
+    // Resume is what threads are for, so while capture is off it offers to turn it on, every
+    // time.
+    #[cfg(feature = "daemon")]
+    if let atuin_ai::commands::Command::Resume(cmd) = &cli
+        && !settings.threads.enabled
+        && cmd.is_interactive()
+        && let Some(mut term) = ai_sessions::Terminal::tty()
+    {
+        match ai_sessions::offer(&settings, &mut term).await {
+            ai_sessions::Offer::Enabled(enabled) => settings = *enabled,
+            // Threads captured before capture was turned off can still be resumed.
+            ai_sessions::Offer::Declined
+                if !atuin_ai::commands::has_anything_to_resume(&settings).await =>
+            {
+                return Ok(());
+            }
+            ai_sessions::Offer::Declined => {}
+            ai_sessions::Offer::Cancelled => return Ok(()),
+        }
+    }
+
+    // Resume reads the threads database itself, which a daemon of an older build keeps at an
+    // older schema: replace one, as history does, when Atuin manages it.
+    #[cfg(feature = "daemon")]
+    if matches!(cli, atuin_ai::commands::Command::Resume(_))
+        && settings.daemon.enabled
+        && settings.daemon.autostart
+        && let Err(e) = daemon::ready_client(&settings).await
+    {
+        tracing::debug!(?e, "couldn't make the daemon ready before resuming");
+    }
+
+    // Threads commands talk to the daemon: start or replace it as history does, instead of
+    // failing against a stopped or stale one.
+    #[cfg(feature = "daemon")]
+    if matches!(cli, atuin_ai::commands::Command::Threads(_)) {
+        daemon::ready_client(&settings).await?;
+    }
+
+    Box::pin(atuin_ai::commands::run(cli, settings)).await
 }
 
 #[cfg(test)]

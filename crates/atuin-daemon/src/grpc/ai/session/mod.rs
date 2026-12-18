@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use atuin_client::ai_session::{Appended, HarnessSession, SearchTerms, SessionFilter};
+use atuin_client::legacy_migration::LegacyMigrationSnapshot;
 use atuin_common::harnesstools::session::SessionId;
 use atuin_common::harnesstools::session::pushed::PushedMessage;
 use futures::StreamExt;
@@ -19,10 +20,9 @@ use crate::grpc::ai::session::pb::ai_session_server::AiSession as GrpcService;
 use crate::grpc::ai::session::pb::{
     GetSessionEvent, GetSessionRequest, HarnessFilterRequest, ImportSessionsEvent,
     ImportSessionsProgress, ImportSessionsRequest, ImportSessionsSummary, ListSessionsRequest,
-    ProjectSyncedReply, ProjectSyncedRequest, PushMessagesReply, PushMessagesRequest,
-    RebuildSessionsReply, RebuildSessionsRequest, SearchSessionsMatch, SearchSessionsRequest,
-    SessionRefRequest, TailSessionsEvent, TailSessionsRequest, get_session_event,
-    import_sessions_event, tail_sessions_event,
+    PushMessagesReply, PushMessagesRequest, RebuildSessionsReply, RebuildSessionsRequest,
+    SearchSessionsMatch, SearchSessionsRequest, SessionRefRequest, TailSessionsEvent,
+    TailSessionsRequest, get_session_event, import_sessions_event, tail_sessions_event,
 };
 use crate::grpc::common::pb as common;
 use crate::grpc::common::pb::Lagged;
@@ -32,7 +32,7 @@ use crate::session_capture::{
 
 #[derive(Clone)]
 pub struct Service {
-    capture: crate::Startup<Arc<AiHarnessSessionCapture>>,
+    capture: Arc<AiHarnessSessionCapture>,
     /// Asked to sync once a background import is done.
     daemon: Option<DaemonHandle>,
 }
@@ -40,10 +40,6 @@ pub struct Service {
 impl Service {
     #[must_use]
     pub fn new(capture: Arc<AiHarnessSessionCapture>) -> Self {
-        Self::starting(Some(capture).into())
-    }
-
-    pub(crate) fn starting(capture: crate::Startup<Arc<AiHarnessSessionCapture>>) -> Self {
         Self {
             capture,
             daemon: None,
@@ -56,50 +52,44 @@ impl Service {
         self
     }
 
-    pub(crate) fn is_starting(&self) -> bool {
-        self.capture.get().is_none()
+    /// Returns whether the daemon refuses thread reads until the startup migration of earlier data
+    /// ends.
+    #[must_use]
+    pub fn is_starting(&self) -> bool {
+        self.capture.is_migrating()
     }
 
-    /// Reads must never see a partial index. The client retries while it opens or recovers.
-    fn recovered(&self) -> Result<Arc<AiHarnessSessionCapture>, Status> {
-        let capture = self.capture.get().ok_or_else(starting_status)?;
-        if capture.is_recovering() {
-            return Err(rebuilding_status(capture.recovery_progress()));
+    /// Refuse while startup recovery or a rebuild is still restoring sessions: a read would
+    /// succeed with sessions or messages silently missing.
+    fn ensure_recovered(&self) -> Result<(), Status> {
+        if self.capture.is_recovering() {
+            return Err(rebuilding_status(self.capture.recovery_progress()));
         }
-        Ok(capture)
-    }
-
-    async fn opened(&self) -> Result<Arc<AiHarnessSessionCapture>, Status> {
-        self.capture.wait().await.ok_or_else(|| Status::unavailable("Thread capture stopped"))
+        Ok(())
     }
 }
 
 /// Metadata key marking the `Unavailable` status returned while startup recovery rebuilds AI
-/// sessions, carrying how far the rebuild has got as `<replayed>/<to replay>` records. A dropped
-/// connection is `Unavailable` too; the marker is what tells a client this one is worth waiting
-/// out.
+/// sessions, carrying how far the legacy migration has got as `<migrated>/<to migrate>` records.
+/// A dropped connection is `Unavailable` too; the marker is what tells a client this one is worth
+/// waiting out.
 const REBUILDING_METADATA: &str = "atuin-ai-sessions-rebuilding";
 
-fn starting_status() -> Status {
-    let mut status =
-        Status::unavailable("Atuin is migrating the threads database. Try again shortly.");
-    status.metadata_mut().insert(REBUILDING_METADATA, MetadataValue::from_static("0/0"));
-    status
-}
-
-fn rebuilding_status((replayed, pending): (u64, u64)) -> Status {
+fn rebuilding_status(progress: LegacyMigrationSnapshot) -> Status {
+    let LegacyMigrationSnapshot { processed, total } = progress;
     let mut status = Status::unavailable(format!(
-        "Threads are being rebuilt from the record store ({replayed} of {pending} records); try \
-         again shortly"
+        "Atuin is preparing its threads ({processed} of {total} records migrated from an earlier \
+         version); try again shortly"
     ));
-    let progress = MetadataValue::try_from(format!("{replayed}/{pending}"))
+    let metadata = MetadataValue::try_from(format!("{processed}/{total}"))
         .expect("digits and a slash are valid metadata");
-    status.metadata_mut().insert(REBUILDING_METADATA, progress);
+    status.metadata_mut().insert(REBUILDING_METADATA, metadata);
     status
 }
 
 /// How far the daemon has got rebuilding AI sessions after starting, when `status` says it still
-/// is: records replayed, and roughly how many there are to replay. `None` for any other status.
+/// is: records migrated from an earlier version, and roughly how many there are to migrate. `None`
+/// for any other status.
 #[must_use]
 pub fn rebuild_progress(status: &Status) -> Option<(u64, u64)> {
     if status.code() != Code::Unavailable {
@@ -130,11 +120,14 @@ impl GrpcService for Service {
         &self,
         request: Request<ListSessionsRequest>,
     ) -> Result<Response<Self::ListSessionsStream>, Status> {
-        let capture = self.recovered()?;
+        self.ensure_recovered()?;
         let filter = SessionFilter::try_from(request.into_inner().filter.unwrap_or_default())?;
 
-        let sessions =
-            capture.list_sessions(&filter).await.map_err(|e| Status::internal(e.to_string()))?;
+        let sessions = self
+            .capture
+            .list_sessions(&filter)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
 
         // Stream one session per message so a long list never exceeds the gRPC message size limit.
         let stream = futures::stream::iter(
@@ -148,10 +141,11 @@ impl GrpcService for Service {
         &self,
         request: Request<GetSessionRequest>,
     ) -> Result<Response<Self::GetSessionStream>, Status> {
-        let capture = self.recovered()?;
+        self.ensure_recovered()?;
         let handle = request.into_inner().session()?;
 
-        let session = capture
+        let session = self
+            .capture
             .get_session(&handle)
             .await
             .map_err(|e| Status::internal(e.to_string()))?
@@ -161,7 +155,7 @@ impl GrpcService for Service {
             event: Some(get_session_event::Event::Session(session.into())),
         };
 
-        let messages = capture.messages(&handle).map(|message| {
+        let messages = self.capture.messages(&handle).map(|message| {
             message
                 .map(|message| GetSessionEvent {
                     event: Some(get_session_event::Event::Message(message.into())),
@@ -178,7 +172,7 @@ impl GrpcService for Service {
         &self,
         request: Request<SearchSessionsRequest>,
     ) -> Result<Response<Self::SearchSessionsStream>, Status> {
-        let capture = self.recovered()?;
+        self.ensure_recovered()?;
         let SearchSessionsRequest {
             terms,
             limit,
@@ -193,7 +187,7 @@ impl GrpcService for Service {
             SearchTerms::All(terms)
         };
 
-        let stream = capture.search(terms, &filter, limit).map(|result| {
+        let stream = self.capture.search(terms, &filter, limit).map(|result| {
             result.map(SearchSessionsMatch::from).map_err(|e| Status::internal(e.to_string()))
         });
 
@@ -207,8 +201,7 @@ impl GrpcService for Service {
         let harness = HarnessFilterRequest::harness(&request.into_inner())?;
 
         let stream = self
-            .opened()
-            .await?
+            .capture
             .subscribe()
             .filter(move |event| {
                 let keep = match (harness, event) {
@@ -252,31 +245,22 @@ impl GrpcService for Service {
         &self,
         _request: Request<RebuildSessionsRequest>,
     ) -> Result<Response<RebuildSessionsReply>, Status> {
-        match self.opened().await?.rebuild().await {
+        match self.capture.rebuild().await {
             Ok(()) => Ok(Response::new(RebuildSessionsReply {})),
             Err(err @ RebuildError::Unavailable) => {
                 Err(Status::failed_precondition(err.to_string()))
             }
-            Err(err @ (RebuildError::Sidecar(_) | RebuildError::Aborted)) => {
+            Err(err @ (RebuildError::Database(_) | RebuildError::Aborted)) => {
                 Err(Status::internal(err.to_string()))
             }
         }
-    }
-
-    async fn project_synced(
-        &self,
-        _request: Request<ProjectSyncedRequest>,
-    ) -> Result<Response<ProjectSyncedReply>, Status> {
-        self.opened().await?.project_synced().await;
-        Ok(Response::new(ProjectSyncedReply {}))
     }
 
     async fn push_messages(
         &self,
         request: Request<Streaming<PushMessagesRequest>>,
     ) -> Result<Response<PushMessagesReply>, Status> {
-        let sessions = self.opened().await?;
-        sessions.recovery().finished().await;
+        self.ensure_recovered()?;
         let mut batches = request.into_inner();
         let (mut push, mut read, mut pushed, mut duplicates) = (None, 0, 0, 0);
         let failed = |e: AppendError| match e {
@@ -307,7 +291,7 @@ impl GrpcService for Service {
                         } else {
                             Origin::Live
                         };
-                        let capture = sessions.push(session.harness, &id, origin);
+                        let capture = self.capture.push(session.harness, &id, origin);
                         let capture = capture.await.map_err(failed)?;
                         let (handle, capture) = push.insert((session.clone(), capture));
                         (handle, capture)
@@ -347,10 +331,10 @@ impl GrpcService for Service {
         &self,
         request: Request<ImportSessionsRequest>,
     ) -> Result<Response<Self::ImportSessionsStream>, Status> {
-        let capture = self.recovered()?;
+        self.ensure_recovered()?;
         // A degraded store would otherwise stream an all-zero "success" summary; refuse instead so
         // the caller sees it is unavailable.
-        if !capture.is_available() {
+        if !self.capture.is_available() {
             return Err(Status::failed_precondition(
                 "Thread capture is unavailable: the threads store failed to open or recover",
             ));
@@ -360,7 +344,7 @@ impl GrpcService for Service {
         let harness = HarnessFilterRequest::harness(&request)?;
 
         if request.background {
-            let import = capture.import(harness);
+            let import = self.capture.import(harness);
             let daemon = self.daemon.clone();
             tokio::spawn(async move {
                 futures::pin_mut!(import);
@@ -382,7 +366,7 @@ impl GrpcService for Service {
             return Ok(Response::new(Box::pin(futures::stream::empty())));
         }
 
-        let stream = capture.import(harness).filter_map(|progress| {
+        let stream = self.capture.import(harness).filter_map(|progress| {
             let event = match progress {
                 ImportProgress::Session {
                     harness,
@@ -510,7 +494,11 @@ mod tests {
 
     #[rstest]
     fn the_rebuilding_status_carries_its_progress() {
-        assert_eq!(rebuild_progress(&rebuilding_status((12, 340))), Some((12, 340)));
+        let progress = LegacyMigrationSnapshot {
+            processed: 12,
+            total: 340,
+        };
+        assert_eq!(rebuild_progress(&rebuilding_status(progress)), Some((12, 340)));
         assert_eq!(rebuild_progress(&Status::unavailable("transport error")), None);
     }
 }

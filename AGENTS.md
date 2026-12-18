@@ -41,10 +41,8 @@ atuin                  CLI binary + TUI (clap, ratatui, crossterm)
 atuin-client           Client library: local DB, encryption, sync, settings, client-facing domain types
 atuin-common           Low-level cross-crate utilities and API models (not a home for client-facing domain types)
 atuin-daemon           Background gRPC daemon (tonic) for shell hooks
-atuin-dotfiles         Legacy read-only alias/var listing via record store
 atuin-history          Sorting algorithms, stats
-atuin-kv               Key-value store (synced)
-atuin-scripts          Script management (minijinja)
+atuin-scripts          Script execution and templating (minijinja)
 atuin-server           HTTP sync server (axum) - lib + standalone binary
 atuin-server-database  Database trait for server
 atuin-server-postgres  Postgres implementation (sqlx)
@@ -63,10 +61,24 @@ atuin-server-sqlite    SQLite implementation (sqlx)
 
 ## Databases
 
-- **Client**: SQLite everywhere. Separate DBs for history, record store, KV, scripts. All use sqlx + WAL mode.
+- **Client**: SQLite everywhere. One `store.db` holds history, threads, KV and scripts. It uses sqlx + WAL mode.
 - **Server**: Postgres (primary) or SQLite. Auto-detected from URI prefix.
 - Migrations live alongside each crate. Never modify existing migrations, only add new ones.
-  - Exception: the AI session sidecar's migrations (`atuin-client/src/ai_session/migrations`) were squashed into one `0001_init.sql` before release, and the sidecar file was renamed (`ai_harness_sessions.db` → `ai_session_sidecar.db`) so no old sidecar meets the new history. It is now `threads.db`; the daemon renames `ai_session_sidecar.db` on start. Don't add back compatibility with the old migrations; from here on, add new ones as usual.
+  - Exception: earlier versions kept threads in a sidecar database, whose migrations were
+    squashed into one before release. The squash renamed the sidecar file from
+    `ai_harness_sessions.db` to `ai_session_sidecar.db`, so that no sidecar from before the squash
+    meets the new history. Later versions named the file `threads.db`, and
+    `atuin config enable smolqlite` replaced it with a packed `threads-smolqlite.db`. The legacy
+    migration imports `threads-smolqlite.db`, `threads.db` and `ai_session_sidecar.db` into
+    `store.db`. Don't add back compatibility with `ai_harness_sessions.db`.
+- Keep each migration fast. A migration holds the database's write lock until it commits, and
+  every process that opens the database waits for it. That includes `atuin search` and the
+  shell hooks that write to the database when the daemon doesn't answer. `store.db` holds
+  history, threads, KV and scripts, so a slow migration there stalls all of them. Limit a
+  migration to schema changes and small tables. To backfill or rewrite a large table, such as
+  history or thread messages, have the daemon do it in batches while it serves, as
+  `LegacyMigrationTask` in `atuin-client/src/legacy_migration/task.rs` does for the legacy
+  import.
 
 ## UI changes
 

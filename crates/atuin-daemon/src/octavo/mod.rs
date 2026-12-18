@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use atuin_client::ai_session::{AiSessionDatabase, AiSessionStore, HarnessSession, Message};
+use atuin_client::legacy_migration::LegacyMigrationTask;
 use atuin_client::settings::Settings;
 use atuin_common::dirs;
 use atuin_octavo::hub::HubCallError;
@@ -176,13 +177,15 @@ pub struct Octavo {
 }
 
 impl Octavo {
-    /// Opens the client for `settings`, reading queued thread messages from `records`, and where
-    /// threads started from `sidecar`, if there is one.
-    pub(crate) async fn open(
+    /// Opens the client for `settings`, reading queued thread messages and thread starts from
+    /// `records`.
+    ///
+    /// The client reads thread records once `migration` has ended.
+    pub async fn open(
         settings: &Settings,
         handle: DaemonHandle,
         records: AiSessionStore,
-        sidecar: crate::Startup<AiSessionDatabase>,
+        migration: LegacyMigrationTask,
     ) -> Self {
         // Once Atuin for Teams has been on here, the client opens with it off too. Its passes
         // read the config files again, so turning threads back on, or fixing a file that fails to
@@ -192,7 +195,7 @@ impl Octavo {
             return Self::nop();
         }
 
-        let client = client::ActiveOctavoClient::open(settings, handle, records, sidecar);
+        let client = client::ActiveOctavoClient::open(settings, handle, records, migration);
         match client.await {
             Ok(client) => Self {
                 client: client.into(),
@@ -225,14 +228,14 @@ impl Octavo {
     }
 
     /// Hears that a capture as it happens, not an import, stored a row of `session`, whose thread
-    /// `sidecar` holds and `user` uploads: its config files may share it. Never waits.
+    /// `threads` holds and `user` uploads: its config files may share it. Never waits.
     pub fn consider_sharing(
         &self,
         user: UserId,
         session: HarnessSession,
-        sidecar: &AiSessionDatabase,
+        threads: &AiSessionDatabase,
     ) {
-        self.client.consider_sharing(user, session, sidecar);
+        self.client.consider_sharing(user, session, threads);
     }
 
     pub async fn thread_shares(

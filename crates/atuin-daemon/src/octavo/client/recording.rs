@@ -35,7 +35,7 @@ impl OctavoClient for RecordingOctavoClient {
         &self,
         user: UserId,
         session: HarnessSession,
-        _sidecar: &AiSessionDatabase,
+        _threads: &AiSessionDatabase,
     ) {
         self.considered.lock().push((user, session));
     }

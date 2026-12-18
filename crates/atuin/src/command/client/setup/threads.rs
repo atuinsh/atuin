@@ -5,9 +5,10 @@ use std::io::{self, IsTerminal};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use atuin_client::ai_session::{AiSessionDatabase, HarnessSession, sidecar_path};
+use atuin_client::ai_session::HarnessSession;
 use atuin_client::meta::SyncChoice;
 use atuin_client::settings::{Settings, SyncMode};
+use atuin_client::stores::Stores;
 use atuin_common::env::var_nonempty;
 use atuin_common::executable::is_executable_with_path_search;
 use atuin_common::harnesstools::mcp::{InstallMcp as _, Registration};
@@ -149,8 +150,10 @@ async fn discover(candidates: &[AnyHarness]) -> Vec<LocalAgent> {
 }
 
 async fn estimate(settings: &Settings, agents: &[LocalAgent]) -> Result<usize> {
-    let known = if agents.iter().any(|a| !a.ids.is_empty()) {
-        AiSessionDatabase::open_read_only(sidecar_path(settings)).await?.session_handles().await?
+    let known = if agents.iter().any(|a| !a.ids.is_empty())
+        && let Some(db) = Stores::threads_read_only(settings).await?
+    {
+        db.session_handles().await?
     } else {
         HashSet::new()
     };

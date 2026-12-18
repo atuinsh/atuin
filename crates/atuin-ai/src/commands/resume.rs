@@ -44,13 +44,14 @@
 //! - With `--print`, or when stdout is not a terminal, the command is printed instead.
 //! - The picker needs a terminal: without one, it fails saying to name the session instead.
 //!
-//! The picker reads the sidecar database directly and never waits for the daemon.
+//! The picker reads the record store directly and never waits for the daemon.
 
 use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
 
 use atuin_client::ai_session::{Analysis, AtuinSessionId, HarnessKind, HarnessSession, SourceId};
 use atuin_client::settings::{AiSessionFilterMode, Settings};
+use atuin_client::stores::Stores;
 use atuin_client::theme::ThemeManager;
 use atuin_common::quote;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
@@ -64,13 +65,16 @@ use super::session::{HarnessArg, one_line};
 use crate::resume_tui::catchup::{self, CatchUp, Held};
 use crate::resume_tui::rebuild::{DaemonProbe, RebuildProbe};
 use crate::resume_tui::resumer::{HarnessResumer, NotResumable, Resume, shell_line};
-use crate::resume_tui::sidecar::SidecarSource;
 use crate::resume_tui::source::{Relation, harness_arg, harness_label};
+use crate::resume_tui::threads::ThreadsSource;
 use crate::resume_tui::{
     Outcome, Picker, ResumeContext, ResumePlan, Resumer, SessionRow, SessionSource, startup,
 };
 
 const ACCEPT_PREFIX: &str = "__atuin_accept__:";
+
+const NO_THREADS_DISABLED_MSG: &str =
+    "no threads here yet: turn them on with `atuin setup --only --threads --daemon`";
 
 /// Ids shorter than this are treated as search text, so a short word can't resume by accident.
 const MIN_ID_PREFIX: usize = 6;
@@ -399,22 +403,61 @@ async fn direct_target(
     Ok(Some((row, note)))
 }
 
-/// Whether resume could find any thread here: the sidecar holds some, or the daemon is rebuilding
-/// the sidecar and may yet bring some back.
+/// Whether resume could find any thread here: the record store holds some, or the daemon is
+/// rebuilding the threads index and may yet bring some back.
 ///
-/// A sidecar that can't be read counts as holding threads. For example, a daemon of an older build
-/// keeps the sidecar at an older schema, which this build can't read. Resume replaces that daemon
-/// before it reads the sidecar, and the new daemon brings the schema up to date.
+/// A record store that cannot be read counts as holding threads. For example, a daemon of an older
+/// build may keep the record store at an older schema, which this build cannot read. Resume
+/// replaces that daemon before reading the store, and the new daemon brings the schema up to date.
 pub async fn has_anything_to_resume(settings: &Settings) -> bool {
     has_anything_to_resume_with(settings, &DaemonProbe::new(settings)).await
 }
 
 /// [`has_anything_to_resume`], asking `probe` whether the daemon is rebuilding.
 async fn has_anything_to_resume_with(settings: &Settings, probe: &dyn RebuildProbe) -> bool {
-    match atuin_client::ai_session::sidecar_has_threads(settings).await {
+    match atuin_client::ai_session::has_threads(settings).await {
         Ok(true) | Err(_) => true,
         Ok(false) => probe.rebuilding().await.is_some(),
     }
+}
+
+/// Opens the read-only record store source for resume, bailing when the store isn't ready to
+/// serve threads yet.
+async fn open_source(
+    settings: &Settings,
+    context: &ResumeContext,
+    probe: &dyn RebuildProbe,
+) -> Result<ThreadsSource> {
+    let db = match Stores::threads_read_only(settings).await {
+        Ok(Some(db)) => db,
+        // The store is created when Atuin or the daemon first opens it.
+        Ok(None) if settings.threads.enabled => {
+            bail!("no threads here yet: the Atuin daemon hasn't recorded any");
+        }
+        Ok(None) => bail!("{NO_THREADS_DISABLED_MSG}"),
+        Err(err)
+            if !settings.threads.enabled
+                && err.is_unmigrated_schema()
+                && probe.rebuilding().await.is_none() =>
+        {
+            bail!("{NO_THREADS_DISABLED_MSG}");
+        }
+        Err(err) => {
+            return Err(eyre::Report::new(err).wrap_err(format!(
+                "could not open the threads database {}",
+                settings.store_path().display()
+            )));
+        }
+    };
+
+    let source = ThreadsSource::new(db, context);
+    if !settings.threads.enabled
+        && !source.has_sessions().await?
+        && probe.rebuilding().await.is_none()
+    {
+        bail!("{NO_THREADS_DISABLED_MSG}");
+    }
+    Ok(source)
 }
 
 pub async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
@@ -431,15 +474,8 @@ pub async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
 
     let context = ResumeContext::current(&settings).await?;
     startup("context read");
-    let path = atuin_client::ai_session::sidecar_path(&settings);
-    // The daemon makes it the first time it runs with sessions on.
-    if !path.exists() {
-        if settings.threads.enabled {
-            bail!("no threads here yet: the Atuin daemon hasn't recorded any");
-        }
-        bail!("no threads here yet: turn them on with `atuin setup --only --threads --daemon`");
-    }
-    let source: Arc<dyn SessionSource> = Arc::new(SidecarSource::open(&path, &context).await?);
+    let probe = DaemonProbe::new(settings.as_ref());
+    let source: Arc<dyn SessionSource> = Arc::new(open_source(&settings, &context, &probe).await?);
     startup("session database open");
     let resumer: Arc<dyn Resumer> = Arc::new(HarnessResumer::new(context.clone(), &settings));
 
@@ -1441,9 +1477,18 @@ mod tests {
         }
     }
 
-    /// Settings whose data, the sidecar included, lives in `dir`.
+    /// Settings whose data, metadata, store, and daemon state live in `dir`.
     fn settings_in(dir: &std::path::Path) -> Settings {
         let mut settings = Settings::utc();
+        let records = atuin_common::path::AbsPathBuf::new(dir.join("records.db")).unwrap();
+        let meta = atuin_common::path::AbsPathBuf::new(dir.join("meta.db")).unwrap();
+        settings.record_store_path = atuin_client::settings::DbLocation::File(records);
+        settings.meta.db_path = atuin_client::settings::DbLocation::File(meta);
+        settings.daemon.socket_path =
+            atuin_common::path::AbsPathBuf::new(dir.join("daemon.sock")).ok();
+        settings.daemon.pidfile_path =
+            atuin_common::path::AbsPathBuf::new(dir.join("atuin-daemon.pid")).unwrap();
+        settings.daemon.systemd_socket = false;
         settings.data_dir = atuin_common::path::AbsPathBuf::new(dir.to_owned()).unwrap();
         settings
     }
@@ -1452,7 +1497,7 @@ mod tests {
     #[case::idle(None, false)]
     #[case::rebuilding(Some(Rebuilding { progress: (1, 10) }), true)]
     #[tokio::test]
-    async fn without_a_sidecar_only_a_rebuild_may_bring_threads(
+    async fn without_a_record_store_only_a_rebuild_may_bring_threads(
         #[case] rebuilding: Option<Rebuilding>,
         #[case] expected: bool,
     ) {
@@ -1464,10 +1509,102 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn a_sidecar_that_cant_be_read_may_hold_threads() {
+    async fn a_record_store_that_cant_be_read_may_hold_threads() {
         let dir = tempfile::tempdir().unwrap();
         let settings = settings_in(dir.path());
-        std::fs::write(settings.threads_db_path(), "not a database").unwrap();
+        std::fs::write(settings.store_path(), "not a database").unwrap();
         assert!(has_anything_to_resume_with(&settings, &Rebuild(None)).await);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn run_with_threads_disabled_and_empty_store_db_suggests_setup() {
+        use atuin_client::record::sqlite_store::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = settings_in(dir.path());
+        settings.threads.enabled = false;
+        let store = SqliteStore::new(settings.store_path(), std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        drop(store);
+
+        let cmd = Cli::try_parse_from(["resume", "--print"]).unwrap().cmd;
+        let err = run(cmd, settings).await.unwrap_err().to_string();
+        assert_eq!(err, NO_THREADS_DISABLED_MSG);
+    }
+
+    enum RecordStoreFixture {
+        EmptyMigrated,
+        Uninitialized,
+        OutdatedSchema,
+    }
+
+    #[rstest]
+    #[case::empty_migrated(RecordStoreFixture::EmptyMigrated)]
+    #[case::uninitialized(RecordStoreFixture::Uninitialized)]
+    #[case::outdated_schema(RecordStoreFixture::OutdatedSchema)]
+    #[tokio::test]
+    async fn open_source_with_threads_disabled_suggests_setup_when_empty_or_unmigrated(
+        #[case] fixture: RecordStoreFixture,
+    ) {
+        use atuin_client::record::sqlite_store::SqliteStore;
+        use atuin_common::db::sqlite::{Access, Sqlite};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = settings_in(dir.path());
+        settings.threads.enabled = false;
+        let store_path = settings.store_path();
+
+        match fixture {
+            RecordStoreFixture::EmptyMigrated => {
+                let store =
+                    SqliteStore::new(&store_path, std::time::Duration::from_secs(5)).await.unwrap();
+                drop(store);
+            }
+            RecordStoreFixture::Uninitialized => {
+                let db = Sqlite::builder(store_path.as_os_str())
+                    .access(Access::PreferReadWrite)
+                    .open()
+                    .await
+                    .unwrap();
+                drop(db);
+            }
+            RecordStoreFixture::OutdatedSchema => {
+                let db = Sqlite::builder(store_path.as_os_str())
+                    .access(Access::PreferReadWrite)
+                    .open()
+                    .await
+                    .unwrap();
+                atuin_common::db::query("CREATE TABLE store (id TEXT PRIMARY KEY)")
+                    .execute(db.pool())
+                    .await
+                    .unwrap();
+                drop(db);
+            }
+        }
+
+        let context = ResumeContext::default();
+        let err = open_source(&settings, &context, &Rebuild(None))
+            .await
+            .err()
+            .expect("opening without threads should bail")
+            .to_string();
+        assert_eq!(err, NO_THREADS_DISABLED_MSG);
+
+        let rebuilding = Rebuild(Some(Rebuilding { progress: (1, 10) }));
+        let during_rebuild = open_source(&settings, &context, &rebuilding).await;
+        match fixture {
+            RecordStoreFixture::EmptyMigrated => {
+                assert!(during_rebuild.is_ok());
+                // With threads enabled, an empty migrated record store opens for the picker.
+                settings.threads.enabled = true;
+                assert!(open_source(&settings, &context, &Rebuild(None)).await.is_ok());
+            }
+            RecordStoreFixture::Uninitialized | RecordStoreFixture::OutdatedSchema => {
+                let rebuild_err = during_rebuild.err().unwrap().to_string();
+                assert_ne!(rebuild_err, NO_THREADS_DISABLED_MSG);
+            }
+        }
     }
 }

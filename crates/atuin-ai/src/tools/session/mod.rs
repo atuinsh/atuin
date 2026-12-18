@@ -161,8 +161,7 @@ fn elsewhere_note<'a>(
 
 /// A subagent: a fragment of the session that spawned it, only meaningful as part of it. Not any
 /// session with a parent: forks and continuations have one too, and those are sessions a person
-/// ran. A child of a kind this build does not know (a newer build's) is taken for one, as the
-/// sidecar does.
+/// ran. A child without a parent kind is taken for one, as the threads tables group it.
 fn is_subagent(s: &Session) -> bool {
     s.parent.is_some() && matches!(s.parent_kind, Some(ParentKind::Subagent) | None)
 }

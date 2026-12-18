@@ -15,6 +15,7 @@ use atuin_client::database::Sqlite;
 use atuin_client::meta::SyncChoice;
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::{RequestedSearchMode, Settings, SyncMode};
+use atuin_client::stores::Stores;
 use atuin_common::encryption::paseto_v4;
 use atuin_common::env::var_nonempty;
 use atuin_common::executable::is_executable_with_path_search;
@@ -104,18 +105,14 @@ pub(super) mod threads;
 
 impl Cmd {
     #[instrument(level = "trace", skip_all, err(level = "debug"))]
-    pub async fn run(
-        self,
-        settings: &Arc<Settings>,
-        db: &Sqlite,
-        store: &SqliteStore,
-    ) -> Result<()> {
+    pub async fn run(self, settings: &Arc<Settings>, stores: &Stores) -> Result<()> {
+        let store = stores.record_store();
         let confirm = if self.yes || self.only || !io::stdout().is_terminal() {
             Confirm::Yes
         } else {
             Confirm::Ask
         };
-        let found = Found::detect(settings, db).await;
+        let found = Found::detect(settings, &stores.history_db()).await;
         let plan = self.plan(&found, confirm)?;
 
         if confirm == Confirm::Yes {
@@ -1104,10 +1101,10 @@ async fn use_account_key(
     key: &paseto_v4::Key,
     tx: &Updates,
 ) -> bool {
-    send(tx, Step::Sync, Status::Running("Re-encrypting with your account's key".into()));
+    send(tx, Step::Sync, Status::Running("Switching to your account's key".into()));
     // What it says on the way would land in the middle of the screen.
     let quiet = atuin_common::userio::log::SINK.push(atuin_common::userio::log::Nop);
-    let stored = super::account::login::store_key(settings, store, key).await;
+    let stored = super::key::replace_key(settings, store, key).await;
     drop(quiet);
     if let Err(e) = &stored {
         let failed = format!(
@@ -2183,11 +2180,11 @@ async fn signed_in(_: &Settings) -> bool {
 /// The threads Atuin has on this machine, read beside a daemon that may be writing them.
 #[cfg(feature = "ai")]
 async fn threads_here(settings: &Settings) -> usize {
-    use atuin_client::ai_session::{AiSessionDatabase, SessionFilter, sidecar_path};
+    use atuin_client::ai_session::SessionFilter;
 
-    match AiSessionDatabase::open_read_only(sidecar_path(settings)).await {
-        Ok(db) => db.list_sessions(&SessionFilter::default()).await.map_or(0, |s| s.len()),
-        Err(_) => 0,
+    match Stores::threads_read_only(settings).await {
+        Ok(Some(db)) => db.list_sessions(&SessionFilter::default()).await.map_or(0, |s| s.len()),
+        Ok(None) | Err(_) => 0,
     }
 }
 
@@ -2205,17 +2202,23 @@ async fn latest_threads(settings: &Settings) -> atuin_ai::commands::RecentThread
 }
 
 /// The line that setup shows when it is waiting for the daemon to rebuild its threads index,
-/// from the rebuild's progress: records replayed, and roughly how many there are to replay.
+/// from the rebuild's progress: records migrated from an earlier version, and roughly how many
+/// there are to migrate.
 #[cfg(all(feature = "ai", feature = "daemon"))]
-fn rebuild_wait((replayed, pending): (u64, u64)) -> impl std::fmt::Display {
+fn rebuild_wait((migrated, pending): (u64, u64)) -> impl std::fmt::Display {
     std::fmt::from_fn(move |f| {
-        f.write_str("Waiting for Atuin to rebuild its threads index")?;
+        f.write_str("Waiting for Atuin to prepare its threads")?;
         if pending == 0 {
             return Ok(());
         }
-        // `pending` is an estimate, so `replayed` can exceed it.
-        let replayed = replayed.min(pending);
-        write!(f, " ({} of {} records)", count(replayed), count(pending))
+        // `pending` is an estimate, so `migrated` can exceed it.
+        let migrated = migrated.min(pending);
+        write!(
+            f,
+            " ({} of {} records migrated from an earlier version)",
+            count(migrated),
+            count(pending)
+        )
     })
 }
 
@@ -2581,11 +2584,11 @@ mod tests {
     #[cfg(all(feature = "ai", feature = "daemon"))]
     #[rstest]
     #[case::unknown_total((0, 0), "")]
-    #[case::started((0, 197_308), " (0 of 197,308 records)")]
-    #[case::partway((1500, 4000), " (1,500 of 4,000 records)")]
-    #[case::past_estimate((4100, 4000), " (4,000 of 4,000 records)")]
+    #[case::started((0, 197_308), " (0 of 197,308 records migrated from an earlier version)")]
+    #[case::partway((1500, 4000), " (1,500 of 4,000 records migrated from an earlier version)")]
+    #[case::past_estimate((4100, 4000), " (4,000 of 4,000 records migrated from an earlier version)")]
     fn rebuild_progress_reads_as_text(#[case] progress: (u64, u64), #[case] counts: &str) {
-        let expected = format!("Waiting for Atuin to rebuild its threads index{counts}");
+        let expected = format!("Waiting for Atuin to prepare its threads{counts}");
         assert_eq!(rebuild_wait(progress).to_string(), expected);
     }
 

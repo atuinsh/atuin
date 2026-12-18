@@ -27,11 +27,8 @@ Before working on anything, we suggest taking a copy of your Atuin data director
 While data directory backups are always a good idea, you can instruct Atuin to use custom path using the following environment variables:
 
 ```shell
-export ATUIN_RECORD_STORE_PATH=/tmp/atuin_records.db # path to primary record store
-export ATUIN_DB_PATH=/tmp/atuin_dev.db               # path to materialized history database
-export ATUIN_KV__DB_PATH=/tmp/atuin_kv.db            # path to key-value store
-export ATUIN_SCRIPTS__DB_PATH=/tmp/atuin_scripts.db  # path to scripts database
-export ATUIN_META__DB_PATH=/tmp/atuin_meta.db        # path to meta database
+export ATUIN_DATA_DIR=/tmp/atuin_data         # directory of store.db, which holds history, KV, scripts and threads
+export ATUIN_META__DB_PATH=/tmp/atuin_meta.db # path to meta database
 ```
 
 It is also recommended to update your `$PATH` so that the pre-exec scripts would use the locally built version:

@@ -19,7 +19,7 @@ use super::{ThreadActionError, ThreadShares, ThreadSharesError, ThreadUpload, Us
 #[allow(async_fn_in_trait)]
 pub trait OctavoClient {
     async fn queue_thread_messages(&self, messages: &[Message]) -> ThreadUpload;
-    fn consider_sharing(&self, user: UserId, session: HarnessSession, sidecar: &AiSessionDatabase);
+    fn consider_sharing(&self, user: UserId, session: HarnessSession, threads: &AiSessionDatabase);
     async fn thread_shares(
         &self,
         session: HarnessSession,

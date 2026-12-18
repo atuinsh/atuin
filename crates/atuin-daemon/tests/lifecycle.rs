@@ -222,8 +222,8 @@ async fn end_history_without_duration_derives_from_start(#[future(awt)] env: Tes
 }
 
 /// An end that the client abandons mid-call still runs to completion. Tonic drops the RPC future
-/// when the client disconnects. The entry is still saved to the history db and added to the search
-/// index.
+/// when the client disconnects. The entry is still persisted atomically to `store.db` and added
+/// to the search index.
 #[rstest]
 #[tokio::test]
 async fn abandoned_end_still_saves_and_indexes(#[future(awt)] env: TestEnv) {
@@ -231,19 +231,19 @@ async fn abandoned_end_still_saves_and_indexes(#[future(awt)] env: TestEnv) {
     let start_reply = client.start_history(history("echo abandoned")).await.unwrap();
     let id: HistoryId = start_reply.id.unwrap().try_into().unwrap();
 
-    let lock = env.lock_history_db().await;
-    // Let the RPC reach the daemon and block on the locked history db. Then drop the client call.
-    // Dropping it resets the stream, which is how tonic learns that a client went away and drops
-    // the handler future.
+    let lock = env.lock_record_store().await;
+    // Let the RPC reach the daemon and block on the locked `store.db`. Then drop the client
+    // call. Dropping it resets the stream, which is how tonic learns that a client went away and
+    // drops the handler future.
     let abandoned = tokio::time::timeout(
         Duration::from_millis(200),
         client.end_history(id, Some(Duration::from_millis(1)), 0),
     )
     .await;
-    assert!(abandoned.is_err(), "the end must still be waiting on the history db");
+    assert!(abandoned.is_err(), "the end must still be waiting on store.db");
     lock.release().await;
 
-    // The detached end finishes on its own.
+    // The detached end finishes atomically on its own.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while env.history_db.load(id).await.unwrap().is_none() {
         assert!(tokio::time::Instant::now() < deadline, "abandoned end never saved the entry");
@@ -254,6 +254,8 @@ async fn abandoned_end_still_saves_and_indexes(#[future(awt)] env: TestEnv) {
         assert!(tokio::time::Instant::now() < deadline, "abandoned end never indexed the entry");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(env.journal.get(id).is_err(), "abandoned end cleared active_cmds");
+    assert_eq!(env.history_records().await.len(), 1, "abandoned end wrote the store record");
 }
 
 #[rstest]

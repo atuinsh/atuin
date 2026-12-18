@@ -43,7 +43,7 @@ proptest! {
     /// Start + end for any wire request: rejected cleanly iff the origin lacks a `:` or the
     /// duration is invalid; filtered commands return no id; otherwise every field lands in the db
     /// with the command normalized per the daemon's settings.
-    #[test]
+    #[rstest]
     fn any_start_end_pair_round_trips_or_fails_cleanly(
         req in strategies::start_request(),
         exit in any::<i64>(),
@@ -90,11 +90,11 @@ proptest! {
                 Ok(_) => prop_assert!(valid_duration, "an invalid duration must be rejected"),
             }
 
-            // The history table has `unique(timestamp, cwd, command)` and is written with `insert
-            // or ignore`, so an accepted command that exactly repeats an earlier row's triple is
-            // deduped by the schema rather than stored twice (see
-            // `an_exact_repeat_is_deduped_by_the_history_db`). Edge timestamps make that likely
-            // across cases; a deduped command is still accounted for by the row it collided with.
+            // Live history holds at most one row for each `(timestamp, cwd, command)`, so an
+            // accepted command that exactly repeats the triple of an earlier row stays out of live
+            // history. `an_exact_repeat_is_deduped_by_the_history_db` pins this rule. Edge
+            // timestamps make such repeats likely across cases. The row that holds the triple
+            // accounts for a deduped command.
             let Some(row) = env.history_db.load(id).await.unwrap() else {
                 let twins = env.rows_with_triple(req.timestamp, &req.cwd, &expected.command).await;
                 prop_assert!(twins >= 1, "accepted command is neither persisted nor deduped");
@@ -132,7 +132,7 @@ proptest! {
 
     /// A delete batch is validated as a whole: one malformed id rejects the batch and nothing in
     /// it is deleted; a well-formed batch deletes exactly its persisted members.
-    #[test]
+    #[rstest]
     fn delete_batches_are_all_or_nothing(
         ids in proptest::collection::vec(strategies::wire_id(), 0..8),
         persist_mask in proptest::collection::vec(any::<bool>(), 8),
@@ -203,7 +203,7 @@ proptest! {
     /// empty query (which matches every candidate, ranked by frecency) for the commands that would
     /// otherwise be reinterpreted by the query DSL instead of matched literally — on a fresh
     /// single-row env that still deterministically surfaces exactly this id.
-    #[test]
+    #[rstest]
     fn any_valid_history_persists_and_indexes_consistently(h in strategies::valid_history()) {
         common::current_thread_runtime().block_on(async {
             let env = TestEnv::builder().build().await;
@@ -361,10 +361,12 @@ enum Target {
     Missing,
 }
 
-/// Two accepted commands with the same `(timestamp, cwd, command)`: the history table's unique
-/// index on that triple plus `insert or ignore` (both older than the daemon) mean the second is
-/// reported as recorded but never lands in the db. Pinned here so the proptest above can rely on
-/// it; if the daemon ever starts rejecting or replacing the duplicate, update both.
+/// Of two accepted commands with the same `(timestamp, cwd, command)`, only the first one joins
+/// live history.
+///
+/// The daemon reports the second command as recorded. The proptest above relies on this rule, so
+/// a daemon that rejects or replaces the duplicate needs an update of both tests.
+#[rstest]
 #[tokio::test]
 async fn an_exact_repeat_is_deduped_by_the_history_db() {
     let env = TestEnv::builder().build().await;

@@ -1,12 +1,7 @@
-use atuin_client::database::Sqlite;
-use atuin_client::history::store::HistoryStore;
-use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::Settings;
-use atuin_common::encryption::paseto_v4;
-use atuin_common::userio;
-use atuin_scripts::store::ScriptStore;
+use atuin_client::stores::Stores;
 use clap::Args;
-use eyre::{Context as _, Result, bail};
+use eyre::{Result, bail};
 
 #[cfg(feature = "daemon")]
 use crate::command::client::daemon;
@@ -17,30 +12,26 @@ pub struct Rebuild {
 }
 
 impl Rebuild {
-    pub async fn run(
-        &self,
-        settings: &Settings,
-        store: SqliteStore,
-        database: &Sqlite,
-    ) -> Result<()> {
+    pub async fn run(&self, settings: &Settings, stores: &Stores) -> Result<()> {
         // keep it as a string and not an enum atm
         // would be super cool to build this dynamically in the future
         // eg register handles for rebuilding various tags without having to make this part of the
         // binary big
         match self.tag.as_str() {
             "history" => {
-                self.rebuild_history(settings, store.clone(), database).await?;
+                self.rebuild_history(settings, stores).await?;
             }
 
+            // Scripts are read from their decoded records, which the legacy migration wrote when
+            // this command opened the store. The view refuses if legacy scripts are still pending.
             "scripts" => {
-                self.rebuild_scripts(settings, store.clone()).await?;
+                let _ = stores.scripts().await?;
             }
 
-            // The daemon owns the sidecar, and rebuilds it. `ai-session` is the threads' record tag.
+            // `ai-session` is the record tag for threads.
             #[cfg(feature = "ai")]
             "threads" | "ai-session" => {
-                super::reset_ai_sessions(settings).await?;
-                userio::log::info!("store-rebuild-threads");
+                super::reset_ai_sessions(settings, stores).await?;
             }
 
             tag => {
@@ -52,41 +43,15 @@ impl Rebuild {
     }
 
     /// The daemon owns the rebuild when enabled; otherwise we rebuild locally.
-    async fn rebuild_history(
-        &self,
-        settings: &Settings,
-        store: SqliteStore,
-        database: &Sqlite,
-    ) -> Result<()> {
+    #[cfg_attr(not(feature = "daemon"), allow(unused_variables))]
+    async fn rebuild_history(&self, settings: &Settings, stores: &Stores) -> Result<()> {
         #[cfg(feature = "daemon")]
         if settings.daemon.enabled {
             daemon::rebuild_history(settings).await?;
             return Ok(());
         }
 
-        let encryption_key = paseto_v4::Key::try_load_from_path(&settings.key_path)
-            .context("could not load encryption key")?;
-
-        let host_id = settings.host_id().await?;
-        let history_store = HistoryStore::new(store, host_id, encryption_key);
-
-        history_store.build(database).await?;
-
-        Ok(())
-    }
-
-    async fn rebuild_scripts(&self, settings: &Settings, store: SqliteStore) -> Result<()> {
-        let encryption_key = paseto_v4::Key::try_load_from_path(&settings.key_path)
-            .context("could not load encryption key")?;
-        let host_id = settings.host_id().await?;
-        let script_store = ScriptStore::new(store, host_id, encryption_key);
-        let database = atuin_scripts::database::Database::new(
-            settings.scripts.db_path.clone(),
-            std::time::Duration::from_secs(1),
-        )
-        .await?;
-
-        script_store.build(&database).await?;
+        stores.history().rebuild().await?;
 
         Ok(())
     }

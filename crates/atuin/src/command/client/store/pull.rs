@@ -1,16 +1,18 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use atuin_client::database::Sqlite;
-use atuin_client::record::sqlite_store::SqliteStore;
-use atuin_client::record::sync::{ClientSource, Operation, SyncSession};
+use atuin_client::record::sync::{
+    ClientSource, ForcePullRefusal, PullError, PullScope, SyncSession,
+};
 use atuin_client::settings::Settings;
+use atuin_client::stores::Stores;
 use atuin_common::encryption::paseto_v4;
 use atuin_common::userio;
 use atuin_domain::record::RecordTag;
 use clap::Args;
-use eyre::{Context as _, Result};
+use eyre::{Context as _, Result, eyre};
 
+use crate::command::client::sync::sync_and_notify;
 use crate::i18n::fl;
 
 #[derive(Args, Debug)]
@@ -36,98 +38,47 @@ pub struct Pull {
 }
 
 impl Pull {
-    pub async fn run(
-        &self,
-        settings: &Arc<Settings>,
-        store: SqliteStore,
-        db: &Sqlite,
-    ) -> Result<()> {
-        if !self.force {
-            return self.pull(settings, store, db).await;
-        }
+    pub async fn run(&self, settings: &Arc<Settings>, stores: &Stores) -> Result<()> {
+        let outcome = sync_and_notify(settings, async |outcome| {
+            let key = paseto_v4::Key::try_load_from_path(&settings.key_path)
+                .context("could not load encryption key")?;
+            let session = SyncSession::builder()
+                .store(stores.record_store().clone())
+                .client_source(ClientSource::FromSettings {
+                    settings,
+                    caps: None,
+                })
+                .build()
+                .connect()
+                .await?
+                .with_page_size(self.page);
 
-        userio::log::info!("store-pull-force");
-        userio::log::info!("store-pull-clear");
-        store.delete_all().await?;
-        let pulled = self.pull(settings, store, db).await;
-        // Records only this machine had are gone, and the threads index must forget what
-        // they projected: rebuilt from what the store holds now, however far the pull got.
-        let reset = super::reset_ai_sessions_after(settings).await;
-        match (pulled, reset) {
-            (Err(pull), Err(reset)) => {
-                userio::log::error!("store-pull-reset-failed", error = format!("{reset:#}"));
-                Err(pull)
-            }
-            (pulled, reset) => pulled.and(reset),
-        }
-    }
-
-    async fn pull(&self, settings: &Arc<Settings>, store: SqliteStore, db: &Sqlite) -> Result<()> {
-        // We can actually just use the existing diff/etc to push
-        // 1. Diff
-        // 2. Get operations
-        // 3. Filter operations by
-        //  a) are they a download op?
-        //  b) are they for the host/tag we are pushing here?
-        let key = paseto_v4::Key::try_load_from_path(&settings.key_path)
-            .context("could not load encryption key")?;
-        let session = SyncSession::builder()
-            .store(store.clone())
-            .client_source(ClientSource::FromSettings {
-                settings,
-                caps: None,
-            })
-            .build()
-            .connect()
-            .await?
-            .with_page_size(self.page);
-
-        let keyed = session.keyed(&key);
-        let (diff, remote_index) = session.diff().await?;
-
-        // Skip on --force: local was already wiped above, mismatch is the user's call.
-        if !self.force
-            && let Some(err) = keyed.key_valid_against(&remote_index).await
-        {
-            return Err(err.into());
-        }
-
-        let operations = SyncSession::operations(diff)?;
-
-        let operations = operations
-            .into_iter()
-            .filter(|op| match op {
-                // No noops or downloads thx
-                Operation::Noop { .. } | Operation::Upload { .. } => false,
-
-                // pull, so yes plz to downloads!
-                Operation::Download { series, .. } => {
-                    if self.force {
-                        return true;
-                    }
-
-                    if let Some(t) = self.tag.clone()
-                        && t != series.tag
-                    {
-                        return false;
-                    }
-
-                    true
+            let scope = if self.force {
+                PullScope::ReplaceLocal {
+                    host_id: stores.host_id(),
                 }
-            })
-            .collect();
-
-        let (_, downloaded) = keyed.sync_remote(operations).await?;
-
-        userio::log::info!("store-pull-downloaded", count = downloaded.len());
-
-        // On --force the daemon rebuilds the AI sessions from scratch after this.
-        if self.force {
-            crate::sync::build(settings, &store, db, Some(&downloaded)).await?;
-        } else {
-            crate::command::client::sync::build(settings, &store, db, &downloaded).await?;
-        }
-
+            } else {
+                PullScope::Missing {
+                    tag: self.tag.clone(),
+                }
+            };
+            session.keyed(&key).pull(scope, outcome).await.map_err(|err| pull_error(err, settings))
+        })
+        .await?;
+        userio::log::info!("store-pull-downloaded", count = outcome.downloaded.len());
         Ok(())
+    }
+}
+
+/// The message that `store pull` shows for `err`.
+fn pull_error(err: PullError, settings: &Settings) -> eyre::Report {
+    match err {
+        PullError::Refused(ForcePullRefusal::LocalAhead { series }) => {
+            eyre!(fl!("store-pull-force-local-ahead", series = series))
+        }
+        PullError::Refused(ForcePullRefusal::NeverUploaded) => {
+            eyre!(fl!("store-pull-force-never-uploaded", mode = settings.sync.mode.as_str()))
+        }
+        PullError::Sync(err) => err.into(),
     }
 }

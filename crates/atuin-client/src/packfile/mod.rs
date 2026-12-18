@@ -100,14 +100,12 @@
 //! During the downloading loop in [`crate::record::sync`], when we find a remote `packfile`
 //! manifest record, the sync engine turns that manifest back into local `history` records.
 //!
-//! This operation asks the server for the packfile's presigned download URL, fetches the packfile,
-//! unpacks it (via `PackManifestRecordView::unpack_records`) back into the individual history
-//! records for the manifest's `"start".."end"` range, re-encrypts each one with the local key, and
-//! pushes them into the local record store.
+//! This operation asks the server for the packfile's presigned download URL and fetches the
+//! packfile blob. It then unpacks the blob via `PackManifestRecordView::unpack_history_entries`
+//! into classified history entries for the manifest's `"start".."end"` range. Finally, it commits
+//! the decoded entries and manifest into the local record store.
 mod packer;
 pub(crate) mod record;
 
 pub use packer::{PackingError, try_pack};
-#[cfg(test)]
-pub(crate) use record::PackManifestRecordView;
 pub use record::PackedPackfile;

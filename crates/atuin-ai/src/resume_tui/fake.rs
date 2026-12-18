@@ -11,7 +11,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use atuin_client::ai_session::{
     AiSessionDatabase, Analysis, AtuinSessionId, HarnessKind, HarnessSession, Message,
-    NativeSessionId, SourceId,
+    NativeSessionId, PreparedMessage, SourceId,
 };
 use atuin_common::harnesstools::Harness as _;
 use atuin_common::harnesstools::continuation::Flattened;
@@ -107,7 +107,7 @@ enum Role {
 struct FakeSession {
     row: SessionRow,
     parent: Option<HarnessSession>,
-    /// The top-most ancestor, as the sidecar groups sessions.
+    /// The top-most ancestor, as the threads tables group sessions.
     root: Option<HarnessSession>,
     messages: Vec<(Role, &'static str)>,
 }
@@ -218,7 +218,7 @@ fn build(spec: Spec, relation: Relation, parent: Option<&SessionRow>) -> FakeSes
         None
     };
     let updated_at = now() - spec.age;
-    // An untitled session is titled from its first prompt, as the sidecar source does.
+    // An untitled session is titled from its first prompt, as the threads source does.
     let title = if spec.title.is_empty() {
         let first = spec.messages.iter().find(|(role, _)| *role == Role::User);
         super::title::derive(first.map_or("", |(_, text)| text))
@@ -751,7 +751,7 @@ impl FakeSource {
             None,
         ));
 
-        // Group every session under its top-most ancestor, as the sidecar does.
+        // Group every session under its top-most ancestor, as the threads tables do.
         let parents: Vec<(HarnessSession, Option<HarnessSession>)> =
             sessions.iter().map(|s| (s.row.handle.clone(), s.parent.clone())).collect();
         for s in &mut sessions {
@@ -795,7 +795,7 @@ impl FakeSource {
         }
     }
 
-    /// Every row synced of `session`, in time order, as the sidecar restores them.
+    /// Every synced row of `session`, in time order, as the threads tables return them.
     fn synced_messages(&self, session: &HarnessSession) -> Vec<RehydrateMessage> {
         let mut rows = self.synced.get(session).cloned().unwrap_or_default();
         rows.sort_by_key(|m| m.timestamp);
@@ -1016,7 +1016,8 @@ impl SessionSource for FakeSource {
         };
         let db = AiSessionDatabase::in_memory().await?;
         for row in rows {
-            db.append(row).await?;
+            let host = row.host.ok_or_else(|| eyre::eyre!("a synced row names its host"))?;
+            db.append_records(host, vec![PreparedMessage::new(row.clone())?]).await?;
         }
         Ok(Some(db.analyse(session).await?))
     }

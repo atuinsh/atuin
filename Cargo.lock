@@ -283,9 +283,7 @@ dependencies = [
  "atuin-daemon",
  "atuin-desktop-capture",
  "atuin-domain",
- "atuin-dotfiles",
  "atuin-history",
- "atuin-kv",
  "atuin-octavo",
  "atuin-pty-proxy",
  "atuin-scripts",
@@ -427,7 +425,6 @@ dependencies = [
  "atuin-domain",
  "atuin-vt100",
  "base64 0.22.1",
- "bytesize",
  "clap",
  "config",
  "crossterm",
@@ -459,6 +456,7 @@ dependencies = [
  "regex",
  "reqwest",
  "reqwest-middleware",
+ "rmp",
  "rmp-serde",
  "rstest",
  "rusqlite",
@@ -483,7 +481,6 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
- "tokio-util",
  "toml 1.1.2+spec-1.1.0",
  "tracing",
  "tracing-futures",
@@ -591,9 +588,7 @@ dependencies = [
  "atuin-desktop-capture",
  "atuin-domain",
  "atuin-history",
- "atuin-kv",
  "atuin-octavo",
- "atuin-scripts",
  "atuin-service-manager",
  "blake3",
  "daemonix",
@@ -645,6 +640,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "wiremock",
  "zstd",
 ]
 
@@ -710,23 +706,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "atuin-dotfiles"
-version = "18.29.0"
-dependencies = [
- "atuin-client",
- "atuin-common",
- "atuin-domain",
- "crypto_secretbox",
- "eyre",
- "rand 0.8.7",
- "rmp",
- "rstest",
- "serde",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "atuin-history"
 version = "18.29.0"
 dependencies = [
@@ -737,27 +716,6 @@ dependencies = [
  "rstest",
  "serde",
  "unicode-segmentation",
-]
-
-[[package]]
-name = "atuin-kv"
-version = "18.29.0"
-dependencies = [
- "atuin-client",
- "atuin-common",
- "atuin-domain",
- "derive_more",
- "eyre",
- "i18n-embed",
- "rmp",
- "rstest",
- "rust-embed",
- "semver",
- "sqlx",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "typed-builder",
 ]
 
 [[package]]
@@ -831,26 +789,15 @@ version = "18.29.0"
 dependencies = [
  "atuin-client",
  "atuin-common",
- "atuin-domain",
- "derive_more",
- "easy-cast",
  "eyre",
  "i18n-embed",
  "minijinja",
- "rmp",
  "rstest",
  "rust-embed",
- "semver",
- "serde",
  "serde_json",
- "sql-builder",
- "sqlx",
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
- "typed-builder",
- "uuid",
 ]
 
 [[package]]

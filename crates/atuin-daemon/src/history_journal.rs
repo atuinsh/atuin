@@ -84,27 +84,29 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use atuin_client::database::{DeletedLiveRows, Sqlite as HistoryDatabase};
-use atuin_client::history::store::HistoryStore;
+use atuin_client::database::Sqlite as HistoryDatabase;
+use atuin_client::history::live_changes::LiveHistoryChanges;
+use atuin_client::history::store::{
+    DeleteBatchError, DeletedLiveRows, HistoryMigrationStats, HistoryStore,
+};
 use atuin_client::history::{CommandCapture, History, HistoryId};
-use atuin_client::packfile;
+use atuin_client::legacy_migration::{HistoryMigrationOutcome, LegacyMigrationTask};
 use atuin_client::settings::{OutputCapture, Search};
+use atuin_client::stores::Stores;
 use atuin_common::secrets::files::SensitiveFiles;
 use atuin_common::sync::AsyncShardedMutex;
 use atuin_domain::caps::{CapClient, PackfileCap};
-use atuin_domain::record::{RecordId, RecordIdx, RecordSeriesKey, RecordTag};
+use atuin_domain::record::{RecordId, RecordIdx};
 use dashmap::DashMap;
 use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::field::Empty;
 use tracing::{Instrument, Span};
 
+use crate::daemon::DaemonHandle;
 use crate::output_capture::{CaptureError, GetOutputError, OutputCaptureEngine};
 use crate::search::{FrecencyMultipliers, RebuildSettings, SearchIndexSettings, SharedSearchIndex};
-
-/// History-db rows removed per transaction by [`HistoryJournal::delete`]; matches the chunking of
-/// `HistoryStore::build_all`, which this path used to go through.
-const DELETE_ROWS_BATCH_SIZE: usize = 5000;
 
 /// An event describing a change in the lifecycle of a command.
 #[derive(Debug, Clone)]
@@ -136,47 +138,26 @@ struct InFlightCmd {
     /// finish is supposed to:
     ///   1. x := read(active_cmds, cmd)
     ///      ^--- BORROW (not pop) the command from the shared active_cmds map into the stack.
-    ///   2. history_store.push(create(X)).await
-    ///      ^--- append a creation event to the history store.
-    ///   3. history_db.save(x).await
-    ///      ^--- store the command into the history database (new row)
-    ///   4. pop(active_cmds, cmd)
+    ///   2. history_store.push(x).await
+    ///      ^--- atomically append the creation record and live history row in `store.db`.
+    ///   3. pop(active_cmds, cmd)
     ///      ^--- remove the entry from the active_cmds
     ///
     /// delete is supposed to:
     ///   1. x := pop(active_cmds, cmd)
     ///      ^--- remove the command from the active cmds
     ///       -> Some(x) means that the command was in-flight, in which case we're good to go
-    ///       -> None means that the command was already persisted by finish:4
-    ///          which means we need to do history_store.push(delete(x))
+    ///       -> None means that the command was already persisted by finish:3
+    ///          which means we need to do history_store.delete_batch([id])
     /// ```
     ///
     /// BUT! What might happen is that _while_ we're finishing a command (ie. between finish:1 and
-    /// finish:4), we get a delete. The delete sees that pop(active_cmds, cmd) is Some, and it pops
+    /// finish:3), we get a delete. The delete sees that pop(active_cmds, cmd) is Some, and it pops
     /// it and then exits, thinking that there is nothing else to handle there. But guess what --
     /// the data is just about to be inserted.
     ///
-    /// Really, we need a critical section between finish:1-4 and delete:1.
+    /// Really, we need a critical section between finish:1-3 and delete:1.
     finalization_mutex: Arc<tokio::sync::Mutex<()>>,
-}
-
-/// Takes a command [`HistoryJournal::finish`] has stored the record of out of
-/// [`HistoryJournal::active_cmds`] when dropped, whether `finish` ran to the end or was dropped
-/// partway. A command whose history.db write didn't succeed (`unsaved`) goes into
-/// [`HistoryJournal::unsaved_cmds`] first, so output arriving meanwhile always finds it.
-struct Recorded<'j> {
-    journal: &'j HistoryJournal,
-    id: HistoryId,
-    unsaved: Option<(String, String)>,
-}
-
-impl Drop for Recorded<'_> {
-    fn drop(&mut self) {
-        if let Some(cmd) = self.unsaved.take() {
-            self.journal.unsaved_cmds.insert(self.id, cmd);
-        }
-        self.journal.active_cmds.remove(&self.id);
-    }
 }
 
 /// Increments each id's entry in [`HistoryJournal::deleting`] on creation and decrements it on
@@ -209,11 +190,10 @@ pub struct HistoryJournal {
     /// `caps` field.
     caps: Arc<CapClient>,
 
-    /// WAL-style database used to store history entries.
+    /// Store backing both history records and live history rows in `store.db`.
     history_store: HistoryStore,
 
-    /// Database used for storing history entries. This is a rich, typed, CRUD database which
-    /// manages the history.
+    /// Read handle over the live history in `store.db`.
     history_db: HistoryDatabase,
 
     /// Map which holds all commands which are considered to be in flight.
@@ -221,11 +201,6 @@ pub struct HistoryJournal {
     /// An "in-flight" command is a command which has been started, but we're still waiting for it
     /// to be completed.
     active_cmds: DashMap<HistoryId, InFlightCmd>,
-
-    /// Commands [`Self::finish`] stored a record for but couldn't save to the history db, with
-    /// their command line and working directory. [`Self::register_command_output`] still accepts output for these, since
-    /// rebuilding the history db brings their rows back. [`Self::delete`] forgets them.
-    unsaved_cmds: DashMap<HistoryId, (String, String)>,
 
     /// We hold a reference to the search index which allows us to add a new history record into it.
     search_index: Arc<SharedSearchIndex>,
@@ -249,6 +224,18 @@ pub struct HistoryJournal {
     lifecycle_mutex: AsyncShardedMutex<HistoryId>,
 }
 
+/// The task of [`HistoryJournal::reload_after_migration`], which stops when it's dropped.
+#[derive(Debug)]
+pub struct MigrationReload {
+    task: JoinHandle<()>,
+}
+
+impl Drop for MigrationReload {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Errors returned by [`HistoryJournal::finish`].
 #[derive(Debug, thiserror::Error)]
 pub enum CmdFinishError {
@@ -263,8 +250,6 @@ pub enum CmdFinishError {
 pub enum CmdDeleteError {
     #[error("deleting from history store failed: {0}")]
     HistoryStoreFailed(eyre::Report),
-    #[error("applying deletion to history db failed: {0}")]
-    HistoryDbFailed(eyre::Report),
 }
 
 /// The `settings` callback of a search index rebuild that applies `search_settings`. See
@@ -279,21 +264,6 @@ fn index_settings(
             ..settings.latest.clone()
         })
     }
-}
-
-/// What [`HistoryJournal::delete`] did in the record store, before it removes rows from the
-/// history db.
-struct TombstonedEntries {
-    /// How many entries Atuin forgot. That includes started commands that were cancelled. Those
-    /// were never in the record store, so this can be more than `to_delete.len()`.
-    forgotten: usize,
-
-    /// The ids that got a tombstone. Their rows must be removed from the history db.
-    to_delete: Vec<HistoryId>,
-
-    /// The entries of `to_delete` that are in the search index but whose save to the history db
-    /// failed.
-    unsaved: DeletedLiveRows,
 }
 
 /// Errors returned by [`HistoryJournal::rebuild`].
@@ -329,23 +299,24 @@ pub enum GetCmdInFlightError {
 }
 
 impl HistoryJournal {
-    /// Create a new command registry.
+    /// Create a new command registry that stores history in `stores` and attributes the commands
+    /// that it finishes to this machine.
     pub fn new(
         caps: Arc<CapClient>,
-        history_store: HistoryStore,
-        history_db: HistoryDatabase,
+        stores: &Stores,
         search_index: Arc<SharedSearchIndex>,
         output_capture: OutputCaptureEngine,
     ) -> Self {
         const DEFAULT_LIFECYCLE_SHARDS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
+        let history_store = stores.history();
+        let history_db = stores.history_db();
         let (broadcast, _) = broadcast::channel(128);
         Self {
             caps,
             history_store,
             history_db,
             active_cmds: DashMap::new(),
-            unsaved_cmds: DashMap::new(),
             search_index,
             broadcast,
             output_capture,
@@ -393,13 +364,13 @@ impl HistoryJournal {
             .ok_or(GetCmdInFlightError::NotFound(history_id))
     }
 
-    /// Mark a command as finished, persisting it to the history store and database.
+    /// Mark a command as finished, persisting it atomically to `store.db` and indexing it.
     ///
     /// `duration` is the measured runtime of the command; callers that don't have one can derive it
     /// from the start timestamp via [`HistoryJournal::get`].
     #[expect(
         clippy::significant_drop_tightening,
-        reason = "false positive: the index permit is consumed by add_history right after the save"
+        reason = "false positive: the index permit is consumed by add_history right after the push"
     )]
     pub async fn finish(
         &self,
@@ -410,7 +381,7 @@ impl HistoryJournal {
         // Careful! We need to ensure that the finalization_mutex gets guarded _while_ under the
         // dashmap lock.
         //
-        // Make sure you read the docs of [`ActveCmd::finalization_mutex`].
+        // Make sure you read the docs of [`InFlightCmd::finalization_mutex`].
         let mutex = self
             .active_cmds
             .get(&history_id)
@@ -429,55 +400,35 @@ impl HistoryJournal {
         span.record("exit_code", exit_code);
         span.record("duration", history.duration);
 
-        // The record store is the source of truth that history.db is built from, so it's written
-        // first: once the record is in, the command is recorded even if the history.db write fails.
-        let (history_record_id, history_record_idx) = self
-            .history_store
-            .push(history.clone())
-            .instrument(span.clone())
-            .await
-            .map_err(CmdFinishError::HistoryStoreFailed)?;
-
-        // From here on the command is recorded, so it must leave `active_cmds` even if this future
-        // is dropped (the client went away) during the history.db write: a delete would otherwise
-        // take it for in flight and not tombstone the record.
-        let mut recorded = Recorded {
-            journal: self,
-            id: history_id,
-            unsaved: Some((history.command.clone(), history.cwd.clone())),
-        };
-
-        // The entry is registered with any search index rebuild in progress before the row is
-        // saved. The rebuilt index then has the entry even if the rebuild's load doesn't read it.
-        // See `AddPermit`.
+        // Register the entry with any search index rebuild in progress before writing it to
+        // `store.db`. The rebuilt index then keeps the entry even if the rebuild's scan misses
+        // it. See `AddPermit`.
         let index_permit = self.search_index.begin_add().await;
         index_permit.register([&history]);
 
-        // Not an error for the caller: a retry would push a second record. The row comes back the
-        // next time history.db is rebuilt from the store.
-        match self.history_db.save(&history).instrument(span.clone()).await {
-            Ok(()) => recorded.unsaved = None,
-            Err(e) => tracing::error!(
-                "recorded command {history_id}, but could not save it to the history db; run \
-                 `atuin store rebuild history` to restore it: {e}"
-            ),
-        }
+        let pushed = match self.history_store.push(&history).instrument(span.clone()).await {
+            Ok(pushed) => pushed,
+            Err(e) => {
+                index_permit.unregister([history_id]);
+                drop(index_permit);
+                return Err(CmdFinishError::HistoryStoreFailed(e));
+            }
+        };
 
-        // The entry is indexed even if the save failed, because the record store has it.
+        // Add to the search index and drop the entry from `active_cmds` before releasing `lock`,
+        // without await points in between, so that a waiting `delete` always sees the persisted row
+        // and its indexed entry.
         index_permit.add_history([&history]);
-
-        drop(recorded);
+        self.active_cmds.remove(&history_id);
         drop(lock);
 
         // TODO(markovejnovic): This is a little bit hacked-together. I'm thinking it would be good
         // to have a Packer type for this kind of logic. It can wraps the Caps.
-        if let Err(e) = packfile::try_pack(
-            &self.history_store.store,
-            &RecordSeriesKey::new(self.history_store.host_id, RecordTag::History),
-            self.caps.get_server::<PackfileCap>().await.ok().flatten(),
-        )
-        .instrument(span)
-        .await
+        if let Err(e) = self
+            .history_store
+            .try_pack(self.caps.get_server::<PackfileCap>().await.ok().flatten())
+            .instrument(span)
+            .await
         {
             tracing::warn!("packing failed: {e}");
         }
@@ -487,8 +438,8 @@ impl HistoryJournal {
         }
 
         Ok(FinishedCmd {
-            history_record_id,
-            history_record_idx,
+            history_record_id: pushed.record_id,
+            history_record_idx: pushed.idx,
         })
     }
 
@@ -559,118 +510,129 @@ impl HistoryJournal {
             );
         }
 
-        // Append delete tombstones to the record store. See `TombstonedEntries`.
-        //
-        // The tombstones go into the store as one batch: per-record pushes cost three sqlite
-        // round-trips each, which made large deletes take minutes.
-        let delete_records = async || {
-            let mut deleted: usize = 0;
-            let mut to_delete = Vec::with_capacity(ids.len());
-            for &id in ids {
-                let mutex = self.active_cmds.get(&id).map(|cmd| cmd.finalization_mutex.clone());
-                let cancelled = if let Some(mutex) = mutex {
-                    let _lock = mutex.lock().await;
-                    match self.active_cmds.remove(&id) {
-                        Some((_id, cmd)) => {
-                            let _ = self.broadcast.send(CmdEvent::Cancelled(cmd.history));
-                            true
-                        }
-                        None => false,
-                    }
-                } else {
-                    false
-                };
-
-                if cancelled {
+        let mut deleted: usize = 0;
+        let mut to_delete = Vec::with_capacity(ids.len());
+        for &id in ids {
+            match self.take_in_flight(id).await {
+                Some(cmd) => {
+                    let _ = self.broadcast.send(CmdEvent::Cancelled(cmd.history));
                     deleted += 1;
-                } else {
-                    to_delete.push(id);
                 }
+                None => to_delete.push(id),
             }
+        }
 
-            self.history_store
-                .delete_batch(to_delete.iter().copied())
-                .await
-                .map_err(CmdDeleteError::HistoryStoreFailed)?;
-            deleted += to_delete.len();
-            // These entries are in the search index but not in the history db. Their commands are
-            // kept, so the index update below finds them.
-            let mut unsaved = DeletedLiveRows::default();
-            for id in &to_delete {
-                if let Some((id, (command, _cwd))) = self.unsaved_cmds.remove(id) {
-                    unsaved.add_unsaved(id, command);
-                }
-            }
-
-            Ok(TombstonedEntries {
-                forgotten: deleted,
-                to_delete,
-                unsaved,
-            })
-        };
-
-        let TombstonedEntries {
-            forgotten: deleted,
-            to_delete,
-            unsaved: mut removed,
-        } = delete_records().await?;
         if to_delete.is_empty() {
             return Ok(deleted);
         }
 
-        // The tombstones were just written above, so replaying them through
-        // `HistoryStore::build_all` would only read and decrypt them back into these same ids.
-        // Chunked like `build_all` is: one transaction over the whole set would hold the history
-        // db's write lock for seconds at 100k+ ids, past the busy timeout a concurrent
-        // `finish()` is willing to wait.
-        let mut result = Ok(deleted);
-        let mut attempted = 0;
-        for chunk in to_delete.chunks(DELETE_ROWS_BATCH_SIZE) {
-            match self.history_db.delete_rows(chunk.iter().copied()).await {
-                Ok(chunk_removed) => {
-                    removed.extend(chunk_removed);
-                    attempted += chunk.len();
-                }
-                Err(e) => {
-                    result = Err(CmdDeleteError::HistoryDbFailed(e.into()));
-                    break;
-                }
+        self.delete_settled(&to_delete, search_settings).await?;
+        Ok(deleted + to_delete.len())
+    }
+
+    /// Remove the in-flight command `id`, waiting for any `finish` of it that is running.
+    ///
+    /// Returns `None` if `id` isn't in flight, including when a `finish` persisted it meanwhile.
+    async fn take_in_flight(&self, id: HistoryId) -> Option<InFlightCmd> {
+        let mutex = self.active_cmds.get(&id).map(|cmd| cmd.finalization_mutex.clone())?;
+        let _lock = mutex.lock().await;
+        self.active_cmds.remove(&id).map(|(_id, cmd)| cmd)
+    }
+
+    /// Delete the persisted entries `ids` from `store.db`, then update the search index for
+    /// every entry that was deleted durably, even if a later batch failed.
+    async fn delete_settled(
+        &self,
+        ids: &[HistoryId],
+        search_settings: &Search,
+    ) -> Result<(), CmdDeleteError> {
+        match self.history_store.delete_batch(ids.iter().copied()).await {
+            Ok(removed) => {
+                self.repair_index_after_delete(ids, removed, search_settings).await;
+                Ok(())
+            }
+            Err(DeleteBatchError {
+                committed_ids,
+                committed,
+                error,
+            }) => {
+                let committed_ids = &ids[..committed_ids];
+                self.repair_index_after_delete(committed_ids, committed, search_settings).await;
+                Err(CmdDeleteError::HistoryStoreFailed(error))
             }
         }
+    }
 
-        // The index is updated even if a chunk failed. The chunks before it removed their rows, and
-        // a retry can't learn their commands any more. The failed chunk and the chunks after it
-        // removed nothing. Only the ids of the chunks that ran are checked for rows that were
-        // already gone.
-        let missing = to_delete[..attempted].iter().filter(|&&id| !removed.contains(id)).count();
+    /// Drop the commands of the deleted entries `ids` from the search index, given the live rows
+    /// that the delete `removed`.
+    async fn repair_index_after_delete(
+        &self,
+        ids: &[HistoryId],
+        removed: DeletedLiveRows,
+        search_settings: &Search,
+    ) {
+        let missing = ids.iter().filter(|&&id| !removed.contains(id)).count();
         if missing > 0 {
-            // Some rows were already gone from the history db, but their commands may still be in
-            // the index. Only a reload can drop them. An unknown id costs a reload too.
+            // Some rows were already gone from live history, so their commands might still remain
+            // in the index. Reloading the whole index drops them.
             tracing::info!(
-                "{missing} deleted ids had no live row in the history db, reloading the whole \
-                 search index"
+                "{missing} deleted ids did not have a live row in the history db, reloading the \
+                 whole search index"
             );
             self.reload_search_index(search_settings).await;
         } else if !removed.is_empty() {
             let settings = index_settings(search_settings);
             self.search_index
-                .sync_deleted(&self.history_db, removed.into_commands(), settings)
+                .sync_changes(
+                    &self.history_db,
+                    LiveHistoryChanges::from_changed_commands(removed.into_commands()),
+                    settings,
+                )
                 .await;
         }
-
-        result
     }
 
-    /// Rebuild the history db from the record store, then reload the search index from it.
+    /// Rebuild live history from the stored history records, then reload the search index.
     pub async fn rebuild(&self, search_settings: &Search) -> Result<(), CmdRebuildError> {
-        self.history_store
-            .build(&self.history_db)
-            .await
-            .map_err(CmdRebuildError::HistoryStoreFailed)?;
+        self.history_store.rebuild().await.map_err(CmdRebuildError::HistoryStoreFailed)?;
 
         self.reload_search_index(search_settings).await;
 
         Ok(())
+    }
+
+    /// Reloads the search index unless `outcome` says that the history step of a legacy migration
+    /// left history unchanged.
+    ///
+    /// A failed step reloads the index too, because the step can fail after it has migrated part
+    /// of history.
+    pub async fn after_history_migration(
+        &self,
+        outcome: HistoryMigrationOutcome,
+        search_settings: &Search,
+    ) {
+        let unchanged = HistoryMigrationOutcome::Migrated(HistoryMigrationStats::default());
+        if outcome != unchanged {
+            self.reload_search_index(search_settings).await;
+        }
+    }
+
+    /// Spawns a task that waits for the history step of `migration`, then reloads the search
+    /// index as [`Self::after_history_migration`] describes.
+    ///
+    /// The reload reads the search settings that `handle` holds at that time.
+    #[must_use]
+    pub fn reload_after_migration(
+        self: Arc<Self>,
+        migration: LegacyMigrationTask,
+        handle: DaemonHandle,
+    ) -> MigrationReload {
+        let task = tokio::spawn(async move {
+            let outcome = migration.history_migrated().await;
+            let settings = handle.settings().await.clone();
+            self.after_history_migration(outcome, &settings.search).await;
+        });
+        MigrationReload { task }
     }
 
     /// Reload the search index from the history database.
@@ -727,13 +689,10 @@ impl HistoryJournal {
             return Err(RegisterOutputError::NotLive(id));
         }
 
-        // Resolve the command backing this id: an in-flight entry wins, then a recorded command
-        // missing from the history db, otherwise the (non-deleted) history row. `None` means the
-        // command is gone or already deleted.
+        // Resolve the command backing this id: an in-flight entry wins, otherwise the non-deleted
+        // history row. `None` means the command is gone or already deleted.
         let command = if let Some(cmd) = self.active_cmds.get(&id) {
             Some((cmd.history.command.clone(), cmd.history.cwd.clone()))
-        } else if let Some(cmd) = self.unsaved_cmds.get(&id) {
-            Some(cmd.clone())
         } else {
             self.history_db
                 .load(id)
@@ -785,29 +744,70 @@ impl HistoryJournal {
 
 #[cfg(test)]
 mod tests {
+    use atuin_client::legacy_migration::MigrationOutcome;
+    #[cfg(feature = "ai")]
+    use atuin_client::legacy_migration::test_support::LegacyThreadsDbLock;
+    use atuin_client::legacy_migration::test_support::{
+        push_legacy_history_record, push_legacy_unsupported_record, sample_history,
+    };
     use atuin_client::record::sqlite_store::SqliteStore;
-    use atuin_common::encryption::paseto_v4;
+    use atuin_client::settings::{Settings, SyncMode};
     use atuin_common::utils::uuid_v7;
     use atuin_domain::record::{CmdOrigin, HostId};
     use rstest::{fixture, rstest};
 
     use super::*;
+    use crate::Daemon;
     use crate::search::SearchIndex;
+    use crate::test_support::{fail_marking_skipped, settings_in};
 
-    /// A journal wired to real temp stores, so `finish`/`delete` run for real against a
-    /// caller-chosen output-capture backend. The returned `TempDir` must outlive the journal.
-    async fn journal(output_capture: OutputCaptureEngine) -> (HistoryJournal, tempfile::TempDir) {
-        let tmp = tempfile::tempdir().unwrap();
-        let timeout = Duration::from_secs(5);
-        let history_db =
-            HistoryDatabase::new(tmp.path().join("history.db"), timeout).await.unwrap();
-        let store = SqliteStore::new(tmp.path().join("records.db"), timeout).await.unwrap();
-        let history_store = HistoryStore::new(store, HostId(uuid_v7()), paseto_v4::Key::generate());
-        let search_index = Arc::new(SearchIndex::default().into());
-        let caps = CapClient::new("http://127.0.0.1:1".parse().unwrap(), reqwest::Client::new());
-        let journal =
-            HistoryJournal::new(caps, history_store, history_db, search_index, output_capture);
-        (journal, tmp)
+    /// A journal wired to a temporary `store.db`, keeping the backing temp dir alive.
+    struct TestJournal {
+        journal: HistoryJournal,
+        tmp: tempfile::TempDir,
+    }
+
+    impl TestJournal {
+        async fn open(output_capture: OutputCaptureEngine) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let timeout = Duration::from_secs(5);
+            let store = SqliteStore::new(tmp.path().join("store.db"), timeout).await.unwrap();
+            let search_index = Arc::new(SearchIndex::default().into());
+            let caps =
+                CapClient::new("http://127.0.0.1:1".parse().unwrap(), reqwest::Client::new());
+            let stores = Stores::from_parts(store, HostId(uuid_v7()));
+            let journal = HistoryJournal::new(caps, &stores, search_index, output_capture);
+            Self { journal, tmp }
+        }
+
+        async fn exec_sql(&self, sql: &'static str) {
+            let mut conn = <sqlx::SqliteConnection as sqlx::Connection>::connect_with(
+                &sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(self.tmp.path().join("store.db")),
+            )
+            .await
+            .unwrap();
+            atuin_common::db::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::Connection::close(conn).await.unwrap();
+        }
+
+        async fn count_sql(&self, sql: &'static str) -> i64 {
+            let mut conn = <sqlx::SqliteConnection as sqlx::Connection>::connect_with(
+                &sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(self.tmp.path().join("store.db")),
+            )
+            .await
+            .unwrap();
+            let count: i64 =
+                atuin_common::db::query_scalar(sql).fetch_one(&mut conn).await.unwrap();
+            sqlx::Connection::close(conn).await.unwrap();
+            count
+        }
+    }
+
+    #[fixture]
+    async fn failing_output_journal() -> TestJournal {
+        TestJournal::open(OutputCaptureEngine::failing()).await
     }
 
     fn entry(cmd: &str) -> History {
@@ -823,150 +823,118 @@ mod tests {
             .into()
     }
 
-    /// A broken output store must not sink a deletion: the entry the user asked to forget is still
-    /// removed rather than the whole delete being refused.
+    /// A delete removes the entry that the user asked to forget even when the output store is
+    /// broken.
     #[rstest]
     #[tokio::test]
-    async fn delete_survives_a_broken_output_store() {
-        let (journal, _tmp) = journal(OutputCaptureEngine::failing()).await;
-        let id = journal.start_cmd(entry("echo goodbye"));
-        journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
+    async fn delete_survives_a_broken_output_store(
+        #[future(awt)] failing_output_journal: TestJournal,
+    ) {
+        let test = failing_output_journal;
+        let id = test.journal.start_cmd(entry("echo goodbye"));
+        test.journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
 
-        let deleted = journal
+        let deleted = test
+            .journal
             .delete(&[id], &Search::default())
             .await
             .expect("a failed output removal must not fail the whole delete");
         assert_eq!(deleted, 1);
-        assert!(journal.history_db.load(id).await.unwrap().is_none());
+        assert!(test.journal.history_db.load(id).await.unwrap().is_none());
     }
 
-    /// Run `sql` against the history db in `tmp`.
-    async fn exec_on_history_db(tmp: &tempfile::TempDir, sql: &'static str) {
-        let mut conn = <sqlx::SqliteConnection as sqlx::Connection>::connect_with(
-            &sqlx::sqlite::SqliteConnectOptions::new().filename(tmp.path().join("history.db")),
-        )
-        .await
-        .unwrap();
-        atuin_common::db::query(sql).execute(&mut conn).await.unwrap();
-        sqlx::Connection::close(conn).await.unwrap();
-    }
-
-    /// Make every save to the history db in `tmp` fail.
-    async fn fail_saves(tmp: &tempfile::TempDir) {
-        exec_on_history_db(
-            tmp,
-            "create trigger fail_saves before insert on history begin select raise(abort, 'no'); \
-             end",
+    /// A failure when making the new entry live rolls back the whole `store.db` transaction.
+    ///
+    /// The command stays in flight, and it is unregistered from the search index and any pending
+    /// rebuild.
+    #[rstest]
+    #[tokio::test]
+    async fn failed_make_live_rolls_back_atomically_and_keeps_command_in_flight(
+        #[future(awt)] failing_output_journal: TestJournal,
+    ) {
+        let test = failing_output_journal;
+        test.exec_sql(
+            "create trigger fail_make_live before update on history_entries when old.live = 0 and \
+             new.live = 1 begin select raise(abort, 'no'); end",
         )
         .await;
-    }
 
-    /// Undo [`fail_saves`].
-    async fn allow_saves(tmp: &tempfile::TempDir) {
-        exec_on_history_db(tmp, "drop trigger fail_saves").await;
-    }
+        let pending_rebuild = test.journal.search_index.start_test_rebuild().await;
+        let id = test.journal.start_cmd(entry("echo atomic"));
+        let Err(err) = test.journal.finish(id, 0, Duration::from_millis(1)).await else {
+            panic!("finish must fail when making the entry live aborts");
+        };
+        assert!(matches!(err, CmdFinishError::HistoryStoreFailed(_)), "{err:?}");
+        assert!(test.journal.get(id).is_ok(), "command stays in flight after rolled-back push");
+        assert!(test.journal.history_db.load(id).await.unwrap().is_none());
+        assert_eq!(test.count_sql("select count(*) from store").await, 0);
+        assert_eq!(test.count_sql("select count(*) from history_entries").await, 0);
+        assert_eq!(test.journal.search_index.read().invocations("echo atomic"), 0);
 
-    /// A journal whose history db fails every save.
-    struct FailingSaves {
-        journal: HistoryJournal,
-        tmp: tempfile::TempDir,
-    }
+        // Installing the pending rebuild confirms that the rolled-back entry was unregistered.
+        let loaded = pending_rebuild.load(&test.journal.history_db).await.unwrap();
+        let installed = pending_rebuild.install(loaded).await;
+        assert_eq!(installed.invocations("echo atomic"), 0);
+        drop(installed);
 
-    #[fixture]
-    async fn failing_saves() -> FailingSaves {
-        let (journal, tmp) = journal(OutputCaptureEngine::failing()).await;
-        fail_saves(&tmp).await;
-        FailingSaves { journal, tmp }
-    }
+        // Once the trigger is removed, retrying `finish` persists atomically and indexes the entry.
+        test.exec_sql("drop trigger fail_make_live").await;
+        test.journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
 
-    /// Deleting an entry whose history.db save failed updates the search index in place. The
-    /// entry has no row, but it isn't mistaken for a row that is already gone, which would reload
-    /// the whole index. Saved runs of the same command stay.
-    #[rstest]
-    #[case::only_run(0)]
-    #[case::other_runs_saved(2)]
-    #[tokio::test]
-    async fn delete_of_an_unsaved_entry_syncs_the_index(#[case] saved_runs: u32) {
-        let (journal, tmp) = journal(OutputCaptureEngine::failing()).await;
-        for _ in 0..saved_runs {
-            let id = journal.start_cmd(entry("echo x"));
-            journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
-        }
-        // Only the index has this entry. A reload of the index would drop it.
-        let sentinel = entry("index-only sentinel");
-        {
-            let permit = journal.search_index.begin_add().await;
-            permit.register([&sentinel]);
-            permit.add_history([&sentinel]);
-        }
-        fail_saves(&tmp).await;
-
-        let unsaved = journal.start_cmd(entry("echo x"));
-        journal.finish(unsaved, 0, Duration::from_millis(1)).await.unwrap();
-        assert!(journal.history_db.load(unsaved).await.unwrap().is_none(), "the save failed");
-        assert_eq!(journal.search_index.read().invocations("echo x"), saved_runs + 1);
-
-        journal.delete(&[unsaved], &Search::default()).await.unwrap();
-
-        let index = journal.search_index.read();
-        assert_eq!(index.invocations("echo x"), saved_runs);
-        assert_eq!(index.invocations("index-only sentinel"), 1, "the index wasn't reloaded");
+        assert!(test.journal.get(id).is_err());
+        assert!(test.journal.history_db.load(id).await.unwrap().is_some());
+        assert_eq!(test.count_sql("select count(*) from store").await, 1);
+        assert_eq!(test.count_sql("select count(*) from history_entries").await, 1);
+        assert_eq!(test.journal.search_index.read().invocations("echo atomic"), 1);
     }
 
     /// A delete that names an id twice reports it twice, as every id that it processed counts.
-    /// But it updates the index in place, because no row is missing.
+    /// It updates the index in place because every live row was accounted for.
     #[rstest]
     #[tokio::test]
-    async fn delete_of_a_repeated_id_updates_the_index_in_place() {
-        let (journal, _tmp) = journal(OutputCaptureEngine::failing()).await;
-        let id = journal.start_cmd(entry("echo twice"));
-        journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
+    async fn delete_of_a_repeated_id_updates_the_index_in_place(
+        #[future(awt)] failing_output_journal: TestJournal,
+    ) {
+        let test = failing_output_journal;
+        let id = test.journal.start_cmd(entry("echo twice"));
+        test.journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
         // Only the index has this entry. A reload of the index would drop it.
         let sentinel = entry("index-only sentinel");
         {
-            let permit = journal.search_index.begin_add().await;
+            let permit = test.journal.search_index.begin_add().await;
             permit.register([&sentinel]);
             permit.add_history([&sentinel]);
         }
 
-        let deleted = journal.delete(&[id, id], &Search::default()).await.unwrap();
+        let deleted = test.journal.delete(&[id, id], &Search::default()).await.unwrap();
 
         assert_eq!(deleted, 2);
-        let index = journal.search_index.read();
+        let index = test.journal.search_index.read();
         assert_eq!(index.invocations("echo twice"), 0);
         assert_eq!(index.invocations("index-only sentinel"), 1, "the index wasn't reloaded");
     }
 
-    /// An entry whose save failed and whose row came back later counts once in a delete. So it
-    /// can't hide another deleted id whose row was already gone. That id's command is only dropped
-    /// from the index by a reload.
+    /// Deleting a batch that includes an id whose live row was already gone reloads the search
+    /// index so that the missing row's command is dropped too.
     #[rstest]
     #[tokio::test]
-    async fn an_unsaved_entry_with_a_row_counts_once(
-        #[future(awt)]
-        #[from(failing_saves)]
-        saves: FailingSaves,
+    async fn delete_with_a_missing_row_reloads_the_index(
+        #[future(awt)] failing_output_journal: TestJournal,
     ) {
-        let FailingSaves { journal, tmp } = saves;
-        let unsaved = entry("echo unsaved");
-        let id = journal.start_cmd(unsaved.clone());
-        journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
-        assert!(journal.history_db.load(id).await.unwrap().is_none(), "the save failed");
-        // A rebuild of the history db from the store brings the row back.
-        allow_saves(&tmp).await;
-        journal.history_db.save(&unsaved).await.unwrap();
+        let test = failing_output_journal;
+        let live_id = test.journal.start_cmd(entry("echo live"));
+        test.journal.finish(live_id, 0, Duration::from_millis(1)).await.unwrap();
 
-        // An earlier delete removed this row but not its command from the index.
-        let gone_id = journal.start_cmd(entry("echo gone"));
-        journal.finish(gone_id, 0, Duration::from_millis(1)).await.unwrap();
-        journal.history_db.delete_rows([gone_id]).await.unwrap();
-        assert_eq!(journal.search_index.read().invocations("echo gone"), 1);
+        let gone_id = test.journal.start_cmd(entry("echo gone"));
+        test.journal.finish(gone_id, 0, Duration::from_millis(1)).await.unwrap();
+        test.journal.history_db.delete_rows([gone_id]).await.unwrap();
+        assert_eq!(test.journal.search_index.read().invocations("echo gone"), 1);
 
-        journal.delete(&[id, gone_id], &Search::default()).await.unwrap();
+        test.journal.delete(&[live_id, gone_id], &Search::default()).await.unwrap();
 
-        let index = journal.search_index.read();
+        let index = test.journal.search_index.read();
         assert_eq!(index.invocations("echo gone"), 0, "the index was reloaded");
-        assert_eq!(index.invocations("echo unsaved"), 0);
+        assert_eq!(index.invocations("echo live"), 0);
     }
 
     /// The state of the history db row of the entry in a delete's first chunk.
@@ -976,48 +944,249 @@ mod tests {
         AlreadyGone,
     }
 
-    /// A delete whose second chunk fails still updates the index for the first chunk. A row in the
-    /// first chunk that was already gone reloads the whole index, as it does after a delete that
-    /// succeeds.
+    /// A delete whose second chunk fails still updates the index for the first chunk and rolls
+    /// back the failed chunk atomically.
     #[rstest]
     #[case::row_already_gone(FirstRow::AlreadyGone, 0)]
     #[case::all_rows_live(FirstRow::Live, 1)]
     #[tokio::test]
     async fn delete_with_a_failed_chunk_updates_the_index(
+        #[future(awt)] failing_output_journal: TestJournal,
         #[case] first_row: FirstRow,
         #[case] sentinels_left: u32,
     ) {
-        let (journal, tmp) = journal(OutputCaptureEngine::failing()).await;
-        let first = journal.start_cmd(entry("echo first"));
-        journal.finish(first, 0, Duration::from_millis(1)).await.unwrap();
-        let poison = journal.start_cmd(entry("echo poison"));
-        journal.finish(poison, 0, Duration::from_millis(1)).await.unwrap();
+        let test = failing_output_journal;
+        let first = test.journal.start_cmd(entry("echo first"));
+        test.journal.finish(first, 0, Duration::from_millis(1)).await.unwrap();
+        let poison = test.journal.start_cmd(entry("echo poison"));
+        test.journal.finish(poison, 0, Duration::from_millis(1)).await.unwrap();
         // Only the index has this entry. A reload of the index would drop it.
         let sentinel = entry("index-only sentinel");
         {
-            let permit = journal.search_index.begin_add().await;
+            let permit = test.journal.search_index.begin_add().await;
             permit.register([&sentinel]);
             permit.add_history([&sentinel]);
         }
         if first_row == FirstRow::AlreadyGone {
-            // An earlier delete removed this row but not its command from the index.
-            journal.history_db.delete_rows([first]).await.unwrap();
+            // An earlier delete removed this row without updating the index.
+            test.journal.history_db.delete_rows([first]).await.unwrap();
         }
-        exec_on_history_db(
-            &tmp,
-            "create trigger fail_poison before delete on history when old.command = 'echo poison' \
-             begin select raise(abort, 'no'); end",
+        test.exec_sql(
+            "create trigger fail_poison before update on history_entries when old.live = 1 and \
+             new.live = 0 and old.command = 'echo poison' begin select raise(abort, 'no'); end",
         )
         .await;
         // The repeats fill the first chunk, so `poison` lands in the second one.
-        let mut ids = vec![first; DELETE_ROWS_BATCH_SIZE];
+        let mut ids = vec![first; HistoryStore::BATCH_SIZE];
         ids.push(poison);
 
-        journal.delete(&ids, &Search::default()).await.expect_err("the second chunk fails");
+        let err = test
+            .journal
+            .delete(&ids, &Search::default())
+            .await
+            .expect_err("the second chunk fails");
+        assert!(matches!(err, CmdDeleteError::HistoryStoreFailed(_)), "{err:?}");
 
-        let index = journal.search_index.read();
+        assert!(
+            test.journal.history_db.load(poison).await.unwrap().is_some(),
+            "the failed chunk rolled back live history"
+        );
+        assert_eq!(
+            test.count_sql(
+                "select count(*) from history_deletes where history_id = (select id from history \
+                 where command = 'echo poison')"
+            )
+            .await,
+            0,
+            "the failed chunk rolled back its delete tombstone too"
+        );
+        let index = test.journal.search_index.read();
         assert_eq!(index.invocations("echo first"), 0);
         assert_eq!(index.invocations("echo poison"), 1, "the failed chunk removed nothing");
         assert_eq!(index.invocations("index-only sentinel"), sentinels_left);
+    }
+
+    /// A history step that changed history, or that failed, reloads the search index. A step that
+    /// left history unchanged keeps the index.
+    #[rstest]
+    #[case::unchanged(HistoryMigrationOutcome::Migrated(HistoryMigrationStats::default()), 1)]
+    #[case::migrated(
+        HistoryMigrationOutcome::Migrated(HistoryMigrationStats {
+            migrated_records: 1,
+            ..HistoryMigrationStats::default()
+        }),
+        0
+    )]
+    #[case::failed(HistoryMigrationOutcome::Failed, 0)]
+    #[tokio::test]
+    async fn a_history_migration_reloads_the_index_unless_history_is_unchanged(
+        #[future(awt)] failing_output_journal: TestJournal,
+        #[case] outcome: HistoryMigrationOutcome,
+        #[case] sentinels_left: u32,
+    ) {
+        let test = failing_output_journal;
+        // Only the index has this entry. A reload of the index would drop it.
+        let sentinel = entry("index-only sentinel");
+        {
+            let permit = test.journal.search_index.begin_add().await;
+            permit.register([&sentinel]);
+            permit.add_history([&sentinel]);
+        }
+
+        test.journal.after_history_migration(outcome, &Search::default()).await;
+
+        let index = test.journal.search_index.read();
+        assert_eq!(index.invocations("index-only sentinel"), sentinels_left);
+    }
+
+    /// How long a test waits for the search index to find migrated history while the thread step
+    /// of the migration waits for a [`LegacyThreadsDbLock`]. It's shorter than the 5 seconds that
+    /// the thread step waits for the lock.
+    const RELOAD_WAIT: Duration = Duration::from_secs(3);
+
+    /// A journal over a daemon whose user isn't logged in and whose sync is off.
+    struct UnsyncedDaemon {
+        _tmp: tempfile::TempDir,
+        settings: Arc<Settings>,
+        handle: DaemonHandle,
+        index: Arc<SharedSearchIndex>,
+        journal: Arc<HistoryJournal>,
+    }
+
+    #[fixture]
+    async fn unsynced_daemon() -> UnsyncedDaemon {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings = settings_in(tmp.path());
+        settings.auto_sync = false;
+        settings.sync.mode = SyncMode::Off;
+        let settings = Arc::new(settings);
+        assert!(!settings.logged_in().await.unwrap());
+        let store = SqliteStore::new(settings.store_path(), Duration::from_secs(5)).await.unwrap();
+        let stores = Stores::from_parts(store, settings.host_id().await.unwrap());
+        let daemon = Daemon::builder(Arc::clone(&settings)).stores(stores).build().unwrap();
+        let handle = daemon.handle();
+        let index = Arc::new(SharedSearchIndex::unfilled(SearchIndexSettings::default()));
+        let journal = Arc::new(HistoryJournal::new(
+            handle.caps().clone(),
+            handle.stores(),
+            Arc::clone(&index),
+            OutputCaptureEngine::nop(),
+        ));
+        UnsyncedDaemon {
+            _tmp: tmp,
+            settings,
+            handle,
+            index,
+            journal,
+        }
+    }
+
+    /// The legacy migration that an [`UnsyncedDaemon`] started, and the reload that waits for it.
+    struct Upgrade {
+        migration: LegacyMigrationTask,
+        _reload: MigrationReload,
+    }
+
+    impl UnsyncedDaemon {
+        /// Stores a legacy encrypted history record of `command`, as an earlier version did.
+        async fn push_legacy_history(&self, command: &str) {
+            let host_id = self.handle.stores().host_id();
+            let key = self.handle.encryption_key();
+            push_legacy_history_record(self.handle.store(), host_id, key, &sample_history(command))
+                .await;
+        }
+
+        /// Stores a legacy encrypted record with a tag that this build doesn't recognize. The
+        /// migration marks such a record skipped after the history step.
+        async fn push_legacy_unsupported(&self) {
+            let host_id = self.handle.stores().host_id();
+            let key = self.handle.encryption_key();
+            push_legacy_unsupported_record(self.handle.store(), host_id, key, "future-widget")
+                .await;
+        }
+
+        /// Loads the history that is migrated so far into the search index, as the daemon does
+        /// when it starts. Then spawns the legacy migration and the reload that the daemon runs.
+        async fn start(&self) -> Upgrade {
+            self.index.fill(self.handle.history_db()).await.unwrap();
+            let store = self.handle.store().clone();
+            let key = self.handle.encryption_key().clone();
+            let migration =
+                LegacyMigrationTask::spawn(store, Arc::clone(&self.settings), key).await.unwrap();
+            let reload = Arc::clone(&self.journal)
+                .reload_after_migration(migration.clone(), self.handle.clone());
+            Upgrade {
+                migration,
+                _reload: reload,
+            }
+        }
+
+        /// Waits up to `wait` for the search index to find `command`. Returns whether it did.
+        async fn finds(&self, command: &str, wait: Duration) -> bool {
+            let found = async {
+                while self.index.read().invocations(command) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(wait, found).await.is_ok()
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn migrated_history_reaches_the_search_index(
+        #[future(awt)] unsynced_daemon: UnsyncedDaemon,
+    ) {
+        let daemon = unsynced_daemon;
+        daemon.push_legacy_history("echo legacy-history").await;
+
+        let upgrade = daemon.start().await;
+
+        assert!(matches!(upgrade.migration.finished().await, MigrationOutcome::Migrated(_)));
+        assert!(daemon.finds("echo legacy-history", RELOAD_WAIT).await);
+    }
+
+    /// The search index finds migrated history while the thread step of the migration is still
+    /// waiting for the legacy threads database.
+    #[cfg(feature = "ai")]
+    #[rstest]
+    #[tokio::test]
+    async fn migrated_history_is_searchable_before_the_thread_step_ends(
+        #[future(awt)] unsynced_daemon: UnsyncedDaemon,
+    ) {
+        let daemon = unsynced_daemon;
+        daemon.push_legacy_history("echo legacy-history").await;
+        let threads = LegacyThreadsDbLock::create(&daemon.settings.threads_db_path());
+
+        let upgrade = daemon.start().await;
+
+        assert!(
+            daemon.finds("echo legacy-history", RELOAD_WAIT).await,
+            "the search index waited for the thread step"
+        );
+        assert!(
+            upgrade.migration.is_running(),
+            "the thread step ended before the history was found"
+        );
+        drop(threads);
+        assert!(matches!(upgrade.migration.finished().await, MigrationOutcome::Migrated(_)));
+    }
+
+    /// The search index finds the history that the legacy migration migrated, even if a later
+    /// step of that migration failed.
+    #[rstest]
+    #[tokio::test]
+    async fn history_that_a_failed_migration_migrated_is_searchable(
+        #[future(awt)] unsynced_daemon: UnsyncedDaemon,
+    ) {
+        let daemon = unsynced_daemon;
+        daemon.push_legacy_history("echo legacy-history").await;
+        daemon.push_legacy_unsupported().await;
+        fail_marking_skipped(&daemon.settings.store_path()).await;
+
+        let upgrade = daemon.start().await;
+
+        assert_eq!(upgrade.migration.finished().await, MigrationOutcome::Failed);
+        assert!(daemon.finds("echo legacy-history", RELOAD_WAIT).await);
     }
 }

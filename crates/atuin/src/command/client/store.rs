@@ -1,13 +1,12 @@
 use std::sync::Arc;
 
-use atuin_client::database::Sqlite;
-use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::Settings;
+use atuin_client::stores::Stores;
 use atuin_common::time::TimestampExt as _;
 use atuin_common::userio;
 use atuin_domain::record::RecordSeriesKey;
 use clap::Subcommand;
-use eyre::{Result, WrapErr as _};
+use eyre::Result;
 use itertools::Itertools;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -58,110 +57,68 @@ pub enum Cmd {
     Pull(pull::Pull),
 }
 
-/// Have the daemon reproject the ai-session sidecar in full on its next start, after a command
-/// re-encrypted the records under it: they say what they said, so what is projected stays and
-/// the replay only has to cover it again with the new key. Best effort: the maintenance itself
-/// has already happened.
-pub async fn invalidate_ai_sessions(settings: &Settings) {
-    #[cfg(feature = "ai")]
-    if let Err(err) = atuin_client::ai_session::invalidate_sidecar(settings).await {
-        userio::log::warn!("store-threads-invalidate-failed", error = err.to_string());
-    }
-}
-
-/// Have the daemon delete the ai-session index and rebuild it from the record store alone, after
-/// a command deleted records under it (or asked for a rebuild): a replay only adds, so what the
-/// deleted records projected would otherwise stay.
+/// Rebuilds the derived threads tables from canonical `thread_messages` rows.
 ///
-/// Only the daemon does it, started for it as for the other AI session commands: it owns the
-/// index, rebuilds at once, reports the rebuild to readers meanwhile, and holds capture while its
-/// dedup gate cannot be trusted. Deleting the file from here could leave a running daemon serving
-/// an empty index, and capture pushing duplicate records. So when the daemon is disabled, or
-/// cannot be reached or asked, this fails and nothing is touched.
+/// Routes through the daemon when `settings.daemon.enabled` is true; otherwise rebuilds locally
+/// against `stores`.
 #[cfg(feature = "ai")]
-#[cfg_attr(
-    not(feature = "daemon"),
-    expect(clippy::unused_async, reason = "only the daemon rebuilds")
-)]
-pub async fn reset_ai_sessions(settings: &Settings) -> Result<()> {
+async fn reset_ai_sessions(settings: &Settings, stores: &Stores) -> Result<()> {
+    use eyre::WrapErr as _;
+
     #[cfg(feature = "daemon")]
-    {
-        if !settings.daemon.enabled {
-            eyre::bail!(
-                "Threads need the daemon: enable it (`enabled = true` under `[daemon]` in the \
-                 config) to rebuild the threads index"
-            );
-        }
+    if settings.daemon.enabled {
         daemon::rebuild_ai_sessions(settings)
             .await
-            .wrap_err("the daemon could not rebuild the threads index")
-    }
-    #[cfg(not(feature = "daemon"))]
-    {
-        let _ = settings;
-        eyre::bail!("Threads need the daemon, which this build of atuin does not include");
-    }
-}
-
-/// [`reset_ai_sessions`] for commands that have already deleted records: a failure says the
-/// index is now stale, and how to fix it. Nothing to do when there is no index yet: the daemon
-/// builds it from the records as they are now.
-#[cfg(feature = "ai")]
-pub async fn reset_ai_sessions_after(settings: &Settings) -> Result<()> {
-    if !atuin_client::ai_session::sidecar_path(settings).exists() {
+            .wrap_err("the daemon could not rebuild the threads index")?;
+        userio::log::info!("store-rebuild-threads-done");
         return Ok(());
     }
-    reset_ai_sessions(settings).await.wrap_err(
-        "the records changed, but the threads index was not rebuilt and still lists what they \
-         held: run `atuin store rebuild threads` once the daemon is enabled and running",
-    )
-}
 
-#[cfg(not(feature = "ai"))]
-pub async fn reset_ai_sessions_after(_: &Settings) -> Result<()> {
+    #[cfg(not(feature = "daemon"))]
+    let _ = settings;
+
+    stores.threads()?.rebuild_derived().await.wrap_err("could not rebuild the threads index")?;
+    userio::log::info!("store-rebuild-threads-done");
     Ok(())
 }
 
 impl Cmd {
     #[instrument(level = "trace", skip_all, err(level = "debug"))]
-    pub async fn run(
-        &self,
-        settings: &Arc<Settings>,
-        database: &Sqlite,
-        store: SqliteStore,
-    ) -> Result<()> {
+    pub async fn run(&self, settings: &Arc<Settings>, stores: &Stores) -> Result<()> {
+        let store = stores.record_store();
         match self {
-            Self::Status => self.status(settings, store).await,
-            Self::Rebuild(rebuild) => rebuild.run(settings, store, database).await,
+            Self::Status => self.status(stores).await,
+            Self::Rebuild(rebuild) => rebuild.run(settings, stores).await,
             Self::Rekey(rekey) => rekey.run(settings, store).await,
             Self::Compact => {
-                // The daemon owns the store's writes when enabled; let it do the rewrite so the
-                // binary that reads the new rows is the one that wrote them.
+                // Route through the daemon when the daemon is enabled so that the active writer
+                // vacuums and checkpoints the store cleanly.
                 #[cfg(feature = "daemon")]
-                let rewritten = if settings.daemon.enabled {
-                    daemon::compact_store(settings).await?
+                if settings.daemon.enabled {
+                    daemon::compact_store(settings).await?;
                 } else {
-                    store.compact().await?
-                };
+                    store.compact().await?;
+                }
                 #[cfg(not(feature = "daemon"))]
-                let rewritten = store.compact().await?;
+                store.compact().await?;
 
-                userio::log::info!("store-compact-done", count = rewritten);
+                userio::log::info!("store-compact-done");
                 Ok(())
             }
-            Self::Verify(verify) => verify.run(settings, store).await,
-            Self::Purge(purge) => purge.run(settings, store).await,
+            Self::Verify(verify) => verify.run(store).await,
+            Self::Purge(purge) => purge.run(store).await,
 
             #[cfg(feature = "sync")]
-            Self::Push(push) => push.run(settings, store).await,
+            Self::Push(push) => push.run(settings, stores).await,
 
             #[cfg(feature = "sync")]
-            Self::Pull(pull) => pull.run(settings, store, database).await,
+            Self::Pull(pull) => pull.run(settings, stores).await,
         }
     }
 
-    pub async fn status(&self, settings: &Settings, store: SqliteStore) -> Result<()> {
-        let host_id = settings.host_id().await?;
+    pub async fn status(&self, stores: &Stores) -> Result<()> {
+        let store = stores.record_store();
+        let host_id = stores.host_id();
         let tz = TimeZone::system();
 
         let status = store.status().await?;
@@ -180,8 +137,8 @@ impl Cmd {
                 println!("\tstore: {tag}");
 
                 let series = RecordSeriesKey::new(*host, tag.clone());
-                let first = store.first(&series).await?;
-                let last = store.last(&series).await?;
+                let first = store.first_meta(&series).await?;
+                let last = store.last_meta(&series).await?;
 
                 println!("\t\tidx: {idx}");
 
@@ -206,6 +163,17 @@ impl Cmd {
 
             println!();
         }
+
+        let skipped = store.skipped_counts().await?;
+        println!(
+            "{}",
+            fl!(
+                "store-status-skipped",
+                wrong_key = skipped.wrong_key,
+                corrupt = skipped.corrupt,
+                unknown_version = skipped.unknown_version
+            )
+        );
 
         Ok(())
     }

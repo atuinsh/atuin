@@ -19,6 +19,7 @@ use atuin_client::database::Sqlite as HistoryDatabase;
 use atuin_client::history::History;
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::Settings;
+use atuin_client::stores::Stores;
 use atuin_common::harnesstools::session::{Content, Role};
 use atuin_common::utils::uuid_v7;
 use atuin_daemon::Daemon;
@@ -42,9 +43,7 @@ use atuin_daemon::interrupt::retrieve::{
 use atuin_daemon::interrupt::state::{EngineConfig, HarnessName};
 use atuin_daemon::server::STRICT_VERSION_LAYER;
 use atuin_daemon::service::address::DaemonAddress;
-use atuin_domain::record::CmdOrigin;
-use atuin_kv::database::Database as KvDatabase;
-use atuin_scripts::database::Database as ScriptsDatabase;
+use atuin_domain::record::{CmdOrigin, HostId};
 use eyre::Result;
 use jiff::Timestamp;
 use parking_lot::Mutex;
@@ -282,35 +281,17 @@ async fn grpc_round_trip_ingest_drain_control_and_prepare_verdict() {
 async fn in_process_daemon_retriever_searches_local_threads_and_history_with_tail_and_self_exclusion()
  {
     let tmp = tempfile::tempdir().unwrap();
-    let mut settings = Settings::default();
-    settings.db_path = atuin_client::settings::DbLocation::File(
-        atuin_common::path::AbsPathBuf::new(tmp.path().join("history.db")).unwrap(),
-    );
-    settings.record_store_path = atuin_client::settings::DbLocation::File(
-        atuin_common::path::AbsPathBuf::new(tmp.path().join("records.db")).unwrap(),
-    );
-    settings.key_path = atuin_common::path::AbsPathBuf::new(tmp.path().join("key")).unwrap();
-    settings.kv.db_path = atuin_client::settings::DbLocation::File(
-        atuin_common::path::AbsPathBuf::new(tmp.path().join("kv.db")).unwrap(),
-    );
-    settings.scripts.db_path = atuin_client::settings::DbLocation::File(
-        atuin_common::path::AbsPathBuf::new(tmp.path().join("scripts.db")).unwrap(),
-    );
+    let settings = Settings {
+        data_dir: atuin_common::path::AbsPathBuf::new(tmp.path()).unwrap(),
+        key_path: atuin_common::path::AbsPathBuf::new(tmp.path().join("key")).unwrap(),
+        ..Settings::default()
+    };
 
-    let history_db = HistoryDatabase::new(&settings.db_path, Duration::from_secs(5)).await.unwrap();
-    let store =
-        SqliteStore::new(&settings.record_store_path, Duration::from_secs(5)).await.unwrap();
-    let kv_db = KvDatabase::new(&settings.kv.db_path, Duration::from_secs(5)).await.unwrap();
-    let scripts_db =
-        ScriptsDatabase::new(&settings.scripts.db_path, Duration::from_secs(5)).await.unwrap();
+    let store = SqliteStore::new(settings.store_path(), Duration::from_secs(5)).await.unwrap();
+    let history_db = HistoryDatabase::from_store(&store);
 
-    let daemon = Daemon::builder(Arc::new(settings))
-        .store(store)
-        .history_db(history_db.clone())
-        .kv_db(kv_db)
-        .scripts_db(scripts_db)
-        .build()
-        .unwrap();
+    let stores = Stores::from_parts(store, HostId(atuin_common::utils::uuid_v7()));
+    let daemon = Daemon::builder(Arc::new(settings)).stores(stores).build().unwrap();
 
     let ai_db = AiSessionDatabase::in_memory().await.unwrap();
     let now = Timestamp::now();

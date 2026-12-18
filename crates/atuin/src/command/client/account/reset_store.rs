@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use atuin_client::api_client::{delete_remote_store, logged_in_username};
 use atuin_client::record::sqlite_store::SqliteStore;
-use atuin_client::record::sync::{SyncError, SyncSession};
+use atuin_client::record::sync::{SyncError, SyncOutcome, SyncSession};
 use atuin_client::settings::{Settings, SyncMode};
 use atuin_common::encryption::paseto_v4;
 use atuin_common::userio;
@@ -26,8 +26,8 @@ pub enum Outcome {
 /// After the user types `delete` and the account's username, delete the synced data and upload the records of `store` with
 /// `key`, which then becomes the account's key.
 ///
-/// The reset fails before it deletes anything if the sync mode can't upload or if `key` can't read
-/// every record in `store`. A user who declines gets [`Outcome::Declined`], and nothing is deleted.
+/// The reset fails before it deletes anything if the sync mode can't upload or if `store` holds a
+/// record that this machine couldn't read. A user who declines gets [`Outcome::Declined`], and nothing is deleted.
 ///
 /// An upload that fails still counts as a reset, because the remote is empty and a later sync will
 /// upload the records.
@@ -55,11 +55,11 @@ pub async fn reset_remote_store(
         return Ok(Outcome::Declined);
     }
 
-    // The sync after the delete uploads the local records as they are, so a record that `key`
-    // can't read would leave the new remote unreadable to every machine that logs in with `key`.
-    // The check runs right before the delete so that a daemon that writes records meanwhile has
-    // as little time as possible to slip one in.
-    if store.verify(key).await.is_err() {
+    // The sync after the delete leaves out the records that this machine couldn't read, and it
+    // refuses to upload if records of an earlier Atuin version aren't migrated yet. Either kind of
+    // record would leave the new remote incomplete. The check runs right before the delete so that
+    // a daemon that writes records meanwhile has as little time as possible to slip one in.
+    if store.verify().await.is_err() {
         bail!(fl!("login-reset-unreadable-local"));
     }
 
@@ -67,8 +67,11 @@ pub async fn reset_remote_store(
     delete_remote_store(settings).await?;
 
     userio::log::info!("login-reset-uploading");
-    match session.keyed(key).sync().await {
-        Ok(_) => {}
+    let mut outcome = SyncOutcome::default();
+    // Boxing keeps the sync future out of the future of every command that can log in, whose
+    // layout would otherwise overflow the compiler's query depth limit.
+    match Box::pin(session.keyed(key).sync_into(&mut outcome)).await {
+        Ok(()) => {}
         // The server was empty after the delete, so only another machine can have uploaded the
         // records that `key` can't read.
         Err(SyncError::WrongKey) => bail!(fl!("login-reset-overwritten")),

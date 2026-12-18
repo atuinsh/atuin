@@ -24,6 +24,7 @@ use std::path::Path;
 use std::process::{Output, Stdio};
 
 use ai::{Machine, SyncServer, failed, succeeded};
+use atuin_common::encryption::paseto_v4;
 use atuin_common::path::PathBufExt as _;
 use common::{Process, SESSION, marker, output};
 use pty::PtyShell;
@@ -55,6 +56,7 @@ fn accounts() -> Accounts {
     one.run(&["sync"]);
 
     let fresh = Machine::logged_out(&server);
+    paseto_v4::Key::generate().try_write_path(&fresh.data_dir().joined("key")).unwrap();
     let fresh_marker = marker();
     fresh.env.record(&format!("echo {fresh_marker}"), SESSION, fresh.home());
 
@@ -234,9 +236,6 @@ fn reset_store_flag_with_the_right_key_keeps_the_remote(accounts: Accounts) {
     assert!(history.contains(&one_marker), "one's command is missing:\n{history}");
 }
 
-/// What `atuin login --reset-store` says when this machine holds records that its key can't read.
-const UNREADABLE_LOCAL: &str = "contains local undecryptable records";
-
 /// What `atuin login --reset-store` says when the sync mode can't upload.
 const CANNOT_UPLOAD: &str = "Set `sync.mode` to `full` or `upload`";
 
@@ -249,13 +248,12 @@ fn assert_remote_holds(server: &SyncServer, account: &Machine, key: &str, marker
     assert!(history.contains(marker), "the remote lost {marker}:\n{history}");
 }
 
-/// `one` after it loses its key file and its restarted daemon generates a new key: the store holds
-/// a command under the old key and `new_marker` under the new key, and `one` is logged out.
+/// `one` after it loses its key file and its restarted daemon generates a new key: `one` synced
+/// `one_marker` under the old key, recorded `new_marker` under the new key, and is logged out.
 struct LostKey {
     server: SyncServer,
     one: Machine,
     one_marker: String,
-    old_key: String,
     new_marker: String,
     new_key: String,
 }
@@ -283,24 +281,21 @@ fn lost_key(accounts: Accounts) -> LostKey {
         server,
         one,
         one_marker,
-        old_key,
         new_marker,
         new_key,
     }
 }
 
 #[rstest]
-fn reset_store_after_a_purge_leaves_a_readable_remote(lost_key: LostKey) {
+fn reset_store_after_a_lost_key_keeps_the_local_records(lost_key: LostKey) {
     let LostKey {
         server,
         one,
         one_marker,
         new_marker,
         new_key,
-        ..
     } = lost_key;
 
-    succeeded(&run_unattended(&one, &["store", "purge"]));
     let pty = reset_on_terminal(&one, &one, &new_key);
     answer_confirmation(&pty, &confirmation_for(&one));
     finish(pty).unwrap();
@@ -308,30 +303,8 @@ fn reset_store_after_a_purge_leaves_a_readable_remote(lost_key: LostKey) {
     let third = Machine::logged_in(&server, &one, &new_key);
     succeeded(&run_unattended(&third, &["sync"]));
     let history = history_of(&third);
+    assert!(history.contains(&one_marker), "one's old command is missing:\n{history}");
     assert!(history.contains(&new_marker), "one's new command is missing:\n{history}");
-    assert!(!history.contains(&one_marker), "one's old command survived the reset:\n{history}");
-}
-
-#[rstest]
-fn reset_store_refuses_unreadable_local_records(lost_key: LostKey) {
-    let LostKey {
-        server,
-        one,
-        one_marker,
-        old_key,
-        new_key,
-        ..
-    } = lost_key;
-
-    let pty = reset_on_terminal(&one, &one, &new_key);
-    answer_confirmation(&pty, &confirmation_for(&one));
-    let refused = finish(pty).unwrap_err();
-    assert!(refused.contains(UNREADABLE_LOCAL), "`atuin login` said:\n{refused}");
-    assert!(refused.contains("atuin store purge"), "`atuin login` said:\n{refused}");
-    let status = failed(&run_unattended(&one, &["status"]));
-    assert!(status.contains(NOT_LOGGED_IN), "`atuin status` on one said:\n{status}");
-
-    assert_remote_holds(&server, &one, &old_key, &one_marker);
 }
 
 #[rstest]
@@ -394,30 +367,28 @@ fn declining_the_reset_keeps_the_remote(accounts: Accounts) {
 }
 
 #[rstest]
-fn generated_key_refuses_unreadable_local_records(accounts: Accounts) {
+fn generated_key_keeps_the_local_records(accounts: Accounts) {
     let Accounts {
         server,
         one,
         one_marker,
         fresh,
-        ..
+        fresh_marker,
     } = accounts;
-    // `key_of` makes sure that `fresh` has a key before the key file goes missing.
-    key_of(&fresh);
     fs::remove_file(fresh.data_dir().joined("key")).unwrap();
 
     let user = one.user();
     let pty = on_terminal(&fresh, &["login", "-u", &user, "-p", &user]);
-    pty.wait_for("Please enter encryption key");
+    pty.wait_for("blank to generate a new key");
+    pty.send_enter();
+    pty.wait_for("blank to log out and cancel");
     pty.send_enter();
     let refused = finish(pty).unwrap_err();
-    assert!(
-        refused.contains("this machine contains existing encrypted records"),
-        "`atuin login` said:\n{refused}"
-    );
-    assert!(refused.contains("atuin store purge"), "`atuin login` said:\n{refused}");
+    assert!(refused.contains("a new key has been generated"), "`atuin login` said:\n{refused}");
     let status = failed(&run_unattended(&fresh, &["status"]));
     assert!(status.contains(NOT_LOGGED_IN), "`atuin status` on fresh said:\n{status}");
 
+    let history = history_of(&fresh);
+    assert!(history.contains(&fresh_marker), "fresh's command is missing:\n{history}");
     assert_remote_holds(&server, &one, &key_of(&one), &one_marker);
 }

@@ -1,14 +1,14 @@
 //! Which threads Atuin Hub uploads: those that the config files covering where each started
 //! let go (see [`atuin_octavo::shares`]).
 //!
-//! Where a thread started is the first directory its rows in the sidecar name. Rows as captured
-//! fill in what the sidecar doesn't hold yet, as it holds each earlier row of their threads. Rows
-//! read back from the record store can't, as the sidecar may not hold their threads' first rows
-//! yet, while it recovers or before it projects what sync downloaded, and their threads wait.
-//! Without a sidecar they wait for one.
+//! Where a thread started is the first directory that its rows in the thread tables name. Rows
+//! as captured fill in what the thread tables don't hold yet, because the tables hold each earlier
+//! row of their threads. Rows that are read back from the record store can't fill it in, because
+//! the thread tables may not hold their threads' first rows yet while the tables recover. Those
+//! threads wait.
 //!
-//! An answer is remembered with the start it was for, so a start the sidecar moves earlier, as it
-//! recovers, is looked up again.
+//! An answer is remembered with the start that it was for, so a start that the thread tables move
+//! earlier as they recover is looked up again.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -37,8 +37,8 @@ const PRUNE_AT: usize = 1024;
 #[derive(Clone, Debug)]
 pub(super) struct Starts {
     configs: Configs,
-    /// Where a thread started, as stored. Without it, its messages say.
-    sidecar: crate::Startup<AiSessionDatabase>,
+    /// Where a thread started, as stored.
+    threads: AiSessionDatabase,
     /// The host that this daemon captures for. Stored rows of any other host stay here: their
     /// config files are on the machine that captured them.
     here: HostId,
@@ -47,23 +47,19 @@ pub(super) struct Starts {
 }
 
 impl Starts {
-    pub(super) fn new(
-        configs: Configs,
-        sidecar: impl Into<crate::Startup<AiSessionDatabase>>,
-        here: HostId,
-    ) -> Self {
-        Self::remembering(configs, sidecar.into(), here, REMEMBERED_FOR)
+    pub(super) fn new(configs: Configs, threads: AiSessionDatabase, here: HostId) -> Self {
+        Self::remembering(configs, threads, here, REMEMBERED_FOR)
     }
 
     fn remembering(
         configs: Configs,
-        sidecar: crate::Startup<AiSessionDatabase>,
+        threads: AiSessionDatabase,
         here: HostId,
         remembered_for: Duration,
     ) -> Self {
         Self {
             configs,
-            sidecar,
+            threads,
             here,
             remembered_for,
             started: Arc::default(),
@@ -83,8 +79,8 @@ impl Starts {
     }
 
     /// Those of `messages`, as stored, whose threads go up, and the ids of those that wait: those
-    /// whose threads' starts the sidecar can't say yet, and those not looked up by `until`. Rows
-    /// that another host captured are left out of both lists, so the caller drops them.
+    /// whose threads' starts the thread tables can't say yet, and those not looked up by `until`.
+    /// Rows that another host captured are left out of both lists, so the caller drops them.
     pub(super) async fn uploads_stored(&self, messages: Vec<Message>, until: Deadline) -> Sorted {
         let goes = self.sort(Rows::Stored { until }, &messages).await;
         let mut sorted = Sorted::default();
@@ -115,13 +111,10 @@ impl Starts {
         self.goes(Rows::Stored { until }, &session, &[]).await
     }
 
-    /// Whether the sidecar says that another host captured `session`. A session with no host
-    /// predates host tracking and is this host's.
+    /// Whether the thread tables say that another host captured `session`. A session with no
+    /// host predates host tracking and is this host's.
     pub(super) async fn captured_elsewhere(&self, session: &HarnessSession) -> bool {
-        let Some(sidecar) = self.sidecar.wait().await else {
-            return false;
-        };
-        match sidecar.get_session(session).await {
+        match self.threads.get_session(session).await {
             Ok(stored) => {
                 stored.and_then(|stored| stored.host).is_some_and(|host| host != self.here)
             }
@@ -189,17 +182,11 @@ impl Starts {
         Goes::of(uploads)
     }
 
-    /// Where `session` started: the first directory its rows in the sidecar name, or that the
-    /// first of `messages` to name one does, as `rows` allow.
+    /// Where `session` started: the first directory that its rows in the thread tables name, or
+    /// that the first of `messages` to name one does, as `rows` allow.
     async fn start(&self, rows: Rows, session: &HarnessSession, messages: &[Message]) -> Start {
         let named = first_named(session, messages);
-        let Some(sidecar) = self.sidecar.wait().await else {
-            return match rows {
-                Rows::Captured => Start::of(named),
-                Rows::Stored { .. } => Start::Unknown,
-            };
-        };
-        let stored = match sidecar.start(session).await {
+        let stored = match self.threads.start(session).await {
             Ok(stored) => stored,
             Err(err) => {
                 tracing::warn!(?err, "failed to read where a thread started");
@@ -210,11 +197,11 @@ impl Starts {
             }
         };
         match (rows, stored, named) {
-            // The sidecar holds each earlier row, so the earlier of the two is the first.
+            // The thread tables hold each earlier row, so the earlier of the two is the first.
             (Rows::Captured, Some(stored), Some(named)) => Start::At(earlier(stored, named).0),
             (Rows::Captured, stored, named) => Start::of(stored.or(named)),
-            // Before the first the sidecar holds, so it's behind, and an earlier one may be missing
-            // from both.
+            // Before the first that the thread tables hold, so the tables are behind, and an
+            // earlier one may be missing from both.
             (Rows::Stored { .. }, Some((_, stored_at)), Some((_, named_at)))
                 if named_at.as_millisecond() < stored_at.as_millisecond() =>
             {
@@ -222,7 +209,7 @@ impl Starts {
             }
             (Rows::Stored { .. }, Some((dir, _)), _) => Start::At(dir),
             (Rows::Stored { .. }, None, Some(_)) => Start::Unknown,
-            (Rows::Stored { .. }, None, None) => match sidecar.get_session(session).await {
+            (Rows::Stored { .. }, None, None) => match self.threads.get_session(session).await {
                 Ok(Some(_)) => Start::Nowhere,
                 Ok(None) => Start::Unknown,
                 Err(err) => {
@@ -267,7 +254,7 @@ struct Remembered {
 #[derive(Debug, Default)]
 pub(super) struct Sorted {
     pub(super) going: Vec<Message>,
-    /// The ids of those that wait, for the sidecar or for a lookup.
+    /// The ids of those that wait, for the thread tables or for a lookup.
     pub(super) waiting: Vec<RecordId>,
     /// Whether a thread wasn't looked up by the deadline, which a pass soon after would look up.
     pub(super) overdue: bool,
@@ -277,7 +264,7 @@ pub(super) struct Sorted {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rows {
     /// As captured, under the locks that store them, with each earlier row of their threads in
-    /// the sidecar.
+    /// the thread tables.
     Captured,
     /// Read back from the record store, as queued or backfilled, to be looked up by `until`.
     Stored {
@@ -290,7 +277,7 @@ enum Rows {
 pub(super) enum Goes {
     Up,
     Here,
-    /// They wait for the sidecar to say where the thread started.
+    /// They wait for the thread tables to say where the thread started.
     Later,
     /// They wait for a lookup the deadline cut off.
     Overdue,
@@ -315,7 +302,7 @@ enum Start {
     At(PathBuf),
     /// Its rows name no directory.
     Nowhere,
-    /// The sidecar doesn't hold the rows that say yet.
+    /// The thread tables don't hold the rows that say yet.
     Unknown,
 }
 
@@ -439,12 +426,18 @@ mod tests {
         (names(&sorted.going), sorted.waiting.len(), sorted.overdue)
     }
 
-    async fn sidecar(root: &Path, rows: &[Row<'_>]) -> AiSessionDatabase {
-        let sidecar = AiSessionDatabase::in_memory().await.expect("a sidecar");
+    /// Thread tables that hold the messages that `rows` say, under `root`.
+    async fn holding(root: &Path, rows: &[Row<'_>]) -> AiSessionDatabase {
+        let threads = AiSessionDatabase::in_memory().await.expect("thread tables");
         for row in messages(root, rows) {
-            sidecar.append(&row).await.expect("an append");
+            threads.append(&row).await.expect("an append");
         }
-        sidecar
+        threads
+    }
+
+    /// Thread tables that don't hold any thread yet.
+    async fn empty() -> AiSessionDatabase {
+        holding(Path::new("/"), &[]).await
     }
 
     /// A stored row of another host stays here, because only the machine that captured the row
@@ -461,8 +454,8 @@ mod tests {
         #[case] host: Option<HostId>,
         #[case] going: &[&str],
     ) {
-        let held = sidecar(root.path(), &[("a", 1, Some("project"))]).await;
-        let starts = Starts::new(configs(root.path(), ON), Some(held), HERE);
+        let held = holding(root.path(), &[("a", 1, Some("project"))]).await;
+        let starts = Starts::new(configs(root.path(), ON), held, HERE);
         let mut rows = messages(root.path(), &[("a", 1, Some("project"))]);
         rows[0].host = host;
 
@@ -471,8 +464,8 @@ mod tests {
     }
 
     /// Rows read back from the record store may not hold where their thread started, as one
-    /// page of a backfill may not, so their thread goes by the sidecar's rows, or waits for them:
-    /// while the sidecar recovers, a later directory may be all the page names.
+    /// page of a backfill may not, so their thread goes by the thread tables' rows, or waits for
+    /// them: while the tables recover, a later directory may be all the page names.
     #[rstest]
     #[case::not_held(&[], &[("a", 2, Some("kept"))], &[], 1)]
     #[case::held(&[("a", 1, Some("kept"))], &[("a", 2, Some("project"))], &[], 0)]
@@ -482,22 +475,23 @@ mod tests {
     #[case::held_naming_nowhere(&[("a", 1, None)], &[("a", 2, None)], &["a"], 0)]
     #[case::not_held_naming_nowhere(&[], &[("a", 2, None)], &[], 1)]
     #[tokio::test]
-    async fn a_stored_thread_goes_by_the_sidecar_or_waits(
+    async fn a_stored_thread_goes_by_the_thread_tables_or_waits(
         root: TempDir,
         #[case] held: &[Row<'_>],
         #[case] read: &[Row<'_>],
         #[case] going: &[&str],
         #[case] waiting: usize,
     ) {
-        let sidecar = AiSessionDatabase::in_memory().await.expect("a sidecar");
+        let threads = empty().await;
         for row in messages(root.path(), held) {
-            sidecar.append(&row).await.expect("an append");
+            threads.append(&row).await.expect("an append");
         }
-        let starts = Starts::new(configs(root.path(), ON), Some(sidecar), HERE);
+        let starts = Starts::new(configs(root.path(), ON), threads, HERE);
 
         let sorted = sorted(&starts, messages(root.path(), read), unhurried()).await;
 
-        // Waiting on the sidecar is no reason for a pass soon, which would only find it waiting.
+        // Waiting on the thread tables is no reason for a pass soon, which would only find the
+        // thread still waiting.
         let going = going.iter().map(ToString::to_string).collect();
         assert_eq!(sorted, (going, waiting, false));
     }
@@ -523,27 +517,27 @@ mod tests {
         #[case] captured: &[Row<'_>],
         #[case] expected: &[&str],
     ) {
-        let sidecar = AiSessionDatabase::in_memory().await.expect("a sidecar");
+        let threads = empty().await;
         for row in messages(root.path(), stored) {
-            sidecar.append(&row).await.expect("an append");
+            threads.append(&row).await.expect("an append");
         }
-        let starts = Starts::new(configs(root.path(), WORKSPACES), Some(sidecar), HERE);
+        let starts = Starts::new(configs(root.path(), WORKSPACES), threads, HERE);
         let captured = messages(root.path(), captured);
         assert_eq!(uploaded(&starts, captured).await, expected);
     }
 
-    /// Without a sidecar, as for queued messages, a thread's start is the first its messages
-    /// name.
+    /// For a thread that the thread tables don't hold, as for queued messages, a thread's start
+    /// is the first that its messages name.
     #[rstest]
     #[case::in_one(&[("a", 2, Some("elsewhere")), ("a", 1, Some("project"))], &["a"])]
     #[case::elsewhere(&[("a", 1, Some("elsewhere"))], &[])]
     #[tokio::test]
-    async fn without_a_sidecar_the_messages_say(
+    async fn without_stored_rows_the_messages_say(
         root: TempDir,
         #[case] queued: &[Row<'_>],
         #[case] expected: &[&str],
     ) {
-        let starts = Starts::new(configs(root.path(), WORKSPACES), None, HERE);
+        let starts = Starts::new(configs(root.path(), WORKSPACES), empty().await, HERE);
         let queued = messages(root.path(), queued);
         assert_eq!(uploaded(&starts, queued).await, expected);
     }
@@ -561,7 +555,7 @@ mod tests {
         #[case] users: &str,
         #[case] expected: &[&str],
     ) {
-        let starts = Starts::new(configs(root.path(), users), None, HERE);
+        let starts = Starts::new(configs(root.path(), users), empty().await, HERE);
         let rows = messages(root.path(), &[
             ("a", 1, Some("project")),
             ("b", 1, Some("elsewhere")),
@@ -576,7 +570,7 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_start_is_up_to_the_users_own(root: TempDir) {
         let users = "atuin.config = { upload = { threads = function(t) return t.dir ~= nil end } }";
-        let starts = Starts::new(configs(root.path(), users), None, HERE);
+        let starts = Starts::new(configs(root.path(), users), empty().await, HERE);
 
         let first = messages(root.path(), &[("a", 1, None)]);
         assert!(uploaded(&starts, first).await.is_empty());
@@ -597,7 +591,7 @@ mod tests {
     ) {
         let starts = Starts::remembering(
             configs(root.path(), WORKSPACES),
-            None.into(),
+            empty().await,
             HERE,
             remembered_for,
         );
@@ -609,7 +603,8 @@ mod tests {
         assert_eq!(uploaded(&starts, next).await, expected);
     }
 
-    /// A queued share goes as its thread's messages would, by where the sidecar says it started.
+    /// A queued share goes as its thread's messages would, by where the thread tables say that it
+    /// started.
     #[rstest]
     #[case::on_in_one(ON, "a", true)]
     #[case::on_elsewhere(ON, "b", true)]
@@ -625,12 +620,12 @@ mod tests {
         #[case] name: &str,
         #[case] expected: bool,
     ) {
-        let sidecar = AiSessionDatabase::in_memory().await.expect("a sidecar");
+        let threads = empty().await;
         let rows = [("a", 1, Some("project")), ("b", 1, Some("elsewhere")), ("k", 1, Some("kept"))];
         for row in messages(root.path(), &rows) {
-            sidecar.append(&row).await.expect("an append");
+            threads.append(&row).await.expect("an append");
         }
-        let starts = Starts::new(configs(root.path(), users), Some(sidecar), HERE);
+        let starts = Starts::new(configs(root.path(), users), threads, HERE);
         let thread = pb::HarnessSession::of_thread(thread(name)).expect("a thread Octavo names");
         assert_eq!(starts.shares(&thread, unhurried()).await == Goes::Up, expected);
     }
@@ -652,22 +647,22 @@ mod tests {
         #[case] dir: &str,
         #[case] expected: Goes,
     ) {
-        let sidecar = AiSessionDatabase::in_memory().await.expect("a sidecar");
+        let threads = empty().await;
         for mut row in messages(root.path(), &[("a", 1, Some(dir))]) {
             row.host = host;
-            sidecar.append(&row).await.expect("an append");
+            threads.append(&row).await.expect("an append");
         }
-        let starts = Starts::new(configs(root.path(), ON), Some(sidecar), HERE);
+        let starts = Starts::new(configs(root.path(), ON), threads, HERE);
         let thread = pb::HarnessSession::of_thread(thread("a")).expect("a thread Octavo names");
         assert_eq!(starts.shares(&thread, unhurried()).await, expected);
     }
 
-    /// Without a sidecar, a page of stored rows is all there is to say where their threads
-    /// started, and it may not hold their first rows, so they wait.
+    /// If the thread tables don't hold a thread, a page of stored rows is all there is to say
+    /// where their threads started, and the page may not hold their first rows, so they wait.
     #[rstest]
     #[tokio::test]
-    async fn stored_rows_wait_without_a_sidecar(root: TempDir) {
-        let starts = Starts::new(configs(root.path(), ON), None, HERE);
+    async fn stored_rows_of_unknown_threads_wait(root: TempDir) {
+        let starts = Starts::new(configs(root.path(), ON), empty().await, HERE);
 
         let rows = messages(root.path(), &[("a", 2, Some("elsewhere"))]);
 
@@ -680,8 +675,7 @@ mod tests {
     #[tokio::test]
     async fn past_the_deadline_only_remembered_threads_go(root: TempDir) {
         let held = [("a", 1, Some("project")), ("b", 1, Some("elsewhere"))];
-        let starts =
-            Starts::new(configs(root.path(), ON), Some(sidecar(root.path(), &held).await), HERE);
+        let starts = Starts::new(configs(root.path(), ON), holding(root.path(), &held).await, HERE);
         let first = messages(root.path(), &[("a", 2, None)]);
         assert_eq!(sorted(&starts, first, unhurried()).await, (vec!["a".to_owned()], 0, false));
 
@@ -690,18 +684,19 @@ mod tests {
         assert_eq!(sorted(&starts, next, Deadline::now()).await, (vec!["a".to_owned()], 1, true));
     }
 
-    /// As the sidecar recovers, it may take in a thread's earlier rows after a later page was let
-    /// go, so the answer for the start it held then doesn't hold for the one it holds now.
+    /// As the thread tables recover, they may take in a thread's earlier rows after a later page
+    /// was let go, so the answer for the start that they held then doesn't hold for the one that
+    /// they hold now.
     #[rstest]
     #[tokio::test]
-    async fn a_start_the_sidecar_moves_is_looked_up_again(root: TempDir) {
-        let sidecar = sidecar(root.path(), &[("a", 5, Some("elsewhere"))]).await;
-        let starts = Starts::new(configs(root.path(), ON), Some(sidecar.clone()), HERE);
+    async fn a_start_the_thread_tables_move_is_looked_up_again(root: TempDir) {
+        let threads = holding(root.path(), &[("a", 5, Some("elsewhere"))]).await;
+        let starts = Starts::new(configs(root.path(), ON), threads.clone(), HERE);
         let first = messages(root.path(), &[("a", 6, Some("elsewhere"))]);
         assert_eq!(sorted(&starts, first, unhurried()).await, (vec!["a".to_owned()], 0, false));
 
         for row in messages(root.path(), &[("a", 1, Some("kept"))]) {
-            sidecar.append(&row).await.expect("an append");
+            threads.append(&row).await.expect("an append");
         }
         let next = messages(root.path(), &[("a", 7, Some("elsewhere"))]);
 

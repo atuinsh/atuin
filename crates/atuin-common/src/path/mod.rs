@@ -66,6 +66,20 @@ impl<P: AsRef<Path>> PathExt for P {
     }
 }
 
+/// Checks whether two paths resolve to the same path, as [`PathExt::is_same_path`] does.
+///
+/// The paths resolve on a blocking thread, so that the async runtime keeps running.
+pub async fn is_same_path_async(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
+    let (a, b) = (a.as_ref(), b.as_ref());
+    if a == b {
+        return true;
+    }
+    let Ok(a) = AbsPathBuf::canonicalize_async(a).await else {
+        return false;
+    };
+    AbsPathBuf::canonicalize_async(b).await.is_ok_and(|b| a == b)
+}
+
 /// Extension trait for [`PathBuf`].
 pub trait PathBufExt: Sized + PathExt {
     /// Like [`Path::join`], but reuses the [`PathBuf`].
@@ -106,31 +120,45 @@ mod tests {
 
     use super::*;
 
+    /// Both `is_same_path` and `is_same_path_async` compare two paths under a folder that holds
+    /// the folders `a` and `b`.
     #[rstest]
-    fn is_same_path_compares_paths() {
+    #[case::equal(&["a"], &["a"], true)]
+    #[case::through_parent(&["a"], &["b", "..", "a"], true)]
+    #[case::different(&["a"], &["b"], false)]
+    // Paths that don't exist are only the same if they're equal.
+    #[case::equal_missing(&["x"], &["x"], true)]
+    #[case::different_missing(&["x"], &["y"], false)]
+    #[tokio::test]
+    async fn is_same_path_compares_paths(
+        #[case] a: &[&str],
+        #[case] b: &[&str],
+        #[case] expected: bool,
+    ) {
         let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        std::fs::create_dir(&a).unwrap();
-        std::fs::create_dir(&b).unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        std::fs::create_dir(dir.path().join("b")).unwrap();
+        let path = |parts: &[&str]| {
+            parts.iter().fold(dir.path().to_path_buf(), |path, part| path.joined(part))
+        };
+        let a = path(a);
+        let b = path(b);
 
-        assert!(a.is_same_path(&a));
-        assert!(a.is_same_path(dir.path().join("b").joined("..").joined("a")));
-        assert!(!a.is_same_path(&b));
-        // Paths that don't exist are only the same if they're equal.
-        assert!(dir.path().join("x").is_same_path(dir.path().join("x")));
-        assert!(!dir.path().join("x").is_same_path(dir.path().join("y")));
+        assert_eq!(a.is_same_path(&b), expected);
+        assert_eq!(is_same_path_async(&a, &b).await, expected);
     }
 
     #[cfg(unix)]
     #[rstest]
-    fn is_same_path_sees_through_symlinks() {
+    #[tokio::test]
+    async fn is_same_path_sees_through_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target");
         let link = dir.path().join("link");
         std::fs::create_dir(&target).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(link.is_same_path(&target));
+        assert!(is_same_path_async(&link, &target).await);
     }
 
     /// A file and its directory are writable until they're locked.

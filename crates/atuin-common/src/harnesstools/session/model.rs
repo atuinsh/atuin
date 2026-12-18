@@ -36,11 +36,10 @@ pub enum Role {
 /// things:
 ///
 /// - `ContentVisitor` has to read it. Its match on `ContentKind` fails to compile until it does.
-/// - It needs a sidecar migration that rebuilds the projection from the record store, as
-///   `0006_reproject_for_hermes.sql` does. A replay never rewrites a row that it already has. So
-///   the migration empties the projection and its watermarks, and then bumps
-///   `projection_state.generation`. Messages stored while the variant was unknown are then read
-///   again, with their search text and block bits.
+/// - It needs a bump of `DECODE_REVISION` in `atuin_client::record::classify`. A message that
+///   holds a block of a variant that a build doesn't read is stored as an `unknown_version` row.
+///   After the bump, a store retries those rows once, so sync downloads and decodes the messages
+///   again.
 /// - Its data must be something that JSON can hold. For example, JSON can't hold a map keyed by
 ///   numbers. A reader that doesn't know the variant fails on such data, as readers did before.
 ///

@@ -21,18 +21,10 @@ use typed_builder::TypedBuilder;
 use uuid::{Builder, Uuid};
 
 /// Records name the harness (the variant's name), and a name this build doesn't know reads as
-/// [`Self::Unknown`]. A new variant needs no new record version. It does need a sidecar migration,
-/// because sessions that older builds stored before they knew the harness are still labeled
-/// [`Self::Unknown`]. The migration has to relabel those sessions with the new variant.
-//
-// Don't copy migrations 5 through 8 (`0008_reproject_for_antigravity.sql` and the ones before it)
-// for this. They empty the whole projection, so every user waits for a full rebuild of threads.db
-// just to relabel the few sessions whose harness was `Unknown` (stored as 0). A new harness should
-// instead delete only the rows of `Unknown` sessions (their messages, calls, FTS entries, and
-// `regrouped` rows, then the sessions), and replay only the records of those sessions. That is
-// far faster. A replay never rewrites a row that it already has, so the targeted replay must still
-// reach those records without clearing every series' watermark. A targeted version was written
-// once and held back only because it was too risky right before a release.
+/// [`Self::Unknown`]. A new variant needs no new record version: older builds skip records carrying
+/// an unknown harness as `unknown_version`. A new variant does need a bump of
+/// [`DECODE_REVISION`](crate::record::classify::DECODE_REVISION), so that stores retry those
+/// records once they run a build that reads the variant.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "proto", derive(prost::Enumeration))]
@@ -220,10 +212,9 @@ pub struct Message {
     #[builder(default)]
     pub parent: Option<HarnessSession>,
     /// How this session relates to [`Self::parent`]. Absent whenever the harness did not say. A
-    /// kind this build does not know (a newer build's) reads as absent, rather than failing the
-    /// whole record.
+    /// record that holds a kind that this build doesn't know is skipped as `unknown_version`, so
+    /// that a later build reads the record whole.
     #[builder(default)]
-    #[serde(deserialize_with = "known_parent_kind")]
     pub parent_kind: Option<ParentKind>,
     #[builder(default)]
     pub parent_source_id: Option<SourceId>,
@@ -245,9 +236,11 @@ pub struct Message {
     pub usage: Option<Usage>,
     #[builder(default)]
     pub stop_reason: Option<StopReason>,
-    /// The session's title at capture time, denormalised onto the message so session-level metadata
-    /// survives a reproject from the synced record store (records carry messages only, not the
-    /// separate `Started` metadata). `None` once a title is cleared: the newest row decides.
+    /// The session's title at capture time.
+    ///
+    /// Each message carries the title because records carry only messages, and a rebuild of the
+    /// thread tables from the records needs the title. `None` once a title is cleared, because
+    /// the newest row decides the session's title.
     #[builder(default)]
     pub session_title: Option<String>,
     /// Where [`Self::session_title`] came from, so a resumed capture keeps ranking it.
@@ -263,13 +256,15 @@ pub struct Message {
     #[builder(default)]
     pub turn_id: Option<String>,
     /// The session's id. `None` until capture sets it, which it does before storing the row,
-    /// and in rows read back from the sidecar or over the daemon's API, which keep it on the
+    /// and in rows read back from the threads tables or over the daemon's API, which keep it on the
     /// session.
     #[builder(default)]
     pub atuin_id: Option<AtuinSessionId>,
-    /// The host that captured this row. Never part of the record body: the record envelope
-    /// already carries it, so a reproject takes it from there and live capture from the local
-    /// host. `None` for a row stored before hosts were tracked, until a reproject fills it in.
+    /// The host that captured this row.
+    ///
+    /// The record envelope carries the host, so the record body leaves it out. `None` for a row
+    /// that was stored before hosts were tracked, until a rebuild of the thread tables fills it
+    /// in from the record.
     #[builder(default)]
     #[serde(skip)]
     pub host: Option<HostId>,
@@ -288,7 +283,7 @@ impl Message {
     /// The earliest and latest [`Self::timestamp`] stored: a day inside the years
     /// [`Timestamp`] can name, so either is still a date in any offset. A harness line can
     /// name an instant just past them (`9999-12-30T23:00:00Z` is past [`Self::LATEST`]), which
-    /// capture and the sidecar hold to these.
+    /// capture and the threads tables hold to these.
     pub const EARLIEST: Timestamp = Timestamp::constant(Self::EARLIEST_SECOND, 0);
     pub const LATEST: Timestamp = Timestamp::constant(Self::LATEST_SECOND, 0);
     /// `-009999-01-03T00:00:00Z`, [`Self::EARLIEST`] in seconds since the Unix epoch.
@@ -317,23 +312,6 @@ impl Message {
         }
         Cow::Owned(joined)
     }
-}
-
-/// [`Message::parent_kind`] as a record holds it: `None` for a kind this build does not know,
-/// so a newer build can add kinds without its records failing to decode here.
-fn known_parent_kind<'de, D>(deserializer: D) -> Result<Option<ParentKind>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::IntoDeserializer;
-    use serde::de::value::{Error, StringDeserializer};
-
-    // Parse the name with `ParentKind`'s own `Deserialize`, so a new variant is known here
-    // without listing it twice.
-    Ok(Option::<String>::deserialize(deserializer)?.and_then(|name| {
-        let name: StringDeserializer<Error> = name.into_deserializer();
-        ParentKind::deserialize(name).ok()
-    }))
 }
 
 impl From<Message> for RehydrateMessage {
@@ -595,8 +573,8 @@ impl MessageRole {
 /// can classify it (see [`MessageRole`]) without decoding its content.
 ///
 /// The bits are stored, so never renumber or reuse one: a new kind of block takes the next free
-/// bit (there are 63), and needs a sidecar migration that rebuilds the projection, as
-/// `0002_message_blocks.sql` does, so rows stored before it get the bit too.
+/// bit (there are 63). Rows stored before the new bit existed don't have it, so a new kind also
+/// needs a `store.db` migration that sets the bit on those rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, From, Into)]
 pub struct ContentBlocks(pub i64);
 
@@ -977,22 +955,21 @@ mod tests {
         assert_eq!(back.parent_kind, kind);
     }
 
-    /// A kind this build does not know (a newer build's) reads as no kind: the rest of the record
-    /// still decodes.
+    /// A record that holds a kind that this build doesn't know (a newer build's) fails to decode
+    /// as [`DecodeError::UnknownVariant`], so sync skips the record as `unknown_version` and
+    /// retries it after an upgrade.
     #[rstest]
-    fn an_unknown_parent_kind_reads_as_none() {
+    fn an_unknown_parent_kind_is_an_unknown_variant() {
         let msg = kinded(Some(ParentKind::Fork));
         let body = rmp_serde::to_vec(&msg).unwrap();
         let (known, newer) =
             (rmp_serde::to_vec("Fork").unwrap(), rmp_serde::to_vec("Handoff").unwrap());
         let at = body.windows(known.len()).position(|w| w == known).unwrap();
-        let written = [&body[..at], &newer, &body[at + known.len()..]].concat();
+        let mut record = vec![0];
+        record.extend([&body[..at], &newer, &body[at + known.len()..]].concat());
 
-        let back: Message = rmp_serde::from_slice(&written).unwrap();
-        assert_eq!(back, Message {
-            parent_kind: None,
-            ..msg
-        });
+        let err = AiSessionRecord::deserialize(&record, &RecordVersion::V1).unwrap_err();
+        assert!(matches!(err, DecodeError::UnknownVariant(_)), "{err:?}");
     }
 
     #[rstest]

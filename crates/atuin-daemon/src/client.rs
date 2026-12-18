@@ -317,7 +317,8 @@ impl HistoryClient {
         Ok(self.status_with_threads().await?.0)
     }
 
-    /// The daemon's status and whether it is still opening the threads database.
+    /// Returns the daemon's status, and whether the daemon is still migrating data from an earlier
+    /// version.
     pub async fn status_with_threads(&mut self) -> Result<(StatusReply, bool), tonic::Status> {
         let response = self.client.status(StatusRequest {}).await?;
         let starting = response.metadata().contains_key(crate::grpc::history::THREADS_STARTING);

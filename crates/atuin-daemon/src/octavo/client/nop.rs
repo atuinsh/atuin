@@ -18,7 +18,7 @@ impl OctavoClient for NopOctavoClient {
         &self,
         _user: UserId,
         _session: HarnessSession,
-        _sidecar: &AiSessionDatabase,
+        _threads: &AiSessionDatabase,
     ) {
     }
 

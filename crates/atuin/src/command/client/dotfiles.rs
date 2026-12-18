@@ -1,5 +1,4 @@
-use atuin_client::record::sqlite_store::SqliteStore;
-use atuin_client::settings::Settings;
+use atuin_client::stores::Stores;
 use clap::Subcommand;
 use eyre::Result;
 use tracing::instrument;
@@ -21,10 +20,10 @@ pub enum Cmd {
 
 impl Cmd {
     #[instrument(level = "trace", skip_all, err(level = "debug"))]
-    pub async fn run(self, settings: &Settings, store: SqliteStore) -> Result<()> {
+    pub async fn run(self, stores: &Stores) -> Result<()> {
         match self {
-            Self::Alias(cmd) => cmd.run(settings, store).await,
-            Self::Var(cmd) => cmd.run(settings, store).await,
+            Self::Alias(cmd) => cmd.run(&stores.aliases().await?).await,
+            Self::Var(cmd) => cmd.run(&stores.vars().await?).await,
         }
     }
 }

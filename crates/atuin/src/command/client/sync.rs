@@ -1,16 +1,12 @@
 use std::sync::Arc;
 
-use atuin_client::database::Sqlite;
-use atuin_client::history::store::HistoryStore;
-use atuin_client::record::sqlite_store::SqliteStore;
-use atuin_client::record::sync::{ClientSource, SyncError, SyncSession};
+use atuin_client::record::sync::{ClientSource, SyncError, SyncOutcome, SyncSession};
 use atuin_client::settings::{Settings, SyncMode};
+use atuin_client::stores::Stores;
 use atuin_common::encryption::paseto_v4;
 use atuin_common::userio;
-use atuin_domain::record::{RecordId, RecordTag};
 use clap::Subcommand;
 use clap_couture::Couture;
-use easy_cast::Conv;
 use eyre::{Result, WrapErr};
 use tracing::instrument;
 
@@ -58,17 +54,12 @@ pub enum Cmd {
 
 impl Cmd {
     #[instrument(level = "trace", skip_all, err(level = "debug"))]
-    pub async fn run(
-        self,
-        settings: &Arc<Settings>,
-        db: &Sqlite,
-        store: SqliteStore,
-    ) -> Result<()> {
+    pub async fn run(self, settings: &Arc<Settings>) -> Result<()> {
         match self {
-            Self::Sync { force } => run(settings, force, db, store).await,
-            Self::Login(l) => l.run(settings, &store).await,
+            Self::Sync { force } => Box::pin(run(settings, force)).await,
+            Self::Login(l) => l.run(settings).await,
             Self::Logout => account::logout::run(settings).await,
-            Self::Register(r) => r.run(settings, &store).await,
+            Self::Register(r) => r.run(settings).await,
             Self::Status => status::run(settings).await,
             Self::Key { base64 } => {
                 let key = paseto_v4::Key::try_load_from_path(&settings.key_path)
@@ -86,21 +77,17 @@ impl Cmd {
 }
 
 #[instrument(level = "trace", skip_all, fields(force), err(level = "debug"))]
-async fn run(settings: &Arc<Settings>, force: bool, db: &Sqlite, store: SqliteStore) -> Result<()> {
+async fn run(settings: &Arc<Settings>, force: bool) -> Result<()> {
     if settings.sync.mode == SyncMode::Off {
         return Err(SyncError::Disabled.into());
     }
 
     let encryption_key = paseto_v4::Key::try_load_from_path(&settings.key_path)
         .context("could not load encryption key")?;
+    let stores = Stores::open(settings).await?;
 
-    let host_id = settings.host_id().await?;
-    let history_store = HistoryStore::new(store.clone(), host_id, encryption_key.clone());
-
-    // Build the session once and reuse it for both sync passes below. It owns a clone of the store
-    // (a shared pool), so the second pass sees whatever the store-init writes locally.
     let session = SyncSession::builder()
-        .store(store.clone())
+        .store(stores.record_store().clone())
         .client_source(ClientSource::FromSettings {
             settings,
             caps: None,
@@ -109,72 +96,50 @@ async fn run(settings: &Arc<Settings>, force: bool, db: &Sqlite, store: SqliteSt
         .connect()
         .await?;
 
-    let (uploaded, downloaded) = session.keyed(&encryption_key).sync().await?;
+    let keyed = session.keyed(&encryption_key);
+    let outcome =
+        sync_and_notify(settings, async |outcome| Ok(keyed.sync_into(outcome).await?)).await?;
 
-    if !downloaded.is_empty() || settings.sync.mode.downloads() {
-        build(settings, &store, db, &downloaded).await?;
-    }
-
-    userio::log::info!("sync-up-down", uploaded = uploaded, downloaded = downloaded.len());
-
-    let history_length = db.history_count(true).await?;
-    let store_history_length = store.len_tag(&RecordTag::History).await?;
-
-    if settings.sync.mode.uploads() && u64::conv(history_length) > store_history_length {
-        userio::log::info!(
-            "sync-history-mismatch",
-            index = history_length,
-            store = store_history_length
-        );
-        userio::log::info!("sync-store-init");
-
-        // Internally we use the global filter mode, so this context is ignored.
-        // don't recurse or loop here.
-        history_store.init_store(db, settings).await?;
-
-        userio::log::info!("sync-rerun");
-
-        // we'll want to run sync once more, as there will now be stuff to upload -- re-key the same
-        // session rather than reconnecting.
-        let (uploaded, downloaded) = session.keyed(&encryption_key).sync().await?;
-
-        if !downloaded.is_empty() || settings.sync.mode.downloads() {
-            build(settings, &store, db, &downloaded).await?;
-        }
-
-        userio::log::info!("sync-up-down", uploaded = uploaded, downloaded = downloaded.len());
-    }
+    userio::log::info!(
+        "sync-up-down",
+        uploaded = outcome.uploaded,
+        downloaded = outcome.downloaded.len()
+    );
 
     // As the daemon and the shell's auto sync do, so `atuin status` says when it last synced.
     settings.save_sync_time().await?;
 
-    let count = db.history_count(true).await?;
+    let count = stores.history_db().history_count(true).await?;
     userio::log::info!("sync-complete", count = count, force = force.to_string());
 
     Ok(())
 }
 
-/// [`crate::sync::build`], then have a running daemon rebuild its search index and project the new
-/// AI sessions, even if building the other stores failed: it owns those indexes, and otherwise sees
-/// only what it syncs itself, or finds as it starts.
-pub(super) async fn build(
+/// Runs `sync` and then tells a running daemon to rebuild its search index if `sync` changed local
+/// records.
+///
+/// The daemon is told even if `sync` fails, because the records that `sync` stored before failing
+/// stay stored. Returns the outcome of `sync`, or the error of `sync`.
+pub(super) async fn sync_and_notify(
     settings: &Settings,
-    store: &SqliteStore,
-    db: &Sqlite,
-    downloaded: &[RecordId],
-) -> Result<()> {
-    let built = crate::sync::build(settings, store, db, Some(downloaded)).await;
-
-    #[cfg(feature = "daemon")]
-    if settings.daemon.enabled && !downloaded.is_empty() {
-        if let Err(e) = daemon::rebuild_search_index(settings).await {
-            userio::log::warn!("sync-rebuild-search-index-failed", error = e.to_string());
-        }
-        #[cfg(feature = "ai")]
-        if let Err(e) = daemon::project_synced_ai_sessions(settings).await {
-            userio::log::warn!("sync-build-threads-failed", error = e.to_string());
-        }
+    sync: impl AsyncFnOnce(&mut SyncOutcome) -> Result<()>,
+) -> Result<SyncOutcome> {
+    let mut outcome = SyncOutcome::default();
+    let result = sync(&mut outcome).await;
+    if !outcome.downloaded.is_empty() || !outcome.history_changes.is_empty() {
+        notify_daemon_search_index(settings).await;
     }
+    result.map(|()| outcome)
+}
 
-    built
+/// Tells a running daemon to rebuild its search index so that changes to live history are
+/// immediately reflected in search results.
+#[cfg_attr(not(feature = "daemon"), allow(unused_variables, clippy::unused_async))]
+async fn notify_daemon_search_index(settings: &Settings) {
+    #[cfg(feature = "daemon")]
+    if settings.daemon.enabled
+        && let Err(e) = daemon::rebuild_search_index(settings).await
+    {
+        userio::log::warn!("sync-rebuild-search-index-failed", error = e.to_string());
+    }
 }

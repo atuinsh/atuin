@@ -8,7 +8,10 @@ use super::{ConfigDir, DbLocation};
 #[serde_as]
 #[derive(Debug, Serialize, Deserialize, Clone, JsonSchema)]
 pub struct Settings {
-    /// The database `atuin kv` stores its keys in.
+    /// Legacy database path for `atuin kv`, retained for configuration compatibility and cleanup
+    /// during migration.
+    ///
+    /// Key-value entries are stored in `store.db`.
     #[serde_as(as = "RelativeTo<ConfigDir>")]
     pub db_path: DbLocation,
 }

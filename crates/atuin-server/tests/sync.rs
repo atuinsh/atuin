@@ -2,14 +2,14 @@ use std::env::temp_dir;
 use std::time::Duration;
 
 use atuin_client::api_client;
+use atuin_client::history::store::{HistoryRecord, HistoryStore};
+use atuin_client::history::{History, HistoryId, Version};
 use atuin_client::record::sqlite_store::SqliteStore;
-use atuin_client::record::sync::{ClientSource, SyncSession};
+use atuin_client::record::sync::{ClientSource, PushScope, SyncOutcome, SyncSession};
 use atuin_common::encryption::paseto_v4;
 use atuin_common::path::PathBufExt as _;
 use atuin_common::utils::uuid_v7;
-use atuin_domain::record::{
-    DecryptedData, EncryptedData, Host, HostId, Record, RecordId, RecordIdx, RecordTag,
-};
+use atuin_domain::record::{EncryptedData, Host, HostId, Record, RecordId, RecordIdx, RecordTag};
 use atuin_server::db::DbSettings;
 use atuin_server::{Settings as ServerSettings, launch_with_tcp_listener};
 use easy_cast::Conv;
@@ -122,13 +122,41 @@ fn key() -> paseto_v4::Key {
     paseto_v4::Key::from([7u8; 32])
 }
 
-fn record(host: HostId, tag: &RecordTag, idx: RecordIdx) -> Record<EncryptedData> {
+fn history_entry(idx: RecordIdx) -> History {
+    let timestamp = jiff::Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(i64::conv(idx));
+    History::from_db()
+        .id(HistoryId::from(uuid_v7()))
+        .timestamp(timestamp)
+        .duration(100)
+        .exit(0)
+        .command(format!("cmd {idx}"))
+        .cwd("/work".to_owned())
+        .session("018cd4fead897597852527a31c998059".to_owned())
+        .hostname("host:user".to_owned())
+        .author("user".to_owned())
+        .intent(None)
+        .deleted_at(None)
+        .shell(None)
+        .author_kind(None)
+        .build()
+        .into()
+}
+
+fn encrypted_history_record(
+    id: RecordId,
+    host: HostId,
+    idx: RecordIdx,
+    history: History,
+) -> Record<EncryptedData> {
+    let payload = HistoryRecord::Create(history).serialize().expect("serialize history record");
+
     Record::builder()
+        .id(id)
         .host(Host::new(host))
-        .version("v0".to_string().into())
-        .tag(tag.clone())
+        .version(Version::LATEST.record_version())
+        .tag(RecordTag::History)
         .idx(idx)
-        .data(DecryptedData(b"some data".to_vec()))
+        .data(payload)
         .build()
         .encrypt(&key())
 }
@@ -147,17 +175,29 @@ async fn download(
     let client = server.register().await;
 
     let host = HostId(uuid_v7());
-    let tag = RecordTag::Other(uuid_v7().as_simple().to_string());
+    let tag = RecordTag::History;
 
-    let records: Vec<Record<EncryptedData>> =
-        (0..=remote_max).map(|idx| record(host, &tag, idx)).collect();
-
-    client.post_records(&records).await.unwrap();
+    let histories: Vec<History> = (0..=remote_max).map(history_entry).collect();
 
     let store = SqliteStore::in_memory(Duration::from_secs(2)).await.unwrap();
-    if let Some(local_max) = local_max {
-        store.push_batch(records.iter().take(usize::conv(local_max) + 1)).await.unwrap();
-    }
+    let pushed = if let Some(local_max) = local_max {
+        HistoryStore::new(store.clone(), host)
+            .push_batch(&histories[..=usize::conv(local_max)])
+            .await
+            .unwrap()
+    } else {
+        Vec::new()
+    };
+
+    let records: Vec<Record<EncryptedData>> = histories
+        .into_iter()
+        .enumerate()
+        .map(|(idx, history)| {
+            let id = pushed.get(idx).map_or_else(|| RecordId(uuid_v7()), |p| p.record_id);
+            encrypted_history_record(id, host, u64::conv(idx), history)
+        })
+        .collect();
+    client.post_records(&records).await.unwrap();
 
     let key = key();
     let session = SyncSession::builder()
@@ -168,14 +208,13 @@ async fn download(
         .await
         .unwrap()
         .with_page_size(std::num::NonZeroU64::new(page_size).unwrap());
-    let (diff, _) = session.diff().await.unwrap();
-    let operations = SyncSession::operations(diff).unwrap();
-    let (_, downloaded) = session.keyed(&key).sync_remote(operations).await.unwrap();
+    let mut outcome = SyncOutcome::default();
+    session.keyed(&key).sync_into(&mut outcome).await.unwrap();
 
     let status = store.status().await.unwrap();
     let local_idx = *status.hosts.get(&host).unwrap().get(&tag).unwrap();
 
-    (downloaded, local_idx)
+    (outcome.downloaded, local_idx)
 }
 
 #[rstest]
@@ -214,16 +253,23 @@ async fn upload(
     let client = server.register().await;
 
     let host = HostId(uuid_v7());
-    let tag = RecordTag::Other(uuid_v7().as_simple().to_string());
+    let tag = RecordTag::History;
 
-    let records: Vec<Record<EncryptedData>> =
-        (0..=local_max).map(|idx| record(host, &tag, idx)).collect();
+    let histories: Vec<History> = (0..=local_max).map(history_entry).collect();
 
     let store = SqliteStore::in_memory(Duration::from_secs(2)).await.unwrap();
-    store.push_batch(records.iter()).await.unwrap();
+    let pushed = HistoryStore::new(store.clone(), host).push_batch(&histories).await.unwrap();
 
     if let Some(remote_max) = remote_max {
-        client.post_records(&records[..=usize::conv(remote_max)]).await.unwrap();
+        let remote_records: Vec<Record<EncryptedData>> = histories
+            .into_iter()
+            .zip(pushed)
+            .take(usize::conv(remote_max) + 1)
+            .map(|(history, pushed)| {
+                encrypted_history_record(pushed.record_id, host, pushed.idx, history)
+            })
+            .collect();
+        client.post_records(&remote_records).await.unwrap();
     }
 
     let key = key();
@@ -235,9 +281,7 @@ async fn upload(
         .await
         .unwrap()
         .with_page_size(std::num::NonZeroU64::new(page_size).unwrap());
-    let (diff, _) = session.diff().await.unwrap();
-    let operations = SyncSession::operations(diff).unwrap();
-    let (uploaded, _) = session.keyed(&key).sync_remote(operations).await.unwrap();
+    let uploaded = session.keyed(&key).push(PushScope::Series { host, tag: None }).await.unwrap();
 
     let status = session.record_status().await.unwrap();
     let remote_idx = *status.hosts.get(&host).unwrap().get(&tag).unwrap();

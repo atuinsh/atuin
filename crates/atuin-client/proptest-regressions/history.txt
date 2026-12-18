@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6ab929593c5c1c922814c99eb40d6dc456c7736f1c03f15418c5efa7aa418e3e # shrinks to history = History { id: HistoryId(00000000-0000-0000-0000-000000000000), timestamp: 2262-04-11T23:47:16.854775808Z, duration: -1031996896193100, exit: 3558506206244641679, command: "𑋲¥🕴⁼𑊧*\u{11d3d}%𞹤*-}\u{fe04}'\"Ⱥ\u{fe24}\"$rԹ�?b¥𐍆v/.𞹝", cwd: "K\\3�.[ù/𐺧୰𚿵🟦ㆫ&\u{1e01c}¥M", session: "\"<^=3േ{GC.{l*⼗'./<ዂ8", cmd_origin: CmdOrigin { raw: "_is8:0J.j_l8_L6b-87", sep: 4 }, author: "./🉢'\\%𐀊﹝૯", intent: None, deleted_at: None, shell: Some("\\4/𑐲^\"$𐋻Lb\u{11ca1}"), author_kind: Some(User) }

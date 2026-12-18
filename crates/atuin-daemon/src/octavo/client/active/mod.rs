@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atuin_client::ai_session::{AiSessionDatabase, AiSessionStore, HarnessSession, Message};
+use atuin_client::legacy_migration::LegacyMigrationTask;
 use atuin_client::settings::Settings;
 use atuin_common::dirs;
 use atuin_domain::record::RecordId;
@@ -59,19 +60,20 @@ impl ActiveOctavoClient {
         settings: &Settings,
         handle: DaemonHandle,
         records: AiSessionStore,
-        sidecar: crate::Startup<AiSessionDatabase>,
+        migration: LegacyMigrationTask,
     ) -> Result<Self, OpenActiveOctavoClientError> {
         let queue = UploadQueue::open(settings.octavo_queue_path()).await?;
         let hub = HubClient::new(settings)?;
         let wake = Arc::new(Notify::new());
         // Without a home, the user has no config of their own.
         let configs = Configs::new(dirs::try_atuin_home().ok().map(PathBuf::from));
-        let starts = Starts::new(configs, sidecar, records.host_id());
+        let starts = Starts::new(configs, records.db().clone(), records.host_id());
         let engine = UploadEngine::spawn(
             queue.clone(),
             hub.clone(),
             handle.clone(),
             records,
+            migration,
             wake.clone(),
             starts.clone(),
         );
@@ -152,8 +154,8 @@ impl OctavoClient for ActiveOctavoClient {
         }
     }
 
-    fn consider_sharing(&self, user: UserId, session: HarnessSession, sidecar: &AiSessionDatabase) {
-        self.auto_sharer.consider(user, session, sidecar);
+    fn consider_sharing(&self, user: UserId, session: HarnessSession, threads: &AiSessionDatabase) {
+        self.auto_sharer.consider(user, session, threads);
     }
 
     async fn thread_shares(

@@ -7,7 +7,7 @@ use atuin_common::secrets::contains_secret;
 use atuin_common::string::NonNulStr;
 use atuin_common::time::TimestampExt;
 use atuin_common::utils::{normalize_optional_string, uuid_v7};
-use atuin_domain::record::{CmdOrigin, DecryptedData, UNKNOWN_USER};
+use atuin_domain::record::{CmdOrigin, DecryptedData, RecordVersion, UNKNOWN_USER};
 use easy_cast::Conv;
 use eyre::Result;
 use jiff::Timestamp;
@@ -19,6 +19,7 @@ use crate::settings::Settings;
 
 pub(crate) mod builder;
 pub mod capture;
+pub mod live_changes;
 pub mod store;
 
 pub use builder::HistoryImported;
@@ -57,9 +58,10 @@ pub fn is_known_agent(author: &str) -> bool {
 ///
 /// This is stored as a small integer, both on the wire and in the database, and is optional: an
 /// entry captured before this field existed, or by an integration that does not set it, has no
-/// kind, and [`History::is_agent`] falls back to inspecting the author name. A stored value we
-/// don't recognise (written by a future version with more kinds) decodes as "not stated" too:
-/// [`Self::from_repr`] returns `None` rather than an error.
+/// kind, and [`History::is_agent`] falls back to inspecting the author name.
+///
+/// [`History::decode_record`] rejects a kind that this build doesn't recognize, because storing the
+/// record without that kind would drop the kind when the record is uploaded again.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, clap::ValueEnum, strum_macros::FromRepr,
 )]
@@ -181,6 +183,16 @@ impl Version {
             Self::Zero => "v0",
             Self::One => "v1",
             Self::Two => "v2",
+        }
+    }
+
+    /// Returns the [`RecordVersion`] that corresponds to this history version.
+    #[must_use]
+    pub const fn record_version(&self) -> RecordVersion {
+        match self {
+            Self::Zero => RecordVersion::V0,
+            Self::One => RecordVersion::V1,
+            Self::Two => RecordVersion::V2,
         }
     }
 
@@ -319,6 +331,26 @@ impl HistoryId {
     pub fn to_string(&self) -> String {
         self.0.as_simple().to_string()
     }
+}
+
+/// Writes `ids` to `buf` as a JSON array of strings, in the form that SQLite's `json_each`
+/// reads and that the history tables store. Clears `buf` first.
+pub(crate) fn encode_history_ids_json(ids: impl IntoIterator<Item = HistoryId>, buf: &mut String) {
+    let iter = ids.into_iter();
+    let (lower, _) = iter.size_hint();
+    buf.clear();
+    buf.reserve(lower.saturating_mul(uuid::fmt::Simple::LENGTH + 3) + 2);
+    buf.push('[');
+    let mut id_buf = [0u8; uuid::fmt::Simple::LENGTH];
+    for (idx, id) in iter.enumerate() {
+        if idx > 0 {
+            buf.push(',');
+        }
+        buf.push('"');
+        buf.push_str(id.0.as_simple().encode_lower(&mut id_buf));
+        buf.push('"');
+    }
+    buf.push(']');
 }
 
 /// The ID and start time of a shell [session](History::session).
@@ -460,12 +492,43 @@ pub enum HistoryDeserializeError<'a> {
     TrailingBytes,
     #[error("malformed history id")]
     MalformedHistoryId(#[source] uuid::Error),
+    #[error(
+        "history version {version} record has {fields} fields, more than the \
+         {LATEST_SERIALIZED_FIELDS} that this build knows"
+    )]
+    UnknownFields {
+        fields: u32,
+        version: Version,
+    },
+    #[error("unknown author kind {0}")]
+    UnknownAuthorKind(u8),
+    /// A timestamp lies beyond the range that the local store can hold, which ends in 2262.
+    #[error("timestamp of {0} nanoseconds is out of range")]
+    TimestampOutOfRange(u64),
+}
+
+impl HistoryDeserializeError<'_> {
+    /// Returns whether a newer build of Atuin might decode the record that failed to decode.
+    #[must_use]
+    pub const fn is_from_newer_format(&self) -> bool {
+        matches!(self, Self::UnknownFields { .. } | Self::UnknownAuthorKind(_))
+    }
 }
 
 impl<'a> From<DecodeError<'a>> for HistoryDeserializeError<'a> {
     fn from(e: DecodeError<'a>) -> Self {
         Self::DecodeError(e)
     }
+}
+
+/// Reads a timestamp that a record carries as unsigned nanoseconds.
+///
+/// The local store keeps timestamps as signed 64-bit nanoseconds, so larger values are rejected.
+fn storable_timestamp<'a>(nanos: u64) -> Result<Timestamp, HistoryDeserializeError<'a>> {
+    if i64::try_from(nanos).is_err() {
+        return Err(HistoryDeserializeError::TimestampOutOfRange(nanos));
+    }
+    Ok(Timestamp::from_unix_nanos_u64(nanos))
 }
 
 impl History {
@@ -548,24 +611,37 @@ impl History {
         }
     }
 
-    /// Serializes a history entry in the V2 format.
-    ///
-    /// Differences from V1:
-    ///
-    /// * `intent` is always written; if `None`, nil is written to the output.
-    /// * Added new field `shell`.
-    ///
-    /// V2 is designed to allow new fields to be added without incrementing the version. V1 cannot
-    /// accommodate this because its deserialization routine errors if more than 11 fields are
-    /// provided.
+    /// Serializes this history entry using [`Version::LATEST`].
     pub fn encode_record(&self) -> Result<DecryptedData, EncodeError> {
+        self.encode_record_for_version(&Version::LATEST)
+    }
+
+    /// Serializes this history entry using the wire layout of `version`.
+    ///
+    /// Fields that were introduced after `version` are omitted from the output.
+    pub fn encode_record_for_version(
+        &self,
+        version: &Version,
+    ) -> Result<DecryptedData, EncodeError> {
         let mut output = ByteBuf::new();
 
-        // write the version
-        encode::write_u16(&mut output, Version::LATEST.as_int())?;
-        encode::write_array_len(&mut output, LATEST_SERIALIZED_FIELDS)?;
+        let field_count = match version {
+            Version::Zero => 9,
+            Version::One => {
+                if self.intent.is_some() {
+                    11
+                } else {
+                    10
+                }
+            }
+            Version::Two => LATEST_SERIALIZED_FIELDS,
+        };
 
-        encode::write_str(&mut output, &self.id.to_string())?;
+        encode::write_u16(&mut output, version.as_int())?;
+        encode::write_array_len(&mut output, field_count)?;
+
+        let mut id_buf = [0u8; uuid::fmt::Simple::LENGTH];
+        encode::write_str(&mut output, self.id.0.as_simple().encode_lower(&mut id_buf))?;
         encode::write_u64(&mut output, u64::conv(self.timestamp.as_nanosecond()))?;
         encode::write_sint(&mut output, self.duration)?;
         encode::write_sint(&mut output, self.exit)?;
@@ -573,20 +649,32 @@ impl History {
         encode::write_str(&mut output, &self.cwd)?;
         encode::write_str(&mut output, &self.session)?;
         encode::write_str(&mut output, self.cmd_origin.as_str())?;
-
         encode::write_optional(
             &mut output,
             self.deleted_at.map(|d| u64::conv(d.as_nanosecond())),
             encode::write_u64,
         )?;
-        encode::write_str(&mut output, self.author.as_str())?;
-        encode::write_optional(&mut output, self.intent.as_deref(), encode::write_str)?;
-        encode::write_optional(&mut output, self.shell.as_deref(), encode::write_str)?;
-        encode::write_optional(
-            &mut output,
-            self.author_kind.map(AuthorKind::as_u8),
-            |output, kind| encode::write_uint8(output, kind).map(|_marker| ()),
-        )?;
+
+        match version {
+            Version::Zero => {}
+            Version::One => {
+                encode::write_str(&mut output, self.author.as_str())?;
+                if let Some(intent) = self.intent.as_deref() {
+                    encode::write_str(&mut output, intent)?;
+                }
+            }
+            Version::Two => {
+                encode::write_str(&mut output, self.author.as_str())?;
+                encode::write_optional(&mut output, self.intent.as_deref(), encode::write_str)?;
+                encode::write_optional(&mut output, self.shell.as_deref(), encode::write_str)?;
+                encode::write_optional(
+                    &mut output,
+                    self.author_kind.map(AuthorKind::as_u8),
+                    |output, kind| encode::write_uint8(output, kind).map(|_marker| ()),
+                )?;
+            }
+        }
+
         Ok(DecryptedData(output.into_vec()))
     }
 
@@ -611,6 +699,14 @@ impl History {
         let min_fields = version.min_fields();
         if nfields < min_fields || version.max_fields().is_some_and(|max| nfields > max) {
             return Err(HistoryDeserializeError::WrongFieldCount {
+                fields: nfields,
+                version,
+            });
+        }
+        // Decoding only the known fields of a longer record would drop the rest when the record is
+        // stored and uploaded again.
+        if version == Version::LATEST && nfields > LATEST_SERIALIZED_FIELDS {
+            return Err(HistoryDeserializeError::UnknownFields {
                 fields: nfields,
                 version,
             });
@@ -652,7 +748,11 @@ impl History {
 
         let author_kind = if version >= Version::Two && nfields >= V2_AUTHOR_KIND_FIELD_NUMBER {
             decode::read_optional(&mut bytes, decode::read_int::<u8, _>)?
-                .and_then(AuthorKind::from_repr)
+                .map(|kind| {
+                    AuthorKind::from_repr(kind)
+                        .ok_or(HistoryDeserializeError::UnknownAuthorKind(kind))
+                })
+                .transpose()?
         } else {
             None
         };
@@ -663,7 +763,7 @@ impl History {
 
         Ok(Self {
             id: id.parse().map_err(HistoryDeserializeError::MalformedHistoryId)?,
-            timestamp: Timestamp::from_unix_nanos_u64(timestamp),
+            timestamp: storable_timestamp(timestamp)?,
             duration,
             exit,
             command,
@@ -672,7 +772,7 @@ impl History {
             author: author.unwrap_or_else(|| cmd_origin.user().to_string()),
             cmd_origin,
             intent,
-            deleted_at: deleted_at.map(Timestamp::from_unix_nanos_u64),
+            deleted_at: deleted_at.map(storable_timestamp).transpose()?,
             shell,
             author_kind,
         })
@@ -1225,6 +1325,128 @@ mod tests {
         #[case] has_start: bool,
     ) {
         assert_eq!(ShellSession::parse(&session_id).is_some(), has_start);
+    }
+
+    #[rstest]
+    #[case::v0_matches_snapshot(Version::Zero, expected_v0(), BYTES_V0)]
+    #[case::v1_matches_snapshot(Version::One, expected_v1(), BYTES_V1)]
+    fn serialize_for_version_matches_snapshots(
+        #[case] version: Version,
+        #[case] history: History,
+        #[case] expected_bytes: &[u8],
+    ) {
+        let encoded = history.encode_record_for_version(&version).unwrap();
+        assert_eq!(encoded.0.as_slice(), expected_bytes);
+    }
+
+    #[rstest]
+    fn history_serialize_for_version_round_trips() {
+        use atuin_common::time::TimestampExt as _;
+        use proptest::prelude::*;
+
+        prop_compose! {
+            fn arb_cmd_origin()(
+                host in "[a-zA-Z0-9._-]{1,16}",
+                user in "[a-zA-Z0-9._-]{1,16}",
+            ) -> CmdOrigin {
+                CmdOrigin::try_from(format!("{host}:{user}")).unwrap()
+            }
+        }
+        prop_compose! {
+            fn arb_history_core()(
+                id_bytes in any::<[u8; 16]>(),
+                timestamp_nanos in 0..=i64::MAX.unsigned_abs(),
+                duration in any::<i64>(),
+                exit in any::<i64>(),
+                command in any::<String>(),
+                cwd in any::<String>(),
+                session in any::<String>(),
+                cmd_origin in arb_cmd_origin(),
+            ) -> History {
+                History {
+                    id: super::HistoryId::from_bytes(id_bytes),
+                    timestamp: Timestamp::from_unix_nanos_u64(timestamp_nanos),
+                    duration,
+                    exit,
+                    command,
+                    cwd,
+                    session,
+                    cmd_origin,
+                    author: String::new(),
+                    intent: None,
+                    deleted_at: None,
+                    shell: None,
+                    author_kind: None,
+                }
+            }
+        }
+        prop_compose! {
+            fn arb_history()(
+                mut base in arb_history_core(),
+                author in any::<String>(),
+                intent in prop::option::of(any::<String>()),
+                deleted_at_nanos in prop::option::of(0..=i64::MAX.unsigned_abs()),
+                shell in prop::option::of(any::<String>()),
+                author_kind in prop::option::of(prop_oneof![
+                    Just(AuthorKind::User),
+                    Just(AuthorKind::Agent),
+                ]),
+            ) -> History {
+                base.author = author;
+                base.intent = intent;
+                base.deleted_at = deleted_at_nanos.map(Timestamp::from_unix_nanos_u64);
+                base.shell = shell;
+                base.author_kind = author_kind;
+                base
+            }
+        }
+
+        proptest!(ProptestConfig::with_cases(48), |(history in arb_history())| {
+            let v0_bytes = history.encode_record_for_version(&Version::Zero).unwrap();
+            let v0_decoded = History::decode_record(&v0_bytes.0, Version::Zero.name()).unwrap();
+            prop_assert_eq!(v0_decoded, History {
+                author: history.cmd_origin.user().to_string(),
+                intent: None,
+                shell: None,
+                author_kind: None,
+                ..history.clone()
+            });
+
+            // Exercise Version::One with `intent: None`, which encodes 10 fields. Also exercise
+            // `intent: Some`, which encodes 11 fields.
+            let v1_without_intent = History {
+                intent: None,
+                ..history.clone()
+            };
+            let v1_none_bytes = v1_without_intent.encode_record_for_version(&Version::One).unwrap();
+            prop_assert_eq!(v1_none_bytes.0[3], 0x90 | 10);
+            let v1_none_decoded =
+                History::decode_record(&v1_none_bytes.0, Version::One.name()).unwrap();
+            prop_assert_eq!(v1_none_decoded, History {
+                shell: None,
+                author_kind: None,
+                ..v1_without_intent
+            });
+
+            let v1_with_intent = History {
+                intent: Some(history.intent.clone().unwrap_or_else(|| "intent".to_owned())),
+                ..history.clone()
+            };
+            let v1_some_bytes = v1_with_intent.encode_record_for_version(&Version::One).unwrap();
+            prop_assert_eq!(v1_some_bytes.0[3], 0x90 | 11);
+            let v1_some_decoded =
+                History::decode_record(&v1_some_bytes.0, Version::One.name()).unwrap();
+            prop_assert_eq!(v1_some_decoded, History {
+                shell: None,
+                author_kind: None,
+                ..v1_with_intent
+            });
+
+            let v2_bytes = history.encode_record_for_version(&Version::Two).unwrap();
+            prop_assert_eq!(&v2_bytes, &history.encode_record().unwrap());
+            let v2_decoded = History::decode_record(&v2_bytes.0, Version::Two.name()).unwrap();
+            prop_assert_eq!(v2_decoded, history);
+        });
     }
 
     /// The JSON of `atuin history list --style json`, which users' scripts parse.

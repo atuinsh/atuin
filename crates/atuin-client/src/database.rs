@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::time::Duration;
 
-use atuin_common::db::sqlite::{Access, Sqlite as CommonSqlite, SqliteBuilder};
+use atuin_common::db::sqlite::Sqlite as CommonSqlite;
 use atuin_common::filter::{self, OrFilter};
 use atuin_common::path::DisplayRichExt;
 use atuin_common::time::{TimeZoneSpec, TimestampExt};
@@ -17,7 +17,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use sql_builder::bind::Bind;
 use sql_builder::{SqlBuilder, SqlName, esc, quote};
-use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::sqlite::SqliteRow;
 use sqlx::{Result, Row};
 use thiserror::Error;
 use tracing::instrument;
@@ -25,10 +25,15 @@ use tracing::instrument;
 use super::history::History;
 use super::ordering;
 use super::settings::{Dialect, FilterMode, SearchMode, Settings};
+use crate::history::store::CommandHash;
+#[cfg(any(test, feature = "test-support"))]
+use crate::history::store::no_live_conflict_sql;
 use crate::history::{
     AuthorKind, AuthorPattern, CommandRuns, FirstAgentCommand, HistoryId, HistoryImported,
     HistoryStats, KNOWN_AGENTS, ShellSession, all_agent_author_filter, all_user_author_filter,
+    encode_history_ids_json,
 };
+use crate::record::sqlite_store::SqliteStore;
 
 #[derive(Clone)]
 pub struct Context {
@@ -239,10 +244,9 @@ fn origin_sql_filter(origin: &CmdOrigin) -> String {
     // application-specific types.
     //
     // You'd think that we could apply a migration and call it a day, but unfortunately that doesn't
-    // work -- the `history` table is actually a cache over the `records` table, and the records
-    // table only holds this information in encrypted, synced form. If we want to get it, we need to
-    // decrypt all the local `records` rows, patch them up, re-encrypt them and then sync that to
-    // the cloud. Recipe for disaster.
+    // work -- live history is derived from the synced history records. Fixing the data
+    // means writing new records for every affected entry and syncing them to every other machine,
+    // and older clients would still write the old formats. Recipe for disaster.
     //
     // So this function exists.
     let host = origin.host().into_inner().to_lowercase();
@@ -295,71 +299,25 @@ impl SearchMode {
 pub const HISTORY_COLUMNS: &str = "id, timestamp, duration, exit, command, cwd, session, \
                                    hostname, deleted_at, author, intent, shell, author_kind";
 
-/// The live entries that a delete removed.
-///
-/// Only [`Sqlite::delete_rows`] records a deleted row. Other code can only add an entry that was
-/// never saved, with [`Self::add_unsaved`].
-#[derive(Debug, Default)]
-pub struct DeletedLiveRows {
-    ids: HashSet<HistoryId>,
-    commands: HashSet<String>,
-}
-
-impl DeletedLiveRows {
-    /// How many distinct live entries were deleted.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.ids.len()
-    }
-
-    /// Whether no live entry was deleted.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
-    }
-
-    /// Whether the entry `id` was deleted.
-    #[must_use]
-    pub fn contains(&self, id: HistoryId) -> bool {
-        self.ids.contains(&id)
-    }
-
-    /// The distinct commands of the deleted entries.
-    #[must_use]
-    pub const fn commands(&self) -> &HashSet<String> {
-        &self.commands
-    }
-
-    /// Take the distinct commands of the deleted entries.
-    #[must_use]
-    pub fn into_commands(self) -> HashSet<String> {
-        self.commands
-    }
-
-    /// Record that the entry `id` of `command` was deleted, when that entry's save to the database
-    /// failed. If the entry has a row after all, it still counts once.
-    pub fn add_unsaved(&mut self, id: HistoryId, command: String) {
-        self.add(id, command);
-    }
-
-    /// Merge the result of another chunk of a delete into this one.
-    pub fn extend(&mut self, other: Self) {
-        self.ids.extend(other.ids);
-        self.commands.extend(other.commands);
-    }
-
-    fn add(&mut self, id: HistoryId, command: String) {
-        self.ids.insert(id);
-        self.commands.insert(command);
-    }
-}
+/// The query that counts the history that isn't deleted.
+const UNDELETED_HISTORY_COUNT_SQL: &str = concat!(
+    // `idx_history_active_timestamp` holds exactly the entries that this query counts, so the
+    // query reads only that index. SQLite prices that read as if the read also loaded each entry
+    // to test `deleted_at`. Once the database has statistics, SQLite then prefers a scan of the
+    // whole table, which is several times slower. `INDEXED BY` keeps the query on the index.
+    // SQLite rejects `INDEXED BY` on a view, so the query reads the live entries of
+    // `history_entries`.
+    "select count(1) from history_entries indexed by idx_history_active_timestamp ",
+    "where live = 1 and deleted_at is null",
+);
 
 /// A row that [`Sqlite::delete_rows`] removed.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(sqlx::FromRow)]
 struct RemovedRow {
     id: HistoryId,
-    command: String,
-    live: bool,
+    /// Whether the entry's `deleted_at` is null.
+    undeleted: bool,
 }
 
 // Intended for use on a developer machine and not a sync server.
@@ -445,25 +403,30 @@ impl From<sqlx::migrate::MigrateError> for DbSetupError {
 }
 
 impl Sqlite {
+    /// Wraps the SQLite connection pool that `store` owns.
+    #[must_use]
+    pub fn from_store(store: &SqliteStore) -> Self {
+        Self {
+            sqlite: store.sqlite().clone(),
+        }
+    }
+
     #[instrument(level = "trace", skip_all, fields(timeout = ?timeout), err)]
     pub async fn new(path: impl AsRef<OsStr>, timeout: Duration) -> eyre::Result<Self> {
-        let path = path.as_ref();
-        debug!("opening sqlite database at {path:?}");
-
-        Self::from_builder(CommonSqlite::builder(path).access(Access::PreferReadWrite), timeout)
-            .await
+        let store = SqliteStore::new(path, timeout).await.map_err(Self::map_store_open_error)?;
+        Ok(Self::from_store(&store))
     }
 
     pub async fn in_memory(timeout: Duration) -> eyre::Result<Self> {
-        Self::from_builder(CommonSqlite::builder_in_memory(), timeout).await
+        let store = SqliteStore::in_memory(timeout).await.map_err(Self::map_store_open_error)?;
+        Ok(Self::from_store(&store))
     }
 
-    async fn from_builder(builder: SqliteBuilder<'_>, timeout: Duration) -> eyre::Result<Self> {
-        let sqlite = builder.timeout(timeout).regexp().open().await?;
-
-        Self::setup_db(sqlite.pool()).await?;
-
-        Ok(Self { sqlite })
+    fn map_store_open_error(err: eyre::Report) -> eyre::Report {
+        match err.downcast::<sqlx::migrate::MigrateError>() {
+            Ok(migrate_err) => DbSetupError::from(migrate_err).into(),
+            Err(other) => other,
+        }
     }
 
     /// Close the underlying connection pool. Test-only: used to force query errors.
@@ -477,23 +440,18 @@ impl Sqlite {
         Ok(self.sqlite.info().await.version?)
     }
 
-    #[instrument(level = "trace", skip_all, err)]
-    async fn setup_db(pool: &SqlitePool) -> std::result::Result<(), DbSetupError> {
-        debug!("running sqlite database setup");
-
-        db::migrate!(pool, "./migrations").await?;
-
-        Ok(())
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     #[instrument(level = "trace", skip_all, fields(id = ?h.id), err)]
     async fn save_raw(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, h: &History) -> Result<()> {
-        db::query(
-            "insert or ignore into history(
-                id, timestamp, duration, exit, command, cwd, session, hostname, author, intent,
-                deleted_at, shell, author_kind
-            ) values(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        )
+        db::query(concat!(
+            "insert into history_entries (
+                 record_id, history_id, live, timestamp, duration, exit, command, cwd, session,
+                 hostname, deleted_at, author, intent, shell, author_kind, command_hash
+             )
+             select null, ?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
+             where ",
+            no_live_conflict_sql!(id = "?1", timestamp = "?2", cwd = "?6", command = "?5")
+        ))
         .bind(h.id)
         .bind(i64::conv(h.timestamp.as_nanosecond()))
         .bind(h.duration)
@@ -502,17 +460,23 @@ impl Sqlite {
         .bind(h.cwd.as_str())
         .bind(h.session.as_str())
         .bind(h.cmd_origin.as_str())
+        .bind(h.deleted_at.map(|t| i64::conv(t.as_nanosecond())))
         .bind(h.author.as_str())
         .bind(h.intent.as_deref())
-        .bind(h.deleted_at.map(|t| i64::conv(t.as_nanosecond())))
         .bind(h.shell.as_deref())
         .bind(h.author_kind.map(|kind| i64::from(kind.as_u8())))
+        .bind(CommandHash::of(&h.command))
         .execute(&mut **tx)
         .await?;
 
         Ok(())
     }
 
+    /// Insert `h` into live history without recording it, for seeding tests.
+    ///
+    /// Live history is derived from the record store, so code outside of tests writes through
+    /// [`HistoryStore`](crate::history::store::HistoryStore).
+    #[cfg(any(test, feature = "test-support"))]
     #[instrument(level = "trace", skip_all, fields(id = ?h.id), err)]
     pub async fn save(&self, h: &History) -> Result<()> {
         debug!("saving history to sqlite");
@@ -523,62 +487,21 @@ impl Sqlite {
         Ok(())
     }
 
+    /// Insert every entry of `h` into live history without recording it, for seeding tests.
+    #[cfg(any(test, feature = "test-support"))]
     #[instrument(level = "trace", skip_all, err)]
     pub async fn save_bulk<'a>(&self, h: impl IntoIterator<Item = &'a History>) -> Result<()> {
-        let mut h = h.into_iter().peekable();
-        if h.peek().is_none() {
-            return Ok(());
-        }
-
         debug!("saving history to sqlite");
 
-        const HISTORY_INSERT_COLUMNS: usize = 13;
-        let rows_per_insert =
-            (self.sqlite.info().await.variable_number_limit() / HISTORY_INSERT_COLUMNS).max(1);
-
+        // Each entry gets its own statement, because a multi-row insert can't see its own rows.
+        // Such an insert would miss the duplicates within `h`.
         let mut tx = self.sqlite.pool().begin().await?;
-
-        while h.peek().is_some() {
-            let mut builder = sqlx::QueryBuilder::new(
-                "insert or ignore into history(
-                    id, timestamp, duration, exit, command, cwd, session, hostname, author, intent,
-                    deleted_at, shell, author_kind
-                ) ",
-            );
-
-            builder.push_values(h.by_ref().take(rows_per_insert), |mut b, h| {
-                b.push_bind(h.id)
-                    .push_bind(i64::conv(h.timestamp.as_nanosecond()))
-                    .push_bind(h.duration)
-                    .push_bind(h.exit)
-                    .push_bind(h.command.as_str())
-                    .push_bind(h.cwd.as_str())
-                    .push_bind(h.session.as_str())
-                    .push_bind(h.cmd_origin.as_str())
-                    .push_bind(h.author.as_str())
-                    .push_bind(h.intent.as_deref())
-                    .push_bind(h.deleted_at.map(|t| i64::conv(t.as_nanosecond())))
-                    .push_bind(h.shell.as_deref())
-                    .push_bind(h.author_kind.map(|kind| i64::from(kind.as_u8())));
-            });
-
-            builder.build().execute(&mut *tx).await?;
+        for h in h {
+            Self::save_raw(&mut tx, h).await?;
         }
-
         tx.commit().await?;
 
         Ok(())
-    }
-
-    /// Refresh SQLite's query planner statistics after a history rebuild or import.
-    /// This scans the history indexes, so call it once after the last batch.
-    #[instrument(level = "trace", skip_all)]
-    pub async fn analyze_history(&self) {
-        // The history is already committed. A failure here should still let the caller
-        // update the record store or reload the daemon's search index.
-        if let Err(err) = db::query("ANALYZE history").execute(self.sqlite.pool()).await {
-            warn!("failed to refresh SQLite statistics for history: {err}");
-        }
     }
 
     #[instrument(level = "trace", skip_all, fields(id = ?id), err)]
@@ -595,15 +518,21 @@ impl Sqlite {
         Ok(res)
     }
 
+    /// Overwrite the unrecorded live entry of `h`, for seeding tests.
+    ///
+    /// A recorded entry keeps its payload, because upload reads the payload of a record from the
+    /// record's entry.
+    #[cfg(any(test, feature = "test-support"))]
     #[instrument(level = "trace", skip_all, fields(id = ?h.id), err)]
     pub async fn update(&self, h: &History) -> Result<()> {
         debug!("updating sqlite history");
 
         db::query(
-            "update history
-                set timestamp = ?2, duration = ?3, exit = ?4, command = ?5, cwd = ?6, session = \
-             ?7, hostname = ?8, author = ?9, intent = ?10, deleted_at = ?11, author_kind = ?12
-                where id = ?1",
+            "update history_entries
+             set timestamp = ?2, duration = ?3, exit = ?4, command = ?5, cwd = ?6, session = ?7,
+                 hostname = ?8, author = ?9, intent = ?10, deleted_at = ?11, shell = ?12,
+                 author_kind = ?13, command_hash = ?14
+             where history_id = ?1 and live = 1 and record_id is null",
         )
         .bind(h.id)
         .bind(i64::conv(h.timestamp.as_nanosecond()))
@@ -616,7 +545,9 @@ impl Sqlite {
         .bind(h.author.as_str())
         .bind(h.intent.as_deref())
         .bind(h.deleted_at.map(|t| i64::conv(t.as_nanosecond())))
+        .bind(h.shell.as_deref())
         .bind(h.author_kind.map(|kind| i64::from(kind.as_u8())))
+        .bind(CommandHash::of(&h.command))
         .execute(self.sqlite.pool())
         .await?;
 
@@ -761,7 +692,7 @@ impl Sqlite {
         let query = if include_deleted {
             "select count(1) from history"
         } else {
-            "select count(1) from history where deleted_at is null"
+            UNDELETED_HISTORY_COUNT_SQL
         };
 
         let res: (i64,) = db::query_as(query).fetch_one(self.sqlite.pool()).await?;
@@ -782,7 +713,7 @@ impl Sqlite {
         // Deduplication, ordering and limiting are applied by the outer query
         // built below, so that the timestamp-ordered scan can early-terminate.
         let mut sql = SqlBuilder::select_from("history");
-        sql.field(HISTORY_COLUMNS);
+        sql.field(HISTORY_COLUMNS).field("command_hash");
 
         let mut workspace_values = None;
         let session_start = ShellSession::parse(&context.session).map(|s| s.start_unix_nanos());
@@ -929,14 +860,15 @@ impl Sqlite {
         // `limit` distinct commands have been emitted, instead of aggregating
         // the entire table on every keystroke. The `(timestamp, id)` row-value
         // comparison both breaks timestamp ties (one row per command) and stays
-        // a sargable range scan on the (command, timestamp) index.
+        // a sargable range scan on the (command_hash, timestamp) index.
         let query = if filter_options.include_duplicates {
             format!("SELECT {HISTORY_COLUMNS} FROM ({inner}) f ORDER BY f.timestamp {order}{tail}")
         } else {
             format!(
                 "SELECT {HISTORY_COLUMNS} FROM ({inner}) f WHERE NOT EXISTS ( SELECT 1 FROM \
-                 ({inner}) f2 WHERE f2.command = f.command AND (f2.timestamp, f2.id) > \
-                 (f.timestamp, f.id) ) ORDER BY f.timestamp {order}{tail}"
+                 ({inner}) f2 WHERE f2.command_hash = f.command_hash AND f2.command = f.command \
+                 AND (f2.timestamp, f2.id) > (f.timestamp, f.id) ) ORDER BY f.timestamp \
+                 {order}{tail}"
             )
         };
 
@@ -972,6 +904,7 @@ impl Sqlite {
         let mut earlier = SqlBuilder::select_from("history");
         earlier
             .field("1")
+            .and_where("command_hash = h.command_hash")
             .and_where("command = h.command")
             .and_where_lt("timestamp", before)
             .and_where_is_null("deleted_at");
@@ -982,10 +915,14 @@ impl Sqlite {
         let earlier = earlier.trim().trim_end_matches(';');
 
         // `INDEXED BY` forces SQLite to read only the rows since `since`. We expect those rows to be
-        // a small part of the whole DB.
-        let mut sql = SqlBuilder::select_from("history h INDEXED BY idx_history_active_timestamp");
+        // a small part of the whole DB. SQLite rejects `INDEXED BY` on a view, so this query reads
+        // the live entries of `history_entries`. The partial index serves the query only if its
+        // `live = 1` condition is part of the query.
+        let mut sql =
+            SqlBuilder::select_from("history_entries h INDEXED BY idx_history_live_timestamp");
         sql.distinct()
             .field("command")
+            .and_where("h.live = 1")
             .and_where_ge("timestamp", since)
             .and_where_is_null("deleted_at")
             .and_where(format!("EXISTS ({earlier})"));
@@ -1012,12 +949,14 @@ impl Sqlite {
         let query = format!(
             "select {HISTORY_COLUMNS} from (
                  select {HISTORY_COLUMNS} from history
-                 where command = ?1 and deleted_at is null and (timestamp, id) <= (?2, ?3)
+                 where command_hash = ?4 and command = ?1 and deleted_at is null
+                     and (timestamp, id) <= (?2, ?3)
                  order by timestamp desc, id desc limit 101)
              union all
              select {HISTORY_COLUMNS} from (
                  select {HISTORY_COLUMNS} from history
-                 where command = ?1 and deleted_at is null and (timestamp, id) > (?2, ?3)
+                 where command_hash = ?4 and command = ?1 and deleted_at is null
+                     and (timestamp, id) > (?2, ?3)
                  order by timestamp, id limit 100)
              order by timestamp, id"
         );
@@ -1025,6 +964,7 @@ impl Sqlite {
             .bind(&history.command)
             .bind(i64::conv(history.timestamp.as_nanosecond()))
             .bind(history.id)
+            .bind(CommandHash::of(&history.command))
             .fetch_all(self.sqlite.pool())
             .await
     }
@@ -1058,18 +998,36 @@ impl Sqlite {
 
     /// Stream every live entry of this exact command, in no particular order.
     ///
-    /// The entries come straight from the command's index as they are read, so a command that was
-    /// run a million times is never held in memory at once.
+    /// The entries stream as they are read, so a command that was run a million times is never
+    /// held in memory at once.
     #[must_use = "the stream reads nothing until polled"]
     pub fn history_of_command<'a>(&'a self, command: &'a str) -> BoxStream<'a, Result<History>> {
         // An `order by` would make SQLite sort all of the command's rows before it returns the
         // first one.
         let query = format!(
-            "select {HISTORY_COLUMNS} from history where command = ?1 and deleted_at is null"
+            "select {HISTORY_COLUMNS} from history
+             where command_hash = ?2 and command = ?1 and deleted_at is null"
         );
         db::query_as::<_, History>(sqlx::AssertSqlSafe(query))
             .bind(command)
+            .bind(CommandHash::of(command))
             .fetch(self.sqlite.pool())
+    }
+
+    /// Stream the live entries whose ids are in `ids`, in no particular order. Ids without a live
+    /// entry are skipped.
+    #[must_use = "the stream reads nothing until polled"]
+    pub fn live_history_by_ids(
+        &self,
+        ids: impl IntoIterator<Item = HistoryId>,
+    ) -> BoxStream<'_, Result<History>> {
+        let query = format!(
+            "select {HISTORY_COLUMNS} from history
+             where id in (select value from json_each(?1)) and deleted_at is null"
+        );
+        let mut json = String::new();
+        encode_history_ids_json(ids, &mut json);
+        db::query_as::<_, History>(sqlx::AssertSqlSafe(query)).bind(json).fetch(self.sqlite.pool())
     }
 
     /// The time of the first live command that each agent ran, over all of history.
@@ -1134,19 +1092,9 @@ impl Sqlite {
         Paged::new(self.clone(), page_size, include_deleted)
     }
 
-    // This used to scramble the command and set deleted_at, so that sync v1 could
-    // propagate the deletion. Sync v2 propagates deletions through the record store
-    // instead (HistoryRecord::Delete), and the only remaining caller deletes entries
-    // that were never pushed to the store - so just delete the row.
-    // deleted_at is still read to keep tombstones from older versions working.
-    #[instrument(level = "trace", skip_all, fields(id = ?h.id), err)]
-    pub async fn delete(&self, h: History) -> Result<()> {
-        self.delete_rows([h.id]).await?;
-        Ok(())
-    }
-
-    /// Find which of `ids` have a row in the history table. A tombstone from an older version
-    /// counts as a row.
+    /// Find which of `ids` have a row in live history.
+    ///
+    /// A tombstone from an older version counts as a row.
     #[instrument(level = "trace", skip_all, err)]
     pub async fn existing_ids(
         &self,
@@ -1180,47 +1128,45 @@ impl Sqlite {
         Ok(existing)
     }
 
-    /// Delete the rows with these ids in one transaction.
+    /// Take the live entries with these ids out of live history without recording the deletes,
+    /// for seeding tests.
     ///
-    /// Returns the live rows that were deleted. A tombstone from an older version is not a live
-    /// row. Ids that have no row are ignored.
+    /// Returns the ids of the entries that were taken out, apart from the tombstones that older
+    /// versions left with `deleted_at` set. Ids without a live entry are ignored.
+    #[cfg(any(test, feature = "test-support"))]
     #[instrument(level = "trace", skip_all, err)]
     pub async fn delete_rows(
         &self,
         ids: impl IntoIterator<Item = HistoryId>,
-    ) -> Result<DeletedLiveRows> {
-        let mut ids = ids.into_iter().peekable();
-        let mut deleted = DeletedLiveRows::default();
-        if ids.peek().is_none() {
-            return Ok(deleted);
-        }
-
-        // One `in (...)` statement per chunk that fits the bind-parameter limit, not one
-        // statement per id: per-row deletes made removing 200k entries take ~13s.
-        let ids_per_delete = self.sqlite.info().await.variable_number_limit().max(1);
+    ) -> Result<HashSet<HistoryId>> {
+        let mut ids_json = String::new();
+        encode_history_ids_json(ids, &mut ids_json);
+        let mut deleted = HashSet::new();
 
         let mut tx = self.sqlite.pool().begin().await?;
-
-        while ids.peek().is_some() {
-            let mut builder = sqlx::QueryBuilder::new("delete from history where id in (");
-            let mut list = builder.separated(", ");
-            for id in ids.by_ref().take(ids_per_delete) {
-                list.push_bind(id);
-            }
-            builder.push(") returning id, command, deleted_at is null as live");
-
-            builder
-                .build_query_as::<RemovedRow>()
+        // Taking an entry out of live history deletes an entry without a record, and clears the
+        // `live` flag of a recorded entry.
+        for sql in [
+            "delete from history_entries
+             where live = 1 and record_id is null
+               and history_id in (select value from json_each(?1))
+             returning history_id as id, deleted_at is null as undeleted",
+            "update history_entries set live = 0
+             where live = 1 and record_id is not null
+               and history_id in (select value from json_each(?1))
+             returning history_id as id, deleted_at is null as undeleted",
+        ] {
+            db::query_as::<_, RemovedRow>(sql)
+                .bind(ids_json.as_str())
                 .fetch(&mut *tx)
                 .try_for_each(|row| {
-                    if row.live {
-                        deleted.add(row.id, row.command);
+                    if row.undeleted {
+                        deleted.insert(row.id);
                     }
                     future::ready(Ok(()))
                 })
                 .await?;
         }
-
         tx.commit().await?;
 
         Ok(deleted)
@@ -1228,20 +1174,24 @@ impl Sqlite {
 
     #[instrument(level = "trace", skip_all, fields(id = ?h.id), err)]
     pub async fn stats(&self, h: &History) -> Result<HistoryStats> {
+        let hash = CommandHash::of(&h.command);
         let mut total = SqlBuilder::select_from("history");
-        total.field("count(1)").and_where("command = ?1").and_where_is_null("deleted_at");
+        total
+            .field("count(1)")
+            .and_where("command_hash = ?2 and command = ?1")
+            .and_where_is_null("deleted_at");
 
         let mut average = SqlBuilder::select_from("history");
         average
             .field("coalesce(avg(duration), 0.0)")
-            .and_where("command = ?1")
+            .and_where("command_hash = ?2 and command = ?1")
             .and_where_is_null("deleted_at")
             .and_where("duration >= 0");
 
         let mut exits = SqlBuilder::select_from("history");
         exits
             .fields(&["exit", "count(1) as count"])
-            .and_where("command = ?1")
+            .and_where("command_hash = ?2 and command = ?1")
             .and_where_is_null("deleted_at")
             .group_by("exit");
 
@@ -1252,7 +1202,7 @@ impl Sqlite {
                 "strftime('%w', ROUND(timestamp / 1000000000), 'unixepoch') AS day_of_week",
                 "count(1) as count",
             ])
-            .and_where("command = ?1")
+            .and_where("command_hash = ?2 and command = ?1")
             .and_where_is_null("deleted_at")
             .group_by("day_of_week");
 
@@ -1266,7 +1216,7 @@ impl Sqlite {
                 "strftime('01-%m-%Y', ROUND(timestamp / 1000000000), 'unixepoch') AS month_year",
                 "avg(duration) as duration",
             ])
-            .and_where("command = ?1")
+            .and_where("command_hash = ?2 and command = ?1")
             .and_where_is_null("deleted_at")
             .and_where("duration >= 0")
             .group_by("month_year")
@@ -1288,16 +1238,25 @@ impl Sqlite {
             Vec<(String, i64)>,
             Vec<(String, f64)>,
         ) = tokio::try_join!(
-            db::query_as(sqlx::AssertSqlSafe(total)).bind(&h.command).fetch_one(self.sqlite.pool()),
+            db::query_as(sqlx::AssertSqlSafe(total))
+                .bind(&h.command)
+                .bind(hash)
+                .fetch_one(self.sqlite.pool()),
             db::query_as(sqlx::AssertSqlSafe(average))
                 .bind(&h.command)
+                .bind(hash)
                 .fetch_one(self.sqlite.pool()),
-            db::query_as(sqlx::AssertSqlSafe(exits)).bind(&h.command).fetch_all(self.sqlite.pool()),
+            db::query_as(sqlx::AssertSqlSafe(exits))
+                .bind(&h.command)
+                .bind(hash)
+                .fetch_all(self.sqlite.pool()),
             db::query_as(sqlx::AssertSqlSafe(day_of_week))
                 .bind(&h.command)
+                .bind(hash)
                 .fetch_all(self.sqlite.pool()),
             db::query_as(sqlx::AssertSqlSafe(duration_over_time))
                 .bind(&h.command)
+                .bind(hash)
                 .fetch_all(self.sqlite.pool()),
         )?;
 
@@ -1617,6 +1576,136 @@ mod test {
         assert_eq!(commands, expected);
     }
 
+    /// The statistics that SQLite's query planner has when a test explains a query.
+    #[derive(Debug, Clone, Copy)]
+    enum PlannerStatistics {
+        /// No statistics, as right after a migration adds an index.
+        Missing,
+        /// The statistics that `pragma optimize` gathers when a connection closes.
+        Optimized,
+        /// The statistics of a full `analyze`.
+        Analyzed,
+    }
+
+    impl PlannerStatistics {
+        /// Gathers the statistics in the database of `conn`.
+        async fn gather(self, conn: &mut sqlx::SqliteConnection) {
+            let statement = match self {
+                Self::Missing => return,
+                Self::Optimized => "pragma optimize",
+                Self::Analyzed => "analyze",
+            };
+            db::query(statement).execute(conn).await.unwrap();
+        }
+    }
+
+    /// A database with live history in two folders, in two sessions and from two hosts, and with
+    /// a deleted entry.
+    #[fixture]
+    async fn varied_db(#[future] empty_db: Sqlite) -> Sqlite {
+        let db = empty_db.await;
+        let context = new_context();
+        let other_origin = CmdOrigin::try_from("other:host").unwrap();
+        for n in 0..20_u64 {
+            let in_context = n % 2 == 1;
+            let cwd = if in_context {
+                context.cwd.as_str()
+            } else {
+                "/tmp"
+            };
+            let origin = if in_context {
+                &context.cmd_origin
+            } else {
+                &other_origin
+            };
+            let session = if n % 3 == 0 {
+                "other"
+            } else {
+                context.session.as_str()
+            };
+            let mut entry: History = History::import()
+                .timestamp(Timestamp::UNIX_EPOCH + Duration::from_secs(n))
+                .command(format!("command {}", n % 7))
+                .cwd(cwd)
+                .session(session)
+                .cmd_origin(origin.clone())
+                .build()
+                .into();
+            if n == 4 {
+                entry.deleted_at = Some(entry.timestamp);
+            }
+            db.save(&entry).await.unwrap();
+        }
+        db
+    }
+
+    /// The SQL of [`Sqlite::search`] with `filter`, without its deduplication.
+    ///
+    /// `search` builds its SQL as it runs, so this function builds the same `where` clause. The
+    /// rows come in the order of the results of `search`, because that order steers SQLite's
+    /// choice of index.
+    fn filtered_search_sql(filter: FilterMode) -> String {
+        let context = new_context();
+        let mut sql = SqlBuilder::select_from("history");
+        sql.field(HISTORY_COLUMNS).order_desc("timestamp");
+        match filter {
+            FilterMode::Directory => sql.and_where_eq("cwd", quote(&context.cwd)),
+            FilterMode::Session => sql.and_where_eq("session", quote(&context.session)),
+            FilterMode::Host => sql.and_where(origin_sql_filter(&context.cmd_origin)),
+            other => unreachable!("{other:?} doesn't have a plan test"),
+        };
+        sql.and_where_is_null("deleted_at");
+        sql.sql().unwrap()
+    }
+
+    /// Each read of the history that isn't deleted uses the active index of its filter, regardless
+    /// of the planner's statistics.
+    #[rstest]
+    #[case::count(UNDELETED_HISTORY_COUNT_SQL.to_owned(), "idx_history_active_timestamp")]
+    #[case::directory(
+        filtered_search_sql(FilterMode::Directory),
+        "idx_history_active_cwd_timestamp"
+    )]
+    #[case::session(
+        filtered_search_sql(FilterMode::Session),
+        "idx_history_active_session_timestamp"
+    )]
+    // The host filter matches a range of `hostname` values, so the hostname index can't return
+    // the entries in timestamp order. SQLite reads the entries in that order from the timestamp
+    // index and tests the host of each entry.
+    #[case::host(filtered_search_sql(FilterMode::Host), "idx_history_active_timestamp")]
+    #[tokio::test]
+    async fn undeleted_history_reads_use_active_indexes(
+        #[case] sql: String,
+        #[case] index: &str,
+        #[values(
+            PlannerStatistics::Missing,
+            PlannerStatistics::Optimized,
+            PlannerStatistics::Analyzed
+        )]
+        statistics: PlannerStatistics,
+        #[future(awt)] varied_db: Sqlite,
+    ) {
+        #[derive(sqlx::FromRow)]
+        struct PlanRow {
+            detail: String,
+        }
+
+        let mut conn = varied_db.sqlite.pool().acquire().await.unwrap();
+        statistics.gather(&mut conn).await;
+        let plan: Vec<PlanRow> =
+            db::query_as(sqlx::AssertSqlSafe(format!("explain query plan {sql}")))
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+        let plan: Vec<&str> = plan.iter().map(|row| row.detail.as_str()).collect();
+
+        assert!(
+            !plan.is_empty() && plan.iter().all(|detail| detail.contains(index)),
+            "expected each step of the plan to read {index}: {plan:?}"
+        );
+    }
+
     #[rstest]
     #[tokio::test]
     async fn inspector_history_preserves_occurrences_and_scope(#[future] empty_db: Sqlite) {
@@ -1894,27 +1983,28 @@ mod test {
         ]);
     }
 
-    /// `delete_rows` removes both live rows and tombstones from older versions. It reports only the
-    /// live rows that it removed, and their commands. It ignores ids that have no row.
+    /// `delete_rows` takes both undeleted entries and the tombstones of older versions out of live
+    /// history.
+    ///
+    /// `delete_rows` reports only the undeleted entries, and ignores ids without a live entry.
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
-    async fn delete_rows_counts_only_live_rows(
+    async fn delete_rows_reports_only_undeleted_entries(
         #[future(awt)]
         #[from(empty_db)]
         db: Sqlite,
     ) {
-        let live = save_history_item(&db, "echo live").await;
+        let undeleted = save_history_item(&db, "echo undeleted").await;
         let mut tombstone = save_history_item(&db, "echo tombstone").await;
         tombstone.deleted_at = Some(Timestamp::now());
         db.update(&tombstone).await.unwrap();
         let missing = HistoryId::new("018f011c-9a0a-7000-8000-0000000000ff".parse().unwrap());
 
         assert!(db.delete_rows([tombstone.id, missing]).await.unwrap().is_empty());
-        let deleted = db.delete_rows([live.id, missing]).await.unwrap();
-        assert_eq!(deleted.len(), 1);
-        assert_eq!(deleted.commands(), &HashSet::from(["echo live".to_owned()]));
+        let deleted = db.delete_rows([undeleted.id, missing]).await.unwrap();
+        assert_eq!(deleted, HashSet::from([undeleted.id]));
         assert!(db.all_paged(10, true).next().await.unwrap().is_none());
-        assert!(db.delete_rows([live.id]).await.unwrap().is_empty(), "already deleted");
+        assert!(db.delete_rows([undeleted.id]).await.unwrap().is_empty(), "already deleted");
     }
 
     // Inserts oldest-first with well-separated timestamps, so recency order is the reverse of the
@@ -2071,7 +2161,7 @@ mod test {
             }
             for entry in results {
                 deleted.push(entry.exit);
-                exit_db.delete(entry).await.unwrap();
+                let _ = exit_db.delete_rows([entry.id]).await.unwrap();
             }
         }
         deleted.sort_unstable();
@@ -2469,6 +2559,43 @@ mod test {
         assert_eq!(runs.len(), 2);
     }
 
+    /// Two commands whose hashes are equal stay apart in every lookup of a command.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn commands_with_equal_hashes_stay_apart(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        for cmd in ["ls", "pwd", "ls", "pwd"] {
+            new_history_item(&db, cmd).await.unwrap();
+        }
+        db::query("update history_entries set command_hash = ?1 where command = 'pwd'")
+            .bind(CommandHash::of("ls"))
+            .execute(db.sqlite.pool())
+            .await
+            .unwrap();
+
+        let runs: Vec<History> = db.history_of_command("ls").try_collect().await.unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|h| h.command == "ls"));
+
+        assert_eq!(db.stats(&runs[0]).await.unwrap().total, 2);
+
+        let around = db.inspector_runs(&runs[0]).await.unwrap();
+        assert_eq!(around.iter().map(|h| h.command.as_str()).collect::<Vec<_>>(), ["ls", "ls"]);
+
+        let mut unique: Vec<String> =
+            assert_search_eq(&db, DbSearchMode::FullText, FilterMode::Global, "", 2)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|h| h.command)
+                .collect();
+        unique.sort_unstable();
+        assert_eq!(unique, ["ls", "pwd"]);
+    }
+
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_paged_include_deleted(
@@ -2501,8 +2628,8 @@ mod test {
             .await
             .unwrap();
 
-        let to_delete = all.iter().find(|h| h.command == "delete_me").unwrap().clone();
-        db.delete(to_delete).await.unwrap();
+        let to_delete = all.iter().find(|h| h.command == "delete_me").unwrap();
+        let _ = db.delete_rows([to_delete.id]).await.unwrap();
 
         // Deletes remove the row outright, so both views should get 2
         let mut paged = db.all_paged(10, false);
@@ -2811,7 +2938,7 @@ mod test {
         // A kind from the future: one past the largest value any AuthorKind variant maps to, so
         // it stays unknown even if more variants are added.
         let unknown = AuthorKind::VARIANTS.iter().map(|kind| kind.as_u8()).max().unwrap() + 1;
-        db::query("update history set author_kind = ?1")
+        db::query("update history_entries set author_kind = ?1 where live = 1")
             .bind(i64::from(unknown))
             .execute(db.sqlite.pool())
             .await
@@ -2857,7 +2984,10 @@ mod test {
         db.save(&history).await.unwrap();
         // `CmdOrigin` cannot represent a colonless hostname (parse_lenient rewrites it), so plant
         // the legacy shape directly.
-        db::query("update history set hostname = 'pi'").execute(db.sqlite.pool()).await.unwrap();
+        db::query("update history_entries set hostname = 'pi' where live = 1")
+            .execute(db.sqlite.pool())
+            .await
+            .unwrap();
 
         let loaded = db.load(history.id).await.unwrap().unwrap();
         assert!(!loaded.is_agent());
@@ -3090,6 +3220,97 @@ mod test {
         let err = new_history_item(&db, "pwd").await.expect_err("read-only history took a write");
         let code = err.as_database_error().and_then(|e| e.code()).expect("a database error");
         assert_eq!(code.parse::<u32>().unwrap() & 0xff, SQLITE_READONLY, "{err}");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn from_store_shares_store_db_and_supports_regexp() {
+        let store = crate::record::sqlite_store::SqliteStore::in_memory(test_local_timeout())
+            .await
+            .unwrap();
+        let db = Sqlite::from_store(&store);
+
+        let matching = save_history_item(&db, "cargo test --workspace").await;
+        let _other = save_history_item(&db, "git status").await;
+
+        let results = db
+            .search(
+                DbSearchMode::FullText,
+                FilterMode::Global,
+                &new_context(),
+                "r/^cargo (test|clippy)/",
+                OptFilters::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, matching.id);
+
+        let row_count: i64 = db::query_scalar("select count(*) from history")
+            .fetch_one(store.sqlite().pool())
+            .await
+            .unwrap();
+        assert_eq!(row_count, 2);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn update_updates_shell_column(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        let mut entry: History = History::capture()
+            .timestamp(Timestamp::now())
+            .command("echo hello")
+            .cwd("/tmp")
+            .build()
+            .into();
+        assert_eq!(entry.shell, None);
+        db.save(&entry).await.unwrap();
+
+        entry.shell = Some("zsh".to_owned());
+        db.update(&entry).await.unwrap();
+
+        let loaded = db.load(entry.id).await.unwrap().expect("saved history exists");
+        assert_eq!(loaded.shell.as_deref(), Some("zsh"));
+
+        entry.shell = None;
+        db.update(&entry).await.unwrap();
+
+        let cleared = db.load(entry.id).await.unwrap().expect("updated history exists");
+        assert_eq!(cleared.shell, None);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn new_maps_missing_migration_to_incompatible_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+
+        {
+            let db = Sqlite::new(&path, test_local_timeout()).await.unwrap();
+            db::query(
+                "insert into _sqlx_migrations (version, description, installed_on, success, \
+                 checksum, execution_time) values (20990101000000, 'future', CURRENT_TIMESTAMP, \
+                 1, X'00', 1)",
+            )
+            .execute(db.sqlite.pool())
+            .await
+            .unwrap();
+            db.close().await;
+        }
+
+        let err = Sqlite::new(&path, test_local_timeout())
+            .await
+            .expect_err("future migration version must fail to open");
+        assert!(
+            matches!(
+                err.downcast_ref::<DbSetupError>(),
+                Some(DbSetupError::IncompatibleVersion { .. })
+            ),
+            "expected DbSetupError::IncompatibleVersion, got: {err:?}"
+        );
     }
 
     /// The start of the range in [`rows_without_import_defaults_count_in_the_range`], which ends

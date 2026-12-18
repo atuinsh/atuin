@@ -193,6 +193,21 @@ impl Info {
     }
 }
 
+/// Returns whether SQLite opened the `main` database on `pool` in read-only mode.
+pub(super) async fn is_main_read_only(pool: &SqlitePool) -> Result<bool, sqlx::Error> {
+    let mut conn = super::retry_when_locked(LOCK_RETRY_TIMEOUT, || pool.acquire()).await?;
+    let mut handle = conn.lock_handle().await?;
+
+    // SAFETY: `handle` is a valid, locked sqlite3 connection and `c"main"` is a NUL-terminated
+    // static string; `sqlite3_db_readonly` reads pager flags without retaining any pointer.
+    #[allow(unsafe_code, reason = "FFI call to check whether SQLite opened main read-only")]
+    let readonly = unsafe {
+        libsqlite3_sys::sqlite3_db_readonly(handle.as_raw_handle().as_ptr(), c"main".as_ptr())
+    };
+
+    Ok(readonly == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::{fixture, rstest};

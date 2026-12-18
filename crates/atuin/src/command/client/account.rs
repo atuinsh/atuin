@@ -3,7 +3,6 @@ use std::io::Read;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::Settings;
 use atuin_common::env::var_nonempty;
 use clap::{Args, Subcommand};
@@ -123,10 +122,10 @@ pub enum Commands {
 
 impl Cmd {
     #[instrument(level = "trace", skip_all, err(level = "debug"))]
-    pub async fn run(self, settings: &Arc<Settings>, store: SqliteStore) -> Result<()> {
+    pub async fn run(self, settings: &Arc<Settings>) -> Result<()> {
         match self.command {
-            Commands::Login(l) => l.run(settings, &store).await,
-            Commands::Register(r) => r.run(settings, &store).await,
+            Commands::Login(l) => l.run(settings).await,
+            Commands::Register(r) => r.run(settings).await,
             Commands::Logout => logout::run(settings).await,
             Commands::Delete(d) => d.run(settings).await,
             Commands::ChangePassword(c) => c.run(settings).await,

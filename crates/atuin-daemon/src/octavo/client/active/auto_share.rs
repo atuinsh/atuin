@@ -57,12 +57,12 @@ impl AutoSharer {
         &self,
         user: UserId,
         session: HarnessSession,
-        sidecar: &AiSessionDatabase,
+        threads: &AiSessionDatabase,
     ) {
         let thread = LiveThread {
             user,
             session,
-            sidecar: sidecar.clone(),
+            threads: threads.clone(),
         };
         if self.threads.try_send(thread).is_err() {
             tracing::debug!("too many threads waiting to be considered for sharing; dropping one");
@@ -147,18 +147,18 @@ struct LiveThread {
     /// Who the thread's messages go up as, read as they were captured.
     user: UserId,
     session: HarnessSession,
-    sidecar: AiSessionDatabase,
+    threads: AiSessionDatabase,
 }
 
 impl LiveThread {
     /// The thread to look up by each directory its rows name: none for a subagent, which its
     /// parent's share holds, nor for one of a harness Octavo doesn't know.
     async fn read(self) -> Result<Option<Candidate>, DbError> {
-        let row = self.sidecar.get_session(&self.session).await?;
+        let row = self.threads.get_session(&self.session).await?;
         let Some(row) = row.filter(|row| row.parent_kind != Some(ParentKind::Subagent)) else {
             return Ok(None);
         };
-        let mut dirs = self.sidecar.directories(&self.session).await?;
+        let mut dirs = self.threads.directories(&self.session).await?;
         if dirs.is_empty() {
             dirs.extend(row.cwd);
         }
@@ -338,11 +338,11 @@ atuin.config = { org = "acme" }"#;
             .build()
     }
 
-    /// The org of a thread of `rows` in a new sidecar, for a user sharing with `user-org`.
+    /// The org of a thread of `rows` in new thread tables, for a user sharing with `user-org`.
     async fn org_of(rows: &[Message]) -> Option<String> {
-        let sidecar = AiSessionDatabase::in_memory().await.expect("a sidecar");
+        let threads = AiSessionDatabase::in_memory().await.expect("thread tables");
         for row in rows {
-            sidecar.append(row).await.expect("an append");
+            threads.append(row).await.expect("an append");
         }
 
         let home = tempfile::tempdir().expect("a temp dir");
@@ -354,7 +354,7 @@ atuin.config = { org = "acme" }"#;
         let thread = LiveThread {
             user: UserId::new("alice"),
             session: handle(),
-            sidecar,
+            threads,
         };
         let candidate = thread.read().await.expect("a read")?;
         let configs = Configs::new(Some(home.path().to_path_buf()));

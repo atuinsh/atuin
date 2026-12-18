@@ -1,4 +1,3 @@
-scripts-records-skipped = skipped { $skipped } script records that could not be decrypted or decoded
 scripts-stdin-write-failed = failed to write to stdin: { $error }
 scripts-stdin-flush-failed = failed to flush stdin: { $error }
 scripts-stdout-write-failed = failed to write to stdout: { $error }

@@ -1,5 +1,5 @@
 //! A small query builder over a synchronous rusqlite connection, in the shape of the sqlx calls
-//! the rest of the sidecar makes (`query(..).bind(..).execute(..)`, `fetch_one`,
+//! the rest of the threads database code makes (`query(..).bind(..).execute(..)`, `fetch_one`,
 //! `fetch_optional`, `fetch_all`), so the write path reads like the reads around it. Statements
 //! go through the connection's prepared statement cache.
 

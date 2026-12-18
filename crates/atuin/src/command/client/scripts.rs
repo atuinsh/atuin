@@ -3,15 +3,13 @@ use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 
 use atuin_client::database::Sqlite;
-use atuin_client::record::sqlite_store::SqliteStore;
+use atuin_client::scripts::{Script, ScriptStore};
 use atuin_client::settings::Settings;
-use atuin_common::encryption::paseto_v4;
+use atuin_client::stores::Stores;
 use atuin_common::userio;
 use atuin_scripts::execution::{
     build_executable_script, execute_script_interactive, template_script, template_variables,
 };
-use atuin_scripts::store::ScriptStore;
-use atuin_scripts::store::script::Script;
 use clap::{Parser, Subcommand};
 use eyre::{Context as _, OptionExt, Result, bail};
 use tempfile::NamedTempFile;
@@ -226,8 +224,7 @@ impl Cmd {
     async fn handle_new_script(
         settings: &Settings,
         new_script: NewScript,
-        script_store: ScriptStore,
-        script_db: atuin_scripts::database::Database,
+        script_store: &ScriptStore,
         history_db: &Sqlite,
     ) -> Result<()> {
         let mut stdin = std::io::stdin();
@@ -288,17 +285,11 @@ impl Cmd {
 
         script_store.create(script).await?;
 
-        script_store.build(&script_db).await?;
-
         Ok(())
     }
 
-    async fn handle_run(
-        _settings: &Settings,
-        run: Run,
-        script_db: atuin_scripts::database::Database,
-    ) -> Result<()> {
-        let script = script_db.get_by_name(&run.name).await?;
+    async fn handle_run(run: Run, script_store: &ScriptStore) -> Result<()> {
+        let script = script_store.get_by_name(&run.name).await?;
 
         if let Some(script) = script {
             // Get variables used in the template
@@ -365,12 +356,8 @@ impl Cmd {
         Ok(())
     }
 
-    async fn handle_list(
-        _settings: &Settings,
-        _list: List,
-        script_db: atuin_scripts::database::Database,
-    ) -> Result<()> {
-        let scripts = script_db.list().await?;
+    async fn handle_list(script_store: &ScriptStore) -> Result<()> {
+        let scripts = script_store.list().await?;
 
         if scripts.is_empty() {
             userio::log::info!("scripts-none-found");
@@ -393,12 +380,8 @@ impl Cmd {
         Ok(())
     }
 
-    async fn handle_get(
-        _settings: &Settings,
-        get: Get,
-        script_db: atuin_scripts::database::Database,
-    ) -> Result<()> {
-        let script = script_db.get_by_name(&get.name).await?;
+    async fn handle_get(get: Get, script_store: &ScriptStore) -> Result<()> {
+        let script = script_store.get_by_name(&get.name).await?;
 
         if let Some(script) = script {
             if get.script {
@@ -446,15 +429,10 @@ impl Cmd {
     }
 
     #[allow(clippy::cognitive_complexity)]
-    async fn handle_edit(
-        _settings: &Settings,
-        edit: Edit,
-        script_store: ScriptStore,
-        script_db: atuin_scripts::database::Database,
-    ) -> Result<()> {
+    async fn handle_edit(edit: Edit, script_store: &ScriptStore) -> Result<()> {
         debug!("editing script {:?}", edit);
         // Find the existing script
-        let existing_script = script_db.get_by_name(&edit.name).await?;
+        let existing_script = script_store.get_by_name(&edit.name).await?;
         debug!("existing script {:?}", existing_script);
 
         if let Some(mut script) = existing_script {
@@ -466,7 +444,7 @@ impl Cmd {
             // Handle renaming if requested
             if let Some(new_name) = edit.rename {
                 // Check if a script with the new name already exists
-                if (script_db.get_by_name(&new_name).await?).is_some() {
+                if (script_store.get_by_name(&new_name).await?).is_some() {
                     bail!("A script named '{}' already exists", new_name);
                 }
 
@@ -491,26 +469,13 @@ impl Cmd {
                 script.shebang = shebang;
             }
 
-            // Handle script content update
-            let script_content = if let Some(script_path) = edit.script {
-                // Load script from provided file
-                std::fs::read_to_string(script_path)?
+            if let Some(script_path) = edit.script {
+                script.script = std::fs::read_to_string(script_path)?;
             } else if !edit.no_edit {
-                // Open the script in editor for interactive editing if --no-edit is not specified
-                Self::open_editor(Some(&script.script))?
-            } else {
-                // If --no-edit is specified, keep the existing script content
-                script.script.clone()
-            };
+                script.script = Self::open_editor(Some(&script.script))?;
+            }
 
-            // Update the script content
-            script.script = script_content;
-
-            // Update the script in the store
             script_store.update(script).await?;
-
-            // Rebuild the database to apply changes
-            script_store.build(&script_db).await?;
 
             userio::log::info!("scripts-updated", name = &edit.name);
 
@@ -520,14 +485,9 @@ impl Cmd {
         }
     }
 
-    async fn handle_delete(
-        _settings: &Settings,
-        delete: Delete,
-        script_store: ScriptStore,
-        script_db: atuin_scripts::database::Database,
-    ) -> Result<()> {
+    async fn handle_delete(delete: Delete, script_store: &ScriptStore) -> Result<()> {
         // Find the script by name
-        let script = script_db.get_by_name(&delete.name).await?;
+        let script = script_store.get_by_name(&delete.name).await?;
 
         if let Some(script) = script {
             // If not force, confirm deletion
@@ -543,11 +503,7 @@ impl Cmd {
                 }
             }
 
-            // Delete the script
             script_store.delete(script.id).await?;
-
-            // Rebuild the database to apply changes
-            script_store.build(&script_db).await?;
 
             userio::log::info!("scripts-deleted", name = &delete.name);
             Ok(())
@@ -557,35 +513,19 @@ impl Cmd {
     }
 
     #[instrument(level = "trace", skip_all, err(level = "debug"))]
-    pub async fn run(
-        self,
-        settings: &Settings,
-        store: SqliteStore,
-        history_db: &Sqlite,
-    ) -> Result<()> {
-        let host_id = settings.host_id().await?;
-        let encryption_key = paseto_v4::Key::try_load_or_generate(&settings.key_path)
-            .context("could not load or generate encryption key")?;
-
-        let script_store = ScriptStore::new(store, host_id, encryption_key);
-        let script_db = atuin_scripts::database::Database::new(
-            settings.scripts.db_path.clone(),
-            std::time::Duration::from_secs(1),
-        )
-        .await?;
+    pub async fn run(self, settings: &Settings, stores: &Stores) -> Result<()> {
+        let script_store = stores.scripts().await?;
 
         match self {
             Self::New(new_script) => {
-                Self::handle_new_script(settings, new_script, script_store, script_db, history_db)
+                Self::handle_new_script(settings, new_script, &script_store, &stores.history_db())
                     .await
             }
-            Self::Run(run) => Self::handle_run(settings, run, script_db).await,
-            Self::List(list) => Self::handle_list(settings, list, script_db).await,
-            Self::Get(get) => Self::handle_get(settings, get, script_db).await,
-            Self::Edit(edit) => Self::handle_edit(settings, edit, script_store, script_db).await,
-            Self::Delete(delete) => {
-                Self::handle_delete(settings, delete, script_store, script_db).await
-            }
+            Self::Run(run) => Self::handle_run(run, &script_store).await,
+            Self::List(_) => Self::handle_list(&script_store).await,
+            Self::Get(get) => Self::handle_get(get, &script_store).await,
+            Self::Edit(edit) => Self::handle_edit(edit, &script_store).await,
+            Self::Delete(delete) => Self::handle_delete(delete, &script_store).await,
         }
     }
 }

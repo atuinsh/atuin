@@ -16,7 +16,7 @@ use atuin_common::string::EscapeNonPrintablePosixExt as _;
 use atuin_common::userio::log::{Held, Message, Severity};
 use easy_cast::Conv;
 use eyre::Result;
-use futures_util::FutureExt;
+use futures_util::{FutureExt, TryStreamExt as _};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ratatui::backend::{CrosstermBackend, FromCrossterm};
@@ -2135,7 +2135,7 @@ pub async fn history(
                                 if let Some(id) = app.inspecting_state.current {
                                     if let Some(entry) = db.load(id).await? {
                                         crate::command::client::history::delete_history_entries(
-                                            settings, history_store, &db, [entry],
+                                            settings, history_store, &[entry],
                                         ).await?;
                                     }
                                     app.tab_index = 0;
@@ -2159,8 +2159,7 @@ pub async fn history(
                                 crate::command::client::history::delete_history_entries(
                                     settings,
                                     history_store,
-                                    &db,
-                                    [entry],
+                                    &[entry],
                                 )
                                 .await?;
 
@@ -2182,19 +2181,13 @@ pub async fn history(
                                 results.retain(|e| e.command != command);
 
                                 // Query the DB for ALL entries with this command and delete them
-                                let all_matching = db.query_history(
-                                    &format!(
-                                        "select {} from history where command = '{}' and deleted_at is null",
-                                        atuin_client::database::HISTORY_COLUMNS,
-                                        command.replace('\'', "''")
-                                    )
-                                ).await?;
+                                let all_matching: Vec<_> =
+                                    db.history_of_command(&command).try_collect().await?;
 
                                 crate::command::client::history::delete_history_entries(
                                     settings,
                                     history_store,
-                                    &db,
-                                    all_matching,
+                                    &all_matching,
                                 )
                                 .await?;
 

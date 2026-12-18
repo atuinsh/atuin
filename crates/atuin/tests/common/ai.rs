@@ -191,6 +191,21 @@ impl Machine {
         (one, two)
     }
 
+    /// A machine registered on `server` with threads capture enabled, before its daemon starts.
+    pub fn registered_without_daemon(server: &SyncServer) -> Self {
+        let machine = Self::configured(Some((&server.address, 1)), "", "enabled = true\n");
+        let user = machine.user();
+        machine.run(&["register", "-u", &user, "-e", &format!("{user}@example.com"), "-p", &user]);
+        machine
+    }
+
+    /// A second machine logged into `other`'s account on `server`, with its daemon running and
+    /// syncing as often as it can.
+    pub fn logged_in_as(server: &SyncServer, other: &Self) -> Self {
+        let key = other.run(&["key", "--base64"]).trim().to_owned();
+        Self::syncing(server, Some((other, &key)), 1, "enabled = true\n")
+    }
+
     /// A machine that registers a new account on `server`, its daemon never syncing.
     pub fn registered(server: &SyncServer) -> Self {
         Self::syncing(server, None, 0, "enabled = true\n")

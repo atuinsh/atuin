@@ -6,15 +6,12 @@ use sqlx::sqlite::{SqliteArgumentsBuffer, SqliteTypeInfo};
 use sqlx::{Encode, Sqlite, Type};
 use uuid::Uuid;
 
-use crate::ai_session::{NativeSessionId, SourceId};
+use crate::ai_session::SourceId;
 
-/// Represents a key we use for the `source_key`, `parent_source_key` and `parent_session_key`.
+/// A message id as the `source_key` and `parent_source_key` columns of `thread_messages` store it.
 ///
-/// Note that internally the data representation is super janky. We encode UUIDs as plain bytes, but
-/// then there's other types of IDs, such as our internal synthetic ones `syn-<id...>`, which we
-/// encode as strings.
-///
-/// This type is supposed to present you with a more-or-less stable opaque type into that.
+/// An id that is a UUID in its canonical text form is stored as its 16 bytes. Any other id, such as
+/// Atuin's synthetic `syn-<hash>` ids, is stored as text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum IdKey<'a> {
@@ -34,12 +31,6 @@ impl<'a> IdKey<'a> {
 
 impl<'a> From<&'a SourceId> for IdKey<'a> {
     fn from(id: &'a SourceId) -> Self {
-        Self::new(id.as_ref())
-    }
-}
-
-impl<'a> From<&'a NativeSessionId> for IdKey<'a> {
-    fn from(id: &'a NativeSessionId) -> Self {
         Self::new(id.as_ref())
     }
 }

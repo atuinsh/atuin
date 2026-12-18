@@ -1,10 +1,10 @@
-//! Whether the daemon is rebuilding the threads index the picker reads.
+//! Whether the daemon is still migrating the threads that the picker reads.
 //!
-//! During `atuin store rebuild ai-session` (or a purge, or right after the daemon starts) the
-//! daemon empties the sidecar and replays it from the record store in the background, so the
-//! picker's searches come back partial, or empty. The picker reads the sidecar directly and never
-//! waits for the daemon, so it only asks the daemon, now and then and briefly, whether it is
-//! rebuilding, and says so beside the results. An unreachable daemon (not running, or not
+//! On its first start after an upgrade, the daemon moves threads from the old encrypted store into
+//! the threads tables in the background, so the picker's searches can come back partial, or empty.
+//! The picker reads the threads tables directly and never waits for the daemon. It only asks the
+//! daemon, now and then and briefly, whether the migration is running, and says so beside the
+//! results. An unreachable daemon (not running, or not
 //! answering in time) is never started, and says nothing.
 
 use std::borrow::Borrow;
@@ -22,7 +22,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 /// The daemon is rebuilding the threads index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rebuilding {
-    /// Records replayed, and roughly how many there are to replay.
+    /// Records migrated from an earlier version, and roughly how many there are to migrate. A
+    /// rebuild that isn't a migration reports `(0, 0)`.
     pub progress: (u64, u64),
 }
 
@@ -30,11 +31,11 @@ impl Rebuilding {
     /// The picker's status line while it lasts.
     #[must_use]
     pub fn status(&self) -> String {
-        let (replayed, pending) = self.progress;
+        let (migrated, pending) = self.progress;
         if pending > 0 {
             format!(
-                "rebuilding the threads index: {replayed} of {pending} records; results may be \
-                 incomplete"
+                "migrating data from an earlier version: {migrated} of {pending} records; results \
+                 may be incomplete"
             )
         } else {
             "rebuilding the threads index; results may be incomplete".to_owned()
@@ -143,7 +144,7 @@ mod tests {
     #[rstest]
     #[case::progress(
         at(1200, 5000),
-        "rebuilding the threads index: 1200 of 5000 records; results may be incomplete"
+        "migrating data from an earlier version: 1200 of 5000 records; results may be incomplete"
     )]
     #[case::nothing_to_replay(at(0, 0), "rebuilding the threads index; results may be incomplete")]
     fn the_status_says_how_far_it_has_got(#[case] rebuilding: Rebuilding, #[case] want: &str) {

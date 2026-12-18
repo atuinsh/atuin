@@ -1,233 +1,202 @@
+//! Upkeep of stored message content: moving the zstd content of earlier builds to smolqlite, and
+//! packing idle sessions.
+
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::{Duration, Instant};
 
-use bytesize::ByteSize;
-use futures::future::join_all;
-use rusqlite::{Connection, ffi};
-use strum::IntoEnumIterator as _;
-use strum_macros::EnumIter;
-use tokio::task::JoinSet;
-use tokio::time::MissedTickBehavior;
-use tokio_util::sync::CancellationToken;
+use rusqlite::{Connection, TransactionBehavior, params};
 use tracing::{info, warn};
 
-use super::DbError;
 use super::query::query_scalar;
-use super::search::Reader;
 use super::write::Writer;
+use super::{DbError, Inflater};
 
-/// Packs the sidecar of [`ContentFormat::Smolqlite`] as it grows, and looks for damage to it.
+/// How long maintenance pauses after each step.
 ///
-/// [`ContentFormat::Smolqlite`]: super::ContentFormat::Smolqlite
-#[derive(Debug)]
-pub(super) struct Maintainer {
-    stop: CancellationToken,
-    task: JoinSet<()>,
+/// A writer that is waiting for the write lock of `store.db` tries again during the pause, because
+/// SQLite's busy handler waits at most 100 ms between two tries.
+const STEP_PAUSE: Duration = Duration::from_millis(150);
+
+/// About how long one step of packing holds the write lock, in milliseconds.
+///
+/// smolqlite checks the budget after each chunk that it writes, so a step can run one chunk over.
+const PACK_BUDGET_MS: u16 = 250;
+
+/// How far back [`pack_as_week_old`] dates its checkpoint, in milliseconds.
+///
+/// It equals the idle time of the week-long tier in the smolqlite migration of `thread_messages`,
+/// so that the checkpoint counts for both tiers.
+const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+const ZSTD_BELOW_SQL: &str = "SELECT threads_content_z_below FROM store_meta WHERE id = 0";
+
+/// Moves the zstd content of earlier builds to smolqlite, then packs the sessions that went idle.
+pub(super) async fn move_and_pack(writer: &Writer) -> Result<(), DbError> {
+    move_zstd_content(writer).await?;
+    run_steps(writer, pack_step).await
 }
 
-impl Maintainer {
-    pub(super) fn spawn(writer: Writer, reader: Reader) -> Self {
-        let stop = CancellationToken::new();
-        Self {
-            task: JoinSet::from_iter([Self::maintain(writer, reader, stop.clone())]),
-            stop,
-        }
-    }
-
-    /// Stop once the job that is running has finished, and let go of the database.
-    pub(super) async fn stop(mut self) {
-        self.stop.cancel();
-        while self.task.join_next().await.is_some() {}
-    }
-
-    async fn maintain(writer: Writer, reader: Reader, stop: CancellationToken) {
-        // In order, so that a sidecar that has much to pack shrinks now: the vacuum reclaims the
-        // space that packing frees.
-        for job in Job::iter() {
-            if stop.is_cancelled() {
-                return;
-            }
-            job.attempt(&writer, &reader, &stop).await;
-        }
-        join_all(Job::iter().map(|job| job.repeat(&writer, &reader, &stop))).await;
-    }
+/// Moves the zstd content of earlier builds to smolqlite, then packs every stored message as if
+/// each session had gone idle a week ago.
+pub(super) async fn pack_as_week_old(writer: &Writer) -> Result<(), DbError> {
+    move_zstd_content(writer).await?;
+    let week_ago_ms = jiff::Timestamp::now().as_millisecond() - WEEK_MS;
+    writer
+        .run(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // smolqlite names the tables of the first column that it manages `_smolqlite_1_*`,
+            // and `content` is that column. smolqlite takes the newest checkpoint that is old
+            // enough for a tier, so a newer checkpoint would outweigh the checkpoint that this
+            // function records.
+            tx.execute("DELETE FROM _smolqlite_1_checkpoints WHERE time_ms >= ?1", [week_ago_ms])?;
+            tx.execute(
+                "INSERT INTO _smolqlite_1_checkpoints (time_ms, counter) SELECT ?1, max(seq) FROM \
+                 thread_messages HAVING max(seq) IS NOT NULL",
+                [week_ago_ms],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+    tokio::time::sleep(STEP_PAUSE).await;
+    run_steps(writer, pack_step).await
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter)]
-pub(super) enum Job {
-    Pack,
-    Vacuum,
-    /// Read the whole file for damage, so that the next daemon that starts replaces a damaged
-    /// sidecar.
-    Check,
+/// Moves the zstd content of earlier builds into `content_inline`, in steps.
+///
+/// Packing must wait until the move ends. smolqlite never packs a row whose `seq` lies inside the
+/// range of a packed chunk, so a row that the move writes after its session was packed would stay
+/// unpacked for good.
+async fn move_zstd_content(writer: &Writer) -> Result<(), DbError> {
+    run_steps(writer, |conn| InflateBatch::DEFAULT.step(conn)).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Progress {
+enum Progress {
     Done,
     MoreToDo,
 }
 
-impl Job {
-    const PACK_BUDGET_MS: u16 = 250;
-
-    const fn period(self) -> Duration {
-        match self {
-            Self::Pack => Duration::from_mins(1),
-            Self::Vacuum => Duration::from_hours(1),
-            Self::Check => Duration::from_hours(24),
-        }
-    }
-
-    async fn repeat(self, writer: &Writer, reader: &Reader, stop: &CancellationToken) {
-        let period = self.period();
-        let mut due = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        due.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                _ = due.tick() => {}
-                () = stop.cancelled() => return,
-            }
-            self.attempt(writer, reader, stop).await;
-        }
-    }
-
-    async fn attempt(self, writer: &Writer, reader: &Reader, stop: &CancellationToken) {
-        if let Err(err) = self.run(writer, reader, stop).await {
-            warn!(?err, job = ?self, retry_in = ?self.period(), "threads database maintenance failed");
-        }
-    }
-
-    async fn run(
-        self,
-        writer: &Writer,
-        reader: &Reader,
-        stop: &CancellationToken,
-    ) -> Result<(), DbError> {
-        match self {
-            Self::Pack => Self::pack_all(writer, stop).await,
-            Self::Vacuum => writer.run(|conn| Self::vacuum(conn)).await,
-            Self::Check => reader.run(Self::check).await,
-        }
-    }
-
-    /// Pack everything, or until `stop` is cancelled.
-    pub(super) async fn pack_all(writer: &Writer, stop: &CancellationToken) -> Result<(), DbError> {
-        while !stop.is_cancelled()
-            && writer.run(|conn| Self::pack(conn)).await? == Progress::MoreToDo
-        {}
-        Ok(())
-    }
-
-    pub(super) fn pack(conn: &Connection) -> Result<Progress, DbError> {
-        Self::pack_within(conn, Self::PACK_BUDGET_MS)
-    }
-
-    /// Pack for about `budget_ms`.
-    pub(super) fn pack_within(conn: &Connection, budget_ms: u16) -> Result<Progress, DbError> {
-        let started = Instant::now();
-        conn.query_row("SELECT smolqlite_service(?)", [budget_ms], |_| Ok(()))?;
-        // `smolqlite_service` doesn't say whether it finished, only stops once its budget is spent.
-        if started.elapsed() < Duration::from_millis(budget_ms.into()) {
-            Ok(Progress::Done)
-        } else {
-            Ok(Progress::MoreToDo)
-        }
-    }
-
-    /// Fails with an error that means damage if any of the file or of the packed content is damaged.
-    pub(super) fn check(conn: &Connection) -> Result<(), DbError> {
-        Self::check_file(conn)?;
-        // SQLite can't tell that the bytes of a chunk are wrong.
-        conn.query_row("SELECT sum(length(content)) FROM messages", [], |_| Ok(()))?;
-        Ok(())
-    }
-
-    /// Fails with an error that means damage if SQLite finds any.
-    pub(super) fn check_file(conn: &Connection) -> Result<(), DbError> {
-        let found: String = query_scalar("PRAGMA quick_check(1)").fetch_one(conn)?;
-        if found == "ok" {
+/// Runs `step` until the step reports that it's done.
+///
+/// Pauses after each step, so that the other writers of `store.db` can take the write lock between
+/// two steps and after the last one.
+async fn run_steps<S>(writer: &Writer, step: S) -> Result<(), DbError>
+where
+    S: Fn(&mut Connection) -> Result<Progress, DbError> + Copy + Send + 'static,
+{
+    loop {
+        let progress = writer.run(step).await?;
+        tokio::time::sleep(STEP_PAUSE).await;
+        if progress == Progress::Done {
             return Ok(());
         }
-        Err(DbError::Write(rusqlite::Error::SqliteFailure(
-            ffi::Error::new(ffi::SQLITE_CORRUPT),
-            Some(found),
-        )))
+    }
+}
+
+/// Returns whether rows below `store_meta.threads_content_z_below` can still hold zstd content.
+fn has_zstd_content(conn: &Connection) -> rusqlite::Result<bool> {
+    Ok(query_scalar::<i64>(ZSTD_BELOW_SQL).fetch_one(conn)? > 0)
+}
+
+/// How much zstd content one step of the move reads and writes.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct InflateBatch {
+    /// How many `seq` values below `store_meta.threads_content_z_below` the step covers.
+    pub(super) seqs: NonZeroU32,
+    /// How much content the step writes before it ends early, so that a step of large messages
+    /// also holds the write lock briefly.
+    pub(super) bytes: NonZeroUsize,
+}
+
+impl InflateBatch {
+    const DEFAULT: Self = Self {
+        seqs: NonZeroU32::new(4096).unwrap(),
+        bytes: NonZeroUsize::new(16 << 20).unwrap(),
+    };
+
+    /// Moves the zstd content of the rows just below `store_meta.threads_content_z_below` into
+    /// `content_inline`, and lowers that bound past the rows.
+    fn step(self, conn: &mut Connection) -> Result<Progress, DbError> {
+        // Most stores don't hold any zstd content, so the step reads the bound before it takes
+        // the write lock.
+        if !has_zstd_content(conn)? {
+            return Ok(Progress::Done);
+        }
+
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let below: i64 = query_scalar(ZSTD_BELOW_SQL).fetch_one(&tx)?;
+        let floor = below.saturating_sub(self.seqs.get().into()).max(0);
+        let lowered = self.inflate_rows(&tx, floor, below)?;
+        tx.execute("UPDATE store_meta SET threads_content_z_below = ?1 WHERE id = 0", [lowered])?;
+        tx.commit()?;
+
+        if lowered > 0 {
+            return Ok(Progress::MoreToDo);
+        }
+        info!("moved the zstd content of earlier builds to smolqlite");
+        Ok(Progress::Done)
     }
 
-    fn vacuum(conn: &Connection) -> Result<(), DbError> {
-        let space = Space::measure(conn)?;
-        if space.worth_vacuuming() {
-            let started = Instant::now();
-            conn.execute_batch("VACUUM")?;
-            // The `VACUUM` wrote the whole database to the WAL.
-            let busy: bool =
-                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
-            if busy {
-                // The writer's first commits after the readers finish truncate the WAL instead.
-                warn!(
-                    ?space,
-                    elapsed = ?started.elapsed(),
-                    "vacuumed the threads database, but readers kept its WAL from being truncated"
-                );
-            } else {
-                info!(?space, elapsed = ?started.elapsed(), "vacuumed the threads database");
+    /// Moves the zstd content of the rows from `seq` `below - 1` down to `floor`, and returns the
+    /// bound below which zstd content can remain.
+    fn inflate_rows(self, conn: &Connection, floor: i64, below: i64) -> Result<i64, DbError> {
+        let mut next = conn.prepare_cached(
+            "SELECT seq, content_z FROM thread_messages WHERE seq >= ?1 AND seq < ?2 AND \
+             content_z IS NOT NULL ORDER BY seq DESC LIMIT 1",
+        )?;
+        let mut update = conn.prepare_cached(
+            "UPDATE thread_messages SET content_inline = ?1, content_z = NULL WHERE seq = ?2",
+        )?;
+        let mut inflater = Inflater::new();
+        let mut cursor = below;
+        let mut written = 0;
+        loop {
+            let mut rows = next.query(params![floor, cursor])?;
+            let Some(row) = rows.next()? else {
+                return Ok(floor);
+            };
+            let seq: i64 = row.get(0)?;
+            if written >= self.bytes.get() {
+                // The next step starts at this row.
+                return Ok(seq + 1);
+            }
+            cursor = seq;
+            let inflated =
+                inflater.inflate(row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?);
+            drop(rows);
+            match inflated {
+                Ok(content) => {
+                    written += content.len();
+                    update.execute(params![content, seq])?;
+                }
+                // Readers already fail on the content of the row, so the step skips the row.
+                Err(err) => warn!(?err, seq, "skipping thread content that doesn't inflate"),
             }
         }
-        Ok(())
+    }
+
+    /// Moves zstd content in steps of this size until the move ends, and returns how many steps
+    /// the move took.
+    #[cfg(test)]
+    pub(super) fn steps_until_done(self, conn: &mut Connection) -> Result<usize, DbError> {
+        let mut steps = 1;
+        while self.step(conn)? == Progress::MoreToDo {
+            steps += 1;
+        }
+        Ok(steps)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Space {
-    pub(super) file: ByteSize,
-    pub(super) reclaimable: ByteSize,
-}
-
-impl Space {
-    const MIN_RECLAIMABLE: ByteSize = ByteSize::mib(64);
-
-    pub(super) fn measure(conn: &Connection) -> Result<Self, DbError> {
-        // SQLite caps a page at 64 KiB and a database at 4294967294 pages, so each fits a u32.
-        let page_size: u32 = query_scalar("PRAGMA page_size").fetch_one(conn)?;
-        let pages: u32 = query_scalar("PRAGMA page_count").fetch_one(conn)?;
-        let free_pages: u32 = query_scalar("PRAGMA freelist_count").fetch_one(conn)?;
-        let unused: i64 =
-            query_scalar("SELECT coalesce(sum(unused), 0) FROM dbstat WHERE name = 'messages'")
-                .fetch_one(conn)?;
-        let unused = u64::try_from(unused)
-            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, unused))?;
-        let page_size = u64::from(page_size);
-        Ok(Self {
-            file: ByteSize::b(u64::from(pages) * page_size),
-            reclaimable: ByteSize::b(u64::from(free_pages) * page_size) + unused,
-        })
-    }
-
-    fn worth_vacuuming(self) -> bool {
-        self.reclaimable >= Self::MIN_RECLAIMABLE
-            && self.reclaimable.as_u64().saturating_mul(4) >= self.file.as_u64()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use bytesize::ByteSize;
-    use rstest::rstest;
-
-    use super::Space;
-
-    #[rstest]
-    #[case::upgraded_sidecar(ByteSize::mib(2596), ByteSize::mib(1332), true)]
-    #[case::exactly_a_quarter(ByteSize::gib(1), ByteSize::mib(256), true)]
-    #[case::under_a_quarter(ByteSize::gib(1), ByteSize::mib(255), false)]
-    #[case::small_file_mostly_free(ByteSize::mib(100), ByteSize::mib(63), false)]
-    #[case::fresh_file(ByteSize::b(0), ByteSize::b(0), false)]
-    fn vacuums_when_a_quarter_and_64_mib_are_reclaimable(
-        #[case] file: ByteSize,
-        #[case] reclaimable: ByteSize,
-        #[case] expected: bool,
-    ) {
-        let space = Space { file, reclaimable };
-        assert_eq!(space.worth_vacuuming(), expected);
+/// Packs the sessions that went idle, for about [`PACK_BUDGET_MS`].
+fn pack_step(conn: &mut Connection) -> Result<Progress, DbError> {
+    let started = Instant::now();
+    conn.query_row("SELECT smolqlite_service(?)", [PACK_BUDGET_MS], |_| Ok(()))?;
+    // `smolqlite_service` returns when it has finished or when its budget runs out, so a step that
+    // used its whole budget counts as unfinished.
+    if started.elapsed() < Duration::from_millis(PACK_BUDGET_MS.into()) {
+        Ok(Progress::Done)
+    } else {
+        Ok(Progress::MoreToDo)
     }
 }

@@ -17,8 +17,11 @@ sync = ["reqwest", "dep:reqwest-middleware", "dep:http"]
 hub = ["reqwest"]
 daemon = []
 check-update = []
-ai = ["atuin-common/ai", "dep:bytesize", "dep:smolqlite", "dep:xxhash-rust"]
+ai = ["atuin-common/ai"]
 octavo = ["ai", "dep:mlua"]
+# Test helpers for other crates' tests, such as storing a thread message without a `store` log
+# row. Enable this only in `[dev-dependencies]`.
+test-support = []
 # Derive the protobuf enum traits on domain enums the daemon and atuin-octavo extern-path into
 # their codegen.
 proto = ["dep:prost"]
@@ -36,7 +39,6 @@ atuin-vt100 = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
-bytesize = { workspace = true, optional = true }
 clap = { workspace = true }
 config = { workspace = true }
 derive_more = { workspace = true }
@@ -59,6 +61,7 @@ notify = { workspace = true }
 prost = { workspace = true, optional = true }
 rand = { workspace = true }
 regex = { workspace = true }
+rmp = { workspace = true }
 rmp-serde = { workspace = true }
 rust-embed = { workspace = true }
 secrecy = { workspace = true }
@@ -69,7 +72,7 @@ serde_json = { workspace = true }
 serde_regex = { workspace = true }
 schemars = { workspace = true }
 serde_with = { workspace = true }
-smolqlite = { workspace = true, optional = true }
+smolqlite = { workspace = true }
 sql-builder = { workspace = true }
 sqlx = { workspace = true, features = ["sqlite", "regexp"] }
 rusqlite = { workspace = true }
@@ -77,13 +80,13 @@ parking_lot = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-futures = { workspace = true }
 unicode-normalization = { workspace = true }
 typed-builder = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+xxhash-rust = { workspace = true }
 
 # encryption
 rusty_paserk = { workspace = true }
@@ -104,7 +107,6 @@ strum_macros = { workspace = true }
 terminal-colorsaurus = { workspace = true }
 
 # packfiles, and ai-session record bodies
-xxhash-rust = { workspace = true, optional = true }
 zstd = { workspace = true }
 
 [dev-dependencies]

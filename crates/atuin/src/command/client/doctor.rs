@@ -295,7 +295,6 @@ impl SyncInfo {
 
 #[derive(Debug)]
 struct SettingPaths {
-    db: DbLocation,
     record_store: DbLocation,
     key: AbsPathBuf,
 }
@@ -303,7 +302,6 @@ struct SettingPaths {
 impl SettingPaths {
     pub fn new(settings: &Settings) -> Self {
         Self {
-            db: settings.db_path.clone(),
             record_store: settings.record_store_path.clone(),
             key: settings.key_path.clone(),
         }
@@ -311,7 +309,6 @@ impl SettingPaths {
 
     pub fn verify(&self) {
         let paths = [
-            ("ATUIN_DB_PATH", self.db.file()),
             ("ATUIN_RECORD_STORE", self.record_store.file()),
             ("ATUIN_KEY", Some(self.key.as_abs_path())),
         ];

@@ -5,13 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atuin_client::database::{Sqlite, current_context};
-use atuin_client::history::store::HistoryStore;
+use atuin_client::history::store::{HistoryStore, PendingCancel};
 use atuin_client::history::{AuthorKind, History, HistoryId, probe_author};
 #[cfg(feature = "sync")]
 use atuin_client::record;
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::FilterMode::{Directory, Global, Session};
 use atuin_client::settings::Settings;
+use atuin_client::stores::Stores;
+#[cfg(feature = "sync")]
 use atuin_common::encryption::paseto_v4;
 use atuin_common::json::{JsonFramer, JsonFraming};
 use atuin_common::logs::LogConfig;
@@ -166,6 +168,9 @@ pub enum Cmd {
         style: Option<JsonStyle>,
     },
 
+    // Scripts from before the record store call this command, so it stays as a hidden command
+    // that does nothing.
+    #[command(hide = true)]
     InitStore,
 
     #[command(about = fl!("cmd-history-prune"))]
@@ -457,10 +462,10 @@ fn build_starting_history(
 }
 
 #[instrument(level = "trace", skip_all)]
-async fn handle_start(db: &Sqlite, h: &History) {
+async fn handle_start(store: &SqliteStore, h: &History) {
     // Silently ignore database errors to avoid breaking the shell
     // This is important when disk is full or database is locked
-    if let Err(e) = db.save(h).await {
+    if let Err(e) = HistoryStore::start_pending(store, h).await {
         debug!("failed to save history: {e}");
     }
 }
@@ -474,15 +479,13 @@ async fn handle_daemon_start(settings: &Settings, h: History) -> Result<Option<H
 #[allow(unused_variables)]
 #[instrument(level = "trace", skip_all, fields(id = %id, exit, duration = ?duration), err(level = "debug"))]
 async fn handle_end(
-    db: &Sqlite,
-    store: SqliteStore,
-    history_store: HistoryStore,
+    stores: &Stores,
     settings: &Arc<Settings>,
     id: HistoryId,
     exit: i64,
     duration: Option<u64>,
 ) -> Result<()> {
-    let Some(mut h) = db.load(id).await? else {
+    let Some(mut h) = stores.history_db().load(id).await? else {
         warn!("history entry is missing");
         return Ok(());
     };
@@ -498,7 +501,7 @@ async fn handle_end(
         debug!("history has non-zero exit code, and store_failed is false");
 
         // the history has already been inserted half complete. remove it
-        db.delete(h).await?;
+        let _ = HistoryStore::cancel_pending(stores.record_store(), h.id).await?;
 
         return Ok(());
     }
@@ -510,14 +513,20 @@ async fn handle_end(
             .context("command took over 292 years")?,
     };
 
-    db.update(&h).await?;
-    history_store.push(h).await?;
+    stores.history().push(&h).await?;
 
     if settings.should_sync().await? {
         #[cfg(feature = "sync")]
         {
+            let encryption_key = paseto_v4::Key::try_load_from_path(&settings.key_path)
+                .context("could not load encryption key")?;
+
+            if let Err(err) = stores.migrate(settings).await {
+                warn!(?err, "failed to migrate legacy records before sync");
+            }
+
             let session = record::sync::SyncSession::builder()
-                .store(store.clone())
+                .store(stores.record_store().clone())
                 .client_source(record::sync::ClientSource::FromSettings {
                     settings,
                     caps: None,
@@ -525,12 +534,12 @@ async fn handle_end(
                 .build()
                 .connect()
                 .await?;
-            let (_, downloaded) = session.keyed(&history_store.encryption_key).sync().await?;
+            let keyed = session.keyed(&encryption_key);
+            super::sync::sync_and_notify(settings, async |outcome| {
+                Ok(keyed.sync_into(outcome).await?)
+            })
+            .await?;
             settings.save_sync_time().await?;
-
-            if !downloaded.is_empty() || settings.sync.mode.downloads() {
-                crate::sync::build(settings, &store, db, Some(&downloaded)).await?;
-            }
         }
         #[cfg(not(feature = "sync"))]
         debug!("not compiled with sync support");
@@ -594,9 +603,10 @@ pub(super) async fn start_history_entry(
         }
     }
 
-    let db_path = &settings.db_path;
-    let db = Sqlite::new(db_path, settings.local_timeout).await?;
-    handle_start(&db, &h).await;
+    // A started entry needs no host id, so this skips the `meta.db` open of `Stores`. Without the
+    // daemon, every command that the user runs comes through here.
+    let store = SqliteStore::open(settings).await?;
+    handle_start(&store, &h).await;
 
     Ok(Some(h.id))
 }
@@ -620,18 +630,8 @@ pub(super) async fn end_history_entry(
         }
     }
 
-    let db_path = &settings.db_path;
-    let record_store_path = &settings.record_store_path;
-
-    let db = Sqlite::new(db_path, settings.local_timeout).await?;
-    let store = SqliteStore::new(record_store_path, settings.local_timeout).await?;
-
-    let encryption_key = paseto_v4::Key::try_load_or_generate(&settings.key_path)
-        .context("could not load or generate encryption key")?;
-    let host_id = settings.host_id().await?;
-    let history_store = HistoryStore::new(store.clone(), host_id, encryption_key);
-
-    handle_end(&db, store, history_store, settings, id, exit, duration).await
+    let stores = Stores::open_unmigrated(settings).await?;
+    handle_end(&stores, settings, id, exit, duration).await
 }
 
 /// Drop the entry [`start_history_entry`] opened, for a command whose end will never be known. Like
@@ -650,26 +650,24 @@ pub(super) async fn cancel_history_entry(settings: &Settings, id: HistoryId) -> 
         }
     }
 
-    let db = Sqlite::new(&settings.db_path, settings.local_timeout).await?;
-    match db.load(id).await? {
-        Some(h) if h.duration <= 0 => db.delete(h).await?,
-        _ => debug!("no unfinished history entry to cancel"),
+    // Cancelling needs no host id, so this skips the `meta.db` open of `Stores`.
+    let store = SqliteStore::open(settings).await?;
+    if HistoryStore::cancel_pending(&store, id).await? == PendingCancel::NothingPending {
+        debug!("no unfinished history entry to cancel");
     }
     Ok(())
 }
 
-/// Delete history entries, routing through the daemon when it owns the store.
+/// Deletes history entries, routing through the daemon when the daemon owns the store.
 ///
-/// When `daemon.enabled`, the daemon performs the deletion and updates its in-memory search index,
-/// and its errors propagate: we deliberately do not delete locally instead, since that would leave a
-/// running daemon serving a stale index. Otherwise we delete directly via the record store and
-/// rebuild the affected rows locally.
+/// When `settings.daemon.enabled` is true, the daemon performs the deletion and updates its
+/// in-memory search index. Daemon errors propagate so that a running daemon cannot serve a stale
+/// index. Otherwise this function deletes the entries atomically in `store.db`.
 #[cfg_attr(not(feature = "daemon"), allow(unused_variables))]
-pub(super) async fn delete_history_entries(
+pub(super) async fn delete_history_entries<'a>(
     settings: &Settings,
     history_store: &HistoryStore,
-    db: &Sqlite,
-    entries: impl IntoIterator<Item = History>,
+    entries: impl IntoIterator<Item = &'a History>,
 ) -> Result<()> {
     #[cfg(feature = "daemon")]
     if settings.daemon.enabled {
@@ -678,8 +676,7 @@ pub(super) async fn delete_history_entries(
         return Ok(());
     }
 
-    let ids = history_store.delete_entries(entries).await?;
-    history_store.build_all(db, &ids).await?;
+    let _ = history_store.delete_entries(entries).await?;
     Ok(())
 }
 
@@ -1037,7 +1034,7 @@ impl Cmd {
     async fn handle_prune(
         db: &Sqlite,
         settings: &Settings,
-        store: SqliteStore,
+        stores: &Stores,
         context: atuin_client::database::Context,
         dry_run: bool,
     ) -> Result<()> {
@@ -1066,16 +1063,11 @@ impl Cmd {
                 &settings.timezone,
             );
         } else {
-            let encryption_key = paseto_v4::Key::try_load_or_generate(&settings.key_path)
-                .context("could not load or generate encryption key")?;
-            let host_id = settings.host_id().await?;
-            let history_store = HistoryStore::new(store.clone(), host_id, encryption_key);
-
             for entry in &matches {
                 userio::log::info!("history-deleting", id = entry.id.to_string());
             }
 
-            delete_history_entries(settings, &history_store, db, matches).await?;
+            delete_history_entries(settings, &stores.history(), &matches).await?;
         }
         Ok(())
     }
@@ -1084,7 +1076,7 @@ impl Cmd {
     async fn handle_dedup(
         db: &Sqlite,
         settings: &Settings,
-        store: SqliteStore,
+        stores: &Stores,
         before: i64,
         dupkeep: u32,
         dry_run: bool,
@@ -1112,16 +1104,11 @@ impl Cmd {
                 &settings.timezone,
             );
         } else {
-            let encryption_key = paseto_v4::Key::try_load_or_generate(&settings.key_path)
-                .context("could not load or generate encryption key")?;
-            let host_id = settings.host_id().await?;
-            let history_store = HistoryStore::new(store.clone(), host_id, encryption_key);
-
             for entry in &matches {
                 userio::log::info!("history-deleting", id = entry.id.to_string());
             }
 
-            delete_history_entries(settings, &history_store, db, matches).await?;
+            delete_history_entries(settings, &stores.history(), &matches).await?;
         }
         Ok(())
     }
@@ -1182,17 +1169,8 @@ impl Cmd {
                 bail!("`atuin history tail` requires Atuin to be built with the `daemon` feature");
             }
             cmd => {
-                let db_path = &settings.db_path;
-                let record_store_path = &settings.record_store_path;
-
-                let db = Sqlite::new(db_path, settings.local_timeout).await?;
-                let store = SqliteStore::new(record_store_path, settings.local_timeout).await?;
-
-                let encryption_key = paseto_v4::Key::try_load_or_generate(&settings.key_path)
-                    .context("could not load or generate encryption key")?;
-
-                let host_id = settings.host_id().await?;
-                let history_store = HistoryStore::new(store.clone(), host_id, encryption_key);
+                let stores = Stores::open(settings).await?;
+                let db = stores.history_db();
 
                 match cmd {
                     Self::List {
@@ -1241,11 +1219,11 @@ impl Cmd {
                         Ok(())
                     }
 
-                    Self::InitStore => history_store.init_store(&db, settings).await,
+                    Self::InitStore => Ok(()),
 
                     Self::Prune { dry_run } => {
                         let context = current_context(settings).await?;
-                        Self::handle_prune(&db, settings, store, context, dry_run).await
+                        Self::handle_prune(&db, settings, &stores, context, dry_run).await
                     }
 
                     Self::Dedup {
@@ -1261,7 +1239,7 @@ impl Cmd {
                                 .timestamp()
                                 .as_nanosecond(),
                         )?;
-                        Self::handle_dedup(&db, settings, store, before, dupkeep, dry_run).await
+                        Self::handle_dedup(&db, settings, &stores, before, dupkeep, dry_run).await
                     }
 
                     Self::Start { .. } | Self::End { .. } | Self::Tail => unreachable!(),
@@ -1285,7 +1263,10 @@ impl Cmd {
 #[cfg(test)]
 mod tests {
     use atuin_client::history::normalize_command_for_storage;
+    use atuin_common::env::MockEnv;
+    use clap::FromArgMatches as _;
     use rstest::{fixture, rstest};
+    use tempfile::TempDir;
 
     use super::*;
 
@@ -1302,9 +1283,34 @@ mod tests {
         h.prepare_for_storage(settings).then_some(h)
     }
 
+    #[rstest]
+    fn init_store_is_hidden_and_still_parses() {
+        let command = Cmd::augment_subcommands(clap::Command::new("history"));
+        assert!(command.find_subcommand("init-store").unwrap().is_hide_set());
+        let matches = command.try_get_matches_from(["history", "init-store"]).unwrap();
+        assert!(matches!(Cmd::from_arg_matches(&matches).unwrap(), Cmd::InitStore));
+    }
+
     #[fixture]
-    async fn db() -> Sqlite {
-        Sqlite::in_memory(Duration::from_secs(2)).await.unwrap()
+    async fn store() -> SqliteStore {
+        SqliteStore::in_memory(Duration::from_secs(2)).await.unwrap()
+    }
+
+    #[fixture]
+    fn home() -> TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    /// Settings that keep every file in `home`.
+    fn settings_in(home: &TempDir) -> Settings {
+        let env = MockEnv::install();
+        env.set("ATUIN_HOME", home.path());
+        Settings::builder()
+            .expect("could not build settings builder")
+            .build()
+            .expect("could not build settings")
+            .try_deserialize()
+            .expect("could not deserialize settings")
     }
 
     #[fixture]
@@ -1325,20 +1331,19 @@ mod tests {
     #[case::keeps_when_disabled(false, "ls   \t")]
     #[tokio::test]
     async fn handle_start_respects_strip_setting(
-        #[future] db: Sqlite,
+        #[future(awt)] store: SqliteStore,
         #[case] strip: bool,
         #[case] expected: &str,
     ) {
-        let db = db.await;
         let settings = Settings {
             strip_trailing_whitespace: strip,
             ..Settings::utc()
         };
 
         let h = make_starting_history(&settings, "ls   \t", None, None, None, None, None).unwrap();
-        handle_start(&db, &h).await;
+        handle_start(&store, &h).await;
 
-        let history = db
+        let history = Sqlite::from_store(&store)
             .before(Timestamp::now() + jiff::SignedDuration::from_secs(1), 1)
             .await
             .unwrap()
@@ -1354,29 +1359,23 @@ mod tests {
     #[case::keeps_failure_when_enabled(true, 1, true)]
     #[tokio::test]
     async fn handle_end_honours_store_failed(
-        #[future] db: Sqlite,
+        home: TempDir,
         #[case] store_failed: bool,
         #[case] exit: i64,
         #[case] kept: bool,
     ) {
-        use atuin_common::utils::uuid_v7;
-        use atuin_domain::record::HostId;
-
-        let db = db.await;
         let settings = Arc::new(Settings {
             store_failed,
             auto_sync: false,
-            ..Settings::utc()
+            ..settings_in(&home)
         });
-        let store = SqliteStore::in_memory(Duration::from_secs(2)).await.unwrap();
-        let history_store =
-            HistoryStore::new(store.clone(), HostId(uuid_v7()), paseto_v4::Key::generate());
+        let stores = Stores::open_unmigrated(&settings).await.unwrap();
         let h = make_starting_history(&settings, "false", None, None, None, None, None).unwrap();
-        handle_start(&db, &h).await;
+        handle_start(stores.record_store(), &h).await;
 
-        handle_end(&db, store, history_store, &settings, h.id, exit, Some(1_000)).await.unwrap();
+        handle_end(&stores, &settings, h.id, exit, Some(1_000)).await.unwrap();
 
-        let saved = db.load(h.id).await.unwrap();
+        let saved = stores.history_db().load(h.id).await.unwrap();
         assert_eq!(saved.map(|h| h.exit), kept.then_some(exit));
     }
 
@@ -1459,7 +1458,6 @@ mod tests {
     #[case::daemon_disabled(false, false, 0)]
     #[tokio::test]
     async fn delete_routes_through_the_daemon_only_when_enabled(
-        #[future] db: Sqlite,
         #[case] daemon_enabled: bool,
         #[case] expect_error: bool,
         #[case] rows_left: i64,
@@ -1469,10 +1467,10 @@ mod tests {
         use atuin_common::utils::uuid_v7;
         use atuin_domain::record::HostId;
 
-        let db = db.await;
         let tmp = tempfile::tempdir().unwrap();
         let store = SqliteStore::in_memory(Duration::from_secs(2)).await.unwrap();
-        let history_store = HistoryStore::new(store, HostId(uuid_v7()), paseto_v4::Key::generate());
+        let db = Sqlite::from_store(&store);
+        let history_store = HistoryStore::new(store, HostId(uuid_v7()));
         let mut settings = Settings::utc();
         settings.daemon.enabled = daemon_enabled;
         settings.daemon.autostart = false;
@@ -1495,7 +1493,7 @@ mod tests {
             db.save(entry).await.unwrap();
         }
 
-        let result = delete_history_entries(&settings, &history_store, &db, entries).await;
+        let result = delete_history_entries(&settings, &history_store, &entries).await;
 
         assert_eq!(result.is_err(), expect_error, "{result:?}");
         assert_eq!(db.history_count(false).await.unwrap(), rows_left);

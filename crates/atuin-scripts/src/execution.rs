@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::process::Stdio;
 
+use atuin_client::scripts::Script;
 use atuin_common::os::umask::Umask;
 use atuin_common::userio;
 use eyre::Result;
@@ -12,8 +13,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task;
 use tracing::debug;
-
-use crate::store::script::Script;
 
 // Helper function to build a complete script with shebang
 #[must_use]
@@ -316,6 +315,7 @@ async fn execute_script_with_umask(
 mod tests {
     use std::collections::{HashMap, HashSet};
 
+    use atuin_client::scripts::Script;
     use rstest::rstest;
     use serde_json::json;
 
@@ -323,7 +323,6 @@ mod tests {
         Umask, build_executable_script, execute_script_with_umask, template_script,
         template_variables,
     };
-    use crate::store::script::Script;
 
     #[rstest]
     #[case::default_bash("", "#!/usr/bin/env bash")]

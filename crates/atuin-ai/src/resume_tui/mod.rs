@@ -24,10 +24,10 @@ pub mod rebuild;
 pub mod render;
 pub mod resumer;
 mod select;
-pub mod sidecar;
 pub mod source;
 pub mod state;
 mod terminal;
+pub mod threads;
 pub mod title;
 pub mod worker;
 
@@ -980,7 +980,7 @@ impl Picker<'_> {
                     // when nothing has changed since.
                     if last_input.elapsed() >= REFRESH_IDLE
                         && last_refresh.elapsed() >= REFRESH_EVERY
-                        && let stamp = source.stamp()
+                        && let stamp = source.stamp().await
                         && (stamp.is_none() || stamp != searched)
                         && let Some((generation, filter)) = state.refresh()
                     {

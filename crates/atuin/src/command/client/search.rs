@@ -3,19 +3,17 @@ use std::io::{IsTerminal as _, Write, stderr, stdout};
 use std::sync::Arc;
 
 use atuin_client::database::{OptFilters, Sqlite, current_context};
-use atuin_client::history::store::HistoryStore;
 use atuin_client::history::{AuthorPattern, History};
-use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::{FilterMode, KeymapMode, RequestedSearchMode, Settings};
+use atuin_client::stores::Stores;
 use atuin_client::theme::Theme;
 use atuin_client::tui::cursor;
-use atuin_common::encryption::paseto_v4;
 use atuin_common::filter::OrFilter;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
 use atuin_common::userio::log::Held;
 use atuin_common::{userio, utils};
 use clap::Parser;
-use eyre::{Context as _, Result};
+use eyre::Result;
 use tracing::instrument;
 
 use super::history::{JsonStyle, ListMode};
@@ -165,9 +163,8 @@ impl Cmd {
     #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(
         self,
-        db: Sqlite,
+        stores: &Stores,
         mut settings: Settings,
-        store: SqliteStore,
         theme: &Theme,
         held: &Held,
     ) -> Result<()> {
@@ -228,11 +225,8 @@ impl Cmd {
         settings.keymap_mode_shell = self.keymap_mode;
         let settings = Arc::new(settings);
 
-        let encryption_key = paseto_v4::Key::try_load_or_generate(&settings.key_path)
-            .context("could not load or generate encryption key")?;
-
-        let host_id = settings.host_id().await?;
-        let history_store = HistoryStore::new(store.clone(), host_id, encryption_key);
+        let db = stores.history_db();
+        let history_store = stores.history();
 
         if self.interactive {
             let item =
@@ -289,7 +283,7 @@ impl Cmd {
                         userio::log::info!("history-deleting", id = entry.id.to_string());
                     }
 
-                    super::history::delete_history_entries(&settings, &history_store, &db, entries)
+                    super::history::delete_history_entries(&settings, &history_store, &entries)
                         .await?;
 
                     entries =

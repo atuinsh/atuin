@@ -2,22 +2,29 @@
 
 mod builder;
 mod compactor;
+mod files;
 pub mod fts;
 mod info;
+mod migrate;
 pub mod observe;
 
 use std::ffi::OsStr;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::str::FromStr as _;
 use std::time::Duration;
 
 pub use builder::{Access, Journaling, PageSize, SqliteBuilder};
 use compactor::Compactor;
+pub use files::{move_database_into, remove_database_files};
 pub use info::{Info, VersionError};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+pub(super) use migrate::migrate;
+use sqlx::Row as _;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
 use thiserror::Error;
 
 use crate::futures::Backoff;
+use crate::path::AbsPath;
 use crate::sync::EagerFutureCell;
 
 /// SQLite (extended) result codes that indicate transient lock contention and
@@ -57,6 +64,52 @@ impl TransientResultCode {
     }
 }
 
+/// Reads `column` of `row` as a UUID that is stored as hyphenated `TEXT`.
+pub fn parse_uuid_column(row: &SqliteRow, column: &'static str) -> sqlx::Result<uuid::Uuid> {
+    // sqlx decodes `Uuid` from blobs, so the column is read as a string and parsed.
+    let raw: &str = row.try_get(column)?;
+    uuid::Uuid::from_str(raw).map_err(|source| sqlx::Error::ColumnDecode {
+        index: column.to_owned(),
+        source: Box::new(source),
+    })
+}
+
+/// Returns an SQLite URI that opens the database file at `path` read-only.
+///
+/// Returns `None` if `path` isn't valid Unicode on a platform whose paths must be Unicode.
+#[must_use]
+pub fn read_only_uri(path: &AbsPath) -> Option<String> {
+    use std::fmt::Write as _;
+
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt as _;
+        path.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let bytes = path.as_os_str().to_str()?.as_bytes();
+
+    let mut uri = String::with_capacity(bytes.len() + 16);
+    uri.push_str("file:");
+    // A Windows path such as `C:\dir` needs a slash before its drive letter.
+    if !bytes.starts_with(b"/") {
+        uri.push('/');
+    }
+    for &byte in bytes {
+        match byte {
+            b'\\' if cfg!(windows) => uri.push('/'),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
+                uri.push(char::from(byte));
+            }
+            _ => {
+                let _ = write!(uri, "%{byte:02X}");
+            }
+        }
+    }
+    uri.push_str("?mode=ro");
+    Some(uri)
+}
+
 /// Quotes `ident` as an SQLite identifier, doubling any `` ` `` inside it.
 #[must_use]
 pub fn quote_ident(ident: &str) -> String {
@@ -77,6 +130,9 @@ pub struct Sqlite {
 
     /// A periodic task which compacts the WAL if necessary.
     compactor: Compactor,
+
+    /// Whether this handle was opened in read-only mode.
+    read_only: bool,
 }
 
 #[derive(Debug, Error)]
@@ -117,10 +173,15 @@ impl Sqlite {
         let pool =
             create_pool(opts, timeout).await.map_err(SqliteOpenOrCreateError::PoolCreateError)?;
 
+        let read_only = info::is_main_read_only(&pool)
+            .await
+            .map_err(SqliteOpenOrCreateError::PoolCreateError)?;
+
         Ok(Self {
             info: Info::new_eager_future(pool.clone()),
             pool,
             compactor: Compactor::inactive(),
+            read_only,
         })
     }
 
@@ -128,6 +189,12 @@ impl Sqlite {
     #[must_use]
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Returns whether this database handle was opened in read-only mode.
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Get metadata on the database.
@@ -226,6 +293,23 @@ mod tests {
     }
 
     #[rstest]
+    #[tokio::test]
+    async fn is_read_only_reflects_access_mode() {
+        let memory = Sqlite::builder_in_memory().open().await.unwrap();
+        assert!(!memory.is_read_only());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+
+        let read_write = Sqlite::builder(path.as_os_str()).open().await.unwrap();
+        assert!(!read_write.is_read_only());
+
+        let read_only =
+            Sqlite::builder(path.as_os_str()).access(Access::ReadOnly).open().await.unwrap();
+        assert!(read_only.is_read_only());
+    }
+
+    #[rstest]
     #[case::backtick("a`b")]
     #[case::double_quote("a\"b")]
     #[case::statement_breakout("x`; DROP TABLE t; --")]
@@ -251,6 +335,48 @@ mod tests {
         let err =
             query::<sqlx::Sqlite>(AssertSqlSafe(sql)).execute(sqlite.pool()).await.unwrap_err();
         assert!(err.to_string().contains("no such column"), "{err}");
+    }
+
+    /// A database attached by its read-only URI is the file that its path names, even with
+    /// characters that URIs reserve, and the attached database refuses writes.
+    #[rstest]
+    #[case::plain("plain.db")]
+    #[case::reserved("a ?#%&=b.db")]
+    #[case::unicode("ü.db")]
+    #[tokio::test]
+    async fn read_only_uri_attaches_the_file_read_only(
+        #[future(awt)] sqlite: Sqlite,
+        #[case] name: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        // sqlx would read the reserved characters of `name` as options, so the file is created
+        // under a plain name and then renamed.
+        let created = dir.path().join("created.db");
+        let writer = Sqlite::builder(created.as_os_str())
+            .journal(Some(super::Journaling::Delete))
+            .open()
+            .await
+            .unwrap();
+        query::<sqlx::Sqlite>("CREATE TABLE t (x INTEGER)").execute(writer.pool()).await.unwrap();
+        writer.pool().close().await;
+        let path = crate::path::AbsPathBuf::from_current_dir(dir.path().join(name)).unwrap();
+        std::fs::rename(&created, &path).unwrap();
+
+        let mut conn = sqlite.pool().acquire().await.unwrap();
+        query::<sqlx::Sqlite>("ATTACH DATABASE ?1 AS other")
+            .bind(super::read_only_uri(&path).unwrap())
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let tables: i64 =
+            query_scalar::<sqlx::Sqlite, i64>("SELECT count(*) FROM other.sqlite_master")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(tables, 1);
+        let write =
+            query::<sqlx::Sqlite>("INSERT INTO other.t VALUES (1)").execute(&mut *conn).await;
+        assert!(write.unwrap_err().to_string().contains("readonly"));
     }
 
     /// A temporary database in `DELETE` journal mode with an open `IMMEDIATE` write transaction.

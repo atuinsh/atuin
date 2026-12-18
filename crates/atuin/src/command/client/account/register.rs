@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use atuin_client::auth::{self, AuthClient, AuthResponse};
-use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::{Settings, SyncAuth};
 use atuin_common::encryption::paseto_v4;
 use atuin_common::userio;
@@ -27,7 +26,7 @@ pub struct Cmd {
 
 impl Cmd {
     #[allow(clippy::too_many_lines)]
-    pub async fn run(&self, settings: &Arc<Settings>, store: &SqliteStore) -> Result<()> {
+    pub async fn run(&self, settings: &Arc<Settings>) -> Result<()> {
         match settings.resolve_sync_auth().await {
             SyncAuth::Hub { .. } => {
                 userio::log::info!("account-hub-authenticated");
@@ -110,7 +109,7 @@ impl Cmd {
                     reset_store: false,
                     from_registration: true,
                 }
-                .run(settings, store)
+                .run(settings)
                 .await?;
             }
         } else {

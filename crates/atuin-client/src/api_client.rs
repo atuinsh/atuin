@@ -80,6 +80,8 @@ pub struct Client {
     /// Used for uploading "LFS" data to S3. Carries no default headers, unlike [`Self::client`].
     lfs_client: ClientWithMiddleware,
     caps: Arc<CapClient>,
+    /// How long each request may take. [`Self::delete_store`] waits longer.
+    timeout: Duration,
 }
 
 /// A [`reqwest::ClientBuilder`] appropriate for the given extra headers.
@@ -322,23 +324,22 @@ pub fn caps_client(settings: &Arc<Settings>) -> Result<Arc<CapClient>> {
 
 /// Delete the user's entire remote record store.
 pub async fn delete_remote_store(settings: &Arc<Settings>) -> Result<()> {
-    // The store can hold a lot of data, so the delete gets a longer network timeout than usual.
-    session_client(settings, settings.network_timeout * 10).await?.delete_store().await
+    session_client(settings).await?.delete_store().await
 }
 
 /// The username of the account that this machine is logged in to.
 pub async fn logged_in_username(settings: &Arc<Settings>) -> Result<String> {
-    let me = session_client(settings, settings.network_timeout).await?.me().await?;
+    let me = session_client(settings).await?.me().await?;
     Ok(me.username)
 }
 
-/// A client of the sync server with the saved session and a network timeout of `timeout`.
-async fn session_client(settings: &Arc<Settings>, timeout: Duration) -> Result<Client> {
+/// A client of the sync server with the saved session.
+async fn session_client(settings: &Arc<Settings>) -> Result<Client> {
     Client::new(
         settings.sync_address.clone(),
         &settings.sync_auth_token().await?,
         settings.network_connect_timeout,
-        timeout,
+        settings.network_timeout,
         &settings.extra_headers,
         caps_client(settings)?,
     )
@@ -525,6 +526,7 @@ impl Client {
             client,
             lfs_client: RetryMiddleware::SYNC.wrap(lfs_client),
             caps,
+            timeout,
         })
     }
 
@@ -551,11 +553,15 @@ impl Client {
         Ok(status)
     }
 
+    /// Deletes the user's entire remote record store.
+    ///
+    /// The store can hold a lot of data, so the delete may take ten times as long as other
+    /// requests.
     #[instrument(level = "trace", skip_all, err)]
     pub async fn delete_store(&self) -> Result<()> {
         let url = self.sync_addr.append_path("api/v0/store")?;
 
-        let resp = self.client.delete(url).send().await?;
+        let resp = self.client.delete(url).timeout(self.timeout * 10).send().await?;
 
         handle_resp_error(resp).await?;
 

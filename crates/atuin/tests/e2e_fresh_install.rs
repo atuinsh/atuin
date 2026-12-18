@@ -34,34 +34,47 @@ fn fresh_history_list_is_empty_and_bootstraps_data_dir(env: FreshEnv) {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(stdout(&out).trim(), "");
 
-    assert!(env.data_dir().joined("key").is_file(), "encryption key was not auto-generated");
-    assert!(env.data_dir().joined("history.db").is_file());
+    assert!(!env.data_dir().joined("key").exists(), "history list should not generate a key");
+    assert!(env.data_dir().joined("store.db").is_file());
+    assert!(!env.data_dir().joined("history.db").exists());
+    assert!(!env.data_dir().joined("kv.db").exists());
+    assert!(!env.data_dir().joined("scripts.db").exists());
+    assert!(!env.data_dir().joined("threads.db").exists());
+    assert!(!env.data_dir().joined("legacy").exists());
     assert!(env.atuin_home().joined("config.toml").is_file());
     assert!(!env.home().join(".local/share/atuin").exists());
     assert!(!env.home().join(".config/atuin").exists());
 }
 
+/// The step that changed history in bulk before a test reads the planner statistics.
+#[derive(Debug, Clone, Copy)]
+enum BulkChange {
+    Import,
+    Rebuild,
+}
+
 #[rstest]
-#[case::import(false)]
-#[case::rebuild(true)]
-fn history_has_planner_statistics(env: FreshEnv, #[case] rebuild: bool) {
+fn history_has_planner_statistics(
+    env: FreshEnv,
+    #[values(BulkChange::Import, BulkChange::Rebuild)] change: BulkChange,
+) {
     // Include a partial batch so the statistics must cover the final flush.
     std::fs::write(env.home().join(".bash_history"), "echo hello\n".repeat(101)).unwrap();
     env.run(&["import", "bash"]);
 
-    let path = if rebuild {
-        env.write_config("db_path = 'rebuilt.db'\n");
-        env.run(&["store", "rebuild", "history"]);
-        env.atuin_home().joined("rebuilt.db")
-    } else {
-        env.data_dir().joined("history.db")
-    };
+    let db = rusqlite::Connection::open(env.data_dir().joined("store.db")).unwrap();
+    match change {
+        BulkChange::Import => {}
+        BulkChange::Rebuild => {
+            db.execute_batch("DELETE FROM sqlite_stat1").unwrap();
+            env.run(&["store", "rebuild", "history"]);
+        }
+    }
 
-    let db = rusqlite::Connection::open(path).unwrap();
     let rows: i64 = db
         .query_row(
             "SELECT CAST(stat AS INTEGER) FROM sqlite_stat1
-             WHERE tbl = 'history' AND idx = 'idx_history_command_timestamp'",
+             WHERE tbl = 'history_entries' AND idx = 'idx_history_active_command_hash_timestamp'",
             [],
             |row| row.get(0),
         )
@@ -94,13 +107,14 @@ fn data_dir_and_the_paths_in_it_agree(env: FreshEnv, #[values(false, true)] env_
     };
     assert_eq!(&resolved("data_dir"), expected);
     assert_eq!(resolved("db_path"), expected.join("history.db"));
+    assert_eq!(resolved("record_store_path"), expected.join("records.db"));
     assert_eq!(resolved("meta.db_path"), expected.join("meta.db"));
 }
 
 /// A relative path in config.toml lands beside config.toml, not in the directory Atuin runs in.
 #[rstest]
 fn relative_paths_resolve_next_to_config_toml(env: FreshEnv) {
-    env.write_config("data_dir = \"relative-data\"\ndb_path = \"relative-history.db\"\n");
+    env.write_config("data_dir = \"relative-data\"\n[meta]\ndb_path = \"relative-meta.db\"\n");
     let cwd = env.home().join("tmp");
 
     let mut command = env.atuin(&["history", "list"]);
@@ -108,10 +122,10 @@ fn relative_paths_resolve_next_to_config_toml(env: FreshEnv) {
     let out = Process::spawn(command).wait();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 
-    assert!(env.atuin_home().joined("relative-data").joined("key").is_file());
-    assert!(env.atuin_home().joined("relative-history.db").is_file());
+    assert!(env.atuin_home().joined("relative-data").joined("store.db").is_file());
+    assert!(env.atuin_home().joined("relative-meta.db").is_file());
     assert!(!cwd.join("relative-data").exists());
-    assert!(!cwd.join("relative-history.db").exists());
+    assert!(!cwd.joined("relative-meta.db").exists());
 }
 
 /// `config get --resolved` prints a path as Atuin opens it, not as config.toml or Atuin's escaped
@@ -159,15 +173,13 @@ fn resolved_paths_print_as_opened(
 #[case::search(&["search", "--cmd-only", "read-only"])]
 fn history_reads_from_a_read_only_home(env: FreshEnv, #[case] args: &[&str]) {
     env.record("echo read-only", SESSION, &env.home().join("tmp"));
-    // A clean shutdown leaves each database's main file alone, with no WAL beside it to read
-    // through.
-    for db in ["history.db", "records.db"] {
-        let path = env.data_dir().joined(db);
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
-        conn.close().map_err(|(_, e)| e).unwrap();
-        assert!(!env.data_dir().joined(format!("{db}-wal")).exists(), "{db} kept its WAL");
-    }
+    assert!(!env.data_dir().joined("history.db").exists());
+    // A clean shutdown leaves `store.db` alone, without a WAL beside it to read through.
+    let path = env.data_dir().joined("store.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    conn.close().map_err(|(_, e)| e).unwrap();
+    assert!(!env.data_dir().joined("store.db-wal").exists(), "store.db kept its WAL");
 
     let Some(_locked) = ReadOnlyTree::lock(&env.atuin_home()) else {
         return;
@@ -178,6 +190,22 @@ fn history_reads_from_a_read_only_home(env: FreshEnv, #[case] args: &[&str]) {
     let out = Process::spawn(command).wait();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(stdout(&out).trim(), "echo read-only");
+}
+
+/// `atuin info` runs on a read-only home whose data directory holds neither `store.db` nor
+/// `meta.db`, because no command has opened it yet. The host id shows as unknown.
+#[rstest]
+fn info_runs_on_a_read_only_home_without_databases(env: FreshEnv) {
+    env.write_config("");
+    std::fs::create_dir_all(env.data_dir()).unwrap();
+    let Some(_locked) = ReadOnlyTree::lock(&env.atuin_home()) else {
+        return;
+    };
+
+    let out = Process::spawn(env.atuin(&["info"])).wait();
+
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout(&out).contains("host id: unknown"), "{}", stdout(&out));
 }
 
 /// `--style` prints the entries `--cmd-only` does, in the same order, as JSON. `query` goes last
@@ -240,10 +268,10 @@ fn existing_xdg_install_is_used_in_place(env: FreshEnv) {
     let legacy_config = env.home().join(".config/atuin");
     std::fs::create_dir_all(&legacy_data).unwrap();
     std::fs::create_dir_all(&legacy_config).unwrap();
-    let db_path = env.home().join("legacy-config-was-read.db");
+    let meta_path = env.home().join("legacy-config-was-read.db");
     std::fs::write(
         legacy_config.joined("config.toml"),
-        format!("db_path = {:?}\n", db_path.display().to_string()),
+        format!("[meta]\ndb_path = {:?}\n", meta_path.display().to_string()),
     )
     .unwrap();
 
@@ -252,8 +280,8 @@ fn existing_xdg_install_is_used_in_place(env: FreshEnv) {
     let out = Process::spawn(command).wait();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 
-    assert!(legacy_data.joined("key").is_file(), "key was not generated in the legacy data dir");
-    assert!(db_path.is_file(), "the legacy config.toml was not read");
+    assert!(legacy_data.joined("store.db").is_file(), "store.db was not created in the legacy dir");
+    assert!(meta_path.is_file(), "the legacy config.toml was not read");
     assert!(!env.data_dir().exists(), "a new data dir was created alongside the legacy one");
     assert!(!env.atuin_home().joined("config.toml").exists());
 }
@@ -276,12 +304,15 @@ fn atuin_home_holds_a_separate_install(env: FreshEnv, #[values(false, true)] xdg
     let out = Process::spawn(command).wait();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 
-    assert!(profile.join("data/key").is_file());
-    assert!(profile.join("data/history.db").is_file());
+    assert!(profile.join("data/store.db").is_file());
+    assert!(profile.join("data/meta.db").is_file());
+    assert!(!profile.join("data/history.db").exists());
+    assert!(!profile.join("data/legacy").exists());
     assert!(profile.join("config.toml").is_file());
     assert!(!env.data_dir().exists());
     assert!(!env.atuin_home().joined("config.toml").exists());
-    assert!(!legacy_data.joined("key").exists(), "the legacy data dir was used");
+    assert!(!legacy_data.join("store.db").exists(), "the legacy data dir was used");
+    assert!(!legacy_data.joined("meta.db").exists(), "the legacy data dir was used");
 }
 
 #[rstest]
@@ -290,15 +321,14 @@ fn key_loads_but_never_generates(env: FreshEnv) {
     assert!(!out.status.success(), "atuin key should fail before a key exists");
     assert!(!env.data_dir().joined("key").exists());
 
-    let mut command = env.atuin(&["history", "list"]);
-    command.env("ATUIN_SESSION", SESSION);
-    let out = Process::spawn(command).wait();
-    assert!(out.status.success());
+    std::fs::create_dir_all(env.data_dir()).unwrap();
+    let key_path = env.data_dir().joined("key");
+    atuin_common::encryption::paseto_v4::Key::generate().try_write_path(&key_path).unwrap();
 
-    let key = std::fs::read(env.data_dir().joined("key")).unwrap();
+    let key = std::fs::read(&key_path).unwrap();
     let out = Process::spawn(env.atuin(&["key"])).wait();
     assert!(out.status.success());
-    assert_eq!(std::fs::read(env.data_dir().joined("key")).unwrap(), key);
+    assert_eq!(std::fs::read(&key_path).unwrap(), key);
     assert_eq!(stdout(&out).split_whitespace().count(), 24, "expected a 24-word mnemonic");
 }
 

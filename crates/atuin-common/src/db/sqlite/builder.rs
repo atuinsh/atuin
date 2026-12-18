@@ -96,9 +96,9 @@ pub struct SqliteBuilder<'a> {
 }
 
 impl<'a> SqliteBuilder<'a> {
-    /// When using the WAL, we set a journal limit in sqlite, which will cause sqlite to aim to have
-    /// the WAL fit within that size.
-    const DEFAULT_MAX_WAL_SIZE: u64 = 4 * 1024 * 1024;
+    /// The `journal_size_limit` that a builder sets by default on connections in WAL mode. SQLite
+    /// truncates the WAL to this size when a commit starts the WAL over.
+    pub const DEFAULT_MAX_WAL_SIZE: u64 = 4 * 1024 * 1024;
 
     pub(super) fn new(input: &'a OsStr) -> Self {
         Self::with_input(input)
@@ -220,15 +220,33 @@ impl<'a> SqliteBuilder<'a> {
             Access::ReadWrite => self.open_as(Mode::ReadWrite).await,
             Access::ReadOnly => self.open_as(Mode::ReadOnly).await,
             Access::PreferReadWrite => {
-                let err = match self.open_as(Mode::ReadWrite).await {
-                    Ok(sqlite) => return Ok(sqlite),
-                    Err(err) => err,
-                };
-                let Some(mode) = self.database_file().and_then(|file| file.read_only_mode()) else {
-                    return Err(err);
-                };
-                tracing::debug!(%err, ?mode, "the database's storage refuses writes; reading it");
-                self.open_as(mode).await
+                let opened = self.open_as(Mode::ReadWrite).await;
+                if opened.as_ref().is_ok_and(|sqlite| !sqlite.is_read_only()) {
+                    return opened;
+                }
+                let read_only_mode = self.database_file().and_then(|file| file.read_only_mode());
+                match opened {
+                    Ok(sqlite) => {
+                        sqlite.pool.close().await;
+                        let mode = read_only_mode.unwrap_or(Mode::ReadOnly);
+                        tracing::debug!(
+                            ?mode,
+                            "sqlite opened the database read-only; reopening without write options"
+                        );
+                        self.open_as(mode).await
+                    }
+                    Err(err) => {
+                        let Some(mode) = read_only_mode else {
+                            return Err(err);
+                        };
+                        tracing::debug!(
+                            %err,
+                            ?mode,
+                            "the database's storage refuses writes; reading it"
+                        );
+                        self.open_as(mode).await
+                    }
+                }
             }
         }
     }
@@ -313,6 +331,8 @@ impl<'a> SqliteBuilder<'a> {
         }
 
         let mut sqlite = Sqlite::connect(opts, self.timeout).await?;
+        let read_only = read_only || sqlite.read_only;
+        sqlite.read_only = read_only;
 
         if matches!(self.journal, Some(Journaling::Wal { .. })) && !is_memory && !read_only {
             let compactor_opts = SqliteConnectOptions::clone(&sqlite.pool().connect_options());
@@ -532,6 +552,7 @@ mod tests {
             Open::FallbackMode => builder.open_as(mode).await,
         }
         .unwrap();
+        assert!(sqlite.is_read_only());
 
         let rows: i64 =
             db::query_scalar("SELECT count(n) FROM t").fetch_one(sqlite.pool()).await.unwrap();

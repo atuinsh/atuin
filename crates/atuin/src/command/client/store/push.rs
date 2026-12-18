@@ -1,14 +1,14 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use atuin_client::record::sqlite_store::SqliteStore;
-use atuin_client::record::sync::{ClientSource, Operation, SyncSession};
+use atuin_client::record::sync::{ClientSource, PushError, PushScope, SyncSession};
 use atuin_client::settings::Settings;
+use atuin_client::stores::Stores;
 use atuin_common::encryption::paseto_v4;
 use atuin_common::userio;
 use atuin_domain::record::{HostId, RecordTag};
 use clap::Args;
-use eyre::{Context as _, Result};
+use eyre::{Context as _, Result, eyre};
 use uuid::Uuid;
 
 use crate::i18n::fl;
@@ -39,26 +39,11 @@ pub struct Push {
 }
 
 impl Push {
-    pub async fn run(&self, settings: &Arc<Settings>, store: SqliteStore) -> Result<()> {
-        let host_id = settings.host_id().await?;
-
-        if self.force {
-            userio::log::info!("store-push-force");
-            userio::log::info!("store-push-clear");
-
-            atuin_client::api_client::delete_remote_store(settings).await?;
-        }
-
-        // We can actually just use the existing diff/etc to push
-        // 1. Diff
-        // 2. Get operations
-        // 3. Filter operations by
-        //  a) are they an upload op?
-        //  b) are they for the host/tag we are pushing here?
+    pub async fn run(&self, settings: &Arc<Settings>, stores: &Stores) -> Result<()> {
         let key = paseto_v4::Key::try_load_from_path(&settings.key_path)
             .context("could not load encryption key")?;
         let session = SyncSession::builder()
-            .store(store)
+            .store(stores.record_store().clone())
             .client_source(ClientSource::FromSettings {
                 settings,
                 caps: None,
@@ -68,53 +53,31 @@ impl Push {
             .await?
             .with_page_size(self.page);
 
-        let keyed = session.keyed(&key);
-        let (diff, remote_index) = session.diff().await?;
-
-        // Skip on --force: that path intentionally replaces remote with local.
-        if !self.force
-            && let Some(err) = keyed.key_valid_against(&remote_index).await
-        {
-            return Err(err.into());
-        }
-
-        let operations = SyncSession::operations(diff)?;
-
-        let operations = operations
-            .into_iter()
-            .filter(|op| match op {
-                // No noops or downloads thx
-                Operation::Noop { .. } | Operation::Download { .. } => false,
-
-                // push, so yes plz to uploads!
-                Operation::Upload { series, .. } => {
-                    if self.force {
-                        return true;
-                    }
-
-                    if let Some(h) = self.host {
-                        if HostId(h) != series.host_id {
-                            return false;
-                        }
-                    } else if series.host_id != host_id {
-                        return false;
-                    }
-
-                    if let Some(t) = self.tag.clone()
-                        && t != series.tag
-                    {
-                        return false;
-                    }
-
-                    true
-                }
-            })
-            .collect();
-
-        let (uploaded, _) = keyed.sync_remote(operations).await?;
+        let scope = if self.force {
+            PushScope::ReplaceRemote
+        } else {
+            PushScope::Series {
+                host: self.host.map_or_else(|| stores.host_id(), HostId),
+                tag: self.tag.clone(),
+            }
+        };
+        let uploaded = session.keyed(&key).push(scope).await.map_err(push_error)?;
 
         userio::log::info!("store-push-uploaded", count = uploaded);
 
         Ok(())
+    }
+}
+
+/// The message that `store push` shows for `err`.
+fn push_error(err: PushError) -> eyre::Report {
+    match err {
+        PushError::SkippedRecords(skipped) => eyre!(fl!(
+            "store-push-force-skipped",
+            wrong_key = skipped.wrong_key,
+            corrupt = skipped.corrupt,
+            unknown_version = skipped.unknown_version
+        )),
+        PushError::Sync(err) => err.into(),
     }
 }

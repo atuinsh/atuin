@@ -1,9 +1,7 @@
 use std::io::{self, IsTerminal, Read};
 
-use atuin_client::record::sqlite_store::SqliteStore;
-use atuin_client::settings::Settings;
-use atuin_common::encryption::paseto_v4;
-use atuin_kv::store::KvStore;
+use atuin_client::kv::KvStore;
+use atuin_common::userio;
 use clap::Subcommand;
 use eyre::{Context, Result, eyre};
 use tracing::instrument;
@@ -58,19 +56,7 @@ pub enum Cmd {
 
 impl Cmd {
     #[instrument(level = "trace", skip_all, err(level = "debug"))]
-    pub async fn run(&self, settings: &Settings, store: &SqliteStore) -> Result<()> {
-        let encryption_key = paseto_v4::Key::try_load_or_generate(&settings.key_path)
-            .context("could not load or generate encryption key")?;
-
-        let host_id = settings.host_id().await?;
-
-        let kv_db = atuin_kv::database::Database::new(
-            settings.kv.db_path.clone(),
-            std::time::Duration::from_secs(1),
-        )
-        .await?;
-        let kv_store = KvStore::new(store.clone(), kv_db, host_id, encryption_key);
-
+    pub async fn run(&self, kv_store: &KvStore) -> Result<()> {
         match self {
             Self::Set {
                 key,
@@ -81,19 +67,21 @@ impl Cmd {
                     return Err(eyre!("namespace cannot be empty"));
                 }
 
+                let stdin_buf;
                 let value = if let Some(v) = value {
-                    v.clone()
+                    v.as_str()
                 } else if !io::stdin().is_terminal() {
                     let mut buf = String::new();
                     io::stdin()
                         .read_to_string(&mut buf)
                         .context("failed to read value from stdin")?;
-                    buf
+                    stdin_buf = buf;
+                    stdin_buf.as_str()
                 } else {
                     return Err(eyre!("no value provided. Pass as an argument or pipe via stdin"));
                 };
 
-                kv_store.set(namespace, key, &value).await
+                kv_store.set(namespace, key, value).await
             }
 
             Self::Delete { keys, namespace } => kv_store.delete(namespace, keys).await,
@@ -105,7 +93,7 @@ impl Cmd {
                     println!("{val}");
                 }
 
-                Ok(())
+                warn_if_records_skipped(kv_store).await
             }
 
             Self::List {
@@ -126,10 +114,24 @@ impl Cmd {
                     }
                 }
 
-                Ok(())
+                warn_if_records_skipped(kv_store).await
             }
 
-            Self::Rebuild {} => kv_store.build().await,
+            // Opening the store runs the legacy migration, which is all that `rebuild` does.
+            Self::Rebuild => Ok(()),
         }
     }
+}
+
+/// Warns that values might be out of date if `kv_store` holds KV records that this machine
+/// couldn't decode.
+///
+/// The keys of skipped records are encrypted, so a newer value for any key might be among them.
+async fn warn_if_records_skipped(kv_store: &KvStore) -> Result<()> {
+    let count = kv_store.skipped_count().await?;
+    if count > 0 {
+        userio::log::warn!("kv-skipped-records", count = count);
+    }
+
+    Ok(())
 }

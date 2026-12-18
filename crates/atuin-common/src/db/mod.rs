@@ -3,14 +3,18 @@
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 
+#[cfg(feature = "sqlite")]
+use std::any::Any;
 use std::borrow::Borrow;
 use std::fmt;
 use std::ops::Deref;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sqlx::database::HasStatementCache;
+use sqlx::migrate::{Migrate, MigrateError, Migrator};
 use sqlx::query::{Query, QueryAs, QueryScalar};
-use sqlx::{Database, FromRow, SqlSafeStr};
+use sqlx::{Connection as _, Database, FromRow, Pool, SqlSafeStr};
 use thiserror::Error;
 use url::Url;
 
@@ -93,41 +97,50 @@ where
     sqlx::query_scalar(sql)
 }
 
+/// Brings the database that a pool opens up to date with the migrations in a directory.
+///
+/// Processes that open one SQLite database apply its migrations one at a time.
 #[macro_export]
 macro_rules! __atuin_db_migrate {
-    ($pool:expr, $dir:literal) => {
-        $crate::__atuin_db_migrate!(
-            $pool,
-            with = {
-                #[allow(clippy::disallowed_macros)]
-                let migrator = ::sqlx::migrate!($dir);
-                migrator
-            }
-        )
-    };
-    ($pool:expr,with = $migrator:expr) => {{
-        let pool = $pool;
-        let migrator = $migrator;
-        async move {
-            migrator.run(pool).await?;
-            let mut conn = ::sqlx::Acquire::acquire(pool)
-                .await
-                .map_err(::sqlx::migrate::MigrateError::Execute)?;
-            // Unfortunately this is necessary. Sqlx caches statements, so if you do something like
-            // "SELECT * FROM foobar" where foobar has columns foo and bar, sqlx will cache the
-            // "compiled" statement.
-            //
-            // This results in nastiness with migrations -- you _just_ ran a migration, so you need
-            // to effectively clear the cached statements:
-            //
-            // See https://github.com/transact-rs/sqlx/issues/2517
-            ::sqlx::Connection::clear_cached_statements(&mut *conn).await?;
-            ::core::result::Result::<(), ::sqlx::migrate::MigrateError>::Ok(())
-        }
+    ($pool:expr, $dir:literal) => {{
+        #[allow(clippy::disallowed_macros)]
+        let migrator = ::sqlx::migrate!($dir);
+        $crate::db::run_migrations($pool, migrator)
     }};
 }
 
 pub use __atuin_db_migrate as migrate;
+
+/// Runs `migrator` on the database that `pool` opens. Use [`migrate!`] instead.
+#[doc(hidden)]
+pub async fn run_migrations<DB>(pool: &Pool<DB>, migrator: Migrator) -> Result<(), MigrateError>
+where
+    DB: Database + HasStatementCache,
+    DB::Connection: Migrate,
+{
+    // sqlx locks Postgres and MySQL itself, but it has no lock for SQLite.
+    #[cfg(feature = "sqlite")]
+    if let Some(pool) = (pool as &dyn Any).downcast_ref::<sqlx::SqlitePool>() {
+        sqlite::migrate(pool, &migrator).await?;
+        return clear_cached_statements(pool).await;
+    }
+    migrator.run(pool).await?;
+    clear_cached_statements(pool).await
+}
+
+/// Clears the statements that a connection of `pool` prepared before a migration.
+///
+/// sqlx caches each prepared statement with its columns, so a statement prepared before a migration
+/// would keep reading the columns as they were. See
+/// <https://github.com/transact-rs/sqlx/issues/2517>.
+async fn clear_cached_statements<DB>(pool: &Pool<DB>) -> Result<(), MigrateError>
+where
+    DB: Database + HasStatementCache,
+{
+    let mut conn = pool.acquire().await.map_err(MigrateError::Execute)?;
+    conn.clear_cached_statements().await?;
+    Ok(())
+}
 
 /// A sqlite connection string.
 #[derive(Clone, PartialEq, Eq)]

@@ -22,7 +22,7 @@ use tokio::time::Instant;
 #[cfg(test)]
 use super::hooks::WarmStep;
 use super::message_enricher::{MessageEnricher, SYNTHETIC};
-use super::{AppendError, CaptureLocks, Sink, StoreState};
+use super::{AppendError, CaptureLock, Sink, StoreState};
 
 /// Backoff bounds for retrying a harness listener. One whose session directory does not exist yet
 /// is looked for again at least every [`LISTENER_NOT_FOUND_MAX`].
@@ -229,8 +229,8 @@ async fn capture(
                         %session,
                         "capturing an ai-session line panicked; passing over it"
                     );
-                    // Its bookkeeping may be half set up (not warmed yet, or half captured): set
-                    // up again from what the sidecar holds of the session, whichever read of its
+                    // Its bookkeeping may be half set up (not warmed yet, or half captured): set up
+                    // again from what the thread tables hold of the session, whichever read of its
                     // transcript this is, as the lines after this one follow what is stored. Rows
                     // waiting for a timestamp are stored first, as on a restart.
                     untimed.remove(&session);
@@ -339,7 +339,7 @@ pub(super) async fn store(
     }
     // ponytail: one checkpoint write per row; batch per session on idle if it shows up in
     // profiles.
-    if let Err(e) = sink.sidecar.set_checkpoint(&enricher.handle(session), checkpoint).await {
+    if let Err(e) = sink.records.db().set_checkpoint(&enricher.handle(session), checkpoint).await {
         tracing::warn!(?e, "failed to record ai-session checkpoint");
     }
 }
@@ -400,24 +400,24 @@ impl Start {
 /// The checkpoint handed to each session `events()` has (re)opened and not yielded from since.
 type Opened = Arc<Mutex<HashMap<SessionId, Option<Checkpoint>>>>;
 
-/// Set a session's bookkeeping up for a fresh read of its transcript from what the sidecar holds
-/// of it: for one read from the beginning, whose every line replays, only its stored parent
+/// Set a session's bookkeeping up for a fresh read of its transcript from what the thread tables
+/// hold of it: for one read from the beginning, whose every line replays, only its stored parent
 /// ([`MessageEnricher::begin`]); for one resumed past its start, which replays none of the lines
 /// before it, everything they set up ([`MessageEnricher::resume`]).
 ///
-/// The sidecar is read as capture's dedup gate reads it: with the store ready, under capture's
-/// locks (see [`Sink::lock_ready`]), waiting out a rebuild or a forget of this host's rows, and
-/// pausing while the store is unavailable. Read while a wipe had emptied it and no replay had
-/// refilled it yet, the bookkeeping would be warmed from a sidecar missing the session's rows:
-/// identical id-less lines would count from ordinal 0 again, so a genuinely new one would take
-/// the id of one stored before and be dropped as its duplicate, and rows would be pushed (and
-/// synced) with the session's title, parent or last timestamp missing. Read whole under the
+/// The thread tables are read as capture's dedup gate reads them: with the store ready, under
+/// capture's locks (see [`Sink::lock_ready`]), waiting out a rebuild or a forget of this host's
+/// rows, and pausing while the store is unavailable. Read while a wipe had emptied them and no
+/// replay had refilled them yet, the bookkeeping would be warmed from thread tables missing the
+/// session's rows: identical id-less lines would count from ordinal 0 again, so a genuinely new one
+/// would take the id of one stored before and be dropped as its duplicate, and rows would be pushed
+/// (and synced) with the session's title, parent or last timestamp missing. Read whole under the
 /// locks, it is also never half from before a wipe and half from after.
 ///
 /// For the same reason a warm-up whose repair or any read fails is not taken as a partial (or
 /// empty) view: it releases the locks, waits a backoff and warms up again, until it has every
 /// read, as capture waits out an unavailable store rather than read past it. Nothing of the
-/// session is captured (or checkpointed) meanwhile, so no line is lost; a sidecar that keeps
+/// session is captured (or checkpointed) meanwhile, so no line is lost; a database that keeps
 /// failing holds this harness's capture, as an unavailable store does.
 ///
 /// A wipe after the warm-up does not make it stale: the replay that ends it restores every row
@@ -430,11 +430,10 @@ pub(super) async fn warm(
     start: Start,
 ) {
     enricher.restart(session);
-    let backoff = sink.warm_backoff();
+    let mut delays = sink.warm_backoff().delays();
     let mut state = sink.state.clone();
-    let mut failures = 0;
     loop {
-        let Ok(locks) = sink.lock_ready().await else {
+        let Ok(guard) = sink.lock_ready().await else {
             tracing::debug!(%session, "ai-session store unavailable; warm-up paused until ready");
             if state.wait_for(|state| *state == StoreState::Ready).await.is_err() {
                 // The store's state can no longer change: nothing will be appended either.
@@ -442,16 +441,15 @@ pub(super) async fn warm(
             }
             continue;
         };
-        match warm_once(sink, enricher, session, start, locks).await {
+        match warm_once(sink, enricher, session, start, guard).await {
             Ok(()) => return,
             Err(e) => {
-                failures += 1;
-                let delay = backoff.delay(failures);
+                let delay = delays.next_delay();
                 tracing::warn!(
                     ?e,
                     %session,
                     ?delay,
-                    "failed to warm an ai-session up from the sidecar; retrying"
+                    "failed to warm an ai-session up from the threads database; retrying"
                 );
                 tokio::time::sleep(delay).await;
             }
@@ -459,7 +457,7 @@ pub(super) async fn warm(
     }
 }
 
-/// One try of [`warm`], holding capture's `locks`: `session`'s bookkeeping set up in `enricher`
+/// One try of [`warm`], holding capture's `guard`: `session`'s bookkeeping set up in `enricher`
 /// for a read starting at `start`, or the error that kept it from being read. An import reads each
 /// session from its start this way too, so its rows name the parent capture's would.
 pub(super) async fn warm_once(
@@ -467,7 +465,7 @@ pub(super) async fn warm_once(
     enricher: &mut MessageEnricher,
     session: &SessionId,
     start: Start,
-    locks: CaptureLocks,
+    guard: CaptureLock,
 ) -> Result<(), WarmError> {
     let handle = enricher.handle(session);
     let Warmed {
@@ -475,7 +473,7 @@ pub(super) async fn warm_once(
         titles,
         last,
         synthetic,
-    } = read_warm(sink, &handle, locks, start).await?;
+    } = read_warm(sink, &handle, guard, start).await?;
     match start {
         Start::Beginning => enricher.begin(session, row.as_ref()),
         Start::Resumed => {
@@ -485,7 +483,7 @@ pub(super) async fn warm_once(
     Ok(())
 }
 
-/// What a resumed session's warm-up reads from the sidecar.
+/// What a resumed session's warm-up reads from the threads database.
 pub(super) struct Warmed {
     pub(super) row: Option<Session>,
     pub(super) titles: Vec<TitleChange>,
@@ -496,30 +494,23 @@ pub(super) struct Warmed {
 #[derive(Debug, thiserror::Error)]
 pub(super) enum WarmError {
     #[error(transparent)]
-    Repair(#[from] AppendError),
-    #[error(transparent)]
     Read(#[from] DbError),
     #[cfg(test)]
     #[error("injected warm-up failure")]
     Injected,
 }
 
-/// Read what [`warm`] needs from the sidecar for a read starting at `start`, holding capture's
-/// `locks` (released on return, whether the reads failed or not): for one from the beginning, the
-/// session's row alone.
+/// Reads the session metadata that [`warm`] needs for `handle` starting at `start`, holding the
+/// capture lock across all queries.
 pub(super) async fn read_warm(
     sink: &Sink,
     handle: &HarnessSession,
-    (mut pending, local): CaptureLocks,
+    guard: CaptureLock,
     start: Start,
 ) -> Result<Warmed, WarmError> {
-    // A row capture pushed but did not project is one of the session's the reads must see.
-    #[cfg(test)]
-    inject(sink, WarmStep::Repair).await?;
-    sink.repair(&mut pending).await?;
     #[cfg(test)]
     inject(sink, WarmStep::Session).await?;
-    let row = sink.sidecar.get_session(handle).await?;
+    let row = sink.records.db().get_session(handle).await?;
     if start == Start::Beginning {
         return Ok(Warmed {
             row,
@@ -530,15 +521,14 @@ pub(super) async fn read_warm(
     }
     #[cfg(test)]
     inject(sink, WarmStep::Last).await?;
-    let last = sink.sidecar.last_message(handle).await?;
+    let last = sink.records.db().last_message(handle).await?;
     #[cfg(test)]
     inject(sink, WarmStep::Synthetic).await?;
-    let synthetic = sink.sidecar.source_ids_with_prefix(handle, SYNTHETIC).await?;
+    let synthetic = sink.records.db().source_ids_with_prefix(handle, SYNTHETIC).await?;
     #[cfg(test)]
     inject(sink, WarmStep::Titles).await?;
-    let titles = sink.sidecar.title_changes(handle).await?;
-    drop(local);
-    drop(pending);
+    let titles = sink.records.db().title_changes(handle).await?;
+    drop(guard);
     Ok(Warmed {
         row,
         titles,
@@ -558,7 +548,7 @@ async fn inject(sink: &Sink, step: WarmStep) -> Result<(), WarmError> {
 
 /// The checkpoint stored for a session, if any; the session checks it against its source itself.
 async fn checkpoint_of(sink: &Sink, kind: HarnessKind, session: &SessionId) -> Option<Checkpoint> {
-    sink.sidecar.checkpoint(&handle_of(kind, session)).await.unwrap_or_else(|e| {
+    sink.records.db().checkpoint(&handle_of(kind, session)).await.unwrap_or_else(|e| {
         tracing::warn!(?e, %session, "failed to read ai-session checkpoint; reading from the start");
         None
     })
@@ -599,16 +589,16 @@ mod tests {
     async fn sink() -> Sink {
         use atuin_client::ai_session::{AiSessionDatabase, AiSessionStore};
         use atuin_client::record::sqlite_store::SqliteStore;
-        use atuin_common::encryption::paseto_v4::Key;
         use atuin_domain::record::HostId;
 
         let store = SqliteStore::in_memory(super::super::NOP_STORE_TIMEOUT).await.unwrap();
+        let db = AiSessionDatabase::from_store(&store).unwrap();
         let records = AiSessionStore::builder()
             .store(store)
+            .db(db)
             .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
             .build();
-        Sink::new(records, AiSessionDatabase::in_memory().await.unwrap())
+        Sink::new(records)
     }
 
     /// After a restart the session still knows every source's title: a generated title, then
@@ -675,7 +665,7 @@ mod tests {
         let check = async {
             let row = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
-                    if let Some(row) = sink.sidecar.get_session(&handle).await.unwrap() {
+                    if let Some(row) = sink.records.db().get_session(&handle).await.unwrap() {
                         return row;
                     }
                     tokio::time::sleep(GRACE / 10).await;
@@ -689,7 +679,7 @@ mod tests {
         };
         tokio::join!(run, check);
         // Checkpointed once the row is stored, by the time capture ends.
-        assert_eq!(sink.sidecar.checkpoint(&handle).await.unwrap(), Some(at(40)));
+        assert_eq!(sink.records.db().checkpoint(&handle).await.unwrap(), Some(at(40)));
     }
 
     /// Rows waiting for a timestamp wait while the harness's capture is busy with other
@@ -727,7 +717,7 @@ mod tests {
 
         let handle = handle_of(HarnessKind::ClaudeCode, &SessionId::from("s1".to_owned()));
         let rows: Vec<Message> =
-            futures::TryStreamExt::try_collect(sink.sidecar.messages(&handle)).await.unwrap();
+            futures::TryStreamExt::try_collect(sink.records.db().messages(&handle)).await.unwrap();
         let u1 = rows.iter().find(|row| row.source_id.as_ref() == "u1").expect("u1 stored");
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row.timestamp == u1.timestamp), "{rows:?}");
@@ -777,7 +767,7 @@ mod tests {
 
         capture(HarnessKind::ClaudeCode, &sink, rx, &Opened::default(), UNTIMED_GRACE).await;
         assert_eq!(stored(&sink).await, ["u2"]);
-        assert_eq!(sink.sidecar.checkpoint(&handle).await.unwrap(), Some(at(200)));
+        assert_eq!(sink.records.db().checkpoint(&handle).await.unwrap(), Some(at(200)));
     }
 
     /// A line whose capture panics before its resumed session is warmed up leaves the session to
@@ -801,7 +791,7 @@ mod tests {
                 sink.append(row).await.unwrap();
             }
         }
-        sink.sidecar.set_checkpoint(&handle, at(100)).await.unwrap();
+        sink.records.db().set_checkpoint(&handle, at(100)).await.unwrap();
         sink.hooks = Some(Arc::new(PanicOnce::default()));
 
         let (tx, rx) = futures::channel::mpsc::unbounded();
@@ -964,7 +954,7 @@ mod tests {
         store(&sink, &enricher, &mut stuck, &mut held, &session, rows, at(100)).await;
         assert_eq!(held.get(&session).map(Vec::len), Some(1));
         assert_eq!(stored(&sink).await, ["u1"]);
-        assert_eq!(sink.sidecar.checkpoint(&handle).await.unwrap(), None);
+        assert_eq!(sink.records.db().checkpoint(&handle).await.unwrap(), None);
 
         // Stored at last: the checkpoint moves on.
         let rows = enricher.capture(&session, &line(&turn("u2", Some("u1"), 2)));
@@ -973,7 +963,7 @@ mod tests {
         let ids = stored(&sink).await;
         assert_eq!(ids.len(), 3, "{ids:?}");
         assert!(ids.iter().any(|id| id.starts_with(SYNTHETIC)), "the title: {ids:?}");
-        assert_eq!(sink.sidecar.checkpoint(&handle).await.unwrap(), Some(at(200)));
+        assert_eq!(sink.records.db().checkpoint(&handle).await.unwrap(), Some(at(200)));
     }
 
     /// The source ids stored for session `s1`, sorted.
@@ -981,7 +971,7 @@ mod tests {
         use futures::TryStreamExt;
 
         let handle = handle_of(HarnessKind::ClaudeCode, &SessionId::from("s1".to_owned()));
-        let rows: Vec<Message> = sink.sidecar.messages(&handle).try_collect().await.unwrap();
+        let rows: Vec<Message> = sink.records.db().messages(&handle).try_collect().await.unwrap();
         let mut ids: Vec<String> = rows.into_iter().map(|m| m.source_id.to_string()).collect();
         ids.sort();
         ids
@@ -1112,7 +1102,7 @@ mod tests {
             assert_eq!(after, want, "u2 and u4 stay; the title line is not stored twice");
             assert_eq!(after.iter().filter(|id| id.starts_with(SYNTHETIC)).count(), 1);
             let handle = handle_of(HarnessKind::ClaudeCode, &SessionId::from("s1".to_owned()));
-            let at = sink.sidecar.checkpoint(&handle).await.unwrap().unwrap().at;
+            let at = sink.records.db().checkpoint(&handle).await.unwrap().unwrap().at;
             assert_eq!(at, new.len() as u64, "checkpointed at the new file's end");
         };
         tokio::select! {

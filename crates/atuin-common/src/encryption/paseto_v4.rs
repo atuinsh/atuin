@@ -347,9 +347,9 @@ impl Key {
         let mut file = key_file_options().create(true).truncate(true).open(path)?;
         file.write_all(self.encode().dangerously_leak_secret().as_bytes())?;
         file.sync_all()?;
-        // The mode only applies on creation, so tighten a key file written before it was set.
-        // This goes after the write: callers re-encrypt the store first, so a failed chmod must
-        // not leave the file truncated without the new key.
+        // The mode only applies on creation, so tighten a key file that was written before the
+        // mode was set. Changing permissions after the write ensures that a failed chmod cannot
+        // leave the file truncated without the new key.
         #[cfg(unix)]
         file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(KEY_FILE_MODE))?;
 
@@ -492,6 +492,11 @@ mod cek {
         Paseto(#[from] rusty_paserk::PasetoError),
     }
 
+    #[derive(Deserialize)]
+    struct KidOnly {
+        kid: PaserkV4KeyId,
+    }
+
     /// Structure which contains the content encryption key.
     #[derive(Serialize, Deserialize)]
     pub struct Json {
@@ -527,6 +532,12 @@ mod cek {
             let wrapping_key: rusty_paserk::Key<rusty_paserk::V4, rusty_paserk::Local> = key.into();
             Ok(wpk.unwrap_key(&wrapping_key)?.into())
         }
+
+        /// Parse the wrapping key id from the `kid` field of a serialized CEK envelope.
+        #[must_use]
+        pub fn key_id(encrypted_json: &str) -> Option<PaserkV4KeyId> {
+            serde_json::from_str::<KidOnly>(encrypted_json).ok().map(|parsed| parsed.kid)
+        }
     }
 }
 
@@ -548,6 +559,18 @@ pub struct EncryptedData {
     /// On the wire as `content_encryption_key` for the same backwards-compatibility reason.
     #[serde(rename = "content_encryption_key", alias = "cek")]
     pub cek: String,
+}
+
+impl EncryptedData {
+    /// Returns the wrapping key id from the `kid` field of [`Self::cek`].
+    ///
+    /// Only the `kid` field of the JSON object in [`Self::cek`] is decoded, so callers can check
+    /// the wrapping key id before decrypting. The method returns `None` if [`Self::cek`] is
+    /// invalid JSON or lacks a valid PASERK v4 local key id.
+    #[must_use]
+    pub fn key_id(&self) -> Option<PaserkV4KeyId> {
+        cek::Json::key_id(&self.cek)
+    }
 }
 
 /// [`EncryptedData`] in its storage form.
@@ -660,12 +683,13 @@ pub enum DecryptionError {
     Base64(#[from] base64::DecodeError),
 }
 
-#[derive(Debug, Error)]
-pub enum ReencryptionError {
-    #[error("unexpected error decrypting CEK: {_0}")]
-    CekDec(cek::DecryptionError),
-    #[error("unexpected error encrypting CEK: {_0}")]
-    CekEnc(cek::EncryptionError),
+impl DecryptionError {
+    /// Returns `true` when decryption failed because the wrapping key id in the CEK envelope
+    /// differed from the decryption key id.
+    #[must_use]
+    pub const fn is_mismatched_key(&self) -> bool {
+        matches!(self, Self::Cek(cek::DecryptionError::MismatchedKey { .. }))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -818,23 +842,9 @@ where
     Ok(decoded)
 }
 
-pub fn reencrypt_sync(
-    data: &EncryptedData,
-    old_key: &Key,
-    new_key: &Key,
-) -> Result<EncryptedData, ReencryptionError> {
-    Ok(EncryptedData {
-        raw: data.raw.clone(),
-        cek: cek::Json::encrypt(
-            &(cek::Json::decrypt(&data.cek, old_key).map_err(ReencryptionError::CekDec)?),
-            new_key,
-        )
-        .map_err(ReencryptionError::CekEnc)?,
-    })
-}
-
 #[cfg(test)]
 mod test {
+    use proptest::prelude::*;
     use rstest::{fixture, rstest};
 
     use super::*;
@@ -1058,5 +1068,141 @@ mod test {
             })
             .is_err()
         );
+    }
+
+    #[rstest]
+    fn key_id_matches_encrypting_key(key: Key) {
+        let encrypted = encrypt_sync(b"hello", None, &key).expect("encryption succeeds");
+
+        assert_eq!(encrypted.key_id(), Some(key.key_id()));
+        assert_ne!(encrypted.key_id(), Some(Key::from([9u8; 32]).key_id()));
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::not_json("not json")]
+    #[case::empty_object("{}")]
+    #[case::bad_kid(r#"{"wpk":"k4.local-wrap.pie.abc","kid":"not-a-kid"}"#)]
+    #[case::wrong_type(r#"{"kid":123}"#)]
+    fn key_id_returns_none_for_malformed_cek(#[case] cek: &str) {
+        let data = EncryptedData {
+            raw: String::new(),
+            cek: cek.to_owned(),
+        };
+
+        assert!(data.key_id().is_none());
+    }
+
+    #[rstest]
+    #[case::missing_wpk(None)]
+    #[case::invalid_wpk(Some("not-a-wrapped-key"))]
+    fn key_id_decodes_kid_when_wpk_is_missing_or_invalid(key: Key, #[case] wpk: Option<&str>) {
+        let expected = key.key_id();
+        let cek = match wpk {
+            Some(wpk) => serde_json::json!({
+                "wpk": wpk,
+                "kid": expected.to_string(),
+            })
+            .to_string(),
+            None => serde_json::json!({
+                "kid": expected.to_string(),
+            })
+            .to_string(),
+        };
+        let data = EncryptedData {
+            raw: String::new(),
+            cek,
+        };
+
+        assert_eq!(data.key_id(), Some(expected));
+    }
+
+    enum DecryptionFailureCase {
+        WrongKey,
+        TamperedCiphertext,
+        WrongImplicitAssertion,
+        MalformedCek,
+        TamperedWrappedKey,
+    }
+
+    #[rstest]
+    #[case::wrong_key(DecryptionFailureCase::WrongKey)]
+    #[case::tampered_ciphertext(DecryptionFailureCase::TamperedCiphertext)]
+    #[case::wrong_implicit_assertion(DecryptionFailureCase::WrongImplicitAssertion)]
+    #[case::malformed_cek(DecryptionFailureCase::MalformedCek)]
+    #[case::tampered_wrapped_key(DecryptionFailureCase::TamperedWrappedKey)]
+    fn is_mismatched_key_distinguishes_wrong_key_from_corruption(
+        key: Key,
+        #[case] failure_case: DecryptionFailureCase,
+    ) {
+        let err = match failure_case {
+            DecryptionFailureCase::WrongKey => {
+                let encrypted = encrypt_sync(b"hello", None, &key).expect("encryption succeeds");
+                let wrong_key = Key::from([9u8; 32]);
+                decrypt_sync(&encrypted, None, &wrong_key)
+                    .expect_err("decryption with a different key must fail")
+            }
+            DecryptionFailureCase::TamperedCiphertext => {
+                let mut encrypted =
+                    encrypt_sync(b"hello", None, &key).expect("encryption succeeds");
+                let mut raw_bytes = encrypted.raw.into_bytes();
+                let target = raw_bytes.len() - 4;
+                raw_bytes[target] = if raw_bytes[target] == b'A' {
+                    b'B'
+                } else {
+                    b'A'
+                };
+                encrypted.raw = String::from_utf8(raw_bytes).expect("token remains ASCII");
+                decrypt_sync(&encrypted, None, &key)
+                    .expect_err("decryption of tampered ciphertext must fail")
+            }
+            DecryptionFailureCase::WrongImplicitAssertion => {
+                let encrypted = encrypt_sync(b"hello", ImplicitAssertion::from("a"), &key)
+                    .expect("encryption succeeds");
+                decrypt_sync(&encrypted, ImplicitAssertion::from("b"), &key)
+                    .expect_err("decryption with a different implicit assertion must fail")
+            }
+            DecryptionFailureCase::MalformedCek => {
+                let mut encrypted =
+                    encrypt_sync(b"hello", None, &key).expect("encryption succeeds");
+                encrypted.cek = "not json".into();
+                decrypt_sync(&encrypted, None, &key)
+                    .expect_err("decryption with malformed CEK JSON must fail")
+            }
+            DecryptionFailureCase::TamperedWrappedKey => {
+                let mut encrypted =
+                    encrypt_sync(b"hello", None, &key).expect("encryption succeeds");
+                let prefix = "k4.local-wrap.pie.";
+                let offset =
+                    encrypted.cek.find(prefix).expect("CEK JSON contains wrapped key prefix")
+                        + prefix.len();
+                let mut cek_bytes = encrypted.cek.into_bytes();
+                cek_bytes[offset] = if cek_bytes[offset] == b'A' {
+                    b'B'
+                } else {
+                    b'A'
+                };
+                encrypted.cek = String::from_utf8(cek_bytes).expect("CEK JSON remains ASCII");
+                decrypt_sync(&encrypted, None, &key)
+                    .expect_err("decryption with a tampered wrapped key must fail")
+            }
+        };
+
+        let expected_mismatch = matches!(failure_case, DecryptionFailureCase::WrongKey);
+        assert_eq!(err.is_mismatched_key(), expected_mismatch);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[rstest]
+        fn key_id_round_trips_for_arbitrary_keys_and_payloads(
+            key_bytes in any::<[u8; 32]>(),
+            payload in proptest::collection::vec(any::<u8>(), 0..=128),
+        ) {
+            let key = Key::from(key_bytes);
+            let encrypted = encrypt_sync(&payload, None, &key).expect("encryption succeeds");
+            prop_assert_eq!(encrypted.key_id(), Some(key.key_id()));
+        }
     }
 }

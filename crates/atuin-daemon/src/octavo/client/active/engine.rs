@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 use std::num::NonZeroU32;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use atuin_client::ai_session::{AiSessionStore, Loaded, Message};
+use atuin_client::ai_session::{AiSessionStore, LoadError, Loaded, Message};
+use atuin_client::legacy_migration::LegacyMigrationTask;
 use atuin_client::record::decode::map_parallel;
 use atuin_common::futures::{Backoff, Debounce, Delays};
 use atuin_domain::record::{HostId, RecordId, RecordIdx, RecordSeriesKey, RecordTag};
@@ -76,6 +77,7 @@ impl UploadEngine {
         hub: HubClient,
         handle: DaemonHandle,
         records: AiSessionStore,
+        migration: LegacyMigrationTask,
         wake: Arc<Notify>,
         starts: Starts,
     ) -> Self {
@@ -84,7 +86,7 @@ impl UploadEngine {
             queue,
             hub,
             handle,
-            records,
+            records: ThreadRecords { records, migration },
             wake,
             logins: Notify::new(),
             logins_heard: AtomicU64::new(0),
@@ -234,12 +236,45 @@ impl Background {
     }
 }
 
+/// The thread records that the engine reads, once the legacy migration has ended.
+///
+/// A record that the migration hasn't decoded yet reads as [`Loaded::Held`], and a held message
+/// waits for a restart. Reads wait for the migration, so that the engine uploads migrated
+/// messages without a restart.
+struct ThreadRecords {
+    records: AiSessionStore,
+    migration: LegacyMigrationTask,
+}
+
+impl ThreadRecords {
+    /// See [`AiSessionStore::load`].
+    async fn load(&self, ids: &[RecordId]) -> Result<Vec<(RecordId, Loaded)>, LoadError> {
+        self.migration.finished().await;
+        self.records.load(ids).await
+    }
+
+    /// See [`AiSessionStore::page`].
+    async fn page(
+        &self,
+        series: &RecordSeriesKey,
+        range: Range<RecordIdx>,
+        limit: u64,
+    ) -> Result<Vec<(RecordIdx, RecordId, Loaded)>, LoadError> {
+        self.migration.finished().await;
+        self.records.page(series, range, limit).await
+    }
+
+    fn host_id(&self) -> HostId {
+        self.records.host_id()
+    }
+}
+
 struct EngineInner {
     queue: UploadQueue,
     hub: HubClient,
     handle: DaemonHandle,
     /// Where queued thread messages are read from.
-    records: AiSessionStore,
+    records: ThreadRecords,
     wake: Arc<Notify>,
     /// Notified at each `atuin login`, which sends a pass that failed, or one waiting, at once.
     logins: Notify,
@@ -255,8 +290,11 @@ impl EngineInner {
     }
 
     async fn send_forever(&self) {
-        // Held messages wait for a key or a build this daemon didn't start with, which only a
-        // restart loads.
+        // Held messages wait for a restart. A message is held if its record needs a key or a build
+        // that this daemon didn't start with. The engine reads records only after the legacy
+        // migration has ended, so that records that the migration decodes reach Octavo without a
+        // restart. If the migration fails, the records that it left pending also read as held.
+        // These records wait for a restart, even if the sync worker migrates them later.
         if let Err(err) = self.queue.release_held_thread_messages().await {
             tracing::warn!(?err, "failed to release held thread messages; they wait for a restart");
         }
@@ -813,14 +851,13 @@ impl EngineInner {
         upload_thread_messages(&self.queue, login, converted(ready).await).await
     }
 
-    /// The idx of the last record stored of `host`'s thread series, if it has one.
+    /// Returns the index of the last stored record in `host`'s thread series, if one exists.
     async fn thread_tail(&self, host: HostId) -> Result<Option<RecordIdx>, RetryLater> {
         let series = RecordSeriesKey::new(host, RecordTag::AiSession);
-        let tail = self.handle.store().last(&series).await.map_err(|err| {
+        self.handle.store().last_idx(&series).await.map_err(|err| {
             tracing::warn!(?err, "failed to read a thread series' tail; retrying later");
             RetryLater
-        })?;
-        Ok(tail.map(|tail| tail.idx))
+        })
     }
 
     async fn advance_backfill(
@@ -1039,9 +1076,58 @@ fn record_id(message: &pb::CapturedThreadMessage) -> Option<Uuid> {
 
 #[cfg(test)]
 mod tests {
+    use atuin_client::ai_session::AiSessionDatabase;
+    use atuin_client::legacy_migration::test_support::{
+        StoreWriteLock, push_legacy_thread_record, sample_thread_message,
+    };
+    use atuin_client::record::sqlite_store::SqliteStore;
+    use atuin_common::encryption::paseto_v4::Key;
     use rstest::rstest;
 
     use super::*;
+    use crate::test_support::settings_in;
+
+    /// A thread message that is pending when the engine starts reaches the engine's reads once the
+    /// legacy migration has decoded the message, so that the message isn't held until a restart.
+    #[rstest]
+    #[tokio::test]
+    async fn thread_reads_wait_for_the_legacy_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Arc::new(settings_in(dir.path()));
+        let store = SqliteStore::new(settings.store_path(), Duration::from_secs(5)).await.unwrap();
+        let host_id = settings.host_id().await.unwrap();
+        let key = Key::generate();
+        let message = sample_thread_message("pending", "line-1");
+        let message_id = message.id;
+        push_legacy_thread_record(&store, host_id, &key, message).await;
+        let records = AiSessionStore::builder()
+            .store(store.clone())
+            .db(AiSessionDatabase::from_store(&store).unwrap())
+            .host_id(host_id)
+            .build();
+        let series = RecordSeriesKey::new(host_id, RecordTag::AiSession);
+        let pending = records.page(&series, 0..1, 1).await.unwrap();
+        assert!(matches!(pending[..], [(_, _, Loaded::Held)]));
+
+        let lock = StoreWriteLock::hold(&settings.store_path());
+        let migration = LegacyMigrationTask::spawn(store, settings, key).await.unwrap();
+        let thread_records = Arc::new(ThreadRecords { records, migration });
+        let reading = tokio::spawn({
+            let thread_records = Arc::clone(&thread_records);
+            async move {
+                let page = thread_records.page(&series, 0..1, 1).await.unwrap();
+                let loaded = thread_records.load(&[page[0].1]).await.unwrap();
+                (page, loaded)
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!reading.is_finished(), "the reads wait for the migration");
+        drop(lock);
+
+        let (page, loaded) = reading.await.unwrap();
+        assert!(matches!(&page[..], [(_, _, Loaded::Message(read))] if read.id == message_id));
+        assert!(matches!(&loaded[..], [(_, Loaded::Message(read))] if read.id == message_id));
+    }
 
     /// Live work that left threads to look up has the next pass go at once, however the
     /// background work after it went.
@@ -1123,6 +1209,7 @@ mod tests {
 
     /// Once over, a backoff no pass took up must not end every wait after it, or a run loop with
     /// no login spins.
+    #[rstest]
     #[tokio::test(start_paused = true)]
     async fn a_backoff_ends_one_wait() {
         let mut background = Background::default();

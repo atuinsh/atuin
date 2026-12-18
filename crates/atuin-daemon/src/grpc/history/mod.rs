@@ -243,14 +243,13 @@ impl GrpcService for Service {
         &self,
         _request: Request<CompactStoreRequest>,
     ) -> Result<Response<CompactStoreReply>, Status> {
-        let rewritten = self
-            .daemon_handle
+        self.daemon_handle
             .store()
             .compact()
             .await
             .map_err(|e| Status::internal(format!("compact did not complete: {e}")))?;
 
-        Ok(Response::new(CompactStoreReply { rewritten }))
+        Ok(Response::new(CompactStoreReply {}))
     }
 
     #[instrument(skip_all, level = Level::TRACE)]

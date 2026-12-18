@@ -1,5 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use crate::record::sqlite_store::{LegacyDatabase, SqliteStore};
 use crate::settings::Settings;
 
 pub mod model;
@@ -8,48 +9,59 @@ mod store;
 pub use store::*;
 mod database;
 pub use database::*;
+#[cfg(all(feature = "ai", feature = "sync"))]
+mod sync;
+#[cfg(all(feature = "ai", feature = "sync"))]
+pub(crate) use sync::Threads;
 
-/// The sidecar's name before threads; [`migrate_sidecar_name`] moves it.
+/// The legacy sidecar file that `atuin config enable smolqlite` created.
+///
+/// The `atuin config enable smolqlite` of earlier versions replaced `threads.db` with this file, so
+/// this file holds the newest checkpoints.
+const LEGACY_PACKED_SIDECAR: &str = "threads-smolqlite.db";
+
+/// The oldest legacy sidecar file name, which [`legacy_sidecar_candidates`] lists last.
 const LEGACY_SIDECAR: &str = "ai_session_sidecar.db";
 
-/// Where the daemon keeps the threads sidecar that is in use (see [`ThreadsFiles`]).
-#[must_use]
-pub fn sidecar_path(settings: &Settings) -> PathBuf {
-    ThreadsFiles::new(settings).current()
+/// Returns the paths of the legacy sidecar database files that exist, newest first, unless `store`
+/// imported them already.
+///
+/// `threads-smolqlite.db` comes first, then `threads.db`, then `ai_session_sidecar.db`, so that the
+/// checkpoints of the newest file win when a migration copies several.
+pub async fn pending_legacy_sidecar_paths(
+    settings: &Settings,
+    store: &SqliteStore,
+) -> sqlx::Result<Vec<PathBuf>> {
+    if store.legacy_database_imported(LegacyDatabase::Threads).await? {
+        return Ok(Vec::new());
+    }
+    Ok(legacy_sidecar_paths(settings))
 }
 
-/// Whether the sidecar holds any thread to resume. The daemon makes the sidecar whether or not
-/// capture is on, so the sidecar can exist and still hold none.
-pub async fn sidecar_has_threads(settings: &Settings) -> Result<bool, DbError> {
-    let path = sidecar_path(settings);
-    if !path.exists() {
+/// Returns the paths at which earlier versions kept the legacy sidecar databases, newest first.
+#[must_use]
+pub fn legacy_sidecar_candidates(settings: &Settings) -> [PathBuf; 3] {
+    [
+        settings.data_dir.join(LEGACY_PACKED_SIDECAR),
+        settings.threads_db_path(),
+        settings.data_dir.join(LEGACY_SIDECAR),
+    ]
+}
+
+/// Returns the paths of the legacy sidecar database files that exist, newest first.
+fn legacy_sidecar_paths(settings: &Settings) -> Vec<PathBuf> {
+    legacy_sidecar_candidates(settings).into_iter().filter(|path| path.exists()).collect()
+}
+
+/// Returns whether the store at [`Settings::store_path`] contains any stored thread session.
+///
+/// Opens the database read-only and returns `Ok(false)` when the file does not exist yet.
+pub async fn has_threads(settings: &Settings) -> Result<bool, DbError> {
+    let store_path = settings.store_path();
+    if !store_path.exists() {
         return Ok(false);
     }
-    AiSessionDatabase::open_read_only(path).await?.has_sessions().await
-}
-
-/// Rename a legacy `ai_session_sidecar.db` to `threads.db`, for the daemon to call before it
-/// opens the sidecar. The WAL and shared-memory files move first and the database last, so a
-/// crash midway leaves the legacy database to finish moving on the next start.
-fn migrate_sidecar_name(data_dir: &Path) -> std::io::Result<()> {
-    let path = data_dir.join("threads.db");
-    let legacy = data_dir.join(LEGACY_SIDECAR);
-    if path.exists() || !legacy.exists() {
-        return Ok(());
-    }
-    for suffix in ["-wal", "-shm"] {
-        let from = PathBuf::from(format!("{}{suffix}", legacy.display()));
-        if from.exists() {
-            std::fs::rename(&from, format!("{}{suffix}", path.display()))?;
-        }
-    }
-    std::fs::rename(legacy, path)
-}
-
-/// Have the daemon reproject the sidecar from the whole record store on its next start, for
-/// commands that re-encrypt the records under it (which changes none of what they say).
-pub async fn invalidate_sidecar(settings: &Settings) -> Result<(), DbError> {
-    AiSessionDatabase::invalidate_projection(sidecar_path(settings)).await
+    AiSessionDatabase::open_read_only(store_path).await?.has_sessions().await
 }
 
 #[cfg(test)]
@@ -58,24 +70,66 @@ mod tests {
 
     use super::*;
 
+    /// Every legacy sidecar file that exists is listed, newest first, so that the newest
+    /// checkpoints win and every file is migrated and removed in one pass.
     #[rstest::rstest]
-    fn legacy_sidecar_moves_to_threads_db() {
+    #[case::none(&[], &[])]
+    #[case::oldest_name(&[LEGACY_SIDECAR], &[LEGACY_SIDECAR])]
+    #[case::threads_db_name(&["threads.db"], &["threads.db"])]
+    #[case::smolqlite_name(&[LEGACY_PACKED_SIDECAR], &[LEGACY_PACKED_SIDECAR])]
+    #[case::both_older_names(&[LEGACY_SIDECAR, "threads.db"], &["threads.db", LEGACY_SIDECAR])]
+    #[case::all(&[LEGACY_SIDECAR, "threads.db", LEGACY_PACKED_SIDECAR], &[
+        LEGACY_PACKED_SIDECAR,
+        "threads.db",
+        LEGACY_SIDECAR
+    ])]
+    fn legacy_sidecar_paths_lists_each_existing_file_newest_first(
+        #[case] present: &[&str],
+        #[case] expected: &[&str],
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let mut settings = Settings::utc();
         settings.data_dir = AbsPathBuf::new(dir.path().to_path_buf()).unwrap();
-        for name in [LEGACY_SIDECAR, "ai_session_sidecar.db-wal", "ai_session_sidecar.db-shm"] {
-            std::fs::write(dir.path().join(name), name).unwrap();
+        for name in present {
+            std::fs::write(dir.path().join(name), b"legacy").unwrap();
         }
-        assert_eq!(sidecar_path(&settings), dir.path().join(LEGACY_SIDECAR));
 
-        migrate_sidecar_name(dir.path()).unwrap();
+        let expected: Vec<_> = expected.iter().map(|name| dir.path().join(name)).collect();
+        assert_eq!(legacy_sidecar_paths(&settings), expected);
+    }
 
-        assert_eq!(sidecar_path(&settings), dir.path().join("threads.db"));
-        for suffix in ["", "-wal", "-shm"] {
-            let legacy = format!("{LEGACY_SIDECAR}{suffix}");
-            assert!(!dir.path().join(&legacy).exists());
-            let moved = dir.path().join(format!("threads.db{suffix}"));
-            assert_eq!(std::fs::read_to_string(moved).unwrap(), legacy);
-        }
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn has_threads_reads_store_db_and_handles_missing_file() {
+        use atuin_common::harnesstools::session::{Content, Role};
+        use atuin_domain::record::RecordId;
+        use jiff::Timestamp;
+
+        use crate::record::sqlite_store::SqliteStore;
+        use crate::settings::test_local_timeout;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::utc();
+        settings.data_dir = AbsPathBuf::new(dir.path().to_path_buf()).unwrap();
+
+        assert!(!has_threads(&settings).await.unwrap());
+
+        let store = SqliteStore::new(settings.store_path(), test_local_timeout()).await.unwrap();
+        let db = AiSessionDatabase::from_store(&store).unwrap();
+        assert!(!has_threads(&settings).await.unwrap());
+
+        let msg = Message::builder()
+            .id(RecordId(atuin_common::utils::uuid_v7()))
+            .session(HarnessSession {
+                harness: HarnessKind::ClaudeCode,
+                session: NativeSessionId::from("s1".to_owned()),
+            })
+            .source_id(SourceId::from("m1".to_owned()))
+            .timestamp(Timestamp::UNIX_EPOCH)
+            .role(Role::User)
+            .content(vec![Content::Text("hello".to_owned())])
+            .build();
+        db.append(&msg).await.unwrap();
+        assert!(has_threads(&settings).await.unwrap());
     }
 }

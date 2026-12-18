@@ -8,9 +8,15 @@ sync-version-mismatch = version mismatch: to sync, the server needs to run a new
 lua-config-orgs-deprecated = { $path } sets `orgs`, which is deprecated, as a project belongs to one organization. Atuin reads it as `{ $org }`, so write that instead.
 settings-path-empty = { $key } is empty, so Atuin uses its default
 settings-path-unexpanded = { $key }: failed to expand { $raw } ({ $error }), so Atuin uses it as written; write $$ for a literal $
-record-store-decrypt-failed = Failed to decrypt { $id }, deleting
 sync-upload-start = Uploading { $count } records to { $host }/{ $tag }
 sync-download-start = Downloading { $count } records from { $host }/{ $tag }
+store-pull-force = Forcing local overwrite!
+store-pull-clear = Clearing local store
+store-push-force = Forcing remote store overwrite!
+store-push-clear = Clearing remote store
 sync-packfile-unexpandable = skipping unexpandable packfile manifest { $manifest } (host { $host }, idx { $idx }): { $error }. you have lost data.
-history-records-skipped = skipped { $skipped } history records that could not be decrypted or decoded; run `atuin store verify` to check your store, and `atuin store purge` to remove broken records locally
+sync-records-skipped-wrong-key = { $count ->
+    [one] 1 record is encrypted with a key that this machine doesn't have
+   *[other] { $count } records are encrypted with a key that this machine doesn't have
+}
 import-bash-time-reversal = time reversal detected in Bash history; commands may be ordered incorrectly

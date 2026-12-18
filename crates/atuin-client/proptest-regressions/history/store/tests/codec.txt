@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc db731cf9f810b6b8a388a6134dbaac51e97247526186df04879d5f2d72c04d59 # shrinks to wire = WireHistory { version: One, id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], timestamp: 0, duration: 0, exit: -52738065772391, command: "\u{109d}.Aÿ", cwd: "6🣀𑙑É𞲛0𑂥𝒢Y¥S¥%\u{b82}\u{a01}!xⷋ𐔖𐃇&*/", session: " {?R\u{11300}i{9*O}Q>LÌ.𑙑\"WrⳊ", origin: "::gxo", deleted_at: Some(4925056417305347093), author: None, intent: Some(Some("ᜈ𝼪|'2&Ⱥ?𑌹/:|:ⷚ.𐫣ͿK.")), shell: None, author_kind: None, extra_fields: 0 }

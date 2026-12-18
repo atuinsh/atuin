@@ -141,6 +141,7 @@ pub async fn rebuild_from_a_large_store_body(rows: usize) {
         expected_ids.extend(batch.iter().map(|h| h.id));
         remaining -= batch.len();
     }
+    env.clear_live_history().await;
     report("seed store", rows, started);
     assert_eq!(env.active_rows().await, 0);
 

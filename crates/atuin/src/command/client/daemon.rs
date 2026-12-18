@@ -3,10 +3,9 @@ use std::io::{self, Write as _};
 use std::sync::Arc;
 use std::time::Duration;
 
-use atuin_client::database::Sqlite;
 use atuin_client::history::{History, HistoryId};
-use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::Settings;
+use atuin_client::stores::Stores;
 use atuin_common::userio;
 use atuin_daemon::client::{DaemonClientErrorKind, HistoryClient, classify_error};
 use atuin_daemon::grpc::versioning::{BUILD_STR, VersionMatchError};
@@ -98,10 +97,6 @@ impl Cmd {
             Some(SubCmd::Restart) => restart_cmd(&settings, false).await,
         }
     }
-}
-
-fn is_legacy_daemon_error(err: &eyre::Report) -> bool {
-    matches!(classify_error(err), DaemonClientErrorKind::Unimplemented)
 }
 
 pub(super) fn should_retry_after_error(err: &eyre::Report) -> bool {
@@ -242,39 +237,13 @@ async fn running_daemon_of_our_build(settings: &Settings) -> Option<ActiveServic
     Some(service)
 }
 
-/// How long a sync waits for the daemon to project the AI sessions it downloaded. A large store
-/// takes longer; the daemon carries on regardless.
-const PROJECT_SYNCED_WAIT: Duration = Duration::from_secs(10);
-
-/// Have a running daemon project the AI session records this process synced into the record
-/// store, returning once they are listed or, after [`PROJECT_SYNCED_WAIT`], leaving the daemon to
-/// finish on its own. Never starts or replaces one, though launchd starts its agent for the
-/// connection: a daemon started later, or replacing one too old to be asked, projects them as it
-/// starts.
-#[cfg(feature = "ai")]
-pub async fn project_synced_ai_sessions(settings: &Settings) -> Result<()> {
-    let Some(service) = running_daemon_of_our_build(settings).await else {
-        return Ok(());
-    };
-    let mut client = atuin_daemon::AiClient::from_settings(settings).await?;
-    let projected = tokio::time::timeout(PROJECT_SYNCED_WAIT, client.project_synced());
-    match service.with_logs(projected).await {
-        Ok(Err(err)) if is_legacy_daemon_error(&err) => Ok(()),
-        Ok(projected) => projected,
-        Err(_) => {
-            userio::log::info!("daemon-indexing-threads");
-            Ok(())
-        }
-    }
-}
-
 /// How long to wait for the daemon to rebuild the search index after a sync.
 ///
 /// If the timeout is reached, the daemon will still complete the rebuild; the client will just
 /// return early.
 const SEARCH_INDEX_REBUILD_WAIT: Duration = Duration::from_secs(10);
 
-/// Tell the daemon to rebuild the search index from the history DB.
+/// Tell the daemon to rebuild the search index from the record store.
 pub async fn rebuild_search_index(settings: &Settings) -> Result<()> {
     let Some(service) = running_daemon_of_our_build(settings).await else {
         return Ok(());
@@ -287,9 +256,9 @@ pub async fn rebuild_search_index(settings: &Settings) -> Result<()> {
     })
 }
 
-pub async fn compact_store(settings: &Settings) -> Result<u64> {
-    let reply = try_with_restart(settings, async |client| client.compact_store().await).await?;
-    Ok(reply.rewritten)
+pub async fn compact_store(settings: &Settings) -> Result<()> {
+    let _ = try_with_restart(settings, async |client| client.compact_store().await).await?;
+    Ok(())
 }
 
 /// What `daemon status` and `daemon restart` report about the daemon they find.
@@ -340,7 +309,11 @@ impl fmt::Display for StatusReport {
                 writeln!(f, "  Build:    {BUILD_STR}")?;
                 writeln!(f, "  Healthy:  {healthy}")?;
                 if *threads_starting {
-                    writeln!(f, "  Threads:  migrating database, please try again shortly")?;
+                    writeln!(
+                        f,
+                        "  Threads:  migrating data from an earlier version, please try again \
+                         shortly"
+                    )?;
                 }
                 write!(f, "  Address:  {address}")
             }
@@ -426,13 +399,13 @@ async fn run(settings: Arc<Settings>, force: bool, launch: Launch) -> Result<()>
 
     let (_claim, listener) = ServiceClaim::take(&settings.daemon, launch).await?;
 
-    let history_db = Sqlite::new(&settings.db_path, settings.local_timeout).await?;
-    let store = SqliteStore::new(&settings.record_store_path, settings.local_timeout).await?;
+    // The daemon migrates legacy data in the background, so that it serves meanwhile.
+    let stores = Stores::open_unmigrated(&settings).await?;
 
     #[cfg(feature = "ai")]
     tokio::spawn(super::mcp::keep_octavo_tools_cached(Arc::clone(&settings)));
 
-    atuin_daemon::boot(settings, listener, store, history_db).await?;
+    atuin_daemon::boot(settings, listener, stores).await?;
 
     Ok(())
 }

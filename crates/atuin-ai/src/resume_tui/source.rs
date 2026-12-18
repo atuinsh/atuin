@@ -1,13 +1,12 @@
 //! The picker's data seam: where session rows, previews and children come from.
 //!
-//! The picker only talks to a [`SessionSource`]. The real one reads the sidecar database directly
-//! (read-only, never through the daemon, so the first frame doesn't wait on it); tests use
+//! The picker only talks to a [`SessionSource`]. The production implementation reads the record
+//! store directly in read-only mode so the first frame loads immediately, whereas tests use
 //! `super::fake::FakeSource`.
 
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use async_trait::async_trait;
 use atuin_client::ai_session::{
@@ -312,15 +311,18 @@ pub trait SessionSource: Send + Sync {
         Ok(None)
     }
 
-    /// Something that changes whenever the sessions may have: an idle picker searches again only
-    /// once it does. `None` when the source can't tell, so it always does.
-    fn stamp(&self) -> Option<Stamp> {
+    /// Returns a stamp that changes whenever the stored thread tables change.
+    ///
+    /// An idle picker searches again only once this stamp changes. Returns `None` when the source
+    /// cannot report a revision, so the picker always refreshes.
+    async fn stamp(&self) -> Option<Stamp> {
         None
     }
 }
 
-/// See [`SessionSource::stamp`]: the modification time and length of each file a source reads.
-pub type Stamp = Vec<Option<(SystemTime, u64)>>;
+/// Revision stamp for the thread tables (see [`SessionSource::stamp`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp(pub i64);
 
 /// How a session's host shows: `this machine` when it is `here`, and another by a short form of
 /// its id, `@3f9a12bc` (sessions record only the host's id).

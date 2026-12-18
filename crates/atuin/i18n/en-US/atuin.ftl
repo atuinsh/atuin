@@ -55,10 +55,8 @@ login-key-secret = Do not share this key with anyone.
 login-key-read-more = Read more here: { $url }
 login-no-key-provided = No encryption key provided
 login-key-generated = No existing key file was found, so a new key has been generated for this machine.
-login-key-generated-unreadable-local = No existing key file was found, and this machine contains existing encrypted records, so you have been logged out. To start over with a new key, run `atuin store purge`, then `atuin login` again.
 login-key-file-invalid = The key in existing key file at '{ $path }' is invalid
 login-key-try-again = { $error }. Please try again.
-login-reencrypting = Re-encrypting local store with new key
 login-writing-key = Writing new key
 login-starting-daemon = Starting the daemon with the new key
 login-daemon-start-failed = Restart the Atuin daemon so it uses the new key: { $error }
@@ -113,9 +111,6 @@ change-password-success = Account password successfully changed!
 sync-key-load-failed = could not load encryption key
 sync-key-invalid = invalid key
 sync-up-down = { $uploaded }/{ $downloaded } up/down to record store
-sync-history-mismatch = { $index } in history index, but { $store } in history store
-sync-store-init = Running automatic history store init...
-sync-rerun = Re-running sync due to new records locally
 sync-complete = Sync complete! { $count } items in history database, force: { $force }
 sync-status-not-logged-in = You are not logged in to a sync server - cannot show sync status
 sync-status-version = Atuin v{ $version } - Build rev { $sha }
@@ -126,7 +121,7 @@ sync-status-last-sync = Last sync: { $time }
 sync-status-remote = [Remote]
 sync-status-address = Address: { $address }
 sync-status-username = Username: { $username }
-store-purge-start = Purging local records that cannot be decrypted
+store-purge-start = Purging skipped records from the local store
 store-purge-done = Local store purge completed OK
 store-purge-failed = failed to purge local store: { $error }
 cli-category-ai = AI:
@@ -173,7 +168,6 @@ cmd-config-check = Check your configuration for settings that Atuin does not rec
 
         Atuin ignores settings it doesn't recognize. This command checks if your config
         contains any unrecognized settings, and prints them and exits with an error if so.
-cmd-config-enable = Turn on a feature that Atuin is still trying out
 cmd-config-types = Print the Luau types of atuin.lua and .atuin.lua config files, for your editor
     .long =
         Print the Luau types of atuin.lua and .atuin.lua config files, for your editor. The types
@@ -321,7 +315,7 @@ arg-kv-get-key = Key to retrieve
 cmd-kv-list = List all keys in a namespace, or in all namespaces
 arg-kv-list-namespace = Namespace to list keys from
 arg-kv-list-all-namespaces = List all keys in all namespaces
-cmd-kv-rebuild = Rebuild the KV store
+cmd-kv-rebuild = Migrate key-value records that an older version of Atuin stored
 cmd-output-search = Full-text search over captured command output
 value-output-search-style-json = A single JSON array of match objects
 value-output-search-style-ndjson = Newline-delimited JSON: one match object per line
@@ -409,18 +403,18 @@ arg-stats-count = How many top commands to list
 arg-stats-ngram-size = The number of consecutive commands to consider
 arg-stats-filter-mode = Filter commands by scope [global, host, session, directory, workspace]
 cmd-store-status = Print the current status of the record store
-cmd-store-rebuild = Rebuild a store (eg atuin store rebuild history)
-cmd-store-rekey = Re-encrypt the store with a new key (potential for data loss!)
-cmd-store-compact = Rewrite every record in the compact on-disk encoding and reclaim space
-cmd-store-purge = Delete all records in the store that cannot be decrypted with the current key
-cmd-store-verify = Verify that all records in the store can be decrypted with the current key
+cmd-store-rebuild = Rebuild the local data for a tag: `history` and `threads` rebuild it, and `scripts` migrates scripts that an older version of Atuin stored
+cmd-store-rekey = Switch the sync encryption key to a new key
+cmd-store-compact = Vacuum the local store database and reclaim disk space
+cmd-store-purge = Delete skipped records that failed decryption or decoding and schedule them for retry
+cmd-store-verify = Verify the integrity of the local store
 cmd-store-push = Push all records to the remote sync server (one way sync)
 cmd-store-pull = Pull records from the remote sync server (one way sync)
 arg-store-pull-force = Force pull records
     .long = 
         Force pull records
 
-        This will first wipe the local store, and then download all records from the remote
+        This replaces all local data with the remote's records: history, threads, key-value entries, scripts, and dotfiles. The local store is wiped, and then every record is downloaded from the remote. The pull refuses to run if the encryption key doesn't match the remote, or if this machine holds records that the remote lacks. Run `atuin sync` or `atuin store push` first to upload them.
 arg-store-pull-page = Page Size
     .long = 
         Page Size
@@ -432,7 +426,7 @@ arg-store-push-force = Force push records
     .long = 
         Force push records
 
-        This will override both host and tag, to be all hosts and all tags. First clear the remote store, then upload all of the local store
+        This will override both host and tag, to be all hosts and all tags. First clear the remote store, then upload all of the local store. The push refuses to run if the local store holds skipped records, because a skipped record can't be uploaded again and would be lost for every machine.
 arg-store-push-page = Page Size
     .long = 
         Page Size
@@ -465,7 +459,6 @@ link-hub-open =
     { $url }
     Check the page shows the code { $code }.
 daemon-deprecated = `atuin daemon` is deprecated, use `atuin daemon start`
-daemon-indexing-threads = Indexing threads in the background
 daemon-rebuilding-search-index = Rebuilding the daemon's search index in the background
 daemon-not-running = Daemon is not running
 daemon-stopped = Daemon stopped
@@ -477,20 +470,6 @@ daemon-replacing-unresponsive = Daemon isn't answering, replacing it...
 daemon-restarted = Daemon restarted
 config-unknown-keys = { $file } contains unrecognized settings: { $keys }
 config-check-ok = { $file } has no unrecognized settings.
-smolqlite-packing = Packing the threads database...
-smolqlite-already-on = smolqlite is already enabled
-smolqlite-not-adopted = the daemon didn't switch to the packed database. Retry with `atuin config enable smolqlite`
-smolqlite-daemon-not-restarted = Could not restart the daemon ({ $error })
-smolqlite-replacing = the threads index needs to be rebuilt. Run `atuin daemon restart` and try again
-smolqlite-cancelled = packing cancelled. Nothing changed
-smolqlite-already-running = another process is packing the threads database
-smolqlite-no-database = no threads database found. Run `atuin setup --only --threads --daemon` and retry after Atuin captures a thread
-smolqlite-no-space = packing requires { $needed } of disk space. Only { $available } is free
-smolqlite-other-schema = the threads database needs an upgrade. Run `atuin daemon restart` and try again
-smolqlite-unreadable = could not read the threads database. Nothing changed
-smolqlite-failed = could not pack the threads database. Nothing changed
-smolqlite-state-unreadable = could not check whether smolqlite is enabled
-smolqlite-log = See the latest `{ $name }.*` file in `{ $dir }`
 config-managed-daemon-restart-failed = could not restart the Atuin daemon: { $error }
 import-banner =
             Atuin         
@@ -515,6 +494,11 @@ import-detected-nushell = Detected Nushell
 import-shell-unsupported = cannot import { $shell } history
 import-from = Importing history from { $name }
 import-complete = Import complete!
+kv-skipped-records =
+    { $count ->
+        [one] 1 key-value record couldn't be decoded on this machine, so some values might be out of date
+       *[other] { $count } key-value records couldn't be decoded on this machine, so some values might be out of date
+    }
 scripts-stdin-send-failed = failed to send input to script: { $error }
 scripts-stdin-read-failed = failed to read from stdin: { $error }
 scripts-exit-code = script exited with code { $code }
@@ -574,27 +558,28 @@ history-dedup-found =
        *[other] Found { $count } duplicates to delete.
     }
 history-dedup-keep-zero = "--dupkeep 0" would keep 0 copies of duplicate commands and thus delete all of them; use "atuin search --delete ..." if you really want that
-store-pull-force = Forcing local overwrite!
-store-pull-clear = Clearing local store
-store-pull-reset-failed = failed to rebuild threads from what the pull left in the store: { $error }
 store-pull-downloaded = Downloaded { $count } records
-store-verify-start = Verifying local store can be decrypted with the current key
-store-verify-done = Local store encryption verified OK
-store-verify-failed = failed to verify local store encryption: { $error }
-store-rekey-specified-key = Re-encrypting store with specified key
-store-rekey-generated-key = Re-encrypting store with freshly-generated key
-store-rekey-saving-key = Store rewritten. Saving new key
-store-push-force = Forcing remote store overwrite!
-store-push-clear = Clearing remote store
+store-pull-force-local-ahead =
+    { $series ->
+        [one] refusing to replace the local store: 1 local series holds records that the remote lacks. Run `atuin sync` or `atuin store push` to upload them first
+       *[other] refusing to replace the local store: { $series } local series hold records that the remote lacks. Run `atuin sync` or `atuin store push` to upload them first
+    }
+store-pull-force-never-uploaded = refusing to replace the local store: sync mode `{ $mode }` never uploads, so this machine's records exist only locally. Set `mode` under `[sync]` to `full` or `upload` and run `atuin sync` first
+store-verify-start = Verifying local store
+store-verify-done = Local store verified OK
+store-verify-failed =
+    failed to verify local store: { $error }
+    To read records that another key encrypted, switch to that key with `atuin login` or `atuin store rekey`. Switching keys retries those records. To delete the records that the current key can't read, run `atuin store purge`. Purge first migrates pending legacy records under the current key, and the next sync downloads any purged records that the server holds.
+store-status-skipped = skipped records: { $wrong_key } under another key, { $corrupt } corrupt, { $unknown_version } from a newer version
+store-rekey-specified-key = Switching to the specified encryption key
+store-rekey-generated-key = Switching to a freshly generated encryption key
+store-rekey-saving-key = Saving new encryption key
+store-rekey-next-steps = Sync uploads under this key once the remote holds records under it. If no other machine has uploaded under this key yet, run `atuin store push --force` to replace the remote store, then run `atuin store rekey <key>` on your other machines with the key that `atuin key` prints
 store-push-uploaded = Uploaded { $count } records
-store-threads-invalidate-failed = failed to schedule a rebuild of the threads index: { $error }
-store-compact-done = Rewrote { $count } records
-store-rebuild-threads = The daemon is rebuilding the threads index
-sync-build-history-failed = failed to build history: { $error }
-sync-build-kv-failed = failed to build kv: { $error }
-sync-build-scripts-failed = failed to build scripts: { $error }
+store-push-force-skipped = refusing to replace the remote store: the local store holds skipped records that can't be uploaded again ({ $wrong_key } under another key, { $corrupt } corrupt, { $unknown_version } from a newer version). Deleting the remote store would lose them for every machine. Run `atuin store purge` to drop the unreadable ones, or upgrade Atuin to read the newer ones
+store-compact-done = Compacted local store
+store-rebuild-threads-done = Rebuilt the threads index
 sync-rebuild-search-index-failed = failed to rebuild the daemon's search index: { $error }
-sync-build-threads-failed = failed to build threads: { $error }
 init-pty-proxy-unsupported-shell = pty_proxy.enabled is set, but atuin pty-proxy does not support this shell
 init-pty-proxy-not-built = pty_proxy.enabled is set, but this build of atuin does not include pty-proxy support
 init-paths-broken = settings paths are broken, so atuin shell hooks are disabled; run `atuin doctor` to diagnose

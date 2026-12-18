@@ -4,24 +4,27 @@ mod hooks;
 mod import;
 mod message_enricher;
 mod policy;
-mod recovery;
 mod tools;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use atuin_client::ai_session::{
-    AiSessionDatabase, AiSessionStore, Appended, AtuinSessionId, BuildError, CaptureMark, DbError,
-    HarnessKind, HarnessSession, Message, NewRow, PreparedMessage, PushError, ReprojectProgress,
-    SearchTerms, Session, SessionFilter, SessionMatch,
+    AiSessionDatabase, AiSessionStore, Appended, AppendedRecord, AtuinSessionId, DbError,
+    HarnessKind, HarnessSession, Message, PushError, SearchTerms, Session, SessionFilter,
+    SessionMatch,
+};
+use atuin_client::legacy_migration::{
+    LegacyMigrationSnapshot, LegacyMigrationStats, LegacyMigrationTask, MigrationOutcome,
 };
 use atuin_client::record::decode::map_parallel;
 use atuin_client::record::sqlite_store::SqliteStore;
-use atuin_common::encryption::paseto_v4::Key;
+use atuin_common::futures::Backoff;
 use atuin_common::harnesstools::session::pushed::PushedMessage;
 use atuin_common::harnesstools::session::{AnyMessage, Content, Role, SessionId, ToolCallId};
 use atuin_common::sync::BlockingPool;
@@ -35,17 +38,22 @@ use jiff::Timestamp;
 use message_enricher::MessageEnricher;
 pub use policy::CapturePolicy;
 use policy::Verdict;
-use recovery::{Backoff, Coordinator, Msg};
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::BroadcastStream;
 pub use tools::ToolCapture;
-use tracing::Instrument as _;
 
 #[cfg(feature = "octavo")]
 use crate::octavo::{Octavo, UserId};
 
 const NOP_STORE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Backoff between failed warm-up reads for a resumed session.
+const WARM_BACKOFF: Backoff = Backoff::Exponential {
+    initial: Duration::from_millis(100),
+    max: Duration::from_secs(30),
+    factor: NonZeroU32::new(2).unwrap(),
+};
 
 /// Where appended rows come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,11 +75,12 @@ pub enum SessionTailEvent {
 #[derive(Debug, thiserror::Error)]
 pub enum AppendError {
     #[error(transparent)]
-    Sidecar(#[from] DbError),
+    Database(#[from] DbError),
     #[error(transparent)]
     Push(#[from] PushError),
-    /// The store is unavailable (its recovery or a rebuild failed): its sidecar may be missing
-    /// persisted messages, so the dedup gate cannot be trusted and nothing is written.
+    /// The threads store failed to open or to finish its startup migration, so the thread tables
+    /// may be missing stored messages. Capture can't trust its dedup check then, so it writes
+    /// nothing until the daemon restarts.
     #[error("the threads store is unavailable")]
     Unavailable,
     /// The append panicked, or the runtime is shutting down.
@@ -81,41 +90,35 @@ pub enum AppendError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RebuildError {
-    /// Opening or recovering the store failed at startup: there is nothing to rebuild with until
-    /// the daemon restarts, which rebuilds anyway. (A store that recovered but whose rebuild then
-    /// failed can be rebuilt again.)
+    /// The threads store failed to open or to finish its startup migration, so the daemon can't
+    /// rebuild the thread tables until it restarts. A store whose earlier rebuild failed can be
+    /// rebuilt again.
     #[error("the threads store is unavailable: it failed to open or recover at startup")]
     Unavailable,
     #[error(transparent)]
-    Sidecar(#[from] DbError),
+    Database(#[from] DbError),
     /// The rebuild panicked, or the runtime is shutting down.
     #[error("the threads rebuild stopped unexpectedly")]
     Aborted,
 }
 
-/// Capture's locks, as [`Sink::lock_ready`] takes them: the record being pushed or pushed but
-/// not projected yet, and the sidecar's local projection lock. Owned, so a capture can hand them
-/// to the task that finishes it (see [`Sink::append`]).
-type CaptureLocks =
-    (tokio::sync::OwnedMutexGuard<Arc<[Message]>>, tokio::sync::OwnedMutexGuard<()>);
+/// Owned mutex guard serializing session capture, warm-up reads, and derived-table rebuilds.
+type CaptureLock = tokio::sync::OwnedMutexGuard<()>;
 
-/// Cheap to clone: every clone shares the stores, the tail, the pending projection and the
-/// state.
+/// Cheap to clone because every clone shares the stores, the tail channel, the capture lock, and
+/// the store state.
 #[derive(Clone)]
 pub(crate) struct Sink {
     records: AiSessionStore,
-    sidecar: AiSessionDatabase,
     tail: broadcast::Sender<SessionTailEvent>,
-    // Serialize the dedup gate + persistence across live capture and import. At most one batch
-    // of records can be waiting for projection (or, after a push that failed or panicked, for
-    // finding out whether it was stored); repair it before admitting another capture.
-    pending_projection: Arc<Mutex<Arc<[Message]>>>,
-    /// The store's state: capture and import wait out a rebuild, and are refused while the store
-    /// is unavailable (see `append`).
+    /// Serializes dedup checks, capture policy, atomic writes, warm-ups, and derived rebuilds.
+    capture_lock: Arc<Mutex<()>>,
+    /// Store lifecycle state that pauses capture during migration or rebuild and blocks writes
+    /// when unavailable.
     state: watch::Receiver<StoreState>,
     /// What [`sanitize`] keeps of tool calls, live and imported alike.
     tools: ToolCapture,
-    /// What capture keeps beyond that: the user's filters, credential files, redaction.
+    /// What capture keeps beyond that: the user's filters, credential files, and redaction.
     policy: Arc<CapturePolicy>,
     /// Calls seen running a command whose output may carry a credential, and not answered yet:
     /// their results' output is never kept (see [`Self::withhold_unsafe_output`]).
@@ -124,14 +127,11 @@ pub(crate) struct Sink {
     /// `[atuin-judge-thread]` or isolated `atuin-judge-thread` working directory): ignored so
     /// judge transcripts are never stored, projected, or uploaded to Atuin Hub.
     ignored_sessions: Arc<parking_lot::Mutex<HashSet<HarnessSession>>>,
-    /// Where capture last moved this host's watermark (see [`AiSessionStore::advance_past_capture`]).
-    capture_mark: Arc<parking_lot::Mutex<Option<CaptureMark>>>,
-    /// Hears of every row this host captures, live or imported.
+    /// Hears of every row that this host captures, live or imported.
     #[cfg(feature = "octavo")]
     octavo: Arc<Octavo>,
-    /// When capture last started. A row from before was written while nothing captured (the
-    /// daemon stopped, or capture off), and is read as capture catches up, so it shares no
-    /// thread: as with an import, the agent carrying on with the thread does.
+    /// Timestamp when capture last started. Rows written before this instant do not trigger
+    /// automatic sharing.
     #[cfg(feature = "octavo")]
     captured_since: Arc<parking_lot::Mutex<Timestamp>>,
     #[cfg(test)]
@@ -140,28 +140,25 @@ pub(crate) struct Sink {
 
 impl Sink {
     #[cfg(test)]
-    pub(crate) fn new(records: AiSessionStore, sidecar: AiSessionDatabase) -> Self {
-        Self::with_state(records, sidecar, ToolCapture::Names, watch::channel(StoreState::Ready).1)
+    pub(crate) fn new(records: AiSessionStore) -> Self {
+        Self::with_state(records, ToolCapture::Names, watch::channel(StoreState::Ready).1)
     }
 
     fn with_state(
         records: AiSessionStore,
-        sidecar: AiSessionDatabase,
         tools: ToolCapture,
         state: watch::Receiver<StoreState>,
     ) -> Self {
         let (tail, _) = broadcast::channel(128);
         Self {
             records,
-            sidecar,
             tail,
-            pending_projection: Arc::default(),
+            capture_lock: Arc::default(),
             state,
             tools,
             policy: Arc::default(),
             unsafe_calls: Arc::default(),
             ignored_sessions: Arc::default(),
-            capture_mark: Arc::default(),
             #[cfg(feature = "octavo")]
             octavo: Arc::new(Octavo::nop()),
             #[cfg(feature = "octavo")]
@@ -171,8 +168,7 @@ impl Sink {
         }
     }
 
-    /// Capture starts from `since`: a row written before it shares no thread (see
-    /// `captured_since`).
+    /// Records `since` as the start time of live capture so earlier rows do not trigger sharing.
     #[cfg(feature = "octavo")]
     fn capturing_since(&self, since: SystemTime) {
         // A clock past what a Timestamp can name is broken; capturing everything beats
@@ -188,15 +184,14 @@ impl Sink {
         }
     }
 
-    /// The backoff a warm-up of a resumed session waits out between failed attempts (see
-    /// [`engine::warm`]).
+    /// Returns the backoff that warm-up of a resumed session waits out between failed attempts.
     #[cfg_attr(not(test), expect(clippy::unused_self))]
     fn warm_backoff(&self) -> Backoff {
         #[cfg(test)]
         if let Some(hooks) = &self.hooks {
             return hooks.warm_backoff();
         }
-        Backoff::DEFAULT
+        WARM_BACKOFF
     }
 
     pub(crate) fn subscribe(&self) -> BroadcastStream<SessionTailEvent> {
@@ -209,26 +204,22 @@ impl Sink {
         self.tools != ToolCapture::Names
     }
 
-    /// Persist and project `msg`, unless its logical message is already projected.
+    /// Persists `msg` to the record store and thread tables atomically unless the logical message
+    /// is already stored.
     ///
-    /// Only while the store is [`StoreState::Ready`]: this waits out a rebuild, and refuses with
-    /// [`AppendError::Unavailable`] (writing nothing) while the store is unavailable, as the
-    /// sidecar the dedup gate trusts may then be missing persisted messages.
+    /// Runs only when the store is [`StoreState::Ready`]. Waits for an active migration or rebuild
+    /// to settle, and returns [`AppendError::Unavailable`] when the store is unavailable.
     ///
-    /// Cancel-safe: dropped while it waits for the store or its locks, it has written nothing;
-    /// once it has them, the rest (capture policy, dedup check, push and projection) runs to the
-    /// end in a task of its own, which dropping this does not stop. (Stopped between its push and
-    /// its projection, the record would be in the record store but neither projected nor
-    /// pending, so the next capture of the line would find it missing from the sidecar and push
-    /// it again; stopped once policy forgot a credential command waiting for its output, the
-    /// output appended again would be kept.)
+    /// Cancel-safe: dropping the future during the wait for the store state or lock writes nothing.
+    /// Once the lock is held, policy evaluation, deduplication, atomic persistence, and tail
+    /// broadcasting run to completion in a spawned task.
     pub(crate) async fn append(&self, msg: Message) -> Result<Appended, AppendError> {
         let appended = self.append_live(vec![msg]).await?;
         Ok(appended[0])
     }
 
-    /// [`Self::append_all`] for rows captured as they happen, which an import's aren't: each thread
-    /// one written since capture started is stored new in may be shared.
+    /// Appends rows captured live so newly stored rows written since capture started can trigger
+    /// automatic sharing.
     pub(crate) async fn append_live(
         &self,
         msgs: Vec<Message>,
@@ -236,9 +227,8 @@ impl Sink {
         self.append_from(Origin::Live, msgs).await
     }
 
-    /// [`Self::append`] each of `msgs`, in order (each session's lines as they come): their
-    /// records pushed in one transaction and projected in another, as an import needs to be
-    /// quick. Returns what became of each.
+    /// Appends `msgs` in order from an import in one atomic transaction and returns the outcome
+    /// for each message.
     pub(crate) async fn append_all(
         &self,
         msgs: Vec<Message>,
@@ -253,15 +243,13 @@ impl Sink {
     ) -> Result<Vec<Appended>, AppendError> {
         #[cfg(test)]
         self.hook(hooks::Point::Appending).await;
-        let locks = self.lock_ready().await?;
+        let guard = self.lock_ready().await?;
         let sink = self.clone();
-        // The locks go with the task: released when it ends, however it ends (a panic unwinding
-        // included, which leaves a tokio mutex usable).
-        let section = tokio::spawn(async move { sink.append_locked(locks, origin, msgs).await });
+        // Move the capture lock into the spawned task so cancellation or unwinding releases the
+        // lock cleanly.
+        let section = tokio::spawn(async move { sink.append_locked(guard, origin, msgs).await });
         match section.await {
             Ok(appended) => appended,
-            // A panic: what it may have pushed is pending (see `append_locked`). Cancelled: the
-            // runtime is shutting down, and startup recovery projects whatever it pushed.
             Err(err) => {
                 tracing::error!(?err, "an ai-session capture stopped unexpectedly");
                 Err(AppendError::Aborted)
@@ -390,7 +378,7 @@ impl Sink {
         // blocking threads that would each build and keep their own.
         let mut asked = HashMap::<_, Vec<_>>::new();
         let mut cwd = None;
-        let mut stored = std::pin::pin!(self.sidecar.messages(session));
+        let mut stored = std::pin::pin!(self.records.db().messages(session));
         while let Some(stored) = stored.next().await {
             let stored = stored?;
             cwd = stored.cwd.or(cwd);
@@ -428,14 +416,13 @@ impl Sink {
         Ok(())
     }
 
-    /// [`Self::append_all`] holding capture's locks, with the store found ready under them.
+    /// Persists `msgs` atomically under `guard` once the store is ready.
     async fn append_locked(
         self,
-        (mut pending, local): CaptureLocks,
+        guard: CaptureLock,
         #[cfg_attr(not(feature = "octavo"), expect(unused_variables))] origin: Origin,
         msgs: Vec<Message>,
     ) -> Result<Vec<Appended>, AppendError> {
-        self.repair(&mut pending).await?;
         // Drop internal Atuin Interrupt judge sessions before they can ever enter the record
         // store, sidecar, or Atuin Hub (prevents feedback loops and leaking judge prompts).
         {
@@ -458,16 +445,15 @@ impl Sink {
             return Ok(appended);
         }
 
-        // Dedup gate: if this logical message is already projected it is already in the record
-        // store too, so there is nothing to do. Stable source ids (see MessageEnricher::source_id)
-        // make this reliable across re-captures and keep the record store free of duplicates.
+        // Deduplicate against stored canonical rows and within this batch so re-captured lines
+        // never insert duplicate `store` log rows.
         let mut stored = HashMap::<_, Vec<_>>::new();
         for (_, msg) in &kept {
             stored.entry(&msg.session).or_default().push(&msg.source_id);
         }
         let mut seen = HashSet::new();
         for (session, source_ids) in stored {
-            for source_id in self.sidecar.stored_source_ids(session, &source_ids).await? {
+            for source_id in self.records.db().stored_source_ids(session, &source_ids).await? {
                 seen.insert((session.clone(), source_id));
             }
         }
@@ -479,9 +465,8 @@ impl Sink {
             return Ok(appended);
         }
 
-        // Apply capture policy before either persistence path or the live tail. Keep structural
-        // rows (even with no content) so parent links and usage accounting remain intact.
-        // Under the locks, the sidecar holds every local row (see `withhold_unsafe_output`).
+        // Apply capture policy before persistence and tail broadcasting. Structural rows remain
+        // even when empty so parent links and usage accounting stay intact.
         let new = self.withhold_unsafe_output(new).await?;
         let (tools, policy) = (self.tools, self.policy.clone());
         let heavy = new.len() > 1 || new.iter().any(bulky);
@@ -492,15 +477,12 @@ impl Sink {
         .await;
         let mut ids = HashMap::new();
         for msg in &mut new {
-            // Captured here, so on this host; a reproject reads the same from the record envelope.
             msg.host = Some(self.records.host_id());
-            // As the sidecar would store it, so the record synced never names an instant past it.
             msg.timestamp = msg.timestamp.clamp(Message::EARLIEST, Message::LATEST);
-            // Under the locks the sidecar holds every local row, so this sees the session's id.
             let id = match ids.get(&msg.session) {
                 Some(&id) => id,
                 None => {
-                    let id = match self.sidecar.get_session(&msg.session).await? {
+                    let id = match self.records.db().get_session(&msg.session).await? {
                         Some(session) => session.atuin_id,
                         None => AtuinSessionId::mint(msg.timestamp),
                     };
@@ -510,134 +492,77 @@ impl Sink {
             };
             msg.atuin_id = Some(id);
         }
-        let new: Arc<[Message]> = new.into();
 
-        // Pending from before the push: should the push fail, or this task panic, once the
-        // records may be stored, the next capture's repair finds out which were, and projects
-        // them (see `repair`). Nothing else stops this task between its push and its projection.
-        *pending = Arc::clone(&new);
-        // Where the last capture moved the watermark, or else the generation, read before the
-        // push: an invalidation after it keeps the watermark from moving past it.
-        let last = *self.capture_mark.lock();
-        let known = match last {
-            Some(known) => known,
-            None => CaptureMark::Unknown(self.sidecar.projection_generation().await?),
-        };
-        // Queued before the push: a daemon that dies between the two leaves an id that the engine
-        // expires, never a stored record that Octavo doesn't hear of. Rows a failed push left for
-        // `repair` are queued already too. While the account is marked off, none are queued:
-        // `start` uploads them once, and what a dead daemon or a failed push skips goes nowhere.
+        // Pre-queue before the commit so a crash between queueing and committing only leaves an
+        // id that expires, rather than a stored record that Octavo misses.
         #[cfg(feature = "octavo")]
         let upload = self.octavo.queue_thread_messages(&new).await;
-        // Shared as the user the messages go up as, read once for both, so a login in between
-        // can't queue the share under an account its thread never reaches.
+        // Read the uploading user once for both message uploads and automatic sharing.
         #[cfg(feature = "octavo")]
         let sharer = upload.user().filter(|_| origin == Origin::Live).cloned();
-        // Write the record store first: it is the synced source of truth and the sidecar is a
-        // pure projection of it. If the sidecar write fails afterwards a later rebuild repairs it;
-        // the reverse ordering could strand a message in the sidecar only -- lost on rebuild and
-        // never synced.
+
         #[cfg(test)]
         if self.hook(hooks::Point::CapturePushing).await == hooks::Fault::Panic {
             std::panic::panic_any(hooks::INJECTED_PANIC);
         }
-        let pushed = self.records.push_all(&new).await?;
+        let pushed = self.records.push_all(new).await?;
         #[cfg(feature = "octavo")]
         upload.start();
-        #[cfg(test)]
-        if self.hook(hooks::Point::CapturePushed).await == hooks::Fault::Panic {
-            std::panic::panic_any(hooks::INJECTED_PANIC);
+
+        for (position, record) in positions.into_iter().zip(&pushed.records) {
+            appended[position] = record.appended;
         }
-        let count = new.len() as u64;
-        let projected = self.project_and_broadcast(&new).await?;
-        *pending = Arc::default();
-        // Once projected, as the sharer reads the thread's rows from the sidecar.
         #[cfg(feature = "octavo")]
         if let Some(user) = sharer {
-            self.consider_sharing(&user, &new, &projected);
+            self.consider_sharing(&user, &pushed.messages, &pushed.records);
         }
-        for (i, msg) in positions.into_iter().zip(projected) {
-            appended[i] = msg;
-        }
-        // So a restart doesn't replay what capture projected since the last; one that doesn't
-        // move (a reprojection running, say) leaves it to the next.
-        if let Some(pushed) = pushed {
-            let moved = self.records.advance_past_capture(&self.sidecar, known, pushed, count);
-            *self.capture_mark.lock() = moved.await.unwrap_or_else(|err| {
-                tracing::warn!(?err, "failed to move the ai-session watermark past a capture");
-                None
-            });
-        }
-        drop(local);
-        drop(pending);
+
+        self.broadcast_tail(pushed.messages, &pushed.records).await?;
+
+        drop(guard);
         Ok(appended)
     }
 
-    /// Hands Octavo each thread `projected` stored a new row of, written since capture started,
-    /// for `user` to share as its config files say.
+    /// Hands Octavo each unique session in `new` that stored a newly captured message written at
+    /// or after [`Self::captured_since`].
     #[cfg(feature = "octavo")]
-    fn consider_sharing(&self, user: &UserId, new: &[Message], projected: &[Appended]) {
+    fn consider_sharing(&self, user: &UserId, new: &[Message], results: &[AppendedRecord]) {
         let since = *self.captured_since.lock();
-        let sessions: HashSet<_> = new
+        let sessions: HashSet<&HarnessSession> = new
             .iter()
-            .zip(projected)
-            .filter(|(msg, row)| **row == Appended::New && msg.timestamp >= since)
+            .zip(results)
+            .filter(|(msg, record)| record.appended == Appended::New && msg.timestamp >= since)
             .map(|(msg, _)| &msg.session)
             .collect();
         for session in sessions {
-            self.octavo.consider_sharing(user.clone(), session.clone(), &self.sidecar);
+            self.octavo.consider_sharing(user.clone(), session.clone(), self.records.db());
         }
     }
 
-    /// Take capture's locks with the store ready, so the sidecar holds every record and nothing
-    /// empties it until they are released: what capture needs to trust the sidecar, for its
-    /// dedup gate and for warming a resumed session's bookkeeping (see [`engine::warm`]).
+    /// Acquires the capture lock only once the store state is [`StoreState::Ready`].
     ///
-    /// Waits out a rebuild (capture and import only start once startup recovery is over), and
-    /// refuses with [`AppendError::Unavailable`] while the store is unavailable: a failed replay
-    /// leaves a sidecar that may be missing persisted messages.
-    async fn lock_ready(&self) -> Result<CaptureLocks, AppendError> {
+    /// Waits for startup migration or a derived-table rebuild to settle, and returns
+    /// [`AppendError::Unavailable`] when the store is unavailable.
+    async fn lock_ready(&self) -> Result<CaptureLock, AppendError> {
         let mut state = self.state.clone();
         loop {
             if Self::settled(&mut state).await != StoreState::Ready {
                 return Err(AppendError::Unavailable);
             }
-            let pending = self.pending_projection.clone().lock_owned().await;
-            // Keeps a reprojection of this host's records (after a sync) from projecting a
-            // record capture pushes before capture does, and a rebuild from emptying the sidecar
-            // between capture's check and its push. Taken after `pending`, never the other way
-            // round.
-            let local = self.sidecar.lock_local_projection().await;
-            // Checked again under the lock: a rebuild says it is recovering before it takes the
-            // lock to empty the sidecar, so one that began while this waited for the locks may
-            // have emptied it already. Ready here, no rebuild can empty it until they are
-            // released.
+            let guard = self.capture_lock.clone().lock_owned().await;
+            // Re-check under the lock because a rebuild broadcasts `Recovering` under the
+            // capture lock.
             let now = *state.borrow();
             match now {
-                StoreState::Ready => return Ok((pending, local)),
+                StoreState::Ready => return Ok(guard),
                 StoreState::Recovering => {}
                 StoreState::Unavailable => return Err(AppendError::Unavailable),
             }
         }
     }
 
-    /// Settle the records a capture was pushing when it failed or panicked, if any: projected
-    /// if the record store holds them, dropped if not. The sidecar then holds every record again.
-    async fn repair(&self, pending: &mut Arc<[Message]>) -> Result<(), AppendError> {
-        let mut held = Vec::new();
-        for previous in pending.iter() {
-            if self.records.holds(previous.id).await? {
-                held.push(previous.clone());
-            }
-        }
-        self.project_and_broadcast(&held.into()).await?;
-        *pending = Arc::default();
-        Ok(())
-    }
-
-    /// Wait out a rebuild or recovery, and say how it ended. A closed channel (the coordinator
-    /// is gone, so the state can no longer change) reads as the state it was left in, with a
-    /// recovery that never ended as unavailable.
+    /// Waits for startup migration or a rebuild to leave [`StoreState::Recovering`] and returns
+    /// the resulting state.
     async fn settled(state: &mut watch::Receiver<StoreState>) -> StoreState {
         let waited = state.wait_for(|state| *state != StoreState::Recovering).await.map(|s| *s);
         let settled = waited.unwrap_or_else(|_| *state.borrow());
@@ -648,61 +573,49 @@ impl Sink {
         }
     }
 
-    /// Project `msgs` in one transaction, and send the new ones to the tail. Returns what became
-    /// of each.
-    async fn project_and_broadcast(
+    /// Broadcasts newly persisted messages and their session events to active tail subscribers.
+    async fn broadcast_tail(
         &self,
-        msgs: &Arc<[Message]>,
-    ) -> Result<Vec<Appended>, AppendError> {
-        if msgs.is_empty() {
-            return Ok(Vec::new());
+        msgs: Vec<Message>,
+        results: &[AppendedRecord],
+    ) -> Result<(), AppendError> {
+        if self.tail.receiver_count() == 0 {
+            return Ok(());
         }
-        let all = Arc::clone(msgs);
-        let format = self.sidecar.format();
-        let prepared = map_parallel((0..msgs.len()).collect(), move |i| {
-            PreparedMessage::new(all[i].clone(), format)
-        });
-        let prepared: Vec<_> = prepared.await.into_iter().collect::<Result<_, _>>()?;
-        // An invalidation (`atuin store` rewriting the record store) only asks for a replay, which
-        // these rows survive: project them all the same.
-        let new = loop {
-            let generation = self.sidecar.projection_generation().await?;
-            if let Some(new) = self.sidecar.append_all(prepared.clone(), generation).await? {
-                break new;
+        for (msg, record) in msgs.into_iter().zip(results) {
+            if record.appended != Appended::New {
+                continue;
             }
-        };
-        let projected: HashSet<_> = new.iter().map(|row| row.message.id).collect();
-        if self.tail.receiver_count() > 0 {
-            for row in new {
-                let session = self.sidecar.get_session(&row.message.session).await?;
-                send(&self.tail, session, row.started, row.message);
-            }
+            let session = self.records.db().get_session(&msg.session).await?;
+            let kind = if record.started {
+                SessionEventKind::Started
+            } else {
+                SessionEventKind::Updated
+            };
+            send(&self.tail, session, kind, msg);
         }
-        Ok(msgs
-            .iter()
-            .map(|msg| {
-                if projected.contains(&msg.id) {
-                    Appended::New
-                } else {
-                    Appended::Duplicate
-                }
-            })
-            .collect())
+        Ok(())
     }
 }
 
-/// Send `msg` to the tail, after its session as projected (started, if `msg` began it).
+/// Lifecycle transition of a session event emitted on the live tail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionEventKind {
+    Started,
+    Updated,
+}
+
+/// Sends `msg` to `tail` after emitting its session event when `session` is present.
 fn send(
     tail: &broadcast::Sender<SessionTailEvent>,
     session: Option<Session>,
-    started: bool,
+    kind: SessionEventKind,
     msg: Message,
 ) {
     if let Some(session) = session {
-        let event = if started {
-            SessionTailEvent::SessionStarted(session)
-        } else {
-            SessionTailEvent::SessionUpdated(session)
+        let event = match kind {
+            SessionEventKind::Started => SessionTailEvent::SessionStarted(session),
+            SessionEventKind::Updated => SessionTailEvent::SessionUpdated(session),
         };
         let _ = tail.send(event);
     }
@@ -857,179 +770,79 @@ fn sanitize(msg: &mut Message, tools: ToolCapture, policy: &CapturePolicy) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StoreState {
-    /// Startup recovery or a rebuild is reprojecting the sidecar; reads see what is projected so
-    /// far.
+    /// Startup legacy migration or a derived-table rebuild is running.
     Recovering,
-    /// The sidecar holds every record: capture (when enabled) and import are running.
+    /// The threads store is ready for reads, capture, and import.
     Ready,
-    /// Opening or reprojecting the store failed; capture and import are refused (see
-    /// [`Sink::append`]) until restart, or, once startup recovery had succeeded, until a rebuild
-    /// succeeds.
+    /// Opening or migrating the threads store failed, so capture and import are disabled until
+    /// restart.
     Unavailable,
 }
 
-/// The handle on recovery for projecting synced records: resolves once startup recovery is over,
-/// whether it succeeded or not, and projects downloaded records beside capture.
-#[derive(Debug, Clone)]
-pub struct Recovery {
-    state: watch::Receiver<StoreState>,
-    /// The coordinator's mailbox, for a series only it may forget. Weak: the sync worker does
-    /// not keep the coordinator alive. None without a persistent store.
-    coordinator: Option<mpsc::WeakUnboundedSender<Msg>>,
-    /// Capture's tail, which synced rows not projected before are sent to as well.
-    tail: broadcast::Sender<SessionTailEvent>,
+/// Restores [`StoreState::Ready`] when [`AiHarnessSessionCapture::rebuild`] finishes, errors, or
+/// unwinds.
+struct RebuildStateGuard {
+    state_tx: Arc<watch::Sender<StoreState>>,
 }
 
-impl Recovery {
-    pub async fn finished(&self) {
-        // A closed channel means the coordinator is gone: recovery is over either way.
-        let _ = self.state.clone().wait_for(|state| *state != StoreState::Recovering).await;
+impl Drop for RebuildStateGuard {
+    fn drop(&mut self) {
+        self.state_tx.send_replace(StoreState::Ready);
     }
+}
 
-    /// Project downloaded AI-session records into the sidecar: each signal (a sync downloaded
-    /// some) reprojects everything past the watermarks, so records a failed or interrupted
-    /// earlier one left out are retried too. Signals that queued up meanwhile are taken together.
-    ///
-    /// Nothing is projected until startup recovery is over, and each reprojection takes
-    /// [`AiSessionDatabase::lock_reprojection`], so one runs at a time beside recovery's and
-    /// rebuilds' replays: two at once would race each other's watermarks. A rebuild's wipe landing
-    /// meanwhile fails its watermark moves (compare-and-set on the sidecar's generation), and it
-    /// starts over. This host's own series is included, under capture's lock
-    /// ([`AiSessionDatabase::lock_local_projection`]): its own records can arrive from the server
-    /// (a reinstall that kept the host id), and capture dedups against the sidecar.
-    ///
-    /// This never sets the store's state, and never deletes a row of this host (see
-    /// [`Self::project_synced`]): a series rewritten under its watermark whose forgetting would
-    /// is handed to the recovery coordinator, which holds capture off while it forgets and replays
-    /// it. The task ends once the sender is dropped.
-    #[must_use]
-    pub fn spawn_projector(
-        self,
-        store: AiSessionStore,
-        db: AiSessionDatabase,
-    ) -> mpsc::UnboundedSender<()> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.spawn_projector_for(store, db, rx);
-        tx
-    }
-
-    /// Accept notifications queued by sync before the database opened.
-    pub(crate) fn spawn_projector_for(
-        self,
-        store: AiSessionStore,
-        db: AiSessionDatabase,
-        mut rx: mpsc::UnboundedReceiver<()>,
-    ) {
-        tokio::spawn(async move {
-            self.finished().await;
-            while rx.recv().await.is_some() {
-                while rx.try_recv().is_ok() {}
-                self.project_synced(&store, &db).await;
-            }
-        });
-    }
-
-    /// Project what a sync downloaded into `sidecar`, beside capture
-    /// ([`AiSessionStore::reproject_beside_capture`]). This never deletes a row of this host,
-    /// which capture dedups against, and never sets the store's state: a series whose forgetting
-    /// would is handed to the coordinator, which holds capture off first, as for a rebuild. A
-    /// reprojection that kept being invalidated is left to the next sync.
-    ///
-    /// Rows not projected before reach the tail, as captured ones do; rows already projected
-    /// (this host's own, coming back from the server) do not. Startup recovery and rebuilds
-    /// replay without sending anything, and so does this once a rebuild or a series forgotten
-    /// invalidates it.
-    pub async fn project_synced(&self, records: &AiSessionStore, sidecar: &AiSessionDatabase) {
-        let tail = &self.tail;
-        let to_tail = |rows: Vec<NewRow>| async move {
-            if tail.receiver_count() == 0 {
-                return;
-            }
-            // Each session as the page left it, looked up once per page.
-            let mut sessions = HashMap::new();
-            for row in rows {
-                let handle = &row.message.session;
-                if !sessions.contains_key(handle) {
-                    let session = sidecar.get_session(handle).await.unwrap_or_else(|err| {
-                        tracing::warn!(?err, "failed to read a synced ai-session for the tail");
-                        None
-                    });
-                    sessions.insert(handle.clone(), session);
-                }
-                send(tail, sessions[handle].clone(), row.started, row.message);
-                // A page outgrows the tail's buffer: let subscribers read it, on the daemon's
-                // single thread too, as capture's per-row writes do.
-                tokio::task::yield_now().await;
-            }
-        };
-        let host = match records.reproject_beside_capture(sidecar, to_tail).await {
-            Ok(_) => return,
-            Err(BuildError::ForgetHeldOff(host)) => host,
-            Err(BuildError::Incomplete) => {
-                tracing::warn!(
-                    "synced ai-session records kept being invalidated while projected; the next \
-                     sync projects the rest"
+/// Returns the state that capture settles in once `migration` has ended.
+///
+/// Capture is ready after a failed migration only if the threads have nothing left to migrate.
+async fn settled_state(records: &AiSessionStore, migration: &LegacyMigrationTask) -> StoreState {
+    match migration.finished().await {
+        MigrationOutcome::Migrated(_) => StoreState::Ready,
+        MigrationOutcome::Failed => match records.needs_migration().await {
+            Ok(false) => StoreState::Ready,
+            Ok(true) => {
+                tracing::error!(
+                    "the legacy migration left thread data pending, so capture and import are \
+                     disabled until restart"
                 );
-                return;
+                StoreState::Unavailable
             }
             Err(err) => {
-                tracing::error!(?err, "failed to project synced ai-session records");
-                return;
+                tracing::error!(
+                    ?err,
+                    "failed to check for pending legacy thread data, so capture and import are \
+                     disabled until restart"
+                );
+                StoreState::Unavailable
             }
-        };
-        let Some(coordinator) =
-            self.coordinator.as_ref().and_then(mpsc::WeakUnboundedSender::upgrade)
-        else {
-            tracing::warn!(%host, "ai-session records rewritten, with nothing to replay them");
-            return;
-        };
-        let (reply, answer) = oneshot::channel();
-        if coordinator.send(Msg::SeriesRewritten { host, reply }).is_err() {
-            return;
-        }
-        drop(coordinator);
-        match answer.await {
-            // Replaying, or (startup recovery failed) capture never started and nothing replays
-            // until restart; or the coordinator is gone.
-            Ok(Ok(()) | Err(RebuildError::Unavailable)) | Err(_) => {}
-            // The series is found again by the next sync.
-            Ok(Err(err)) => {
-                tracing::error!(?err, %host, "failed to forget rewritten ai-session records");
-            }
-        }
+        },
     }
 }
 
-/// Remember when the user enabled capture, even if the database is still migrating.
-#[derive(Clone)]
-pub(crate) struct CaptureSetting(watch::Sender<Option<SystemTime>>);
-
-impl From<bool> for CaptureSetting {
-    fn from(enabled: bool) -> Self {
-        Self(watch::channel(enabled.then(SystemTime::now)).0)
-    }
-}
-
-impl CaptureSetting {
-    pub(crate) fn set(&self, enabled: bool) {
-        self.0.send_if_modified(|since| {
-            if since.is_some() == enabled {
-                return false;
-            }
-            *since = enabled.then(SystemTime::now);
-            true
-        });
-    }
-}
-
-/// Keep the listener running while capture is enabled. A change to the start time
-/// means capture was switched off and on again between polls.
-async fn follow<T>(
-    mut enabled: watch::Receiver<Option<SystemTime>>,
-    mut start: impl FnMut(SystemTime) -> T,
+/// Publishes the state that capture settles in once `migration` has ended, then releases
+/// `capture_guard`.
+async fn settle_after_migration(
+    capture_guard: CaptureLock,
+    sink: Arc<Sink>,
+    migration: LegacyMigrationTask,
+    state_tx: Arc<watch::Sender<StoreState>>,
+    started_ready: Arc<AtomicBool>,
 ) {
+    let state = settled_state(&sink.records, &migration).await;
+    started_ready.store(state == StoreState::Ready, Ordering::Release);
+    state_tx.send_replace(state);
+    drop(capture_guard);
+}
+
+/// Keeps the value that `start` returns alive when `enabled` is true, and drops that value when
+/// `enabled` becomes false, until the sender closes.
+async fn follow<T>(mut enabled: watch::Receiver<bool>, mut start: impl FnMut() -> T) {
+    let mut running = None;
     loop {
-        let _running = enabled.borrow_and_update().map(&mut start);
+        let on = *enabled.borrow_and_update();
+        if on != running.is_some() {
+            tracing::info!(enabled = on, "ai-session capture");
+            running = on.then(&mut start);
+        }
         if enabled.changed().await.is_err() {
             return;
         }
@@ -1040,15 +853,17 @@ pub struct AiHarnessSessionCapture {
     sink: Arc<Sink>,
     /// Runs the harness session file reads of capture and import.
     pool: BlockingPool,
-    /// Written by the coordinator only (see [`recovery`]).
+    /// Current lifecycle state of the threads store.
     state: watch::Receiver<StoreState>,
-    /// The coordinator's mailbox, for rebuilds. None without a persistent store.
-    coordinator: Option<mpsc::UnboundedSender<Msg>>,
-    /// How far the replay running has got.
-    progress: ReprojectProgress,
+    /// State publisher for persistent stores; `None` for nop or test-driven facades.
+    state_tx: Option<Arc<watch::Sender<StoreState>>>,
+    /// Records whether startup reached [`StoreState::Ready`] so failed startup refuses rebuilds.
+    started_ready: Arc<AtomicBool>,
+    /// The legacy migration that capture waits for at startup.
+    migration: LegacyMigrationTask,
     /// Whether capture is enabled (`threads.enabled`), followed once the store is ready.
-    capture: CaptureSetting,
-    /// The coordinator, and the capture engine once startup recovery succeeds; aborted on drop.
+    capture: watch::Sender<bool>,
+    /// Background tasks for startup migration and live capture, aborted on drop.
     background: Vec<JoinHandle<()>>,
 }
 
@@ -1061,20 +876,15 @@ impl Drop for AiHarnessSessionCapture {
 }
 
 impl AiHarnessSessionCapture {
-    /// Serve the sidecar immediately and recover it from the record store in the background.
+    /// Opens session capture over `records`. Capture and import wait for `migration` to end.
     ///
-    /// Recovery is [`AiSessionStore::reproject`]: only the records past each series' watermark
-    /// are replayed, and everything when the sidecar is fresh (a new install, or one deleted)
-    /// or its watermarks were cleared (a migration that needs a backfill, a key change).
-    ///
-    /// Capture and import wait for recovery: the dedup gate trusts the sidecar, so writing before
-    /// it holds every persisted message would push duplicate records. So does the sync worker's
-    /// projection of downloaded records (see [`Recovery`]), so one reprojection runs at a time.
-    /// Failed recovery leaves existing sessions readable but keeps both off until restart.
+    /// Capture reports recovering status while `migration` is running, then becomes available.
+    /// If `migration` fails and leaves thread data pending, capture and import stay disabled until
+    /// restart.
     #[must_use]
-    pub fn open(
+    pub async fn open(
         records: AiSessionStore,
-        sidecar: AiSessionDatabase,
+        migration: LegacyMigrationTask,
         capture: bool,
         tools: ToolCapture,
         policy: CapturePolicy,
@@ -1083,7 +893,7 @@ impl AiHarnessSessionCapture {
     ) -> Self {
         Self::open_with(
             records,
-            sidecar,
+            migration,
             capture,
             tools,
             policy,
@@ -1093,24 +903,33 @@ impl AiHarnessSessionCapture {
             #[cfg(test)]
             None,
         )
+        .await
     }
 
     #[cfg_attr(
         all(test, feature = "octavo"),
         expect(clippy::too_many_arguments, reason = "`open`'s arguments, and the test hooks")
     )]
-    pub(crate) fn open_with(
+    async fn open_with(
         records: AiSessionStore,
-        sidecar: AiSessionDatabase,
-        capture: impl Into<CaptureSetting>,
+        migration: LegacyMigrationTask,
+        capture: bool,
         tools: ToolCapture,
         policy: CapturePolicy,
         pool: BlockingPool,
         #[cfg(feature = "octavo")] octavo: Arc<Octavo>,
         #[cfg(test)] hooks: Option<Arc<dyn hooks::Hooks>>,
     ) -> Self {
-        let (state_tx, state) = watch::channel(StoreState::Recovering);
-        let mut sink = Sink::with_state(records, sidecar, tools, state.clone());
+        let initial = if migration.is_running() {
+            StoreState::Recovering
+        } else {
+            settled_state(&records, &migration).await
+        };
+
+        let (state_tx, state) = watch::channel(initial);
+        let state_tx = Arc::new(state_tx);
+        let started_ready = Arc::new(AtomicBool::new(initial == StoreState::Ready));
+        let mut sink = Sink::with_state(records, tools, state.clone());
         sink.policy = Arc::new(policy);
         #[cfg(feature = "octavo")]
         {
@@ -1121,46 +940,60 @@ impl AiHarnessSessionCapture {
             sink.hooks = hooks;
         }
         let sink = Arc::new(sink);
-        let progress = ReprojectProgress::default();
-        // Tests wait out shorter backoffs.
-        #[cfg(test)]
-        let backoff = sink.hooks.as_ref().map_or(Backoff::DEFAULT, |hooks| hooks.backoff());
-        #[cfg(not(test))]
-        let backoff = Backoff::DEFAULT;
-        let (coordinator, coordinating) =
-            Coordinator::spawn(sink.clone(), state_tx, progress.clone(), backoff);
+        let mut background = Vec::new();
 
-        // Capture is opt-in. When disabled we still serve existing sessions, but never spawn the
-        // listeners that copy new transcripts into the synced record store. It starts once the
-        // store is first ready: never, if startup recovery failed, as rebuilds are refused then.
-        // (Not on the first state after recovering: a rebuild could have left the store
-        // unavailable by the time this looks.) From then on it follows the setting
-        // ([`Self::set_capture`]), so turning it on or off takes effect without a restart.
-        // Stopping aborts the listeners mid-read, as a restart does: an append runs to the end on
-        // its own (see [`Sink::append`]), and the checkpoint never passes a line not stored, so
-        // turning capture back on reads again whatever was not. Rows a listener holds in memory
-        // for a transcript replaced under it ([`engine::Held`]) go with it, as on a restart.
-        let capture = capture.into();
-        let enabled = capture.0.subscribe();
-        let capturing = tokio::spawn({
-            let sink = sink.clone();
-            let pool = pool.clone();
-            let mut state = state.clone();
-            async move {
-                if state.wait_for(|state| *state == StoreState::Ready).await.is_ok() {
-                    follow(enabled, |since| SessionCaptureEngine::spawn(&sink, &pool, since)).await;
+        if initial == StoreState::Recovering {
+            // Acquire the capture lock before returning, so that an immediate `rebuild()` waits
+            // until capture has published the state that the migration leaves.
+            let capture_guard = sink
+                .capture_lock
+                .clone()
+                .try_lock_owned()
+                .expect("freshly created capture_lock is unlocked");
+            background.push(tokio::spawn(settle_after_migration(
+                capture_guard,
+                Arc::clone(&sink),
+                migration.clone(),
+                Arc::clone(&state_tx),
+                Arc::clone(&started_ready),
+            )));
+        }
+
+        let mut started = capture.then(SystemTime::now);
+        let (capture, enabled) = watch::channel(capture);
+        if initial != StoreState::Unavailable {
+            // Capture starts once the store reaches `Ready` and follows `threads.enabled` without
+            // requiring a daemon restart. When capture is enabled from startup, `started` is fixed
+            // before startup migration so sessions written during migration count as live.
+            let capturing = tokio::spawn({
+                let sink = Arc::clone(&sink);
+                let pool = pool.clone();
+                let state = state.clone();
+                async move {
+                    if Self::wait_ready(state).await {
+                        if enabled.has_changed().unwrap_or(true) {
+                            started = None;
+                        }
+                        follow(enabled, || {
+                            let since = started.take().unwrap_or_else(SystemTime::now);
+                            SessionCaptureEngine::spawn(&sink, &pool, since)
+                        })
+                        .await;
+                    }
                 }
-            }
-        });
+            });
+            background.push(capturing);
+        }
 
         Self {
             sink,
             pool,
             state,
-            coordinator: Some(coordinator),
-            progress,
+            state_tx: Some(state_tx),
+            started_ready,
+            migration,
             capture,
-            background: vec![coordinating, capturing],
+            background,
         }
     }
 
@@ -1168,7 +1001,7 @@ impl AiHarnessSessionCapture {
         Self::nop_in(watch::channel(StoreState::Unavailable).1).await
     }
 
-    /// A nop facade whose recovery state the test drives.
+    /// Creates a nop facade whose recovery state the caller drives through the returned sender.
     #[cfg(test)]
     pub(crate) async fn with_state(state: StoreState) -> (Self, watch::Sender<StoreState>) {
         let (tx, rx) = watch::channel(state);
@@ -1179,119 +1012,96 @@ impl AiHarnessSessionCapture {
         let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT)
             .await
             .expect("in-memory sqlite store must open for the nop ai-session capture facade");
-        let records = AiSessionStore::builder()
-            .store(store)
-            .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
-            .build();
-        let sidecar = AiSessionDatabase::in_memory().await.expect(
+        let threads = AiSessionDatabase::from_store(&store).expect(
             "in-memory ai-session database must open for the nop ai-session capture facade",
         );
+        let records = AiSessionStore::builder()
+            .store(store)
+            .db(threads)
+            .host_id(HostId(atuin_common::utils::uuid_v7()))
+            .build();
 
         Self {
-            sink: Arc::new(Sink::with_state(records, sidecar, ToolCapture::Names, state.clone())),
-            // Never runs anything: without a persistent store there is no capture or import.
+            sink: Arc::new(Sink::with_state(records, ToolCapture::Names, state.clone())),
+            // A nop facade does not own a persistent store, so capture and import never run.
             pool: BlockingPool::new(NonZeroUsize::MIN),
             state,
-            // No coordinator: nothing to rebuild, and nothing sets the state a test drives but
-            // the test.
-            coordinator: None,
-            progress: ReprojectProgress::default(),
-            capture: false.into(),
+            state_tx: None,
+            started_ready: Arc::new(AtomicBool::new(false)),
+            migration: LegacyMigrationTask::ended_with(MigrationOutcome::Migrated(
+                LegacyMigrationStats::default(),
+            )),
+            capture: watch::channel(false).0,
             background: Vec::new(),
         }
     }
 
-    /// Turn capture on or off, as `threads.enabled` is changed in a running daemon. Takes
-    /// effect once the store is first ready, as at startup; a nop facade never captures.
+    /// Turns live capture on or off when `threads.enabled` changes in a running daemon.
     pub fn set_capture(&self, enabled: bool) {
-        self.capture.set(enabled);
+        self.capture.send_if_modified(|on| std::mem::replace(on, enabled) != enabled);
     }
 
-    /// Rebuild the sidecar from the record store while serving, for the maintenance commands
-    /// that delete records under it (`atuin store purge`, `atuin store pull --force`) or ask for
-    /// a rebuild (`atuin store rebuild ai-session`): a reprojection only adds, so what deleted
-    /// records projected would otherwise stay.
+    /// Rebuilds derived thread tables from canonical stored thread messages.
     ///
-    /// Everything projected is deleted ([`AiSessionDatabase::reset`]) before this returns, then
-    /// replayed in the background, recovering as at startup meanwhile: reads are refused as
-    /// rebuilding with the replay's progress, and capture and import wait (their dedup gate
-    /// trusts the sidecar). During startup recovery, or another rebuild, the replay running
-    /// replays again after this reset before the store is ready (see the `recovery` module).
-    ///
-    /// Runs to the end once asked for, even if the caller stops waiting (a client
-    /// disconnecting): the coordinator carries it out, not the caller.
+    /// Reports recovering status during the rebuild, serializes against concurrent capture, and
+    /// restores availability once the rebuild finishes. The rebuild runs to completion even if the
+    /// caller drops the returned future.
     pub async fn rebuild(&self) -> Result<(), RebuildError> {
-        let Some(coordinator) = &self.coordinator else {
+        let Some(state_tx) = self.state_tx.as_ref().map(Arc::clone) else {
             return Err(RebuildError::Unavailable);
         };
-        let (reply, answer) = oneshot::channel();
-        if coordinator.send(Msg::Rebuild(reply)).is_err() {
-            return Err(RebuildError::Aborted);
-        }
-        answer.await.unwrap_or(Err(RebuildError::Aborted))
-    }
-
-    /// Project records another process synced into the record store (`atuin sync`), as the sync
-    /// worker does those it downloads ([`Recovery::project_synced`]), once startup recovery is
-    /// over. A nop facade has nothing to project.
-    ///
-    /// Runs to the end once asked for, even if the caller stops waiting (a client disconnecting):
-    /// what it downloaded is not downloaded again, so nothing would ask a second time. A failure
-    /// is logged, not returned: the next projection retries what this one left out.
-    pub async fn project_synced(&self) {
-        if self.coordinator.is_none() {
-            return;
-        }
-        let recovery = self.recovery();
-        let sink = self.sink.clone();
-        let projecting = tokio::spawn(
-            async move {
-                recovery.finished().await;
-                recovery.project_synced(&sink.records, &sink.sidecar).await;
+        let sink = Arc::clone(&self.sink);
+        let started_ready = Arc::clone(&self.started_ready);
+        let task = tokio::spawn(async move {
+            // Capture holds this lock from `open` until it has published the state that the
+            // startup migration leaves.
+            let _capture_guard = sink.capture_lock.clone().lock_owned().await;
+            if !started_ready.load(Ordering::Acquire) {
+                return Err(RebuildError::Unavailable);
             }
-            .instrument(tracing::Span::current()),
-        );
-        if let Err(err) = projecting.await {
-            tracing::error!(?err, "projecting synced ai-session records failed");
-        }
+            let _state_guard = RebuildStateGuard {
+                state_tx: Arc::clone(&state_tx),
+            };
+            state_tx.send_replace(StoreState::Recovering);
+            #[cfg(test)]
+            sink.hook(hooks::Point::RebuildLocked).await;
+            sink.records.db().rebuild_derived().await?;
+            Ok(())
+        });
+        task.await.unwrap_or(Err(RebuildError::Aborted))
     }
 
-    /// A handle for waiting out startup recovery.
-    #[must_use]
-    pub fn recovery(&self) -> Recovery {
-        Recovery {
-            state: self.state.clone(),
-            coordinator: self.coordinator.as_ref().map(mpsc::UnboundedSender::downgrade),
-            tail: self.sink.tail.clone(),
-        }
-    }
-
-    /// Whether startup recovery or a rebuild is still projecting the sidecar, so reads may miss
-    /// sessions and messages it has not restored yet. A closed channel means the coordinator is
-    /// gone (it panicked, or the facade is going): nothing is in progress.
+    /// Returns whether startup legacy migration or a derived-table rebuild is currently running.
     #[must_use]
     pub fn is_recovering(&self) -> bool {
         *self.state.borrow() == StoreState::Recovering && self.state.has_changed().is_ok()
     }
 
-    /// While [recovering](Self::is_recovering): the records replayed so far, and roughly how many
-    /// there are to replay (see [`ReprojectProgress::get`]).
+    /// Returns whether capture is still waiting for the startup legacy migration.
     #[must_use]
-    pub fn recovery_progress(&self) -> (u64, u64) {
-        self.progress.get()
+    pub fn is_migrating(&self) -> bool {
+        self.is_recovering() && !self.started_ready.load(Ordering::Acquire)
     }
 
-    /// Whether recovery succeeded and the persistent session store is ready for capture and
-    /// import. `false` while recovering, or after opening or recovering the store failed.
+    /// Returns the progress of the startup legacy migration while capture waits for it.
+    ///
+    /// The snapshot is empty during a rebuild, which doesn't count its progress.
+    #[must_use]
+    pub fn recovery_progress(&self) -> LegacyMigrationSnapshot {
+        if self.started_ready.load(Ordering::Acquire) {
+            LegacyMigrationSnapshot::default()
+        } else {
+            self.migration.progress()
+        }
+    }
+
+    /// Returns whether the persistent session store is currently ready for capture and import.
     #[must_use]
     pub fn is_available(&self) -> bool {
         *self.state.borrow() == StoreState::Ready
     }
 
-    /// Wait out startup recovery, then report whether the persistent session store is ready for
-    /// capture and import. `false` means opening or recovering the store failed; any projected
-    /// sessions remain readable.
+    /// Waits for startup migration or a rebuild to settle and reports whether the store is ready.
     pub async fn ready(&self) -> bool {
         Self::wait_ready(self.state.clone()).await
     }
@@ -1304,9 +1114,7 @@ impl AiHarnessSessionCapture {
             .is_ok_and(|state| *state == StoreState::Ready)
     }
 
-    /// Start capturing messages an agent hands over for `session` (`atuin threads push`), as a
-    /// transcript's lines are captured: rows already stored are duplicates, so a line pushed again
-    /// is skipped.
+    /// Starts capturing messages that an agent pushes for `session` through `atuin threads push`.
     pub async fn push(
         &self,
         harness: HarnessKind,
@@ -1320,8 +1128,7 @@ impl AiHarnessSessionCapture {
             engine::read_warm(&sink, &handle, sink.lock_ready().await?, engine::Start::Resumed)
                 .await
                 .map_err(|err| match err {
-                    engine::WarmError::Repair(err) => err,
-                    engine::WarmError::Read(err) => AppendError::Sidecar(err),
+                    engine::WarmError::Read(err) => AppendError::Database(err),
                     #[cfg(test)]
                     engine::WarmError::Injected => AppendError::Aborted,
                 })?;
@@ -1367,18 +1174,18 @@ impl AiHarnessSessionCapture {
     }
 
     pub async fn list_sessions(&self, filter: &SessionFilter) -> Result<Vec<Session>, DbError> {
-        self.sink.sidecar.list_sessions(filter).await
+        self.sink.records.db().list_sessions(filter).await
     }
 
     pub async fn get_session(&self, session: &HarnessSession) -> Result<Option<Session>, DbError> {
-        self.sink.sidecar.get_session(session).await
+        self.sink.records.db().get_session(session).await
     }
 
     pub fn messages(
         &self,
         session: &HarnessSession,
     ) -> impl Stream<Item = Result<Message, DbError>> + Send + 'static {
-        self.sink.sidecar.messages(session)
+        self.sink.records.db().messages(session)
     }
 
     pub fn search(
@@ -1387,7 +1194,7 @@ impl AiHarnessSessionCapture {
         filter: &SessionFilter,
         limit: u32,
     ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static {
-        self.sink.sidecar.search(terms, filter, limit)
+        self.sink.records.db().search(terms, filter, limit)
     }
 }
 
@@ -1421,53 +1228,139 @@ impl Push {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use atuin_client::ai_session::{NativeSessionId, SourceId};
+    use atuin_client::ai_session::{AiSessionRecord, Loaded, NativeSessionId, SourceId};
+    use atuin_client::legacy_migration::test_support::{StoreWriteLock, in_legacy};
+    use atuin_client::record::sqlite_store::LegacyDatabase;
+    use atuin_common::encryption::paseto_v4::{EncryptedData, Key};
     use atuin_common::harnesstools::session::{
-        TitleChange, TitleSource, ToolCallId, ToolResult, ToolUse, Usage,
+        Checkpoint, TitleChange, TitleSource, ToolCallId, ToolResult, ToolUse, Usage,
     };
-    use atuin_domain::record::{RecordId, RecordTag};
+    use atuin_domain::record::{DecryptedData, Host, Record, RecordId, RecordTag};
     use futures::StreamExt;
     use jiff::Timestamp;
     use rstest::rstest;
-    use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+    use tokio::sync::mpsc;
 
     use super::*;
 
-    async fn mem_store() -> AiSessionStore {
-        let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
-        AiSessionStore::builder()
-            .store(store)
-            .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
-            .build()
+    struct TestSessionStore {
+        store: SqliteStore,
+        db: AiSessionDatabase,
+        records: AiSessionStore,
+        key: Key,
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn downloaded_ai_sessions_are_projected_after_recovery() {
-        let store = mem_store().await;
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let msg = sample_message();
-        store.push(&msg).await.unwrap();
-        let projected = async || db.contains_message(&msg.session, &msg.source_id).await.unwrap();
+    async fn mem_session_store() -> TestSessionStore {
+        let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
+        let db = AiSessionDatabase::from_store(&store).unwrap();
+        let key = Key::generate();
+        let records = AiSessionStore::builder()
+            .store(store.clone())
+            .db(db.clone())
+            .host_id(HostId(atuin_common::utils::uuid_v7()))
+            .build();
+        TestSessionStore {
+            store,
+            db,
+            records,
+            key,
+        }
+    }
 
-        let (capture, state) = AiHarnessSessionCapture::with_state(StoreState::Recovering).await;
-        let projector = capture.recovery().spawn_projector(store, db.clone());
-        // Accepted at once, so a sync never waits on recovery.
-        projector.send(()).unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!projected().await, "nothing is projected while recovery replays");
+    async fn mem_store() -> AiSessionStore {
+        mem_session_store().await.records
+    }
 
-        state.send_replace(StoreState::Ready);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !projected().await {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
+    /// A legacy migration that had nothing to do.
+    pub(super) fn no_migration() -> LegacyMigrationTask {
+        LegacyMigrationTask::ended_with(MigrationOutcome::Migrated(LegacyMigrationStats::default()))
+    }
+
+    /// Spawns the legacy migration of `store` under `key`, with the other databases in `dir`.
+    async fn spawn_migration(store: &SqliteStore, dir: &Path, key: &Key) -> LegacyMigrationTask {
+        let settings = Arc::new(crate::test_support::settings_in(dir));
+        LegacyMigrationTask::spawn(store.clone(), settings, key.clone()).await.unwrap()
+    }
+
+    /// Opens capture over `records` with live capture off. Capture waits for `migration` to end.
+    async fn open_capture(
+        records: AiSessionStore,
+        migration: LegacyMigrationTask,
+    ) -> AiHarnessSessionCapture {
+        AiHarnessSessionCapture::open(
+            records,
+            migration,
+            false,
+            ToolCapture::Names,
+            CapturePolicy::default(),
+            BlockingPool::new(NonZeroUsize::MIN),
+            #[cfg(feature = "octavo")]
+            Arc::new(Octavo::nop()),
+        )
         .await
-        .expect("queued records are projected once recovery ends");
+    }
+
+    fn encrypted_legacy_record(
+        msg: &Message,
+        host_id: HostId,
+        idx: u64,
+        key: &Key,
+    ) -> Record<EncryptedData> {
+        let record = AiSessionRecord::Message(msg.clone());
+        let version = record.version();
+        let payload = record.serialize_for_version(&version);
+        Record::builder()
+            .id(msg.id)
+            .host(Host::new(host_id))
+            .idx(idx)
+            .tag(RecordTag::AiSession)
+            .version(version)
+            .data(DecryptedData(payload))
+            .build()
+            .encrypt(key)
+    }
+
+    /// Pauses [`AiHarnessSessionCapture::rebuild`] after the rebuild acquires the capture lock
+    /// and broadcasts [`StoreState::Recovering`], until the test releases the gate.
+    #[derive(Debug)]
+    pub(super) struct RebuildGate {
+        reached: tokio::sync::Semaphore,
+        released: tokio::sync::Semaphore,
+    }
+
+    impl Default for RebuildGate {
+        fn default() -> Self {
+            Self {
+                reached: tokio::sync::Semaphore::new(0),
+                released: tokio::sync::Semaphore::new(0),
+            }
+        }
+    }
+
+    impl hooks::Hooks for RebuildGate {
+        fn at(&self, point: hooks::Point) -> futures::future::BoxFuture<'_, hooks::Fault> {
+            Box::pin(async move {
+                if point == hooks::Point::RebuildLocked {
+                    self.reached.add_permits(1);
+                    self.released.acquire().await.unwrap().forget();
+                }
+                hooks::Fault::None
+            })
+        }
+    }
+
+    impl RebuildGate {
+        pub(super) async fn reached(&self) {
+            let reached = tokio::time::timeout(Duration::from_secs(10), self.reached.acquire());
+            reached.await.expect("rebuild never reached the lock gate").unwrap().forget();
+        }
+
+        pub(super) fn release(&self) {
+            self.released.add_permits(1);
+        }
     }
 
     fn sample_handle() -> HarnessSession {
@@ -1500,14 +1393,13 @@ mod tests {
             }
         }
 
-        let capture = CaptureSetting::from(false);
-        let enabled = capture.0.subscribe();
+        let (capture, enabled) = watch::channel(false);
         let (tx, mut running) = mpsc::unbounded_channel();
-        let following = tokio::spawn(follow(enabled, move |_| {
+        let following = tokio::spawn(follow(enabled, move || {
             tx.send(true).unwrap();
             Running(tx.clone())
         }));
-        let set = |on| capture.set(on);
+        let set = |on: bool| capture.send_if_modified(|was| std::mem::replace(was, on) != on);
 
         set(true);
         assert_eq!(running.recv().await, Some(true));
@@ -1527,7 +1419,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn every_row_of_a_session_carries_its_first_rows_id() {
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let sink = Sink::new(mem_store().await);
         let mut sub = sink.subscribe();
         let first = sample_message();
         let mut earlier = sample_message();
@@ -1538,7 +1430,7 @@ mod tests {
         sink.append(first.clone()).await.unwrap();
         sink.append(earlier).await.unwrap();
 
-        let fixed = sink.sidecar.get_session(&first.session).await.unwrap().unwrap().atuin_id;
+        let fixed = sink.records.db().get_session(&first.session).await.unwrap().unwrap().atuin_id;
         let mut carried = Vec::new();
         while carried.len() < 2 {
             if let SessionTailEvent::Message(m) = sub.next().await.unwrap().unwrap() {
@@ -1558,7 +1450,7 @@ mod tests {
     async fn a_continuation_gets_its_own_atuin_id(
         #[case] kind: atuin_common::harnesstools::session::ParentKind,
     ) {
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let sink = Sink::new(mem_store().await);
         let original = sample_message();
         let mut continued = sample_message();
         continued.id = RecordId(atuin_common::utils::uuid_v7());
@@ -1573,7 +1465,7 @@ mod tests {
         sink.append(continued.clone()).await.unwrap();
 
         let id_of =
-            async |handle| sink.sidecar.get_session(handle).await.unwrap().unwrap().atuin_id;
+            async |handle| sink.records.db().get_session(handle).await.unwrap().unwrap().atuin_id;
         let (from, to) = (id_of(&original.session).await, id_of(&continued.session).await);
         assert_ne!(from, to);
         assert_eq!(uuid::Uuid::from(to).get_version(), Some(uuid::Version::SortRand));
@@ -1588,7 +1480,7 @@ mod tests {
     #[tokio::test]
     async fn only_rows_newly_captured_live_consider_sharing() {
         let octavo = crate::octavo::RecordingOctavoClient::default();
-        let mut sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let mut sink = Sink::new(mem_store().await);
         sink.octavo = Arc::new(Octavo::recording(octavo.clone()));
         let started = Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_hours(1);
         sink.capturing_since(SystemTime::try_from(started).unwrap());
@@ -1618,8 +1510,8 @@ mod tests {
     #[case(Role::User)]
     #[case(Role::Assistant)]
     #[tokio::test]
-    async fn capture_sanitizes_records_sidecar_and_tail(#[case] role: Role) {
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+    async fn capture_sanitizes_records_thread_tables_and_tail(#[case] role: Role) {
+        let sink = Sink::new(mem_store().await);
         let mut sub = sink.subscribe();
         let mut msg = sample_message();
         msg.role = role;
@@ -1655,7 +1547,7 @@ mod tests {
         // Capture stamps the local host, and the session's id.
         msg.host = Some(sink.records.host_id());
         msg.atuin_id =
-            Some(sink.sidecar.get_session(&msg.session).await.unwrap().unwrap().atuin_id);
+            Some(sink.records.db().get_session(&msg.session).await.unwrap().unwrap().atuin_id);
         assert_eq!(msg.content.len(), 4);
         assert_eq!(msg.content[3], Content::ReasoningSummary { tokens: None });
         assert_eq!(msg.content[0], Content::Text("AWS_SECRET_ACCESS_KEY=****".to_owned()));
@@ -1676,20 +1568,22 @@ mod tests {
         };
         assert_eq!(tail, msg);
         assert_eq!(
-            sink.sidecar.get_session(&msg.session).await.unwrap().unwrap().title,
+            sink.records.db().get_session(&msg.session).await.unwrap().unwrap().title,
             msg.session_title,
         );
-        // The projection keeps titles and ids on sessions rather than individual messages.
-        let title = msg.session_title.take();
-        msg.atuin_id = None;
-        let mut messages = Box::pin(sink.sidecar.messages(&msg.session));
+        let mut messages = Box::pin(sink.records.db().messages(&msg.session));
         assert_eq!(messages.next().await.unwrap().unwrap(), msg);
 
-        // Rebuilding from encrypted records must not restore discarded payloads.
-        let rebuilt = AiSessionDatabase::in_memory().await.unwrap();
-        sink.records.build(&rebuilt).await.unwrap();
-        assert_eq!(rebuilt.get_session(&msg.session).await.unwrap().unwrap().title, title);
-        let mut messages = Box::pin(rebuilt.messages(&msg.session));
+        // Rebuilding derived tables must not restore discarded payloads, and stored records must
+        // match the sanitized message.
+        let loaded = sink.records.load(&[msg.id]).await.unwrap();
+        assert_eq!(loaded, vec![(msg.id, Loaded::Message(Box::new(msg.clone())))]);
+        sink.records.db().rebuild_derived().await.unwrap();
+        assert_eq!(
+            sink.records.db().get_session(&msg.session).await.unwrap().unwrap().title,
+            msg.session_title,
+        );
+        let mut messages = Box::pin(sink.records.db().messages(&msg.session));
         assert_eq!(messages.next().await.unwrap().unwrap(), msg);
         for query in [
             "PRIVATE_INPUT",
@@ -1698,7 +1592,7 @@ mod tests {
             "PRIVATE_ATTACHMENT",
             "TEXTSECRET",
         ] {
-            let mut matches = Box::pin(sink.sidecar.search(
+            let mut matches = Box::pin(sink.records.db().search(
                 SearchTerms::Typed(query.to_owned()),
                 &SessionFilter::default(),
                 10,
@@ -1707,12 +1601,12 @@ mod tests {
         }
     }
 
-    /// With `threads.capture_tools`, a call's input and output reach the records, the sidecar and a
-    /// rebuild, secrets redacted. Its input is searchable; its output is not indexed.
+    /// With `threads.capture_tools`, a call's input and output reach the records, the thread tables
+    /// and a rebuild, secrets redacted. Its input is searchable; its output is not indexed.
     #[rstest]
     #[tokio::test]
     async fn capture_with_tools_keeps_payloads() {
-        let mut sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let mut sink = Sink::new(mem_store().await);
         sink.tools = ToolCapture::Payloads;
         let mut msg = sample_message();
         msg.role = Role::Assistant;
@@ -1731,19 +1625,22 @@ mod tests {
         sink.append(msg.clone()).await.unwrap();
 
         let want_output = serde_json::json!("AWS_SECRET_ACCESS_KEY=****\ntest wibble ... ok");
-        let rebuilt = AiSessionDatabase::in_memory().await.unwrap();
-        sink.records.build(&rebuilt).await.unwrap();
-        for db in [&sink.sidecar, &rebuilt] {
-            let mut messages = Box::pin(db.messages(&msg.session));
-            let stored = messages.next().await.unwrap().unwrap();
-            assert_eq!(stored.content[0], msg.content[0], "input kept as it was");
-            assert!(
-                matches!(&stored.content[1], Content::ToolResult(r) if r.output == want_output)
-            );
-        }
+        sink.records.db().rebuild_derived().await.unwrap();
+        let mut messages = Box::pin(sink.records.db().messages(&msg.session));
+        let stored = messages.next().await.unwrap().unwrap();
+        assert_eq!(stored.content[0], msg.content[0], "input kept as it was");
+        assert!(matches!(&stored.content[1], Content::ToolResult(r) if r.output == want_output));
+        let loaded = sink.records.load(&[msg.id]).await.unwrap();
+        assert!(matches!(
+            loaded.as_slice(),
+            [(id, Loaded::Message(loaded_msg))]
+                if *id == msg.id
+                    && loaded_msg.content[0] == msg.content[0]
+                    && matches!(&loaded_msg.content[1], Content::ToolResult(r) if r.output == want_output)
+        ));
 
         let search = |query: &str| {
-            Box::pin(sink.sidecar.search(
+            Box::pin(sink.records.db().search(
                 SearchTerms::Typed(query.to_owned()),
                 &SessionFilter::default(),
                 10,
@@ -1758,7 +1655,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn credential_command_output_is_never_kept() {
-        let mut sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let mut sink = Sink::new(mem_store().await);
         sink.tools = ToolCapture::Payloads;
         let call = |id: &str, command: &str| {
             Content::ToolUse(ToolUse {
@@ -1792,7 +1689,7 @@ mod tests {
             sink.append(msg.clone()).await.unwrap();
         }
 
-        let mut messages = Box::pin(sink.sidecar.messages(&rows[0].session));
+        let mut messages = Box::pin(sink.records.db().messages(&rows[0].session));
         let mut outputs = Vec::new();
         while let Some(stored) = messages.next().await {
             for block in stored.unwrap().content {
@@ -1817,30 +1714,27 @@ mod tests {
         sink.append(row(4, Role::Assistant, vec![call("again", "{ atuin key; }")])).await.unwrap();
         let restarted = Sink::with_state(
             sink.records.clone(),
-            sink.sidecar.clone(),
             ToolCapture::Payloads,
             watch::channel(StoreState::Ready).1,
         );
         restarted.append(row(5, Role::User, vec![result("again")])).await.unwrap();
-        assert_last_output_withheld(&sink.sidecar, &rows[0].session).await;
+        assert_last_output_withheld(sink.records.db(), &rows[0].session).await;
 
         // As is one made while `threads.capture_tools` was off, whose input wasn't kept to check,
         // answered after a restart that turned it on.
         let names = Sink::with_state(
             sink.records.clone(),
-            sink.sidecar.clone(),
             ToolCapture::Names,
             watch::channel(StoreState::Ready).1,
         );
         names.append(row(6, Role::Assistant, vec![call("off", "atuin key")])).await.unwrap();
         let enabled = Sink::with_state(
             sink.records.clone(),
-            sink.sidecar.clone(),
             ToolCapture::Payloads,
             watch::channel(StoreState::Ready).1,
         );
         enabled.append(row(7, Role::User, vec![result("off")])).await.unwrap();
-        assert_last_output_withheld(&sink.sidecar, &rows[0].session).await;
+        assert_last_output_withheld(sink.records.db(), &rows[0].session).await;
 
         // And a Codex script that wrote a credential file, stored without what it wrote (which
         // leaves no call to judge again).
@@ -1855,12 +1749,11 @@ mod tests {
         enabled.append(row(8, Role::Assistant, vec![script])).await.unwrap();
         let again = Sink::with_state(
             sink.records.clone(),
-            sink.sidecar.clone(),
             ToolCapture::Payloads,
             watch::channel(StoreState::Ready).1,
         );
         again.append(row(9, Role::User, vec![result("script")])).await.unwrap();
-        assert_last_output_withheld(&sink.sidecar, &rows[0].session).await;
+        assert_last_output_withheld(sink.records.db(), &rows[0].session).await;
     }
 
     /// An append dropped once policy has forgotten the credential command waiting for its output
@@ -1868,7 +1761,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn an_append_dropped_once_its_output_is_withheld_still_withholds_it() {
-        let mut sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let mut sink = Sink::new(mem_store().await);
         sink.tools = ToolCapture::Payloads;
         let row = |n: u32, role, content| {
             let mut msg = sample_message();
@@ -1906,11 +1799,11 @@ mod tests {
         }
         drop(append);
         sink.append(answer.clone()).await.unwrap();
-        assert_last_output_withheld(&sink.sidecar, &answer.session).await;
+        assert_last_output_withheld(sink.records.db(), &answer.session).await;
     }
 
-    async fn assert_last_output_withheld(sidecar: &AiSessionDatabase, session: &HarnessSession) {
-        let mut messages = Box::pin(sidecar.messages(session));
+    async fn assert_last_output_withheld(threads: &AiSessionDatabase, session: &HarnessSession) {
+        let mut messages = Box::pin(threads.messages(session));
         let mut last = None;
         while let Some(stored) = messages.next().await {
             last = Some(stored.unwrap());
@@ -1930,7 +1823,7 @@ mod tests {
     async fn a_patch_is_kept_out_with_what_its_call_wrote() {
         use atuin_common::harnesstools::session::{Change, FilePatch, Hunk, Patch};
 
-        let mut sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let mut sink = Sink::new(mem_store().await);
         sink.tools = ToolCapture::Payloads;
         sink.policy = Arc::new(policy::tests::policy());
         let call = |id: &str, name: &str, input: serde_json::Value| {
@@ -2009,7 +1902,7 @@ mod tests {
             sink.append(msg.clone()).await.unwrap();
         }
 
-        let mut messages = Box::pin(sink.sidecar.messages(&rows[0].session));
+        let mut messages = Box::pin(sink.records.db().messages(&rows[0].session));
         let mut patches = Vec::new();
         while let Some(stored) = messages.next().await {
             for block in stored.unwrap().content {
@@ -2027,7 +1920,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn the_users_filters_and_credential_files_are_kept_out() {
-        let mut sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let mut sink = Sink::new(mem_store().await);
         sink.tools = ToolCapture::Payloads;
         sink.policy = Arc::new(policy::tests::policy());
         let call = |id: &str, name: &str, input: serde_json::Value| {
@@ -2079,7 +1972,6 @@ mod tests {
         // Still so after a restart.
         let mut restarted = Sink::with_state(
             sink.records.clone(),
-            sink.sidecar.clone(),
             ToolCapture::Payloads,
             watch::channel(StoreState::Ready).1,
         );
@@ -2087,7 +1979,7 @@ mod tests {
         restarted.append(row(6, Role::Assistant, None, vec![ls("again")])).await.unwrap();
         restarted.append(row(7, Role::User, None, vec![result("again")])).await.unwrap();
 
-        let mut messages = Box::pin(sink.sidecar.messages(&rows[0].session));
+        let mut messages = Box::pin(sink.records.db().messages(&rows[0].session));
         let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
         while let Some(stored) = messages.next().await {
             for block in stored.unwrap().content {
@@ -2183,7 +2075,7 @@ mod tests {
         #[case] rows: Vec<Stored>,
         #[case] want: &[&str],
     ) {
-        let mut sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let mut sink = Sink::new(mem_store().await);
         sink.tools = ToolCapture::Payloads;
         sink.policy = Arc::new(policy::tests::policy());
         for (n, row) in (0..).zip(rows) {
@@ -2207,7 +2099,7 @@ mod tests {
                     error: false,
                 })],
             };
-            sink.sidecar.append(&msg).await.unwrap();
+            sink.records.db().append(&msg).await.unwrap();
         }
 
         sink.warm_unsafe_calls(&sample_handle()).await.unwrap();
@@ -2222,14 +2114,13 @@ mod tests {
     #[case(Some(0))]
     #[tokio::test]
     async fn reasoning_metadata_survives_storage(#[case] tokens: Option<u64>) {
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let sink = Sink::new(mem_store().await);
         let mut msg = sample_message();
         msg.role = Role::Assistant;
         msg.content = vec![Content::ReasoningSummary { tokens }];
         sink.append(msg.clone()).await.unwrap();
-        let rebuilt = AiSessionDatabase::in_memory().await.unwrap();
-        sink.records.build(&rebuilt).await.unwrap();
-        let mut messages = Box::pin(rebuilt.messages(&msg.session));
+        sink.records.db().rebuild_derived().await.unwrap();
+        let mut messages = Box::pin(sink.records.db().messages(&msg.session));
         let stored = messages.next().await.unwrap().unwrap();
         assert_eq!(stored.content, msg.content);
         let block =
@@ -2263,38 +2154,44 @@ mod tests {
         (usage.output.unwrap(), usage.reasoning.unwrap())
     }
 
-    /// A failed write on either side, a restart and a replay leave one call counted once,
-    /// live and after a rebuild from the records.
+    /// Table whose insert trigger injects a write failure during an atomic append.
+    #[derive(Debug, Clone, Copy)]
+    enum FailedTable {
+        Store,
+        ThreadMessages,
+    }
+
+    /// A failed atomic write rolls back both `store` and `thread_messages`, and subsequent writes
+    /// plus a derived-table rebuild count one model call once.
     #[rstest]
-    #[case(false)]
-    #[case(true)]
+    #[case::store(FailedTable::Store)]
+    #[case::thread_messages(FailedTable::ThreadMessages)]
     #[tokio::test]
-    async fn usage_survives_failed_writes_and_restart(#[case] fail_projection: bool) {
+    async fn usage_survives_failed_writes_and_restart(#[case] failed: FailedTable) {
         let dir = tempfile::tempdir().unwrap();
-        let records_path = dir.path().join("records.db");
-        let sidecar_path = dir.path().join("sessions.db");
+        let records_path = dir.path().join("store.db");
         let store = SqliteStore::new(records_path.as_os_str(), NOP_STORE_TIMEOUT).await.unwrap();
+        let threads = AiSessionDatabase::from_store(&store).unwrap();
         let records = AiSessionStore::builder()
-            .store(store)
+            .store(store.clone())
+            .db(threads.clone())
             .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
             .build();
-        let sidecar = AiSessionDatabase::open(&sidecar_path).await.unwrap();
-        let sink = Sink::new(records.clone(), sidecar.clone());
+        let sink = Sink::new(records.clone());
         let mut tail = sink.tail.subscribe();
-        let path = if fail_projection {
-            &sidecar_path
-        } else {
-            &records_path
-        };
-        let fault =
-            atuin_common::db::sqlite::Sqlite::builder(path.as_os_str()).open().await.unwrap();
-        let sql = if fail_projection {
-            "CREATE TRIGGER fail_write BEFORE INSERT ON messages BEGIN SELECT RAISE(FAIL, \
-             'injected failure'); END"
-        } else {
-            "CREATE TRIGGER fail_write BEFORE INSERT ON store BEGIN SELECT RAISE(FAIL, 'injected \
-             failure'); END"
+        let fault = atuin_common::db::sqlite::Sqlite::builder(records_path.as_os_str())
+            .open()
+            .await
+            .unwrap();
+        let sql = match failed {
+            FailedTable::Store => {
+                "CREATE TRIGGER fail_write BEFORE INSERT ON store BEGIN SELECT RAISE(FAIL, \
+                 'injected failure'); END"
+            }
+            FailedTable::ThreadMessages => {
+                "CREATE TRIGGER fail_write BEFORE INSERT ON thread_messages BEGIN SELECT \
+                 RAISE(FAIL, 'injected failure'); END"
+            }
         };
         atuin_common::db::query(sql).execute(fault.pool()).await.unwrap();
         let message = |source: &str| {
@@ -2306,6 +2203,9 @@ mod tests {
             msg
         };
         assert!(sink.append(message("first")).await.is_err());
+        assert_eq!(store.len_tag(&RecordTag::AiSession).await.unwrap(), 0);
+        assert!(threads.get_session(&sample_handle()).await.unwrap().is_none());
+
         atuin_common::db::query("DROP TRIGGER fail_write").execute(fault.pool()).await.unwrap();
         sink.append(message("second")).await.unwrap();
         let mut delivered = Vec::new();
@@ -2314,229 +2214,16 @@ mod tests {
                 delivered.push(msg.source_id.to_string());
             }
         }
-        let expected = if fail_projection {
-            vec!["first", "second"]
-        } else {
-            vec!["second"]
-        };
-        assert_eq!(delivered, expected);
+        assert_eq!(delivered, vec!["second"]);
         drop(sink);
         // No in-memory dedup state survives this restart.
-        let sink = Sink::new(records.clone(), sidecar.clone());
+        let sink = Sink::new(records);
         sink.append(message("third")).await.unwrap();
         // A replay is also harmless.
         sink.append(message("second")).await.unwrap();
-        assert_eq!(charged(&sidecar).await, (999, 185));
-        let rebuilt = AiSessionDatabase::in_memory().await.unwrap();
-        records.build(&rebuilt).await.unwrap();
-        assert_eq!(charged(&rebuilt).await, (999, 185));
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn incomplete_startup_recovery_disables_writers_until_repaired() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.db");
-        let records = mem_store().await;
-        let sidecar = AiSessionDatabase::open(&path).await.unwrap();
-        let mut msg = call_message("first", "call", 100, Some(42));
-        // Simulate a crash after the record commit but before sidecar projection.
-        records.push(&msg).await.unwrap();
-        let fault =
-            atuin_common::db::sqlite::Sqlite::builder(path.as_os_str()).open().await.unwrap();
-        atuin_common::db::query(
-            "CREATE TRIGGER fail_write BEFORE INSERT ON messages BEGIN SELECT RAISE(FAIL, \
-             'injected failure'); END",
-        )
-        .execute(fault.pool())
-        .await
-        .unwrap();
-        let capture = AiHarnessSessionCapture::open(
-            records.clone(),
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-        );
-        assert!(!capture.ready().await);
-        let mut import = Box::pin(capture.import(None));
-        assert!(matches!(import.next().await.unwrap(), ImportProgress::Finished {
-            imported: 0,
-            ..
-        }));
-        assert!(import.next().await.is_none());
-        drop(capture);
-        atuin_common::db::query("DROP TRIGGER fail_write").execute(fault.pool()).await.unwrap();
-        let capture = AiHarnessSessionCapture::open(
-            records,
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-        );
-        assert!(capture.ready().await);
-        assert_eq!(charged(&sidecar).await, (100, 42), "recovery projects the stranded record");
-        msg.id = RecordId(atuin_common::utils::uuid_v7());
-        msg.source_id = "later".to_owned().into();
-        capture.sink.append(msg.clone()).await.unwrap();
-        assert_eq!(charged(&sidecar).await, (100, 42));
-    }
-
-    #[rstest]
-    #[case::ready(Some(StoreState::Ready))]
-    #[case::failed(Some(StoreState::Unavailable))]
-    #[case::aborted(None)]
-    #[tokio::test]
-    async fn recovery_finishes_however_it_ends(#[case] end: Option<StoreState>) {
-        let (capture, state) = AiHarnessSessionCapture::with_state(StoreState::Recovering).await;
-        let recovery = capture.recovery();
-        let wait = Duration::from_millis(50);
-        assert!(tokio::time::timeout(wait, recovery.finished()).await.is_err());
-
-        match end {
-            Some(end) => {
-                state.send_replace(end);
-            }
-            None => drop(state),
-        }
-        assert!(tokio::time::timeout(wait, recovery.finished()).await.is_ok());
-    }
-
-    /// Records another process synced in are projected once asked for, even if the asker stops
-    /// waiting at once: they are not downloaded again, so nothing would ask a second time.
-    #[rstest]
-    #[tokio::test]
-    async fn synced_records_are_projected_though_the_asker_stops_waiting() {
-        let records = mem_store().await;
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        let capture = AiHarnessSessionCapture::open(
-            records.clone(),
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-        );
-        assert!(capture.ready().await);
-        let msg = sample_message();
-        records.push(&msg).await.unwrap();
-
-        // Polled once, then dropped, as a client disconnecting does to its handler.
-        let _ = tokio::time::timeout(Duration::ZERO, capture.project_synced()).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !sidecar.contains_message(&msg.session, &msg.source_id).await.unwrap() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the projection stopped with its asker");
-    }
-
-    /// Rows that arrive by sync reach the tail as captured ones do, once each: replaying records
-    /// already projected, this host's own among them, sends nothing.
-    #[rstest]
-    #[tokio::test]
-    async fn synced_rows_reach_the_tail_once() {
-        let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
-        let key = Key::generate();
-        let records_of = |host| {
-            AiSessionStore::builder().store(store.clone()).host_id(host).key(key.clone()).build()
-        };
-        let records = records_of(HostId(atuin_common::utils::uuid_v7()));
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        let capture = AiHarnessSessionCapture::open(
-            records,
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-        );
-        assert!(capture.ready().await);
-        let mut sub = capture.subscribe();
-        capture.sink.append(message_of("local", "l1")).await.unwrap();
-        while sub.next().now_or_never().is_some() {}
-
-        // Downloaded from another host.
-        let other = records_of(HostId(atuin_common::utils::uuid_v7()));
-        let (first, second) = (message_of("synced", "s1"), message_of("synced", "s2"));
-        other.push(&first).await.unwrap();
-        other.push(&second).await.unwrap();
-        capture.project_synced().await;
-
-        let mut events = Vec::new();
-        while let Some(event) = sub.next().now_or_never() {
-            events.push(event.unwrap().unwrap());
-        }
-        let shown: Vec<_> = events
-            .iter()
-            .map(|event| match event {
-                SessionTailEvent::SessionStarted(s) => format!("started {}", s.handle.session),
-                SessionTailEvent::SessionUpdated(s) => format!("updated {}", s.handle.session),
-                SessionTailEvent::Message(m) => format!("message {}", m.source_id),
-            })
-            .collect();
-        assert_eq!(
-            shown,
-            ["started synced", "message s1", "updated synced", "message s2"],
-            "synced rows reach the tail as captured ones do"
-        );
-
-        sidecar.clear_reproject_watermarks().await.unwrap();
-        capture.project_synced().await;
-        assert!(sub.next().now_or_never().is_none(), "known rows are not sent again");
-    }
-
-    /// A synced page of one session, far longer than the tail's buffer, reaches a subscriber
-    /// whole on the daemon's single thread.
-    #[rstest]
-    #[tokio::test]
-    async fn a_long_synced_session_reaches_the_tail_whole() {
-        let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
-        let key = Key::generate();
-        let records_of = |host| {
-            AiSessionStore::builder().store(store.clone()).host_id(host).key(key.clone()).build()
-        };
-        let capture = AiHarnessSessionCapture::open(
-            records_of(HostId(atuin_common::utils::uuid_v7())),
-            AiSessionDatabase::in_memory().await.unwrap(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-        );
-        assert!(capture.ready().await);
-        let other = records_of(HostId(atuin_common::utils::uuid_v7()));
-        for n in 0..300 {
-            other.push(&message_of("synced", &format!("s{n}"))).await.unwrap();
-        }
-
-        let mut sub = capture.subscribe();
-        let tail = tokio::spawn(async move {
-            let mut messages = 0;
-            while messages < 300 {
-                if let SessionTailEvent::Message(_) = sub.next().await.unwrap()? {
-                    messages += 1;
-                }
-            }
-            Ok::<_, BroadcastStreamRecvError>(())
-        });
-        capture.project_synced().await;
-
-        let tailed = tokio::time::timeout(Duration::from_secs(5), tail).await.unwrap().unwrap();
-        assert_eq!(tailed, Ok(()), "the tail lagged behind a synced page");
+        assert_eq!(charged(&threads).await, (999, 185));
+        threads.rebuild_derived().await.unwrap();
+        assert_eq!(charged(&threads).await, (999, 185));
     }
 
     /// A message of session `session`, from line `source`.
@@ -2548,45 +2235,473 @@ mod tests {
         msg
     }
 
-    /// Capture moves the watermark past each record it projects, so a restart replays none of
-    /// them; a capture while a reprojection runs leaves it to the reprojection.
+    /// Appending a message commits `store` and thread tables atomically and emits tail events.
+    ///
+    /// Re-appending the same `(session, source_id)` is deduplicated without adding a second
+    /// `store` row.
     #[rstest]
     #[tokio::test]
-    async fn capture_moves_the_watermark_past_what_it_projects() {
-        let records = mem_store().await;
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        // Startup recovery, before capture starts.
-        records.reproject(&sidecar).await.unwrap();
-        let sink = Sink::new(records.clone(), sidecar.clone());
-        for source in ["a", "b"] {
-            sink.append(message_of("s1", source)).await.unwrap();
-        }
-        assert_eq!(records.reproject(&sidecar).await.unwrap().replayed, 0);
+    async fn capture_commits_log_and_thread_tables_atomically() {
+        let TestSessionStore {
+            store, db, records, ..
+        } = mem_session_store().await;
+        let sink = Sink::new(records);
+        let mut sub = sink.subscribe();
 
-        let replaying = sidecar.lock_reprojection().await;
-        sink.append(message_of("s1", "c")).await.unwrap();
-        drop(replaying);
-        assert_eq!(records.reproject(&sidecar).await.unwrap().replayed, 1);
-        sink.append(message_of("s1", "d")).await.unwrap();
-        assert_eq!(records.reproject(&sidecar).await.unwrap().replayed, 0);
+        let first = message_of("atomic-session", "line-1");
+        assert_eq!(sink.append(first.clone()).await.unwrap(), Appended::New);
 
-        // An invalidation (watermarks cleared) after capture last moved it: not moved past it.
-        sidecar.clear_reproject_watermarks().await.unwrap();
-        sink.append(message_of("s1", "e")).await.unwrap();
-        assert_eq!(records.reproject(&sidecar).await.unwrap().replayed, 5);
-        sink.append(message_of("s1", "f")).await.unwrap();
-        assert_eq!(records.reproject(&sidecar).await.unwrap().replayed, 0);
+        assert_eq!(store.len_tag(&RecordTag::AiSession).await.unwrap(), 1);
+        assert!(store.contains(first.id).await.unwrap());
+        assert!(db.contains_message(&first.session, &first.source_id).await.unwrap());
+        let session = db.get_session(&first.session).await.unwrap().unwrap();
+        assert_eq!(session.message_count, 1);
+
+        let started = sub.next().await.unwrap().unwrap();
+        assert!(
+            matches!(started, SessionTailEvent::SessionStarted(s) if s.handle == first.session)
+        );
+        let message = sub.next().await.unwrap().unwrap();
+        assert!(matches!(
+            message,
+            SessionTailEvent::Message(m) if m.id == first.id && m.source_id == first.source_id
+        ));
+
+        let mut duplicate = first.clone();
+        duplicate.id = RecordId(atuin_common::utils::uuid_v7());
+        assert_eq!(sink.append(duplicate).await.unwrap(), Appended::Duplicate);
+        assert_eq!(store.len_tag(&RecordTag::AiSession).await.unwrap(), 1);
+        assert_eq!(db.get_session(&first.session).await.unwrap().unwrap().message_count, 1);
+        assert!(sub.next().now_or_never().is_none());
     }
 
-    /// A batch goes in whole: each row's outcome in its place (one stored before, or twice in the
-    /// batch, a duplicate), each record stored once, and the watermark moved past them all.
+    /// Opening while the legacy migration decodes legacy `ai-session` rows goes from `Recovering`
+    /// to `Ready`, and capture reads serve the decoded rows.
+    #[rstest]
+    #[tokio::test]
+    async fn startup_migrates_legacy_records_then_becomes_ready() {
+        use futures::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let TestSessionStore {
+            store,
+            records,
+            key,
+            ..
+        } = mem_session_store().await;
+        let host_id = records.host_id();
+        let seeded = [
+            message_of("legacy-a", "m1"),
+            message_of("legacy-a", "m2"),
+            message_of("legacy-b", "m1"),
+        ];
+        for (idx, msg) in seeded.iter().enumerate() {
+            let legacy = encrypted_legacy_record(msg, host_id, idx as u64, &key);
+            store.push_legacy_record(&legacy).await.unwrap();
+        }
+        assert!(records.has_legacy_encrypted_records().await.unwrap());
+
+        let migration = spawn_migration(&store, dir.path(), &key).await;
+        let capture = open_capture(records.clone(), migration.clone()).await;
+        assert!(capture.is_recovering(), "legacy records start migration in Recovering");
+        assert!(!capture.is_available());
+
+        assert!(capture.ready().await);
+        assert!(capture.is_available());
+        assert!(!capture.is_recovering());
+        assert_eq!(migration.progress(), LegacyMigrationSnapshot {
+            processed: 3,
+            total: 3,
+        });
+        assert!(!records.has_legacy_encrypted_records().await.unwrap());
+
+        let sessions = capture.list_sessions(&SessionFilter::default()).await.unwrap();
+        assert_eq!(sessions.len(), 2);
+        let a_msgs: Vec<_> = capture.messages(&seeded[0].session).try_collect().await.unwrap();
+        assert_eq!(a_msgs.len(), 2);
+        let b_msgs: Vec<_> = capture.messages(&seeded[2].session).try_collect().await.unwrap();
+        assert_eq!(b_msgs.len(), 1);
+    }
+
+    /// Capture reports the progress of the migration while capture waits for the migration.
+    #[rstest]
+    #[tokio::test]
+    async fn recovery_progress_follows_the_startup_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let store = SqliteStore::new(path.as_os_str(), NOP_STORE_TIMEOUT).await.unwrap();
+        let key = Key::generate();
+        let records = AiSessionStore::builder()
+            .store(store.clone())
+            .db(AiSessionDatabase::from_store(&store).unwrap())
+            .host_id(HostId(atuin_common::utils::uuid_v7()))
+            .build();
+        for idx in 0..2 {
+            let msg = message_of("progress", &idx.to_string());
+            let legacy = encrypted_legacy_record(&msg, records.host_id(), idx, &key);
+            store.push_legacy_record(&legacy).await.unwrap();
+        }
+        let lock = StoreWriteLock::hold(&path);
+
+        let capture = open_capture(records, spawn_migration(&store, dir.path(), &key).await).await;
+        let counted = tokio::time::timeout(Duration::from_secs(1), async {
+            while capture.recovery_progress().total == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        counted.await.expect("the migration never counted the pending records");
+        assert!(capture.is_recovering());
+        assert!(capture.is_migrating());
+        assert_eq!(capture.recovery_progress(), LegacyMigrationSnapshot {
+            processed: 0,
+            total: 2,
+        });
+        drop(lock);
+
+        assert!(capture.ready().await);
+        assert!(!capture.is_migrating());
+        assert_eq!(capture.recovery_progress(), LegacyMigrationSnapshot::default());
+    }
+
+    /// Calling `rebuild()` immediately after `open()` on legacy records waits for startup
+    /// migration to hold and release the capture lock, then succeeds.
+    #[rstest]
+    #[tokio::test]
+    async fn rebuild_immediately_after_open_waits_for_startup_migration() {
+        use futures::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let TestSessionStore {
+            store,
+            records,
+            key,
+            ..
+        } = mem_session_store().await;
+        let host_id = records.host_id();
+        let seeded = [message_of("legacy-rebuild", "m1"), message_of("legacy-rebuild", "m2")];
+        for (idx, msg) in seeded.iter().enumerate() {
+            let legacy = encrypted_legacy_record(msg, host_id, idx as u64, &key);
+            store.push_legacy_record(&legacy).await.unwrap();
+        }
+
+        let migration = spawn_migration(&store, dir.path(), &key).await;
+        let capture = open_capture(records.clone(), migration).await;
+        assert!(capture.is_recovering());
+
+        capture.rebuild().await.unwrap();
+        assert!(capture.is_available());
+        assert!(!capture.is_recovering());
+        assert!(!records.has_legacy_encrypted_records().await.unwrap());
+        let msgs: Vec<_> = capture.messages(&seeded[0].session).try_collect().await.unwrap();
+        assert_eq!(msgs.len(), 2);
+    }
+
+    /// Opening while the legacy migration imports a legacy threads database goes from
+    /// `Recovering` to `Ready`.
+    ///
+    /// By then the database's checkpoints are in `store.db`, the import is recorded, and the
+    /// database file is in `legacy/`.
+    #[rstest]
+    #[tokio::test]
+    async fn startup_migrates_legacy_sidecar_checkpoints_and_moves_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("threads.db");
+        let legacy_store = SqliteStore::new(&legacy_path, NOP_STORE_TIMEOUT).await.unwrap();
+        let legacy_db = AiSessionDatabase::from_store(&legacy_store).unwrap();
+        let handle = sample_handle();
+        let checkpoint = Checkpoint {
+            at: 256,
+            digest: 99,
+            generation: 0,
+        };
+        legacy_db.set_checkpoint(&handle, checkpoint).await.unwrap();
+        drop(legacy_db);
+        drop(legacy_store);
+        assert!(legacy_path.exists());
+
+        let TestSessionStore {
+            store,
+            db,
+            records,
+            key,
+        } = mem_session_store().await;
+        let migration = spawn_migration(&store, dir.path(), &key).await;
+        let capture = open_capture(records, migration).await;
+        assert!(capture.is_recovering());
+        assert!(capture.ready().await);
+        assert!(capture.is_available());
+        assert_eq!(db.checkpoint(&handle).await.unwrap(), Some(checkpoint));
+        assert!(!legacy_path.exists());
+        assert!(in_legacy(&legacy_path).exists());
+        assert!(store.legacy_database_imported(LegacyDatabase::Threads).await.unwrap());
+    }
+
+    /// Capture stores a line only after the legacy migration has ended, so that a line that the
+    /// legacy data already holds counts as a duplicate.
+    ///
+    /// The line lies past the checkpoint that the migration imports. For example, an earlier
+    /// daemon could store the line and stop before it checkpointed past the line.
+    #[rstest]
+    #[tokio::test]
+    async fn capture_waits_for_the_migration_and_stores_no_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let store = SqliteStore::new(path.as_os_str(), NOP_STORE_TIMEOUT).await.unwrap();
+        let db = AiSessionDatabase::from_store(&store).unwrap();
+        let key = Key::generate();
+        let records = AiSessionStore::builder()
+            .store(store.clone())
+            .db(db.clone())
+            .host_id(HostId(atuin_common::utils::uuid_v7()))
+            .build();
+        let stored = message_of("resumed", "line-1");
+        let legacy = encrypted_legacy_record(&stored, records.host_id(), 0, &key);
+        store.push_legacy_record(&legacy).await.unwrap();
+        let imported = Checkpoint {
+            at: 100,
+            digest: 1,
+            generation: 0,
+        };
+        let legacy_threads =
+            SqliteStore::new(&dir.path().join("threads.db"), NOP_STORE_TIMEOUT).await.unwrap();
+        let legacy_db = AiSessionDatabase::from_store(&legacy_threads).unwrap();
+        legacy_db.set_checkpoint(&stored.session, imported).await.unwrap();
+        drop(legacy_db);
+        drop(legacy_threads);
+
+        let lock = StoreWriteLock::hold(&path);
+        let migration = spawn_migration(&store, dir.path(), &key).await;
+        let capture = open_capture(records, migration).await;
+        assert!(capture.is_recovering());
+
+        let past = Checkpoint {
+            at: 200,
+            digest: 2,
+            generation: 0,
+        };
+        let storing = tokio::spawn({
+            let sink = Arc::clone(&capture.sink);
+            let again = message_of("resumed", "line-1");
+            async move {
+                let enricher = MessageEnricher::new(HarnessKind::ClaudeCode);
+                let session = SessionId::from("resumed".to_owned());
+                let (mut stuck, mut held) = (HashSet::new(), engine::Held::new());
+                let rows = vec![again];
+                engine::store(&sink, &enricher, &mut stuck, &mut held, &session, rows, past).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!storing.is_finished(), "capture waits for the migration");
+        drop(lock);
+
+        assert!(capture.ready().await);
+        storing.await.unwrap();
+        assert_eq!(store.len_tag(&RecordTag::AiSession).await.unwrap(), 1);
+        assert_eq!(db.get_session(&stored.session).await.unwrap().unwrap().message_count, 1);
+        assert_eq!(db.checkpoint(&stored.session).await.unwrap(), Some(past));
+    }
+
+    /// Opening on a `store.db` whose search indexes don't cover its threads builds the indexes
+    /// before capture becomes available. The migration that splits the search indexes leaves a
+    /// `store.db` with threads in this state.
+    #[rstest]
+    #[tokio::test]
+    async fn startup_builds_search_indexes_that_do_not_cover_the_stored_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let store = SqliteStore::new(path.as_os_str(), NOP_STORE_TIMEOUT).await.unwrap();
+        let db = AiSessionDatabase::from_store(&store).unwrap();
+        let records = AiSessionStore::builder()
+            .store(store.clone())
+            .db(db.clone())
+            .host_id(HostId(atuin_common::utils::uuid_v7()))
+            .build();
+        let mut msg = message_of("unindexed", "m1");
+        msg.session_title = Some("Unindexed Title".to_owned());
+        msg.content = vec![Content::Text("unindexed needle".to_owned())];
+        records.push(msg.clone()).await.unwrap();
+
+        let raw = atuin_common::db::sqlite::Sqlite::builder(path.as_os_str()).open().await.unwrap();
+        for sql in [
+            "DELETE FROM msg_meta",
+            "INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')",
+            "INSERT INTO sessions_fts (sessions_fts) VALUES ('delete-all')",
+            "UPDATE store_meta SET threads_search_index_ready = 0 WHERE id = 0",
+        ] {
+            atuin_common::db::query(sql).execute(raw.pool()).await.unwrap();
+        }
+        assert!(records.needs_migration().await.unwrap());
+
+        let migration = spawn_migration(&store, dir.path(), &Key::generate()).await;
+        let capture = open_capture(records.clone(), migration).await;
+        assert!(capture.is_recovering(), "unindexed threads start a migration");
+
+        assert!(capture.ready().await);
+        assert!(!records.needs_migration().await.unwrap());
+        for query in ["needle", "Unindexed Title"] {
+            let hits: Vec<_> = capture
+                .search(SearchTerms::Typed(query.to_owned()), &SessionFilter::default(), 10)
+                .collect()
+                .await;
+            assert_eq!(hits.len(), 1, "{query} matches after startup");
+        }
+    }
+
+    /// Opening on a clean `store.db` without legacy encrypted rows or a legacy sidecar starts
+    /// directly in `StoreState::Ready`.
+    #[rstest]
+    #[tokio::test]
+    async fn startup_without_legacy_records_is_ready_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let TestSessionStore {
+            store,
+            records,
+            key,
+            ..
+        } = mem_session_store().await;
+        let migration = spawn_migration(&store, dir.path(), &key).await;
+        assert!(!migration.is_running());
+        let capture = open_capture(records, migration).await;
+
+        assert_eq!(*capture.state.borrow(), StoreState::Ready);
+        assert!(capture.is_available());
+        assert!(!capture.is_recovering());
+        assert_eq!(capture.recovery_progress(), LegacyMigrationSnapshot::default());
+        assert!(capture.ready().await);
+    }
+
+    /// Rebuilding under the capture lock broadcasts `Recovering`, pauses concurrent capture, and
+    /// restores `sessions`, `calls`, and the search indexes from canonical `thread_messages`
+    /// rows.
+    #[rstest]
+    #[tokio::test]
+    async fn rebuild_reconstructs_derived_tables_under_capture_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let store = SqliteStore::new(path.as_os_str(), NOP_STORE_TIMEOUT).await.unwrap();
+        let db = AiSessionDatabase::from_store(&store).unwrap();
+        let records = AiSessionStore::builder()
+            .store(store)
+            .db(db.clone())
+            .host_id(HostId(atuin_common::utils::uuid_v7()))
+            .build();
+        let raw = atuin_common::db::sqlite::Sqlite::builder(path.as_os_str()).open().await.unwrap();
+        let gate = Arc::new(RebuildGate::default());
+        let capture = Arc::new(
+            AiHarnessSessionCapture::open_with(
+                records,
+                no_migration(),
+                false,
+                ToolCapture::Names,
+                CapturePolicy::default(),
+                BlockingPool::new(NonZeroUsize::MIN),
+                #[cfg(feature = "octavo")]
+                Arc::new(Octavo::nop()),
+                Some(gate.clone() as Arc<dyn hooks::Hooks>),
+            )
+            .await,
+        );
+        assert!(capture.is_available());
+
+        let mut msg = call_message("m1", "turn-1", 42, Some(7));
+        msg.session_title = Some("Rebuild Title".to_owned());
+        msg.content = vec![Content::Text("searchable rebuild needle".to_owned())];
+        assert_eq!(capture.sink.append(msg.clone()).await.unwrap(), Appended::New);
+
+        let before = capture.get_session(&msg.session).await.unwrap().unwrap();
+        assert_eq!(before.message_count, 1);
+        assert_eq!(before.title.as_deref(), Some("Rebuild Title"));
+        assert_eq!(before.usage.output, Some(42));
+        assert_eq!(before.usage.reasoning, Some(7));
+
+        // Corrupt derived columns on `sessions` and wipe `calls` and the search indexes, keeping
+        // `(id, harness, session_id)` intact for `thread_messages.session`.
+        atuin_common::db::query(
+            "UPDATE sessions SET message_count = 0, usage_input = 0, usage_output = 0, \
+             usage_cache_read = 0, usage_cache_write = 0, usage_reasoning = 0, title = NULL, \
+             title_source = NULL, preview = NULL, last_reply = NULL, last_reply_at = NULL",
+        )
+        .execute(raw.pool())
+        .await
+        .unwrap();
+        for sql in [
+            "DELETE FROM calls",
+            "DELETE FROM msg_meta",
+            "INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')",
+            "INSERT INTO sessions_fts (sessions_fts) VALUES ('delete-all')",
+        ] {
+            atuin_common::db::query(sql).execute(raw.pool()).await.unwrap();
+        }
+
+        let corrupted = capture.get_session(&msg.session).await.unwrap().unwrap();
+        assert_eq!(corrupted.message_count, 0);
+        assert_eq!(corrupted.title, None);
+        assert_eq!(corrupted.usage.output, Some(0));
+        let empty_hits: Vec<_> = capture
+            .search(SearchTerms::Typed("needle".to_owned()), &SessionFilter::default(), 10)
+            .collect()
+            .await;
+        assert!(empty_hits.is_empty());
+
+        let rebuilding = tokio::spawn({
+            let capture = Arc::clone(&capture);
+            async move { capture.rebuild().await }
+        });
+        gate.reached().await;
+        assert!(capture.is_recovering(), "rebuild broadcasts Recovering when locked");
+        assert!(!capture.is_migrating(), "a rebuild isn't the startup migration");
+
+        let mut concurrent = call_message("m2", "turn-2", 8, None);
+        concurrent.session.session = NativeSessionId::from("concurrent-session".to_owned());
+        concurrent.content = vec![Content::Text("after rebuild".to_owned())];
+        let concurrent_session = concurrent.session.clone();
+        let appending = tokio::spawn({
+            let sink = capture.sink.clone();
+            async move { sink.append(concurrent).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!appending.is_finished(), "capture waits on the capture lock during rebuild");
+
+        gate.release();
+        rebuilding.await.unwrap().unwrap();
+        assert_eq!(appending.await.unwrap().unwrap(), Appended::New);
+        assert!(capture.is_available());
+        assert!(!capture.is_recovering());
+
+        let restored = db.get_session(&msg.session).await.unwrap().unwrap();
+        assert_eq!(restored.message_count, 1);
+        assert_eq!(restored.title.as_deref(), Some("Rebuild Title"));
+        assert_eq!(restored.usage.output, Some(42));
+        assert_eq!(restored.usage.reasoning, Some(7));
+        let concurrent_row = db.get_session(&concurrent_session).await.unwrap().unwrap();
+        assert_eq!(concurrent_row.message_count, 1);
+        assert_eq!(concurrent_row.usage.output, Some(8));
+
+        let call_count: i64 = atuin_common::db::query_scalar("SELECT count(*) FROM calls")
+            .fetch_one(raw.pool())
+            .await
+            .unwrap();
+        assert_eq!(call_count, 2);
+
+        let hits: Vec<_> = capture
+            .search(SearchTerms::Typed("needle".to_owned()), &SessionFilter::default(), 10)
+            .collect()
+            .await;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].as_ref().unwrap().session.handle, msg.session);
+
+        let nop = AiHarnessSessionCapture::nop().await;
+        assert!(matches!(nop.rebuild().await, Err(RebuildError::Unavailable)));
+    }
+
+    /// A batch goes in atomically with each outcome in its original slot and duplicates skipped.
     #[rstest]
     #[tokio::test]
     async fn a_batch_is_appended_whole() {
-        let records = mem_store().await;
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        records.reproject(&sidecar).await.unwrap();
-        let sink = Sink::new(records.clone(), sidecar.clone());
+        let TestSessionStore {
+            store, db, records, ..
+        } = mem_session_store().await;
+        let sink = Sink::new(records);
         sink.append(message_of("s1", "a")).await.unwrap();
 
         let batch = [("s1", "a"), ("s1", "b"), ("s2", "c"), ("s1", "b")];
@@ -2595,776 +2710,120 @@ mod tests {
 
         use Appended::{Duplicate, New};
         assert_eq!(appended, [Duplicate, New, New, Duplicate]);
-        assert_eq!(records.reproject(&sidecar).await.unwrap().replayed, 0);
-        sidecar.clear_reproject_watermarks().await.unwrap();
-        assert_eq!(records.reproject(&sidecar).await.unwrap().replayed, 3);
+        assert_eq!(store.len_tag(&RecordTag::AiSession).await.unwrap(), 3);
+        assert_eq!(db.list_sessions(&SessionFilter::default()).await.unwrap().len(), 2);
     }
 
-    /// A rebuild (after a purge deleted records) takes out what the deleted records projected and
-    /// replays the rest, reporting it is rebuilding meanwhile. Capture waits it out: its dedup gate
-    /// would otherwise push a message the half-rebuilt sidecar has not got back yet a second time.
-    #[rstest]
-    #[tokio::test]
-    async fn a_rebuild_replays_only_the_records_left_and_holds_capture() {
-        let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
-        let records = AiSessionStore::builder()
-            .store(store.clone())
-            .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
-            .build();
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        let (kept, purged) = (message_of("kept", "k1"), message_of("purged", "p1"));
-        records.push(&kept).await.unwrap();
-        records.push(&purged).await.unwrap();
-        let capture = AiHarnessSessionCapture::open(
-            records,
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-        );
-        assert!(capture.ready().await);
-        assert_eq!(capture.list_sessions(&SessionFilter::default()).await.unwrap().len(), 2);
-
-        store.delete(purged.id).await.unwrap();
-        // Keep the replay from starting, to look at the rebuild midway.
-        let replay = sidecar.lock_reprojection().await;
-        capture.rebuild().await.unwrap();
-        assert!(capture.is_recovering(), "reads are told it is rebuilding");
-        assert!(capture.list_sessions(&SessionFilter::default()).await.unwrap().is_empty());
-        let again = tokio::spawn({
-            let sink = capture.sink.clone();
-            let kept = kept.clone();
-            async move { sink.append(kept).await.unwrap() }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!again.is_finished(), "capture waits for the rebuild");
-
-        drop(replay);
-        assert_eq!(again.await.unwrap(), Appended::Duplicate, "and then finds it projected");
-        assert!(capture.ready().await);
-        let listed: Vec<_> = capture
-            .list_sessions(&SessionFilter::default())
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|s| s.handle)
-            .collect();
-        assert_eq!(listed, std::slice::from_ref(&kept.session));
-        let stored = store.all_tagged(&atuin_domain::record::RecordTag::AiSession).await.unwrap();
-        assert_eq!(stored.len(), 1, "nothing was pushed twice");
-    }
-
-    /// A capture already past its wait for a rebuild, but still waiting for its locks when one
-    /// empties the sidecar, waits the rebuild out too rather than check an empty sidecar.
-    #[rstest]
-    #[tokio::test]
-    async fn a_capture_overtaken_by_a_rebuild_waits_for_it() {
-        let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
-        let records = AiSessionStore::builder()
-            .store(store.clone())
-            .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
-            .build();
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        let kept = message_of("kept", "k1");
-        records.push(&kept).await.unwrap();
-        let capture = AiHarnessSessionCapture::open(
-            records,
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-        );
-        assert!(capture.ready().await);
-
-        let pending = capture.sink.pending_projection.lock().await;
-        let again = tokio::spawn({
-            let sink = capture.sink.clone();
-            let kept = kept.clone();
-            async move { sink.append(kept).await.unwrap() }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let replay = sidecar.lock_reprojection().await;
-        capture.rebuild().await.unwrap();
-        drop(pending);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!again.is_finished(), "capture waits for the rebuild");
-
-        drop(replay);
-        assert_eq!(again.await.unwrap(), Appended::Duplicate);
-        let stored = store.all_tagged(&atuin_domain::record::RecordTag::AiSession).await.unwrap();
-        assert_eq!(stored.len(), 1, "nothing was pushed twice");
-    }
-
-    /// Asked during startup recovery, a rebuild resets the sidecar and leaves the replay to the
-    /// recovery running, which starts over; without a store there is nothing to rebuild.
-    #[rstest]
-    #[tokio::test]
-    async fn a_rebuild_during_recovery_leaves_it_the_replay() {
-        let records = mem_store().await;
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        let msg = message_of("kept", "k1");
-        records.push(&msg).await.unwrap();
-        let recovery = sidecar.lock_reprojection().await;
-        let capture = AiHarnessSessionCapture::open(
-            records,
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-        );
-        capture.rebuild().await.unwrap();
-        assert!(capture.is_recovering());
-        drop(recovery);
-        assert!(capture.ready().await);
-        assert!(sidecar.contains_message(&msg.session, &msg.source_id).await.unwrap());
-
-        let nop = AiHarnessSessionCapture::nop().await;
-        assert!(matches!(nop.rebuild().await, Err(RebuildError::Unavailable)));
-    }
-
-    /// Stops a replay between replaying and settling the store's state until released, telling
-    /// the test it got there (see [`hooks::Point::ReplayBeforeSettle`]).
-    #[derive(Debug)]
-    struct Gate {
-        reached: tokio::sync::Semaphore,
-        released: tokio::sync::Semaphore,
-        /// Panic the next replay released from the gate, as a replay failing unexpectedly would.
-        panic_next: AtomicBool,
-    }
-
-    impl Default for Gate {
-        fn default() -> Self {
-            Self {
-                reached: tokio::sync::Semaphore::new(0),
-                released: tokio::sync::Semaphore::new(0),
-                panic_next: AtomicBool::new(false),
-            }
-        }
-    }
-
-    impl hooks::Hooks for Gate {
-        fn at(&self, point: hooks::Point) -> futures::future::BoxFuture<'_, hooks::Fault> {
-            Box::pin(async move {
-                if point != hooks::Point::ReplayBeforeSettle {
-                    return hooks::Fault::None;
-                }
-                self.reached.add_permits(1);
-                self.released.acquire().await.unwrap().forget();
-                if self.panic_next.swap(false, Ordering::SeqCst) {
-                    hooks::Fault::Panic
-                } else {
-                    hooks::Fault::None
-                }
-            })
-        }
-    }
-
-    impl Gate {
-        /// Wait for a replay to have replayed, and hold it there.
-        async fn reached(&self) {
-            let reached = tokio::time::timeout(Duration::from_secs(10), self.reached.acquire());
-            reached.await.expect("no replay reached the gate").unwrap().forget();
-        }
-
-        fn release(&self) {
-            self.released.add_permits(1);
-        }
-    }
-
-    /// A rebuild landing after a replay (startup recovery's, or an earlier rebuild's) has
-    /// replayed, but before it settled the store's state, empties the sidecar under it: the
-    /// replay must replay again rather than call the empty sidecar ready, which would miss every
-    /// record in reads and let capture push them all a second time.
-    #[rstest]
-    #[tokio::test]
-    async fn a_rebuild_before_a_replay_settles_is_replayed_before_ready(
-        #[values(false, true)] during_a_rebuild: bool,
-    ) {
-        let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
-        let records = AiSessionStore::builder()
-            .store(store.clone())
-            .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
-            .build();
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        let msg = message_of("kept", "k1");
-        records.push(&msg).await.unwrap();
-        let gate = Arc::new(Gate::default());
-        let capture = AiHarnessSessionCapture::open_with(
-            records,
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-            Some(gate.clone() as Arc<dyn hooks::Hooks>),
-        );
-        let projected = || sidecar.contains_message(&msg.session, &msg.source_id);
-
-        gate.reached().await;
-        if during_a_rebuild {
-            // Recovery settles; a first rebuild's replay then replays, and stops at the gate.
-            gate.release();
-            assert!(capture.ready().await);
-            capture.rebuild().await.unwrap();
-            gate.reached().await;
-        }
-        assert!(projected().await.unwrap(), "the replay has replayed");
-        assert!(capture.is_recovering());
-
-        capture.rebuild().await.unwrap();
-        assert!(!projected().await.unwrap(), "the rebuild emptied the sidecar");
-        // The replay goes on to settle, sees the reset, and replays again.
-        gate.release();
-        gate.reached().await;
-        assert!(capture.is_recovering(), "not ready before that replay settles");
-        assert!(projected().await.unwrap(), "replayed after the reset");
-        gate.release();
-        assert!(capture.ready().await);
-        assert!(projected().await.unwrap());
-
-        // Capture trusts the sidecar again, rightly: nothing is pushed twice.
-        assert_eq!(capture.sink.append(msg).await.unwrap(), Appended::Duplicate);
-        let stored = store.all_tagged(&RecordTag::AiSession).await.unwrap();
-        assert_eq!(stored.len(), 1);
-    }
-
-    /// A replay that panics leaves the store unavailable, not stuck recovering, and a later
-    /// rebuild starts a replay of its own rather than wait on the one that panicked.
-    #[rstest]
-    #[tokio::test]
-    async fn a_rebuild_after_a_replay_panicked_replays() {
-        let records = mem_store().await;
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        let msg = message_of("kept", "k1");
-        records.push(&msg).await.unwrap();
-        let gate = Arc::new(Gate::default());
-        let capture = AiHarnessSessionCapture::open_with(
-            records,
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-            Some(gate.clone() as Arc<dyn hooks::Hooks>),
-        );
-        gate.reached().await;
-        gate.release();
-        assert!(capture.ready().await);
-
-        // A rebuild's replay panics before settling.
-        gate.panic_next.store(true, Ordering::SeqCst);
-        capture.rebuild().await.unwrap();
-        gate.reached().await;
-        gate.release();
-        let mut state = capture.state.clone();
-        let unavailable = state.wait_for(|state| *state == StoreState::Unavailable);
-        tokio::time::timeout(Duration::from_secs(10), unavailable)
-            .await
-            .expect("the panicked replay left the store recovering")
-            .unwrap();
-
-        // The next rebuild replays, and the store is ready with the record back.
-        capture.rebuild().await.unwrap();
-        gate.reached().await;
-        gate.release();
-        let ready = tokio::time::timeout(Duration::from_secs(10), capture.ready());
-        assert!(ready.await.expect("the rebuild never ended"));
-        assert!(sidecar.contains_message(&msg.session, &msg.source_id).await.unwrap());
-    }
-
-    /// A replay that panics after a rebuild emptied the sidecar under it neither ends that
-    /// rebuild unavailable nor stalls it: the coordinator replays again, and the store ends ready.
-    #[rstest]
-    #[tokio::test]
-    async fn a_replay_panicking_after_a_rebuild_replays_again() {
-        let records = mem_store().await;
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        let msg = message_of("kept", "k1");
-        records.push(&msg).await.unwrap();
-        let gate = Arc::new(Gate::default());
-        let capture = AiHarnessSessionCapture::open_with(
-            records,
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-            Some(gate.clone() as Arc<dyn hooks::Hooks>),
-        );
-        // Startup recovery's replay has replayed; a rebuild empties the sidecar under it.
-        gate.reached().await;
-        capture.rebuild().await.unwrap();
-        // Then it panics.
-        gate.panic_next.store(true, Ordering::SeqCst);
-        gate.release();
-        // The replay after it holds at the gate: still recovering, not unavailable.
-        gate.reached().await;
-        assert!(capture.is_recovering());
-        gate.release();
-        let ready = tokio::time::timeout(Duration::from_secs(10), capture.ready());
-        assert!(ready.await.expect("the rebuild never ended"));
-        assert!(sidecar.contains_message(&msg.session, &msg.source_id).await.unwrap());
-    }
-
-    /// A rebuild whose caller gives up midway (a client disconnecting) still ends ready, rather
-    /// than leave the store recovering with no replay to end it.
+    /// A rebuild whose caller disconnects still runs to completion and restores `StoreState::Ready`.
     #[rstest]
     #[tokio::test]
     async fn a_rebuild_given_up_on_still_ends_ready() {
-        let records = mem_store().await;
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        let msg = message_of("kept", "k1");
-        records.push(&msg).await.unwrap();
-        let capture = AiHarnessSessionCapture::open(
-            records,
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-        );
-        assert!(capture.ready().await);
-
-        // The rebuild waits for capture's lock, and is given up on there.
-        let local = sidecar.lock_local_projection().await;
-        let wait = Duration::from_millis(50);
-        assert!(tokio::time::timeout(wait, capture.rebuild()).await.is_err());
-        let mut state = capture.state.clone();
-        state.wait_for(|state| *state == StoreState::Recovering).await.unwrap();
-        drop(local);
-        let ready = tokio::time::timeout(Duration::from_secs(10), capture.ready());
-        assert!(ready.await.expect("the rebuild never ended"));
-        assert!(sidecar.contains_message(&msg.session, &msg.source_id).await.unwrap());
-    }
-
-    /// A rebuild whose replay fails after emptying the sidecar leaves it missing persisted
-    /// messages: capture must not trust its dedup gate then. A line already in the record store is
-    /// refused rather than pushed again, and its transcript is not checkpointed past, until a
-    /// rebuild succeeds -- which then finds it projected.
-    #[rstest]
-    #[tokio::test]
-    async fn a_failed_rebuild_refuses_capture_until_a_rebuild_succeeds() {
-        use atuin_common::harnesstools::session::{Checkpoint, SessionId};
-
-        use super::engine::store as capture_rows;
-        use super::message_enricher::MessageEnricher;
-
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.db");
-        let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
+        let path = dir.path().join("store.db");
+        let store = SqliteStore::new(path.as_os_str(), NOP_STORE_TIMEOUT).await.unwrap();
+        let db = AiSessionDatabase::from_store(&store).unwrap();
         let records = AiSessionStore::builder()
-            .store(store.clone())
+            .store(store)
+            .db(db.clone())
             .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
             .build();
-        let sidecar = AiSessionDatabase::open(&path).await.unwrap();
+        let raw = atuin_common::db::sqlite::Sqlite::builder(path.as_os_str()).open().await.unwrap();
+        let capture = open_capture(records, no_migration()).await;
         let msg = message_of("kept", "k1");
-        records.push(&msg).await.unwrap();
-        let capture = AiHarnessSessionCapture::open(
-            records,
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-        );
-        assert!(capture.ready().await);
-        let stored = async || store.all_tagged(&RecordTag::AiSession).await.unwrap().len();
-
-        // The rebuild empties the sidecar, then its replay fails.
-        let fault =
-            atuin_common::db::sqlite::Sqlite::builder(path.as_os_str()).open().await.unwrap();
-        atuin_common::db::query(
-            "CREATE TRIGGER fail_write BEFORE INSERT ON messages BEGIN SELECT RAISE(FAIL, \
-             'injected failure'); END",
-        )
-        .execute(fault.pool())
-        .await
-        .unwrap();
-        capture.rebuild().await.unwrap();
-        assert!(!capture.ready().await, "the replay failed");
-        assert!(!sidecar.contains_message(&msg.session, &msg.source_id).await.unwrap());
-
-        // Capture is refused, and pushes nothing.
-        assert!(matches!(capture.sink.append(msg.clone()).await, Err(AppendError::Unavailable)));
-        assert_eq!(stored().await, 1, "the persisted message was not pushed again");
-
-        // The listener holds the line, unpushed and not checkpointed past.
-        let session = SessionId::from("kept".to_owned());
-        let enricher = MessageEnricher::new(HarnessKind::ClaudeCode);
-        let handle = enricher.handle(&session);
-        assert_eq!(handle, msg.session);
-        let checkpoint = Checkpoint {
-            at: 40,
-            digest: 7,
-            generation: 0,
-        };
-        let listener = tokio::spawn({
-            let (sink, msg) = (capture.sink.clone(), msg.clone());
-            async move {
-                let mut stuck = std::collections::HashSet::new();
-                let mut held = std::collections::HashMap::new();
-                capture_rows(
-                    &sink,
-                    &enricher,
-                    &mut stuck,
-                    &mut held,
-                    &session,
-                    vec![msg],
-                    checkpoint,
-                )
-                .await;
-                stuck
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!listener.is_finished(), "capture pauses while the store is unavailable");
-        assert_eq!(stored().await, 1);
-        assert_eq!(sidecar.checkpoint(&handle).await.unwrap(), None, "no checkpoint past it");
-
-        // A rebuild that succeeds makes the store ready again: the held line is captured as the
-        // duplicate it is, and checkpointed past.
-        atuin_common::db::query("DROP TRIGGER fail_write").execute(fault.pool()).await.unwrap();
-        capture.rebuild().await.unwrap();
-        assert!(capture.ready().await);
-        let stuck = tokio::time::timeout(Duration::from_secs(10), listener).await;
-        assert!(stuck.expect("capture never resumed").unwrap().is_empty());
-        assert_eq!(sidecar.checkpoint(&handle).await.unwrap(), Some(checkpoint));
-        assert_eq!(capture.sink.append(msg).await.unwrap(), Appended::Duplicate);
-        assert_eq!(stored().await, 1, "nothing was pushed twice");
-    }
-
-    /// Rewrite `host`'s ai-session records in `store`: each comes back at its index under a new
-    /// record id, as when the series is reset and pushed again. A reprojection finds it rewritten
-    /// under its watermark.
-    async fn rewrite_series(store: &SqliteStore, key: &Key, host: HostId) {
-        for record in store.all_tagged(&RecordTag::AiSession).await.unwrap() {
-            if record.host.id != host {
-                continue;
-            }
-            let rewritten = atuin_domain::record::Record {
-                id: RecordId(atuin_common::utils::uuid_v7()),
-                ..record.decrypt(key).unwrap()
-            };
-            store.delete(record.id).await.unwrap();
-            store.push(&rewritten.encrypt(key)).await.unwrap();
-        }
-    }
-
-    /// Watches a wipe: the store's state, and whether the sidecar still held a line, as the wipe
-    /// takes capture's lock; then holds the coordinator after the wipe until released.
-    #[derive(Debug)]
-    struct HoldAfterWipe {
-        watched: std::sync::OnceLock<(watch::Receiver<StoreState>, AiSessionDatabase, Message)>,
-        /// What the wipe saw under capture's lock: the state, and whether the line was there.
-        seen: parking_lot::Mutex<Vec<(StoreState, bool)>>,
-        reached: tokio::sync::Semaphore,
-        released: tokio::sync::Semaphore,
-    }
-
-    impl Default for HoldAfterWipe {
-        fn default() -> Self {
-            Self {
-                watched: std::sync::OnceLock::new(),
-                seen: parking_lot::Mutex::default(),
-                reached: tokio::sync::Semaphore::new(0),
-                released: tokio::sync::Semaphore::new(0),
-            }
-        }
-    }
-
-    impl hooks::Hooks for HoldAfterWipe {
-        fn at(&self, point: hooks::Point) -> futures::future::BoxFuture<'_, hooks::Fault> {
-            Box::pin(async move {
-                match point {
-                    hooks::Point::WipeLocked => {
-                        if let Some((state, sidecar, msg)) = self.watched.get() {
-                            let held = sidecar.contains_message(&msg.session, &msg.source_id).await;
-                            self.seen.lock().push((*state.borrow(), held.unwrap()));
-                        }
-                    }
-                    hooks::Point::AfterWipe => {
-                        self.reached.add_permits(1);
-                        self.released.acquire().await.unwrap().forget();
-                    }
-                    _ => {}
-                }
-                hooks::Fault::None
-            })
-        }
-    }
-
-    /// This host's record series rewritten under its watermark, found by the sync worker while
-    /// the store is ready: what it projected is forgotten by the coordinator, as a rebuild. So
-    /// capture is held off before anything is deleted, and a capture of a line already
-    /// persisted waits for the replay, then finds it projected, rather than check the sidecar
-    /// missing it and push it again.
-    #[rstest]
-    #[tokio::test]
-    async fn a_local_series_rewritten_while_ready_holds_capture_off() {
-        let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
-        let (key, host) = (Key::generate(), HostId(atuin_common::utils::uuid_v7()));
-        let records =
-            AiSessionStore::builder().store(store.clone()).host_id(host).key(key.clone()).build();
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        let msg = message_of("kept", "k1");
-        records.push(&msg).await.unwrap();
-        let hooks = Arc::new(HoldAfterWipe::default());
-        let capture = AiHarnessSessionCapture::open_with(
-            records.clone(),
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-            Some(hooks.clone() as Arc<dyn hooks::Hooks>),
-        );
-        assert!(capture.ready().await);
-        hooks.watched.set((capture.state.clone(), sidecar.clone(), msg.clone())).unwrap();
-        let projected = || sidecar.contains_message(&msg.session, &msg.source_id);
-
-        rewrite_series(&store, &key, host).await;
-        let projector = capture.recovery().spawn_projector(records, sidecar.clone());
-        projector.send(()).unwrap();
-        let reached = tokio::time::timeout(Duration::from_secs(10), hooks.reached.acquire());
-        reached.await.expect("the sync worker never had it forgotten").unwrap().forget();
-
-        assert_eq!(
-            *hooks.seen.lock(),
-            [(StoreState::Recovering, true)],
-            "recovering before anything was deleted"
-        );
-        assert!(capture.is_recovering());
-        assert!(!projected().await.unwrap(), "forgotten");
-        let again = tokio::spawn({
-            let (sink, msg) = (capture.sink.clone(), msg.clone());
-            async move { sink.append(msg).await.unwrap() }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!again.is_finished(), "capture waits for the replay");
-
-        hooks.released.add_permits(1);
-        let again = tokio::time::timeout(Duration::from_secs(10), again).await;
-        assert_eq!(again.expect("capture never resumed").unwrap(), Appended::Duplicate);
-        assert!(capture.ready().await);
-        assert!(projected().await.unwrap());
-        let stored = store.all_tagged(&RecordTag::AiSession).await.unwrap();
-        assert_eq!(stored.len(), 1, "nothing was pushed twice");
-    }
-
-    /// Counts the replays that gave up, invalidated pass after pass, and has the coordinator
-    /// back off between them for a short while.
-    #[derive(Debug, Default)]
-    struct CountIncomplete {
-        incomplete: std::sync::atomic::AtomicUsize,
-    }
-
-    impl hooks::Hooks for CountIncomplete {
-        fn at(&self, point: hooks::Point) -> futures::future::BoxFuture<'_, hooks::Fault> {
-            if point == hooks::Point::ReplayIncomplete {
-                self.incomplete.fetch_add(1, Ordering::SeqCst);
-            }
-            Box::pin(async { hooks::Fault::None })
-        }
-
-        fn backoff(&self) -> recovery::Backoff {
-            recovery::Backoff {
-                first: Duration::from_millis(5),
-                max: Duration::from_millis(40),
-            }
-        }
-    }
-
-    /// A replay whose reprojection keeps being invalidated, pass after pass, until it gives up is
-    /// replayed again and again, backing off between them, for as long as the invalidations last:
-    /// the store stays recovering meanwhile (never ready with the sidecar possibly missing
-    /// records, nor unavailable, which at startup would last until restart), and capture waits.
-    /// Once they stop, the store is ready.
-    #[rstest]
-    #[tokio::test]
-    async fn an_invalidation_storm_keeps_the_store_recovering_until_it_stops(
-        #[values(false, true)] at_startup: bool,
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.db");
-        let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
-        let records = AiSessionStore::builder()
-            .store(store.clone())
-            .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
-            .build();
-        let sidecar = AiSessionDatabase::open(&path).await.unwrap();
-        let msg = message_of("kept", "k1");
-        records.push(&msg).await.unwrap();
-        // Every watermark move fails, as when an invalidation lands in the middle of each pass.
-        let fault =
-            atuin_common::db::sqlite::Sqlite::builder(path.as_os_str()).open().await.unwrap();
-        let invalidate = async || {
-            atuin_common::db::query(
-                "CREATE TRIGGER invalidate BEFORE INSERT ON reproject_watermark BEGIN SELECT \
-                 RAISE(IGNORE); END",
-            )
-            .execute(fault.pool())
+        capture.sink.append(msg.clone()).await.unwrap();
+        atuin_common::db::query("UPDATE sessions SET message_count = 0")
+            .execute(raw.pool())
             .await
             .unwrap();
-        };
-        if at_startup {
-            invalidate().await;
-        }
-        let hooks = Arc::new(CountIncomplete::default());
-        let capture = AiHarnessSessionCapture::open_with(
-            records,
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-            Some(hooks.clone() as Arc<dyn hooks::Hooks>),
-        );
-        if !at_startup {
-            assert!(capture.ready().await);
-            invalidate().await;
-            capture.rebuild().await.unwrap();
-        }
-        let again = tokio::spawn({
-            let (sink, msg) = (capture.sink.clone(), msg.clone());
-            async move { sink.append(msg).await.unwrap() }
-        });
 
-        // Recovering throughout the storm, however many replays it makes give up.
-        let mut state = capture.state.clone();
-        let storm = tokio::time::timeout(
-            Duration::from_secs(10),
-            state.wait_for(|state| *state != StoreState::Recovering),
-        );
-        let stormed = async {
-            while hooks.incomplete.load(Ordering::SeqCst) < 5 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        let held = capture.sink.capture_lock.clone().lock_owned().await;
+        let wait = Duration::from_millis(50);
+        assert!(tokio::time::timeout(wait, capture.rebuild()).await.is_err());
+        drop(held);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if db.get_session(&msg.session).await.unwrap().unwrap().message_count == 1
+                    && capture.is_available()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        };
-        tokio::select! {
-            settled = storm => panic!("settled during the storm: {:?}", settled.map(|s| *s.unwrap())),
-            () = stormed => {}
-        }
-        assert!(capture.is_recovering());
-        assert!(!again.is_finished(), "capture waits out the storm");
-
-        atuin_common::db::query("DROP TRIGGER invalidate").execute(fault.pool()).await.unwrap();
-        let ready = tokio::time::timeout(Duration::from_secs(10), capture.ready());
-        assert!(ready.await.expect("never settled"), "ready once the storm is over");
-        let again = tokio::time::timeout(Duration::from_secs(10), again).await;
-        assert_eq!(again.expect("capture never resumed").unwrap(), Appended::Duplicate);
-        let stored = store.all_tagged(&RecordTag::AiSession).await.unwrap();
-        assert_eq!(stored.len(), 1, "nothing was pushed twice");
+        })
+        .await
+        .expect("dropped rebuild still ran to completion and restored Ready");
     }
 
-    /// After a failed startup recovery, capture never started and the store stays unavailable
-    /// until restart: a rebuild is refused.
+    /// A failed startup legacy migration marks the store unavailable, disables capture, import,
+    /// and rebuilds, and succeeds cleanly after restart once the fault clears.
     #[rstest]
     #[tokio::test]
-    async fn a_failed_startup_recovery_refuses_rebuilds() {
+    async fn a_failed_startup_migration_disables_capture_and_rebuilds() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.db");
-        let records = mem_store().await;
-        let sidecar = AiSessionDatabase::open(&path).await.unwrap();
-        let msg = message_of("kept", "k1");
-        records.push(&msg).await.unwrap();
+        let path = dir.path().join("store.db");
+        let store = SqliteStore::new(path.as_os_str(), NOP_STORE_TIMEOUT).await.unwrap();
+        let threads = AiSessionDatabase::from_store(&store).unwrap();
+        let key = Key::generate();
+        let host_id = HostId(atuin_common::utils::uuid_v7());
+        let records = AiSessionStore::builder()
+            .store(store.clone())
+            .db(threads.clone())
+            .host_id(host_id)
+            .build();
+        let mut msg = call_message("first", "call", 100, Some(42));
+        store.push_legacy_record(&encrypted_legacy_record(&msg, host_id, 0, &key)).await.unwrap();
         let fault =
             atuin_common::db::sqlite::Sqlite::builder(path.as_os_str()).open().await.unwrap();
+
         atuin_common::db::query(
-            "CREATE TRIGGER fail_write BEFORE INSERT ON messages BEGIN SELECT RAISE(FAIL, \
-             'injected failure'); END",
+            "CREATE TRIGGER fail_migration BEFORE INSERT ON thread_messages BEGIN SELECT \
+             RAISE(FAIL, 'injected failure'); END",
         )
         .execute(fault.pool())
         .await
         .unwrap();
-        let capture = AiHarnessSessionCapture::open(
-            records,
-            sidecar,
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-        );
+
+        let migration = spawn_migration(&store, dir.path(), &key).await;
+        let capture = open_capture(records.clone(), migration.clone()).await;
         assert!(!capture.ready().await);
-        assert!(matches!(capture.sink.append(msg).await, Err(AppendError::Unavailable)));
-        assert!(matches!(capture.rebuild().await, Err(RebuildError::Unavailable)));
+        assert_eq!(migration.finished().await, MigrationOutcome::Failed);
         assert!(!capture.is_available());
-    }
+        assert!(!capture.is_migrating(), "a failed migration isn't waited for");
+        assert!(matches!(capture.sink.append(msg.clone()).await, Err(AppendError::Unavailable)));
+        assert!(matches!(capture.rebuild().await, Err(RebuildError::Unavailable)));
+        let mut import = Box::pin(capture.import(None));
+        assert!(matches!(import.next().await.unwrap(), ImportProgress::Finished {
+            imported: 0,
+            ..
+        }));
+        assert!(import.next().await.is_none());
+        drop(capture);
 
-    /// Recovery replays only what the sidecar has not projected yet, and reports how far it got.
-    #[rstest]
-    #[tokio::test]
-    async fn recovery_is_incremental_and_reports_progress() {
-        let records = mem_store().await;
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        for source in ["a", "b", "c"] {
-            records.push(&call_message(source, source, 1, None)).await.unwrap();
-        }
-        let open = || {
-            AiHarnessSessionCapture::open(
-                records.clone(),
-                sidecar.clone(),
-                false,
-                ToolCapture::Names,
-                CapturePolicy::default(),
-                BlockingPool::new(NonZeroUsize::MIN),
-                #[cfg(feature = "octavo")]
-                Arc::new(Octavo::nop()),
-            )
-        };
-
-        let first = open();
-        assert!(first.ready().await);
-        assert_eq!(first.recovery_progress(), (3, 3), "a fresh sidecar replays everything");
-        drop(first);
-
-        let again = open();
-        assert!(again.ready().await);
-        assert_eq!(again.recovery_progress(), (0, 0), "nothing new to replay");
+        atuin_common::db::query("DROP TRIGGER fail_migration").execute(fault.pool()).await.unwrap();
+        let migration = spawn_migration(&store, dir.path(), &key).await;
+        let capture = open_capture(records, migration).await;
+        assert!(capture.ready().await);
+        assert_eq!(charged(&threads).await, (100, 42));
+        msg.id = RecordId(atuin_common::utils::uuid_v7());
+        msg.source_id = "later".to_owned().into();
+        capture.sink.append(msg).await.unwrap();
+        assert_eq!(charged(&threads).await, (100, 42));
     }
 
     #[rstest]
     #[tokio::test]
     async fn concurrent_rows_of_one_call_count_usage_once() {
         let records = mem_store().await;
-        let sink = Sink::new(records.clone(), AiSessionDatabase::in_memory().await.unwrap());
+        let sink = Sink::new(records);
         let first = call_message("first", "call", 100, Some(42));
         let second = call_message("second", "call", 100, Some(42));
         let (a, b) = tokio::join!(sink.append(first), sink.append(second));
         a.unwrap();
         b.unwrap();
-        let rebuilt = AiSessionDatabase::in_memory().await.unwrap();
-        records.build(&rebuilt).await.unwrap();
-        assert_eq!(charged(&rebuilt).await, (100, 42));
+        assert_eq!(charged(sink.records.db()).await, (100, 42));
+        sink.records.db().rebuild_derived().await.unwrap();
+        assert_eq!(charged(sink.records.db()).await, (100, 42));
     }
 
     /// Reasoning is usage: a call's thinking tokens count once at the most any of its rows
@@ -3375,7 +2834,7 @@ mod tests {
     #[tokio::test]
     async fn split_and_interleaved_calls_count_reasoning_once() {
         use futures::TryStreamExt;
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let sink = Sink::new(mem_store().await);
         for (index, (turn, marker, output, reasoning)) in [
             ("a", true, 10, None),
             ("b", true, 50, Some(42)),
@@ -3393,9 +2852,10 @@ mod tests {
             };
             sink.append(msg).await.unwrap();
         }
-        assert_eq!(charged(&sink.sidecar).await, (1049, 227));
+        assert_eq!(charged(sink.records.db()).await, (1049, 227));
         let markers: Vec<(Vec<Content>, Option<u64>)> = sink
-            .sidecar
+            .records
+            .db()
             .messages(&sample_handle())
             .map(|msg| msg.map(|msg| (msg.content, msg.usage.and_then(|usage| usage.reasoning))))
             .take(2)
@@ -3476,7 +2936,7 @@ mod tests {
         #[case] timestamp: Timestamp,
         #[case] want: Timestamp,
     ) {
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let sink = Sink::new(mem_store().await);
         let mut sub = sink.subscribe();
         let mut msg = sample_message();
         msg.timestamp = timestamp;
@@ -3495,13 +2955,12 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn a_row_back_with_other_content_is_a_duplicate() {
-        let raw = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
-        let records = AiSessionStore::builder()
-            .store(raw.clone())
-            .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
-            .build();
-        let sink = Sink::new(records, AiSessionDatabase::in_memory().await.unwrap());
+        let TestSessionStore {
+            store: raw,
+            records,
+            ..
+        } = mem_session_store().await;
+        let sink = Sink::new(records);
         let mut synced = sample_message();
         synced.role = Role::Assistant;
         synced.content = vec![Content::ToolUse(ToolUse {
@@ -3515,9 +2974,9 @@ mod tests {
 
         assert_eq!(sink.append(synced).await.unwrap(), Appended::New);
         assert_eq!(sink.append(restored).await.unwrap(), Appended::Duplicate);
-        assert_eq!(raw.all_tagged(&RecordTag::AiSession).await.unwrap().len(), 1);
+        assert_eq!(raw.len_tag(&RecordTag::AiSession).await.unwrap(), 1);
         let messages: Vec<Message> =
-            sink.sidecar.messages(&sample_handle()).map(Result::unwrap).collect().await;
+            sink.records.db().messages(&sample_handle()).map(Result::unwrap).collect().await;
         assert_eq!(messages.len(), 1);
         assert!(
             matches!(messages[0].content.as_slice(), [Content::ToolUse(u)] if u.input.is_null())
@@ -3527,13 +2986,12 @@ mod tests {
     #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_appends_of_one_message_write_a_single_record() {
-        let raw = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
-        let records = AiSessionStore::builder()
-            .store(raw.clone())
-            .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
-            .build();
-        let sink = Arc::new(Sink::new(records, AiSessionDatabase::in_memory().await.unwrap()));
+        let TestSessionStore {
+            store: raw,
+            records,
+            ..
+        } = mem_session_store().await;
+        let sink = Arc::new(Sink::new(records));
 
         let outcomes = futures::future::join_all((0..8).map(|_| {
             let sink = Arc::clone(&sink);
@@ -3543,9 +3001,9 @@ mod tests {
         .await;
 
         assert_eq!(outcomes.iter().filter(|a| matches!(a, Appended::New)).count(), 1);
-        assert_eq!(raw.all_tagged(&RecordTag::AiSession).await.unwrap().len(), 1);
+        assert_eq!(raw.len_tag(&RecordTag::AiSession).await.unwrap(), 1);
         assert_eq!(
-            sink.sidecar.get_session(&sample_handle()).await.unwrap().unwrap().message_count,
+            sink.records.db().get_session(&sample_handle()).await.unwrap().unwrap().message_count,
             1
         );
     }
@@ -3560,16 +3018,8 @@ mod tests {
         }
     }
 
-    /// A capture dropped once its push is stored (as the import RPC drops its stream, appends in
-    /// flight and all, when its client disconnects) still projects its record: captured again,
-    /// under a new record id as a re-read captures it, the line is a duplicate, stored once.
-    ///
-    /// The append is polled by hand, only once woken, and dropped as soon as a second handle on
-    /// the record store sees its record, without being polled again. Were the dedup check, push
-    /// and projection run in the caller's future, it would then be dropped between its push and
-    /// its projection every time (the wake that tells the push is done comes once it is stored),
-    /// leaving the record neither projected nor pending; the next capture of the line would push
-    /// it again.
+    /// A capture dropped once its atomic commit completes still finishes cleanly so a re-capture
+    /// under a new record id is deduplicated without writing a second record.
     #[rstest]
     #[tokio::test]
     async fn an_append_dropped_once_pushed_is_not_pushed_again() {
@@ -3577,13 +3027,12 @@ mod tests {
         use std::task::{Context, Poll, Waker};
 
         const ITERATIONS: usize = 50;
-        let raw = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
-        let records = AiSessionStore::builder()
-            .store(raw.clone())
-            .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
-            .build();
-        let sink = Sink::new(records, AiSessionDatabase::in_memory().await.unwrap());
+        let TestSessionStore {
+            store: raw,
+            records,
+            ..
+        } = mem_session_store().await;
+        let sink = Sink::new(records);
         let seen = raw.clone();
 
         let mut dropped = 0;
@@ -3610,15 +3059,18 @@ mod tests {
             let mut again = msg.clone();
             again.id = RecordId(atuin_common::utils::uuid_v7());
             assert_eq!(sink.append(again).await.unwrap(), Appended::Duplicate, "iteration {i}");
-            let stored = raw.all_tagged(&RecordTag::AiSession).await.unwrap();
-            assert_eq!(stored.len(), i + 1, "iteration {i}: the line pushed twice");
+            assert_eq!(
+                raw.len_tag(&RecordTag::AiSession).await.unwrap(),
+                (i + 1) as u64,
+                "iteration {i}: the line pushed twice"
+            );
         }
         assert!(dropped > ITERATIONS / 2, "only {dropped} appends dropped once pushed");
-        let session = sink.sidecar.get_session(&message_of("dropped", "").session).await;
+        let session = sink.records.db().get_session(&message_of("dropped", "").session).await;
         assert_eq!(session.unwrap().unwrap().message_count, ITERATIONS as u64);
     }
 
-    /// Panics a capture before its push, or once pushed before projecting, as the test says.
+    /// Panics capture right before `push_all`.
     #[derive(Debug)]
     struct PanicCapture(hooks::Point);
 
@@ -3633,42 +3085,34 @@ mod tests {
         }
     }
 
-    /// A capture that panics leaves capture's locks usable and the line stored once. Its record
-    /// is left pending either way: pushed, the next capture's repair projects it, and the line
-    /// is then a duplicate; not pushed yet, the repair finds it missing from the record store and
-    /// drops it, and the next capture pushes the line.
+    /// A capture that panics before committing releases the capture lock cleanly and leaves
+    /// nothing half-written, so retrying stores the line once.
     #[rstest]
-    #[case::before_its_push(hooks::Point::CapturePushing, Appended::New)]
-    #[case::once_pushed(hooks::Point::CapturePushed, Appended::Duplicate)]
     #[tokio::test]
-    async fn a_capture_that_panics_leaves_the_line_stored_once(
-        #[case] at: hooks::Point,
-        #[case] again: Appended,
-    ) {
-        let raw = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
-        let records = AiSessionStore::builder()
-            .store(raw.clone())
-            .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
-            .build();
-        let mut sink = Sink::new(records, AiSessionDatabase::in_memory().await.unwrap());
+    async fn a_capture_that_panics_leaves_the_line_stored_once() {
+        let TestSessionStore {
+            store: raw,
+            records,
+            ..
+        } = mem_session_store().await;
+        let mut sink = Sink::new(records);
         let msg = message_of("panicked", "m");
-        sink.hooks = Some(Arc::new(PanicCapture(at)));
+        sink.hooks = Some(Arc::new(PanicCapture(hooks::Point::CapturePushing)));
         assert!(matches!(sink.append(msg.clone()).await, Err(AppendError::Aborted)));
         sink.hooks = None;
 
         let mut retry = msg.clone();
         retry.id = RecordId(atuin_common::utils::uuid_v7());
         let appended = tokio::time::timeout(Duration::from_secs(10), sink.append(retry));
-        assert_eq!(appended.await.expect("capture's locks left held").unwrap(), again);
-        assert_eq!(raw.all_tagged(&RecordTag::AiSession).await.unwrap().len(), 1);
-        let row = sink.sidecar.get_session(&msg.session).await.unwrap().unwrap();
+        assert_eq!(appended.await.expect("capture's lock left held").unwrap(), Appended::New);
+        assert_eq!(raw.len_tag(&RecordTag::AiSession).await.unwrap(), 1);
+        let row = sink.records.db().get_session(&msg.session).await.unwrap().unwrap();
         assert_eq!(row.message_count, 1);
     }
 }
 
 /// The capture pipeline end to end: harness lines through the enricher, the sink and the
-/// sidecar, including usage accounting across sessions and daemon restarts.
+/// thread tables, including usage accounting across sessions and daemon restarts.
 #[cfg(test)]
 mod pipeline_tests {
     use atuin_client::ai_session::HarnessSession;
@@ -3678,17 +3122,19 @@ mod pipeline_tests {
 
     use super::engine::{Start, warm};
     use super::message_enricher::MessageEnricher;
+    use super::tests::{RebuildGate, no_migration};
     use super::*;
 
     #[fixture]
     async fn sink() -> Sink {
         let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
+        let db = AiSessionDatabase::from_store(&store).unwrap();
         let records = AiSessionStore::builder()
             .store(store)
+            .db(db)
             .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
             .build();
-        Sink::new(records, AiSessionDatabase::in_memory().await.unwrap())
+        Sink::new(records)
     }
 
     fn ccode(raw: serde_json::Value) -> AnyMessage {
@@ -3766,11 +3212,11 @@ mod pipeline_tests {
     }
 
     async fn output_of(sink: &Sink, handle: &HarnessSession) -> u64 {
-        sink.sidecar.get_session(handle).await.unwrap().unwrap().usage.output.unwrap()
+        sink.records.db().get_session(handle).await.unwrap().unwrap().usage.output.unwrap()
     }
 
-    /// Output tokens of every session, in the live sidecar and in one rebuilt from the synced
-    /// records: the two must agree.
+    /// Output tokens of every session before and after rebuilding derived tables: the two must
+    /// agree.
     async fn outputs(sink: &Sink) -> std::collections::BTreeMap<String, u64> {
         let collect = |sessions: Vec<Session>| {
             sessions
@@ -3778,20 +3224,13 @@ mod pipeline_tests {
                 .map(|s| (s.handle.session.to_string(), s.usage.output.unwrap()))
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
-        let live = collect(sink.sidecar.list_sessions(&SessionFilter::default()).await.unwrap());
-        let rebuilt = AiSessionDatabase::in_memory().await.unwrap();
-        sink.records.build(&rebuilt).await.unwrap();
+        let live =
+            collect(sink.records.db().list_sessions(&SessionFilter::default()).await.unwrap());
+        sink.records.db().rebuild_derived().await.unwrap();
         assert_eq!(
-            collect(rebuilt.list_sessions(&SessionFilter::default()).await.unwrap()),
+            collect(sink.records.db().list_sessions(&SessionFilter::default()).await.unwrap()),
             live,
             "rebuild agrees"
-        );
-        // So does a startup reprojection over the live sidecar, which replays what it holds.
-        sink.records.reproject(&sink.sidecar).await.unwrap();
-        assert_eq!(
-            collect(sink.sidecar.list_sessions(&SessionFilter::default()).await.unwrap()),
-            live,
-            "replay agrees"
         );
         live
     }
@@ -3833,7 +3272,8 @@ mod pipeline_tests {
         .await;
         assert_eq!(outputs(&sink).await["s1"], 250);
         let rows: Vec<_> = sink
-            .sidecar
+            .records
+            .db()
             .messages(&handle(HarnessKind::ClaudeCode, "s1"))
             .map(|m| m.unwrap().usage.unwrap().output.unwrap())
             .collect()
@@ -3877,7 +3317,7 @@ mod pipeline_tests {
         let twice = [prompt.clone(), prompt.clone()];
         let count = async || {
             let handle = handle(HarnessKind::Codex, "s1");
-            sink.sidecar.get_session(&handle).await.unwrap().unwrap().message_count
+            sink.records.db().get_session(&handle).await.unwrap().unwrap().message_count
         };
 
         let mut first = MessageEnricher::new(HarnessKind::Codex);
@@ -3903,40 +3343,40 @@ mod pipeline_tests {
         }))
     }
 
-    /// A facade over a fresh in-memory store, ready, holding a Codex session `s1` of two
-    /// identical id-less prompts (ordinals 0 and 1); and its record store.
-    async fn two_prompts() -> (AiHarnessSessionCapture, SqliteStore) {
-        two_prompts_with(None).await
+    /// Ready facade and backing record store seeded with two identical id-less Codex prompts.
+    struct PromptFixture {
+        capture: Arc<AiHarnessSessionCapture>,
+        store: SqliteStore,
     }
 
-    /// [`two_prompts`], with test hooks.
-    async fn two_prompts_with(
-        hooks: Option<Arc<dyn hooks::Hooks>>,
-    ) -> (AiHarnessSessionCapture, SqliteStore) {
+    async fn two_prompts_with(hooks: Option<Arc<dyn hooks::Hooks>>) -> PromptFixture {
         let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
+        let threads = AiSessionDatabase::from_store(&store).unwrap();
         let records = AiSessionStore::builder()
             .store(store.clone())
+            .db(threads)
             .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
             .build();
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        let capture = AiHarnessSessionCapture::open_with(
-            records,
-            sidecar,
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-            hooks,
+        let capture = Arc::new(
+            AiHarnessSessionCapture::open_with(
+                records,
+                no_migration(),
+                false,
+                ToolCapture::Names,
+                CapturePolicy::default(),
+                BlockingPool::new(NonZeroUsize::MIN),
+                #[cfg(feature = "octavo")]
+                Arc::new(Octavo::nop()),
+                hooks,
+            )
+            .await,
         );
         assert!(capture.ready().await);
         let mut first = MessageEnricher::new(HarnessKind::Codex);
         let twice = [continue_prompt(), continue_prompt()];
         let outcomes = capture_all(&capture.sink, &mut first, &sid("s1"), &twice).await;
         assert_eq!(outcomes, vec![Appended::New, Appended::New]);
-        (capture, store)
+        PromptFixture { capture, store }
     }
 
     /// A third identical prompt, captured with `enricher` (warmed on resuming `s1`), is a third
@@ -3951,27 +3391,26 @@ mod pipeline_tests {
         let third = tokio::time::timeout(Duration::from_secs(10), third).await;
         assert_eq!(third.expect("capture never resumed"), vec![Appended::New], "dropped");
         let handle = handle(HarnessKind::Codex, "s1");
-        let row = capture.sink.sidecar.get_session(&handle).await.unwrap().unwrap();
+        let row = capture.sink.records.db().get_session(&handle).await.unwrap().unwrap();
         assert_eq!(row.message_count, 3);
-        let stored = store.all_tagged(&atuin_domain::record::RecordTag::AiSession).await.unwrap();
-        assert_eq!(stored.len(), 3, "each line pushed once");
+        let stored = store.len_tag(&atuin_domain::record::RecordTag::AiSession).await.unwrap();
+        assert_eq!(stored, 3, "each line pushed once");
     }
 
-    /// A transcript resumed while a rebuild has emptied the sidecar and not replayed it yet: its
-    /// warm-up waits for the replay, rather than read a sidecar missing the session's rows,
-    /// which would count the identical prompts from ordinal 0 again and have the next one taken
-    /// for a duplicate of the first, and dropped.
-    ///
-    /// The replay refills the sidecar without a new generation, so the generation a warm-up read
-    /// at is the one capture finds under its lock once the store is ready: a check of the
-    /// generation alone would not tell this warm-up was stale.
+    /// A transcript resumed during a derived-table rebuild waits for the rebuild to finish before
+    /// reading warm-up state, preserving synthetic ordinal tracking.
     #[rstest]
     #[tokio::test]
     async fn a_session_resumed_during_a_rebuild_is_warmed_once_replayed() {
-        let (capture, store) = two_prompts().await;
-        let replay = capture.sink.sidecar.lock_reprojection().await;
-        capture.rebuild().await.unwrap();
-        let wiped = capture.sink.sidecar.projection_generation().await.unwrap();
+        let gate = Arc::new(RebuildGate::default());
+        let PromptFixture { capture, store } =
+            two_prompts_with(Some(gate.clone() as Arc<dyn hooks::Hooks>)).await;
+        let rebuilding = tokio::spawn({
+            let capture = Arc::clone(&capture);
+            async move { capture.rebuild().await.unwrap() }
+        });
+        gate.reached().await;
+
         let warming = tokio::spawn({
             let sink = capture.sink.clone();
             async move {
@@ -3983,38 +3422,55 @@ mod pipeline_tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let early = warming.is_finished();
 
-        drop(replay);
+        gate.release();
+        rebuilding.await.unwrap();
         let warmed = tokio::time::timeout(Duration::from_secs(10), warming).await;
         let enricher = warmed.expect("the warm-up never ended").unwrap();
         assert!(capture.ready().await);
-        let generation = capture.sink.sidecar.projection_generation().await.unwrap();
-        assert_eq!(generation, wiped, "the replay refilled the sidecar in the wipe's generation");
         third_prompt_is_stored(&capture, &store, enricher).await;
-        assert!(!early, "the warm-up waits for the replay");
+        assert!(!early, "the warm-up waits for the rebuild");
     }
 
-    /// A wipe landing between a warm-up and the capture after it (the rebuild done by then, or
-    /// still replaying while capture waits) leaves the warmed bookkeeping right: the replay
-    /// restores every row it was warmed from.
+    /// Timing of a rebuild relative to capture after warm-up.
+    #[derive(Debug, Clone, Copy)]
+    enum RebuildTiming {
+        FinishedBeforeCapture,
+        ConcurrentWithCapture,
+    }
+
+    /// A derived-table rebuild running between warm-up and capture keeps warmed synthetic ordinals
+    /// intact whether the rebuild finishes before capture or runs concurrently with capture.
     #[rstest]
     #[tokio::test]
     async fn a_wipe_between_warm_up_and_capture_keeps_the_ordinals(
-        #[values(false, true)] replaying: bool,
+        #[values(RebuildTiming::FinishedBeforeCapture, RebuildTiming::ConcurrentWithCapture)]
+        timing: RebuildTiming,
     ) {
-        let (capture, store) = two_prompts().await;
+        let gate = Arc::new(RebuildGate::default());
+        let PromptFixture { capture, store } =
+            two_prompts_with(Some(gate.clone() as Arc<dyn hooks::Hooks>)).await;
         let enricher = resumed(&capture.sink, HarnessKind::Codex, &sid("s1")).await;
-        let replay = capture.sink.sidecar.lock_reprojection().await;
-        capture.rebuild().await.unwrap();
-        if replaying {
-            let released = async {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                drop(replay);
-            };
-            tokio::join!(third_prompt_is_stored(&capture, &store, enricher), released);
-        } else {
-            drop(replay);
-            assert!(capture.ready().await);
-            third_prompt_is_stored(&capture, &store, enricher).await;
+        let rebuilding = tokio::spawn({
+            let capture = Arc::clone(&capture);
+            async move { capture.rebuild().await.unwrap() }
+        });
+        gate.reached().await;
+
+        match timing {
+            RebuildTiming::ConcurrentWithCapture => {
+                let released = async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    gate.release();
+                };
+                tokio::join!(third_prompt_is_stored(&capture, &store, enricher), released);
+                rebuilding.await.unwrap();
+            }
+            RebuildTiming::FinishedBeforeCapture => {
+                gate.release();
+                rebuilding.await.unwrap();
+                assert!(capture.ready().await);
+                third_prompt_is_stored(&capture, &store, enricher).await;
+            }
         }
     }
 
@@ -4040,22 +3496,16 @@ mod pipeline_tests {
         }
 
         fn warm_backoff(&self) -> Backoff {
-            Backoff {
-                first: Duration::from_millis(1),
-                max: Duration::from_millis(10),
-            }
+            Backoff::Constant(Duration::from_millis(1))
         }
     }
 
-    /// A warm-up whose repair or read fails once is retried, not taken from a partial view: a
-    /// synthetic-id read taken for none would count the identical prompts from ordinal 0 again,
-    /// and the third be taken for a duplicate of the first, and dropped. Warmed so, the
-    /// bookkeeping is the same as a warm-up that never failed.
+    /// A warm-up whose database read fails once retries until every query succeeds rather than
+    /// warming from a partial view.
     #[rstest]
     #[tokio::test]
     async fn a_warm_up_whose_read_fails_is_retried(
         #[values(
-            hooks::WarmStep::Repair,
             hooks::WarmStep::Session,
             hooks::WarmStep::Last,
             hooks::WarmStep::Synthetic,
@@ -4069,7 +3519,7 @@ mod pipeline_tests {
             step,
             failed: std::sync::atomic::AtomicUsize::new(0),
         });
-        let (capture, store) = two_prompts_with(Some(hooks.clone())).await;
+        let PromptFixture { capture, store } = two_prompts_with(Some(hooks.clone())).await;
         let session = sid("s1");
         let warming = resumed(&capture.sink, HarnessKind::Codex, &session);
         let mut retried = tokio::time::timeout(Duration::from_secs(10), warming)
@@ -4082,8 +3532,8 @@ mod pipeline_tests {
         for row in rows.clone() {
             assert_eq!(capture.sink.append(row).await.unwrap(), Appended::New, "dropped");
         }
-        let stored = store.all_tagged(&atuin_domain::record::RecordTag::AiSession).await.unwrap();
-        assert_eq!(stored.len(), 3, "each line pushed once");
+        let stored = store.len_tag(&atuin_domain::record::RecordTag::AiSession).await.unwrap();
+        assert_eq!(stored, 3, "each line pushed once");
         let without_ids = |rows: Vec<Message>| -> Vec<Message> {
             rows.into_iter()
                 .map(|mut row| {
@@ -4177,7 +3627,8 @@ mod pipeline_tests {
         let charged =
             captured.charge(&sink, HarnessKind::Pi, ("parent", parent), ("fork", fork)).await;
         assert_eq!(charged, captured.expected(("parent", 10), ("fork", 3)));
-        let fork_row = sink.sidecar.get_session(&handle(HarnessKind::Pi, "fork")).await.unwrap();
+        let fork_row =
+            sink.records.db().get_session(&handle(HarnessKind::Pi, "fork")).await.unwrap();
         assert_eq!(
             fork_row.unwrap().parent.map(|p| p.session.to_string()).as_deref(),
             Some("parent"),
@@ -4393,7 +3844,8 @@ mod pipeline_tests {
 
         let handle = handle(HarnessKind::Codex, &id);
         let session = sink
-            .sidecar
+            .records
+            .db()
             .rehydrate_session(&handle, std::path::PathBuf::from("/elsewhere"))
             .await
             .unwrap()
@@ -4431,12 +3883,19 @@ mod pipeline_tests {
     /// the same row as well leaves the session diverged, a head on each host.
     #[rstest]
     #[tokio::test]
-    async fn two_hosts_continuing_a_restored_codex_session_diverge(#[future] sink: Sink) {
+    async fn two_hosts_continuing_a_restored_codex_session_diverge() {
         use atuin_common::harnesstools::codex::session::CodexSession;
         use atuin_common::harnesstools::session::{Checkpoint, Session as _};
         use futures::TryStreamExt;
 
-        let a = sink.await;
+        let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
+        let db = AiSessionDatabase::from_store(&store).unwrap();
+        let sink_for = |host| {
+            let records =
+                AiSessionStore::builder().store(store.clone()).db(db.clone()).host_id(host).build();
+            Sink::new(records)
+        };
+        let a = sink_for(HostId(atuin_common::utils::uuid_v7()));
         let id = "01a0d147-e745-7ae2-a941-ce48e7888470";
         let mut on_a = MessageEnricher::new(HarnessKind::Codex);
         let started = [
@@ -4450,14 +3909,9 @@ mod pipeline_tests {
         capture_all(&a, &mut on_a, &sid(id), &started).await;
 
         // Host B restores the session from the synced rows.
-        let records = AiSessionStore::builder()
-            .store(SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap())
-            .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
-            .build();
-        let b = Sink::new(records, a.sidecar.clone());
+        let b = sink_for(HostId(atuin_common::utils::uuid_v7()));
         let handle = handle(HarnessKind::Codex, id);
-        let session = a.sidecar.rehydrate_session(&handle, "/elsewhere".into()).await;
+        let session = a.records.db().rehydrate_session(&handle, "/elsewhere".into()).await;
         let home = tempfile::tempdir().unwrap();
         let path = rehydrate_codex(&session.unwrap().unwrap(), home.path()).await;
 
@@ -4505,11 +3959,11 @@ mod pipeline_tests {
         capture_all(&a, &mut on_a, &sid(id), &more_on_a).await;
 
         let parent = |row: &str| {
-            let sidecar = a.sidecar.clone();
+            let threads = a.records.db().clone();
             let handle = handle.clone();
             let row = row.to_owned();
             async move {
-                let rows: Vec<Message> = sidecar.messages(&handle).try_collect().await.unwrap();
+                let rows: Vec<Message> = threads.messages(&handle).try_collect().await.unwrap();
                 let row = rows.into_iter().find(|m| m.source_id.as_ref() == row).unwrap();
                 row.parent_source_id.map(String::from)
             }
@@ -4519,7 +3973,7 @@ mod pipeline_tests {
         assert_eq!(parent("msg_b3").await.as_deref(), Some("msg_b2"));
         assert_eq!(parent("msg_a2").await.as_deref(), Some("msg_r1"));
 
-        let analysis = a.sidecar.analyse(&handle).await.unwrap();
+        let analysis = a.records.db().analyse(&handle).await.unwrap();
         assert!(analysis.diverged());
         let heads: Vec<&str> = analysis.heads().iter().map(|h| h.source_id.as_ref()).collect();
         assert_eq!(heads, ["msg_a2", "msg_b3"]);

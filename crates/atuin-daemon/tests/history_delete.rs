@@ -263,12 +263,13 @@ async fn tombstones_are_contiguous_and_replay_identically(
     assert_eq!(replayed, survivors, "another machine must see the same survivors");
 }
 
-/// When the record store cannot be written, the delete fails, no row is touched, the index is
-/// untouched, and a retry after the store recovers completes the deletion.
+/// When `store.db` cannot be written, the delete fails atomically and leaves every layer intact.
+///
+/// Tombstones are not written, live rows remain untouched, the index is unchanged, and retrying
+/// after recovery completes the deletion.
 #[rstest]
 #[tokio::test]
-async fn delete_failure_keeps_rows_until_retry() {
-    let env = TestEnv::builder().build().await;
+async fn delete_failure_keeps_rows_until_retry(#[future(awt)] env: TestEnv) {
     let mut client = env.history_client().await;
     let a = env.record(&mut client, "echo a").await;
     let b = env.record(&mut client, "echo b").await;
@@ -278,15 +279,19 @@ async fn delete_failure_keeps_rows_until_retry() {
     assert!(matches!(err, CmdDeleteError::HistoryStoreFailed(_)), "{err}");
     assert_eq!(env.active_ids().await, HashSet::from([a, b]));
     assert_eq!(env.index_count(), 2);
+    assert_eq!(deletes(&env).await, 0, "failed delete must not write tombstones");
     lock.release().await;
 
     assert_eq!(env.journal.delete(&[a, b], &Search::default()).await.unwrap(), 2);
     assert!(env.active_ids().await.is_empty());
+    assert_eq!(deletes(&env).await, 2);
     assert_eq!(env.index_count(), 0);
 }
 
-/// A command whose record can't be stored stays in flight, so the shell's retry, or a later delete,
-/// still finds it.
+/// When `store.db` is write-locked, `finish` fails atomically and leaves the command in flight.
+///
+/// Neither `store`, live `history`, nor the search index receives an entry, and retrying after the
+/// lock is released persists everything once.
 #[rstest]
 #[tokio::test]
 async fn failed_store_write_keeps_the_command_in_flight(#[future(awt)] env: TestEnv) {
@@ -298,6 +303,8 @@ async fn failed_store_write_keeps_the_command_in_flight(#[future(awt)] env: Test
     };
     assert!(matches!(err, CmdFinishError::HistoryStoreFailed(_)), "{err:?}");
     assert!(env.journal.get(id).is_ok(), "the command must still be in flight");
+    assert!(env.active_ids().await.is_empty(), "live history must stay empty on failed push");
+    assert_eq!(creates(&env).await, 0, "record store must stay empty on failed push");
     assert_eq!(env.index_count(), 0, "nothing may be indexed before persistence succeeds");
     lock.release().await;
 
@@ -308,37 +315,52 @@ async fn failed_store_write_keeps_the_command_in_flight(#[future(awt)] env: Test
     assert_eq!(env.index_count(), 1);
 }
 
-/// Once the record is stored, a failed history.db write doesn't lose the command: it's recorded,
-/// and rebuilding history.db from the store brings the row back.
+/// A failure when making the new entry live inside `store.db` rolls back the transaction.
+///
+/// Neither `store` nor live history is written, the command stays in flight, and retrying after
+/// the fault clears persists atomically.
 #[rstest]
 #[tokio::test]
-async fn failed_history_db_write_still_records_the_command(#[future(awt)] env: TestEnv) {
-    let id = env.journal.start_cmd(history("echo flaky"));
+async fn failed_make_live_rolls_back_atomically(#[future(awt)] env: TestEnv) {
+    let id = env.journal.start_cmd(history("echo atomic-rollback"));
+    env.exec_on_store_db(
+        "create trigger fail_make_live before update on history_entries when old.live = 0 and \
+         new.live = 1 begin select raise(abort, 'no'); end",
+    )
+    .await;
 
-    let lock = env.lock_history_db().await;
+    let Err(err) = env.journal.finish(id, 0, Duration::from_millis(1)).await else {
+        panic!("finish must fail when making the entry live aborts")
+    };
+    assert!(matches!(err, CmdFinishError::HistoryStoreFailed(_)), "{err:?}");
+    assert!(env.journal.get(id).is_ok(), "command remains in flight after rollback");
+    assert_eq!(creates(&env).await, 0, "the create record rolled back with the entry");
+    assert!(env.active_ids().await.is_empty(), "live history stayed empty");
+    assert_eq!(env.index_count(), 0, "index stayed empty");
+
+    env.exec_on_store_db("drop trigger fail_make_live").await;
     env.journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
-    lock.release().await;
-
-    assert!(env.journal.get(id).is_err(), "a recorded command is no longer in flight");
+    assert!(env.journal.get(id).is_err());
     assert_eq!(creates(&env).await, 1);
-    assert!(env.active_ids().await.is_empty(), "the history.db write failed");
-
-    env.journal.rebuild(&Search::default()).await.unwrap();
     assert_eq!(env.active_ids().await, HashSet::from([id]));
     assert_eq!(env.index_count(), 1);
 }
 
-/// Output arriving after a command whose history.db write failed is still kept, until the command
-/// is deleted.
+/// Output arriving after a failed `finish` is kept because the command stays in flight.
+///
+/// Deleting the command discards that output and causes subsequent captures to be refused.
 #[rstest]
 #[tokio::test]
-async fn output_after_a_failed_history_db_write_is_kept(#[future(awt)] env: TestEnv) {
+async fn output_after_a_failed_finish_is_kept_while_in_flight(#[future(awt)] env: TestEnv) {
     let output = OutputCapture::Enabled(CaptureLimits::default());
     let files = SensitiveFiles::default();
     let id = env.journal.start_cmd(history("echo flaky"));
 
-    let lock = env.lock_history_db().await;
-    env.journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
+    let lock = env.lock_record_store().await;
+    let Err(err) = env.journal.finish(id, 0, Duration::from_millis(1)).await else {
+        panic!("finish must fail while store.db is locked")
+    };
+    assert!(matches!(err, CmdFinishError::HistoryStoreFailed(_)), "{err:?}");
     lock.release().await;
 
     env.journal
@@ -348,6 +370,11 @@ async fn output_after_a_failed_history_db_write_is_kept(#[future(awt)] env: Test
     assert!(env.journal.get_command_output(id).await.unwrap().is_some());
 
     assert_eq!(env.journal.delete(&[id], &Search::default()).await.unwrap(), 1);
+    assert_eq!(
+        deletes(&env).await,
+        0,
+        "cancelling an in-flight command does not write a tombstone"
+    );
     let err = env
         .journal
         .register_command_output(id, capture("late"), &output, &files)
@@ -357,37 +384,43 @@ async fn output_after_a_failed_history_db_write_is_kept(#[future(awt)] env: Test
     assert!(env.journal.get_command_output(id).await.unwrap().is_none());
 }
 
-/// A finish dropped while it waits on history.db (the client went away) has already stored the
-/// record, so the command is no longer in flight: a delete must tombstone it, and the output that
-/// follows is still kept.
+/// Dropping a direct `HistoryJournal::finish` future during a write-lock wait rolls back cleanly.
+///
+/// Neither `store` nor live `history` is written, the command remains in flight, output is still
+/// accepted, and deleting the command cancels it without writing a tombstone.
 #[rstest]
 #[tokio::test]
-async fn a_finish_dropped_after_its_record_is_stored_is_not_in_flight(#[future(awt)] env: TestEnv) {
+async fn dropped_finish_waiting_on_locked_store_rolls_back_atomically(#[future(awt)] env: TestEnv) {
     let output = OutputCapture::Enabled(CaptureLimits::default());
     let files = SensitiveFiles::default();
     let id = env.journal.start_cmd(history("echo dropped"));
 
-    let lock = env.lock_history_db().await;
+    let lock = env.lock_record_store().await;
     let finish = env.journal.finish(id, 0, Duration::from_millis(1));
-    assert!(tokio::time::timeout(Duration::from_secs(1), finish).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(200), finish).await.is_err());
     lock.release().await;
-    assert_eq!(creates(&env).await, 1, "the record was stored before the finish was dropped");
 
-    assert!(env.journal.get(id).is_err(), "a recorded command is no longer in flight");
+    assert_eq!(creates(&env).await, 0, "uncommitted finish leaves store empty");
+    assert!(env.active_ids().await.is_empty(), "uncommitted finish leaves live history empty");
+    assert_eq!(env.index_count(), 0, "uncommitted finish indexes nothing");
+    assert!(env.journal.get(id).is_ok(), "command remains in flight");
+
     env.journal.register_command_output(id, capture("output"), &output, &files).await.unwrap();
-
     assert_eq!(env.journal.delete(&[id], &Search::default()).await.unwrap(), 1);
-    let deletes = env
-        .history_records()
-        .await
-        .iter()
-        .filter(|r| matches!(r, HistoryRecord::Delete(_)))
-        .count();
-    assert_eq!(deletes, 1, "the delete must tombstone the stored record");
+    assert_eq!(
+        deletes(&env).await,
+        0,
+        "cancelling an in-flight command does not write a tombstone"
+    );
+    assert!(env.journal.get_command_output(id).await.unwrap().is_none());
 }
 
 async fn creates(env: &TestEnv) -> usize {
     env.history_records().await.iter().filter(|r| matches!(r, HistoryRecord::Create(_))).count()
+}
+
+async fn deletes(env: &TestEnv) -> usize {
+    env.history_records().await.iter().filter(|r| matches!(r, HistoryRecord::Delete(_))).count()
 }
 
 /// Deleting an entry also forgets its captured output, whether the command had finished or was

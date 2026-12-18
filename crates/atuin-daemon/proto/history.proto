@@ -76,11 +76,12 @@ message RebuildHistoryRequest {}
 
 message RebuildHistoryReply {}
 
-// The daemon rewrites record store rows into the compact on-disk encoding and vacuums.
+// The daemon vacuums the record store and checkpoints its WAL.
 message CompactStoreRequest {}
 
 message CompactStoreReply {
-  uint64 rewritten = 1;
+  reserved 1;
+  reserved "rewritten";
 }
 
 // Import a shell's history file in the background, as `atuin setup` offers to. The reply comes

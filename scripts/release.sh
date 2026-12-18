@@ -468,11 +468,9 @@ publish_crates() {
         atuin-domain
         atuin-client
         atuin-ai
-        atuin-dotfiles
         atuin-history
         atuin-octavo
         atuin-daemon
-        atuin-kv
         atuin-scripts
         atuin-server
         atuin-pty-proxy

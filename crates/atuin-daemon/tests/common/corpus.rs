@@ -6,11 +6,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use atuin_client::database::Sqlite;
-use atuin_client::history::store::{HistoryRecord, HistoryStore};
-use atuin_client::history::{AuthorKind, History, HistoryId, Version};
+use atuin_client::history::store::HistoryStore;
+use atuin_client::history::{AuthorKind, History, HistoryId};
 use atuin_common::utils::uuid_v7;
 use atuin_daemon::search::SharedSearchIndex;
-use atuin_domain::record::{Host, Record, RecordSeriesKey, RecordTag, RecordVersion};
 use easy_cast::Conv;
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -208,24 +207,29 @@ pub fn index_eligible(history: &History) -> bool {
     !history.is_agent() && history.deleted_at.is_none() && Uuid::parse_str(&history.session).is_ok()
 }
 
-/// Add `histories` to `index` the way the daemon does. If `db` is given, they are saved to it too.
+/// Add `histories` to `index` through an `AddPermit`. When `history_store` is given, also persist
+/// them atomically to `store.db`.
 ///
 /// The entries are registered with the index before they are saved. That way a racing rebuild
 /// keeps each of them exactly once.
-pub async fn save_and_index(index: &SharedSearchIndex, db: Option<&Sqlite>, histories: &[History]) {
+pub async fn save_and_index(
+    index: &SharedSearchIndex,
+    history_store: Option<&HistoryStore>,
+    histories: &[History],
+) {
     let permit = index.begin_add().await;
     permit.register(histories);
-    if let Some(db) = db {
-        db.save_bulk(histories).await.expect("saving history");
+    if let Some(history_store) = history_store {
+        history_store.push_batch(histories).await.expect("saving history");
     }
     permit.add_history(histories);
 }
 
-/// Insert `rows` generated entries into `db` in `SEED_BATCH` transactions, streaming so a 1M-row
-/// seed never holds the whole corpus in memory. When `index` is given, each batch is also added to
-/// it (what the daemon's own loader would do).
+/// Insert `rows` generated entries into `history_store` in `SEED_BATCH` chunks, streaming so a
+/// 1M-row seed never holds the whole corpus in memory. When `index` is given, each batch is also
+/// added to it.
 pub async fn seed_history_db(
-    db: &Sqlite,
+    history_store: &HistoryStore,
     history_gen: &mut HistoryGen,
     rows: usize,
     index: Option<&Arc<SharedSearchIndex>>,
@@ -235,14 +239,16 @@ pub async fn seed_history_db(
     while remaining > 0 {
         let take = remaining.min(SEED_BATCH);
         let batch: Vec<History> = (0..take).map(|_| history_gen.next()).collect();
-        match index {
-            Some(index) => save_and_index(index, Some(db), &batch).await,
-            None => db.save_bulk(&batch).await.expect("seeding history db"),
-        }
         for history in &batch {
             seeded.ids.push(history.id);
             if seeded.unique.len() < UNIQUE_SAMPLE && HistoryGen::is_unique(history) {
                 seeded.unique.push(history.clone());
+            }
+        }
+        match index {
+            Some(index) => save_and_index(index, Some(history_store), &batch).await,
+            None => {
+                history_store.push_batch(batch).await.expect("seeding history store");
             }
         }
         remaining -= take;
@@ -250,27 +256,10 @@ pub async fn seed_history_db(
     seeded
 }
 
-/// Append `Create` records for `histories` to the record store, contiguous after the current last
-/// idx, encrypting with the store's key. Mirrors `HistoryStore::push_batch`, which is private.
+/// Append `Create` records for `histories` to `history_store`, contiguous after the current last
+/// idx.
 pub async fn seed_record_store(history_store: &HistoryStore, histories: &[History]) {
-    let series = RecordSeriesKey::new(history_store.host_id, RecordTag::History);
-    let mut idx = history_store.store.last(&series).await.unwrap().map_or(0, |r| r.idx + 1);
-    for chunk in histories.chunks(SEED_BATCH) {
-        let mut records = Vec::with_capacity(chunk.len());
-        for history in chunk {
-            let bytes = HistoryRecord::Create(history.clone()).serialize().unwrap();
-            let record = Record::builder()
-                .host(Host::new(history_store.host_id))
-                .version(RecordVersion::from(Version::LATEST.name()))
-                .tag(RecordTag::History)
-                .idx(idx)
-                .data(bytes)
-                .build();
-            idx += 1;
-            records.push(record.encrypt(&history_store.encryption_key));
-        }
-        history_store.store.push_batch(records.iter()).await.expect("seeding record store");
-    }
+    history_store.push_batch(histories).await.expect("seeding record store");
 }
 
 /// Distinct index-eligible commands among the active rows of `db`: what `SearchIndex::command_count`

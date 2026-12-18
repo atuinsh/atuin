@@ -19,8 +19,6 @@ use comment::enable_example;
 mod unquoted;
 use unquoted::Unquoted;
 
-#[cfg(all(feature = "ai", feature = "daemon"))]
-mod smolqlite;
 #[cfg(feature = "octavo")]
 mod types;
 
@@ -43,47 +41,28 @@ pub enum Cmd {
     #[command(about = fl!("cmd-config-types"), long_about = fl!("cmd-config-types", "long"))]
     Types(types::TypesCmd),
 
-    #[command(
-        about = fl!("cmd-config-enable"),
-        hide = !cfg!(all(feature = "ai", feature = "daemon"))
-    )]
+    /// What `atuin config enable` and `disable` did before setup did it, kept so that the scripts
+    /// still running them say what to run instead.
+    #[command(hide = true)]
     Enable {
         feature: Feature,
     },
-    /// What `atuin config disable` did before setup did it, kept so that the scripts still running
-    /// it say what to run instead.
     #[command(hide = true)]
     Disable {
-        feature: Moved,
+        feature: Feature,
     },
 }
 
-/// What `atuin config enable` turns on.
+/// What `atuin config enable` and `disable` turned on and off.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feature {
-    /// Compress threads together, so that they take less space. It stays on once it is on.
-    #[cfg(all(feature = "ai", feature = "daemon"))]
-    Smolqlite,
-    // Setup turns the rest on. They are kept so that the scripts that still name them say what to
-    // run instead.
-    #[value(hide = true)]
-    Daemon,
-    #[value(hide = true)]
-    OutputCapture,
-    #[value(hide = true, alias = "ai-sessions")]
-    Threads,
-}
-
-/// What `atuin config enable` and `disable` turned on and off before setup did it.
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Moved {
     Daemon,
     OutputCapture,
     #[value(alias = "ai-sessions")]
     Threads,
 }
 
-impl Moved {
+impl Feature {
     /// The flags of `atuin setup` that turn it on, or off.
     const fn flags(self, on: bool) -> &'static str {
         match (self, on) {
@@ -97,41 +76,7 @@ impl Moved {
     }
 }
 
-impl Feature {
-    /// What setup turns on in place of this, if setup does.
-    const fn moved(self) -> Option<Moved> {
-        match self {
-            #[cfg(all(feature = "ai", feature = "daemon"))]
-            Self::Smolqlite => None,
-            Self::Daemon => Some(Moved::Daemon),
-            Self::OutputCapture => Some(Moved::OutputCapture),
-            Self::Threads => Some(Moved::Threads),
-        }
-    }
-
-    async fn enable(self, settings: &Settings) -> Result<()> {
-        if let Some(moved) = self.moved() {
-            return Err(super::setup::moved_here("atuin config enable", moved.flags(true)));
-        }
-        #[cfg(all(feature = "ai", feature = "daemon"))]
-        smolqlite::Smolqlite::new(settings).enable().await?;
-        let _ = settings;
-        Ok(())
-    }
-}
-
 impl Cmd {
-    /// Whether this turns smolqlite on.
-    pub const fn turns_smolqlite(&self) -> bool {
-        match self {
-            #[cfg(all(feature = "ai", feature = "daemon"))]
-            Self::Enable {
-                feature: Feature::Smolqlite,
-            } => true,
-            _ => false,
-        }
-    }
-
     #[instrument(level = "trace", skip_all)]
     pub async fn run(self, settings: &Arc<Settings>) -> Result<()> {
         if !matches!(self, Self::Check) {
@@ -145,7 +90,9 @@ impl Cmd {
             Self::Check => check(),
             #[cfg(feature = "octavo")]
             Self::Types(types) => types.run(),
-            Self::Enable { feature } => feature.enable(settings).await,
+            Self::Enable { feature } => {
+                Err(super::setup::moved_here("atuin config enable", feature.flags(true)))
+            }
             Self::Disable { feature } => {
                 Err(super::setup::moved_here("atuin config disable", feature.flags(false)))
             }
@@ -635,46 +582,11 @@ mod tests {
     /// What `atuin config enable` and `disable` say to run instead is a setup that parses.
     #[rstest]
     fn the_moved_features_name_flags_setup_takes(
-        #[values(Moved::Daemon, Moved::OutputCapture, Moved::Threads)] feature: Moved,
+        #[values(Feature::Daemon, Feature::OutputCapture, Feature::Threads)] feature: Feature,
         #[values(true, false)] on: bool,
     ) {
         let args = ["setup", "--only"].into_iter().chain(feature.flags(on).split(' '));
         super::super::setup::Cmd::try_parse_from(args).unwrap();
-    }
-
-    #[derive(clap::Parser)]
-    struct Config {
-        #[command(subcommand)]
-        cmd: Cmd,
-    }
-
-    #[cfg(all(feature = "ai", feature = "daemon"))]
-    #[rstest]
-    #[case::enable(&["x", "enable", "smolqlite"], true)]
-    #[case::a_moved_feature(&["x", "enable", "daemon"], false)]
-    #[case::an_old_name(&["x", "disable", "ai-sessions"], false)]
-    fn enable_and_disable_parse(#[case] args: &[&str], #[case] smolqlite: bool) {
-        let parsed = Config::try_parse_from(args).unwrap();
-
-        assert_eq!(parsed.cmd.turns_smolqlite(), smolqlite);
-    }
-
-    #[cfg(all(feature = "ai", feature = "daemon"))]
-    #[rstest]
-    fn smolqlite_stays_on() {
-        assert!(Config::try_parse_from(["x", "disable", "smolqlite"]).is_err());
-    }
-
-    /// `--help` lists only what `atuin config enable` turns on itself.
-    #[cfg(all(feature = "ai", feature = "daemon"))]
-    #[rstest]
-    fn enable_lists_only_its_own_features() {
-        let help = Config::try_parse_from(["x", "enable", "--help"]).err().unwrap().to_string();
-
-        assert!(help.contains("- smolqlite:"), "{help}");
-        for moved in ["daemon", "output-capture", "threads"] {
-            assert!(!help.contains(&format!("- {moved}")), "{help}");
-        }
     }
 
     /// Call [`update_config`] with a single key.

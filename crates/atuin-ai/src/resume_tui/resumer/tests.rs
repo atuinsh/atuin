@@ -171,7 +171,7 @@ impl Machine for FakeMachine {
     }
 }
 
-/// A source whose every session has one message, as the sidecar would give it.
+/// A source whose every session has one message, as the threads tables would give it.
 struct Synced;
 
 #[async_trait]

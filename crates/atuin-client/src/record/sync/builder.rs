@@ -36,11 +36,7 @@ impl SyncSessionInit<'_> {
         let (client, mode) = match self.client_source {
             ClientSource::FromClient(client) => (client, SyncMode::Full),
             ClientSource::FromSettings { settings, caps } => {
-                let auth = settings.sync_auth_token().await.map_err(|e| {
-                    SyncError::RemoteRequestError {
-                        msg: format!("{e:#}"),
-                    }
-                })?;
+                let auth = settings.sync_auth_token().await.map_err(SyncError::remote)?;
 
                 let caps = match caps {
                     Some(caps) => caps,

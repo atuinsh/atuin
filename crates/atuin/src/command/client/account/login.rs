@@ -6,6 +6,7 @@ use atuin_client::auth::{self, AuthClient, AuthResponse};
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::record::sync::{ClientSource, SyncError, SyncSession};
 use atuin_client::settings::{Settings, SyncAuth};
+use atuin_client::stores::Stores;
 use atuin_common::encryption::paseto_v4;
 use atuin_common::env::var_nonempty;
 use atuin_common::userio;
@@ -19,6 +20,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use super::PasswordArg;
 use super::reset_store::{self, Outcome};
+use crate::command::client::key::replace_key;
 use crate::error::CliError;
 use crate::i18n::fl;
 
@@ -73,7 +75,7 @@ fn get_input<T: for<'a> From<&'a str>>() -> Result<Option<T>> {
 }
 
 impl Cmd {
-    pub async fn run(&self, settings: &Arc<Settings>, store: &SqliteStore) -> Result<()> {
+    pub async fn run(&self, settings: &Arc<Settings>) -> Result<()> {
         // Deleting the synced data can't be undone, so only a user at a terminal who types
         // `delete` and the account's username can confirm it.
         if self.reset_store && !io::stdin().is_terminal() {
@@ -97,6 +99,8 @@ impl Cmd {
             SyncAuth::NotLoggedIn { .. } => {}
         }
 
+        let stores = Stores::open(settings).await?;
+        let store = stores.record_store();
         if settings.is_hub_sync() {
             self.run_hub_login(settings, store).await?;
         } else {
@@ -280,19 +284,10 @@ impl Cmd {
 
             if key.expose_secret().is_empty() {
                 if !key_path.exists() {
-                    let key = paseto_v4::Key::try_load_or_generate(key_path)
+                    replace_key(settings, store, &paseto_v4::Key::generate())
+                        .await
                         .context(fl!("login-key-generate-failed"))?;
                     userio::log::info!("login-key-generated");
-                    // A running daemon may still hold the key that the missing key file held.
-                    #[cfg(feature = "daemon")]
-                    restart_daemon_after_key_change(settings, DaemonBeforeKeyChange::Untouched)
-                        .await;
-                    // A sync would upload the local records as they are, so records that the new
-                    // key can't read would end up on the server, where no key can read them.
-                    if store.verify(&key).await.is_err() {
-                        delete_sessions(settings).await;
-                        bail!(fl!("login-key-generated-unreadable-local"));
-                    }
                     return Ok(());
                 }
 
@@ -325,68 +320,13 @@ fn key_prompt(key_path: &Path) -> String {
     }
 }
 
-/// Write the key to the key file, re-encrypting the local store first if it was
-/// previously encrypted with a different key.
-pub async fn store_key(
-    settings: &Settings,
-    store: &SqliteStore,
-    key: &paseto_v4::Key,
-) -> Result<()> {
-    let key_path = &settings.key_path;
-
-    if !key_path.exists() {
-        key.try_write_path(key_path)?;
-        return Ok(());
+/// Tells the user when login overwrites an existing key file, and then replaces the key file. See
+/// [`replace_key`].
+async fn store_key(settings: &Settings, store: &SqliteStore, key: &paseto_v4::Key) -> Result<()> {
+    if settings.key_path.exists() {
+        userio::log::info!("login-writing-key");
     }
-
-    let current_key = paseto_v4::Key::try_load_from_path(key_path)?;
-    if *key == current_key {
-        return Ok(());
-    }
-
-    // The daemon holds the key in memory, so stop it before it writes records under the old one
-    // while the store is rewritten, and start it again once the new key is written. A daemon systemd
-    // or launchd runs can't be stopped from here, only restarted after. One can be running without
-    // `daemon.enabled`, started by `atuin threads`.
-    #[cfg(feature = "daemon")]
-    let before = match ActiveService::find(settings).await {
-        Ok(Some(daemon)) => match daemon.stop().await {
-            Ok(()) => DaemonBeforeKeyChange::Stopped,
-            Err(_) => DaemonBeforeKeyChange::Untouched,
-        },
-        _ => DaemonBeforeKeyChange::Untouched,
-    };
-
-    userio::log::info!("login-reencrypting");
-    store.re_encrypt(&current_key, key).await?;
-    crate::command::client::store::invalidate_ai_sessions(settings).await;
-
-    userio::log::info!("login-writing-key");
-    key.overwrite_path(key_path)?;
-
-    #[cfg(feature = "daemon")]
-    restart_daemon_after_key_change(settings, before).await;
-
-    Ok(())
-}
-
-/// What `atuin login` did to the daemon before it changed the key file.
-#[cfg(feature = "daemon")]
-#[derive(Clone, Copy, Debug)]
-enum DaemonBeforeKeyChange {
-    /// `atuin login` stopped a running daemon.
-    Stopped,
-    /// `atuin login` left the daemon as it was.
-    Untouched,
-}
-
-/// Start the daemon if `atuin login` stopped it, or restart a running daemon so that it loads the
-/// new key, and tell the user if the start or restart fails.
-#[cfg(feature = "daemon")]
-async fn restart_daemon_after_key_change(settings: &Settings, before: DaemonBeforeKeyChange) {
-    if let Err(e) = start_daemon(settings, before).await {
-        eprintln!("{}", fl!("login-daemon-start-failed", error = format!("{e:#}")));
-    }
+    replace_key(settings, store, key).await
 }
 
 /// Tells a running daemon of the session just saved, so the uploads it holds back for one go now.
@@ -404,24 +344,6 @@ pub async fn tell_daemon_logged_in(settings: &Settings) {
     if let Err(status) = daemon.history_client().logged_in().await {
         tracing::debug!(?status, "the daemon didn't hear of the login");
     }
-}
-
-/// Start the daemon on the new key if it was stopped, and restart one running on the old key, such
-/// as one a shell hook started while it was stopped.
-#[cfg(feature = "daemon")]
-async fn start_daemon(settings: &Settings, before: DaemonBeforeKeyChange) -> Result<()> {
-    let running = ActiveService::find(settings).await?;
-    if running.is_none() && matches!(before, DaemonBeforeKeyChange::Untouched) {
-        return Ok(());
-    }
-
-    println!("{}", fl!("login-starting-daemon"));
-    if let Some(daemon) = running {
-        daemon.restart().await?;
-    } else {
-        ActiveService::find_or_spawn(settings).await?;
-    }
-    Ok(())
 }
 
 async fn verify_key_against_remote(

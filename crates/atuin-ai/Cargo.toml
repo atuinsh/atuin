@@ -58,6 +58,7 @@ strum = { workspace = true }
 strum_macros = { workspace = true }
 
 [dev-dependencies]
+atuin-client = { workspace = true, features = ["test-support"] }
 atuin-common = { workspace = true, features = ["test-utils"] }
 proptest = { workspace = true }
 rstest = { workspace = true }

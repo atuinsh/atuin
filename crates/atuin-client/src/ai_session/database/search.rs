@@ -1,4 +1,4 @@
-//! Fast full-text search over the ai-session sidecar on a read-only `rusqlite` connection pool.
+//! Fast full-text search over the thread tables on a read-only `rusqlite` connection pool.
 //!
 //! Why a synchronous read-only `rusqlite` reader beside the `sqlx` pool (matching [`super::write`]):
 //! - Streaming thousands of candidate posting hits over `sqlx` pays an async channel round-trip per
@@ -21,14 +21,24 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, Row, params_from_iter};
 use tracing::warn;
 
-use super::damage::CheckDamage as _;
 use super::{
-    AiSessionDatabase, Bind, DAY_MILLIS, Damage, DbError, QueryTerms, RECENCY_DAYS, SNIPPET_TOKENS,
+    AiSessionDatabase, Bind, DAY_MILLIS, DbError, QueryTerms, RECENCY_DAYS, SNIPPET_TOKENS,
     SessionRow, TITLE_WEIGHT,
 };
 use crate::ai_session::{
     HarnessSession, MatchedSession, NativeSessionId, SearchTerms, SessionFilter, SessionMatch,
 };
+
+/// The position of the canonical message `m` in its session's transcript: the number of canonical
+/// messages of the session that come before `m`.
+macro_rules! match_index {
+    () => {
+        "(SELECT count(*) FROM thread_messages p WHERE p.session = m.session AND p.canonical = 1 \
+         AND p.timestamp < m.timestamp) + (SELECT count(*) FROM thread_messages p WHERE p.session \
+         = m.session AND p.canonical = 1 AND p.timestamp = m.timestamp AND p.record_id < \
+         m.record_id)"
+    };
+}
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const STATEMENT_CACHE: usize = 64;
@@ -69,37 +79,31 @@ const META_MATCH_SCORE: f64 = 1.0;
 /// threads.
 #[derive(Debug, Clone)]
 pub(super) struct Reader {
+    /// The SQLite path or URI of the database.
     location: Arc<str>,
-    is_uri: bool,
     pool: Arc<Mutex<Vec<Connection>>>,
-    damage: Damage,
 }
 
 impl Reader {
-    pub(super) fn new(location: String, is_uri: bool, damage: Damage) -> Self {
+    pub(super) fn new(location: &str) -> Self {
         Self {
             location: Arc::from(location),
-            is_uri,
             pool: Arc::default(),
-            damage,
         }
     }
 
     fn open_conn(&self) -> Result<Connection, DbError> {
-        let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        if self.is_uri {
-            flags |= OpenFlags::SQLITE_OPEN_URI;
-        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
         let conn = Connection::open_with_flags(&*self.location, flags)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
         // 64 MiB page cache (covers `msg_meta`, `sessions`, `sessions_fts` and hot posting pages)
-        // + in-memory temp store + 256 MiB mmap where supported (safely ignored for `:memory:`).
+        // + in-memory temp store + 256 MiB mmap where supported (ignored for in-memory databases).
         let _ = conn.pragma_update(None, "cache_size", -65_536i64);
         let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-        if !self.is_uri {
-            let _ = conn.pragma_update(None, "mmap_size", 268_435_456i64);
-        }
+        let _ = conn.pragma_update(None, "mmap_size", 268_435_456i64);
         Ok(conn)
     }
 
@@ -125,7 +129,7 @@ impl Reader {
             result
         });
         match task.await {
-            Ok(result) => result.checked(&self.damage),
+            Ok(result) => result,
             Err(err) => match err.try_into_panic() {
                 Ok(panic) => std::panic::resume_unwind(panic),
                 Err(_) => Err(DbError::WriterCancelled),
@@ -375,7 +379,7 @@ impl AiSessionDatabase {
     ) -> Result<Vec<SessionMatch>, DbError> {
         let now_ms = Self::millis(Timestamp::now());
         // Hold one read-only WAL snapshot across ranking and hydration so a concurrent daemon
-        // reset/replay cannot mix `messages.seq` rows from different generations.
+        // rebuild cannot mix `thread_messages.seq` rows from different generations.
         let tx = conn.unchecked_transaction()?;
         let (session_clause, session_binds) = Self::filter_clause(filter);
         let (roles_clause, role_binds) = Self::roles_clause(&filter.roles)?;
@@ -1191,7 +1195,10 @@ impl AiSessionDatabase {
         let role_exists = if roles_clause.is_empty() {
             String::new()
         } else {
-            format!(" AND EXISTS (SELECT 1 FROM messages m WHERE m.session = s.id{roles_clause})")
+            format!(
+                " AND EXISTS (SELECT 1 FROM thread_messages m WHERE m.session = s.id AND \
+                 m.canonical = 1{roles_clause})"
+            )
         };
         let limit_sql = match scan_limit {
             Some(n) => format!(" LIMIT {n}"),
@@ -1231,7 +1238,8 @@ impl AiSessionDatabase {
             String::new()
         } else {
             format!(
-                " AND EXISTS (SELECT 1 FROM messages m WHERE m.session = f.rowid{roles_clause})"
+                " AND EXISTS (SELECT 1 FROM thread_messages m WHERE m.session = f.rowid AND \
+                 m.canonical = 1{roles_clause})"
             )
         };
         let sql = format!(
@@ -1291,7 +1299,7 @@ impl AiSessionDatabase {
         mut on_hit: impl FnMut(GroupKey, i64, i64),
     ) -> Result<(), DbError> {
         let sql = format!(
-            "SELECT m.seq, msg.content, msg.content_z FROM msg_meta m JOIN messages msg ON \
+            "SELECT m.seq, msg.content, msg.content_z FROM msg_meta m JOIN thread_messages msg ON \
              msg.seq = m.seq WHERE m.session = ?{roles_clause} ORDER BY m.seq DESC"
         );
         let mut stmt = conn.prepare_cached(&sql)?;
@@ -1305,7 +1313,7 @@ impl AiSessionDatabase {
                 let seq: i64 = row.get(0)?;
                 let content: String = row.get(1)?;
                 let content_z: Option<Vec<u8>> = row.get(2)?;
-                let Ok(body) = Self::body_from_parts(content, content_z, None, None, None) else {
+                let Ok(body) = Self::body_from_parts(content, content_z) else {
                     continue;
                 };
                 if query_terms.matched_by(&body) {
@@ -1376,21 +1384,24 @@ impl AiSessionDatabase {
             session_columns!(),
         );
         // Split the `match_index` count into a pure covering-index `<` scan on
-        // `messages_session_timestamp` plus an equality tie-breaker so SQLite avoids `MULTI-INDEX OR`.
-        let msg_by_seq_sql = "\
-            SELECT m.content, m.content_z, (SELECT count(*) FROM messages p WHERE p.session = \
-                              m.session AND p.timestamp < m.timestamp) + (SELECT count(*) FROM \
-                              messages p WHERE p.session = m.session AND p.timestamp = \
-                              m.timestamp AND p.id < m.id) AS match_index, ms.harness, \
-                              ms.session_id, ms.title FROM messages m JOIN sessions ms ON ms.id = \
-                              m.session WHERE m.seq = ?";
+        // `thread_messages_session_timestamp` plus an equality tie-breaker so SQLite avoids
+        // `MULTI-INDEX OR`.
+        let msg_by_seq_sql = concat!(
+            "SELECT m.content, m.content_z, ",
+            match_index!(),
+            " AS match_index, ms.harness, ms.session_id, ms.title FROM thread_messages m JOIN \
+             sessions ms ON ms.id = m.session WHERE m.seq = ?"
+        );
 
         let fallback_msg_sql = format!(
-            "SELECT m.content, m.content_z, (SELECT count(*) FROM messages p WHERE p.session = \
-             m.session AND p.timestamp < m.timestamp) + (SELECT count(*) FROM messages p WHERE \
-             p.session = m.session AND p.timestamp = m.timestamp AND p.id < m.id) AS match_index, \
-             ms.harness, ms.session_id, ms.title FROM messages m JOIN sessions ms ON ms.id = \
-             m.session WHERE m.session = ?{roles_clause} ORDER BY m.timestamp, m.id LIMIT 1"
+            concat!(
+                "SELECT m.content, m.content_z, ",
+                match_index!(),
+                " AS match_index, ms.harness, ms.session_id, ms.title FROM thread_messages m JOIN \
+                 sessions ms ON ms.id = m.session WHERE m.session = ? AND m.canonical = \
+                 1{roles_clause} ORDER BY m.timestamp, m.record_id LIMIT 1"
+            ),
+            roles_clause = roles_clause,
         );
         let session_handle_sql = "SELECT harness, session_id, title FROM sessions WHERE id = ?";
 
@@ -1507,11 +1518,10 @@ impl AiSessionDatabase {
             let body = if match_content.is_empty() && match_content_z.is_none() {
                 String::new()
             } else {
-                Self::body_from_parts(match_content, match_content_z, None, None, None)
-                    .unwrap_or_else(|err| {
-                        warn!(?err, "failed to decode matched ai-session message; empty preview");
-                        String::new()
-                    })
+                Self::body_from_parts(match_content, match_content_z).unwrap_or_else(|err| {
+                    warn!(?err, "failed to decode matched ai-session message; empty preview");
+                    String::new()
+                })
             };
             let preview = Self::preview_snippet(&body, &query_terms, SNIPPET_TOKENS);
 

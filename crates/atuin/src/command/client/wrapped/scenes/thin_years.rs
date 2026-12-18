@@ -397,7 +397,7 @@ async fn seed_threads(settings: &Settings, threads: &[Thread]) {
     if threads.is_empty() {
         return;
     }
-    let db = AiSessionDatabase::open(settings.threads_db_path()).await.unwrap();
+    let db = AiSessionDatabase::open(settings.store_path()).await.unwrap();
     for thread in threads {
         let handle = HarnessSession {
             harness: HarnessKind::ClaudeCode,

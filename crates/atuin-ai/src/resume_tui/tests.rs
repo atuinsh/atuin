@@ -2599,13 +2599,14 @@ async fn a_rebuild_in_progress_is_said_in_the_status_row() {
     let s = settings();
     let mut state = loaded(&s, "", 0).await;
     let before = text(&render(&mut state, &s, 100, 30));
-    assert!(!before.contains("rebuilding"), "{before}");
+    assert!(!before.contains("migrating"), "{before}");
 
     state.rebuilding = Some(Rebuilding {
         progress: (1200, 5000),
     });
     let out = text(&render(&mut state, &s, 100, 30));
-    let line = "rebuilding the threads index: 1200 of 5000 records; results may be incomplete";
+    let line =
+        "migrating data from an earlier version: 1200 of 5000 records; results may be incomplete";
     assert!(out.lines().last().unwrap().contains(line), "{out}");
     assert!(out.contains("Add an interactive resume picker"), "the list still shows: {out}");
     let selected = state.list.selected;

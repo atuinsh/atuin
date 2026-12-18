@@ -353,11 +353,11 @@ pub(super) async fn wait_for_sessions(client: &mut AiClient) -> Result<()> {
             if reported.is_none() {
                 userio::log::info!("threads-rebuilding");
             }
-            let (replayed, pending) = progress;
+            let (migrated, pending) = progress;
             if reported != Some(progress) && pending > 0 {
                 userio::log::info!(
                     "threads-rebuild-progress",
-                    replayed = replayed,
+                    migrated = migrated,
                     pending = pending
                 );
             }
@@ -2250,7 +2250,11 @@ mod tests {
         let db = atuin_client::ai_session::AiSessionDatabase::in_memory().await.unwrap();
         let mut m = msg(Role::User, vec![Content::Text("the build broke".to_owned())]);
         m.session_title = Some("Fix the build".to_owned());
-        db.append(&m).await.unwrap();
+        db.append_records(HostId(uuid::Uuid::nil()), vec![
+            atuin_client::ai_session::PreparedMessage::new(m).unwrap(),
+        ])
+        .await
+        .unwrap();
 
         let hits: Vec<SessionMatch> =
             db.search(terms, &SessionFilter::default(), 0).try_collect().await.unwrap();

@@ -264,7 +264,6 @@ mod tests {
         AiSessionDatabase, AiSessionStore, HarnessSession, NativeSessionId,
     };
     use atuin_client::record::sqlite_store::SqliteStore;
-    use atuin_common::encryption::paseto_v4::Key;
     use atuin_common::harnesstools::copilot::session::CopilotSessions;
     use atuin_common::harnesstools::hermes::session::HermesSessions;
     use atuin_common::harnesstools::kiro::session::KiroSessions;
@@ -282,10 +281,11 @@ mod tests {
 
     async fn mem_store() -> AiSessionStore {
         let store = SqliteStore::in_memory(std::time::Duration::from_secs(5)).await.unwrap();
+        let db = AiSessionDatabase::from_store(&store).unwrap();
         AiSessionStore::builder()
             .store(store)
+            .db(db)
             .host_id(HostId(atuin_common::utils::uuid_v7()))
-            .key(Key::generate())
             .build()
     }
 
@@ -344,8 +344,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         write_pi_session(root.path(), "s1", &["user:hi", "assistant:yo"]);
 
-        let sink =
-            Arc::new(Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap()));
+        let sink = Arc::new(Sink::new(mem_store().await));
         let handle = HarnessSession {
             harness: HarnessKind::Pi,
             session: NativeSessionId::from("s1".to_owned()),
@@ -358,7 +357,8 @@ mod tests {
         // The header and the two turns; the session counts the turns.
         assert_eq!(sum_new(&first), 3);
         assert_eq!(sum_skipped(&first), 0);
-        let after_first = sink.sidecar.get_session(&handle).await.unwrap().unwrap().message_count;
+        let after_first =
+            sink.records.db().get_session(&handle).await.unwrap().unwrap().message_count;
         assert_eq!(after_first, 2);
 
         let second: Vec<_> = SessionImporter::new(sink.clone(), pool())
@@ -367,7 +367,8 @@ mod tests {
             .await;
         assert_eq!(sum_new(&second), 0);
         assert_eq!(sum_skipped(&second), 3);
-        let after_second = sink.sidecar.get_session(&handle).await.unwrap().unwrap().message_count;
+        let after_second =
+            sink.records.db().get_session(&handle).await.unwrap().unwrap().message_count;
         assert_eq!(after_second, after_first);
     }
 
@@ -402,8 +403,7 @@ mod tests {
                 .collect();
             std::fs::write(root.path().join("1700000000_fork.jsonl"), lines.concat()).unwrap();
         };
-        let sink =
-            Arc::new(Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap()));
+        let sink = Arc::new(Sink::new(mem_store().await));
         let handle = HarnessSession {
             harness: HarnessKind::Pi,
             session: NativeSessionId::from("fork".to_owned()),
@@ -427,7 +427,7 @@ mod tests {
         let progress = import().await;
 
         assert_eq!(sum_new(&progress), 1, "only the new turn");
-        let session = sink.sidecar.get_session(&handle).await.unwrap().unwrap();
+        let session = sink.records.db().get_session(&handle).await.unwrap().unwrap();
         assert_eq!(session.parent, Some(continuation));
         assert_eq!(session.parent_kind, Some(ParentKind::Fork));
     }
@@ -439,8 +439,7 @@ mod tests {
     async fn import_counts_each_session_in_a_batch_as_its_own() {
         let root = tempfile::tempdir().unwrap();
         write_pi_session(root.path(), "s1", &["user:hi"]);
-        let sink =
-            Arc::new(Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap()));
+        let sink = Arc::new(Sink::new(mem_store().await));
         let import = async || -> Vec<_> {
             SessionImporter::new(sink.clone(), pool())
                 .harness(HarnessKind::Pi, pi_sessions(root.path()))
@@ -492,7 +491,7 @@ mod tests {
         let turns = vec!["user:hi"; BATCH + 1];
         write_pi_session(root.path(), "s1", &turns);
         let pushes = Arc::new(CountPushes::default());
-        let mut sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let mut sink = Sink::new(mem_store().await);
         sink.hooks = Some(pushes.clone());
 
         let counts: Vec<_> = SessionImporter::new(Arc::new(sink), pool())
@@ -568,7 +567,7 @@ mod tests {
         let turns = vec!["user:hi"; BATCH];
         write_pi_session(root.path(), "s1", &turns);
         write_pi_session(root.path(), "s2", &turns);
-        let mut sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let mut sink = Sink::new(mem_store().await);
         sink.hooks = Some(Arc::new(HeldWarmUp::new()));
 
         let import = SessionImporter::new(Arc::new(sink), pool())
@@ -611,7 +610,7 @@ mod tests {
         let hooks = Arc::new(StuckWarmUps {
             holding: Semaphore::new(0),
         });
-        let mut sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let mut sink = Sink::new(mem_store().await);
         sink.hooks = Some(hooks.clone());
         let sink = Arc::new(sink);
 
@@ -630,10 +629,11 @@ mod tests {
             .expect("the warm-up never took capture's locks");
         drop(import);
 
-        let locks = tokio::time::timeout(std::time::Duration::from_secs(5), sink.lock_ready())
+        let locked = tokio::time::timeout(std::time::Duration::from_secs(5), sink.lock_ready())
             .await
-            .expect("the dropped import kept capture's locks");
-        assert!(locks.is_ok());
+            .expect("the dropped import kept capture's locks")
+            .is_ok();
+        assert!(locked);
     }
 
     /// A Copilot session's name lives in the sidecar beside its log, and its directory and
@@ -658,8 +658,7 @@ mod tests {
         )
         .unwrap();
 
-        let sink =
-            Arc::new(Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap()));
+        let sink = Arc::new(Sink::new(mem_store().await));
         let sessions = AnySessions::from(
             CopilotSessions::builder().root(root.path().to_path_buf()).pool(pool()).build(),
         );
@@ -677,7 +676,7 @@ mod tests {
             harness: HarnessKind::Copilot,
             session: NativeSessionId::from(id.to_owned()),
         };
-        let session = sink.sidecar.get_session(&handle).await.unwrap().unwrap();
+        let session = sink.records.db().get_session(&handle).await.unwrap().unwrap();
         assert_eq!(session.title.as_deref(), Some("atuin-sample-edit"));
         assert_eq!(session.cwd.as_deref(), Some(Path::new("/tmp/copilot-play")));
         assert_eq!(session.git_branch.as_deref(), Some("main"));
@@ -687,7 +686,7 @@ mod tests {
             harness: HarnessKind::Copilot,
             session: NativeSessionId::from("agent-toolu_01Cz14Gbx74QYDbB2WUL3D5T".to_owned()),
         };
-        let subagent = sink.sidecar.get_session(&child).await.unwrap().unwrap();
+        let subagent = sink.records.db().get_session(&child).await.unwrap().unwrap();
         assert_eq!(subagent.title.as_deref(), Some("count-lines"));
         assert_eq!(subagent.parent.as_ref(), Some(&handle));
         assert_eq!(subagent.parent_kind, Some(ParentKind::Subagent));
@@ -720,8 +719,7 @@ mod tests {
         }
         sqlx::Connection::close(conn).await.unwrap();
 
-        let sink =
-            Arc::new(Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap()));
+        let sink = Arc::new(Sink::new(mem_store().await));
         let sessions = AnySessions::from(
             HermesSessions::builder().home(home.path().to_path_buf()).pool(pool()).build(),
         );
@@ -738,7 +736,7 @@ mod tests {
                 "local-524543fc0c9eeda01f40f2cd88fefc201a75a0fd59817a174c4f18e0ebb80136".to_owned(),
             ),
         };
-        let session = sink.sidecar.get_session(&handle).await.unwrap().unwrap();
+        let session = sink.records.db().get_session(&handle).await.unwrap().unwrap();
         assert_eq!(session.cwd.as_deref(), Some(Path::new("/tmp/hermes-play/work")));
         let delegator = HarnessSession {
             harness: HarnessKind::Hermes,
@@ -750,7 +748,7 @@ mod tests {
             harness: HarnessKind::Hermes,
             session: NativeSessionId::from("20261109_094652_9ca0a5".to_owned()),
         };
-        let subagent = sink.sidecar.get_session(&subagent).await.unwrap().unwrap();
+        let subagent = sink.records.db().get_session(&subagent).await.unwrap().unwrap();
         assert_eq!(subagent.parent.as_ref(), Some(&delegator));
         assert_eq!(subagent.parent_kind, Some(ParentKind::Subagent));
         assert_eq!(subagent.cwd.as_deref(), Some(Path::new("/tmp/hermes-play/work")));
@@ -782,8 +780,7 @@ mod tests {
         )
         .unwrap();
 
-        let sink =
-            Arc::new(Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap()));
+        let sink = Arc::new(Sink::new(mem_store().await));
         let sessions = AnySessions::from(
             KiroSessions::builder().root(root.path().to_path_buf()).pool(pool()).build(),
         );
@@ -801,7 +798,7 @@ mod tests {
             harness: HarnessKind::Kiro,
             session: NativeSessionId::from(id.to_owned()),
         };
-        let session = sink.sidecar.get_session(&handle).await.unwrap().unwrap();
+        let session = sink.records.db().get_session(&handle).await.unwrap().unwrap();
         assert_eq!(session.title.as_deref(), Some("Read README and Run Unit Tests"));
         assert_eq!(session.parent, None);
 
@@ -809,7 +806,7 @@ mod tests {
             harness: HarnessKind::Kiro,
             session: NativeSessionId::from(subagent.to_owned()),
         };
-        let subagent = sink.sidecar.get_session(&child).await.unwrap().unwrap();
+        let subagent = sink.records.db().get_session(&child).await.unwrap().unwrap();
         assert_eq!(subagent.title.as_deref(), Some("kit-reviewer"));
         assert_eq!(subagent.cwd.as_deref(), Some(Path::new("/work/20261008T150143Z-K18-v3")));
         assert_eq!(subagent.parent.as_ref(), Some(&handle));
@@ -832,8 +829,7 @@ mod tests {
             return;
         }
 
-        let sink =
-            Arc::new(Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap()));
+        let sink = Arc::new(Sink::new(mem_store().await));
         let events: Vec<_> = SessionImporter::new(sink, pool())
             .harness(HarnessKind::Pi, pi_sessions(root.path()))
             .collect()

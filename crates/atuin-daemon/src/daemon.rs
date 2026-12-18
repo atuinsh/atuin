@@ -15,10 +15,9 @@ use atuin_client::api_client::caps_client;
 use atuin_client::database::Sqlite as HistoryDatabase;
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::Settings;
+use atuin_client::stores::Stores;
 use atuin_common::encryption::paseto_v4;
 use atuin_domain::caps::CapClient;
-use atuin_kv::database::Database as KvDatabase;
-use atuin_scripts::database::Database as ScriptsDatabase;
 use enum_dispatch::enum_dispatch;
 use eyre::{Context, Result};
 use tokio::sync::{Notify, RwLock, RwLockReadGuard, broadcast};
@@ -46,9 +45,7 @@ pub struct DaemonState {
 
     // Database handles
     history_db: HistoryDatabase,
-    kv_db: KvDatabase,
-    scripts_db: ScriptsDatabase,
-    store: SqliteStore,
+    stores: Stores,
 
     // Reads the server's advertised capabilities (e.g. the packfile record count).
     caps: Arc<CapClient>,
@@ -163,22 +160,16 @@ impl DaemonHandle {
         &self.state.history_db
     }
 
-    /// Get a reference to the kv database.
-    #[must_use]
-    pub fn kv_db(&self) -> &KvDatabase {
-        &self.state.kv_db
-    }
-
-    /// Get a reference to the scripts database.
-    #[must_use]
-    pub fn scripts_db(&self) -> &ScriptsDatabase {
-        &self.state.scripts_db
-    }
-
     /// Get a reference to the record store.
     #[must_use]
     pub fn store(&self) -> &SqliteStore {
-        &self.state.store
+        self.state.stores.record_store()
+    }
+
+    /// Get the facade over `store.db`, which knows the host id of this machine.
+    #[must_use]
+    pub fn stores(&self) -> &Stores {
+        &self.state.stores
     }
 
     // ---- Capabilities ----
@@ -419,22 +410,15 @@ impl Daemon {
 ///
 /// ```ignore
 /// let daemon = Daemon::builder(settings)
-///     .store(store)
-///     .history_db(history_db)
-///     .kv_db(kv_db)
-///     .scripts_db(scripts_db)
+///     .stores(stores)
 ///     .component(SearchComponent::new(settings.clone()).await)
-///     .build()
-///     .await?;
+///     .build()?;
 ///
 /// daemon.run().await?;
 /// ```
 pub struct DaemonBuilder {
     settings: Arc<Settings>,
-    store: Option<SqliteStore>,
-    history_db: Option<HistoryDatabase>,
-    kv_db: Option<KvDatabase>,
-    scripts_db: Option<ScriptsDatabase>,
+    stores: Option<Stores>,
     components: Vec<AnyComponent>,
 }
 
@@ -444,39 +428,15 @@ impl DaemonBuilder {
     pub fn new(settings: Arc<Settings>) -> Self {
         Self {
             settings,
-            store: None,
-            history_db: None,
-            kv_db: None,
-            scripts_db: None,
+            stores: None,
             components: Vec::new(),
         }
     }
 
-    /// Set the record store.
+    /// Set the facade over `store.db`.
     #[must_use]
-    pub fn store(mut self, store: SqliteStore) -> Self {
-        self.store = Some(store);
-        self
-    }
-
-    /// Set the history database.
-    #[must_use]
-    pub fn history_db(mut self, db: HistoryDatabase) -> Self {
-        self.history_db = Some(db);
-        self
-    }
-
-    /// Set the kv database.
-    #[must_use]
-    pub fn kv_db(mut self, db: KvDatabase) -> Self {
-        self.kv_db = Some(db);
-        self
-    }
-
-    /// Set the scripts database.
-    #[must_use]
-    pub fn scripts_db(mut self, db: ScriptsDatabase) -> Self {
-        self.scripts_db = Some(db);
+    pub fn stores(mut self, stores: Stores) -> Self {
+        self.stores = Some(stores);
         self
     }
 
@@ -491,12 +451,11 @@ impl DaemonBuilder {
 
     /// Build the daemon.
     ///
-    /// This loads the encryption key and creates the daemon state.
+    /// This loads the encryption key, derives the history database handle from the record store,
+    /// and creates the daemon state.
     pub fn build(self) -> Result<Daemon> {
-        let store = self.store.ok_or_else(|| eyre::eyre!("store is required"))?;
-        let history_db = self.history_db.ok_or_else(|| eyre::eyre!("history_db is required"))?;
-        let kv_db = self.kv_db.ok_or_else(|| eyre::eyre!("kv_db is required"))?;
-        let scripts_db = self.scripts_db.ok_or_else(|| eyre::eyre!("scripts_db is required"))?;
+        let stores = self.stores.ok_or_else(|| eyre::eyre!("stores are required"))?;
+        let history_db = stores.history_db();
 
         // Load encryption key
         let encryption_key = paseto_v4::Key::try_load_or_generate(&self.settings.key_path)
@@ -516,9 +475,7 @@ impl DaemonBuilder {
             settings: RwLock::new(self.settings),
             encryption_key,
             history_db,
-            kv_db,
-            scripts_db,
-            store,
+            stores,
             caps,
             sync_requested: Notify::new(),
         });
@@ -538,8 +495,8 @@ impl DaemonBuilder {
 mod tests {
     use std::time::Duration;
 
-    use atuin_client::settings::DbLocation;
     use atuin_common::path::AbsPathBuf;
+    use atuin_domain::record::HostId;
     use rstest::rstest;
 
     use super::*;
@@ -548,25 +505,15 @@ mod tests {
     #[tokio::test]
     async fn a_shutdown_before_the_event_loop_runs_stops_it() {
         let tmp = tempfile::tempdir().unwrap();
-        let file = |name: &str| AbsPathBuf::new(tmp.path().join(name)).unwrap();
-        let mut settings = Settings::utc();
-        settings.db_path = DbLocation::File(file("history.db"));
-        settings.record_store_path = DbLocation::File(file("records.db"));
-        settings.key_path = file("key");
-        settings.kv.db_path = DbLocation::File(file("kv.db"));
-        settings.scripts.db_path = DbLocation::File(file("scripts.db"));
+        let settings = Settings {
+            data_dir: AbsPathBuf::new(tmp.path()).unwrap(),
+            key_path: AbsPathBuf::new(tmp.path().join("key")).unwrap(),
+            ..Settings::utc()
+        };
         let timeout = Duration::from_secs(5);
-        let store = SqliteStore::new(&settings.record_store_path, timeout).await.unwrap();
-        let history_db = HistoryDatabase::new(&settings.db_path, timeout).await.unwrap();
-        let kv_db = KvDatabase::new(&settings.kv.db_path, timeout).await.unwrap();
-        let scripts_db = ScriptsDatabase::new(&settings.scripts.db_path, timeout).await.unwrap();
-        let mut daemon = Daemon::builder(Arc::new(settings))
-            .store(store)
-            .history_db(history_db)
-            .kv_db(kv_db)
-            .scripts_db(scripts_db)
-            .build()
-            .unwrap();
+        let store = SqliteStore::new(settings.store_path(), timeout).await.unwrap();
+        let stores = Stores::from_parts(store, HostId(atuin_common::utils::uuid_v7()));
+        let mut daemon = Daemon::builder(Arc::new(settings)).stores(stores).build().unwrap();
 
         daemon.handle().shutdown();
 

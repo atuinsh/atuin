@@ -11,9 +11,8 @@ use crate::grpc::ai::agent::pb::{HarnessSession as AgentHarnessSession, Session 
 use crate::grpc::ai::session::pb::ai_session_client::AiSessionClient as AiSessionServiceClient;
 use crate::grpc::ai::session::pb::{
     GetSessionEvent, GetSessionRequest, ImportSessionsEvent, ImportSessionsRequest,
-    ListSessionsRequest, ProjectSyncedRequest, PushMessagesReply, PushMessagesRequest,
-    RebuildSessionsRequest, SearchSessionsMatch, SearchSessionsRequest, TailSessionsEvent,
-    TailSessionsRequest,
+    ListSessionsRequest, PushMessagesReply, PushMessagesRequest, RebuildSessionsRequest,
+    SearchSessionsMatch, SearchSessionsRequest, TailSessionsEvent, TailSessionsRequest,
 };
 use crate::grpc::request::ClientInterceptor;
 use crate::service::ActiveService;
@@ -52,10 +51,10 @@ impl AiClient {
 
     /// Wait while the daemon is still rebuilding AI sessions after starting: until then every
     /// session read but a tail is refused rather than answered partially. Calls `on_wait` each
-    /// time it finds the daemon rebuilding, with how far it has got (records replayed, and
-    /// roughly how many there are to replay), and returns at once when it is not. After this the
-    /// daemon serves reads until a store command has it rebuild again (`atuin store rebuild
-    /// ai-session`, a purge or a forced pull), which is rare.
+    /// time it finds the daemon rebuilding, with how far it has got (records migrated from an
+    /// earlier version, and roughly how many there are to migrate), and returns at once when it
+    /// is not. After this the daemon serves reads until a store command has it rebuild again
+    /// (`atuin store rebuild ai-session`, a purge or a forced pull), which is rare.
     pub async fn wait_for_sessions(&mut self, mut on_wait: impl FnMut((u64, u64))) -> Result<()> {
         let mut delay = REBUILD_POLL_START;
         while let Some(progress) = self.rebuild_status().await? {
@@ -176,14 +175,6 @@ impl AiClient {
     /// background, and [`Self::wait_for_sessions`] waits it out.
     pub async fn rebuild_sessions(&mut self) -> Result<()> {
         self.client.rebuild_sessions(RebuildSessionsRequest {}).await?;
-        Ok(())
-    }
-
-    /// Have the daemon project the records this process synced into the record store. Returns
-    /// once the projection is over, which goes on if this stops waiting; a failure is only in the
-    /// daemon's log.
-    pub async fn project_synced(&mut self) -> Result<()> {
-        self.client.project_synced(ProjectSyncedRequest {}).await?;
         Ok(())
     }
 

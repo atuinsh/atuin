@@ -132,15 +132,13 @@ async fn read_thread_commands(
     db: &Sqlite,
     year: &WrappedYear,
 ) -> Vec<History> {
-    use atuin_client::ai_session::AiSessionDatabase;
+    use atuin_client::stores::Stores;
     use tracing::debug;
 
-    let path = atuin_client::ai_session::sidecar_path(settings);
-    if !path.exists() {
-        return Vec::new();
-    }
     let read = async {
-        let threads = AiSessionDatabase::open_read_only(&path).await?;
+        let Some(threads) = Stores::threads_read_only(settings).await? else {
+            return Ok(Vec::new());
+        };
         let hooked = db.first_agent_commands().await?;
         Ok::<_, eyre::Report>(super::thread_commands::read(&threads, year, &hooked).await?)
     };
@@ -217,17 +215,15 @@ async fn read_threads(
     redactor: &Redactor,
     year: &WrappedYear,
 ) -> Result<Option<super::threads::LoadedThreads>, atuin_client::ai_session::DbError> {
-    use atuin_client::ai_session::AiSessionDatabase;
+    use atuin_client::stores::Stores;
     use tracing::debug;
 
     use super::threads::load_threads;
 
-    let path = atuin_client::ai_session::sidecar_path(settings);
-    if !path.exists() {
-        debug!("no threads database at {}", path.display());
+    let Some(db) = Stores::threads_read_only(settings).await? else {
+        debug!("no threads database at {}", settings.store_path().display());
         return Ok(None);
-    }
-    let db = AiSessionDatabase::open_read_only(&path).await?;
+    };
     load_threads(&db, year, redactor).await
 }
 
@@ -456,14 +452,14 @@ mod tests {
     async fn load_facts_without_threads_db(settings: (Settings, TempDir), year: WrappedYear) {
         let (settings, _dir) = settings;
         let settings = Arc::new(settings);
-        assert!(!settings.threads_db_path().exists());
+        assert!(!settings.store_path().exists());
         let db = database(&settings).await;
 
         let facts = facts_from(&settings, &db, year).await;
         assert!(facts.threads.is_none());
         assert!(facts.manners.is_none());
         assert!(facts.slang.is_none());
-        assert!(!settings.threads_db_path().exists());
+        assert!(!settings.store_path().exists());
     }
 
     /// Writes a threads database for `settings` with a root thread whose user prompts are `texts`,
@@ -476,7 +472,7 @@ mod tests {
         use atuin_common::harnesstools::session::{Content, Role};
         use atuin_domain::record::RecordId;
 
-        let threads_db = AiSessionDatabase::open(settings.threads_db_path()).await.unwrap();
+        let threads_db = AiSessionDatabase::open(settings.store_path()).await.unwrap();
         for (minute, text) in (0..).zip(texts) {
             let message = Message::builder()
                 .id(RecordId(atuin_common::utils::uuid_v7()))
@@ -508,7 +504,7 @@ mod tests {
         use atuin_common::harnesstools::session::{Content, Role, ToolCallId, ToolResult, ToolUse};
         use atuin_domain::record::RecordId;
 
-        let threads_db = AiSessionDatabase::open(settings.threads_db_path()).await.unwrap();
+        let threads_db = AiSessionDatabase::open(settings.store_path()).await.unwrap();
         let session = HarnessSession {
             harness,
             session: NativeSessionId::from("thread".to_owned()),
@@ -737,6 +733,6 @@ mod tests {
         explain_quotes(&settings, &year, &mut out).await.unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with("Read 0 prompts."), "{out}");
-        assert!(!settings.threads_db_path().exists());
+        assert!(!settings.store_path().exists());
     }
 }

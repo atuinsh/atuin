@@ -298,24 +298,6 @@ fn a_renamed_session_is_listed_under_its_new_title(
     assert!(finds(&machine, last_word(&title), &transcript.id), "the new title didn't find it");
 }
 
-/// The listener starts after migration. A transcript written in the meantime is new.
-#[rstest]
-fn capture_includes_sessions_written_during_migration(project: TempDir) {
-    let machine = Machine::new();
-    let db = rusqlite::Connection::open(machine.data_dir().joined("threads.db")).unwrap();
-    db.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;").unwrap();
-    let daemon = common::Process::spawn(machine.atuin(&["daemon", "start"]));
-    ai::wait("daemon socket", || machine.env.socket().exists());
-    assert!(machine.run(&["daemon", "status"]).contains("migrating database"));
-
-    let turns = [Turn::new()];
-    let transcript = Transcript::create(machine.home(), Agent::Claude, project.path(), &turns);
-    db.execute_batch("COMMIT;").unwrap();
-    machine.wait_until_said(&transcript.id, &said(&turns));
-    machine.run(&["daemon", "stop"]);
-    daemon.wait();
-}
-
 /// Turning capture on in the config takes effect in the running daemon, which captures the
 /// sessions the agents work in from then on. One they wrote while it was off is history, left
 /// alone until the agent goes on with it, and then captured whole; or until `atuin threads
@@ -1188,8 +1170,7 @@ fn rebuilding_the_index_reproduces_it(machine: Machine, project: TempDir) {
     };
     let before = index(&machine);
     let shown = common::messages(machine.atuin(&["store", "rebuild", "threads"]));
-    assert!(shown.contains("rebuilding"), "{shown}");
-    // `threads` commands wait for the rebuild.
+    assert!(shown.contains("Rebuilt the threads index"), "{shown}");
     assert_eq!(index(&machine), before);
 }
 
@@ -1201,6 +1182,156 @@ fn a_huge_message_reads_back(machine: Machine, project: TempDir) {
     turns[0].prompt = format!("{} {}", "x".repeat(9 << 19), turns[0].prompt);
     let transcript = Transcript::create(machine.home(), Agent::Claude, project.path(), &turns);
     machine.wait_until_said(&transcript.id, &said(&turns));
+}
+
+/// Starting the daemon migrates legacy `threads.db` checkpoints and encrypted `ai-session` rows.
+///
+/// Moves `threads.db` into `legacy/`, preserves checkpoints and searchable sessions in `store.db`,
+/// and transfers the migrated thread to a second machine via sync.
+#[rstest]
+fn legacy_threads_db_and_encrypted_records_migrate_cleanly(project: TempDir) {
+    use atuin_client::ai_session::{
+        AiSessionDatabase, AiSessionRecord, HarnessKind, HarnessSession, Message, NativeSessionId,
+        SourceId,
+    };
+    use atuin_client::meta::MetaStore;
+    use atuin_client::record::sqlite_store::SqliteStore;
+    use atuin_common::encryption::paseto_v4;
+    use atuin_common::harnesstools::session::{Checkpoint, Content, Role};
+    use atuin_domain::record::{DecryptedData, Host, Record, RecordId, RecordTag};
+    use jiff::{SignedDuration, Timestamp};
+
+    let server = SyncServer::start();
+    let mut one = Machine::registered_without_daemon(&server);
+
+    let data_dir = one.data_dir();
+    let legacy_threads_db = data_dir.join("threads.db");
+    let store_db = data_dir.join("store.db");
+
+    let handle = HarnessSession {
+        harness: HarnessKind::ClaudeCode,
+        session: NativeSessionId::from(format!("legacy-session-{}", word())),
+    };
+    let expected_checkpoint = Checkpoint {
+        at: 4096,
+        digest: 0x00de_adbe_ef42_1337,
+        generation: 0,
+    };
+
+    // Seed legacy `threads.db` with a checkpoint row.
+    {
+        let conn = rusqlite::Connection::open(&legacy_threads_db).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE checkpoints (
+                harness INTEGER NOT NULL,
+                session_id TEXT NOT NULL,
+                \"offset\" INTEGER NOT NULL,
+                digest INTEGER NOT NULL,
+                PRIMARY KEY (harness, session_id)
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO checkpoints (harness, session_id, \"offset\", digest) VALUES (?1, ?2, \
+             ?3, ?4)",
+            rusqlite::params![
+                handle.harness as i64,
+                handle.session.as_ref(),
+                expected_checkpoint.at.cast_signed(),
+                expected_checkpoint.digest.cast_signed(),
+            ],
+        )
+        .unwrap();
+    }
+    assert!(legacy_threads_db.exists());
+
+    let prompt_text = format!("legacy prompt {}", word());
+    let reply_text = format!("legacy reply {}", word());
+
+    // Seed legacy encrypted `ai-session` records in `store.db` before starting the daemon, as the
+    // import of an earlier version's `records.db` leaves them.
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let meta = MetaStore::new(data_dir.join("meta.db"), &data_dir, common::LOCAL_TIMEOUT)
+            .await
+            .unwrap();
+        let host_id = meta.host_id().await.unwrap();
+        let key = paseto_v4::Key::try_load_from_path(&data_dir.joined("key")).unwrap();
+        let store = SqliteStore::new(&store_db, common::LOCAL_TIMEOUT).await.unwrap();
+        let now = Timestamp::now();
+        let messages = [
+            Message::builder()
+                .id(RecordId(atuin_common::utils::uuid_v7()))
+                .session(handle.clone())
+                .source_id(SourceId::from("legacy-msg-1".to_owned()))
+                .timestamp(now)
+                .role(Role::User)
+                .content(vec![Content::Text(prompt_text.clone())])
+                .cwd(Some(project.path().to_path_buf()))
+                .host(Some(host_id))
+                .build(),
+            Message::builder()
+                .id(RecordId(atuin_common::utils::uuid_v7()))
+                .session(handle.clone())
+                .source_id(SourceId::from("legacy-msg-2".to_owned()))
+                .timestamp(now + SignedDuration::from_secs(1))
+                .role(Role::Assistant)
+                .content(vec![Content::Text(reply_text.clone())])
+                .cwd(Some(project.path().to_path_buf()))
+                .host(Some(host_id))
+                .build(),
+        ];
+
+        for (idx, msg) in messages.into_iter().enumerate() {
+            let id = msg.id;
+            let timestamp = u64::try_from(msg.timestamp.as_nanosecond()).unwrap();
+            let ai_record = AiSessionRecord::Message(msg);
+            let version = ai_record.version();
+            let payload = ai_record.serialize();
+            let record = Record {
+                id,
+                idx: idx as u64,
+                host: Host::new(host_id),
+                timestamp,
+                version,
+                tag: RecordTag::AiSession,
+                data: DecryptedData(payload),
+            }
+            .encrypt(&key);
+            store.push_legacy_record(&record).await.unwrap();
+        }
+    });
+
+    // Starting the daemon runs legacy migration and waits until threads commands are served.
+    one.start_daemon();
+
+    let session_id = handle.session.as_ref();
+    assert!(!legacy_threads_db.exists(), "threads.db is still in the data dir after migration");
+    assert!(
+        one.data_dir().joined("legacy").joined("threads.db").exists(),
+        "threads.db wasn't moved into legacy/"
+    );
+    assert!(one.session(session_id).is_some(), "migrated session should be listed");
+    assert_eq!(one.said(session_id), [prompt_text.as_str(), reply_text.as_str()]);
+    assert!(finds(&one, last_word(&prompt_text), session_id));
+    assert!(finds(&one, last_word(&reply_text), session_id));
+
+    let migrated_checkpoint = runtime.block_on(async {
+        let db = AiSessionDatabase::open_read_only(&store_db).await.unwrap();
+        assert!(!db.has_legacy_encrypted_ai_sessions().await.unwrap());
+        db.checkpoint(&handle).await.unwrap()
+    });
+    assert_eq!(migrated_checkpoint, Some(expected_checkpoint));
+
+    let status = one.run(&["store", "status"]);
+    assert!(status.contains("store: ai-session"), "{status}");
+
+    // Syncing to a second machine transfers the migrated thread cleanly.
+    let two = Machine::logged_in_as(&server, &one);
+    let expected = [prompt_text, reply_text];
+    two.wait_until_said(session_id, &expected);
+    assert!(finds(&two, last_word(&expected[0]), session_id));
 }
 
 #[rstest]

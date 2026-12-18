@@ -1,52 +1,45 @@
-//! Test-only hook points in the recovery protocol, where tests hold, watch or fault its steps.
+//! Test-only hook points in session capture and derived-table rebuilds.
 
 use std::fmt::Debug;
 
+use atuin_common::futures::Backoff;
 use futures::future::BoxFuture;
 
-/// Where a hook runs.
+/// Where a test hook runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Point {
-    /// Holding capture's lock, before wiping.
-    WipeLocked,
-    /// The wipe done, capture's lock released.
-    AfterWipe,
-    /// A replay's reprojection gave up, invalidated pass after pass (to count them).
-    ReplayIncomplete,
-    /// A replay has reprojected, before reporting. A panic fault panics it.
-    ReplayBeforeSettle,
-    /// Capture is handling a line, its session's read just (re)opened if it was, before its
-    /// bookkeeping is set up. A panic fault panics the handling.
+    /// Inside [`super::AiHarnessSessionCapture::rebuild`], after acquiring the capture lock and
+    /// broadcasting [`super::StoreState::Recovering`], before rebuilding derived tables.
+    RebuildLocked,
+    /// Capture is handling a line, after its session read opened if needed and before its
+    /// bookkeeping is set up. A panic fault panics line handling.
     Capturing,
-    /// Capture made its record pending, before pushing it. A panic fault panics the capture.
+    /// Capture is about to persist a batch via [`atuin_client::ai_session::AiSessionStore::push_all`].
+    /// A panic fault panics the capture task.
     CapturePushing,
-    /// Capture pushed its record, before projecting it. A panic fault panics the capture.
-    CapturePushed,
-    /// An append is about to wait for capture's locks.
+    /// An append is about to wait for the capture lock.
     Appending,
-    /// The warm-up of a resumed session, before one of its steps. A fault fails the step.
+    /// Warm-up of a resumed session is about to run a database query. A fault fails the step.
     WarmRead(WarmStep),
 }
 
-/// A step of the warm-up of a resumed session (see [`Point::WarmRead`]).
+/// A query step during resumed-session warm-up (see [`Point::WarmRead`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarmStep {
-    /// Projecting the record a capture pushed but did not project.
-    Repair,
     /// Reading the session row.
     Session,
-    /// Reading its last message.
+    /// Reading the last message of the session.
     Last,
-    /// Reading its synthetic ids.
+    /// Reading synthetic source ids of the session.
     Synthetic,
-    /// Reading its title changes.
+    /// Reading title changes of the session.
     Titles,
 }
 
-/// The payload of a panic [`Fault::Panic`] injects.
+/// Payload of a panic that [`Fault::Panic`] injects.
 pub const INJECTED_PANIC: &str = "injected panic";
 
-/// What a hook has the step do.
+/// Action that a hook instructs the instrumented step to take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     None,
@@ -57,13 +50,8 @@ pub enum Fault {
 pub trait Hooks: Send + Sync + Debug {
     fn at(&self, point: Point) -> BoxFuture<'_, Fault>;
 
-    /// The backoff the coordinator waits out between incomplete replays.
-    fn backoff(&self) -> super::recovery::Backoff {
-        super::recovery::Backoff::DEFAULT
-    }
-
-    /// The backoff a warm-up waits out between failed attempts.
-    fn warm_backoff(&self) -> super::recovery::Backoff {
-        super::recovery::Backoff::DEFAULT
+    /// Backoff that session warm-up waits out between failed attempts.
+    fn warm_backoff(&self) -> Backoff {
+        super::WARM_BACKOFF
     }
 }
