@@ -378,6 +378,10 @@ message TallyThreadsResponse {
   // The top five starting models among the threads the query matches without its `model`, most
   // common first, ties broken by value.
   repeated ThreadTally models = 5;
+  // The top five authors' usernames among the threads that the query matches without its
+  // `author_username`, most common first, ties broken by value. A thread whose author's account
+  // was deleted doesn't count toward any author.
+  repeated ThreadTally authors = 6;
 }
 
 message TallyThreadActivityRequest {

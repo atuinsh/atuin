@@ -453,6 +453,13 @@ message ThreadFilter {
   // author, so organization threads with the same session handle don't mix). Set
   // `include_subagents` too for its subagents.
   UuidV7 parent_id = 10;
+  // Only threads whose author has this username, ignoring case. An unknown username doesn't match
+  // any thread.
+  optional string author_username = 11 [(buf.validate.field).string = {
+    min_len: 1
+    max_bytes: 256
+    not_contains: "\x00"
+  }];
 }
 
 // What `SearchThreads`, `TallyThreads` and `ListThreadMatches` look for: the threads `filter`
