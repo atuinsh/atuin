@@ -29,6 +29,24 @@ use super::{AiSessionDatabase, ContentFormat, DbError};
 pub(super) const BUMP_GENERATION: &str =
     "UPDATE projection_state SET generation = generation + 1 WHERE id = 0";
 
+/// This query returns whether smolqlite packs the database's messages and so keeps idleness
+/// checkpoints.
+pub(super) const HAS_CHECKPOINTS: &str = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = \
+                                          'table' AND name = '_smolqlite_1_checkpoints')";
+
+/// Lower smolqlite's idleness checkpoints to the largest `seq` left, for a transaction that
+/// deleted messages to run before it commits.
+///
+/// smolqlite counts a message as idle since a checkpoint whose `seq` reaches the message's. SQLite
+/// hands out the `seq` of deleted messages again, so without this, the messages written after the
+/// newest were deleted would count as idle since long before they were written. smolqlite would
+/// then pack each of them at once into a small chunk of its coldest tier.
+// TODO: Remove this, and its uses, once Atuin depends on a smolqlite release with
+// https://github.com/atuinsh/smolqlite/pull/125, which lowers the checkpoints at each pass.
+pub(super) const CLAMP_CHECKPOINTS: &str = "UPDATE _smolqlite_1_checkpoints SET counter = (SELECT \
+                                            coalesce(max(seq), 0) FROM messages) WHERE counter > \
+                                            (SELECT coalesce(max(seq), 0) FROM messages)";
+
 /// The last record of a series the sidecar has projected, and every one before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Watermark {
@@ -251,6 +269,10 @@ impl AiSessionDatabase {
             "DELETE FROM reproject_watermark",
         ] {
             db::query(sql).execute(&mut *tx).await?;
+        }
+        let packed: bool = db::query_scalar(HAS_CHECKPOINTS).fetch_one(&mut *tx).await?;
+        if packed {
+            db::query(CLAMP_CHECKPOINTS).execute(&mut *tx).await?;
         }
         db::query("UPDATE projection_state SET search_index_ready = 1 WHERE id = 0")
             .execute(&mut *tx)

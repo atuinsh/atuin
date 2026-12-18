@@ -3864,6 +3864,36 @@ mod tests {
         assert!(db.contains_message(&first.session, &first.source_id).await.unwrap());
     }
 
+    /// A reset leaves no smolqlite checkpoint past the messages, so the messages written after it
+    /// don't count as idle since before the reset.
+    #[rstest]
+    #[case::per_row(ContentFormat::PerRow)]
+    #[case::smolqlite(ContentFormat::Smolqlite)]
+    #[tokio::test]
+    async fn a_reset_leaves_no_checkpoint_past_the_messages(#[case] format: ContentFormat) {
+        let db = AiSessionDatabase::in_memory_as(format).await.unwrap();
+        let session = sample_handle();
+        for i in 0..3 {
+            db.append(&message_in(&session, i, "text")).await.unwrap();
+        }
+        let packed = format == ContentFormat::Smolqlite;
+        if packed {
+            db::query("INSERT INTO _smolqlite_1_checkpoints (time_ms, counter) VALUES (0, 3)")
+                .execute(db.db.pool())
+                .await
+                .unwrap();
+        }
+
+        db.reset().await.unwrap();
+        if packed {
+            let newest: i64 = db::query_scalar("SELECT max(counter) FROM _smolqlite_1_checkpoints")
+                .fetch_one(db.db.pool())
+                .await
+                .unwrap();
+            assert_eq!(newest, 0);
+        }
+    }
+
     /// Text interned by a page that failed is gone with the rest of it: a later row with the
     /// same text stores it afresh rather than pointing at the id the failed page gave it.
     #[rstest]
