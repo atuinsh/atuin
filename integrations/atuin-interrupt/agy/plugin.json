@@ -1,0 +1,8 @@
+{
+  "name": "atuin-interrupt",
+  "version": "0.1.0",
+  "description": "Non-blocking Atuin background context interrupts powered by the shared Atuin Interrupt sidecar",
+  "author": {
+    "name": "Atuin"
+  }
+}
