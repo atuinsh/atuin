@@ -663,8 +663,8 @@ struct Recorded {
     usage: HashMap<String, Usage>,
     /// Each tool call the model made, by its id.
     calls: HashMap<String, Call>,
-    /// The usage of each model call, by the first entry of the call's.
-    shown: HashMap<String, Usage>,
+    /// The action id and usage of each model call, by the first entry of the call's.
+    shown: HashMap<String, (String, Usage)>,
 }
 
 #[derive(Debug, Clone)]
@@ -732,7 +732,7 @@ impl Recorded {
                 && seen.insert(action)
                 && let (Some(id), Some(usage)) = (entry["id"].as_str(), self.usage.get(action))
             {
-                shown.insert(id.to_owned(), *usage);
+                shown.insert(id.to_owned(), (action.to_owned(), *usage));
             }
         }
         self.shown = shown;
@@ -1195,6 +1195,7 @@ pub struct VibeMessage {
     /// The row before this one, which it goes on from (none for a title row).
     previous: Option<String>,
     usage: Option<Usage>,
+    turn_id: Option<String>,
 }
 
 impl VibeMessage {
@@ -1217,6 +1218,7 @@ impl VibeMessage {
             context: Arc::clone(context),
             previous: None,
             usage: None,
+            turn_id: None,
         }
     }
 
@@ -1239,6 +1241,7 @@ impl VibeMessage {
             context: Arc::new(context),
             previous: None,
             usage: None,
+            turn_id: None,
         }
     }
 
@@ -1262,16 +1265,20 @@ impl VibeMessage {
             }),
             previous: None,
             usage: None,
+            turn_id: None,
         }
     }
 }
 
 /// The rows of a transcript entry: none for one that isn't conversation. The first carries the
-/// usage of the model call the entry is the first of.
+/// usage and action id of the model call the entry is the first of.
 fn rows_of(entry: &Value, context: &Arc<Context>, recorded: &Recorded) -> Vec<VibeMessage> {
     let mut rows = entry_rows(entry, context, recorded);
-    if let Some(first) = rows.first_mut() {
-        first.usage = recorded.shown.get(&first_id(entry)).copied();
+    if let Some(first) = rows.first_mut()
+        && let Some((action, usage)) = recorded.shown.get(&first_id(entry))
+    {
+        first.usage = Some(*usage);
+        first.turn_id = Some(action.clone());
     }
     rows
 }
@@ -1546,6 +1553,10 @@ impl Message for VibeMessage {
 
     fn usage(&self) -> Option<Usage> {
         self.usage
+    }
+
+    fn turn_id(&self) -> Option<String> {
+        self.turn_id.clone()
     }
 
     fn stop_reason(&self) -> Option<StopReason> {
