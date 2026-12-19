@@ -512,9 +512,7 @@ impl SqliteStore {
         let mut status = RecordStatus::new();
 
         let res: Result<Vec<(String, String, i64)>, sqlx::Error> =
-            db::query_as("select host, tag, max(idx) from store group by host, tag")
-                .fetch_all(self.sqlite.pool())
-                .await;
+            db::query_as(STATUS_QUERY).fetch_all(self.sqlite.pool()).await;
 
         let res = match res {
             Err(e) => return Err(eyre!("failed to fetch local store status: {}", e)),
@@ -713,6 +711,33 @@ impl SqliteStore {
         Ok(())
     }
 }
+
+/// The last `idx` of every (host, tag) series in the store.
+///
+/// A plain `group by host, tag` reads every entry of the `record_uniq` index, so its cost grows
+/// with the number of records. This query walks the same index as a skip-scan. Each step is one
+/// index seek: the next host, then the next tag of that host, then the last `idx` of the series.
+/// Its cost grows with the number of series instead.
+const STATUS_QUERY: &str = "
+with recursive
+  hosts(host) as (
+    select (select host from store order by host limit 1)
+    union all
+    select (select host from store where host > hosts.host order by host limit 1)
+    from hosts where hosts.host is not null
+  ),
+  series(host, tag) as (
+    select hosts.host, (select tag from store where host = hosts.host order by tag limit 1)
+    from hosts where hosts.host is not null
+    union all
+    select series.host,
+      (select tag from store where host = series.host and tag > series.tag order by tag limit 1)
+    from series where series.tag is not null
+  )
+select host, tag,
+  (select max(idx) from store where store.host = series.host and store.tag = series.tag)
+from series where tag is not null
+";
 
 #[cfg(test)]
 mod tests {
@@ -1061,5 +1086,47 @@ mod tests {
         assert_eq!(store.compact().await.unwrap(), 1);
         assert_eq!(storage_class(legacy_id).await.unwrap(), "blobblob");
         assert_eq!(store.get(legacy.id).await.unwrap(), legacy);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn status_of_an_empty_store(#[future(awt)] store: SqliteStore) {
+        let status = store.status().await.unwrap();
+        assert_eq!(status.host_count(), 0);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn status_query_matches_group_by(#[future(awt)] store: SqliteStore) {
+        let key = paseto_v4::Key::generate();
+        let tags = [RecordTag::History, RecordTag::AiSession, RecordTag::Other("custom".into())];
+        // Give each series its own length, and leave the last tag out of one host.
+        for (h, tag_count) in [3, 3, 2].into_iter().enumerate() {
+            let host = HostId(uuid_v7());
+            for (t, tag) in tags.iter().take(tag_count).enumerate() {
+                for idx in 0..=u64::try_from(h * 3 + t).unwrap() {
+                    let record = Record::builder()
+                        .host(Host::new(host))
+                        .version("v1".into())
+                        .tag(tag.clone())
+                        .data(DecryptedData(b"ls".to_vec()))
+                        .idx(idx)
+                        .build()
+                        .encrypt(&key);
+                    store.push(&record).await.unwrap();
+                }
+            }
+        }
+
+        let fetch = async |sql: &'static str| {
+            let mut rows: Vec<(String, String, i64)> =
+                db::query_as(sql).fetch_all(store.sqlite.pool()).await.unwrap();
+            rows.sort();
+            rows
+        };
+        let group_by = fetch("select host, tag, max(idx) from store group by host, tag").await;
+        assert_eq!(group_by.len(), 8);
+        assert_eq!(fetch(super::STATUS_QUERY).await, group_by);
+        assert_eq!(store.status().await.unwrap().host_count(), 3);
     }
 }
