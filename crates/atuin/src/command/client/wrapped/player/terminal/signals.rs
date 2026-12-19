@@ -130,6 +130,7 @@ mod tests {
     }
 
     /// The environment variable that makes the test below run as the child that stops its group.
+    #[cfg(target_os = "linux")]
     const CHILD: &str = "ATUIN_TEST_STOP_PROCESS_GROUP_CHILD";
 
     /// A child that starts a `sleep` in its group and then calls [`stop_process`] stops the
