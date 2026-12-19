@@ -662,15 +662,12 @@ pub struct SessionFilter {
 /// What a search looks for, and how it matches a message.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SearchTerms {
-    /// Every term, each as whole words (`app` finds `app`, not `apple`). A term of several words
-    /// is a phrase: they must appear together, in that order.
+    /// Match all terms as whole words. The words of a phrase must appear together in order.
     All(Vec<String>),
-    /// A line being typed (search as you type): [`Self::All`] over its whitespace-separated
-    /// words, the last also matching as a prefix unless the line ends in whitespace (see
-    /// [`atuin_common::db::sqlite::fts::prefix_match_expression`]).
+    /// Match the whitespace-separated words of a line as the user types. A final token
+    /// of at least two characters matches prefixes until the user types a trailing space.
     Typed(String),
-    /// Any term, each as a prefix: the fallback when no message holds every term (see
-    /// [`atuin_common::db::sqlite::fts::match_any_expression`]).
+    /// Match any term with prefix matching on its last token.
     Any(Vec<String>),
 }
 

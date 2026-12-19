@@ -35,9 +35,9 @@ async fn threads_migration_creates_tables_and_store_meta_columns(
         "calls",
         "regrouped",
         "checkpoints",
-        "messages_fts",
-        "sessions_fts",
         "msg_meta",
+        "session_terms",
+        "search_commit",
     ] {
         assert!(
             tables.iter().any(|name| name == expected),
@@ -222,8 +222,7 @@ async fn delete_all_clears_thread_tables_and_preserves_checkpoints(
         .await
         .unwrap();
     for sql in [
-        "insert into messages_fts (rowid, body) values (1, 'needle')",
-        "insert into sessions_fts (rowid, title, meta) values (1, 'alpha', '/work/repo')",
+        "insert into session_terms (session, changed, meta) values (1, 1, '/work/repo')",
         "insert into msg_meta (seq, session, role, blocks) values (1, 1, 1, 1)",
     ] {
         db::query(sql).execute(store.sqlite().pool()).await.unwrap();
@@ -268,6 +267,13 @@ async fn delete_all_clears_thread_tables_and_preserves_checkpoints(
             .fetch_one(store.sqlite().pool())
             .await
             .unwrap();
+    let search_generation = async || -> i64 {
+        db::query_scalar("select threads_search_generation from store_meta where id = 0")
+            .fetch_one(store.sqlite().pool())
+            .await
+            .unwrap()
+    };
+    let generation_before = search_generation().await;
 
     store.delete_all().await.unwrap();
 
@@ -282,6 +288,7 @@ async fn delete_all_clears_thread_tables_and_preserves_checkpoints(
         "calls",
         "regrouped",
         "msg_meta",
+        "session_terms",
         "kv_ops",
         "script_ops",
         "dotfiles_alias_ops",
@@ -295,25 +302,14 @@ async fn delete_all_clears_thread_tables_and_preserves_checkpoints(
         assert_eq!(count, 0, "expected {table} to be empty after delete_all");
     }
 
-    let fts_hits: i64 =
-        db::query_scalar("select count(*) from messages_fts where messages_fts match 'needle'")
-            .fetch_one(store.sqlite().pool())
-            .await
-            .unwrap();
-    assert_eq!(fts_hits, 0);
-    let session_hits: i64 =
-        db::query_scalar("select count(*) from sessions_fts where sessions_fts match 'alpha'")
-            .fetch_one(store.sqlite().pool())
-            .await
-            .unwrap();
-    assert_eq!(session_hits, 0);
-
     let revision_after: i64 =
         db::query_scalar("select threads_revision from store_meta where id = 0")
             .fetch_one(store.sqlite().pool())
             .await
             .unwrap();
     assert_eq!(revision_after, revision_before + 1);
+    // The next messages reuse the `seq` values, so the search index has to be built again.
+    assert_eq!(search_generation().await, generation_before + 1);
 
     let checkpoints_count: i64 = db::query_scalar("select count(*) from checkpoints")
         .fetch_one(store.sqlite().pool())
@@ -342,6 +338,7 @@ async fn delete_all_clears_thread_tables_and_preserves_checkpoints(
         "calls",
         "regrouped",
         "msg_meta",
+        "session_terms",
         "kv_ops",
         "script_ops",
         "dotfiles_alias_ops",

@@ -30,9 +30,9 @@ use crate::record::SkipReason;
 use crate::record::log::{InternedSeries, LogRow, sql as log_sql};
 use crate::sqlite_errors::{is_corrupt_sqlite_error, is_missing_file_error};
 
-/// The content block kinds that [`AiSessionDatabase::searchable_body`] indexes. A message whose
-/// blocks are all of other kinds has an empty body. For example, a message that holds only tool
-/// results.
+/// The content block kinds that can contribute text to
+/// [`AiSessionDatabase::has_searchable_body`]. A message whose blocks are all of other kinds has an
+/// empty body. For example, a message that holds only tool results.
 const SEARCHABLE_BLOCKS: i64 = ContentBlocks::TEXT
     | ContentBlocks::REASONING
     | ContentBlocks::TOOL_USE
@@ -89,6 +89,8 @@ const BUMP_THREADS_REVISION: &str =
 pub(super) struct Writer {
     conn: Arc<Mutex<Connection>>,
     interned: Arc<Mutex<Interned>>,
+    /// The file of the database. `None` for an in-memory database.
+    path: Option<Arc<Path>>,
 }
 
 /// Cached `interned` row ids that this writer has looked up or inserted.
@@ -152,6 +154,21 @@ impl Writer {
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_URI;
         let conn = Connection::open_with_flags(location, flags)?;
+        Self::configure(&conn)?;
+        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
+        // SQLite names an in-memory database with an empty path.
+        let path =
+            conn.path().filter(|path| !path.is_empty()).map(|path| Arc::from(Path::new(path)));
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            interned: Arc::default(),
+            path,
+        })
+    }
+
+    /// Sets `conn` up to write as the writer does, so that the WAL stays as small for the writes of
+    /// the search index as for the writes of threads.
+    pub(super) fn configure(conn: &Connection) -> rusqlite::Result<()> {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -163,11 +180,12 @@ impl Writer {
             "journal_size_limit",
             i64::conv(SqliteBuilder::DEFAULT_MAX_WAL_SIZE),
         )?;
-        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            interned: Arc::default(),
-        })
+        Ok(())
+    }
+
+    /// The file of the database, or `None` for an in-memory database.
+    pub(super) fn file_path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Runs `write` on the blocking writer thread with access to this writer's [`Interned`] cache.
@@ -517,13 +535,13 @@ impl RebuildMessageRow {
     }
 }
 
-struct FtsRebuildRow {
+struct SearchRebuildRow {
     seq: i64,
     content: String,
     content_z: Option<Vec<u8>>,
 }
 
-impl FtsRebuildRow {
+impl SearchRebuildRow {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             seq: row.get("seq")?,
@@ -533,8 +551,8 @@ impl FtsRebuildRow {
     }
 }
 
-/// A message prepared for storage with its derived encodings and search text computed ahead of
-/// the writer lock.
+/// A message prepared for storage with its derived encodings and search eligibility computed ahead
+/// of the writer lock.
 #[derive(Debug, Clone)]
 pub struct PreparedMessage {
     msg: Message,
@@ -544,7 +562,7 @@ pub struct PreparedMessage {
     usage_overflow: Option<String>,
     stop_reason: Option<String>,
     title_change: Option<String>,
-    body: String,
+    has_body: bool,
     preview: Option<String>,
     last_reply: Option<String>,
 }
@@ -565,7 +583,7 @@ impl PreparedMessage {
             usage_overflow,
             stop_reason: msg.stop_reason.as_ref().map(serde_json::to_string).transpose()?,
             title_change: msg.title_change.as_ref().map(serde_json::to_string).transpose()?,
-            body: AiSessionDatabase::searchable_body(&msg),
+            has_body: AiSessionDatabase::has_searchable_body(&msg),
             preview: AiSessionDatabase::preview_text(&msg),
             last_reply: AiSessionDatabase::reply_text(&msg),
             msg,
@@ -917,7 +935,7 @@ impl AiSessionDatabase {
         })
     }
 
-    /// Rebuilds `sessions`, `calls`, `regrouped`, and the search indexes from canonical
+    /// Rebuilds `sessions`, `calls`, `regrouped`, and the search tables from canonical
     /// `thread_messages` rows inside one `BEGIN IMMEDIATE` transaction.
     pub(super) fn rebuild_derived_in(conn: &mut Connection) -> Result<(), DbError> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -927,8 +945,14 @@ impl AiSessionDatabase {
         Self::clear_derived_tables(&tx)?;
         Self::rebuild_sessions(&tx, &identities, &mut session_atuin_ids)?;
         Self::rebuild_groups_and_calls(&tx)?;
-        Self::rebuild_fts(&tx)?;
+        Self::rebuild_search_tables(&tx)?;
         query("UPDATE store_meta SET threads_search_index_ready = 1 WHERE id = 0").execute(&tx)?;
+        // The search index holds sessions as the tables held them before the rebuild.
+        query(
+            "UPDATE store_meta SET threads_search_generation = threads_search_generation + 1 \
+             WHERE id = 0",
+        )
+        .execute(&tx)?;
 
         query(BUMP_THREADS_REVISION).execute(&tx)?;
         tx.commit()?;
@@ -965,8 +989,7 @@ impl AiSessionDatabase {
     }
 
     fn clear_derived_tables(conn: &Connection) -> Result<(), DbError> {
-        query("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')").execute(conn)?;
-        query("INSERT INTO sessions_fts (sessions_fts) VALUES ('delete-all')").execute(conn)?;
+        query("DELETE FROM session_terms").execute(conn)?;
         query("DELETE FROM msg_meta").execute(conn)?;
         query("DELETE FROM calls").execute(conn)?;
         query("DELETE FROM regrouped").execute(conn)?;
@@ -1082,7 +1105,7 @@ impl AiSessionDatabase {
         Ok(())
     }
 
-    fn rebuild_fts(conn: &Connection) -> Result<(), DbError> {
+    fn rebuild_search_tables(conn: &Connection) -> Result<(), DbError> {
         // A message whose blocks hold no searchable kind has an empty body, so the rebuild skips
         // reading its content.
         let mut stmt = conn.prepare(
@@ -1091,7 +1114,7 @@ impl AiSessionDatabase {
         )?;
         let mut rows = stmt.query([SEARCHABLE_BLOCKS])?;
         while let Some(raw_row) = rows.next()? {
-            let row = FtsRebuildRow::from_row(raw_row)?;
+            let row = SearchRebuildRow::from_row(raw_row)?;
             let body = Self::body_from_parts(row.content, row.content_z)?;
             if body.trim().is_empty() {
                 continue;
@@ -1102,15 +1125,15 @@ impl AiSessionDatabase {
             )
             .bind(row.seq)
             .execute(conn)?;
-            query("INSERT INTO messages_fts (rowid, body) VALUES (?1, ?2)")
-                .bind(row.seq)
-                .bind(&body)
-                .execute(conn)?;
         }
 
+        // Every session counts as changed by the newest message, so that a search reads the title
+        // and values of every session from the tables until the search index holds them again.
+        let changed: i64 =
+            query_scalar("SELECT coalesce(max(seq), 0) FROM thread_messages").fetch_one(conn)?;
         let sessions: Vec<i64> = query_scalar("SELECT id FROM sessions").fetch_all(conn)?;
         for session in sessions {
-            Self::index_session(conn, session)?;
+            Self::index_session(conn, session, changed)?;
         }
         Ok(())
     }
@@ -1268,7 +1291,7 @@ impl AiSessionDatabase {
         Self::regroup_after_append(conn, msg, &target, &after)?;
         Self::index_appended_message(conn, &appended)?;
         if Self::session_search_changed(msg, target.before.as_ref(), &after) {
-            Self::index_session(conn, target.id)?;
+            Self::index_session(conn, target.id, appended.seq)?;
         }
 
         Ok(AppendOutcome {
@@ -1488,12 +1511,13 @@ impl AiSessionDatabase {
         Ok(())
     }
 
-    /// Adds the appended message to `msg_meta` and `messages_fts` if its body has any text.
+    /// Adds the appended message to `msg_meta` if its body has any text, so that the search index
+    /// picks the message up.
     fn index_appended_message(
         conn: &Connection,
         appended: &AppendedRow<'_>,
     ) -> Result<(), DbError> {
-        if appended.prepared.body.trim().is_empty() {
+        if !appended.prepared.has_body {
             return Ok(());
         }
         query(
@@ -1502,14 +1526,11 @@ impl AiSessionDatabase {
         )
         .bind(appended.seq)
         .execute(conn)?;
-        query("INSERT INTO messages_fts (rowid, body) VALUES (?, ?)")
-            .bind(appended.seq)
-            .bind(&appended.prepared.body)
-            .execute(conn)?;
         Ok(())
     }
 
-    /// Whether appending `msg` changed what the `sessions_fts` row of its session holds.
+    /// Whether appending `msg` changed the title of its session, or the values that the
+    /// `session_terms` row of the session holds.
     ///
     /// The row holds every directory, branch and model that the session's messages recorded, so
     /// a message that records a value other than the session's current one may add a value.
@@ -1534,32 +1555,23 @@ impl AiSessionDatabase {
             || introduces(msg.model.as_deref(), before.model.as_deref())
     }
 
-    /// Writes the `sessions_fts` row of `session`: the session's title, and every directory,
-    /// branch and model that the session's canonical messages recorded.
-    fn index_session(conn: &Connection, session: i64) -> Result<(), DbError> {
-        let title: Option<String> = query_scalar("SELECT title FROM sessions WHERE id = ?")
-            .bind(session)
-            .fetch_optional(conn)?
-            .flatten();
-        let values: Vec<String> = query_scalar(
-            "SELECT value FROM interned WHERE id IN (SELECT cwd FROM thread_messages WHERE \
-             session = ?1 AND canonical = 1 UNION SELECT git_branch FROM thread_messages WHERE \
-             session = ?1 AND canonical = 1 UNION SELECT model FROM thread_messages WHERE session \
-             = ?1 AND canonical = 1) AND value != '' ORDER BY value",
+    /// Writes the `session_terms` row of `session`, which holds every directory, branch and model
+    /// that the session's canonical messages recorded.
+    ///
+    /// `changed` is the `seq` of the message that changed what search finds for the session. A
+    /// search uses the current title and values of a session that changed after the last message
+    /// that the search index covers.
+    fn index_session(conn: &Connection, session: i64, changed: i64) -> Result<(), DbError> {
+        query(
+            "INSERT OR REPLACE INTO session_terms (session, changed, meta) SELECT ?1, ?2, \
+             coalesce(group_concat(value, char(10) ORDER BY value), '') FROM interned WHERE id IN \
+             (SELECT cwd FROM thread_messages WHERE session = ?1 AND canonical = 1 UNION SELECT \
+             git_branch FROM thread_messages WHERE session = ?1 AND canonical = 1 UNION SELECT \
+             model FROM thread_messages WHERE session = ?1 AND canonical = 1) AND value != ''",
         )
         .bind(session)
-        .fetch_all(conn)?;
-        let title = title.unwrap_or_default();
-        let meta = values.join("\n");
-        if title.is_empty() && meta.is_empty() {
-            query("DELETE FROM sessions_fts WHERE rowid = ?").bind(session).execute(conn)?;
-        } else {
-            query("INSERT OR REPLACE INTO sessions_fts (rowid, title, meta) VALUES (?, ?, ?)")
-                .bind(session)
-                .bind(&title)
-                .bind(&meta)
-                .execute(conn)?;
-        }
+        .bind(changed)
+        .execute(conn)?;
         Ok(())
     }
 

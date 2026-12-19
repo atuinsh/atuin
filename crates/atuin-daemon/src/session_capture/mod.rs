@@ -2524,8 +2524,7 @@ mod tests {
         let raw = atuin_common::db::sqlite::Sqlite::builder(path.as_os_str()).open().await.unwrap();
         for sql in [
             "DELETE FROM msg_meta",
-            "INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')",
-            "INSERT INTO sessions_fts (sessions_fts) VALUES ('delete-all')",
+            "DELETE FROM session_terms",
             "UPDATE store_meta SET threads_search_index_ready = 0 WHERE id = 0",
         ] {
             atuin_common::db::query(sql).execute(raw.pool()).await.unwrap();
@@ -2624,12 +2623,7 @@ mod tests {
         .execute(raw.pool())
         .await
         .unwrap();
-        for sql in [
-            "DELETE FROM calls",
-            "DELETE FROM msg_meta",
-            "INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')",
-            "INSERT INTO sessions_fts (sessions_fts) VALUES ('delete-all')",
-        ] {
+        for sql in ["DELETE FROM calls", "DELETE FROM msg_meta", "DELETE FROM session_terms"] {
             atuin_common::db::query(sql).execute(raw.pool()).await.unwrap();
         }
 

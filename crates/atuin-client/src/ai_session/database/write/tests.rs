@@ -137,9 +137,6 @@ fn entries_of(specs: &[Spec]) -> Vec<SyncedThreadEntry> {
     entries
 }
 
-/// The terms of [`arb_spec`]'s directories, branches and models.
-const META_TERMS: [&str; 6] = ["a", "b", "main", "topic", "m1", "m2"];
-
 /// The derived thread tables as JSON, keyed by what identifies each row across databases.
 ///
 /// Indexed messages are named by session and source id because the arrival order decides which
@@ -149,7 +146,7 @@ struct DerivedSnapshot {
     sessions: Vec<String>,
     calls: Vec<String>,
     indexed: Vec<String>,
-    session_hits: Vec<String>,
+    session_terms: Vec<String>,
 }
 
 impl DerivedSnapshot {
@@ -186,28 +183,18 @@ impl DerivedSnapshot {
         .fetch_all(pool)
         .await
         .unwrap();
-        let queries = TITLES
-            .iter()
-            .map(|title| format!("title:{title}"))
-            .chain(META_TERMS.iter().map(|term| format!("meta:{term}")));
-        let mut session_hits = Vec::new();
-        for query in queries {
-            let ids: String = db::query_scalar(
-                "SELECT COALESCE(group_concat(session_id, ','), '') FROM (SELECT s.session_id \
-                 FROM sessions_fts f JOIN sessions s ON s.id = f.rowid WHERE sessions_fts MATCH \
-                 ?1 ORDER BY s.session_id)",
-            )
-            .bind(&query)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-            session_hits.push(format!("{query}: {ids}"));
-        }
+        let session_terms = db::query_scalar(
+            "SELECT json_array(s.session_id, t.meta) FROM session_terms t JOIN sessions s ON s.id \
+             = t.session ORDER BY s.session_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
         Self {
             sessions,
             calls,
             indexed,
-            session_hits,
+            session_terms,
         }
     }
 }

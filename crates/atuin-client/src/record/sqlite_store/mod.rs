@@ -354,12 +354,7 @@ impl SqliteStore {
     #[instrument(level = "trace", skip_all, err)]
     pub async fn delete_all(&self) -> Result<()> {
         let mut tx = self.sqlite.pool().begin_with("BEGIN IMMEDIATE").await?;
-        db::query("insert into messages_fts (messages_fts) values ('delete-all')")
-            .execute(&mut *tx)
-            .await?;
-        db::query("insert into sessions_fts (sessions_fts) values ('delete-all')")
-            .execute(&mut *tx)
-            .await?;
+        db::query("delete from session_terms").execute(&mut *tx).await?;
         db::query("delete from msg_meta").execute(&mut *tx).await?;
         db::query("delete from thread_messages").execute(&mut *tx).await?;
         // smolqlite counts a message as idle since a checkpoint whose counter reaches the
@@ -385,9 +380,14 @@ impl SqliteStore {
         db::query("delete from series_high_water").execute(&mut *tx).await?;
         db::query("delete from record_hosts").execute(&mut *tx).await?;
         db::query("delete from record_tags").execute(&mut *tx).await?;
-        db::query("update store_meta set threads_revision = threads_revision + 1 where id = 0")
-            .execute(&mut *tx)
-            .await?;
+        // The next messages get the `seq` values of the deleted ones, so the search index of the
+        // deleted messages has to go.
+        db::query(
+            "update store_meta set threads_revision = threads_revision + 1, \
+             threads_search_generation = threads_search_generation + 1 where id = 0",
+        )
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
 
         Ok(())

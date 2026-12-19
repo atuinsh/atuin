@@ -601,22 +601,39 @@ async fn a_failed_move_is_retried_by_the_next_run(#[future(awt)] env: Env) {
     assert_moved_with_companions(env.kv_db_path());
 }
 
-/// The threads databases move once `store.db` marks them imported.
+/// The threads databases move, and their search indexes go, once `store.db` marks the threads
+/// imported.
 #[cfg(feature = "ai")]
 #[rstest]
+#[case::imported(true)]
+#[case::pending(false)]
 #[tokio::test]
-async fn thread_databases_move_once_marked_imported(#[future(awt)] env: Env) {
-    env.store.mark_legacy_database_imported(LegacyDatabase::Threads).await.unwrap();
+async fn thread_databases_move_once_marked_imported(
+    #[future(awt)] env: Env,
+    #[case] imported: bool,
+) {
+    if imported {
+        env.store.mark_legacy_database_imported(LegacyDatabase::Threads).await.unwrap();
+    }
     let thread_dbs = ["threads-smolqlite.db", "threads.db", "ai_session_sidecar.db"]
         .map(|name| env.settings.data_dir.join(name));
-    for path in &thread_dbs {
+    let indexes = thread_dbs.clone().map(|path| path.with_added_extension("search"));
+    for (path, index) in thread_dbs.iter().zip(&indexes) {
         create_legacy_db_files(path).await;
+        let commit = index.join("1");
+        std::fs::create_dir_all(&commit).unwrap();
+        std::fs::write(commit.joined("meta.json"), b"{}").unwrap();
     }
 
-    env.migrate(KeySource::KeyFile).await.unwrap();
+    super::retire::retire_imported_databases(&env.store, &env.settings).await;
 
-    for path in &thread_dbs {
-        assert_moved_with_companions(path);
+    for (path, index) in thread_dbs.iter().zip(&indexes) {
+        if imported {
+            assert_moved_with_companions(path);
+        } else {
+            assert!(path.exists());
+        }
+        assert_eq!(index.exists(), !imported);
     }
 }
 

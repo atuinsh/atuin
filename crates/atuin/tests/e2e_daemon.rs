@@ -435,8 +435,7 @@ fn corrupt_derived_thread_tables(store_path: &std::path::Path) {
     .unwrap();
     conn.execute("DELETE FROM calls", []).unwrap();
     conn.execute("DELETE FROM msg_meta", []).unwrap();
-    conn.execute("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')", []).unwrap();
-    conn.execute("INSERT INTO sessions_fts (sessions_fts) VALUES ('delete-all')", []).unwrap();
+    conn.execute("DELETE FROM session_terms", []).unwrap();
 }
 
 /// `atuin store rebuild ai-session` reconstructs derived thread tables from `thread_messages`.
@@ -469,7 +468,7 @@ async fn ai_session_rebuild_reconstructs_derived_tables_in_records_db(
         .try_collect()
         .await
         .unwrap();
-    assert!(before_hits.is_empty(), "FTS should be empty before rebuild");
+    assert!(before_hits.is_empty(), "search should find nothing before the rebuild");
     drop(before_db);
 
     let shown = messages(daemon.env.atuin(&["store", "rebuild", "ai-session"]));

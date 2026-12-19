@@ -2,6 +2,8 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+#[cfg(feature = "ai")]
+use atuin_client::ai_session::AiSessionDatabase;
 use atuin_client::legacy_migration::{LegacyMigrationTask, MigrationOutcome};
 use atuin_client::settings::Settings;
 use atuin_client::settings::watcher::global_settings_watcher;
@@ -155,6 +157,10 @@ pub async fn boot(settings: Arc<Settings>, listener: DaemonListener, stores: Sto
     });
     #[cfg(feature = "ai")]
     let ai_session_db = ai_session_records.as_ref().map(|records| records.db().clone());
+    // The index starts at once, so that it covers the threads that the legacy migration imports as
+    // the migration stores them.
+    #[cfg(feature = "ai")]
+    let thread_search_index = ai_session_db.as_ref().and_then(AiSessionDatabase::index_search);
     // Maintenance starts once the startup legacy migration ends, so that the two don't compete for
     // the write lock of `store.db`.
     #[cfg(feature = "ai")]
@@ -295,6 +301,10 @@ pub async fn boot(settings: Arc<Settings>, listener: DaemonListener, stores: Sto
     interrupt_engine.stop();
     daemon.stop_components().await;
     desktop_capture.shutdown().await;
+    #[cfg(feature = "ai")]
+    if let Some(index) = thread_search_index {
+        index.stop().await;
+    }
 
     run_result?;
     tracing::info!("daemon shut down complete");

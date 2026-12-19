@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use atuin_common::db::sqlite::move_database_into;
-use atuin_common::path::is_same_path_async;
+use atuin_common::path::{AbsPathBuf, is_same_path_async};
 use tokio::sync::OnceCell;
 use tracing::{info, warn};
 
@@ -59,8 +59,41 @@ pub(super) async fn retire_imported_databases(store: &SqliteStore, settings: &Se
         }
     }
     retire_once_imported(store, LegacyDatabase::History, settings.db_path.file(), &store_db).await;
-    retire_once_imported(store, LegacyDatabase::Threads, thread_databases(settings), &store_db)
-        .await;
+    let thread_dbs = thread_databases(settings);
+    remove_thread_search_indexes(store, &thread_dbs).await;
+    retire_once_imported(store, LegacyDatabase::Threads, &thread_dbs, &store_db).await;
+}
+
+/// Deletes the search index that earlier versions built beside each threads database of `paths`,
+/// if `store` marks the threads imported.
+///
+/// The daemon builds the search index of `store.db` from `store.db` alone, so the old indexes only
+/// take space.
+async fn remove_thread_search_indexes(
+    store: &SqliteStore,
+    paths: impl IntoIterator<Item = impl AsRef<Path>>,
+) {
+    let imported = OnceCell::new();
+    for path in paths {
+        let path = path.as_ref();
+        // Earlier versions put the index beside the file that a link to the database names.
+        let index = AbsPathBuf::canonicalize_async(path)
+            .await
+            .map_or_else(|_| path.to_owned(), Into::into)
+            .with_added_extension("search");
+        if exists(&index).await
+            && *imported.get_or_init(|| is_imported(store, LegacyDatabase::Threads)).await
+        {
+            match tokio::fs::remove_dir_all(&index).await {
+                Ok(()) => info!(path = %index.display(), "deleted a legacy thread search index"),
+                Err(err) => warn!(
+                    ?err,
+                    path = %index.display(),
+                    "could not delete a legacy thread search index, so the next run will try again"
+                ),
+            }
+        }
+    }
 }
 
 /// Moves each database of `paths` that exists, if `store` marks `database` imported.

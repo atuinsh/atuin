@@ -1,0 +1,687 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::TryStreamExt as _;
+use proptest::prelude::*;
+use rstest::{fixture, rstest};
+use tempfile::TempDir;
+
+use super::super::tests::{host, message_in, sample_handle, search, search_in, tree_row};
+use super::super::{AiSessionDatabase, QueryTerms};
+use super::{Cache, Candidates, Commit, FIELDS, FORMAT, Scope, worker};
+use crate::ai_session::{SearchTerms, SessionFilter};
+
+#[fixture]
+fn home() -> TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+/// A database without an indexer, so that each test drives publication itself to test queries
+/// between SQLite and Tantivy commits.
+async fn writer(home: &TempDir) -> AiSessionDatabase {
+    AiSessionDatabase::open(home.path().join("store.db")).await.unwrap()
+}
+
+/// The index cache of the searches of `db`.
+fn cache(db: &AiSessionDatabase) -> &Cache {
+    &db.reader.as_ref().unwrap().index
+}
+
+/// A connection to the database of a test, as the worker and other processes open it.
+fn rusqlite_conn(home: &TempDir) -> rusqlite::Connection {
+    rusqlite::Connection::open(home.path().join("store.db")).unwrap()
+}
+
+async fn publish(home: &TempDir) -> Commit {
+    refresh(home, true).await
+}
+
+async fn refresh(home: &TempDir, validate: bool) -> Commit {
+    try_refresh(home, validate).await.unwrap()
+}
+
+/// Run the worker once. An empty database has no index.
+async fn try_refresh(home: &TempDir, validate: bool) -> Option<Commit> {
+    let path = home.path().join("store.db");
+    let root = path.with_added_extension("search");
+    atuin_common::fs::private::ensure_private_dir(&root).await.unwrap();
+    let (_wake, stop) = tokio::sync::watch::channel(());
+    worker::refresh(&path, &root, validate, &stop).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let commit = Commit::read(&conn).unwrap()?;
+    let index = tantivy::Index::open_in_dir(commit.path(&root)).unwrap();
+    assert_eq!(commit.open(&index).unwrap().unwrap().0, commit);
+    Some(commit)
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_worker_publishes_searchable_rows_for_an_independent_reader(home: TempDir) {
+    let path = home.path().join("store.db");
+    let db = AiSessionDatabase::open(&path).await.unwrap();
+    let indexer = db.index_search().unwrap();
+    let reader = AiSessionDatabase::open_read_only(&path).await.unwrap();
+    db.append(&message_in(&sample_handle(), 1, "running the telescope")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let index = cache(&reader).clone();
+            let (through, hits) = reader
+                .reader()
+                .unwrap()
+                .run(move |conn| {
+                    let Candidates { through, hits, .. } = index.snapshot(conn)?.candidates(
+                        &QueryTerms::parse(&SearchTerms::Typed("tele".into())),
+                        Scope::Body,
+                        None,
+                    );
+                    Ok((through, hits.collect::<Vec<_>>()))
+                })
+                .await
+                .unwrap();
+            if through == 1 {
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0], 1);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(search(&reader, "telescope").await.len(), 1);
+    indexer.stop().await;
+}
+
+#[rstest]
+#[case::short(0)]
+#[case::long(1000)]
+#[tokio::test]
+async fn phrases_prefixes_and_filters_survive_publication(home: TempDir, #[case] padding: usize) {
+    let db = writer(&home).await;
+    let session = sample_handle();
+    let mut msg = message_in(
+        &session,
+        1,
+        &format!("{}Café — build failed at crates/atuin", "padding ".repeat(padding)),
+    );
+    msg.session_title = Some("Compiler".into());
+    msg.git_branch = Some("wisteria".into());
+    db.append(&msg).await.unwrap();
+    let mut other = message_in(&session, 2, "build passed and then failed");
+    other.session_title = msg.session_title.clone();
+    db.append(&other).await.unwrap();
+    for committed in [false, true] {
+        if committed {
+            publish(&home).await;
+        }
+        for query in ["cafe", "compiler wisteria", "compiler cafe", "crates/at", "cafe\0build"] {
+            assert_eq!(search(&db, query).await.len(), 1, "{query}");
+        }
+        for query in ["crates/at ", "cafe-failed", "failed-build"] {
+            assert!(search(&db, query).await.is_empty(), "{query}");
+        }
+        let hits =
+            search_in(&db, &["build failed"], None, false).try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(hits[0].message_index, 0);
+        assert_eq!(
+            search_in(&db, &["absent", "caf"], None, true)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let filter = SessionFilter {
+            branch: Some("different".into()),
+            ..SessionFilter::default()
+        };
+        assert!(
+            db.search(SearchTerms::Typed("cafe".into()), &filter, 10)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[rstest]
+#[case::beyond_default(100)]
+#[case::hundreds(700)]
+#[case::beyond_what_tantivy_expands(17_000)]
+#[tokio::test]
+async fn broad_prefixes_include_late_terms(home: TempDir, #[case] count: usize) {
+    let db = writer(&home).await;
+    let mut text = "padding ".repeat(1000);
+    for i in 0..count {
+        text.push_str(&format!("co{i} "));
+    }
+    text.push_str("look cobalt");
+    db.append(&message_in(&sample_handle(), 0, &text)).await.unwrap();
+    publish(&home).await;
+    // A scan would find the same, so check that the index answers.
+    let conn = rusqlite_conn(&home);
+    let query = QueryTerms::parse(&SearchTerms::Typed("look-co".into()));
+    let found = cache(&db).snapshot(&conn).unwrap().candidates(&query, Scope::Body, None);
+    assert_eq!((found.through, found.hits.collect::<Vec<_>>()), (1, vec![1]));
+    assert_eq!(search(&db, "look-co").await.len(), 1);
+    assert!(search(&db, "cobalt-co").await.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn unpublished_changes_override_older_hits_and_a_rebuild_replaces_the_index(home: TempDir) {
+    let db = writer(&home).await;
+    let reader = AiSessionDatabase::open_read_only(home.path().join("store.db")).await.unwrap();
+    let s = sample_handle();
+    let mut first = message_in(&s, 0, "oldbody");
+    first.session_title = Some("sunflower".into());
+    db.append(&first).await.unwrap();
+    let before = publish(&home).await;
+    assert_eq!(search(&reader, "sunflower").await.len(), 1);
+    let mut second = message_in(&s, 1, "newbody");
+    second.session_title = Some("lilac".into());
+    db.append(&second).await.unwrap();
+    for committed in [false, true] {
+        if committed {
+            let after = publish(&home).await;
+            assert_eq!(before.directory, after.directory);
+            assert_eq!(after.through, 2);
+        }
+        assert!(search(&reader, "sunflower").await.is_empty());
+        assert_eq!(search(&reader, "lilac").await.len(), 1);
+        assert_eq!(search(&reader, "newbody").await.len(), 1);
+        assert_eq!(search(&reader, "oldbody").await.len(), 1);
+    }
+    db.rebuild_derived().await.unwrap();
+    // The index was built from the tables before the rebuild, so searches read every message.
+    assert_eq!(cache(&reader).snapshot(&rusqlite_conn(&home)).unwrap().through, 0);
+    assert_eq!(search(&reader, "lilac").await.len(), 1);
+    assert_eq!(search(&reader, "oldbody").await.len(), 1);
+    db.append(&message_in(&s, 2, "replacement")).await.unwrap();
+    assert_eq!(search(&reader, "replacement").await.len(), 1);
+    let rebuilt = publish(&home).await;
+    assert_ne!(before.directory, rebuilt.directory);
+    assert!(!before.path(&home.path().join("store.db.search")).exists());
+    assert_eq!(search(&reader, "oldbody").await.len(), 1);
+    assert!(search(&reader, "sunflower").await.is_empty());
+}
+
+#[rstest]
+#[case::another_format("version")]
+#[case::lost_directory("missing")]
+#[case::damage("corrupt")]
+#[case::missing_postings("segment")]
+#[tokio::test]
+async fn an_unusable_index_is_replaced_from_sqlite(home: TempDir, #[case] failure: &str) {
+    let db = writer(&home).await;
+    db.append(&message_in(&sample_handle(), 1, "woodland")).await.unwrap();
+    let first = publish(&home).await;
+    let dir = first.path(&home.path().join("store.db.search"));
+    let conn = rusqlite_conn(&home);
+    match failure {
+        "version" => conn.execute_batch("UPDATE search_commit SET version='older'").unwrap(),
+        "missing" => std::fs::remove_dir_all(&dir).unwrap(),
+        "corrupt" => std::fs::write(dir.join("meta.json"), "broken").unwrap(),
+        "segment" => {
+            let postings = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "idx"))
+                .unwrap();
+            std::fs::remove_file(postings).unwrap();
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(search(&db, "woodland").await.len(), 1);
+    let next = refresh(&home, false).await;
+    assert_ne!(first.directory, next.directory);
+    assert!(!dir.exists());
+    assert_eq!(search(&db, "woodland").await.len(), 1);
+    assert_eq!(publish(&home).await, next);
+}
+
+#[rstest]
+#[tokio::test]
+async fn merges_keep_body_matches_newest_first_and_only_the_last_title(home: TempDir) {
+    let db = writer(&home).await;
+    let session = sample_handle();
+    for batch in 0..10 {
+        for n in 0..3 {
+            let mut msg = message_in(&session, batch * 3 + n, "matching body");
+            msg.session_title = Some(format!("revision{batch}"));
+            db.append(&msg).await.unwrap();
+        }
+        publish(&home).await;
+    }
+    let conn = rusqlite_conn(&home);
+    let snapshot = cache(&db).snapshot(&conn).unwrap();
+    let query = QueryTerms::parse(&SearchTerms::Typed("match".into()));
+    let Candidates {
+        through, hits: ids, ..
+    } = snapshot.candidates(&query, Scope::Body, None);
+    assert_eq!(through, 30);
+    assert!(ids.eq((1..=30).rev()));
+    assert!(search(&db, "revision0").await.is_empty());
+    assert_eq!(search(&db, "revision9").await.len(), 1);
+    assert_eq!(search(&db, "matching").await[0].message_index, 29);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_rebuild_pages_past_sessions_with_the_same_revision(home: TempDir) {
+    let db = writer(&home).await;
+    for i in 1..=300 {
+        let mut row = tree_row(&format!("thread{i}"), None, i, "rainfall");
+        row.session_title = Some("stormcloud".into());
+        if i <= 8 {
+            row.git_branch = Some("eligible".into());
+        }
+        db.append(&row).await.unwrap();
+    }
+    // A rebuild of the search tables assigns the high water mark to all existing sessions.
+    let conn = rusqlite_conn(&home);
+    conn.execute("UPDATE session_terms SET changed = 300", []).unwrap();
+    publish(&home).await;
+    let snapshot = cache(&db).snapshot(&conn).unwrap();
+    for (text, scope) in [("stormcloud", Scope::Title), ("rainfall", Scope::Body)] {
+        let query = QueryTerms::parse(&SearchTerms::Typed(text.into()));
+        let Candidates {
+            through, hits: ids, ..
+        } = snapshot.candidates(&query, scope, None);
+        assert_eq!(through, 300);
+        assert!(ids.eq((1..=300).rev()));
+    }
+    // The first batch contains only ineligible sessions. A pending rename in the next
+    // batch supersedes the title already in the index.
+    let mut renamed = tree_row("thread8", None, 301, "cloudburst");
+    renamed.session_title = Some("thunder".into());
+    renamed.git_branch = Some("eligible".into());
+    db.append(&renamed).await.unwrap();
+    let filter = SessionFilter {
+        branch: Some("eligible".into()),
+        ..SessionFilter::default()
+    };
+    let results: Vec<_> = db
+        .search(SearchTerms::Typed("stormcloud".into()), &filter, 10)
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 7);
+}
+
+/// Older builds wrote indexes that this build keeps as long as [`FORMAT`] is the same. If this test
+/// fails, change [`FORMAT`] together with the expected values.
+#[rstest]
+fn what_an_index_holds_is_tied_to_its_format() {
+    let fields: Vec<_> = FIELDS
+        .schema
+        .fields()
+        .map(|(_, entry)| (entry.name(), entry.is_indexed(), entry.is_fast()))
+        .collect();
+    assert_eq!(
+        (
+            FORMAT,
+            fields,
+            worker::normalize("Café\u{301}s: don't-STOP crates/Straße_42 北京").as_str()
+        ),
+        (
+            "1",
+            vec![
+                ("id", false, true),
+                ("session", true, false),
+                ("owner", false, true),
+                ("body", true, false),
+                ("title", true, false),
+                ("meta", true, false),
+            ],
+            "cafes don t stop crates straße 42 北京",
+        )
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn candidates_keep_to_the_given_sessions(home: TempDir) {
+    let db = writer(&home).await;
+    for i in 1..=6 {
+        let mut row = tree_row(&format!("thread{}", i % 3), None, i, "rainfall");
+        row.session_title = Some("stormcloud".into());
+        db.append(&row).await.unwrap();
+        // Publish twice, so that the ids come from more than one segment.
+        if i % 3 == 0 {
+            publish(&home).await;
+        }
+    }
+    let conn = rusqlite_conn(&home);
+    let snapshot = cache(&db).snapshot(&conn).unwrap();
+    let first = Arc::new(HashSet::from([1]));
+    for (text, scope, expected) in
+        [("rainfall", Scope::Body, vec![4, 1]), ("stormcloud", Scope::Title, vec![1])]
+    {
+        let query = QueryTerms::parse(&SearchTerms::Typed(text.into()));
+        let ids = snapshot.candidates(&query, scope, Some(&first)).hits;
+        assert_eq!(ids.collect::<Vec<_>>(), expected);
+    }
+}
+
+/// Text that folding, phrases and prefixes treat differently.
+const VOCABULARY: [&str; 9] =
+    ["café", "cafe", "crates/atuin", "crates atuin", "at", "ATUIN-client", "北京", "Straße", "c"];
+
+#[derive(Debug, Clone)]
+enum Step {
+    Say {
+        session: usize,
+        body: (usize, usize),
+        title: Option<usize>,
+        branch: Option<usize>,
+    },
+    Publish,
+    Rebuild,
+}
+
+impl Step {
+    fn any() -> impl Strategy<Value = Self> {
+        let word = 0..VOCABULARY.len();
+        prop_oneof![
+            8 => (
+                0..4usize,
+                (word.clone(), word.clone()),
+                proptest::option::of(word.clone()),
+                proptest::option::of(word),
+            )
+                .prop_map(|(session, body, title, branch)| Self::Say { session, body, title, branch }),
+            4 => Just(Self::Publish),
+            1 => Just(Self::Rebuild),
+        ]
+    }
+
+    /// Apply this to the database with an index, and to one that has to read every message.
+    async fn apply(
+        &self,
+        at: i64,
+        home: &TempDir,
+        indexed: &AiSessionDatabase,
+        scanned: &AiSessionDatabase,
+    ) {
+        match self {
+            Self::Say {
+                session,
+                body,
+                title,
+                branch,
+            } => {
+                let text = format!("{} {}", VOCABULARY[body.0], VOCABULARY[body.1]);
+                let mut row = tree_row(&format!("thread{session}"), None, at, &text);
+                row.host = Some(host(*session as u128 % 2));
+                row.session_title = title.map(|word| VOCABULARY[word].to_owned());
+                row.git_branch = branch.map(|word| VOCABULARY[word].to_owned());
+                for db in [indexed, scanned] {
+                    db.append(&row).await.unwrap();
+                }
+            }
+            Self::Publish => {
+                try_refresh(home, false).await;
+            }
+            Self::Rebuild => {
+                for db in [indexed, scanned] {
+                    db.rebuild_derived().await.unwrap();
+                }
+            }
+        }
+    }
+}
+
+async fn found(
+    db: &AiSessionDatabase,
+    terms: &SearchTerms,
+    filter: &SessionFilter,
+) -> Vec<(String, u64)> {
+    db.search(terms.clone(), filter, 0)
+        .map_ok(|hit| (hit.session.handle.session.to_string(), hit.message_index))
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+#[rstest]
+fn an_index_finds_what_reading_every_message_finds() {
+    let steps = proptest::collection::vec(Step::any(), 1..24);
+    proptest!(ProptestConfig::with_cases(48), |(steps in steps)| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let home = home();
+            let indexed = writer(&home).await;
+            let scanned = AiSessionDatabase::in_memory().await.unwrap();
+            for (at, step) in (0..).zip(&steps) {
+                step.apply(at, &home, &indexed, &scanned).await;
+            }
+            let filters = [None, Some("café"), Some("at")].map(|branch| SessionFilter {
+                branch: branch.map(str::to_owned),
+                ..SessionFilter::default()
+            });
+            for text in ["cafe", "caf", "crates/at", "atuin c", "atuin ", "北", "cafe atuin", "client cafe", "strasse"] {
+                let words = || text.split_whitespace().map(str::to_owned).collect();
+                for terms in [
+                    SearchTerms::Typed(text.to_owned()),
+                    SearchTerms::All(words()),
+                    SearchTerms::Any(words()),
+                ] {
+                    for filter in &filters {
+                        assert_eq!(
+                            found(&indexed, &terms, filter).await,
+                            found(&scanned, &terms, filter).await,
+                            "{terms:?} {:?}",
+                            filter.branch
+                        );
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// The daemon can exit, or wait for SQLite, between the two commits that publish an index.
+#[rstest]
+#[tokio::test]
+async fn an_index_ahead_of_sqlite_is_used_and_kept(home: TempDir) {
+    let db = writer(&home).await;
+    db.append(&message_in(&sample_handle(), 1, "woodland")).await.unwrap();
+    let first = publish(&home).await;
+    db.append(&message_in(&sample_handle(), 2, "meadow")).await.unwrap();
+    let second = publish(&home).await;
+    let conn = rusqlite_conn(&home);
+    conn.execute("UPDATE search_commit SET through_seq = 1", []).unwrap();
+    assert_eq!(Commit::read(&conn).unwrap().unwrap(), first);
+
+    let query = QueryTerms::parse(&SearchTerms::Typed("meadow".into()));
+    let found = Cache::default().snapshot(&conn).unwrap().candidates(&query, Scope::Body, None);
+    assert_eq!((found.through, found.hits.collect::<Vec<_>>()), (2, vec![2]));
+    assert_eq!(publish(&home).await, second);
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_index_ahead_of_its_database_is_replaced(home: TempDir) {
+    let db = writer(&home).await;
+    for i in 1..=2 {
+        db.append(&message_in(&sample_handle(), i, "woodland")).await.unwrap();
+    }
+    let before = publish(&home).await;
+    // As after a restore of an older copy of the database file alone.
+    let conn = rusqlite_conn(&home);
+    conn.execute_batch(
+        "DELETE FROM msg_meta WHERE seq = 2; DELETE FROM thread_messages WHERE seq = 2;
+         UPDATE search_commit SET through_seq = 1",
+    )
+    .unwrap();
+    assert_ne!(publish(&home).await.directory, before.directory);
+}
+
+#[cfg(unix)]
+#[rstest]
+#[tokio::test]
+async fn readers_find_the_index_through_a_link_and_without_write_access(home: TempDir) {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let db = writer(&home).await;
+    db.append(&message_in(&sample_handle(), 1, "woodland")).await.unwrap();
+    let commit = publish(&home).await;
+    let path = home.path().join("store.db");
+    let link = home.path().join("link.db");
+    symlink(&path, &link).unwrap();
+    assert_eq!(Cache::directory(&link), Cache::directory(&path));
+
+    let dir = commit.path(&Cache::directory(&path));
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let file = entry.unwrap().path();
+        // Lock files are what a reader would need to write.
+        if file.extension().is_some_and(|ext| ext == "lock") {
+            std::fs::remove_file(file).unwrap();
+        } else {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        }
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let conn = rusqlite::Connection::open(&link).unwrap();
+    let query = QueryTerms::parse(&SearchTerms::Typed("woodland".into()));
+    let found = Cache::default().snapshot(&conn).unwrap().candidates(&query, Scope::Body, None);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(found.through, 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_failed_build_leaves_nothing_behind(home: TempDir) {
+    let db = writer(&home).await;
+    db.append(&message_in(&sample_handle(), 1, "woodland")).await.unwrap();
+    let path = home.path().join("store.db");
+    let root = Cache::directory(&path);
+    atuin_common::fs::private::ensure_private_dir(&root).await.unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail BEFORE INSERT ON search_commit WHEN NEW.through_seq > 0
+         BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    .unwrap();
+    let (_wake, stop) = tokio::sync::watch::channel(());
+    worker::refresh(&path, &root, true, &stop).unwrap_err();
+    let left = std::fs::read_dir(&root).unwrap().filter(|entry| {
+        entry.as_ref().unwrap().file_name().to_string_lossy().starts_with("index-")
+    });
+    assert_eq!(left.count(), 0);
+    assert_eq!(search(&db, "woodland").await.len(), 1);
+    conn.execute_batch("DROP TRIGGER fail").unwrap();
+    assert_eq!(publish(&home).await.through, 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_search_survives_postings_that_make_tantivy_panic(home: TempDir) {
+    let db = writer(&home).await;
+    for i in 1..=300 {
+        db.append(&message_in(&sample_handle(), i, &format!("woodland {i}"))).await.unwrap();
+    }
+    let dir = publish(&home).await.path(&Cache::directory(&home.path().join("store.db")));
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "idx") {
+            let mut data = std::fs::read(&path).unwrap();
+            // The end of the file says where each part of it is.
+            let end = data.len() - 200;
+            data[..end].fill(0xff);
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, data).unwrap();
+        }
+    }
+    let conn = rusqlite_conn(&home);
+    let index = Cache::default();
+    let query = QueryTerms::parse(&SearchTerms::Typed("woodland".into()));
+    let snapshot = index.snapshot(&conn).unwrap();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        snapshot.candidates(&query, Scope::Body, None).hits.count()
+    }))
+    .unwrap_err();
+    assert_eq!(search(&db, "woodland").await[0].message_index, 299);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_build_waits_for_a_long_vacuum(home: TempDir) {
+    let db = writer(&home).await;
+    db.append(&message_in(&sample_handle(), 1, "telescope")).await.unwrap();
+    let vacuum = rusqlite_conn(&home);
+    vacuum.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // Longer than the writer waits for a lock.
+    let vacuum = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(6));
+        vacuum.execute_batch("COMMIT").unwrap();
+    });
+    assert_eq!(publish(&home).await.through, 1);
+    vacuum.join().unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_worker_tries_again_soon_after_a_failure(home: TempDir) {
+    let path = home.path().join("store.db");
+    let root = Cache::directory(&path);
+    std::fs::write(&root, "not a directory").unwrap();
+    let db = AiSessionDatabase::open(&path).await.unwrap();
+    let indexer = db.index_search().unwrap();
+    db.append(&message_in(&sample_handle(), 1, "telescope")).await.unwrap();
+    // Long enough for the first attempt to fail.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    std::fs::remove_file(&root).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            if Commit::read(&conn).unwrap().is_some_and(|commit| commit.through == 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    indexer.stop().await;
+}
+
+/// The index can commit a rename after a search has started to read the database.
+#[rstest]
+#[tokio::test]
+async fn titles_come_from_the_database_if_the_index_is_ahead_of_it(home: TempDir) {
+    let db = writer(&home).await;
+    let titled = |index, text, title: &str| {
+        let mut msg = message_in(&sample_handle(), index, text);
+        msg.session_title = Some(title.into());
+        msg
+    };
+    db.append(&titled(1, "woodland", "alpha")).await.unwrap();
+    publish(&home).await;
+
+    let mut conn = rusqlite_conn(&home);
+    let before = conn.transaction().unwrap();
+    let count: i64 =
+        before.query_row("SELECT count(*) FROM thread_messages", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 1);
+    db.append(&titled(2, "meadow", "beta")).await.unwrap();
+    publish(&home).await;
+
+    let snapshot = Cache::default().snapshot(&before).unwrap();
+    let found = |query: &str, scope| {
+        let query = QueryTerms::parse(&SearchTerms::Typed(query.into()));
+        let Candidates { through, hits, .. } = snapshot.candidates(&query, scope, None);
+        (through, hits.count())
+    };
+    // The search reads every title itself if the index covers nothing.
+    assert_eq!(found("beta", Scope::Title), (0, 0));
+    assert_eq!(found("alpha", Scope::Session), (0, 0));
+    assert_eq!(found("woodland", Scope::Body), (2, 1));
+
+    before.commit().unwrap();
+    let snapshot = Cache::default().snapshot(&conn).unwrap();
+    let query = QueryTerms::parse(&SearchTerms::Typed("beta".into()));
+    assert_eq!(snapshot.candidates(&query, Scope::Title, None).hits.count(), 1);
+}

@@ -101,8 +101,8 @@ CREATE TABLE series_high_water (
 );
 
 -- Sessions use an INTEGER PRIMARY KEY so VACUUM preserves rowids.
--- `thread_messages.session` references `sessions.id`, and `messages_fts` is keyed by
--- `thread_messages.seq`.
+-- `thread_messages.session` references `sessions.id`, and the thread search index refers to
+-- sessions by `sessions.id` and to messages by `thread_messages.seq`.
 CREATE TABLE sessions (
     id INTEGER PRIMARY KEY,
     harness INTEGER NOT NULL,
@@ -308,16 +308,6 @@ CREATE TABLE checkpoints (
     "offset" INTEGER NOT NULL,
     digest INTEGER NOT NULL,
     PRIMARY KEY (harness, session_id)
-);
-
--- Contentless FTS5 index keyed by `thread_messages.seq`. Storing only the inverted index keeps
--- search data small alongside the zstd-compressed `thread_messages.content_z` payloads.
-CREATE VIRTUAL TABLE messages_fts USING fts5(
-    title,
-    body,
-    tokenize = 'unicode61',
-    content = '',
-    contentless_delete = 1
 );
 
 CREATE TABLE kv_ops (

@@ -6,24 +6,27 @@
 //! - Early stopping in Rust by distinct matching groups (sessions or roots) avoids SQLite's
 //!   `MATERIALIZED` + temp B-tree `GROUP BY` and avoids evaluating O(N) `bm25()` across hundreds of
 //!   thousands or millions of rows.
-//! - Adaptive query planning flips selective session filters (`<= SELECTIVE_SESSION_LIMIT`) to a
-//!   session-driven `INDEX 0:=M1` lookup while keeping unfiltered/broad queries strictly O(K) via
-//!   reverse-rowid scans (`ORDER BY messages_fts.rowid DESC`).
+//! - Small filtered sets can be checked directly. Global queries join candidate ids in batches
+//!   so that filtering, ranking and hydration see a single snapshot.
 
+use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
 
-use atuin_common::db::sqlite::fts::{TextHighlighter, match_expression, prefix_match_expression};
+use atuin_common::db::sqlite::fts::TextHighlighter;
 use jiff::Timestamp;
 use parking_lot::Mutex;
 use rusqlite::types::Value;
-use rusqlite::{Connection, OpenFlags, Row, params_from_iter};
+use rusqlite::{Connection, OpenFlags, Row, Statement, params_from_iter};
 use tracing::warn;
 
+use super::index::{Cache, Candidates, Scope, Snapshot};
 use super::{
     AiSessionDatabase, Bind, DAY_MILLIS, DbError, QueryTerms, RECENCY_DAYS, SNIPPET_TOKENS,
-    SessionRow, TITLE_WEIGHT,
+    SessionRow, TITLE_WEIGHT, fts_tokens,
 };
 use crate::ai_session::{
     HarnessSession, MatchedSession, NativeSessionId, SearchTerms, SessionFilter, SessionMatch,
@@ -45,7 +48,7 @@ const STATEMENT_CACHE: usize = 64;
 const MAX_POOLED_CONNS: usize = 4;
 
 /// If session-level filters match at most this many sessions, drive the search from those sessions
-/// into `messages_fts` (`rowid = seq`) instead of scanning the global FTS posting list.
+/// into the stored bodies.
 const SELECTIVE_SESSION_LIMIT: usize = 250;
 
 /// Minimum candidate body rows scanned before stopping early on distinct group count, so top
@@ -60,11 +63,16 @@ const PER_GROUP_BUDGET_CAP: u32 = 20;
 /// Per-term scan cap for `SearchTerms::Any` (MCP loose fallback) when `limit > 0`.
 const ANY_TERM_SCAN_LIMIT: usize = 1_000;
 
-/// Maximum `sessions_fts` rows scanned when `limit > 0`.
+/// Maximum session rows scanned when `limit > 0`.
 const META_SCAN_CAP: usize = 2_000;
 
 /// Maximum partial-title sessions inspected for multi-term title boost.
 const PARTIAL_TITLE_CAP: usize = 250;
+
+/// Messages that a `SearchTerms::Typed` search decodes because the index doesn't cover them. The daemon indexes new messages within seconds, so only a search during a rebuild or a large
+/// import reaches this limit. It then finds the newest matches until the index is ready, because
+/// decoding every message would hold up the picker for seconds on each keystroke.
+const TYPED_DECODE_LIMIT: usize = 10_000;
 
 /// Base score for a full title match (matching `TITLE_WEIGHT = 5.0` vs single-hit body ~1.55).
 const TITLE_MATCH_SCORE: f64 = TITLE_WEIGHT * 1.5;
@@ -79,6 +87,7 @@ const META_MATCH_SCORE: f64 = 1.0;
 /// threads.
 #[derive(Debug, Clone)]
 pub(super) struct Reader {
+    pub(super) index: Cache,
     /// The SQLite path or URI of the database.
     location: Arc<str>,
     pool: Arc<Mutex<Vec<Connection>>>,
@@ -87,6 +96,7 @@ pub(super) struct Reader {
 impl Reader {
     pub(super) fn new(location: &str) -> Self {
         Self {
+            index: Cache::default(),
             location: Arc::from(location),
             pool: Arc::default(),
         }
@@ -99,7 +109,7 @@ impl Reader {
         let conn = Connection::open_with_flags(&*self.location, flags)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
-        // 64 MiB page cache (covers `msg_meta`, `sessions`, `sessions_fts` and hot posting pages)
+        // 64 MiB page cache for `msg_meta`, `sessions` and `session_terms`
         // + in-memory temp store + 256 MiB mmap where supported (ignored for in-memory databases).
         let _ = conn.pragma_update(None, "cache_size", -65_536i64);
         let _ = conn.pragma_update(None, "temp_store", "MEMORY");
@@ -153,9 +163,9 @@ struct GroupAcc {
     best_msg: Option<(i64, i64)>,
     /// Number of matching messages observed in this group.
     msg_hits: u32,
-    /// Matched session id if `sessions_fts` title matched.
+    /// The session whose title matched.
     title_session: Option<i64>,
-    /// Matched session id if `sessions_fts` metadata matched.
+    /// The session whose metadata matched.
     meta_session: Option<i64>,
     /// Whether any individual query term matched a session title in this group (multi-term boost).
     partial_title: bool,
@@ -187,8 +197,7 @@ impl GroupAcc {
         score
     }
 
-    /// The matched message `seq` (if any) and the session id that matched (for `matched` / fallback
-    /// preview when only `sessions_fts` matched).
+    /// The best message and its session. A title or metadata hit may have only a session.
     fn best_match(&self) -> (Option<i64>, Option<i64>) {
         match self.best_msg {
             Some((seq, sid)) => (Some(seq), Some(sid)),
@@ -239,35 +248,7 @@ fn has_session_filter(filter: &SessionFilter) -> bool {
         || filter.exclude_subagents
 }
 
-/// Quote a single NUL-cleaned term as a prefix FTS5 expression (`"term"*`).
-fn quoted_prefix(term: &str) -> String {
-    let mut out = String::with_capacity(term.len() + 3);
-    out.push('"');
-    for (i, part) in term.split('"').enumerate() {
-        if i > 0 {
-            out.push_str("\"\"");
-        }
-        out.push_str(part);
-    }
-    out.push_str("\"*");
-    out
-}
-
-/// Quote a single NUL-cleaned term as an exact FTS5 expression (`"term"`).
-fn quoted_exact(term: &str) -> String {
-    let mut out = String::with_capacity(term.len() + 2);
-    out.push('"');
-    for (i, part) in term.split('"').enumerate() {
-        if i > 0 {
-            out.push_str("\"\"");
-        }
-        out.push_str(part);
-    }
-    out.push('"');
-    out
-}
-
-/// Extract the individual non-empty FTS parts of `SearchTerms::Any` (matching `join_quoted`).
+/// Split loose search terms at NUL boundaries.
 fn any_parts(terms: &[String]) -> Vec<String> {
     terms
         .iter()
@@ -278,46 +259,235 @@ fn any_parts(terms: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Individual term parts `(raw_term, fts_expr, is_prefix)` for `All` / `Typed`, used for
-/// multi-term partial-title boosting and cross-(sessions_fts, messages_fts) completion.
-fn individual_term_parts(terms: &SearchTerms) -> Vec<(String, String, bool)> {
-    match terms {
-        SearchTerms::All(items) => items
-            .iter()
-            .flat_map(|t| t.split('\0'))
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(|p| (p.to_owned(), quoted_exact(p), false))
-            .collect(),
-        SearchTerms::Typed(line) => {
-            let parts: Vec<&str> = line
-                .split_whitespace()
-                .flat_map(|w| w.split('\0'))
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .collect();
-            let prefix_last = QueryTerms::prefixes_last(line);
-            parts
-                .iter()
-                .enumerate()
-                .map(|(i, part)| {
-                    let is_prefix = prefix_last && i + 1 == parts.len();
-                    let fts = if is_prefix {
-                        quoted_prefix(part)
-                    } else {
-                        quoted_exact(part)
-                    };
-                    ((*part).to_owned(), fts, is_prefix)
-                })
-                .collect()
-        }
-        SearchTerms::Any(items) => any_parts(items)
-            .into_iter()
-            .map(|p| {
-                let fts = quoted_prefix(&p);
-                (p, fts, true)
+fn matches_session(terms: &QueryTerms, scope: Scope, title: &str, meta: &str) -> bool {
+    match scope {
+        Scope::Title => terms.matched_by(title),
+        Scope::Meta => terms.matched_by(meta),
+        Scope::Session => {
+            let title: Vec<_> = fts_tokens(title).collect();
+            let meta: Vec<_> = fts_tokens(meta).collect();
+            terms.phrases.iter().all(|(phrase, prefix)| {
+                QueryTerms::phrase_matches(phrase, *prefix, &title).next().is_some()
+                    || QueryTerms::phrase_matches(phrase, *prefix, &meta).next().is_some()
             })
-            .collect(),
+        }
+        Scope::Body => unreachable!(),
+    }
+}
+
+/// The filters and index come from the same SQLite snapshot as the rows they select.
+struct Scan<'a> {
+    conn: &'a Connection,
+    index: Snapshot,
+    /// The sessions that pass the filter, if there is one.
+    sessions: Option<Arc<HashSet<i64>>>,
+    /// The whole query, whose phrases the passes of a search look for in turn.
+    query: &'a QueryTerms,
+    /// Which phrases of the query each decoded message holds, so that a message is decoded once.
+    decoded: RefCell<HashMap<i64, Vec<usize>>>,
+    /// The most messages that this search decodes to look for matches.
+    decode_limit: usize,
+    session_clause: &'a str,
+    session_binds: &'a [Bind],
+    roles_clause: &'a str,
+    role_binds: &'a [Bind],
+    group: &'a str,
+}
+
+impl Scan<'_> {
+    fn sessions(
+        &self,
+        terms: &QueryTerms,
+        scope: Scope,
+        limit: Option<usize>,
+        mut on_hit: impl FnMut(GroupKey, i64),
+    ) -> Result<(), DbError> {
+        if terms.phrases.is_empty() {
+            return Ok(());
+        }
+        let Candidates {
+            through,
+            hits,
+            verify,
+        } = self.index.candidates(terms, scope, self.sessions.as_ref());
+        let mut hits = hits.peekable();
+        // A session can be renamed before the new index commits. Merge changed ids in
+        // the same order as indexed hits and check the current text for those sessions.
+        // SQLite prefers scanning the entire table in rowid order to sorting the few
+        // pending revisions. Only scan in rowid order during a full fallback.
+        let mut revisions = self.conn.prepare_cached(if through == 0 {
+            "SELECT session FROM session_terms WHERE changed > ? ORDER BY session DESC"
+        } else {
+            "SELECT session FROM session_terms INDEXED BY session_terms_changed
+             WHERE changed > ? ORDER BY session DESC"
+        })?;
+        let mut changed = revisions.query_map([through], |row| row.get::<_, i64>(0))?;
+        let mut next = changed.next().transpose()?;
+        let roles = if self.roles_clause.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " AND EXISTS (SELECT 1 FROM thread_messages m WHERE m.session = s.id AND \
+                 m.canonical = 1{})",
+                self.roles_clause
+            )
+        };
+        let sql = format!(
+            "SELECT s.id, {}, CASE WHEN t.session IS NOT NULL THEN coalesce(s.title, '') END, \
+             t.meta
+             FROM sessions s LEFT JOIN session_terms t ON t.session = s.id AND t.changed > ?
+             WHERE s.id IN (SELECT value FROM json_each(?)){}{} ORDER BY s.id DESC",
+            self.group, self.session_clause, roles
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut remaining = limit.unwrap_or(usize::MAX);
+        let mut batch = Vec::with_capacity(256);
+        while remaining > 0 {
+            batch.clear();
+            while batch.len() < 256 {
+                if let Some(sid) = next
+                    && hits.peek().is_none_or(|&id| id <= sid)
+                {
+                    // An unpublished change always supersedes the indexed session.
+                    hits.next_if_eq(&sid);
+                    batch.push(sid);
+                    next = changed.next().transpose()?;
+                } else if let Some(id) = hits.next() {
+                    batch.push(id);
+                } else {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let checked_after = if verify {
+                0
+            } else {
+                through
+            };
+            let mut params =
+                vec![Value::Integer(checked_after), Value::Text(serde_json::to_string(&batch)?)];
+            params.extend(bind_values(self.session_binds));
+            params.extend(bind_values(self.role_binds));
+            let mut rows = stmt.query(params_from_iter(params))?;
+            while let Some(row) = rows.next()? {
+                if let Some(meta) = row.get::<_, Option<String>>(4)? {
+                    let title: String = row.get(3)?;
+                    if !matches_session(terms, scope, &title, &meta) {
+                        continue;
+                    }
+                }
+                on_hit(
+                    GroupKey {
+                        harness: row.get(1)?,
+                        session_id: row.get(2)?,
+                    },
+                    row.get(0)?,
+                );
+                remaining -= 1;
+                if remaining == 0 {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Visit matching messages newest first. Returning false stops the scan after a verified hit.
+    fn bodies(
+        &self,
+        terms: &QueryTerms,
+        mut on_hit: impl FnMut(GroupKey, i64, i64) -> bool,
+    ) -> Result<(), DbError> {
+        if terms.phrases.is_empty() {
+            return Ok(());
+        }
+        let Candidates {
+            through,
+            mut hits,
+            verify: verify_hits,
+        } = self.index.candidates(terms, Scope::Body, self.sessions.as_ref());
+        let mut read = self
+            .conn
+            .prepare_cached("SELECT content,content_z FROM thread_messages WHERE seq=?")?;
+        let mut visit = |condition: &str, param: Value, verify: bool| -> Result<bool, DbError> {
+            let sql = format!(
+                "SELECT m.seq, m.session, {} FROM msg_meta m
+                     CROSS JOIN sessions s ON s.id = m.session
+                     WHERE {condition}{}{} ORDER BY m.seq DESC",
+                self.group, self.session_clause, self.roles_clause
+            );
+            let mut params = vec![param];
+            params.extend(bind_values(self.session_binds));
+            params.extend(bind_values(self.role_binds));
+            let mut stmt = self.conn.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params_from_iter(params))?;
+            while let Some(row) = rows.next()? {
+                let seq: i64 = row.get(0)?;
+                if verify {
+                    match self.message_holds(&mut read, seq, terms)? {
+                        Some(true) => {}
+                        Some(false) => continue,
+                        None => break,
+                    }
+                }
+                let group = GroupKey {
+                    harness: row.get(2)?,
+                    session_id: row.get(3)?,
+                };
+                if !on_hit(group, seq, row.get(1)?) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        if !visit("m.seq > ?", Value::Integer(through), true)? {
+            return Ok(());
+        }
+        let mut chunk = Vec::with_capacity(1024);
+        loop {
+            chunk.clear();
+            chunk.extend(hits.by_ref().take(1024));
+            if chunk.is_empty() {
+                break;
+            }
+            if !visit(
+                "m.seq IN (SELECT value FROM json_each(?))",
+                Value::Text(serde_json::to_string(&chunk)?),
+                verify_hits,
+            )? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Scan<'_> {
+    /// Whether a message holds every phrase of `terms`, which are phrases of the query. `None` if
+    /// this search has decoded as many messages as it may.
+    fn message_holds(
+        &self,
+        read: &mut Statement<'_>,
+        seq: i64,
+        terms: &QueryTerms,
+    ) -> Result<Option<bool>, DbError> {
+        let mut decoded = self.decoded.borrow_mut();
+        let full = decoded.len() >= self.decode_limit;
+        let held = match decoded.entry(seq) {
+            Entry::Occupied(held) => held.into_mut(),
+            Entry::Vacant(_) if full => return Ok(None),
+            Entry::Vacant(entry) => {
+                let (content, z) = read.query_row([seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                // The index leaves out a message that can't be read.
+                let held = AiSessionDatabase::phrases_in_message(content, z, self.query);
+                entry.insert(held.unwrap_or_default())
+            }
+        };
+        let holds =
+            |phrase: &(Vec<String>, bool)| held.iter().any(|&i| self.query.phrases[i] == *phrase);
+        Ok(Some(terms.phrases.iter().all(holds)))
     }
 }
 
@@ -372,6 +542,24 @@ impl AiSessionDatabase {
     /// visible/selected rows show a match snippet).
     pub(super) fn search_sync(
         conn: &Connection,
+        index: &Cache,
+        terms: &SearchTerms,
+        filter: &SessionFilter,
+        limit: u32,
+        detail_limit: Option<usize>,
+    ) -> Result<Vec<SessionMatch>, DbError> {
+        let search = |index| Self::search_with(conn, index, terms, filter, limit, detail_limit);
+        // Tantivy trusts its files between two checks by the daemon, and panics on some damage.
+        panic::catch_unwind(AssertUnwindSafe(|| search(Some(index)))).unwrap_or_else(|_| {
+            warn!("the thread search index is damaged; searching without it");
+            index.clear();
+            search(None)
+        })
+    }
+
+    fn search_with(
+        conn: &Connection,
+        index: Option<&Cache>,
         terms: &SearchTerms,
         filter: &SessionFilter,
         limit: u32,
@@ -384,9 +572,37 @@ impl AiSessionDatabase {
         let (session_clause, session_binds) = Self::filter_clause(filter);
         let (roles_clause, role_binds) = Self::roles_clause(&filter.roles)?;
 
-        // Check whether session-level filters narrow the corpus to a small set (`<= 250`).
-        // If so, driving from those sessions into FTS5 (`INDEX 0:=M1`) is O(filtered_docs) instead
-        // of scanning the global posting list — critical at 10x/100x for rare workspaces/branches.
+        let sessions = if has_session_filter(filter) {
+            let sessions = Self::filtered_sessions(&tx, &session_clause, &session_binds)?;
+            if sessions.is_empty() {
+                return Ok(Vec::new());
+            }
+            Some(Arc::new(sessions))
+        } else {
+            None
+        };
+
+        let query = QueryTerms::parse(terms);
+        let scan = Scan {
+            conn: &tx,
+            index: index.map(|index| index.snapshot(&tx)).transpose()?.unwrap_or_default(),
+            sessions,
+            query: &query,
+            decoded: RefCell::default(),
+            decode_limit: match terms {
+                SearchTerms::Typed(_) => TYPED_DECODE_LIMIT,
+                SearchTerms::All(_) | SearchTerms::Any(_) => usize::MAX,
+            },
+            session_clause: &session_clause,
+            session_binds: &session_binds,
+            roles_clause: &roles_clause,
+            role_binds: &role_binds,
+            group: if filter.roots_only {
+                "s.root_harness, s.root_session_id"
+            } else {
+                "s.harness, s.session_id"
+            },
+        };
         let has_prefix = match terms {
             SearchTerms::Any(_) => true,
             SearchTerms::Typed(line) => QueryTerms::prefixes_last(line),
@@ -394,60 +610,21 @@ impl AiSessionDatabase {
         };
         let selective =
             Self::try_selective_sessions(&tx, filter, &session_clause, &session_binds, has_prefix)?;
-        if let Some(ref sessions) = selective
-            && sessions.is_empty()
-        {
-            return Ok(Vec::new());
-        }
 
         let mut ranked = match terms {
             SearchTerms::Any(raw_terms) => {
                 let parts = any_parts(raw_terms);
-                if parts.is_empty() {
-                    return Ok(Vec::new());
-                }
-                Self::rank_any(
-                    &tx,
-                    &parts,
-                    filter,
-                    limit,
-                    now_ms,
-                    &session_clause,
-                    &session_binds,
-                    &roles_clause,
-                    &role_binds,
-                    selective.as_deref(),
-                )?
+                Self::rank_any(&scan, &parts, filter, limit, now_ms)?
             }
-            SearchTerms::All(_) | SearchTerms::Typed(_) => {
-                let expr = match terms {
-                    SearchTerms::All(items) => match_expression(items),
-                    SearchTerms::Typed(line) if QueryTerms::prefixes_last(line) => {
-                        prefix_match_expression(line)
-                    }
-                    SearchTerms::Typed(line) => match_expression(line.split_whitespace()),
-                    SearchTerms::Any(_) => unreachable!(),
-                };
-                let Some(expr) = expr else {
-                    return Ok(Vec::new());
-                };
-                let term_parts = individual_term_parts(terms);
-                let is_typed = matches!(terms, SearchTerms::Typed(_));
-                Self::rank_all(
-                    &tx,
-                    &expr,
-                    &term_parts,
-                    is_typed,
-                    filter,
-                    limit,
-                    now_ms,
-                    &session_clause,
-                    &session_binds,
-                    &roles_clause,
-                    &role_binds,
-                    selective.as_deref(),
-                )?
-            }
+            SearchTerms::All(_) | SearchTerms::Typed(_) => Self::rank_all(
+                &scan,
+                &query,
+                matches!(terms, SearchTerms::Typed(_)),
+                filter,
+                limit,
+                now_ms,
+                selective.as_deref(),
+            )?,
         };
 
         if ranked.is_empty() {
@@ -467,9 +644,21 @@ impl AiSessionDatabase {
         Self::hydrate_matches(&tx, &ranked, terms, filter, &roles_clause, &role_binds, detail_limit)
     }
 
+    /// Every session that passes the filter.
+    fn filtered_sessions(
+        conn: &Connection,
+        session_clause: &str,
+        session_binds: &[Bind],
+    ) -> Result<HashSet<i64>, DbError> {
+        let sql = format!("SELECT s.id FROM sessions s WHERE 1 = 1{session_clause}");
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let ids = stmt.query_map(params_from_iter(bind_values(session_binds)), |row| row.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// If `filter` has session-level constraints and matches at most `SELECTIVE_SESSION_LIMIT`
     /// sessions (and at most `SELECTIVE_MSG_LIMIT` total indexed messages), return them; otherwise
-    /// return `None` to use the general FTS-driven path.
+    /// return `None` to search the index.
     fn try_selective_sessions(
         conn: &Connection,
         filter: &SessionFilter,
@@ -507,9 +696,6 @@ impl AiSessionDatabase {
                 return Ok(None);
             }
         }
-        if out.is_empty() {
-            return Ok(Some(out));
-        }
         if Self::count_msg_meta_for_sessions(conn, out.iter().map(|s| s.id), 1_000)? > 1_000 {
             return Ok(None);
         }
@@ -534,89 +720,34 @@ impl AiSessionDatabase {
         Ok(total)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn rank_all(
-        conn: &Connection,
-        expr: &str,
-        term_parts: &[(String, String, bool)],
+        scan: &Scan<'_>,
+        terms: &QueryTerms,
         is_typed: bool,
         filter: &SessionFilter,
         limit: u32,
         now_ms: i64,
-        session_clause: &str,
-        session_binds: &[Bind],
-        roles_clause: &str,
-        role_binds: &[Bind],
         selective: Option<&[FilteredSession]>,
     ) -> Result<Vec<RankedGroup>, DbError> {
+        let conn = scan.conn;
+        let roles_clause = scan.roles_clause;
+        let role_binds = scan.role_binds;
         let mut groups: HashMap<GroupKey, GroupAcc> = HashMap::new();
-        let (gh, gs) = if filter.roots_only {
-            ("s.root_harness", "s.root_session_id")
-        } else {
-            ("s.harness", "s.session_id")
-        };
-
+        let term_parts = &terms.phrases;
         let meta_limit = if limit == 0 {
             None
         } else {
             Some((limit as usize * 4).clamp(2_000, META_SCAN_CAP))
         };
 
-        // 1. Session title & combined (title + metadata) matches (`sessions_fts`). Matching `expr`
-        // across all columns catches mixed queries with one term in `title` and another in `meta`.
-        if let Some(sessions) = selective {
-            Self::scan_sessions_fts_selective(
-                conn,
-                sessions,
-                &format!("title : ({expr})"),
-                roles_clause,
-                role_binds,
-                |group, sid| {
-                    groups.entry(group).or_default().title_session.get_or_insert(sid);
-                },
-            )?;
-            Self::scan_sessions_fts_selective(
-                conn,
-                sessions,
-                expr,
-                roles_clause,
-                role_binds,
-                |group, sid| {
-                    groups.entry(group).or_default().meta_session.get_or_insert(sid);
-                },
-            )?;
-        } else {
-            Self::scan_sessions_fts_global(
-                conn,
-                &format!("title : ({expr})"),
-                gh,
-                gs,
-                session_clause,
-                session_binds,
-                roles_clause,
-                role_binds,
-                meta_limit,
-                |group, sid| {
-                    groups.entry(group).or_default().title_session.get_or_insert(sid);
-                },
-            )?;
-            Self::scan_sessions_fts_global(
-                conn,
-                expr,
-                gh,
-                gs,
-                session_clause,
-                session_binds,
-                roles_clause,
-                role_binds,
-                meta_limit,
-                |group, sid| {
-                    groups.entry(group).or_default().meta_session.get_or_insert(sid);
-                },
-            )?;
-        }
+        scan.sessions(terms, Scope::Title, meta_limit, |group, sid| {
+            groups.entry(group).or_default().title_session.get_or_insert(sid);
+        })?;
+        scan.sessions(terms, Scope::Session, meta_limit, |group, sid| {
+            groups.entry(group).or_default().meta_session.get_or_insert(sid);
+        })?;
 
-        // Collect per-term `sessions_fts` hits for multi-term queries (`term_parts.len() >= 2`) so:
+        // Collect per-term session hits for multi-term queries (`term_parts.len() >= 2`) so:
         // 1. Body/meta matches whose session title matches a query term get a partial-title boost.
         // 2. Sessions where some terms appear in `title`/`meta` and the remaining terms appear in
         //    a single message body still match (preserving exact parity with the combined index).
@@ -629,77 +760,26 @@ impl AiSessionDatabase {
             } else {
                 Some(PARTIAL_TITLE_CAP)
             };
-            for (ti, (_, texpr, _)) in term_parts.iter().enumerate() {
+            for (ti, part) in term_parts.iter().enumerate() {
                 let bit = 1u64 << ti;
-                let title_expr = format!("title : ({texpr})");
-                let meta_expr = format!("meta : ({texpr})");
-                if let Some(sessions) = selective {
-                    Self::scan_sessions_fts_selective(
-                        conn,
-                        sessions,
-                        &title_expr,
-                        roles_clause,
-                        role_binds,
-                        |group, sid| {
-                            partial_title_groups.insert(group.clone());
-                            let entry =
-                                session_term_masks.entry(sid).or_insert_with(|| (group, 0, 0));
-                            entry.1 |= bit;
-                            entry.2 |= bit;
-                        },
-                    )?;
-                    Self::scan_sessions_fts_selective(
-                        conn,
-                        sessions,
-                        &meta_expr,
-                        roles_clause,
-                        role_binds,
-                        |group, sid| {
-                            let entry =
-                                session_term_masks.entry(sid).or_insert_with(|| (group, 0, 0));
-                            entry.2 |= bit;
-                        },
-                    )?;
-                } else {
-                    Self::scan_sessions_fts_global(
-                        conn,
-                        &title_expr,
-                        gh,
-                        gs,
-                        session_clause,
-                        session_binds,
-                        roles_clause,
-                        role_binds,
-                        partial_cap,
-                        |group, sid| {
-                            partial_title_groups.insert(group.clone());
-                            let entry =
-                                session_term_masks.entry(sid).or_insert_with(|| (group, 0, 0));
-                            entry.1 |= bit;
-                            entry.2 |= bit;
-                        },
-                    )?;
-                    Self::scan_sessions_fts_global(
-                        conn,
-                        &meta_expr,
-                        gh,
-                        gs,
-                        session_clause,
-                        session_binds,
-                        roles_clause,
-                        role_binds,
-                        partial_cap,
-                        |group, sid| {
-                            let entry =
-                                session_term_masks.entry(sid).or_insert_with(|| (group, 0, 0));
-                            entry.2 |= bit;
-                        },
-                    )?;
-                }
+                let single = QueryTerms {
+                    phrases: vec![part.clone()],
+                    any: false,
+                };
+                scan.sessions(&single, Scope::Title, partial_cap, |group, sid| {
+                    partial_title_groups.insert(group.clone());
+                    let entry = session_term_masks.entry(sid).or_insert_with(|| (group, 0, 0));
+                    entry.1 |= bit;
+                    entry.2 |= bit;
+                })?;
+                scan.sessions(&single, Scope::Meta, partial_cap, |group, sid| {
+                    let entry = session_term_masks.entry(sid).or_insert_with(|| (group, 0, 0));
+                    entry.2 |= bit;
+                })?;
             }
         }
 
-        // Cross-(sessions_fts, messages_fts) completion: for sessions whose title/meta held a
+        // Cross-field completion: for sessions whose title/meta held a
         // proper non-empty subset of the query terms, check if a message in that session holds the
         // remaining terms.
         if !session_term_masks.is_empty() {
@@ -716,13 +796,15 @@ impl AiSessionDatabase {
                 }
             }
             for (missing, candidates) in by_missing {
-                let rem_expr = term_parts
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| (missing & (1u64 << i)) != 0)
-                    .map(|(_, (_, e, _))| e.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let rem_terms = QueryTerms {
+                    phrases: term_parts
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| missing & (1u64 << i) != 0)
+                        .map(|(_, p)| p.clone())
+                        .collect(),
+                    any: false,
+                };
                 let title_by_sid: HashMap<i64, bool> =
                     candidates.iter().map(|(sid, _, has_t)| (*sid, *has_t)).collect();
                 let small_candidates = candidates.len() <= 32
@@ -731,41 +813,7 @@ impl AiSessionDatabase {
                         candidates.iter().map(|(sid, _, _)| *sid),
                         256,
                     )? <= 256;
-                if small_candidates && !rem_expr.contains('*') {
-                    // Exact non-prefix remaining terms: fast `INDEX 0:=M1` point lookups.
-                    let filtered: Vec<FilteredSession> = candidates
-                        .into_iter()
-                        .map(|(sid, group, _)| FilteredSession { id: sid, group })
-                        .collect();
-                    Self::scan_messages_fts_selective(
-                        conn,
-                        &filtered,
-                        &rem_expr,
-                        roles_clause,
-                        role_binds,
-                        |group, seq, sid| {
-                            let acc = groups.entry(group).or_default();
-                            acc.msg_hits = acc.msg_hits.saturating_add(1);
-                            if title_by_sid.get(&sid).copied().unwrap_or(false) {
-                                acc.partial_title = true;
-                            }
-                            if acc.best_msg.is_none_or(|(prev_seq, _)| seq > prev_seq) {
-                                acc.best_msg = Some((seq, sid));
-                            }
-                        },
-                    )?;
-                } else if small_candidates {
-                    // Prefix wildcard on a small candidate set: check the candidate sessions'
-                    // indexed message bodies directly in Rust so neither FTS5 per-row prefix
-                    // expansion nor unrelated newer messages can starve the match.
-                    let rem_terms = QueryTerms::from_parts(
-                        term_parts
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| (missing & (1u64 << i)) != 0)
-                            .map(|(_, (raw, _, is_prefix))| (raw.as_str(), *is_prefix)),
-                        false,
-                    );
+                if small_candidates {
                     let filtered: Vec<FilteredSession> = candidates
                         .into_iter()
                         .map(|(sid, group, _)| FilteredSession { id: sid, group })
@@ -788,8 +836,7 @@ impl AiSessionDatabase {
                         },
                     )?;
                 } else {
-                    // Drive from chronological `messages_fts` once and filter by `candidate_groups`
-                    // in O(1), avoiding repeated FTS5 prefix expansions or large session scans.
+                    // A single newest-first scan serves all sessions missing these terms.
                     let candidate_groups: HashMap<i64, GroupKey> =
                         candidates.into_iter().map(|(sid, group, _)| (sid, group)).collect();
                     let scan_cap = if limit == 0 {
@@ -799,19 +846,8 @@ impl AiSessionDatabase {
                     } else {
                         (limit as usize * 20).clamp(2_000, 6_000)
                     };
-                    let sql = format!(
-                        "SELECT m.seq, m.session FROM messages_fts f JOIN msg_meta m ON m.seq = \
-                         f.rowid WHERE f.messages_fts MATCH ?{roles_clause} ORDER BY f.rowid DESC"
-                    );
-                    let mut params = Vec::with_capacity(1 + role_binds.len());
-                    params.push(Value::Text(rem_expr));
-                    params.extend(bind_values(role_binds));
-                    let mut stmt = conn.prepare_cached(&sql)?;
-                    let mut rows = stmt.query(params_from_iter(params))?;
-                    let mut scanned = 0usize;
-                    while let Some(row) = rows.next()? {
-                        let seq: i64 = row.get(0)?;
-                        let sid: i64 = row.get(1)?;
+                    let mut scanned = 0;
+                    scan.bodies(&rem_terms, |_, seq, sid| {
                         if let Some(group) = candidate_groups.get(&sid) {
                             let acc = groups.entry(group.clone()).or_default();
                             acc.msg_hits = acc.msg_hits.saturating_add(1);
@@ -821,20 +857,18 @@ impl AiSessionDatabase {
                             acc.best_msg.get_or_insert((seq, sid));
                         }
                         scanned += 1;
-                        if scanned >= scan_cap {
-                            break;
-                        }
-                    }
+                        scanned < scan_cap
+                    })?;
                 }
             }
         }
 
-        // 2. Message body matches (`messages_fts` joined through lightweight `msg_meta`).
+        // 2. Message body matches (the index joined through lightweight `msg_meta`).
         if let Some(sessions) = selective {
-            Self::scan_messages_fts_selective(
+            Self::scan_messages_body_selective(
                 conn,
                 sessions,
-                expr,
+                terms,
                 roles_clause,
                 role_binds,
                 |group, seq, sid| {
@@ -859,27 +893,9 @@ impl AiSessionDatabase {
                     (max_rows * 4).min(30_000),
                 )
             };
-            let sql = format!(
-                "SELECT m.seq, m.session, {gh}, {gs} FROM messages_fts f JOIN msg_meta m ON m.seq \
-                 = f.rowid JOIN sessions s ON s.id = m.session WHERE f.messages_fts MATCH \
-                 ?{session_clause}{roles_clause} ORDER BY f.rowid DESC"
-            );
-            let mut params = Vec::with_capacity(1 + session_binds.len() + role_binds.len());
-            params.push(Value::Text(expr.to_owned()));
-            params.extend(bind_values(session_binds));
-            params.extend(bind_values(role_binds));
-
-            let mut stmt = conn.prepare_cached(&sql)?;
-            let mut rows = stmt.query(params_from_iter(params))?;
             let mut budget_scanned = 0usize;
             let mut total_scanned = 0usize;
-            while let Some(row) = rows.next()? {
-                let seq: i64 = row.get(0)?;
-                let sid: i64 = row.get(1)?;
-                let group = GroupKey {
-                    harness: row.get(2)?,
-                    session_id: row.get(3)?,
-                };
+            scan.bodies(terms, |group, seq, sid| {
                 let acc = groups.entry(group).or_default();
                 acc.msg_hits = acc.msg_hits.saturating_add(1);
                 // Reverse `seq` order yields newest matching message first.
@@ -888,14 +904,11 @@ impl AiSessionDatabase {
                 if acc.msg_hits <= PER_GROUP_BUDGET_CAP {
                     budget_scanned += 1;
                 }
-                if limit != 0
-                    && ((budget_scanned >= min_rows && groups.len() >= target_groups)
+                limit == 0
+                    || !((budget_scanned >= min_rows && groups.len() >= target_groups)
                         || budget_scanned >= max_rows
                         || total_scanned >= hard_max_rows)
-                {
-                    break;
-                }
-            }
+            })?;
         }
 
         // Apply partial-title boost only to groups that actually matched.
@@ -935,25 +948,14 @@ impl AiSessionDatabase {
     /// estimating each term's IDF from the `seq` span it covered in O(1), so rare terms
     /// (`flaky`, `tantivy`) strongly outrank common terms (`test`, `search`) without ever paying
     /// O(N) `bm25()`.
-    #[allow(clippy::too_many_arguments)]
     fn rank_any(
-        conn: &Connection,
+        scan: &Scan<'_>,
         parts: &[String],
         filter: &SessionFilter,
         limit: u32,
         now_ms: i64,
-        session_clause: &str,
-        session_binds: &[Bind],
-        roles_clause: &str,
-        role_binds: &[Bind],
-        selective: Option<&[FilteredSession]>,
     ) -> Result<Vec<RankedGroup>, DbError> {
-        let (gh, gs) = if filter.roots_only {
-            ("s.root_harness", "s.root_session_id")
-        } else {
-            ("s.harness", "s.session_id")
-        };
-
+        let conn = scan.conn;
         // Two O(log N) B-tree endpoint seeks on `msg_meta` (avoiding a full-index `count(*)`
         // scan) to estimate corpus size and span for IDF weighting.
         let (min_seq, max_seq): (Option<i64>, Option<i64>) = conn.query_row(
@@ -984,7 +986,7 @@ impl AiSessionDatabase {
         let mut groups: HashMap<GroupKey, AnyGroupAcc> = HashMap::new();
 
         for (ti, part) in parts.iter().enumerate() {
-            let expr = quoted_prefix(part);
+            let terms = QueryTerms::from_parts([(part.as_str(), true)], false);
             // Per-group `(hit_count, best_seq, best_sid)` for this term: keeps full hit counts for
             // ranking while capping each group's contribution to `budget_scanned`.
             let mut term_hits: HashMap<GroupKey, (u32, i64, i64)> = HashMap::new();
@@ -993,61 +995,22 @@ impl AiSessionDatabase {
             let mut oldest_seq = 0i64;
             let mut hit_cap = false;
 
-            if let Some(sessions) = selective {
-                Self::scan_messages_fts_selective(
-                    conn,
-                    sessions,
-                    &expr,
-                    roles_clause,
-                    role_binds,
-                    |group, seq, sid| {
-                        let entry = term_hits.entry(group).or_insert((0, seq, sid));
-                        entry.0 = entry.0.saturating_add(1);
-                        if seq > entry.1 {
-                            entry.1 = seq;
-                            entry.2 = sid;
-                        }
-                        total_seen += 1;
-                    },
-                )?;
-            } else {
-                let hard_cap = term_scan_cap.saturating_mul(4);
-                let sql = format!(
-                    "SELECT m.seq, m.session, {gh}, {gs} FROM messages_fts f JOIN msg_meta m ON \
-                     m.seq = f.rowid JOIN sessions s ON s.id = m.session WHERE f.messages_fts \
-                     MATCH ?{session_clause}{roles_clause} ORDER BY f.rowid DESC"
-                );
-                let mut params = Vec::with_capacity(1 + session_binds.len() + role_binds.len());
-                params.push(Value::Text(expr.clone()));
-                params.extend(bind_values(session_binds));
-                params.extend(bind_values(role_binds));
-
-                let mut stmt = conn.prepare_cached(&sql)?;
-                let mut rows = stmt.query(params_from_iter(params))?;
-                while let Some(row) = rows.next()? {
-                    let seq: i64 = row.get(0)?;
-                    let sid: i64 = row.get(1)?;
-                    let group = GroupKey {
-                        harness: row.get(2)?,
-                        session_id: row.get(3)?,
-                    };
-                    total_seen += 1;
-                    oldest_seq = seq;
-                    let entry = term_hits.entry(group).or_insert((0, seq, sid));
-                    entry.0 = entry.0.saturating_add(1);
-                    if entry.0 <= PER_GROUP_BUDGET_CAP {
-                        budget_scanned += 1;
-                    }
-                    if budget_scanned >= term_scan_cap || total_seen >= hard_cap {
-                        hit_cap = true;
-                        break;
-                    }
+            let hard_cap = term_scan_cap.saturating_mul(4);
+            scan.bodies(&terms, |group, seq, sid| {
+                total_seen += 1;
+                oldest_seq = seq;
+                let entry = term_hits.entry(group).or_insert((0, seq, sid));
+                entry.0 = entry.0.saturating_add(1);
+                if entry.0 <= PER_GROUP_BUDGET_CAP {
+                    budget_scanned += 1;
                 }
-            }
+                hit_cap = budget_scanned >= term_scan_cap || total_seen >= hard_cap;
+                !hit_cap
+            })?;
 
             let est_df = if total_seen == 0 {
                 1.0
-            } else if !hit_cap || selective.is_some() {
+            } else if !hit_cap {
                 total_seen as f64
             } else {
                 let covered = (max_seq_id - oldest_seq).max(1) as f64;
@@ -1066,75 +1029,18 @@ impl AiSessionDatabase {
                 }
             }
 
-            // Session title & metadata hits for this term.
-            let title_expr = format!("title : ({expr})");
-            let meta_expr = format!("meta : ({expr})");
-            if let Some(sessions) = selective {
-                Self::scan_sessions_fts_selective(
-                    conn,
-                    sessions,
-                    &title_expr,
-                    roles_clause,
-                    role_binds,
-                    |group, sid| {
-                        let acc = groups.entry(group).or_default();
+            for scope in [Scope::Title, Scope::Meta] {
+                scan.sessions(&terms, scope, meta_limit, |group, sid| {
+                    let acc = groups.entry(group).or_default();
+                    if matches!(scope, Scope::Title) {
                         acc.title_terms.insert(ti);
-                        if acc.best_meta_session.is_none_or(|(prev_idf, _)| idf > prev_idf) {
-                            acc.best_meta_session = Some((idf, sid));
-                        }
-                    },
-                )?;
-                Self::scan_sessions_fts_selective(
-                    conn,
-                    sessions,
-                    &meta_expr,
-                    roles_clause,
-                    role_binds,
-                    |group, sid| {
-                        let acc = groups.entry(group).or_default();
+                    } else {
                         acc.meta_terms.insert(ti);
-                        if acc.best_meta_session.is_none_or(|(prev_idf, _)| idf > prev_idf) {
-                            acc.best_meta_session = Some((idf, sid));
-                        }
-                    },
-                )?;
-            } else {
-                Self::scan_sessions_fts_global(
-                    conn,
-                    &title_expr,
-                    gh,
-                    gs,
-                    session_clause,
-                    session_binds,
-                    roles_clause,
-                    role_binds,
-                    meta_limit,
-                    |group, sid| {
-                        let acc = groups.entry(group).or_default();
-                        acc.title_terms.insert(ti);
-                        if acc.best_meta_session.is_none_or(|(prev_idf, _)| idf > prev_idf) {
-                            acc.best_meta_session = Some((idf, sid));
-                        }
-                    },
-                )?;
-                Self::scan_sessions_fts_global(
-                    conn,
-                    &meta_expr,
-                    gh,
-                    gs,
-                    session_clause,
-                    session_binds,
-                    roles_clause,
-                    role_binds,
-                    meta_limit,
-                    |group, sid| {
-                        let acc = groups.entry(group).or_default();
-                        acc.meta_terms.insert(ti);
-                        if acc.best_meta_session.is_none_or(|(prev_idf, _)| idf > prev_idf) {
-                            acc.best_meta_session = Some((idf, sid));
-                        }
-                    },
-                )?;
+                    }
+                    if acc.best_meta_session.is_none_or(|(prev_idf, _)| idf > prev_idf) {
+                        acc.best_meta_session = Some((idf, sid));
+                    }
+                })?;
             }
         }
 
@@ -1179,117 +1085,8 @@ impl AiSessionDatabase {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn scan_sessions_fts_global(
-        conn: &Connection,
-        expr: &str,
-        gh: &str,
-        gs: &str,
-        session_clause: &str,
-        session_binds: &[Bind],
-        roles_clause: &str,
-        role_binds: &[Bind],
-        scan_limit: Option<usize>,
-        mut on_hit: impl FnMut(GroupKey, i64),
-    ) -> Result<(), DbError> {
-        let role_exists = if roles_clause.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " AND EXISTS (SELECT 1 FROM thread_messages m WHERE m.session = s.id AND \
-                 m.canonical = 1{roles_clause})"
-            )
-        };
-        let limit_sql = match scan_limit {
-            Some(n) => format!(" LIMIT {n}"),
-            None => String::new(),
-        };
-        let sql = format!(
-            "SELECT s.id, {gh}, {gs} FROM sessions_fts f JOIN sessions s ON s.id = f.rowid WHERE \
-             f.sessions_fts MATCH ?{session_clause}{role_exists} ORDER BY f.rowid DESC{limit_sql}"
-        );
-        let mut params = Vec::with_capacity(1 + session_binds.len() + role_binds.len());
-        params.push(Value::Text(expr.to_owned()));
-        params.extend(bind_values(session_binds));
-        params.extend(bind_values(role_binds));
-
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let mut rows = stmt.query(params_from_iter(params))?;
-        while let Some(row) = rows.next()? {
-            let sid: i64 = row.get(0)?;
-            let group = GroupKey {
-                harness: row.get(1)?,
-                session_id: row.get(2)?,
-            };
-            on_hit(group, sid);
-        }
-        Ok(())
-    }
-
-    fn scan_sessions_fts_selective(
-        conn: &Connection,
-        sessions: &[FilteredSession],
-        expr: &str,
-        roles_clause: &str,
-        role_binds: &[Bind],
-        mut on_hit: impl FnMut(GroupKey, i64),
-    ) -> Result<(), DbError> {
-        let role_exists = if roles_clause.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " AND EXISTS (SELECT 1 FROM thread_messages m WHERE m.session = f.rowid AND \
-                 m.canonical = 1{roles_clause})"
-            )
-        };
-        let sql = format!(
-            "SELECT 1 FROM sessions_fts f WHERE f.rowid = ? AND f.sessions_fts MATCH \
-             ?{role_exists}"
-        );
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let role_vals = bind_values(role_binds);
-        for s in sessions {
-            let mut params = Vec::with_capacity(2 + role_vals.len());
-            params.push(Value::Integer(s.id));
-            params.push(Value::Text(expr.to_owned()));
-            params.extend(role_vals.iter().cloned());
-            if stmt.exists(params_from_iter(params))? {
-                on_hit(s.group.clone(), s.id);
-            }
-        }
-        Ok(())
-    }
-
-    fn scan_messages_fts_selective(
-        conn: &Connection,
-        sessions: &[FilteredSession],
-        expr: &str,
-        roles_clause: &str,
-        role_binds: &[Bind],
-        mut on_hit: impl FnMut(GroupKey, i64, i64),
-    ) -> Result<(), DbError> {
-        let sql = format!(
-            "SELECT m.seq FROM msg_meta m CROSS JOIN messages_fts f ON f.rowid = m.seq WHERE \
-             m.session = ? AND f.messages_fts MATCH ?{roles_clause}"
-        );
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let role_vals = bind_values(role_binds);
-        for s in sessions {
-            let mut params = Vec::with_capacity(2 + role_vals.len());
-            params.push(Value::Integer(s.id));
-            params.push(Value::Text(expr.to_owned()));
-            params.extend(role_vals.iter().cloned());
-            let mut rows = stmt.query(params_from_iter(params))?;
-            while let Some(row) = rows.next()? {
-                let seq: i64 = row.get(0)?;
-                on_hit(s.group.clone(), seq, s.id);
-            }
-        }
-        Ok(())
-    }
-
     /// Check indexed message bodies of a small set of candidate sessions directly against
-    /// `query_terms` in Rust, avoiding FTS5's per-row prefix expansion and global scan starvation.
+    /// `query_terms` so a broad query can still find an older filtered result.
     fn scan_messages_body_selective(
         conn: &Connection,
         sessions: &[FilteredSession],
@@ -1313,10 +1110,8 @@ impl AiSessionDatabase {
                 let seq: i64 = row.get(0)?;
                 let content: String = row.get(1)?;
                 let content_z: Option<Vec<u8>> = row.get(2)?;
-                let Ok(body) = Self::body_from_parts(content, content_z) else {
-                    continue;
-                };
-                if query_terms.matched_by(&body) {
+                let held = Self::phrases_in_message(content, content_z, query_terms);
+                if held.is_ok_and(|held| held.len() == query_terms.phrases.len()) {
                     on_hit(s.group.clone(), seq, s.id);
                 }
             }
@@ -1590,5 +1385,59 @@ impl AiSessionDatabase {
             }
         }
         Ok(by_root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::super::tests::{message_in, sample_handle};
+    use super::*;
+
+    #[rstest]
+    #[case::bounded(2, vec![3, 2])]
+    #[case::everything(usize::MAX, vec![3, 2, 1])]
+    #[tokio::test]
+    async fn a_pass_decodes_the_newest_unindexed_messages_first(
+        #[case] decode_limit: usize,
+        #[case] expected: Vec<i64>,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        for i in 1..=3 {
+            db.append(&message_in(&sample_handle(), i, "woodland")).await.unwrap();
+        }
+        let found = db
+            .reader()
+            .unwrap()
+            .run(move |conn| {
+                let query = QueryTerms::parse(&SearchTerms::Typed("wood".into()));
+                let scan = Scan {
+                    conn,
+                    index: Snapshot::default(),
+                    sessions: None,
+                    query: &query,
+                    decoded: RefCell::default(),
+                    decode_limit,
+                    session_clause: "",
+                    session_binds: &[],
+                    roles_clause: "",
+                    role_binds: &[],
+                    group: "s.harness, s.session_id",
+                };
+                let mut found = Vec::new();
+                // The second pass uses what the first one decoded.
+                for _ in 0..2 {
+                    found.clear();
+                    scan.bodies(&query, |_, seq, _| {
+                        found.push(seq);
+                        true
+                    })?;
+                }
+                Ok(found)
+            })
+            .await
+            .unwrap();
+        assert_eq!(found, expected);
     }
 }
