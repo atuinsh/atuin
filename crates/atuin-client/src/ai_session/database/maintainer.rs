@@ -1,23 +1,22 @@
+use std::path::Path;
 use std::time::{Duration, Instant};
 
+use atuin_common::os::disk::Disk;
 use bytesize::ByteSize;
 use futures::future::join_all;
 use rusqlite::{Connection, ffi};
-use strum::IntoEnumIterator as _;
-use strum_macros::EnumIter;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use super::DbError;
 use super::query::query_scalar;
 use super::search::Reader;
 use super::write::Writer;
+use super::{ContentFormat, DbError};
 
-/// Packs the sidecar of [`ContentFormat::Smolqlite`] as it grows, and looks for damage to it.
-///
-/// [`ContentFormat::Smolqlite`]: super::ContentFormat::Smolqlite
+/// Returns the free space of the sidecar to the disk. Also packs the sidecar of
+/// [`ContentFormat::Smolqlite`] as it grows, and looks for damage to it.
 #[derive(Debug)]
 pub(super) struct Maintainer {
     stop: CancellationToken,
@@ -25,10 +24,10 @@ pub(super) struct Maintainer {
 }
 
 impl Maintainer {
-    pub(super) fn spawn(writer: Writer, reader: Reader) -> Self {
+    pub(super) fn spawn(format: ContentFormat, writer: Writer, reader: Reader) -> Self {
         let stop = CancellationToken::new();
         Self {
-            task: JoinSet::from_iter([Self::maintain(writer, reader, stop.clone())]),
+            task: JoinSet::from_iter([Self::maintain(format, writer, reader, stop.clone())]),
             stop,
         }
     }
@@ -39,23 +38,29 @@ impl Maintainer {
         while self.task.join_next().await.is_some() {}
     }
 
-    async fn maintain(writer: Writer, reader: Reader, stop: CancellationToken) {
+    async fn maintain(
+        format: ContentFormat,
+        writer: Writer,
+        reader: Reader,
+        stop: CancellationToken,
+    ) {
         // In order, so that a sidecar that has much to pack shrinks now: the vacuum reclaims the
         // space that packing frees.
-        for job in Job::iter() {
+        for job in Job::of(format) {
             if stop.is_cancelled() {
                 return;
             }
             job.attempt(&writer, &reader, &stop).await;
         }
-        join_all(Job::iter().map(|job| job.repeat(&writer, &reader, &stop))).await;
+        join_all(Job::of(format).iter().map(|job| job.repeat(&writer, &reader, &stop))).await;
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Job {
     Pack,
-    Vacuum,
+    /// Rewrite the file without its free space. Captures wait for this.
+    Vacuum(ContentFormat),
     /// Read the whole file for damage, so that the next daemon that starts replaces a damaged
     /// sidecar.
     Check,
@@ -70,10 +75,20 @@ pub(super) enum Progress {
 impl Job {
     const PACK_BUDGET_MS: u16 = 250;
 
+    /// The jobs of a sidecar, in the order in which they run when it opens.
+    const fn of(format: ContentFormat) -> &'static [Self] {
+        match format {
+            ContentFormat::PerRow => &[Self::Vacuum(ContentFormat::PerRow)],
+            ContentFormat::Smolqlite => {
+                &[Self::Pack, Self::Vacuum(ContentFormat::Smolqlite), Self::Check]
+            }
+        }
+    }
+
     const fn period(self) -> Duration {
         match self {
             Self::Pack => Duration::from_mins(1),
-            Self::Vacuum => Duration::from_hours(1),
+            Self::Vacuum(_) => Duration::from_hours(1),
             Self::Check => Duration::from_hours(24),
         }
     }
@@ -105,7 +120,7 @@ impl Job {
     ) -> Result<(), DbError> {
         match self {
             Self::Pack => Self::pack_all(writer, stop).await,
-            Self::Vacuum => writer.run(|conn| Self::vacuum(conn)).await,
+            Self::Vacuum(format) => writer.run(move |conn| Self::vacuum(conn, format)).await,
             Self::Check => reader.run(Self::check).await,
         }
     }
@@ -154,9 +169,16 @@ impl Job {
         )))
     }
 
-    fn vacuum(conn: &Connection) -> Result<(), DbError> {
-        let space = Space::measure(conn)?;
-        if space.worth_vacuuming() {
+    pub(super) fn vacuum(conn: &Connection, format: ContentFormat) -> Result<(), DbError> {
+        let space = Space::measure(conn, format)?;
+        if space.worth_vacuuming(format) {
+            if let Some(dir) = conn.path().and_then(|path| Path::new(path).parent()) {
+                let available = Disk::of_path(dir).map_err(DbError::Disk)?.available;
+                if available < space.needed_to_vacuum() {
+                    warn!(?space, %available, "not enough disk space to vacuum the threads database");
+                    return Ok(());
+                }
+            }
             let started = Instant::now();
             conn.execute_batch("VACUUM")?;
             // The `VACUUM` wrote the whole database to the WAL.
@@ -184,16 +206,19 @@ pub(super) struct Space {
 }
 
 impl Space {
-    const MIN_RECLAIMABLE: ByteSize = ByteSize::mib(64);
-
-    pub(super) fn measure(conn: &Connection) -> Result<Self, DbError> {
+    pub(super) fn measure(conn: &Connection, format: ContentFormat) -> Result<Self, DbError> {
         // SQLite caps a page at 64 KiB and a database at 4294967294 pages, so each fits a u32.
         let page_size: u32 = query_scalar("PRAGMA page_size").fetch_one(conn)?;
         let pages: u32 = query_scalar("PRAGMA page_count").fetch_one(conn)?;
         let free_pages: u32 = query_scalar("PRAGMA freelist_count").fetch_one(conn)?;
-        let unused: i64 =
-            query_scalar("SELECT coalesce(sum(unused), 0) FROM dbstat WHERE name = 'messages'")
-                .fetch_one(conn)?;
+        let unused: i64 = match format {
+            // Nothing shrinks a message in place, and finding this out reads every page.
+            ContentFormat::PerRow => 0,
+            ContentFormat::Smolqlite => {
+                query_scalar("SELECT coalesce(sum(unused), 0) FROM dbstat WHERE name = 'messages'")
+                    .fetch_one(conn)?
+            }
+        };
         let unused = u64::try_from(unused)
             .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, unused))?;
         let page_size = u64::from(page_size);
@@ -203,9 +228,21 @@ impl Space {
         })
     }
 
-    fn worth_vacuuming(self) -> bool {
-        self.reclaimable >= Self::MIN_RECLAIMABLE
-            && self.reclaimable.as_u64().saturating_mul(4) >= self.file.as_u64()
+    fn worth_vacuuming(self, format: ContentFormat) -> bool {
+        let (least, share) = match format {
+            // Only a migration or a delete frees much here, so the space would stay free for good.
+            ContentFormat::PerRow => (ByteSize::mib(16), 8),
+            // Packing keeps freeing space.
+            ContentFormat::Smolqlite => (ByteSize::mib(64), 4),
+        };
+        self.reclaimable >= least
+            && self.reclaimable.as_u64().saturating_mul(share) >= self.file.as_u64()
+    }
+
+    /// `VACUUM` writes what is in use to a temporary file, and from there to the WAL.
+    fn needed_to_vacuum(self) -> ByteSize {
+        let used = self.file.as_u64().saturating_sub(self.reclaimable.as_u64());
+        ByteSize::b(used.saturating_mul(2))
     }
 }
 
@@ -214,20 +251,35 @@ mod tests {
     use bytesize::ByteSize;
     use rstest::rstest;
 
+    use super::super::ContentFormat::{self, PerRow, Smolqlite};
     use super::Space;
 
     #[rstest]
-    #[case::upgraded_sidecar(ByteSize::mib(2596), ByteSize::mib(1332), true)]
-    #[case::exactly_a_quarter(ByteSize::gib(1), ByteSize::mib(256), true)]
-    #[case::under_a_quarter(ByteSize::gib(1), ByteSize::mib(255), false)]
-    #[case::small_file_mostly_free(ByteSize::mib(100), ByteSize::mib(63), false)]
-    #[case::fresh_file(ByteSize::b(0), ByteSize::b(0), false)]
-    fn vacuums_when_a_quarter_and_64_mib_are_reclaimable(
+    #[case::upgraded_sidecar(Smolqlite, ByteSize::mib(2596), ByteSize::mib(1332), true)]
+    #[case::exactly_a_quarter(Smolqlite, ByteSize::gib(1), ByteSize::mib(256), true)]
+    #[case::under_a_quarter(Smolqlite, ByteSize::gib(1), ByteSize::mib(255), false)]
+    #[case::small_file_mostly_free(Smolqlite, ByteSize::mib(100), ByteSize::mib(63), false)]
+    #[case::fresh_file(Smolqlite, ByteSize::b(0), ByteSize::b(0), false)]
+    #[case::exactly_an_eighth(PerRow, ByteSize::gib(1), ByteSize::mib(128), true)]
+    #[case::under_an_eighth(PerRow, ByteSize::gib(1), ByteSize::mib(127), false)]
+    #[case::little_to_gain(PerRow, ByteSize::mib(20), ByteSize::mib(15), false)]
+    #[case::fresh_per_row_file(PerRow, ByteSize::b(0), ByteSize::b(0), false)]
+    fn vacuums_when_enough_is_reclaimable(
+        #[case] format: ContentFormat,
         #[case] file: ByteSize,
         #[case] reclaimable: ByteSize,
         #[case] expected: bool,
     ) {
         let space = Space { file, reclaimable };
-        assert_eq!(space.worth_vacuuming(), expected);
+        assert_eq!(space.worth_vacuuming(format), expected);
+    }
+
+    #[rstest]
+    fn a_vacuum_needs_room_for_two_copies_of_what_is_in_use() {
+        let space = Space {
+            file: ByteSize::mib(100),
+            reclaimable: ByteSize::mib(40),
+        };
+        assert_eq!(space.needed_to_vacuum(), ByteSize::mib(120));
     }
 }

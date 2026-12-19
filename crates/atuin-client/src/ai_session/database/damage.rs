@@ -88,6 +88,7 @@ impl DbError {
             | Self::Compress(_)
             | Self::Smolqlite(_)
             | Self::File { .. }
+            | Self::Disk(_)
             | Self::Uninitialized { .. }
             | Self::OutdatedSchema { .. }
             | Self::IncompatibleSchema { .. }

@@ -275,6 +275,8 @@ pub enum DbError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("failed to check the free space on the disk of the threads database: {0}")]
+    Disk(std::io::Error),
     #[error("stored thread record id is not a valid uuid")]
     InvalidRecordId,
     #[error("stored thread atuin id is missing or not a valid uuid")]
@@ -562,13 +564,11 @@ impl AiSessionDatabase {
                 err => err,
             });
         }
-        let maintainer = match format {
-            ContentFormat::PerRow => None,
-            ContentFormat::Smolqlite => {
-                Some(Arc::new(Maintainer::spawn(writer, db.reader.clone())))
-            }
-        };
-        Ok(Self { maintainer, ..db })
+        let maintainer = Maintainer::spawn(format, writer, db.reader.clone());
+        Ok(Self {
+            maintainer: Some(Arc::new(maintainer)),
+            ..db
+        })
     }
 
     /// Close the connections of this database once the maintenance that is running has finished.
@@ -2357,6 +2357,7 @@ pub fn matches_typed_query(query: &str, text: &str, require_all: bool) -> bool {
 mod tests {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     use atuin_common::db;
     use atuin_common::db::sqlite::fts::TextHighlighter;
@@ -2654,6 +2655,57 @@ mod tests {
         }
     }
 
+    /// A database at `path` with one row, and `mib` that a dropped table left free.
+    async fn with_free_space(path: &Path, mib: i64) -> u64 {
+        // Migrate first, because migration 12 vacuums the database.
+        AiSessionDatabase::open(path).await.unwrap().close().await;
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE keep (id INTEGER PRIMARY KEY, body TEXT);
+             INSERT INTO keep VALUES (42, 'survives');
+             CREATE TABLE old (data BLOB);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO old VALUES (zeroblob(?))", [mib << 20]).unwrap();
+        conn.execute_batch("DROP TABLE old; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        path.metadata().unwrap().len()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_daemon_returns_free_space_to_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let before = with_free_space(&path, 20).await;
+        AiSessionDatabase::open_read_only(&path).await.unwrap().close().await;
+        assert_eq!(path.metadata().unwrap().len(), before);
+
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while path.metadata().unwrap().len() >= before / 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let body: String = db::query_scalar("SELECT body FROM keep WHERE id = 42")
+            .fetch_one(db.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(body, "survives");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_little_free_space_is_not_worth_a_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let before = with_free_space(&path, 1).await;
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        db.write(|conn| Job::vacuum(conn, ContentFormat::PerRow)).await.unwrap();
+        assert_eq!(path.metadata().unwrap().len(), before);
+    }
+
     #[rstest]
     #[tokio::test]
     async fn the_space_packing_frees_is_measured_for_vacuum() {
@@ -2674,7 +2726,7 @@ mod tests {
                 if vacuum {
                     conn.execute_batch("VACUUM")?;
                 }
-                Space::measure(conn)
+                Space::measure(conn, ContentFormat::Smolqlite)
             })
         };
         let packed = measure(false).await.unwrap();
