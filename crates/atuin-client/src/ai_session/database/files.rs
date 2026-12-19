@@ -18,6 +18,7 @@ use rusqlite::{Connection, OpenFlags};
 use tracing::{error, info, warn};
 
 use super::damage::Damage;
+use super::index::Cache;
 use super::{AiSessionDatabase, ContentFormat, DbError};
 use crate::ai_session::{LEGACY_SIDECAR, migrate_sidecar_name};
 use crate::settings::Settings;
@@ -301,6 +302,9 @@ impl DbFile {
 
     /// Delete the database with everything beside it.
     pub(super) fn remove(&self) -> Result<(), DbError> {
+        // Before the database: nothing looks for the index of a database that is gone, and the
+        // index holds the words of its threads.
+        self.remove_search_index()?;
         // The database first: without its WAL it could be missing transactions or be malformed, but
         // SQLite ignores a WAL that has no database.
         Self::remove_file(self.0.clone())?;
@@ -310,12 +314,34 @@ impl DbFile {
     }
 
     fn remove_beside(&self) -> Result<(), DbError> {
-        Self::BESIDE.iter().try_for_each(|suffix| Self::remove_file(self.with_suffix(suffix)))
+        Self::BESIDE.iter().try_for_each(|suffix| Self::remove_file(self.with_suffix(suffix)))?;
+        self.drop_search_index();
+        Ok(())
     }
 
-    /// Move the database to `to`, where there is none.
+    /// Delete the search index if possible. No database uses an index that was built for another
+    /// one, so an index that stays only takes up space.
+    fn drop_search_index(&self) {
+        if let Err(err) = self.remove_search_index() {
+            warn!(?err, "could not delete the thread search index");
+        }
+    }
+
+    /// Delete the search index, which the daemon builds again from the database.
+    fn remove_search_index(&self) -> Result<(), DbError> {
+        let path = Cache::directory(&self.0);
+        match std::fs::remove_dir_all(&path) {
+            Err(source) if source.kind() != io::ErrorKind::NotFound => {
+                Err(DbError::File { path, source })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Move the database to `to`, where there is none. The search index stays behind and is deleted.
     pub(super) fn move_to(&self, to: &Self, steps: &Steps) -> Result<(), DbError> {
         steps.reach("clear the new place")?;
+        self.drop_search_index();
         to.remove_beside()?;
         to.remove_damage_marker()?;
         // Before the rename reaches the disk: SQLite would replay a WAL that is left there into the

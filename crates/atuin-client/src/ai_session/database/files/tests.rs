@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use atuin_common::harnesstools::session::{Content, Role, ToolCallId, ToolUse};
+use atuin_common::path::PathBufExt as _;
 use atuin_domain::record::RecordId;
 use futures::TryStreamExt as _;
 use jiff::{SignedDuration, Timestamp};
@@ -17,7 +18,7 @@ use proptest::prelude::*;
 use rstest::{fixture, rstest};
 use tokio::sync::{Notify, watch};
 
-use super::{DbFile, SmolqliteState, Steps, ThreadsFiles};
+use super::{Cache, DbFile, SmolqliteState, Steps, ThreadsFiles};
 use crate::ai_session::{
     AiSessionDatabase, ContentFormat, ConversionProgress, ConversionStage, ConvertError, Converted,
     DbError, HarnessKind, HarnessSession, Message, NativeSessionId, SearchTerms, Session,
@@ -286,6 +287,37 @@ async fn the_database_from_before_is_deleted_once_the_copy_is_in_use(
     for suffix in DbFile::BESIDE {
         assert!(!replaced.with_suffix(suffix).exists(), "{suffix}");
     }
+    assert!(!Cache::directory(&replaced.0).exists(), "the words of the threads are gone too");
+}
+
+/// The index of a database that was set aside holds the words of its threads, and nothing would
+/// delete that index later.
+#[rstest]
+#[tokio::test]
+async fn a_replaced_database_leaves_no_search_index(#[future(awt)] machine: Machine) {
+    machine.turn_on().await;
+    let index = Cache::directory(&machine.packed());
+    assert!(index.exists());
+    std::fs::write(machine.packed(), "not a database").unwrap();
+
+    machine.assert_rebuilds("after the damage").await;
+
+    assert!(!index.exists());
+    assert!(!Cache::directory(&machine.files().set_aside_file().0).exists());
+}
+
+/// A caller moves or deletes the file after it closes the database, so nothing may still use it.
+#[rstest]
+#[tokio::test]
+async fn closing_stops_the_search_index(#[future(awt)] machine: Machine) {
+    let db = machine.files().open().await.unwrap();
+    let message = Sample::message(0, 100, vec![Content::Text("the last one".to_owned())]);
+    db.append(&message).await.unwrap();
+    db.close().await;
+
+    let lock = Cache::directory(&machine.files().current()).joined("writer.lock");
+    let _unused = ThreadsFiles::CONVERSION_LOCK.try_open(&lock).expect("the index has stopped");
+    assert!(!machine.files().per_row().with_suffix("-wal").exists(), "a connection is open");
 }
 
 #[cfg(unix)]

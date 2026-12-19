@@ -25,8 +25,7 @@ impl Failure {
     /// Whether the content of a packed database can cause it.
     ///
     /// The statements that Atuin runs are sound, so even SQLite's generic error means that the
-    /// database isn't as Atuin left it. smolqlite and the full-text index both report damage to
-    /// their own tables with that error.
+    /// database isn't as Atuin left it. smolqlite reports damage to its own tables with that error.
     const fn is_damage(self) -> bool {
         // The low byte of an extended code is its primary code.
         match self.extended_code & 0xff {

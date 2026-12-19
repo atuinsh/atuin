@@ -3,9 +3,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use atuin_common::db::sqlite::fts::{
-    TextHighlighter, match_any_expression, match_expression, prefix_match_expression,
-};
+use atuin_common::db::sqlite::fts::TextHighlighter;
 use atuin_common::db::sqlite::{Access, PageSize, Sqlite, SqliteOpenOrCreateError};
 use atuin_common::db::{self};
 use atuin_common::harnesstools::continuation;
@@ -17,6 +15,7 @@ use atuin_common::string::StrExt as _;
 use atuin_common::string::highlighted::HighlightedString;
 use atuin_domain::record::{HostId, RecordId};
 use futures::{Stream, TryStreamExt};
+use itertools::Itertools as _;
 use jiff::Timestamp;
 use sqlx::migrate::MigrateError;
 use tracing::warn;
@@ -35,6 +34,7 @@ mod files;
 mod format;
 mod heads;
 mod id_key;
+mod index;
 mod watermark;
 
 pub use convert::{ConversionProgress, ConversionStage, ConvertError, Converted};
@@ -44,6 +44,7 @@ pub use files::{SmolqliteState, ThreadsFiles};
 pub use format::ContentFormat;
 pub use heads::{Analysis, FastForward, Head};
 use id_key::IdKey;
+use index::Indexer;
 use maintainer::Maintainer;
 use search::Reader;
 pub use watermark::{Generation, Watermark};
@@ -66,7 +67,7 @@ const WAL_CHECKPOINT_BYTES: u32 = 1000 * 4096;
 const ZSTD_LEVEL: i32 = 3;
 const SNIPPET_TOKENS: usize = 32;
 
-/// How much more a title match weighs than a body match in bm25.
+/// The base weight of a title match.
 const TITLE_WEIGHT: f64 = 5.0;
 
 /// A search hit's relevance is divided by `1 + age / RECENCY_DAYS`: one this many days older than
@@ -234,6 +235,8 @@ pub struct AiSessionDatabase {
     fallback: Option<DbFile>,
     /// Keeps a packed database packed. `None` for the other format, or when opened read-only.
     maintainer: Option<Arc<Maintainer>>,
+    /// Builds the search index. `None` when opened read-only or in memory.
+    indexer: Option<Arc<Indexer>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -567,18 +570,29 @@ impl AiSessionDatabase {
         let maintainer = Maintainer::spawn(format, writer, db.reader.clone());
         Ok(Self {
             maintainer: Some(Arc::new(maintainer)),
+            indexer: Some(Arc::new(Indexer::spawn(path, db.reader.index.clone()))),
             ..db
         })
     }
 
-    /// Close the connections of this database once the maintenance that is running has finished.
+    /// Close the connections of this database once the maintenance that is running has finished and
+    /// the search index has stopped updating.
     ///
     /// The connections stay open while a clone of this database is in use.
     pub async fn close(self) {
         if let Some(maintainer) = self.maintainer.and_then(Arc::into_inner) {
             maintainer.stop().await;
         }
+        if let Some(indexer) = self.indexer.and_then(Arc::into_inner) {
+            indexer.stop().await;
+        }
         self.db.close().await;
+    }
+
+    fn wake_index(&self) {
+        if let Some(indexer) = &self.indexer {
+            indexer.wake();
+        }
     }
 
     /// Open the sidecar to read beside the daemon that writes it (WAL keeps the two apart): no
@@ -635,6 +649,7 @@ impl AiSessionDatabase {
             writer,
             reader,
             damage,
+            indexer: None,
             local_projection: Arc::default(),
             reprojection: Arc::default(),
             fallback: None,
@@ -716,7 +731,9 @@ impl AiSessionDatabase {
         T: Send + 'static,
         F: FnOnce(&mut rusqlite::Connection, &mut Interned) -> Result<T, DbError> + Send + 'static,
     {
-        self.writer.as_ref().ok_or(DbError::ReadOnly)?.run_interning(write).await
+        let result = self.writer.as_ref().ok_or(DbError::ReadOnly)?.run_interning(write).await?;
+        self.wake_index();
+        Ok(result)
     }
 
     pub async fn append(&self, msg: &Message) -> Result<Appended, DbError> {
@@ -1535,9 +1552,8 @@ impl AiSessionDatabase {
     /// Sessions matching `terms` and passing `filter`, most relevant first, at most `limit` (0 is
     /// unbounded).
     ///
-    /// Relevance is bm25 at the session's best message, a title match weighing five times a body
-    /// one, divided by `1 + age_in_days / 30` so that equally relevant sessions rank newest
-    /// first. With [`SessionFilter::roots_only`], a match anywhere in a group is its root's. A
+    /// Ranking combines message hits, title and metadata matches, and recency.
+    /// With [`SessionFilter::roots_only`], a match anywhere in a group is its root's. A
     /// query with no terms returns the sessions [`Self::list_sessions`] does, newest first.
     ///
     /// Each match carries its title and a snippet of the best message, with the query's matches
@@ -1579,13 +1595,12 @@ impl AiSessionDatabase {
 
         async_stream::try_stream! {
             let highlighter = TextHighlighter::default();
+            let has_text = |part: &str| part.chars().any(|c| c != '\0' && !c.is_whitespace());
             let has_terms = match &terms {
-                SearchTerms::All(terms) => match_expression(terms).is_some(),
-                SearchTerms::Typed(line) if QueryTerms::prefixes_last(line) => {
-                    prefix_match_expression(line).is_some()
+                SearchTerms::All(parts) | SearchTerms::Any(parts) => {
+                    parts.iter().any(|part| has_text(part))
                 }
-                SearchTerms::Typed(line) => match_expression(line.split_whitespace()).is_some(),
-                SearchTerms::Any(terms) => match_any_expression(terms).is_some(),
+                SearchTerms::Typed(line) => has_text(line),
             };
             if !has_terms {
                 for session in this.recent_sessions(&filter, limit).await? {
@@ -1604,9 +1619,10 @@ impl AiSessionDatabase {
                 return;
             }
 
+            let index = this.reader.index.clone();
             let matches = this
                 .reader
-                .run(move |conn| Self::search_sync(conn, &terms, &filter, limit, detail_limit))
+                .run(move |conn| Self::search_sync(conn, &index, &terms, &filter, limit, detail_limit))
                 .await?;
             for hit in matches {
                 yield hit;
@@ -1669,8 +1685,7 @@ impl AiSessionDatabase {
     /// A plain preview of the matched message: up to `max_tokens` whitespace-separated words,
     /// windowed around the first FTS-style term match so it is visible, with `…` marking
     /// truncation. Bounded by a char budget so whitespace-free blobs (minified output) cannot
-    /// blow up the preview. The replacement for FTS5's `snippet()`, which the contentless index
-    /// cannot render.
+    /// blow up the preview.
     fn preview_snippet(body: &str, terms: &QueryTerms, max_tokens: usize) -> String {
         const MAX_CHARS: usize = 400;
         const LEAD_CHARS: usize = 80;
@@ -1721,23 +1736,31 @@ impl AiSessionDatabase {
         out
     }
 
-    /// The searchable body for a message stored as raw columns: decode the (possibly compressed)
-    /// content and append the metadata terms, mirroring [`Self::searchable_body`].
-    fn body_from_parts(
+    /// Extract the same text for indexing, direct scans and previews.
+    /// The phrases of `query` that the searchable text of a stored message holds, by their index.
+    fn phrases_in_message(
         content: String,
         content_z: Option<Vec<u8>>,
-        cwd: Option<&str>,
-        git_branch: Option<&str>,
-        model: Option<&str>,
-    ) -> Result<String, DbError> {
+        query: &QueryTerms,
+    ) -> Result<Vec<usize>, DbError> {
+        let json = Self::read_json(content, content_z)?;
+        let mut found = query.phrases_json_may_hold(&json);
+        if !found.is_empty() {
+            let body = fts_fold(&Self::body_from_parts(json, None)?);
+            let tokens: Vec<_> = folded_tokens(&body).collect();
+            found.retain(|&i| {
+                let (phrase, prefix) = &query.phrases[i];
+                QueryTerms::phrase_matches(phrase, *prefix, &tokens).next().is_some()
+            });
+        }
+        Ok(found)
+    }
+
+    fn body_from_parts(content: String, content_z: Option<Vec<u8>>) -> Result<String, DbError> {
         let contents = Self::read_content(content, content_z)?;
         let mut out = String::new();
         for content in &contents {
             Self::push_content_text(&mut out, content);
-        }
-        for extra in [cwd, git_branch, model].into_iter().flatten() {
-            out.push_str(extra);
-            out.push('\n');
         }
         Ok(out)
     }
@@ -1786,7 +1809,7 @@ impl AiSessionDatabase {
         }
     }
 
-    /// Session-level metadata indexed once per session in `sessions_fts.meta`.
+    /// Session-level metadata indexed once per session in `session_terms.meta`.
     pub(super) fn session_meta_text(
         cwd: Option<&str>,
         git_branch: Option<&str>,
@@ -1802,12 +1825,13 @@ impl AiSessionDatabase {
         out
     }
 
-    fn searchable_body(msg: &Message) -> String {
+    fn has_searchable_body(msg: &Message) -> bool {
         let mut out = String::new();
-        for content in &msg.content {
+        msg.content.iter().any(|content| {
+            out.clear();
             Self::push_content_text(&mut out, content);
-        }
-        out
+            !out.trim().is_empty()
+        })
     }
 
     fn push_content_text(out: &mut String, content: &Content) {
@@ -1922,7 +1946,9 @@ impl AiSessionDatabase {
         host: HostId,
         spare: Option<HostId>,
     ) -> Result<Option<bool>, DbError> {
-        self.write(move |conn| Self::forget_host_in(conn, host, spare)).await
+        let result = self.write(move |conn| Self::forget_host_in(conn, host, spare)).await?;
+        self.wake_index();
+        Ok(result)
     }
 
     fn host_repr(host: HostId) -> String {
@@ -2173,9 +2199,7 @@ fn prefix_successor(prefix: &str) -> Option<String> {
     None
 }
 
-/// Fold text the way the index's `unicode61` tokenizer does — lowercase with combining marks
-/// stripped — so preview placement and highlights agree with what FTS5 actually matched (e.g. a
-/// query for `cafe` matches a stored `café`).
+/// Fold case and strip combining marks for indexing, matching and highlighting.
 fn fts_fold(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
@@ -2185,14 +2209,17 @@ fn fts_fold(text: &str) -> String {
     text.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
 }
 
-/// The folded `unicode61`-style tokens (alphanumeric runs) of `text`.
-fn fts_tokens(text: &str) -> impl Iterator<Item = String> + use<> {
-    fts_fold(text)
+/// The folded alphanumeric runs in the text. Cap individual tokens at a character
+/// boundary so Tantivy never discards an oversized term from a pasted blob.
+fn folded_tokens(folded: &str) -> impl Iterator<Item = &str> {
+    folded
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
-        .map(str::to_owned)
-        .collect::<Vec<_>>()
-        .into_iter()
+        .map(|t| &t[..t.floor_char_boundary(tantivy::tokenizer::MAX_TOKEN_LEN)])
+}
+
+fn fts_tokens(text: &str) -> impl Iterator<Item = String> + use<> {
+    folded_tokens(&fts_fold(text)).map(str::to_owned).collect::<Vec<_>>().into_iter()
 }
 
 /// The byte ranges of `text`'s tokens, each with its folded form.
@@ -2206,7 +2233,8 @@ fn fts_token_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
             (None, true) => start = Some(i),
             (Some(from), false) => {
                 start = None;
-                let folded = fts_fold(&text[from..i]);
+                let mut folded = fts_fold(&text[from..i]);
+                folded.truncate(folded.floor_char_boundary(tantivy::tokenizer::MAX_TOKEN_LEN));
                 if !folded.is_empty() {
                     spans.push((from..i, folded));
                 }
@@ -2217,12 +2245,9 @@ fn fts_token_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
     spans
 }
 
-/// A search's terms as the index matches them (see [`SearchTerms`]): each term (each
-/// whitespace-separated word of a [`SearchTerms::Typed`] line) is a phrase of folded tokens that
-/// must appear consecutively (so `app` matches the token `app`, not the word `apple`, and
-/// `foo-bar` and `foo bar` match `foo bar` across words). A phrase's last token also matches as a prefix: every phrase's for
-/// [`SearchTerms::Any`], and the last term's for [`SearchTerms::Typed`] when
-/// [`Self::prefixes_last`]. A NUL byte separates terms, as in [`match_expression`].
+/// Each term in [`SearchTerms`] is a phrase of consecutive folded tokens. For example,
+/// `foo-bar` matches `foo bar`. A NUL separates terms. The last token can match as a
+/// prefix in every loose term and in the final word of a typed query.
 struct QueryTerms {
     /// Each phrase, and whether its last token is a prefix.
     phrases: Vec<(Vec<String>, bool)>,
@@ -2246,16 +2271,10 @@ impl QueryTerms {
             SearchTerms::Typed(line) => i + 1 == terms.len() && Self::prefixes_last(line),
             SearchTerms::Any(_) => true,
         };
-        let phrases = terms
-            .iter()
-            .enumerate()
-            .map(|(i, term)| (fts_tokens(term).collect::<Vec<_>>(), prefix(i)))
-            .filter(|(phrase, _)| !phrase.is_empty())
-            .collect();
-        Self {
-            phrases,
-            any: matches!(search, SearchTerms::Any(_)),
-        }
+        Self::from_parts(
+            terms.iter().enumerate().map(|(i, &term)| (term, prefix(i))),
+            matches!(search, SearchTerms::Any(_)),
+        )
     }
 
     fn from_parts<'a>(parts: impl IntoIterator<Item = (&'a str, bool)>, any: bool) -> Self {
@@ -2285,29 +2304,42 @@ impl QueryTerms {
     }
 
     /// Where `phrase` matches in `tokens`: its first token's index and its length.
-    fn phrase_matches<'a>(
+    fn phrase_matches<'a, T: AsRef<str>>(
         phrase: &'a [String],
         prefix: bool,
-        tokens: &'a [String],
+        tokens: &'a [T],
     ) -> impl Iterator<Item = (usize, usize)> + 'a {
         (0..=tokens.len().saturating_sub(phrase.len()))
             .filter(move |&at| {
                 tokens.len() >= phrase.len()
                     && phrase.iter().zip(&tokens[at..]).enumerate().all(|(i, (p, t))| {
                         if prefix && i + 1 == phrase.len() {
-                            t.starts_with(p.as_str())
+                            t.as_ref().starts_with(p.as_str())
                         } else {
-                            p == t
+                            p == t.as_ref()
                         }
                     })
             })
             .map(move |at| (at, phrase.len()))
     }
 
+    /// The phrases that text in this JSON could hold, by their index. This is far cheaper than to
+    /// decode the JSON and split its text.
+    fn phrases_json_may_hold(&self, json: &str) -> Vec<usize> {
+        // A letter can be folded or escaped, and then the JSON doesn't hold the word as it is.
+        if !json.is_ascii() || json.contains("\\u") {
+            return (0..self.phrases.len()).collect();
+        }
+        let json = json.to_ascii_lowercase();
+        let held = |word: &String| memchr::memmem::find(json.as_bytes(), word.as_bytes()).is_some();
+        self.phrases.iter().positions(|(words, _)| words.iter().all(held)).collect()
+    }
+
     /// Whether `text` alone holds what a row must to match the query, as the index tells it:
     /// every phrase, or with [`SearchTerms::Any`] any of them.
     fn matched_by(&self, text: &str) -> bool {
-        let tokens: Vec<String> = fts_tokens(text).collect();
+        let folded = fts_fold(text);
+        let tokens: Vec<_> = folded_tokens(&folded).collect();
         let mut found = self.phrases.iter().map(|(phrase, prefix)| {
             Self::phrase_matches(phrase, *prefix, &tokens).next().is_some()
         });
@@ -2343,9 +2375,8 @@ impl QueryTerms {
     }
 }
 
-/// Whether `text` matches a typed search query using the same `unicode61` folding (diacritics
-/// stripped, punctuation split, prefix on the trailing word when still being typed) as the FTS
-/// index. When `require_all` is `false`, any term matching suffices.
+/// Match a typed query with the same folding, word boundaries and prefix rules as the index.
+/// When `require_all` is `false`, any term matching suffices.
 #[must_use]
 pub fn matches_typed_query(query: &str, text: &str, require_all: bool) -> bool {
     let mut terms = QueryTerms::parse(&SearchTerms::Typed(query.to_owned()));
@@ -2516,7 +2547,7 @@ mod tests {
         assert_eq!(last.source_id, SourceId::from("source-2".to_owned()));
     }
 
-    fn message_in(session: &HarnessSession, index: i64, text: &str) -> Message {
+    pub(super) fn message_in(session: &HarnessSession, index: i64, text: &str) -> Message {
         Message::builder()
             .id(RecordId(atuin_common::utils::uuid_v7()))
             .session(session.clone())
@@ -2527,7 +2558,7 @@ mod tests {
             .build()
     }
 
-    fn sample_handle() -> HarnessSession {
+    pub(super) fn sample_handle() -> HarnessSession {
         HarnessSession {
             harness: HarnessKind::ClaudeCode,
             session: NativeSessionId::from("ordered-session".to_owned()),
@@ -3192,7 +3223,7 @@ mod tests {
 
     /// A search as the MCP tools make one: every term as whole words, or with `any_term` any
     /// term as a prefix, in the sessions at or under `cwd` when given.
-    fn search_in(
+    pub(super) fn search_in(
         db: &AiSessionDatabase,
         terms: &[&str],
         cwd: Option<&str>,
@@ -3216,7 +3247,7 @@ mod tests {
         query.split_whitespace().map(str::to_owned).collect()
     }
 
-    async fn search(db: &AiSessionDatabase, query: &str) -> Vec<SessionMatch> {
+    pub(super) async fn search(db: &AiSessionDatabase, query: &str) -> Vec<SessionMatch> {
         db.search(SearchTerms::Typed(query.to_owned()), &SessionFilter::default(), 0)
             .try_collect()
             .await
@@ -4045,37 +4076,31 @@ mod tests {
         assert!(search(&db, "GammaTitle").await.is_empty(), "the cleared title no longer matches");
     }
 
-    /// A session's title is indexed once in `sessions_fts`, updated only when it changes.
+    /// Each session has one search revision. An unchanged title keeps the revision.
     #[rstest]
     #[tokio::test]
     async fn a_title_propagates_to_earlier_rows_only_when_it_changes() {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         let session = sample_handle();
-        let indexed_with_title = |title: &'static str| {
-            let pool = db.db.pool().clone();
-            async move {
-                atuin_common::db::query_scalar::<_, i64>(
-                    "SELECT count(*) FROM sessions_fts WHERE sessions_fts MATCH ?",
-                )
-                .bind(format!("title:{title}"))
-                .fetch_one(&pool)
+        let revision = || async {
+            atuin_common::db::query_scalar::<_, i64>("SELECT changed FROM session_terms")
+                .fetch_one(db.db.pool())
                 .await
                 .unwrap()
-            }
         };
 
         db.append(&message_in(&session, 0, "untitled opener")).await.unwrap();
-        assert_eq!(indexed_with_title("GammaTitle").await, 0);
+        assert_eq!(revision().await, 1);
 
         let mut titled = message_in(&session, 1, "first titled row");
         titled.session_title = Some("GammaTitle".to_owned());
         db.append(&titled).await.unwrap();
-        assert_eq!(indexed_with_title("GammaTitle").await, 1, "the session row is indexed");
+        assert_eq!(revision().await, 2);
 
         let mut again = message_in(&session, 2, "same title again");
         again.session_title = Some("GammaTitle".to_owned());
         db.append(&again).await.unwrap();
-        assert_eq!(indexed_with_title("GammaTitle").await, 1);
+        assert_eq!(revision().await, 2);
         assert_eq!(search(&db, "GammaTitle").await.len(), 1);
     }
 
@@ -4283,7 +4308,7 @@ mod tests {
 
     // --- hosts ----------------------------------------------------------------------------------
 
-    fn host(n: u128) -> HostId {
+    pub(super) fn host(n: u128) -> HostId {
         HostId(uuid::Uuid::from_u128(n))
     }
 
@@ -4371,7 +4396,7 @@ mod tests {
 
     /// A row of session `id` with parent `parent`, at `seconds`, saying `text`. Like Claude
     /// Code's, an `agent-*` child is a subagent and any other a fork.
-    fn tree_row(id: &str, parent: Option<&str>, seconds: i64, text: &str) -> Message {
+    pub(super) fn tree_row(id: &str, parent: Option<&str>, seconds: i64, text: &str) -> Message {
         let mut m = message_in(&handle(HarnessKind::ClaudeCode, id), seconds, text);
         m.source_id = SourceId::from(format!("{id}-{seconds}"));
         m.parent = parent.map(|p| handle(HarnessKind::ClaudeCode, p));
@@ -5190,6 +5215,25 @@ mod tests {
         assert_eq!(QueryTerms::parse(&terms).matched_by(title), expected);
     }
 
+    #[rstest]
+    fn the_json_check_keeps_every_phrase_that_a_message_holds() {
+        let word = "[a-cA-Cé\u{301}\\\\\"\n\u{1}K -]{0,12}";
+        proptest::proptest!(|(text in word, query in "[a-cA-Cék -]{1,4}", any in proptest::bool::ANY)| {
+            let terms = if any {
+                SearchTerms::Any(words(&query))
+            } else {
+                SearchTerms::Typed(query)
+            };
+            let terms = QueryTerms::parse(&terms);
+            let json = serde_json::to_string(&[Content::Text(text.clone())]).unwrap();
+            let may_hold = terms.phrases_json_may_hold(&json);
+            for (i, phrase) in terms.phrases.iter().enumerate() {
+                let alone = QueryTerms { phrases: vec![phrase.clone()], any: false };
+                proptest::prop_assert!(!alone.matched_by(&text) || may_hold.contains(&i));
+            }
+        });
+    }
+
     // --- filters --------------------------------------------------------------------------------
 
     fn filtered_row(id: &str, cwd: &str, branch: &str, model: &str, host_n: u128) -> Message {
@@ -5864,7 +5908,9 @@ mod tests {
         const APPENDS: i64 = 300;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("threads.db");
-        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let mut db = AiSessionDatabase::open(&path).await.unwrap();
+        // The index worker is a reader too, and can hold the WAL for a few more commits.
+        db.indexer = None;
         let reader = rusqlite::Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN").unwrap();
         let _: i64 =
@@ -5890,17 +5936,14 @@ mod tests {
         assert!(after < threshold * 3 / 2, "the WAL stayed at {after} bytes");
     }
 
-    /// The schema that Atuin 18.28 reads, which knows nothing of smolqlite.
-    const SCHEMA_VERSION: i64 = 13;
+    /// The newest schema. Only a packed database runs migrations 14 and 15 on the way there.
+    const SCHEMA_VERSION: i64 = 16;
 
     #[rstest]
-    #[case::per_row(ContentFormat::PerRow, SCHEMA_VERSION)]
-    #[case::smolqlite(ContentFormat::Smolqlite, 15)]
-    fn only_smolqlite_takes_a_database_past_the_released_schema(
-        #[case] format: ContentFormat,
-        #[case] newest: i64,
-    ) {
-        assert_eq!(format.schema_version(), newest);
+    #[case::per_row(ContentFormat::PerRow)]
+    #[case::smolqlite(ContentFormat::Smolqlite)]
+    fn every_format_ends_at_the_newest_schema(#[case] format: ContentFormat) {
+        assert_eq!(format.schema_version(), SCHEMA_VERSION);
     }
 
     // --- read-only open -------------------------------------------------------------------------
@@ -6099,11 +6142,11 @@ mod tests {
         assert_eq!(db.list_sessions(&SessionFilter::default()).await.unwrap().len(), 1);
     }
 
-    /// Empty and tool-result-only messages are skipped from `msg_meta` and `messages_fts`, while
-    /// session metadata still indexes once in `sessions_fts`.
+    /// Empty and tool-result-only messages are skipped from `msg_meta`, while
+    /// session metadata still indexes once in `session_terms`.
     #[rstest]
     #[tokio::test]
-    async fn empty_and_tool_result_messages_are_not_indexed_in_messages_fts() {
+    async fn empty_and_tool_result_messages_are_skipped() {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         let s = sample_handle();
         let mut empty = message_with(&s, 0, Role::Assistant, Vec::new());
@@ -6225,7 +6268,7 @@ mod tests {
         assert!(!batched.contains_key(&roots[2]));
     }
 
-    /// `reset` and `forget_host` clear `sessions_fts` and `msg_meta` along with `messages_fts`.
+    /// `reset` and `forget_host` clear `session_terms` and `msg_meta`.
     #[rstest]
     #[tokio::test]
     async fn reset_and_forget_host_clear_split_search_indexes() {
@@ -6315,7 +6358,7 @@ mod tests {
     }
 
     /// Switching `model`, `git_branch`, or `cwd` mid-session keeps earlier recorded values
-    /// searchable in `sessions_fts`.
+    /// searchable in `session_terms`.
     #[rstest]
     #[tokio::test]
     async fn earlier_metadata_remains_searchable_after_session_switches() {
@@ -6511,6 +6554,12 @@ mod tests {
         let forgotten = handle(HarnessKind::ClaudeCode, "forgotten");
         let before = {
             let mut conn = sidecar_at(&path, INDEXED_IDS);
+            // Let today's writer populate the legacy rows without changing the file schema.
+            conn.execute_batch(
+                "CREATE TEMP TABLE session_terms (session INTEGER PRIMARY KEY, changed INTEGER, \
+                 meta TEXT)",
+            )
+            .unwrap();
             let mut interned = Interned::default();
             for i in 0..MESSAGES {
                 for (s, word) in [(&session, "penguin"), (&forgotten, "walrus")] {
@@ -6545,7 +6594,7 @@ mod tests {
 
     /// Migration 10 preserves `sessions`, `messages`, `calls`, and `reproject_watermark` in place
     /// and sets `search_index_ready = 0` when rows exist; `backfill_search_indexes` then builds
-    /// `sessions_fts`, `msg_meta`, and `messages_fts` directly from `threads.db` (skipping
+    /// `msg_meta` directly from `threads.db` (skipping
     /// tool-result-only rows, decompressing `content_z`, and preserving earlier session metadata).
     #[rstest]
     #[tokio::test]

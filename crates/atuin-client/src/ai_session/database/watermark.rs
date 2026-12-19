@@ -181,6 +181,7 @@ impl AiSessionDatabase {
         db::query("DELETE FROM reproject_watermark").execute(&mut *tx).await?;
         Self::bump_generation(&mut tx).await?;
         tx.commit().await?;
+        self.wake_index();
         Ok(())
     }
 
@@ -208,6 +209,7 @@ impl AiSessionDatabase {
             .await?;
         Self::bump_generation(&mut tx).await?;
         tx.commit().await?;
+        self.wake_index();
         Ok(true)
     }
 
@@ -253,15 +255,9 @@ impl AiSessionDatabase {
             fallback.remove()?;
         }
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
-        // Contentless: their rows cannot be read back to delete, but can be dropped at once.
-        db::query("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')")
-            .execute(&mut *tx)
-            .await?;
-        db::query("INSERT INTO sessions_fts (sessions_fts) VALUES ('delete-all')")
-            .execute(&mut *tx)
-            .await?;
         // Messages first: they reference their sessions.
         for sql in [
+            "DELETE FROM session_terms",
             "DELETE FROM msg_meta",
             "DELETE FROM messages",
             "DELETE FROM calls",
@@ -279,6 +275,7 @@ impl AiSessionDatabase {
             .await?;
         Self::bump_generation(&mut tx).await?;
         tx.commit().await?;
+        self.wake_index();
         Ok(())
     }
 

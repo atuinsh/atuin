@@ -24,9 +24,8 @@ use super::{
 };
 use crate::ai_session::{AtuinSessionId, ContentBlocks, Message, ReprojectProgress, SourceId};
 
-/// Content block kinds that [`AiSessionDatabase::searchable_body`] indexes: messages carrying only
-/// other bits (e.g. `TOOL_RESULT`, `REASONING_SUMMARY`) have empty searchable bodies and can be
-/// skipped without reading or decompressing their `content_z` overflow blobs during backfill.
+/// These blocks can contribute text to [`AiSessionDatabase::has_searchable_body`].
+/// Backfill skips decompression for messages containing only other kinds of blocks.
 const SEARCHABLE_BLOCKS: i64 = ContentBlocks::TEXT
     | ContentBlocks::REASONING
     | ContentBlocks::TOOL_USE
@@ -101,6 +100,17 @@ impl Writer {
     /// set up as the pool's connections are.
     pub(super) fn open(location: &str, damage: Damage) -> Result<Self, DbError> {
         let conn = Connection::open(location)?;
+        Self::configure(&conn)?;
+        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            interned: Arc::default(),
+            damage,
+        })
+    }
+
+    /// Apply the same checkpoint threshold to projections and search publications.
+    pub(super) fn configure(conn: &Connection) -> rusqlite::Result<()> {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -110,12 +120,7 @@ impl Writer {
         // WAL only if its connection has a limit. Without one, a WAL that a long read or a
         // `VACUUM` grew would keep its size.
         conn.pragma_update(None, "journal_size_limit", WAL_CHECKPOINT_BYTES)?;
-        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            interned: Arc::default(),
-            damage,
-        })
+        Ok(())
     }
 
     /// [`Self::run`], with this writer's [`Interned`] ids.
@@ -199,7 +204,7 @@ impl FromRow for CallRow {
 }
 
 /// A message made ready to append: what storing it derives from the message alone (its
-/// encodings, compressed content and search text), worked out ahead of the writer, on any thread.
+/// encodings, compressed content and search eligibility), worked out ahead of the writer, on any thread.
 #[derive(Debug, Clone)]
 pub struct PreparedMessage {
     msg: Message,
@@ -208,7 +213,7 @@ pub struct PreparedMessage {
     blocks: ContentBlocks,
     stop_reason: Option<String>,
     title_change: Option<String>,
-    body: String,
+    has_body: bool,
     preview: Option<String>,
     last_reply: Option<String>,
 }
@@ -222,7 +227,7 @@ impl PreparedMessage {
             blocks: ContentBlocks::of(&msg.content),
             stop_reason: msg.stop_reason.as_ref().map(serde_json::to_string).transpose()?,
             title_change: msg.title_change.as_ref().map(serde_json::to_string).transpose()?,
-            body: AiSessionDatabase::searchable_body(&msg),
+            has_body: AiSessionDatabase::has_searchable_body(&msg),
             preview: AiSessionDatabase::preview_text(&msg),
             last_reply: AiSessionDatabase::reply_text(&msg),
             msg,
@@ -326,11 +331,8 @@ impl AiSessionDatabase {
         Ok(rows.last().map(|&(last, _)| last))
     }
 
-    /// If migration 10 left `search_index_ready = 0` on an upgraded schema-9 sidecar, populate
-    /// `sessions_fts`, `msg_meta`, and `messages_fts` in place directly from the preserved
-    /// `sessions`, `messages`, and `interned` tables in one atomic WAL transaction.
-    ///
-    /// Returns the number of indexed message bodies written (`0` when already ready).
+    /// Fill the message lookup table for upgrades from before migration 10.
+    /// Returns the number of searchable messages added.
     pub async fn backfill_search_indexes(
         &self,
         progress: &ReprojectProgress,
@@ -344,7 +346,10 @@ impl AiSessionDatabase {
             return Ok(0);
         }
         let progress = progress.clone();
-        self.write(move |conn| Self::backfill_search_indexes_sync(conn, &progress)).await
+        let count =
+            self.write(move |conn| Self::backfill_search_indexes_sync(conn, &progress)).await?;
+        self.wake_index();
+        Ok(count)
     }
 
     fn backfill_search_indexes_sync(
@@ -352,20 +357,6 @@ impl AiSessionDatabase {
         progress: &ReprojectProgress,
     ) -> Result<u64, DbError> {
         let started = Instant::now();
-        // Temporarily widen the page cache so FTS5's segment merges stay in memory during backfill,
-        // then restore SQLite's default afterwards so the idle daemon does not retain 64 MiB.
-        let prev_cache: i64 = conn.pragma_query_value(None, "cache_size", |r| r.get(0))?;
-        let _ = conn.pragma_update(None, "cache_size", -65_536i64);
-        let result = Self::backfill_search_indexes_tx(conn, progress, started);
-        let _ = conn.pragma_update(None, "cache_size", prev_cache);
-        result
-    }
-
-    fn backfill_search_indexes_tx(
-        conn: &mut Connection,
-        progress: &ReprojectProgress,
-        started: Instant,
-    ) -> Result<u64, DbError> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ready: i64 =
             query_scalar("SELECT search_index_ready FROM projection_state WHERE id = 0")
@@ -378,48 +369,7 @@ impl AiSessionDatabase {
         progress.start(u64::try_from(total_messages).unwrap_or(0));
         info!(total_messages, "backfilling ai-session search indexes in place");
 
-        // Clear any partial state before populating cleanly inside this atomic transaction.
-        tx.execute("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')", [])?;
-        tx.execute("INSERT INTO sessions_fts (sessions_fts) VALUES ('delete-all')", [])?;
         tx.execute("DELETE FROM msg_meta", [])?;
-
-        let interned: HashMap<i64, String> = {
-            let mut stmt = tx.prepare("SELECT id, value FROM interned")?;
-            let mut map = HashMap::new();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                map.insert(row.get(0)?, row.get(1)?);
-            }
-            map
-        };
-
-        struct BackfillSession {
-            id: i64,
-            title: Option<String>,
-            cwd: Option<String>,
-            git_branch: Option<String>,
-            model: Option<String>,
-        }
-
-        let sessions: Vec<BackfillSession> = {
-            let mut stmt =
-                tx.prepare("SELECT id, title, cwd, git_branch, model FROM sessions ORDER BY id")?;
-            let mut list = Vec::new();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                list.push(BackfillSession {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    cwd: row.get(2)?,
-                    git_branch: row.get(3)?,
-                    model: row.get(4)?,
-                });
-            }
-            list
-        };
-
-        let mut session_meta_ids: HashMap<i64, HashSet<i64>> =
-            HashMap::with_capacity(sessions.len());
         let mut indexed_messages = 0u64;
         let mut seen = 0u64;
 
@@ -427,15 +377,12 @@ impl AiSessionDatabase {
             let mut read_stmt = tx.prepare(
                 "SELECT seq, session, role, blocks, CASE WHEN (blocks & ?1) != 0 OR (blocks = 0 \
                  AND content != '[]') THEN content ELSE '' END, CASE WHEN (blocks & ?1) != 0 OR \
-                 (blocks = 0 AND content_z IS NOT NULL) THEN content_z ELSE NULL END, cwd, \
-                 git_branch, model FROM messages ORDER BY seq",
+                 (blocks = 0 AND content_z IS NOT NULL) THEN content_z ELSE NULL END FROM \
+                 messages ORDER BY seq",
             )?;
             let mut insert_meta = tx.prepare(
                 "INSERT INTO msg_meta (seq, session, role, blocks) VALUES (?1, ?2, ?3, ?4)",
             )?;
-            let mut insert_fts =
-                tx.prepare("INSERT INTO messages_fts (rowid, body) VALUES (?1, ?2)")?;
-
             let mut rows = read_stmt.query([SEARCHABLE_BLOCKS])?;
             while let Some(row) = rows.next()? {
                 let seq: i64 = row.get(0)?;
@@ -444,28 +391,10 @@ impl AiSessionDatabase {
                 let blocks: i64 = row.get(3)?;
                 let content: String = row.get(4)?;
                 let content_z: Option<Vec<u8>> = row.get(5)?;
-                let cwd: Option<i64> = row.get(6)?;
-                let git_branch: Option<i64> = row.get(7)?;
-                let model: Option<i64> = row.get(8)?;
-
-                if cwd.is_some() || git_branch.is_some() || model.is_some() {
-                    let entry = session_meta_ids.entry(session).or_default();
-                    if let Some(id) = cwd {
-                        entry.insert(id);
-                    }
-                    if let Some(id) = git_branch {
-                        entry.insert(id);
-                    }
-                    if let Some(id) = model {
-                        entry.insert(id);
-                    }
-                }
-
                 if !content.is_empty() || content_z.is_some() {
-                    match Self::body_from_parts(content, content_z, None, None, None) {
+                    match Self::body_from_parts(content, content_z) {
                         Ok(body) if !body.trim().is_empty() => {
                             insert_meta.execute(rusqlite::params![seq, session, role, blocks])?;
-                            insert_fts.execute(rusqlite::params![seq, &body])?;
                             indexed_messages += 1;
                         }
                         Ok(_) => {}
@@ -490,42 +419,9 @@ impl AiSessionDatabase {
             }
         }
 
-        let mut indexed_sessions = 0u64;
-        {
-            let mut insert_session_fts =
-                tx.prepare("INSERT INTO sessions_fts (rowid, title, meta) VALUES (?1, ?2, ?3)")?;
-            for s in &sessions {
-                let mut meta_vals = BTreeSet::new();
-                if let Some(ids) = session_meta_ids.get(&s.id) {
-                    for id in ids {
-                        if let Some(val) = interned.get(id)
-                            && !val.is_empty()
-                        {
-                            meta_vals.insert(val.as_str());
-                        }
-                    }
-                }
-                for val in [s.cwd.as_deref(), s.git_branch.as_deref(), s.model.as_deref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    if !val.is_empty() {
-                        meta_vals.insert(val);
-                    }
-                }
-                let title_str = s.title.as_deref().unwrap_or("");
-                let meta_str = meta_vals.into_iter().collect::<Vec<_>>().join("\n");
-                if !title_str.is_empty() || !meta_str.is_empty() {
-                    insert_session_fts.execute(rusqlite::params![s.id, title_str, &meta_str])?;
-                    indexed_sessions += 1;
-                }
-            }
-        }
-
         tx.execute("UPDATE projection_state SET search_index_ready = 1 WHERE id = 0", [])?;
         tx.commit()?;
         info!(
-            indexed_sessions,
             indexed_messages,
             total_messages,
             elapsed = ?started.elapsed(),
@@ -674,16 +570,12 @@ impl AiSessionDatabase {
         }
 
         let rowid = inserted.last_insert_rowid();
-        if !prepared.body.trim().is_empty() {
+        if prepared.has_body {
             query("INSERT INTO msg_meta (seq, session, role, blocks) VALUES (?, ?, ?, ?)")
                 .bind(rowid)
                 .bind(session)
                 .bind(role_id)
                 .bind(prepared.blocks.0)
-                .execute(conn)?;
-            query("INSERT INTO messages_fts(rowid, body) VALUES (?, ?)")
-                .bind(rowid)
-                .bind(&prepared.body)
                 .execute(conn)?;
         }
 
@@ -845,14 +737,11 @@ impl AiSessionDatabase {
             Self::attribute_call(conn, *harness, turn)?;
         }
 
-        // Session title and metadata live in `sessions_fts` (one row per session), so creating or
-        // renaming a session updates a single row instead of re-indexing every message. When an
-        // existing session gains a new model, branch, or directory, gather all distinct values
-        // recorded on its messages so earlier metadata remains searchable.
+        // A new directory, branch or model keeps the values from earlier messages searchable.
+        // A title change also advances the revision so readers ignore a stale title.
         if (meta_changed || meta_introduced)
             && let Some(after) = &after
         {
-            let title = after.title.as_deref().unwrap_or("");
             let meta = if existed {
                 Self::all_session_meta_text(conn, session, after)?
             } else {
@@ -862,22 +751,18 @@ impl AiSessionDatabase {
                     after.model.as_deref(),
                 )
             };
-            if title.is_empty() && meta.is_empty() {
-                query("DELETE FROM sessions_fts WHERE rowid = ?").bind(session).execute(conn)?;
-            } else {
-                query("INSERT OR REPLACE INTO sessions_fts(rowid, title, meta) VALUES (?, ?, ?)")
-                    .bind(session)
-                    .bind(title)
-                    .bind(&meta)
-                    .execute(conn)?;
-            }
+            query("INSERT OR REPLACE INTO session_terms(session, changed, meta) VALUES (?, ?, ?)")
+                .bind(session)
+                .bind(rowid)
+                .bind(&meta)
+                .execute(conn)?;
         }
 
         Ok((Appended::New, !existed))
     }
 
     /// Every distinct `cwd`, `git_branch`, and `model` recorded across `session`'s messages (plus
-    /// its current `sessions` row), joined for `sessions_fts.meta`.
+    /// its current `sessions` row), joined for `session_terms.meta`.
     fn all_session_meta_text(
         conn: &Connection,
         session: i64,
@@ -1484,10 +1369,8 @@ impl AiSessionDatabase {
         // The sessions left below those going lose part of their ancestry.
         Self::mark_descendants(&tx, &going)?;
         for sql in [
-            "DELETE FROM messages_fts WHERE rowid IN (SELECT seq FROM msg_meta WHERE session IN \
-             (SELECT value FROM json_each(?)))",
             "DELETE FROM msg_meta WHERE session IN (SELECT value FROM json_each(?))",
-            "DELETE FROM sessions_fts WHERE rowid IN (SELECT value FROM json_each(?))",
+            "DELETE FROM session_terms WHERE session IN (SELECT value FROM json_each(?))",
             "DELETE FROM messages WHERE session IN (SELECT value FROM json_each(?))",
             "DELETE FROM calls WHERE (harness, session_id) IN (SELECT harness, session_id FROM \
              sessions WHERE id IN (SELECT value FROM json_each(?)))",

@@ -169,6 +169,7 @@ strsim = "0.11"
 strum = { version = "0.27", features = ["strum_macros"] }
 strum_macros = "0.28"
 sysinfo = "0.39"
+tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression"] }
 tempfile = { version = "3" }
 terminal-colorsaurus = "1"
 thiserror = "2"

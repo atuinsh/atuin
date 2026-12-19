@@ -17,7 +17,7 @@ sync = ["reqwest", "dep:reqwest-middleware", "dep:http"]
 hub = ["reqwest"]
 daemon = []
 check-update = []
-ai = ["atuin-common/ai", "dep:bytesize", "dep:smolqlite", "dep:xxhash-rust"]
+ai = ["atuin-common/ai", "dep:bytesize", "dep:smolqlite", "dep:tantivy", "dep:xxhash-rust"]
 octavo = ["ai", "dep:mlua"]
 # Derive the protobuf enum traits on domain enums the daemon and atuin-octavo extern-path into
 # their codegen.
@@ -74,6 +74,7 @@ sql-builder = { workspace = true }
 sqlx = { workspace = true, features = ["sqlite", "regexp"] }
 rusqlite = { workspace = true }
 parking_lot = { workspace = true }
+tantivy = { workspace = true, optional = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
