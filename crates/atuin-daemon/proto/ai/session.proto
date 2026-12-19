@@ -17,6 +17,8 @@ message SessionFilter {
   // On exactly this git branch.
   optional string branch = 4;
   optional ai.agent.HarnessKind harness = 5;
+  // Exactly this harness session id, the one the harness gives its session.
+  optional string session_id = 12;
   // Model name containing this, ignoring ASCII case.
   optional string model = 6;
   // Return only the roots of session groups (forks and subagents grouped under
