@@ -820,6 +820,14 @@ impl Sqlite {
                     } else {
                         (false, "%")
                     };
+                    // GLOB treats `[`, `*` and `?` as wildcards; match them literally, as LIKE does.
+                    let lit = |term: &str| {
+                        if is_glob {
+                            term.replace('[', "[[]").replace('*', "[*]").replace('?', "[?]")
+                        } else {
+                            term.to_owned()
+                        }
+                    };
                     let param = match token {
                         QueryToken::Regex(r) => {
                             regexes.push(String::from(r));
@@ -834,19 +842,19 @@ impl Sqlite {
                             }
                         }
                         QueryToken::MatchStart(term, _) => {
-                            format!("{term}{glob}")
+                            format!("{}{glob}", lit(term))
                         }
                         QueryToken::MatchEnd(term, _) => {
-                            format!("{glob}{term}")
+                            format!("{glob}{}", lit(term))
                         }
                         QueryToken::MatchFull(term, _) => {
-                            format!("{glob}{term}{glob}")
+                            format!("{glob}{}{glob}", lit(term))
                         }
                         QueryToken::Match(term, _) => {
                             if search_mode == DbSearchMode::FullText {
-                                format!("{glob}{term}{glob}")
+                                format!("{glob}{}{glob}", lit(term))
                             } else {
-                                term.split("").join(glob)
+                                term.split("").map(lit).join(glob)
                             }
                         }
                     };
@@ -2249,6 +2257,37 @@ mod test {
         assert_search_eq(&db, DbSearchMode::Fuzzy, FilterMode::Global, query, expected)
             .await
             .unwrap();
+    }
+
+    // A term with an uppercase letter is matched with the case-sensitive `GLOB`, which treats
+    // `[`, `*` and `?` as wildcards. They must still match literally, as they do in a lowercase
+    // term (matched with `LIKE`).
+    #[rstest]
+    #[case::fulltext_brackets(DbSearchMode::FullText, "ARR[0]", vec!["echo ${ARR[0]}"])]
+    #[case::fulltext_brackets_lowercase(DbSearchMode::FullText, "arr[0]", vec!["echo ${ARR[0]}"])]
+    #[case::fulltext_star(DbSearchMode::FullText, "*.TXT", vec!["ls *.TXT"])]
+    #[case::fulltext_star_lowercase(DbSearchMode::FullText, "*.txt", vec!["ls *.TXT"])]
+    #[case::fulltext_question_mark(DbSearchMode::FullText, "WHY?", vec!["echo WHY?"])]
+    #[case::fulltext_exact_brackets(DbSearchMode::FullText, "'ARR[0]", vec!["echo ${ARR[0]}"])]
+    #[case::fuzzy_brackets(DbSearchMode::Fuzzy, "ARR[0]", vec!["echo ${ARR[0]}"])]
+    #[case::fuzzy_brackets_lowercase(DbSearchMode::Fuzzy, "arr[0]", vec!["echo ${ARR[0]}"])]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_uppercase_term_matches_wildcards_literally(
+        #[case] mode: DbSearchMode,
+        #[case] query: &str,
+        #[case] expected: Vec<&str>,
+    ) {
+        let db = db_with(&[
+            "echo ${ARR[0]}",
+            "echo ARR0",
+            "ls *.TXT",
+            "ls a.TXT",
+            "echo WHY?",
+            "echo WHYS",
+        ])
+        .await;
+
+        assert_search_commands(&db, mode, FilterMode::Global, query, expected).await;
     }
 
     #[rstest]
