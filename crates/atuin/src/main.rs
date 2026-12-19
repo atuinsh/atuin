@@ -52,5 +52,17 @@ impl Atuin {
 }
 
 fn main() -> Result<(), CliError> {
+    // Restore the default SIGPIPE disposition on Unix so a write to a closed
+    // pipe terminates the CLI like other Unix tools instead of panicking in
+    // `println!`. Setting it once here covers every output site in the binary
+    // (atuinsh/atuin#4645; the per-command fix in #4647 was asked to be total).
+    #[cfg(unix)]
+    // SAFETY: this runs at the very start of `main`, before any output or
+    // other user code; changing the process-local SIGPIPE disposition to the
+    // default is the standard CLI behavior and cannot affect other threads.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
     Ok(Atuin::couture_parse().run()?)
 }
