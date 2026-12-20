@@ -172,6 +172,15 @@ fn apply_author_filter(sql: &mut SqlBuilder, authors: OrFilter<&[AuthorPattern]>
 
     // Note: `conditions` cannot be empty; `OrFilter::items` is always non-empty.
     sql.and_where(format!("({})", conditions.join(" OR ")));
+
+    // This predicate is implied by `NOT (is_agent())` and matches
+    // `idx_history_user_active_timestamp` so SQLite can use that partial index.
+    if authors.iter().all(|author| matches!(author, AuthorPattern::AllUser)) {
+        sql.and_where(format!(
+            "(author_kind IS NULL OR author_kind != {})",
+            AuthorKind::Agent.as_u8(),
+        ));
+    }
 }
 
 fn apply_shell_filter(sql: &mut SqlBuilder, shells: OrFilter<&[String]>) {
@@ -756,41 +765,31 @@ impl Sqlite {
         Ok(res)
     }
 
-    #[instrument(level = "trace", skip_all, fields(include_deleted), err)]
-    pub async fn history_count(&self, include_deleted: bool) -> Result<i64> {
-        let query = if include_deleted {
+    const fn history_count_sql(include_deleted: bool) -> &'static str {
+        if include_deleted {
             "select count(1) from history"
         } else {
-            "select count(1) from history where deleted_at is null"
-        };
+            // Force the partial index so SQLite counts the index entries.
+            "select count(1) from history indexed by idx_history_active_timestamp where deleted_at \
+             is null"
+        }
+    }
 
-        let res: (i64,) = db::query_as(query).fetch_one(self.sqlite.pool()).await?;
+    #[instrument(level = "trace", skip_all, fields(include_deleted), err)]
+    pub async fn history_count(&self, include_deleted: bool) -> Result<i64> {
+        let res: (i64,) = db::query_as(Self::history_count_sql(include_deleted))
+            .fetch_one(self.sqlite.pool())
+            .await?;
         Ok(res.0)
     }
 
-    #[instrument(level = "trace", skip_all, err)]
-    pub async fn search(
-        &self,
-        search_mode: DbSearchMode,
-        filter: FilterMode,
-        context: &Context,
-        query: &str,
-        filter_options: OptFilters<'_>,
-    ) -> Result<Vec<History>> {
-        let rows = self.search_rows(search_mode, filter, context, query, &filter_options)?;
-        let results = rows.try_collect().await?;
-        Ok(ordering::reorder_fuzzy(search_mode, &ranking_terms(query), results))
-    }
-
-    /// Stream matching entries in timestamp order. Use [`Self::search`] to rank fuzzy matches.
-    pub fn search_rows(
-        &self,
+    fn build_search_sql(
         search_mode: DbSearchMode,
         filter: FilterMode,
         context: &Context,
         query: &str,
         filter_options: &OptFilters<'_>,
-    ) -> Result<BoxStream<'_, Result<History>>> {
+    ) -> Result<(String, Option<[String; 2]>)> {
         // Build the inner query holding all of the user's filters (filter mode,
         // fuzzy/regex command matches, exit/cwd/date filters, author, deleted_at).
         // Deduplication, ordering and limiting are applied by the outer query
@@ -952,11 +951,40 @@ impl Sqlite {
             )
         };
 
-        let mut query = db::query_as::<_, History>(sqlx::AssertSqlSafe(query));
+        Ok((query, workspace_values))
+    }
+
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn search(
+        &self,
+        search_mode: DbSearchMode,
+        filter: FilterMode,
+        context: &Context,
+        query: &str,
+        filter_options: OptFilters<'_>,
+    ) -> Result<Vec<History>> {
+        let rows = self.search_rows(search_mode, filter, context, query, &filter_options)?;
+        let results = rows.try_collect().await?;
+        Ok(ordering::reorder_fuzzy(search_mode, &ranking_terms(query), results))
+    }
+
+    /// Stream matching entries in timestamp order. Use [`Self::search`] to rank fuzzy matches.
+    pub fn search_rows(
+        &self,
+        search_mode: DbSearchMode,
+        filter: FilterMode,
+        context: &Context,
+        query: &str,
+        filter_options: &OptFilters<'_>,
+    ) -> Result<BoxStream<'_, Result<History>>> {
+        let (sql, workspace_values) =
+            Self::build_search_sql(search_mode, filter, context, query, filter_options)?;
+
+        let mut db_query = db::query_as::<_, History>(sqlx::AssertSqlSafe(sql));
         for value in workspace_values.into_iter().flatten() {
-            query = query.bind(value);
+            db_query = db_query.bind(value);
         }
-        Ok(query.fetch(self.sqlite.pool()))
+        Ok(db_query.fetch(self.sqlite.pool()))
     }
 
     /// Get each distinct user-run command that was run at or after `since` and was also run before
@@ -3200,5 +3228,176 @@ mod test {
             at: at(seconds),
         };
         assert_eq!(found, [first("claude-code", 10), first("codex", 30)]);
+    }
+
+    async fn explain_query_plan(db: &Sqlite, sql: &str, binds: Option<[String; 2]>) -> Vec<String> {
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut q = db::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(explain));
+        for value in binds.into_iter().flatten() {
+            q = q.bind(value);
+        }
+        q.fetch_all(db.sqlite.pool())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, _, detail)| detail)
+            .collect()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn history_count_uses_active_partial_index(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        let at = |secs: i64| Timestamp::from_second(1_700_000_000 + secs).unwrap();
+        let mut rows: Vec<History> = (0..100_i64)
+            .map(|i| History::import().timestamp(at(i)).command(format!("echo {i}")).build().into())
+            .collect();
+        let mut deleted_row: History =
+            History::import().timestamp(at(100)).command("echo deleted").build().into();
+        deleted_row.deleted_at = Some(at(101));
+        rows.push(deleted_row);
+        db.save_bulk(&rows).await.unwrap();
+        db.analyze_history().await;
+
+        assert_eq!(db.history_count(false).await.unwrap(), 100);
+        assert_eq!(db.history_count(true).await.unwrap(), 101);
+
+        let plan = explain_query_plan(&db, Sqlite::history_count_sql(false), None).await;
+        assert!(
+            plan.iter().any(|step| step.contains("idx_history_active_timestamp")),
+            "expected live count to scan idx_history_active_timestamp, got {plan:?}",
+        );
+    }
+
+    #[rstest]
+    #[case::global(FilterMode::Global, "idx_history_user_active_timestamp")]
+    #[case::directory(FilterMode::Directory, "idx_history_cwd_timestamp")]
+    #[case::session(FilterMode::Session, "idx_history_session_timestamp")]
+    #[tokio::test]
+    async fn empty_user_search_uses_expected_index(
+        #[case] filter_mode: FilterMode,
+        #[case] expected_index: &str,
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        let at = |secs: i64| Timestamp::from_second(1_700_000_000 + secs).unwrap();
+        let mut rows = Vec::with_capacity(200);
+        for i in 0..200_i64 {
+            let is_agent = i % 10 != 0;
+            let row: History = History::import()
+                .timestamp(at(i))
+                .command(format!("cmd-{i}"))
+                .cwd(format!("/dir-{}", i % 20))
+                .session(format!("sess-{}", i % 10))
+                .author(if is_agent {
+                    "claude-code"
+                } else {
+                    "alice"
+                })
+                .author_kind(if is_agent {
+                    Some(AuthorKind::Agent)
+                } else {
+                    None
+                })
+                .build()
+                .into();
+            rows.push(row);
+        }
+        db.save_bulk(&rows).await.unwrap();
+        db.analyze_history().await;
+
+        let context = Context::from_history(&rows[0]);
+        let opts = OptFilters {
+            limit: Some(200),
+            authors: all_user_author_filter(),
+            ..Default::default()
+        };
+        let (sql, binds) =
+            Sqlite::build_search_sql(DbSearchMode::FullText, filter_mode, &context, "", &opts)
+                .unwrap();
+        let plan = explain_query_plan(&db, &sql, binds).await;
+        assert!(
+            plan.first().is_some_and(|step| step.contains(expected_index)),
+            "expected outer scan to use {expected_index}, got {plan:?}",
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn user_search_preserves_mixed_or_and_legacy_agent_semantics(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        let at = |secs: i64| Timestamp::from_second(1_700_000_000 + secs).unwrap();
+        let rows = [
+            History::import()
+                .timestamp(at(1))
+                .command("user-null-kind")
+                .author("alice")
+                .author_kind(None)
+                .build()
+                .into(),
+            History::import()
+                .timestamp(at(2))
+                .command("user-explicit-kind")
+                .author("alice")
+                .author_kind(Some(AuthorKind::User))
+                .build()
+                .into(),
+            History::import()
+                .timestamp(at(3))
+                .command("agent-explicit-kind")
+                .author("claude-code")
+                .author_kind(Some(AuthorKind::Agent))
+                .build()
+                .into(),
+            History::import()
+                .timestamp(at(4))
+                .command("agent-legacy-null-kind")
+                .author("claude-code")
+                .author_kind(None)
+                .build()
+                .into(),
+        ];
+        db.save_bulk(&rows).await.unwrap();
+
+        let context = Context::from_history(&rows[0]);
+
+        // Pure AllUser must include both human rows and exclude both explicit and legacy agent rows.
+        let user_only = db
+            .search(DbSearchMode::FullText, FilterMode::Global, &context, "", OptFilters {
+                authors: all_user_author_filter(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let user_cmds: Vec<&str> = user_only.iter().map(|h| h.command.as_str()).collect();
+        assert_eq!(user_cmds, ["user-explicit-kind", "user-null-kind"]);
+
+        // A mixed OR filter must keep explicitly requested agents in the results.
+        let mixed_patterns = OrFilter::from_list(vec![
+            AuthorPattern::AllUser,
+            AuthorPattern::Name("claude-code".to_owned()),
+        ])
+        .unwrap();
+        let mixed = db
+            .search(DbSearchMode::FullText, FilterMode::Global, &context, "", OptFilters {
+                authors: mixed_patterns.as_slice_filter(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mixed_cmds: Vec<&str> = mixed.iter().map(|h| h.command.as_str()).collect();
+        assert_eq!(mixed_cmds, [
+            "agent-legacy-null-kind",
+            "agent-explicit-kind",
+            "user-explicit-kind",
+            "user-null-kind",
+        ]);
     }
 }
