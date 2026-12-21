@@ -6,7 +6,7 @@ Atuin Threads records conversations with [supported coding agents](https://docs.
 
 Install a supported agent such as Claude Code or Codex first. Setup starts Atuin's daemon to record conversations and connects the supported agents it finds to [Atuin's MCP server](https://docs.atuin.sh/latest/ai/mcp/index.md). Each connected agent can read your shell history, saved command output and conversations from other agents. [Amp needs a plugin](https://docs.atuin.sh/latest/ai/threads/#amp) for live capture.
 
-If you already use [personal sync or Atuin Hub](https://docs.atuin.sh/latest/ai/threads/#import-and-sync-choices), your settings may upload new and imported conversations automatically. Personal sync is end-to-end encrypted. Hub can read conversations uploaded to it.
+If you've already enabled [sync](https://docs.atuin.sh/latest/ai/threads/#import-and-sync-choices), Atuin can upload new and imported conversations automatically. Sync is end-to-end encrypted.
 
 To install Atuin for Threads on macOS or Linux without changing your shell configuration, run:
 

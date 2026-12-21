@@ -3,7 +3,7 @@
 Atuin stores shell commands and coding agent conversations locally in SQLite.
 Press Ctrl+R to search shell history or run `atuin resume` to reopen a conversation
 with Atuin Threads. Connected agents can search both histories over MCP.
-Personal sync is optional and end-to-end encrypted.
+Sync is optional and end-to-end encrypted.
 
 
 ## Overview
@@ -40,7 +40,7 @@ Personal sync is optional and end-to-end encrypted.
 
 ## Reference
 
-- [account](https://docs.atuin.sh/latest/reference/account/index.md): The `atuin account` command - register, login, change password, delete, and link to Hub.
+- [account](https://docs.atuin.sh/latest/reference/account/index.md): The `atuin account` command - register, sign in, change your password or delete your account.
 - [config](https://docs.atuin.sh/latest/reference/config/index.md): The `atuin config` command - get, set, list, and resolve configuration values.
 - [daemon](https://docs.atuin.sh/latest/reference/daemon/index.md): Background daemon for faster writes, auto-sync, and in-memory fuzzy search.
 - [doctor](https://docs.atuin.sh/latest/reference/doctor/index.md): Diagnose common problems and dump system info for bug reports.
