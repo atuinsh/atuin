@@ -76,6 +76,8 @@ const PROVIDER_TWO: &str = r#"(:PROVIDER :SEQ 9 :TIME 4006818214 :METADATA
   :REQUEST-IDENTITY (:REFUSELESS "deepseek-v4.1-flash-1214") :ANNEALING-TURN-P
   T))"#;
 
+const TITLE: &str = r#"(:TITLE :SEQ 6 :TIME 4006814200 :VALUE "inbox" :SOURCE :INITIAL)"#;
+
 fn conversation(id: &str, text: &str) -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join(id);
@@ -554,4 +556,43 @@ async fn a_followed_read_wakes_on_a_write_to_another_segment() {
         .unwrap();
     let (_, third_row) = next_row(&mut rows, "the row in the third segment", 10).await;
     assert_eq!(third_row.content(), [Content::Text("third".into())]);
+}
+
+/// A `:TITLE` record written between a provider item and its `:PROVIDER` does not hide the
+/// held reply: rows come through in record order, and the title waits for the item before it.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_title_between_a_provider_item_and_its_provider_keeps_the_reply() {
+    let root = conversation(ID, &[HEADER, CONFIG, USER_ONE, REASONING_ONE, TITLE].join("\n"));
+    let sessions = AutolithSessions::builder()
+        .root(root.path().to_path_buf())
+        .pool(pool())
+        .build();
+    let mut watched = Box::pin(sessions.listener().unwrap().watch());
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), watched.next())
+        .await
+        .expect("a segment is reported")
+        .unwrap()
+        .unwrap();
+    let mut rows = Box::pin(first.messages_from(None));
+    let (_, hello) = next_row(&mut rows, "the user row", 5).await;
+    assert_eq!(hello.content(), [Content::Text("hello".into())]);
+
+    let segment = root.path().join(ID).joined(FIRST_SEGMENT);
+    let mut file = std::fs::OpenOptions::new().append(true).open(&segment).unwrap();
+    std::io::Write::write_all(&mut file, format!("\n{REPLY_ONE}\n{PROVIDER_ONE}\n").as_bytes())
+        .unwrap();
+    let (_, reasoning) = next_row(&mut rows, "the held reasoning row", 10).await;
+    assert_eq!(reasoning.content(), [Content::Reasoning("The user says \"hello\".".into())]);
+    let (_, title) = next_row(&mut rows, "the title row", 10).await;
+    assert_eq!(
+        title.title(),
+        Some(TitleChange {
+            source: TitleSource::Generated,
+            text: Some("inbox".into()),
+        })
+    );
+    let (_, reply) = next_row(&mut rows, "the reply row", 10).await;
+    assert_eq!(reply.content(), [Content::Text("Hello! What do you need?".into())]);
+    assert_eq!(reply.usage().and_then(|usage| usage.output), Some(454));
 }

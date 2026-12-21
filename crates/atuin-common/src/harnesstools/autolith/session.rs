@@ -439,8 +439,14 @@ impl AutolithSession {
                 for record in &records {
                     processor.absorb(record, &mut emitted);
                 }
+                // A title record can sit between a provider item and the `:PROVIDER` that
+                // flushes it. Rows are yielded in record order, and nothing from the earliest
+                // row still held on (for a later record) is yielded until it flushes: otherwise
+                // a checkpoint would pass the held row, or a row after it could hide it.
+                let held = processor.pending.iter().map(|pending| pending.ordinal).min();
+                emitted.sort_by_key(|(ordinal, _)| *ordinal);
                 for (ordinal, message) in emitted {
-                    if ordinal <= suppress_through {
+                    if ordinal <= suppress_through || held.is_some_and(|held| ordinal >= held) {
                         continue;
                     }
                     let Some(record) = record_at(&records, ordinal) else {
