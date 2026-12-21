@@ -234,6 +234,20 @@ fn refuses_links(#[case] name: &str, mut history: RehydrateSession) {
     assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
 }
 
+/// On macOS, `/tmp` and `/var` are links into `/private`.
+#[cfg(unix)]
+#[rstest]
+fn follows_links_above_the_home(mut history: RehydrateSession) {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    history.cwd = link.clone();
+    let restored = restore::write(&link.join("kimi"), &history, false).unwrap();
+    assert!(restored.path.exists());
+}
+
 #[rstest]
 #[case(true)]
 #[case(false)]

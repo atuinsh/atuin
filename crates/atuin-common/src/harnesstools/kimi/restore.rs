@@ -391,7 +391,9 @@ fn project(catalog: &mut Value, cwd: &str) -> io::Result<(String, bool)> {
     Ok((bucket, create))
 }
 
-fn directory(dir: &Path, create: bool) -> io::Result<()> {
+/// Creates `dir` when asked and checks that each of its components is a directory. Components
+/// below `trusted` must not be links, while `trusted` and its ancestors may be.
+fn directory(dir: &Path, create: bool, trusted: &Path) -> io::Result<()> {
     require(
         dir.is_absolute()
             && dir.to_str().is_some_and(|s| !s.chars().any(char::is_control))
@@ -408,7 +410,12 @@ fn directory(dir: &Path, create: bool) -> io::Result<()> {
             }
             builder.create(path)?;
         }
-        require(path.symlink_metadata()?.is_dir(), STORE)?;
+        let meta = if trusted.starts_with(path) {
+            path.metadata()?
+        } else {
+            path.symlink_metadata()?
+        };
+        require(meta.is_dir(), STORE)?;
     }
     Ok(())
 }
@@ -488,7 +495,7 @@ impl Drop for Locks {
 
 fn lock(home: &Path, id: &str) -> io::Result<Locks> {
     let dir = home.join("locks/sessions");
-    directory(&dir, true)?;
+    directory(&dir, true, home)?;
     let session = dir.join(format!("{id}.lock"));
     require(
         absent(&session)? && absent(&dir.join(format!("{id}.lock.reclaim")))?,
@@ -535,9 +542,9 @@ pub(super) fn write(
 ) -> io::Result<Rehydrated> {
     let id = &session.id;
     require(Kimi::can_fork_id(id) && id.len() <= 128, "invalid Kimi main session id")?;
-    directory(&session.cwd, false)?;
+    directory(&session.cwd, false, &session.cwd)?;
     let cwd = session.cwd.to_str().unwrap();
-    directory(home, true)?;
+    directory(home, true, home)?;
     let config = snapshot(&home.join("config.toml"))?
         .map(|s| {
             s.parse::<toml_edit::DocumentMut>()
@@ -558,7 +565,7 @@ pub(super) fn write(
     };
     let wire = transcript(session, alias)?;
     let root = home.join("sessions");
-    directory(&root, true)?;
+    directory(&root, true, home)?;
     unused(&root, id)?;
     let projects = home.join("projects.json");
     let original = snapshot(&projects)?;
@@ -615,7 +622,7 @@ pub(super) fn write(
         )?;
         locks.check()?;
         let new_bucket = absent(&bucket)?;
-        directory(&bucket, true)?;
+        directory(&bucket, true, home)?;
         if create && let Err(err) = atomic(&projects, updated.as_bytes(), original.is_some()) {
             if new_bucket {
                 let _ = fs::remove_dir(&bucket);
