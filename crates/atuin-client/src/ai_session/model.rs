@@ -25,14 +25,8 @@ use uuid::{Builder, Uuid};
 /// because sessions that older builds stored before they knew the harness are still labeled
 /// [`Self::Unknown`]. The migration has to relabel those sessions with the new variant.
 //
-// Don't copy migrations 5 through 8 (`0008_reproject_for_antigravity.sql` and the ones before it)
-// for this. They empty the whole projection, so every user waits for a full rebuild of threads.db
-// just to relabel the few sessions whose harness was `Unknown` (stored as 0). A new harness should
-// instead delete only the rows of `Unknown` sessions (their messages, calls, FTS entries, and
-// `regrouped` rows, then the sessions), and replay only the records of those sessions. That is
-// far faster. A replay never rewrites a row that it already has, so the targeted replay must still
-// reach those records without clearing every series' watermark. A targeted version was written
-// once and held back only because it was too risky right before a release.
+// Follow migration 17 to replay only the records of unknown sessions. Clearing
+// every watermark forces a full rebuild for users who have no such sessions.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "proto", derive(prost::Enumeration))]
@@ -49,6 +43,7 @@ pub enum HarnessKind {
     Hermes = 10,
     Vibe = 11,
     Antigravity = 12,
+    Kimi = 13,
     /// No harness atuin knows: unstated, or one a newer atuin added, whose records name it.
     #[serde(other)]
     Unknown = 0,
@@ -64,6 +59,7 @@ impl From<&AnyHarness> for HarnessKind {
             AnyHarness::Copilot(_) => Self::Copilot,
             AnyHarness::Grok(_) => Self::Grok,
             AnyHarness::Hermes(_) => Self::Hermes,
+            AnyHarness::Kimi(_) => Self::Kimi,
             AnyHarness::Kiro(_) => Self::Kiro,
             AnyHarness::Opencode(_) => Self::Opencode,
             AnyHarness::Vibe(_) => Self::Vibe,
@@ -81,7 +77,7 @@ impl HarnessKind {
     #[must_use]
     pub fn harness(self) -> Option<AnyHarness> {
         use atuin_common::harnesstools::{
-            amp, antigravity, ccode, codex, copilot, grok, hermes, kiro, opencode, pi, vibe,
+            amp, antigravity, ccode, codex, copilot, grok, hermes, kimi, kiro, opencode, pi, vibe,
         };
         match self {
             Self::Amp => Some(AnyHarness::Amp(amp::Amp)),
@@ -91,6 +87,7 @@ impl HarnessKind {
             Self::Copilot => Some(AnyHarness::Copilot(copilot::Copilot)),
             Self::Grok => Some(AnyHarness::Grok(grok::Grok)),
             Self::Hermes => Some(AnyHarness::Hermes(hermes::Hermes)),
+            Self::Kimi => Some(AnyHarness::Kimi(kimi::Kimi)),
             Self::Kiro => Some(AnyHarness::Kiro(kiro::Kiro)),
             Self::Opencode => Some(AnyHarness::Opencode(opencode::Opencode)),
             Self::Pi => Some(AnyHarness::Pi(pi::Pi::PI)),
@@ -750,6 +747,7 @@ mod tests {
     #[case::hermes(HarnessKind::Hermes, true)]
     #[case::vibe(HarnessKind::Vibe, true)]
     #[case::antigravity(HarnessKind::Antigravity, true)]
+    #[case::kimi(HarnessKind::Kimi, true)]
     #[case::unknown(HarnessKind::Unknown, false)]
     fn a_kind_has_harness_tools_only_when_atuin_knows_the_harness(
         #[case] kind: HarnessKind,
@@ -855,6 +853,7 @@ mod tests {
     #[case::kiro(HarnessKind::Kiro, None, None, RecordVersion::V5)]
     #[case::continued_from_kiro(HarnessKind::Pi, Some(HarnessKind::Kiro), None, RecordVersion::V5)]
     #[case::hermes(HarnessKind::Hermes, None, None, RecordVersion::V5)]
+    #[case::kimi(HarnessKind::Kimi, None, None, RecordVersion::V5)]
     #[case::grok_continued_from_amp(
         HarnessKind::Grok,
         Some(HarnessKind::Amp),

@@ -14,6 +14,9 @@
 //!   (`parent_source_id`; Hermes's reader names it, and a turn `/undo` dropped hangs from the turn
 //!   before it as a dead end, as a Claude Code rewind does). Rows keyed on their content (`syn-`:
 //!   titles and other lines with no id) are no node; a session holding nothing else is linear.
+//! - **Kimi Code** rows name the row before them on their branch, as its reader follows Kimi
+//!   Code's branch switches (an undo goes on from an earlier row, which leaves the turn it undid
+//!   as a dead end).
 //! - **Copilot** rows name the row before them in their lane since the reader learnt to; those
 //!   captured before it did have no parent, and each follows on from the row before it (as a
 //!   row whose parent is not stored does, below). Its title rows (`syn-`) are no node.
@@ -138,7 +141,8 @@ impl Model {
             | HarnessKind::Omp
             | HarnessKind::Hermes
             | HarnessKind::Vibe
-            | HarnessKind::Antigravity => Self::Tree {
+            | HarnessKind::Antigravity
+            | HarnessKind::Kimi => Self::Tree {
                 chained: false,
                 beside: true,
             },

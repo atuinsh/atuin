@@ -28,7 +28,7 @@ const RECORD_ZSTD_LEVEL: i32 = 3;
 /// Records read from the record store at a time while reprojecting, each page appended in one
 /// transaction: fewer, larger commits flush and merge the search index far less often. A page
 /// holds capture off for as long as it takes to append (a fraction of a second).
-const REPROJECT_PAGE: u64 = 4096;
+const REPROJECT_PAGE: u16 = 4096;
 
 /// How many times one reprojection starts over after an invalidation lands in the middle of it.
 /// Past that it gives up for now with [`BuildError::Incomplete`]: the invalidation cleared the
@@ -545,6 +545,40 @@ impl AiSessionStore {
         self.reproject_as(db, &progress, Forgetting::BesideCapture, &mut appended).await
     }
 
+    /// A migration queues only the records whose harness an older build could
+    /// not identify. An interrupted replay can safely append the same rows again.
+    async fn replay_harnesses(&self, db: &AiSessionDatabase) -> Result<(), BuildError> {
+        let generation = db.projection_generation().await?;
+        let ids = db.harness_replay().await?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut held = false;
+        for page in ids.chunks(usize::from(REPROJECT_PAGE)) {
+            let mut records: HashMap<_, _> =
+                self.store.get_many(page).await?.into_iter().map(|r| (r.id, r)).collect();
+            let ordered = page.iter().filter_map(|id| records.remove(id)).collect();
+            let key = self.key.clone();
+            let format = db.format();
+            let rows = decode_parallel(ordered, move |r| Self::project(&key, &r, format)).await;
+            let mut messages = Vec::new();
+            for row in rows {
+                match row? {
+                    Projected::Append(msg) => messages.push(*msg),
+                    Projected::Held => held = true,
+                    Projected::Skipped => {}
+                }
+            }
+            if db.append_all(messages, generation).await?.is_none() {
+                return Err(BuildError::Incomplete);
+            }
+        }
+        if !held {
+            db.finish_harness_replay().await?;
+        }
+        Ok(())
+    }
+
     async fn reproject_as<F: Future<Output = ()>>(
         &self,
         db: &AiSessionDatabase,
@@ -557,6 +591,7 @@ impl AiSessionStore {
             // Also the first time, on a fresh sidecar or one from before key tracking.
             tracing::info!("ai-session watermarks were not made with this key: replaying all");
         }
+        self.replay_harnesses(db).await?;
         db.backfill_search_indexes(progress).await?;
 
         let mut stats = Reprojected::default();
@@ -833,7 +868,7 @@ impl AiSessionStore {
         from: RecordIdx,
         format: ContentFormat,
     ) -> Result<Vec<(RecordIdx, RecordId, Result<Projected, DbError>)>, BuildError> {
-        let records = self.store.next(series, from, REPROJECT_PAGE).await?;
+        let records = self.store.next(series, from, u64::from(REPROJECT_PAGE)).await?;
         let key = self.key.clone();
         Ok(decode_parallel(records, move |record| {
             (record.idx, record.id, Self::project(&key, &record, format))
@@ -1185,6 +1220,69 @@ mod tests {
         let mut ids: Vec<_> = rows.iter().map(|m| m.source_id.as_ref().to_owned()).collect();
         ids.sort();
         assert_eq!(ids, ["syn-00000000000000a1", "syn-00000000000000c1", "u1", "u2"]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn an_upgrade_recovers_kimi_below_the_watermark() {
+        let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
+        let s = AiSessionStore::builder().store(store).host_id(hid()).key(key()).build();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let mut msg = sample_message();
+        msg.session.harness = HarnessKind::Kimi;
+        s.push(&msg).await.unwrap();
+        let mut child = message_in(&sample_handle(), 1, "continued");
+        child.session.harness = HarnessKind::Codex;
+        child.parent = Some(msg.session.clone());
+        child.parent_kind = Some(atuin_common::harnesstools::session::ParentKind::Continuation);
+        s.push(&child).await.unwrap();
+        let known = sample_message();
+        s.push(&known).await.unwrap();
+        s.reproject(&db).await.unwrap();
+        let marks = db.reproject_watermarks().await.unwrap();
+        let raw = atuin_common::db::sqlite::Sqlite::builder(path.as_os_str()).open().await.unwrap();
+        db.close().await;
+        let pool = raw.pool();
+        atuin_common::db::query("UPDATE sessions SET harness = 0 WHERE harness = 13")
+            .execute(pool)
+            .await
+            .unwrap();
+        atuin_common::db::query("UPDATE messages SET harness = 0 WHERE harness = 13")
+            .execute(pool)
+            .await
+            .unwrap();
+        for sql in [
+            "UPDATE sessions SET parent_harness = 0, root_harness = 0 WHERE parent_harness = 13",
+            "UPDATE messages SET parent_harness = 0 WHERE parent_harness = 13",
+        ] {
+            atuin_common::db::query(sql).execute(pool).await.unwrap();
+        }
+        atuin_common::db::query("DROP TABLE harness_replay").execute(pool).await.unwrap();
+        atuin_common::db::query("DELETE FROM _sqlx_migrations WHERE version >= 17")
+            .execute(pool)
+            .await
+            .unwrap();
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        assert_eq!(db.harness_replay().await.unwrap(), [msg.id, child.id]);
+        assert_eq!(s.reproject(&db).await.unwrap().replayed, 0);
+        assert!(db.harness_replay().await.unwrap().is_empty());
+        let handles = db.session_handles().await.unwrap();
+        assert_eq!(handles.len(), 3);
+        let parent = db.get_session(&msg.session).await.unwrap().unwrap();
+        let continued = db.get_session(&child.session).await.unwrap().unwrap();
+        assert_eq!(continued.parent_atuin_id, Some(parent.atuin_id));
+        assert_eq!(continued.group(), &msg.session);
+        let found: Vec<_> = db
+            .search(SearchTerms::All(vec!["continued".into()]), &SessionFilter::default(), 0)
+            .map_ok(|m| m.session.group().clone())
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(found, [msg.session]);
+        assert!(handles.contains(&known.session));
+        assert_eq!(marks, db.reproject_watermarks().await.unwrap());
     }
 
     #[rstest]

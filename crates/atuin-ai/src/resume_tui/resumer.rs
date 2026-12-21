@@ -23,6 +23,7 @@ use atuin_client::ai_session::{HarnessKind, Head, SourceId};
 use atuin_client::settings::{AiSessionResume, Settings};
 use atuin_common::executable::is_executable_with_path_search;
 use atuin_common::harnesstools::continuation::{self, Flattened};
+use atuin_common::harnesstools::kimi::Kimi;
 use atuin_common::harnesstools::rehydrate::{
     ForkOf, RehydrateError, RehydrateMessage, RehydrateSession, Rehydrated,
 };
@@ -323,6 +324,11 @@ pub trait Machine: Send + Sync {
     /// [`Harness::locate`]: atuin_common::harnesstools::Harness::locate
     async fn locate(&self, harness: AnyHarness, id: &str) -> Option<PathBuf>;
 
+    /// Fork the active branch of a local Kimi Code session.
+    async fn fork_kimi(&self, _id: &str) -> Result<ResumeTarget, NotResumable> {
+        Err(NotResumable::Fork("Kimi Code needs the original local session".into()))
+    }
+
     /// Write `session` out for `harness` ([`Harness::rehydrate`]).
     ///
     /// [`Harness::rehydrate`]: atuin_common::harnesstools::Harness::rehydrate
@@ -422,6 +428,13 @@ pub struct ThisMachine;
 
 #[async_trait]
 impl Machine for ThisMachine {
+    async fn fork_kimi(&self, id: &str) -> Result<ResumeTarget, NotResumable> {
+        let started = Instant::now();
+        let target = Kimi.fork(id).await.map_err(|e| NotResumable::Fork(e.to_string()))?;
+        wrote(started);
+        Ok(target)
+    }
+
     async fn locate(&self, harness: AnyHarness, id: &str) -> Option<PathBuf> {
         harness.locate(id).await
     }
@@ -537,6 +550,12 @@ impl HarnessResumer {
             .is_some_and(|plan| self.check_installed(&plan).is_ok())
     }
 
+    fn local_kimi_main(&self, session: &SessionRow) -> bool {
+        session.host_id == self.context.host_id
+            && session.relation != Relation::Subagent
+            && Kimi::can_fork_id(session.handle.session.as_ref())
+    }
+
     fn check_installed(&self, plan: &ResumePlan) -> Result<(), NotResumable> {
         if self.machine.installed(&program_to_check(plan)) {
             Ok(())
@@ -572,9 +591,14 @@ impl HarnessResumer {
         failed: impl FnOnce(String) -> NotResumable + Send,
     ) -> Result<(ResumePlan, Option<String>), NotResumable> {
         let harness = kind.harness().ok_or(NotResumable::Unsupported(harness_label(kind)))?;
+        if kind != HarnessKind::Kimi && harness_arg(kind).is_none() {
+            return Err(failed(format!("atuin can't write {} sessions", harness_label(kind))));
+        }
         let written = match self.machine.rehydrate(harness, data).await {
             Ok(written) => written,
-            Err(RehydrateError::AlreadyExists(path)) => Rehydrated::at(path),
+            Err(RehydrateError::AlreadyExists(path)) if kind != HarnessKind::Kimi => {
+                Rehydrated::at(path)
+            }
             Err(e) => return Err(failed(e.to_string())),
         };
         let target = ResumeTarget::new(&data.id).with_cwd(&data.cwd).with_native_path(written.path);
@@ -591,10 +615,21 @@ impl HarnessResumer {
         restore: &Restore,
         head: Option<&SourceId>,
     ) -> Result<Restored, NotResumable> {
-        let one_branch = catchup::writes_one_branch(session.handle.harness);
-        let (mut data, _) = restored_session(source, session, &restore.cwd, head, one_branch)
-            .await
-            .map_err(|e| NotResumable::Restore(format!("{e:#}")))?;
+        let mut data = if session.handle.harness == HarnessKind::Kimi {
+            // The writer needs the whole tree, including undo markers beside the active path.
+            if head.is_some() {
+                return Err(NotResumable::Restore(
+                    "Kimi Code cannot restore a selected branch".into(),
+                ));
+            }
+            source.rehydrate(&session.handle, &restore.cwd).await
+        } else {
+            let one_branch = catchup::writes_one_branch(session.handle.harness);
+            restored_session(source, session, &restore.cwd, head, one_branch)
+                .await
+                .map(|(data, _)| data)
+        }
+        .map_err(|e| NotResumable::Restore(format!("{e:#}")))?;
         data.fork_of = restored_fork_of(session);
         let (plan, written) =
             self.write_out(session.handle.harness, &data, NotResumable::Restore).await?;
@@ -624,9 +659,9 @@ fn restored_fork_of(session: &SessionRow) -> Option<ForkOf> {
 
 /// `session` as `source` holds it, to be written out and resumed in `cwd`, along one branch when
 /// [`catchup::branch_rows`] picks one, so no other branch's messages come with it. That branch is
-/// `head`, else the newest head when the session diverged or `one_branch` is set. Otherwise it
-/// holds every row synced of it. With it, the head it was
-/// written along, if any.
+/// `head` when supplied. A divergent session, a Kimi session or a request for `one_branch`
+/// defaults to the newest head. Other sessions include every synced row. The result also
+/// identifies the selected head, if any.
 async fn restored_session(
     source: &dyn SessionSource,
     session: &SessionRow,
@@ -671,6 +706,7 @@ impl HarnessResumer {
         }
         // The harness decides first (a subagent is never resumable, whatever is on disk).
         harness.resume_plan(&target)?;
+        let writable = harness_arg(kind).is_some();
         // Amp keeps its threads on its servers: there is no copy here to catch up or restore.
         if let AnyHarness::Amp(_) = harness {
             target.cwd = Some(resolve_cwd(session.cwd.as_deref(), &self.context).cwd);
@@ -681,9 +717,9 @@ impl HarnessResumer {
 
         let resume = match self.machine.locate(harness, id).await {
             Some(native) => {
-                // A session restored here before (another host's, or this host's whose directory
-                // is gone too): resume where it was restored to.
-                if !session.cwd.as_deref().is_some_and(Path::is_dir) {
+                // A restored copy can use a different checkout. Kimi Code needs
+                // the local workspace that its session records.
+                if writable && !session.cwd.as_deref().is_some_and(Path::is_dir) {
                     target.cwd = Some(resolve_cwd(session.cwd.as_deref(), &self.context).cwd);
                 }
                 // Where this copy works, as it records; else where the session works here,
@@ -694,18 +730,24 @@ impl HarnessResumer {
                     Ok(Some(tip)) if !native.exists() => tip.native_path.clone(),
                     _ => native,
                 };
-                let target = target.with_native_path(native);
+                let mut target = target.with_native_path(native);
                 let recorded = tip.as_ref().ok().and_then(|t| t.as_ref()?.cwd.clone());
+                if !writable && recorded.is_some() {
+                    target.cwd.clone_from(&recorded);
+                }
                 let dir = recorded
                     .filter(|dir| dir.is_dir())
                     .or_else(|| local_dir(session.cwd.as_deref(), &self.context));
                 let live = self.machine.is_live(harness, id, dir.as_deref()).await;
                 let resume = Resume {
-                    catch_up: true,
+                    catch_up: writable,
                     live: live != Liveness::NotLive,
                     ..Resume::ready(harness.resume(&target, template)?.prepare()?)
                 };
                 (resume, Some(Copy { tip, dir }))
+            }
+            None if kind == HarnessKind::Kimi && !Kimi::can_fork_id(id) => {
+                return Err(ResumeError::NotResumable("expected a Kimi main session").into());
             }
             None => {
                 let restore = resolve_cwd(session.cwd.as_deref(), &self.context);
@@ -942,9 +984,10 @@ impl Resumer for HarnessResumer {
     }
 
     fn can_fork(&self, session: &SessionRow) -> bool {
-        // Forking writes the fork out as a transcript, which atuin can't for Amp.
-        session.handle.harness != HarnessKind::Amp
-            && self.runs_here(session.handle.harness, session)
+        let kind = session.handle.harness;
+        (harness_arg(kind).is_some()
+            || (kind == HarnessKind::Kimi && self.local_kimi_main(session)))
+            && self.runs_here(kind, session)
     }
 
     async fn fork(
@@ -955,6 +998,30 @@ impl Resumer for HarnessResumer {
     ) -> Result<Forked, NotResumable> {
         let kind = session.handle.harness;
         let harness = kind.harness().ok_or(NotResumable::Unsupported(harness_label(kind)))?;
+        if kind == HarnessKind::Kimi {
+            if !self.local_kimi_main(session) || from.rows.is_some() || from.tip.is_some() {
+                return Err(NotResumable::Fork(
+                    "Kimi Code needs the active local main session".into(),
+                ));
+            }
+            let planned = ResumeTarget::new("atuin")
+                .with_cwd(session.cwd.as_ref().unwrap_or(&self.context.cwd));
+            self.check_installed(&self.unwritten_plan(harness, kind, &planned)?)?;
+            let target = self.machine.fork_kimi(session.handle.session.as_ref()).await?;
+            let plan = harness.resume(&target, self.templates.template(kind))?.prepare()?;
+            return Ok(Forked {
+                harness: kind,
+                id: target.id,
+                plan,
+                note: None,
+            });
+        }
+        if harness_arg(kind).is_none() {
+            return Err(NotResumable::Fork(format!(
+                "atuin can't write {} sessions",
+                harness_label(kind)
+            )));
+        }
         let fail = |e: String| NotResumable::Fork(e);
         let restore = resolve_cwd(session.cwd.as_deref(), &self.context);
         // Restored as a resume would restore it (along its newest head, when it diverged), should
@@ -1027,7 +1094,20 @@ impl Resumer for HarnessResumer {
             return Err(fail("it's that agent's own session".to_owned()));
         }
         let restore = resolve_cwd(session.cwd.as_deref(), &self.context);
-        // Along one branch, as a restore or a fork is: never every branch's messages at once.
+        // A Kimi undo can move the tip back to an ancestor without adding a message.
+        // Only the local log records that switch until the next turn arrives.
+        let local_head = if from_kind == HarnessKind::Kimi && head.is_none() {
+            match self.machine.local_tip(from, session.handle.session.as_ref()).await {
+                Ok(Some(tip)) => Some(SourceId::from(
+                    tip.tip_source_id.ok_or_else(|| fail("no active Kimi branch".to_owned()))?,
+                )),
+                Ok(None) => None,
+                Err(error) => return Err(fail(error.to_string())),
+            }
+        } else {
+            None
+        };
+        let head = head.or(local_head.as_ref());
         let (original, along) = restored_session(source, session, &restore.cwd, head, false)
             .await
             .map_err(|e| fail(format!("{e:#}")))?;

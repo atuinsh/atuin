@@ -88,9 +88,9 @@ the same, and then offers to import the sessions your agents already have.
 off, and `atuin setup --only --no-threads` turns it off again.
 
 With `enabled = true` under `[threads]`, the Atuin daemon records the sessions
-of your AI coding agents across **12 supported harnesses** (Claude Code, Codex,
+of your AI coding agents across **13 supported harnesses** (Claude Code, Codex,
 opencode, GitHub Copilot CLI, Antigravity (`agy`), Grok Build, Hermes Agent,
-Kiro, Pi, oh-my-pi (`omp`), Mistral Vibe, and Amp) as threads into the encrypted
+Kimi Code, Kiro, Pi, oh-my-pi (`omp`), Mistral Vibe, and Amp) as threads into the encrypted
 record store. If you enable sync, Atuin encrypts both threads and shell history
 end to end before uploading them.
 `atuin threads` lists, shows, searches, imports, and follows them; `atuin resume`
@@ -114,15 +114,15 @@ agent's, with `--harness`), and running it again imports only what's new.
 
 ## Supported agents and capabilities
 
-- **Supported coding agents:** 12 harnesses (11 locally stored agents with full
-  cross-machine restore, `--fork`, and `--in` continue-in handoff, plus Amp with
-  capture, native resume, and continue-out).
+- **Supported coding agents:** 13 harnesses (11 locally stored agents with full
+  cross-machine restore, `--fork`, and `--in` continue-in handoff, plus Amp and Kimi Code with
+  capture, native resume, and continue-out). Kimi Code also supports restore and local forks.
 - **End-to-end encrypted sync:** **Yes** — opt-in client-side E2EE via Atuin
   Cloud (free for personal use) or a self-hosted MIT-licensed sync server.
 - **MCP server (`atuin mcp`):** **Yes** — run `atuin setup --only --mcp` to
   register Atuin's local stdio MCP server (`atuin_threads_search`,
   `atuin_threads_list`, `atuin_threads_read`, `atuin_history`, `atuin_output`,
-  `atuin_output_search`) with any of the 12 supported agents.
+  `atuin_output_search`) with any of the 13 supported agents.
 
 | Agent | `--harness` / alias | Capture & search | Native resume | E2EE sync & cross-machine restore | Fork & `--in` target | Agent command hooks | MCP (`atuin mcp`) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -133,6 +133,7 @@ agent's, with `--harness`), and running it again imports only what's new.
 | **Antigravity (`agy`)** | `antigravity`, `agy` | Yes (CLI only) | Yes | Yes | Yes | No | Yes |
 | **Grok Build** | `grok`, `grok-build` | Yes | Yes | Yes | Yes | Yes | Yes |
 | **Hermes Agent** | `hermes`, `hermes-agent` | Yes | Yes | Yes (via plugin) | Yes (via plugin) | Yes | Yes |
+| **Kimi Code** | `kimi`, `kimi-code` | Yes | Yes (main session) | Yes (completed turns) | Local fork only | No | Yes |
 | **Kiro** | `kiro`, `kiro-cli` | Yes | Yes | Yes | Yes | Yes | Yes |
 | **Pi** | `pi` | Yes | Yes | Yes | Yes | Yes | Yes |
 | **oh-my-pi (`omp`)** | `omp` | Yes | Yes | Yes | Yes | Yes | Yes |
@@ -145,7 +146,7 @@ agent's, with `--harness`), and running it again imports only what's new.
     are **not currently supported** for Atuin Threads capture or resume.
     MCP-capable clients — including Cursor and Gemini CLI — can still connect
     manually to `atuin mcp` to search your shell history and threads captured
-    from the 12 supported agents; see [MCP Server](./mcp.md).
+    from the 13 supported agents; see [MCP Server](./mcp.md).
 
 ### Amp
 
@@ -238,6 +239,75 @@ and Atuin says how many it cut. A shell command's result keeps its exit code.
 Atuin still holds the whole session. A session over 10,000 messages, or still over
 5 MiB with every tool output cut, isn't written, and Atuin says which limit
 it's over.
+
+### Kimi Code
+
+Atuin reads the logs that Kimi Code keeps under `$KIMI_CODE_HOME`. The default
+is `~/.kimi-code`. Each agent has a log at
+`sessions/<workspace>/<session>/agents/<agent>/wire.jsonl`. The session's
+`state.json` supplies its title, working directory and fork parent.
+
+To import existing sessions, run `atuin threads import --harness kimi`.
+Atuin captures prompts, replies, reasoning, tool calls and their results,
+token usage, failed turns and compaction summaries. An undone turn stays
+on its own branch. Each subagent appears as a child thread.
+
+`atuin resume <id>` runs `kimi -S <id>` in the local session's working
+directory. Resume the parent to return to a subagent. Atuin checks the
+session lock under `locks/sessions/` to see whether Kimi Code has the session open.
+
+When the main session is missing, accepting **Resume** in the picker or
+running `atuin resume <id> --print` restores it from sync. The latter writes
+the session before printing the launch command. Atuin uses the usual
+working directory fallback to a matching checkout or the current
+directory. It registers the workspace in `projects.json` and appends one
+entry to `session_index.jsonl`. Subsequent resumes use that local copy.
+
+Restore keeps the original `session_` ID and the text of user prompts and
+assistant replies. Kimi loads completed tool calls and their results as
+history. It doesn't run them. If a step lacks a captured input or text
+result, Atuin omits that step's tool activity. Atuin also omits tool
+activity when it detects credentials. Reasoning, injected instructions,
+titles, permissions and goals stay out of the restored session. Treat the
+files as private because the conversation itself can contain secrets.
+
+The main agent uses Kimi's environment alias when `KIMI_MODEL_NAME` is set.
+It falls back to the local `default_model` from Kimi's `config.toml` when available.
+Otherwise select a model in Kimi before sending a new prompt.
+
+Atuin follows parent links and excludes turns marked as withdrawn. Older
+captures can lack an undo marker. If an undo had no replacement turn, those
+captures can look like a single uninterrupted conversation. Import the
+original log again when available. Restore refuses ambiguous branches,
+missing parents, unsupported media, compactions, incomplete conversations,
+and explicit `--branch` selection. It also refuses an occupied session ID,
+a stale index entry for that ID, or a session or project write lock.
+Restore accepts up to 100,000 synced rows, 1 MiB per generated wire record
+and 32 MiB for the log. It also limits each input registry file to 32 MiB.
+
+If an interrupted restore leaves `.projects-write-lock.lock`, first make
+sure that all Kimi Code and Atuin restore processes using that Kimi home
+have finished. Wait at least ten seconds, then open `kimi` in a trusted
+directory with the same `KIMI_CODE_HOME`. Kimi Code 2.10.1 automatically
+checks for a stale project lock when it opens the workspace. Once the
+prompt appears, exit Kimi and retry the restore. You can leave the prompt
+empty. This check covers only the project catalog. If a session lock
+remains or startup fails, leave the locks in place and seek Kimi support.
+Never delete lock files or directories by hand.
+
+Close the session before you run `atuin resume <id> --fork` or choose **Fork**
+in the picker. Atuin writes the active conversation under a fresh session ID,
+registers it in Kimi Code's session index and runs `kimi -S <new-id>` in the
+original workspace. The fork names the original in `forkedFrom`. The original
+stays unchanged. Undone turns, goals and permission settings stay behind.
+
+Forking requires a complete local main session with a registered workspace,
+version 2 state and a version 1.5 wire log. Atuin refuses sessions with
+subagents, unsupported events or media, and requests for a specific `--branch`.
+Synced messages support search and continuation in another agent even when
+the original is gone. For example, run `atuin resume <id> --in codex`.
+Atuin can't switch or catch up a Kimi Code session or create one
+with `--in kimi`.
 
 ### Mistral Vibe
 
@@ -445,7 +515,7 @@ Words in the query of the form `filter:value` narrow the search further, and sho
 as chips in the input:
 
 - `agent:<name>` (or `a:<name>` for short): only that agent's threads, with
-  `claude-code` (or `claude`, `cc`), `codex` (`cx`), `opencode` (`oc`) or `pi`.
+  `claude-code` (or `claude`, `cc`), `codex` (`cx`), `opencode` (`oc`), `kimi` (`km`) or `pi` among the choices.
   ++ctrl+t++ cycles through them in turn, and back to all agents.
 - `m:<model>`: only threads whose model contains this, as in `m:opus`.
 - `b:<branch>`: only threads on this git branch.
@@ -526,7 +596,7 @@ back.
 - Right under it, forking writes the session out as a new session of the same
   agent, with the same history, tool calls and all, and resumes that. The
   original is left as it is. The fork is linked to it the way the agent links
-  its own forks (Claude Code's `forkedFrom`, Codex's `forked_from_id`, Grok
+  its own forks (Claude Code's and Kimi Code's `forkedFrom`, Codex's `forked_from_id`, Grok
   Build's `parent_session_id`, Hermes Agent's `_branched_from`, Kiro's
   `parentSessionId`, Pi's `parentSession`, Antigravity's parent reference;
   Copilot's start event gets a note it keeps; opencode gets a line it keeps
@@ -696,7 +766,7 @@ mouse = true
 To resume an agent's sessions with a command of your own in place of the
 built-in one, give a template per agent under `[threads.resume]` (`claude`,
 `codex`, `copilot`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp`, `vibe`,
-`amp` or `antigravity`). It runs after `cd -- <cwd> &&`, with these
+`amp`, `kimi` or `antigravity`). It runs after `cd -- <cwd> &&`, with these
 substituted:
 
 - `{id}`: the agent's own id for the session;

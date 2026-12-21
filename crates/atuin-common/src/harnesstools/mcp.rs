@@ -17,6 +17,7 @@ use super::copilot::{self, Copilot};
 use super::grok::{self, Grok};
 use super::hermes::cli::{HermesCliError, HermesCommand};
 use super::hermes::{self, Hermes};
+use super::kimi::{self, Kimi};
 use super::kiro::{self, Kiro};
 use super::opencode::{self, Opencode};
 use super::pi::{Flavour, Pi};
@@ -312,6 +313,31 @@ impl InstallMcp for Hermes {
             cause,
         })?;
         Ok(true)
+    }
+}
+
+impl InstallMcp for Kimi {
+    fn mcp_config_path(&self) -> PathBuf {
+        kimi::home().joined("mcp.json")
+    }
+
+    /// Atuin writes Kimi Code's `mcp.json` itself: `kimi` has no command that adds a server, and
+    /// the file is plain JSON, read by every surface of Kimi Code.
+    fn mcp_program(&self) -> Option<&'static str> {
+        None
+    }
+
+    async fn install_mcp(&self) -> Result<(), InstallMcpError> {
+        let server = json!({"command": executable().await?, "args": ["mcp"]});
+        add_to_config(&self.mcp_config_path(), json!({}), "mcpServers", server).await
+    }
+
+    async fn has_mcp(&self) -> Result<bool, InstallMcpError> {
+        json_has_server(&self.mcp_config_path(), "mcpServers").await
+    }
+
+    async fn uninstall_mcp(&self) -> Result<bool, InstallMcpError> {
+        remove_from_config(&self.mcp_config_path(), "mcpServers").await
     }
 }
 
@@ -1327,6 +1353,7 @@ mod tests {
 
     /// A server atuin writes itself is found once registered, and not once unregistered.
     #[rstest]
+    #[case("kimi")]
     #[case("kiro")]
     #[case("opencode")]
     #[case("omp")]
@@ -1350,6 +1377,7 @@ mod tests {
     #[rstest]
     #[case("copilot", ".copilot/mcp-config.json", "mcpServers")]
     #[case("pi", ".pi/agent/mcp.json", "mcpServers")]
+    #[case("kimi", ".kimi-code/mcp.json", "mcpServers")]
     #[case("kiro", ".kiro/settings/mcp.json", "mcpServers")]
     #[case("antigravity", ".gemini/config/mcp_config.json", "mcpServers")]
     #[case("opencode", ".config/opencode/opencode.json", "mcp")]
@@ -1430,6 +1458,7 @@ mod tests {
     #[case("copilot", ".copilot/mcp-config.json")]
     #[case("grok", ".grok/config.toml")]
     #[case("hermes", HERMES_CONFIG)]
+    #[case("kimi", ".kimi-code/mcp.json")]
     #[case("kiro", ".kiro/settings/mcp.json")]
     #[case("opencode", ".config/opencode/opencode.json")]
     #[case("pi", ".pi/agent/mcp.json")]
@@ -1459,6 +1488,7 @@ mod tests {
     #[case("copilot", "COPILOT_HOME", "mcp-config.json")]
     #[case("grok", "GROK_HOME", "config.toml")]
     #[case("hermes", "HERMES_HOME", "config.yaml")]
+    #[case("kimi", "KIMI_CODE_HOME", "mcp.json")]
     #[case("kiro", "KIRO_HOME", "settings/mcp.json")]
     #[case("opencode", "XDG_CONFIG_HOME", "opencode/opencode.json")]
     #[case("pi", "PI_CODING_AGENT_DIR", "mcp.json")]

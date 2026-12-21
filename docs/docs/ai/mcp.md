@@ -33,7 +33,7 @@ To register MCP on its own, run
 atuin setup --only --mcp
 ```
 
-This registers the MCP server with every coding agent that setup finds on this machine, such as Amp, Antigravity (`agy`), Claude Code, Codex, GitHub Copilot CLI (`copilot`), Grok Build (`grok`), Hermes Agent (`hermes`), Kiro CLI, Mistral Vibe (`vibe`), opencode, pi and oh-my-pi (`omp`). An agent counts when its program is in your `PATH` or it has sessions here. To connect only some, name them with `--agents`, as `atuin setup --only --mcp --agents claude-code`.
+This registers the MCP server with every coding agent that setup finds on this machine, such as Amp, Antigravity (`agy`), Claude Code, Codex, GitHub Copilot CLI (`copilot`), Grok Build (`grok`), Hermes Agent (`hermes`), Kimi Code (`kimi`), Kiro CLI, Mistral Vibe (`vibe`), opencode, pi and oh-my-pi (`omp`). An agent counts when its program is in your `PATH` or it has sessions here. To connect only some, name them with `--agents`, as `atuin setup --only --mcp --agents claude-code`.
 
 Then restart the agents you connected. They can now search your shell history.
 
@@ -64,6 +64,13 @@ Hermes gives an MCP server only a few of its environment variables (`PATH`, `HOM
 ```shell
 hermes config set mcp_servers.atuin.env '{"ATUIN_CONFIG_DIR": "/path/to/config"}'
 ```
+
+### Kimi Code
+
+Run `atuin threads setup kimi` to connect Kimi Code. Setup adds Atuin to
+`mcpServers` in `$KIMI_CODE_HOME/mcp.json`, which defaults to
+`~/.kimi-code/mcp.json`. It keeps your other servers and any existing
+Atuin registration. Restart Kimi Code to load the change.
 
 ## Reconsider past work
 
@@ -210,7 +217,7 @@ Like `atuin_output`, this needs output capture set up and the daemon running.
 
 ### `atuin_threads_search`, `atuin_threads_list` and `atuin_threads_read`
 
-Search, list and read your [threads](./threads.md): the sessions of your coding agents (Claude Code, Codex, Copilot, Hermes Agent, Kiro CLI, Mistral Vibe, opencode and pi) that Atuin has captured. An agent can pick up where another left off, or check what was decided last time, without you explaining it again.
+Search, list and read your [threads](./threads.md): the sessions of your coding agents (Claude Code, Codex, Copilot, Hermes Agent, Kimi Code, Kiro CLI, Mistral Vibe, opencode and pi) that Atuin has captured. An agent can pick up where another left off, or check what was decided last time, without you explaining it again.
 
 These need thread capture, which `atuin setup --only --threads --daemon` turns on.
 

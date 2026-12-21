@@ -30,7 +30,7 @@ use std::process::Stdio;
 
 use agents::{Agent, GrokHostSession, Transcript, Turn, said, whole, word};
 use ai::{Machine, SyncServer, shared_dir, succeeded};
-use atuin_common::path::PathBufExt as _;
+use atuin_common::path::{AbsPathBuf, PathBufExt as _};
 use atuin_common::quote;
 use atuin_common::secrets::REDACTED;
 use regex::Regex;
@@ -77,6 +77,7 @@ fn capture_keeps_the_conversation_and_tool_calls(
         Agent::Copilot,
         Agent::Grok,
         Agent::Hermes,
+        Agent::Kimi,
         Agent::Kiro,
         Agent::Opencode,
         Agent::Pi
@@ -229,6 +230,7 @@ fn capture_follows_a_transcript_exactly_once_across_restarts(
         Agent::Copilot,
         Agent::Grok,
         Agent::Hermes,
+        Agent::Kimi,
         Agent::Kiro,
         Agent::Opencode,
         Agent::Pi
@@ -352,6 +354,350 @@ fn capture_starts_when_the_config_turns_it_on(
     machine.wait_until_said(&untouched.id, &said(&idle));
 }
 
+#[rstest]
+fn kimi_resumes_in_its_workspace(machine: Machine) {
+    let project = machine.home().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let turns = [Turn::new()];
+    let session = Transcript::create(machine.home(), Agent::Kimi, &project, &turns);
+    machine.wait_until_said(&session.id, &said(&turns));
+    assert_kimi_launch(&machine, &session.id, &project);
+}
+
+fn assert_kimi_launch(machine: &Machine, id: &str, project: &Path) {
+    let mut term = pty::PtyShell::spawn(
+        Path::new(env!("CARGO_BIN_EXE_atuin")),
+        &["threads".into(), "resume".into(), id.to_owned()],
+        &machine.env,
+        &[("PATH".into(), machine.path_var())].into(),
+    );
+    term.wait_for_line(&agents::ran(Agent::Kimi, &format!("-S {id}"), project));
+    assert!(term.wait_for_exit().success());
+}
+
+#[rstest]
+fn kimi_forks_a_local_session_and_resumes_the_fork(machine: Machine) {
+    let project = machine.home().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut turns = vec![Turn::new(), Turn::new()];
+    let original = Transcript::create(machine.home(), Agent::Kimi, &project, &turns);
+    machine.wait_until_said(&original.id, &said(&turns));
+    let source = original.path.ancestors().nth(3).unwrap();
+    let state = std::fs::read(source.join("state.json")).unwrap();
+    let wire = original.read();
+
+    let (stdout, stderr) =
+        succeeded(&machine.resume(&[&original.id, "--fork", "--print"], machine.home()));
+    assert_eq!(stderr.trim(), "atuin: forked into a new Kimi Code session");
+    let child = machine.wait_for_child(Agent::Kimi, &original.id);
+    assert_eq!(child["parent_kind"], "fork");
+    let id = child["session_id"].as_str().unwrap();
+    assert_ne!(id, original.id);
+    uuid::Uuid::parse_str(id.strip_prefix("session_").unwrap()).unwrap();
+    let dir = source.parent().unwrap().join(id);
+    let meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(meta["version"], 2);
+    assert_eq!(meta["id"], id);
+    assert_eq!(meta["forkedFrom"], original.id);
+    assert_eq!(meta["cwd"], project.to_str().unwrap());
+    let index =
+        std::fs::read_to_string(machine.home().join(".kimi-code/session_index.jsonl")).unwrap();
+    let entry: serde_json::Value = serde_json::from_str(index.lines().last().unwrap()).unwrap();
+    assert_eq!(entry["sessionId"], id);
+    assert_eq!(entry["sessionDir"], dir.to_str().unwrap());
+    assert_eq!(entry["workDir"], project.to_str().unwrap());
+    let main = dir.joined("agents/main");
+    assert_eq!(meta["agents"]["main"]["homedir"], main.to_str().unwrap());
+    let fork = Transcript {
+        agent: Agent::Kimi,
+        id: id.to_owned(),
+        path: main.joined("wire.jsonl"),
+    };
+    let events = fork
+        .read()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(events[0]["type"], "metadata");
+    assert!(events.iter().all(|event| event["type"] != "permission.set_mode"));
+    let marker = events.last().unwrap();
+    assert_eq!(marker["type"], "forked");
+    assert_eq!(marker["agentId"], "main");
+    assert!(marker["time"].is_number());
+    assert_eq!(stdout.trim(), resume_line(&fork, &project));
+    machine.wait_until_said(id, &said(&turns));
+    assert_eq!(ai::calls_in(&machine.show(id)), ai::calls_in(&machine.show(&original.id)));
+    assert_kimi_launch(&machine, id, &project);
+
+    turns.push(Turn::new());
+    fork.append(&project, &turns[2..]);
+    machine.wait_until_said(id, &said(&turns));
+    assert_eq!(original.read(), wire);
+    assert_eq!(std::fs::read(source.join("state.json")).unwrap(), state);
+    assert_eq!(machine.said(&original.id), said(&turns[..2]));
+}
+
+#[rstest]
+fn kimi_finds_the_main_wire_by_session_id(project: TempDir) {
+    let home = tempfile::tempdir().unwrap();
+    let mut turns = [Turn::new()];
+    turns[0].command.push_str(r#" "quoted""#);
+    turns[0].output.push_str("\nsecond line");
+    let session = Transcript::create(home.path(), Agent::Kimi, project.path(), &turns);
+    let found = Transcript::find(home.path(), Agent::Kimi, &session.id).unwrap();
+    assert_eq!(found.path, session.path);
+    assert_kimi_wire(&found.read(), &turns);
+}
+
+#[rstest]
+fn kimi_fork_needs_the_original_local_session(machine: Machine, project: TempDir) {
+    let turns = [Turn::new()];
+    let session = Transcript::create(machine.home(), Agent::Kimi, project.path(), &turns);
+    machine.wait_until_said(&session.id, &said(&turns));
+    let workspace = session.path.ancestors().nth(4).unwrap();
+    std::fs::rename(workspace.join(&session.id), machine.home().join("saved")).unwrap();
+    let output = machine.resume(&[&session.id, "--print", "--fork"], machine.home());
+    let error = ai::failed(&output);
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(error.contains("Kimi") && error.contains("fork"), "{error}");
+    assert_eq!(workspace.read_dir().unwrap().count(), 0);
+    assert_eq!(machine.said(&session.id), said(&turns));
+}
+
+fn assert_kimi_wire(wire: &str, turns: &[Turn]) {
+    use serde_json::Value;
+
+    let records: Vec<Value> =
+        wire.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(records[0]["type"], "metadata");
+    let mut events = records.iter().filter_map(|row| match row["type"].as_str()? {
+        "context.append_message" => Some(&row["message"]),
+        "context.append_loop_event" => {
+            let event = &row["event"];
+            match event["type"].as_str()? {
+                "tool.call" | "tool.result" => Some(event),
+                "content.part" if event["part"]["type"] == "text" => Some(event),
+                _ => None,
+            }
+        }
+        _ => None,
+    });
+    for turn in turns {
+        let prompt = events.next().expect("a user message");
+        assert_eq!(prompt["role"], "user");
+        assert_eq!(prompt["content"][0]["text"], turn.prompt);
+        let call = events.next().expect("a Bash call");
+        assert_eq!(call["type"], "tool.call", "{call}");
+        assert_eq!(call["name"], "Bash");
+        assert_eq!(call["args"]["command"], turn.command);
+        assert!(call["uuid"].is_string() && call["toolCallId"].is_string());
+        let result = events.next().expect("a Bash result");
+        assert_eq!(result["type"], "tool.result");
+        assert_eq!(result["parentUuid"], call["uuid"]);
+        assert_eq!(result["toolCallId"], call["toolCallId"]);
+        assert_eq!(result["result"]["output"], turn.output);
+        let reply = events.next().expect("an assistant reply");
+        assert_eq!(reply["part"]["text"], turn.reply);
+    }
+    assert_eq!(events.next(), None);
+}
+
+fn kimi_index(home: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(home.join(".kimi-code/session_index.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[rstest]
+#[case::empty_home(false)]
+#[case::existing_project(true)]
+fn kimi_restores_from_sync_once(project: TempDir, #[case] existing: bool) {
+    use std::fs;
+
+    use serde_json::{Value, json};
+
+    let server = SyncServer::start();
+    // Only an explicit import can pick up a new turn on the destination.
+    let (there, here) = Machine::pair_as(&server, 1, ["enabled = true\n", "enabled = false\n"]);
+    let cwd = project.path();
+    let turns = [Turn::new(), Turn::new()];
+    let original = Transcript::create(there.home(), Agent::Kimi, cwd, &turns);
+    let id = original.id.as_str();
+    there.wait_until_said(id, &said(&turns));
+    here.wait_until_said(id, &said(&turns));
+    let atuin_id = there.session(id).unwrap()["atuin_id"].clone();
+    let relative = original.path.strip_prefix(there.home()).unwrap();
+    drop(there);
+    assert!(!original.path.exists());
+
+    let home = here.home();
+    let kimi = home.join(".kimi-code");
+    let projects = kimi.join("projects.json");
+    let index = kimi.join("session_index.jsonl");
+    let mut preserved = Vec::new();
+    let previous = if existing {
+        let other = Transcript::create(home, Agent::Kimi, cwd, &[Turn::new()]);
+        let state = other.path.ancestors().nth(3).unwrap().join("state.json");
+        for path in [other.path, state] {
+            let bytes = fs::read(&path).unwrap();
+            preserved.push((path, bytes));
+        }
+        kimi_index(home)
+    } else {
+        // Machine pre-creates the empty sessions directory for the watcher.
+        fs::remove_dir(kimi.join("sessions")).unwrap();
+        fs::remove_dir(&kimi).unwrap();
+        Vec::new()
+    };
+    let before = here.show(id);
+    let (stdout, stderr) = succeeded(&here.resume(&[id, "--print"], home));
+    assert_eq!(stdout.trim(), resume_line(&original, cwd));
+    assert!(stderr.contains("restored the thread from sync"), "{stderr}");
+    let restored = Transcript::find(home, Agent::Kimi, id).unwrap();
+    assert_eq!(restored.path, home.join(relative));
+    let main = restored.path.parent().unwrap();
+    let dir = main.ancestors().nth(2).unwrap();
+    let bucket = dir.parent().unwrap().file_name().unwrap().to_str().unwrap();
+    let catalog = fs::read(&projects).unwrap();
+    let registry: Value = serde_json::from_slice(&catalog).unwrap();
+    assert_eq!(registry["schema_version"], 2);
+    assert_eq!(registry["projects"][bucket]["root"], json!(cwd));
+    let entries = kimi_index(home);
+    let target: Vec<_> = entries.iter().filter(|row| row["sessionId"] == id).collect();
+    assert_eq!(target.len(), 1);
+    assert_eq!(target[0]["sessionDir"], json!(dir));
+    assert_eq!(target[0]["workDir"], json!(cwd));
+    assert_eq!(entries.len(), previous.len() + 1);
+    assert!(previous.iter().all(|row| entries.contains(row)));
+    for (path, bytes) in preserved {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    let state = dir.join("state.json");
+    let bytes = fs::read(&state).unwrap();
+    let meta: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(meta["version"], 2);
+    assert_eq!(meta["id"], id);
+    assert_eq!(meta["cwd"], json!(cwd));
+    assert_eq!(meta["agents"]["main"]["homedir"], json!(main));
+    let wire = restored.read();
+    assert!(wire.lines().all(|line| {
+        serde_json::from_str::<Value>(line).unwrap()["type"] != "permission.set_mode"
+    }));
+    assert!(ai::holds_in_order(&wire, &said(&turns)), "{wire}");
+    assert!(turns.iter().all(|turn| !wire.contains(&turn.thinking)));
+
+    let indexed = fs::read(&index).unwrap();
+    let (again, status) = succeeded(&here.resume(&[id, "--print"], home));
+    assert_eq!(again, stdout);
+    assert!(!status.contains("restored"), "{status}");
+    assert_eq!(fs::read(index).unwrap(), indexed);
+    assert_eq!(fs::read(projects).unwrap(), catalog);
+    assert_eq!(fs::read(state).unwrap(), bytes);
+    assert_eq!(restored.read(), wire);
+    assert_eq!(before["session"]["atuin_id"], atuin_id);
+    assert_eq!(here.session(id).unwrap()["atuin_id"], atuin_id);
+    assert_kimi_reimport(&here, &restored, cwd, &turns, &before);
+    assert_kimi_wire(&wire, &turns);
+}
+
+fn assert_kimi_reimport(
+    here: &Machine,
+    restored: &Transcript,
+    cwd: &Path,
+    turns: &[Turn],
+    before: &serde_json::Value,
+) {
+    let id = &restored.id;
+    let import = |expect_new: bool| {
+        let output = here.run(&["threads", "import", "--harness", "kimi", "--style", "json"]);
+        let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(report["summary"]["failed"], 0, "{report}");
+        // An existing project also has an unrelated session to import.
+        let rows: Vec<_> = report["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["session_id"] == *id)
+            .collect();
+        assert_eq!(rows.len(), 1, "{report}");
+        assert!(rows[0]["skipped"].as_u64().unwrap() > 0, "{report}");
+        assert_eq!(rows[0]["imported"].as_u64().unwrap() > 0, expect_new, "{report}");
+        let sessions = here.sessions();
+        let matching: Vec<_> = sessions
+            .iter()
+            .filter(|row| {
+                row["session_id"] == *id || row["atuin_id"] == before["session"]["atuin_id"]
+            })
+            .collect();
+        assert_eq!(matching.len(), 1, "{sessions:?}");
+        assert_eq!(matching[0]["session_id"], *id);
+        assert_eq!(matching[0]["atuin_id"], before["session"]["atuin_id"]);
+    };
+    import(false);
+    assert_eq!(here.show(id)["messages"], before["messages"]);
+
+    // The new turn proves that import actually read the restored file.
+    let more = [Turn::new()];
+    restored.append(cwd, &more);
+    assert_eq!(here.said(id), said(turns));
+    import(true);
+    let after = here.show(id);
+    assert_eq!(ai::said_in(&after), [said(turns), said(&more)].concat());
+    assert!(
+        after["messages"].as_array().unwrap().starts_with(before["messages"].as_array().unwrap())
+    );
+    let calls = ai::calls_in(&after);
+    assert_eq!(calls.len(), turns.len() + 1);
+    assert_eq!(calls[..turns.len()], ai::calls_in(before));
+    assert!(calls[turns.len()].output.contains(&more[0].output));
+    import(false);
+    assert_eq!(here.show(id)["messages"], after["messages"]);
+}
+
+#[rstest]
+#[case::occupied_session("state.json")]
+#[case::broken_catalog("projects.json")]
+#[case::incomplete_index("session_index.jsonl")]
+fn kimi_restore_preserves_conflicts(machine: Machine, project: TempDir, #[case] file: &str) {
+    use std::fs;
+
+    let turns = [Turn::new()];
+    let session = Transcript::create(machine.home(), Agent::Kimi, project.path(), &turns);
+    machine.wait_until_said(&session.id, &said(&turns));
+    let home = machine.home();
+    let kimi = home.join(".kimi-code");
+    let dir = session.path.ancestors().nth(3).unwrap();
+    let state = dir.join("state.json");
+    let projects = kimi.join("projects.json");
+    let index = kimi.join("session_index.jsonl");
+    fs::rename(dir, home.join("saved")).unwrap();
+    fs::write(&index, b"").unwrap();
+    if file == "state.json" {
+        fs::create_dir(dir).unwrap();
+        fs::write(&state, b"occupied").unwrap();
+    } else {
+        fs::write(kimi.join(file), b"{").unwrap();
+    }
+    let catalog = fs::read(&projects).unwrap();
+    let indexed = fs::read(&index).unwrap();
+    let output = machine.resume(&[&session.id, "--print"], home);
+    let error = ai::failed(&output);
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(error.contains("restoring it from sync failed"), "{error}");
+    assert_eq!(fs::read(projects).unwrap(), catalog);
+    assert_eq!(fs::read(index).unwrap(), indexed);
+    if file == "state.json" {
+        assert_eq!(fs::read(state).unwrap(), b"occupied");
+    } else {
+        assert!(!dir.exists());
+    }
+    assert!(Transcript::find(home, Agent::Kimi, &session.id).is_none());
+    assert_eq!(machine.said(&session.id), said(&turns));
+}
+
 /// Grok Build 2.0 ("unified") keeps each session in its agent host's store, whose directory may
 /// appear only once the daemon runs: captured as its turns land, each call with what it was given
 /// and returned and its reasoning kept only as a marker, and resumed as itself where it ran.
@@ -471,6 +817,7 @@ fn resume_line(transcript: &Transcript, cwd: &Path) -> String {
         Agent::Copilot => vec![resume_arg.as_str()],
         Agent::Grok => vec!["--resume", id],
         Agent::Hermes => vec!["-p", profile.as_deref().unwrap_or("default"), "--resume", id],
+        Agent::Kimi => vec!["-S", id],
         Agent::Kiro => vec!["chat", "--resume-id", id],
         Agent::Opencode => vec!["--session", id],
         Agent::Pi => vec!["--session", transcript.path.to_str().unwrap()],
@@ -557,6 +904,7 @@ fn the_picker_needs_a_terminal_to_read_keys_from(machine: Machine) {
 #[case::copilot(Agent::Copilot, "agent id")]
 #[case::grok(Agent::Grok, "agent id")]
 #[case::hermes(Agent::Hermes, "agent id")]
+#[case::kimi(Agent::Kimi, "agent id")]
 #[case::kiro(Agent::Kiro, "agent id")]
 #[case::opencode(Agent::Opencode, "agent id")]
 #[case::pi(Agent::Pi, "agent id")]
@@ -641,7 +989,13 @@ fn restored(agent: Agent) -> Restored {
         .unwrap_or_else(|| panic!("nothing restored: {stdout} {stderr}"));
     assert_eq!(stdout.trim(), resume_line(&restored, project.path()), "{stderr}");
     // Where it ran is here too, and the status says what was written all the same.
-    assert!(stderr.contains("atuin: restored the thread from sync\n"), "{stderr}");
+    let status = "atuin: restored the thread from sync";
+    assert!(
+        stderr.lines().any(|line| {
+            line == status || (agent == Agent::Kimi && line.starts_with(&format!("{status}; ")))
+        }),
+        "{stderr}"
+    );
     assert!(!stderr.lines().any(|line| line.contains("locked")), "{stderr}");
     Restored {
         _server: server,
@@ -666,6 +1020,7 @@ fn a_session_from_another_machine_restores_as_the_same_session(
         Agent::Copilot,
         Agent::Grok,
         Agent::Hermes,
+        Agent::Kimi,
         Agent::Kiro,
         Agent::Pi
     )]
@@ -686,7 +1041,11 @@ fn a_session_from_another_machine_restores_as_the_same_session(
     );
 
     let text = restored.read();
-    assert!(ai::holds_in_order(&text, &whole(&turns)), "the session isn't all there:\n{text}");
+    if agent == Agent::Kimi {
+        assert_kimi_wire(&text, &turns);
+    } else {
+        assert!(ai::holds_in_order(&text, &whole(&turns)), "the session isn't all there:\n{text}");
+    }
     assert!(!text.contains("[ran a shell command]"), "a tool call became a note:\n{text}");
     for turn in &turns {
         assert!(!text.contains(&turn.thinking), "the reasoning was restored:\n{text}");
@@ -1112,12 +1471,11 @@ fn forking_a_session_leaves_it_and_links_the_fork(
 
 /// Continuing a session in another agent writes it out as a new session of that agent, which
 /// carries the conversation on, each shell command now that agent's own shell tool with what it
-/// printed, and only the reasoning left out. With nothing turned into notes, the status line just
-/// says where it continues. It is linked to the original as its continuation, and resumed.
+/// printed, and only the reasoning left out. The status line names the target agent.
+/// For Kimi Code, it also names the machine whose active branch Atuin carries over.
+/// The new session is linked to the original as its continuation and resumed.
 ///
-/// Each agent is a source and a target at least once, except that opencode is only a source: its
-/// stand-in can't import a session. The unit tests of `atuin_common`'s `continuation` cover every
-/// pair.
+/// Kimi Code supports restoring its own sessions. The opencode stand-in cannot import a session.
 #[rstest]
 #[case::claude_to_codex(Agent::Claude, Agent::Codex)]
 #[case::claude_to_copilot(Agent::Claude, Agent::Copilot)]
@@ -1128,6 +1486,7 @@ fn forking_a_session_leaves_it_and_links_the_fork(
 #[case::grok_to_codex(Agent::Grok, Agent::Codex)]
 #[case::hermes_to_claude(Agent::Hermes, Agent::Claude)]
 #[case::claude_to_hermes(Agent::Claude, Agent::Hermes)]
+#[case::kimi_to_claude(Agent::Kimi, Agent::Claude)]
 #[case::kiro_to_claude(Agent::Kiro, Agent::Claude)]
 #[case::opencode_to_codex(Agent::Opencode, Agent::Codex)]
 #[case::pi_to_claude(Agent::Pi, Agent::Claude)]
@@ -1144,7 +1503,12 @@ fn continuing_in_another_agent_carries_the_conversation(
     let (stdout, stderr) = succeeded(
         &machine.resume(&[&original.id, "--in", to.program(), "--print"], machine.home()),
     );
-    assert_eq!(stderr.trim(), format!("atuin: continuing in {}", to.label()));
+    let branch = if from == Agent::Kimi {
+        "; along this machine's branch"
+    } else {
+        ""
+    };
+    assert_eq!(stderr.trim(), format!("atuin: continuing in {}{branch}", to.label()));
     let continued = machine.wait_for_child(to, &original.id);
     assert_eq!(continued["parent_kind"], "continuation");
     assert_eq!(continued["parent"]["harness"], from.harness());
@@ -1217,19 +1581,59 @@ fn threads_setup_rejects_an_unavailable_agent(#[case] args: &[&str], #[case] exp
     assert!(!env.socket().exists());
 }
 
+fn mark_historical(transcript: &Transcript) {
+    // Live capture allows two seconds of clock skew when checking modification times.
+    std::fs::File::options()
+        .write(true)
+        .open(&transcript.path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+}
+
+#[rstest]
+fn kimi_import_replays_history_once(project: TempDir) {
+    let mut machine = Machine::new();
+    let turns = [Turn::new(), Turn::new()];
+    let session = Transcript::create(machine.home(), Agent::Kimi, project.path(), &turns);
+    let other = Transcript::create(machine.home(), Agent::Claude, project.path(), &turns);
+    mark_historical(&session);
+    mark_historical(&other);
+    machine.start_daemon();
+    assert!(machine.sessions().is_empty());
+
+    let import = ["threads", "import", "--harness", "kimi"];
+    machine.run(&import);
+    machine.wait_until_said(&session.id, &said(&turns));
+    let before = machine.show(&session.id);
+    assert_eq!(ai::calls_in(&before).len(), turns.len());
+    machine.run(&import);
+    assert_eq!(machine.show(&session.id)["messages"], before["messages"]);
+    let sessions = machine.sessions();
+    assert_eq!(sessions.len(), 1, "{sessions:#?}");
+    assert_eq!(sessions[0]["session_id"], session.id);
+    assert_eq!(sessions[0]["title"], "Kimi fixture");
+    let found = machine.run(&[
+        "threads",
+        "search",
+        last_word(&turns[1].reply),
+        "--harness",
+        "kimi-code",
+        "--style",
+        "json",
+    ]);
+    let matches: Vec<serde_json::Value> = serde_json::from_str(&found).unwrap();
+    assert_eq!(matches.len(), 1, "{matches:#?}");
+    assert_eq!(matches[0]["session"]["session_id"], session.id);
+}
+
 struct SetupHome(common::FreshEnv);
 
 impl SetupHome {
     fn existing(&self, agent: Agent) -> Transcript {
         let home = self.0.home();
         let transcript = Transcript::create(home, agent, home, &[Turn::new()]);
-        // Live capture allows two seconds of clock skew when checking modification times.
-        std::fs::File::options()
-            .write(true)
-            .open(&transcript.path)
-            .unwrap()
-            .set_modified(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap();
+        mark_historical(&transcript);
         transcript
     }
 }
@@ -1245,6 +1649,41 @@ impl Drop for SetupHome {
 #[fixture]
 fn setup_home() -> SetupHome {
     SetupHome(common::FreshEnv::new())
+}
+
+#[rstest]
+fn kimi_setup_uses_the_configured_home(setup_home: SetupHome) {
+    use std::fs;
+
+    use serde_json::json;
+
+    let env = &setup_home.0;
+    env.write_config("auto_sync = false\n");
+    let other = setup_home.existing(Agent::Kimi);
+    let custom = env.home().join("custom");
+    let session = Transcript::create(&custom, Agent::Kimi, env.home(), &[Turn::new()]);
+    mark_historical(&session);
+    let home = custom.joined(".kimi-code");
+    let config = home.join("mcp.json");
+    let server = json!({"command": "keep", "args": ["--local"], "enabled": false});
+    fs::write(&config, json!({"mcpServers": {"other": server}}).to_string()).unwrap();
+    for expected in ["Registered MCP", "Kept existing MCP"] {
+        let mut cmd = env.atuin(&["threads", "setup", "--yes", "kimi"]);
+        cmd.env("KIMI_CODE_HOME", &home).env("PATH", env.home().join("bin"));
+        let out = common::output(cmd);
+        assert!(out.contains(expected), "{out}");
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        let servers = &saved["mcpServers"];
+        assert_eq!(servers["other"], server);
+        assert_eq!(servers["atuin"]["args"], json!(["mcp"]));
+        assert_eq!(
+            AbsPathBuf::canonicalize(servers["atuin"]["command"].as_str().unwrap()).unwrap(),
+            AbsPathBuf::canonicalize(env!("CARGO_BIN_EXE_atuin")).unwrap()
+        );
+        assert!(!env.home().join(".kimi-code/mcp.json").exists());
+        let sessions = env.run(&["threads", "list", "--style", "json"]);
+        assert!(sessions.contains(&session.id) && !sessions.contains(&other.id), "{sessions}");
+    }
 }
 
 #[rstest]
@@ -1379,6 +1818,7 @@ fn threads_setup_validates_every_mcp_config_before_writing(#[case] config: &str)
 #[case("copilot", ".copilot/mcp-config.json", "{}")]
 #[case("grok", ".grok/config.toml", "# keep\n")]
 #[case("hermes", ".hermes/config.yaml", "# keep\nmcp_servers:\n  other: {}\n")]
+#[case::kimi("kimi", ".kimi-code/mcp.json", r#"{"mcpServers":{"other":{"command":"keep"}}}"#)]
 #[case("kiro-cli", ".kiro/settings/mcp.json", "{}")]
 #[case("opencode", ".config/opencode/opencode.json", "{ // keep\n}")]
 #[case("pi", ".pi/agent/mcp.json", "{}")]

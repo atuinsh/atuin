@@ -257,6 +257,7 @@ impl AiSessionDatabase {
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         // Messages first: they reference their sessions.
         for sql in [
+            "DELETE FROM harness_replay",
             "DELETE FROM session_terms",
             "DELETE FROM msg_meta",
             "DELETE FROM messages",
