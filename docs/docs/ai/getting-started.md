@@ -12,9 +12,9 @@ finds to [Atuin's MCP server](mcp.md). Each connected agent can read your
 shell history, saved command output and conversations from other agents.
 [Amp needs a plugin](threads.md#amp) for live capture.
 
-If you already use [personal sync or Atuin Hub](threads.md#import-and-sync-choices),
-your settings may upload new and imported conversations automatically.
-Personal sync is end-to-end encrypted. Hub can read conversations uploaded to it.
+If you've already enabled [sync](threads.md#import-and-sync-choices),
+Atuin can upload new and imported conversations automatically.
+Sync is end-to-end encrypted.
 
 To install Atuin for Threads on macOS or Linux without changing your shell
 configuration, run:

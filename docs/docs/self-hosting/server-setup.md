@@ -1,7 +1,6 @@
 # Atuin Server
 
-While we offer a hosted, encrypted and secure server at [Atuin
-Hub](https://hub.atuin.sh/), you may still wish to host your own Atuin server.
+You can run your own sync server instead of using Atuin Cloud.
 
 ## Requirements
 

@@ -140,7 +140,7 @@ plugins:
         Atuin stores shell commands and coding agent conversations locally in SQLite.
         Press Ctrl+R to search shell history or run `atuin resume` to reopen a conversation
         with Atuin Threads. Connected agents can search both histories over MCP.
-        Personal sync is optional and end-to-end encrypted.
+        Sync is optional and end-to-end encrypted.
       sections:
         Overview:
           - index.md: Get started with shell history or Atuin Threads.
@@ -167,7 +167,7 @@ plugins:
           - configuration/key-binding.md: Custom up-arrow filter mode, disable up-arrow or ctrl-r, vim mode.
           - configuration/advanced-key-binding.md: Full keymap customization with emacs, vim-normal, vim-insert, and inspector modes.
         Reference:
-          - reference/account.md: The `atuin account` command - register, login, change password, delete, and link to Hub.
+          - reference/account.md: The `atuin account` command - register, sign in, change your password or delete your account.
           - reference/config.md: The `atuin config` command - get, set, list, and resolve configuration values.
           - reference/daemon.md: Background daemon for faster writes, auto-sync, and in-memory fuzzy search.
           - reference/doctor.md: Diagnose common problems and dump system info for bug reports.

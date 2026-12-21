@@ -39,8 +39,9 @@ Approve the plugin in `/hooks`, enable **Custom status line** in
 `/experimental` and select `atuin` in `/statusline`.
 
 The mod uses its own agent events to check sharing when directories change.
-It can also search Hub for related threads using words from failed commands'
-output. It doesn't enable shell capture or add commands to Atuin history.
+If you've enabled remote search, the mod can send words from failed commands'
+output to the server to find related threads. It doesn't enable shell capture
+or add commands to Atuin history.
 The [agent command hooks](../guide/agent-hooks.md) are a separate choice.
 
 ## Import and sync choices
@@ -53,21 +54,20 @@ to yes. Answering no leaves MCP and ongoing capture on. Setup skips the
 question when it finds nothing new. Run `atuin threads import` to check for
 missing messages in conversations that Atuin already knows.
 
-**Existing upload settings still apply.** Personal sync can automatically
-upload imported and new threads with end-to-end encryption. If you already
-upload threads to Hub, matching conversations can upload automatically too.
-Hub can read those uploads. Import alone doesn't trigger automatic sharing
-with teammates. Live capture can trigger your sharing rules. MCP can forward
-thread queries and their arguments to Hub. Your existing
+**Existing upload settings still apply.** Atuin Sync can automatically
+upload imported and new threads with end-to-end encryption. If you've also
+configured separate uploads for team sharing, the receiving server can read
+those copies. Import alone doesn't share threads with teammates. Live capture
+can trigger your sharing rules. Your existing
 [MCP feedback setting](./mcp.md#atuin_submit_feedback) also applies.
 
 After enabling capture for the first time with default sync settings and no
 signed-in account, setup asks **Sync your threads across machines? [y/N]**.
-The default is no. Personal sync includes threads, shell history, scripts,
+The default is no. Sync includes threads, shell history, scripts,
 key-value data and any saved aliases and variables. If you answer yes, setup
 shows how to finish separately with `atuin register` for a new account or
 `atuin login` for an existing account. Setup keeps your
-[personal sync](../guide/sync.md) and Hub settings unchanged.
+[sync](../guide/sync.md) and upload settings unchanged.
 
 If either standard input or standard output is redirected, setup skips both
 questions and historical import. To import without prompts, run
@@ -91,7 +91,8 @@ With `enabled = true` under `[threads]`, the Atuin daemon records the sessions
 of your AI coding agents across **12 supported harnesses** (Claude Code, Codex,
 opencode, GitHub Copilot CLI, Antigravity (`agy`), Grok Build, Hermes Agent,
 Kiro, Pi, oh-my-pi (`omp`), Mistral Vibe, and Amp) as threads into the encrypted
-record store. If you enable personal sync, Atuin syncs them end-to-end encrypted like your shell history.
+record store. If you enable sync, Atuin encrypts both threads and shell history
+end to end before uploading them.
 `atuin threads` lists, shows, searches, imports, and follows them; `atuin resume`
 picks and resumes them across machines or agents; and `atuin mcp` exposes them
 to any MCP-compatible agent.
@@ -122,8 +123,6 @@ agent's, with `--harness`), and running it again imports only what's new.
   register Atuin's local stdio MCP server (`atuin_threads_search`,
   `atuin_threads_list`, `atuin_threads_read`, `atuin_history`, `atuin_output`,
   `atuin_output_search`) with any of the 12 supported agents.
-- **Atuin Hub for teams:** Opt-in web UI and organization-wide MCP search via
-  `atuin setup --hub` (configured per repository with `.atuin.lua`).
 
 | Agent | `--harness` / alias | Capture & search | Native resume | E2EE sync & cross-machine restore | Fork & `--in` target | Agent command hooks | MCP (`atuin mcp`) |
 | --- | --- | --- | --- | --- | --- | --- | --- |

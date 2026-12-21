@@ -6,7 +6,7 @@ so it can search both. For example, Claude Code can look up which tests Codex
 ran and which ones failed.
 
 Atuin stores your history locally in SQLite, so you can search it offline
-without an account. Personal sync is optional and end-to-end encrypted.
+without an account. Sync is optional and end-to-end encrypted.
 
 ## Quickstart
 
