@@ -1,33 +1,32 @@
 # Atuin Docs
 
-Atuin records your shell history and your AI coding agent sessions (Atuin Threads) into
-local SQLite databases. Threads captures every prompt, reply and tool call from Claude Code,
-Codex, opencode and other agents, so you can search them and resume them on another machine
-or in another agent. A built-in MCP server lets agents search all of it, and agent hooks
-record the shell commands agents run. Shell history adds context (cwd, exit code, duration,
-hostname), and everything can sync across machines with end-to-end encryption.
+Atuin stores shell commands and coding agent conversations locally in SQLite.
+Press Ctrl+R to search shell history or run `atuin resume` to reopen a conversation
+with Atuin Threads. Connected agents can search both histories over MCP.
+Personal sync is optional and end-to-end encrypted.
 
 
 ## Overview
 
-- [Home](https://docs.atuin.sh/latest/index.md): Getting started with Atuin - quickstart, supported shells, and links.
+- [Home](https://docs.atuin.sh/latest/index.md): Get started with shell history or Atuin Threads.
 - [Supported platforms](https://docs.atuin.sh/latest/support/index.md): Support tiers and the platform/shell/feature matrix - which shells, OSes, terminals, and AI agents are supported and how well.
 
 ## AI agents
 
-- [Threads](https://docs.atuin.sh/latest/ai/threads/index.md): Threads - search and resume the AI coding-agent sessions the daemon captures, and rebuild their index.
-- [MCP Server](https://docs.atuin.sh/latest/ai/mcp/index.md): Built-in MCP server exposing history search and command output to Claude Code, Cursor, and other AI tools.
-- [AI Agent Hooks](https://docs.atuin.sh/latest/guide/agent-hooks/index.md): Capture commands from AI coding agents (Claude Code, Codex, opencode, pi) and filter by author.
+- [Threads quickstart](https://docs.atuin.sh/latest/ai/getting-started/index.md): Set up Atuin Threads and resume a coding agent session.
+- [Capture, search and resume](https://docs.atuin.sh/latest/ai/threads/index.md): Threads - search and resume the AI coding-agent sessions the daemon captures, and rebuild their index.
+- [MCP server](https://docs.atuin.sh/latest/ai/mcp/index.md): Let connected agents search past conversations, shell history and saved command output.
+- [Record commands run by agents](https://docs.atuin.sh/latest/guide/agent-hooks/index.md): Capture commands from AI coding agents (Claude Code, Codex, opencode, pi) and filter by author.
 
 ## Guide
 
-- [Getting Started](https://docs.atuin.sh/latest/guide/getting-started/index.md): First steps - install, import history, and start using Atuin.
+- [Shell history quickstart](https://docs.atuin.sh/latest/guide/getting-started/index.md): Set up shell history and find a command with Ctrl+R.
 - [Installation](https://docs.atuin.sh/latest/guide/installation/index.md): Install via script, Homebrew, WinGet, Cargo, Nix, or from source.
 - [Setting up sync](https://docs.atuin.sh/latest/guide/sync/index.md): Register an account and set up end-to-end encrypted history sync.
 - [Import existing history](https://docs.atuin.sh/latest/guide/import/index.md): Import existing shell history from bash, zsh, fish, and others.
 - [Basic usage](https://docs.atuin.sh/latest/guide/basic-usage/index.md): What Atuin records, how to use the TUI, and common config tweaks.
 - [Advanced usage](https://docs.atuin.sh/latest/guide/advanced-usage/index.md): Filter modes (global, host, session, directory, workspace) and search modes (prefix, fulltext, fuzzy, daemon-fuzzy).
-- [Shell Integration](https://docs.atuin.sh/latest/guide/shell-integration/index.md): How shell hooks work, environment variables, and embedded terminals.
+- [Shell integration](https://docs.atuin.sh/latest/guide/shell-integration/index.md): How shell hooks work, environment variables, and embedded terminals.
 - [Keeping secrets out](https://docs.atuin.sh/latest/guide/excluding-commands/index.md): Keep commands, their output, credential files and your own secrets out of history, captured output and threads, by goal - ignorespace, history_filter, cwd_filter, command_filter, sensitive_files, redact_patterns, capture_tools.
 - [Capturing command output](https://docs.atuin.sh/latest/guide/output-capture/index.md): Capture what each command printed - setup, reading and searching it, what's kept, privacy, and disk retention.
 - [Deleting history](https://docs.atuin.sh/latest/guide/delete-history/index.md): Delete single entries, bulk delete by query, remove duplicates, or wipe everything.

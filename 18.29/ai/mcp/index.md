@@ -1,14 +1,18 @@
-# MCP Server
+# Atuin MCP server
 
-Atuin ships with a built-in [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server, giving AI agents like Claude Code, Codex, Hermes Agent, Kiro CLI, Mistral Vibe, opencode, pi and Cursor access to your shell history. Your agent can look up commands you've run before, check whether they succeeded, and — with [output capture](https://docs.atuin.sh/latest/guide/output-capture/index.md) set up — read what they printed, or search that output for something it remembers seeing.
+Atuin's [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server lets a connected agent search and read conversations recorded by [Atuin Threads](https://docs.atuin.sh/latest/ai/threads/index.md). For example, Claude Code can look up which tests Codex ran and what they returned without leaving your current conversation.
 
-The history, output and [thread](https://docs.atuin.sh/latest/ai/threads/index.md) tools are read-only. Your agent can read their results, but it can't use these tools to change or delete your history. The optional [feedback tool](#atuin_submit_feedback) sends a message to the Atuin team.
+Your agent can also search shell history, check a command's exit code and read saved output if you enabled [output capture](https://docs.atuin.sh/latest/guide/output-capture/index.md).
+
+The history, output and thread tools are read-only. Your agent can't use them to change or delete your history. The optional [feedback tool](#atuin_submit_feedback) sends a message to the Atuin team.
 
 ## Quick start
 
-Run `atuin threads setup` to enable [Threads](https://docs.atuin.sh/latest/ai/threads/index.md) and register local MCP for every detected supported agent. Builds that include the [Atuin mod](https://docs.atuin.sh/latest/ai/threads/#the-atuin-mod) install it where supported. Setup offers to import new local conversations. Use `atuin threads setup claude-code` to limit MCP, the mod and import to Claude Code. Ongoing capture covers all supported agents. MCP can read threads across agents, shell history and saved command output.
+If you [set up Threads](https://docs.atuin.sh/latest/ai/getting-started/index.md), restart your agent to load the MCP server. Otherwise, run `atuin threads setup` to enable [Threads](https://docs.atuin.sh/latest/ai/threads/index.md) and register local MCP for every detected supported agent. Builds that include the [Atuin mod](https://docs.atuin.sh/latest/ai/threads/#the-atuin-mod) install it where supported. Setup offers to import new local conversations. Use `atuin threads setup claude-code` to limit MCP, the mod and import to Claude Code. Ongoing capture covers all supported agents. MCP can read threads across agents, shell history and saved command output.
 
 With redirected input or output, setup skips import. Pass `--yes` to include local conversations without prompting. [Existing sync and Hub upload rules](https://docs.atuin.sh/latest/ai/threads/#import-and-sync-choices) apply either way.
+
+### Register MCP without setting up Threads
 
 To register MCP on its own, run
 
