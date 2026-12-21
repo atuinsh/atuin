@@ -25,10 +25,11 @@ pub enum Agent {
     Kiro,
     Opencode,
     Pi,
+    Autolith,
 }
 
 impl Agent {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Claude,
         Self::Codex,
         Self::Copilot,
@@ -37,6 +38,7 @@ impl Agent {
         Self::Kiro,
         Self::Opencode,
         Self::Pi,
+        Self::Autolith,
     ];
 
     /// The `harness` atuin's JSON output names it by.
@@ -50,6 +52,7 @@ impl Agent {
             Self::Kiro => "kiro",
             Self::Opencode => "opencode",
             Self::Pi => "pi",
+            Self::Autolith => "autolith",
         }
     }
 
@@ -64,6 +67,7 @@ impl Agent {
             Self::Kiro => "kiro-cli",
             Self::Opencode => "opencode",
             Self::Pi => "pi",
+            Self::Autolith => "autolith",
         }
     }
 
@@ -76,6 +80,7 @@ impl Agent {
             Self::Hermes => "terminal",
             Self::Kiro => "execute_bash",
             Self::Copilot | Self::Opencode | Self::Pi => "bash",
+            Self::Autolith => "resource.read",
         }
     }
 
@@ -90,6 +95,7 @@ impl Agent {
             Self::Kiro => "Kiro",
             Self::Opencode => "opencode",
             Self::Pi => "Pi",
+            Self::Autolith => "Autolith",
         }
     }
 
@@ -102,6 +108,9 @@ impl Agent {
             Self::Hermes => format!("local-{}", sha256_hex(uuid.as_simple().to_string())),
             Self::Kiro => format!("sess_{}", uuid::Uuid::new_v4()),
             Self::Opencode => format!("ses_{}", uuid.as_simple()),
+            // Autolith names a channel with a short Base58-like id; the reader only needs a
+            // plain directory name.
+            Self::Autolith => uuid.as_simple().to_string()[..7].to_owned(),
             _ => uuid.as_hyphenated().to_string(),
         }
     }
@@ -118,6 +127,7 @@ impl Agent {
             Self::Kiro => home.join(".kiro/sessions"),
             Self::Opencode => home.join(".local/share/opencode/opencode.db"),
             Self::Pi => home.join(".pi/agent/sessions"),
+            Self::Autolith => home.join(".local/share/autolith/conversations"),
         }
     }
 
@@ -213,6 +223,26 @@ fn short() -> String {
     atuin_common::utils::uuid_v7().as_simple().to_string()
 }
 
+/// `text` as an Autolith S-expression string.
+fn sexp_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A timestamp as Autolith's Common Lisp universal time, in seconds since 1900-01-01.
+fn autolith_time(at: Timestamp) -> i64 {
+    at.as_second() + 2_208_988_800
+}
+
 impl Transcript {
     /// Write a new session of `agent`, working in `cwd`, under `home`.
     pub fn create(home: &Path, agent: Agent, cwd: &Path, turns: &[Turn]) -> Self {
@@ -243,6 +273,9 @@ impl Transcript {
                 .joined("chat_history.jsonl"),
             Agent::Kiro => {
                 agent.root(home).joined(kiro_bucket(cwd)).joined(&id).joined("messages.jsonl")
+            }
+            Agent::Autolith => {
+                agent.root(home).joined(&id).joined("00000000000000000001.sexp")
             }
             Agent::Hermes | Agent::Opencode => agent.root(home),
         };
@@ -298,6 +331,7 @@ impl Transcript {
             }
             Agent::Hermes => transcript.create_hermes(cwd, started),
             Agent::Kiro => transcript.create_kiro(home, cwd, started),
+            Agent::Autolith => transcript.create_autolith(cwd, started),
             Agent::Claude | Agent::Pi | Agent::Codex => {
                 fs::create_dir_all(transcript.path.parent().unwrap()).unwrap();
                 let header = match agent {
@@ -445,6 +479,14 @@ impl Transcript {
             let id = id.to_owned();
             return Some(Self { agent, id, path });
         }
+        if agent == Agent::Autolith {
+            let path = agent.root(home).joined(id).joined("00000000000000000001.sexp");
+            return path.is_file().then(|| Self {
+                agent,
+                id: id.to_owned(),
+                path,
+            });
+        }
         // Kiro buckets sessions by the directory they started in, which only the session says.
         if agent == Agent::Kiro {
             let buckets = fs::read_dir(agent.root(home)).ok()?;
@@ -553,7 +595,83 @@ impl Transcript {
             Agent::Kiro => self.append_kiro(cwd, turns),
             Agent::Pi => self.append_pi(turns),
             Agent::Opencode => self.append_opencode(cwd, turns),
+            Agent::Autolith => self.append_autolith(turns),
         }
+    }
+
+    /// The header of an Autolith conversation file, as `capture.md` §2.1 quotes it.
+    fn create_autolith(&self, cwd: &Path, started: Timestamp) {
+        fs::create_dir_all(self.path.parent().unwrap()).unwrap();
+        let at = autolith_time(started);
+        let dir = cwd.display().to_string();
+        let text = format!(
+            "(:CONVERSATION :VERSION 2 :ID #1={id} :CREATED-AT {at} :DIRECTORY \
+             #A(({len}) BASE-CHAR . {dir}) :PROMPT-CACHE-KEY #1# :TITLE NIL :TITLE-SOURCE NIL \
+             :MODEL \"atuin-e2e\" :MODEL-PROVIDER \"autolith\")\n\
+             (:CONFIGURATION :SEQ 1 :TIME {at} :MODEL \"atuin-e2e\" :MODEL-PROVIDER \"autolith\")\n",
+            id = sexp_string(&self.id),
+            dir = sexp_string(&dir),
+            len = dir.len(),
+        );
+        fs::write(&self.path, text).unwrap();
+    }
+
+    /// Append Autolith records for `turns`: each one a prompt, a reasoning item, a reply item and
+    /// the provider record carrying the turn's usage.
+    fn append_autolith(&self, turns: &[Turn]) {
+        let mut text = fs::read_to_string(&self.path).unwrap();
+        let mut seq = text
+            .split(":SEQ ")
+            .skip(1)
+            .filter_map(|rest| rest.split_whitespace().next()?.parse::<i64>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        for turn in turns {
+            let at = autolith_time(tick());
+            let user_seq = seq;
+            seq += 1;
+            let reasoning_seq = seq;
+            seq += 1;
+            let reply_seq = seq;
+            seq += 1;
+            let provider_seq = seq;
+            seq += 1;
+            let prompt_id = uuid::Uuid::new_v4().to_string();
+            let response_id = format!("resp-{}", short());
+            let user_wire = json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": turn.prompt}],
+            });
+            let reasoning_wire = json!({"type": "reasoning_content", "content": turn.thinking});
+            let reply_wire = json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": turn.reply}],
+            });
+            text.push_str(&format!(
+                "(:MESSAGE :SEQ {user_seq} :TIME {at} :ROLE :USER :CONTENT {content} \
+                 :SUBMISSION (:ID {id}) :WIRE-JSON {wire})\n\
+                 (:PROVIDER-ITEM :SEQ {reasoning_seq} :TIME {at} :WIRE-JSON {reasoning} \
+                 :TOOL-LABEL NIL)\n\
+                 (:PROVIDER-ITEM :SEQ {reply_seq} :TIME {at} :WIRE-JSON {reply} \
+                 :TOOL-LABEL NIL)\n\
+                 (:PROVIDER :SEQ {provider_seq} :TIME {at} :METADATA \
+                 (:REQUEST-NUMBER 1 :RESPONSE-ID {response} :USAGE \
+                 ((\"completion_tokens\" 5) \
+                 (\"completion_tokens_details\" ((\"reasoning_tokens\" 2))) \
+                 (\"input_tokens\" 10) (\"output_tokens\" 5) (\"prompt_tokens\" 10) \
+                 (\"total_tokens\" 15)) :REQUEST-IDENTITY (:AUTOLITH \"atuin-e2e\")))\n",
+                content = sexp_string(&turn.prompt),
+                id = sexp_string(&prompt_id),
+                wire = sexp_string(&user_wire.to_string()),
+                reasoning = sexp_string(&reasoning_wire.to_string()),
+                reply = sexp_string(&reply_wire.to_string()),
+                response = sexp_string(&response_id),
+            ));
+        }
+        fs::write(&self.path, text).unwrap();
     }
 
     /// The last line of the transcript that has `key`, as the agent finds where to go on from.

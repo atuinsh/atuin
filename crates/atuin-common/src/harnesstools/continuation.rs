@@ -486,6 +486,7 @@ impl Rows<'_> {
             // Copilot and Hermes answer each call with a result row of its own, as pi does.
             AnyHarness::Amp(_)
             | AnyHarness::Antigravity(_)
+            | AnyHarness::Autolith(_)
             | AnyHarness::ClaudeCode(_)
             | AnyHarness::Pi(_)
             | AnyHarness::Copilot(_)
@@ -844,6 +845,7 @@ impl Ids {
             }
             AnyHarness::Amp(_)
             | AnyHarness::Antigravity(_)
+            | AnyHarness::Autolith(_)
             | AnyHarness::ClaudeCode(_)
             | AnyHarness::Copilot(_)
             | AnyHarness::Vibe(_) => Uuid::new_v4().to_string(),
@@ -869,6 +871,7 @@ impl Ids {
                 AnyHarness::Hermes(_) => Uuid::new_v4().as_simple().to_string(),
                 AnyHarness::Amp(_)
                 | AnyHarness::Antigravity(_)
+                | AnyHarness::Autolith(_)
                 | AnyHarness::ClaudeCode(_)
                 | AnyHarness::Copilot(_)
                 | AnyHarness::Grok(_)

@@ -44,6 +44,7 @@ impl Caller<'_> {
             "codex-mcp-client" => Some(HarnessKind::Codex),
             "grok" | "grok-cli" | "grok-build" => Some(HarnessKind::Grok),
             "opencode" => Some(HarnessKind::Opencode),
+            "autolith" => Some(HarnessKind::Autolith),
             _ => None,
         }
     }
@@ -201,6 +202,7 @@ mod tests {
     #[case::codex("codex-mcp-client", Some(HarnessKind::Codex))]
     #[case::grok("grok-cli", Some(HarnessKind::Grok))]
     #[case::opencode("opencode", Some(HarnessKind::Opencode))]
+    #[case::autolith("autolith", Some(HarnessKind::Autolith))]
     #[case::cursor("cursor-vscode", None)]
     fn maps_client_names_to_harnesses(#[case] name: &str, #[case] want: Option<HarnessKind>) {
         let own = OwnSession::default();

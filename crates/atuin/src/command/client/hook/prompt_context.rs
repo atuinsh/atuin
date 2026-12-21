@@ -55,7 +55,7 @@ pub const fn context_output(harness: AnyHarness) -> Option<ContextOutput> {
         | AnyHarness::Pi(_)
         | AnyHarness::Amp(_)
         | AnyHarness::Opencode(_) => Some(ContextOutput::PlainText),
-        AnyHarness::Grok(_) | AnyHarness::Antigravity(_) => None,
+        AnyHarness::Grok(_) | AnyHarness::Antigravity(_) | AnyHarness::Autolith(_) => None,
     }
 }
 

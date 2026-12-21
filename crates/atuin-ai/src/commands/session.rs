@@ -199,6 +199,7 @@ pub enum HarnessArg {
     #[value(alias = "agy")]
     #[serde(alias = "agy")]
     Antigravity,
+    Autolith,
 }
 
 impl From<HarnessArg> for HarnessKind {
@@ -216,6 +217,7 @@ impl From<HarnessArg> for HarnessKind {
             HarnessArg::Amp => Self::Amp,
             HarnessArg::Vibe => Self::Vibe,
             HarnessArg::Antigravity => Self::Antigravity,
+            HarnessArg::Autolith => Self::Autolith,
         }
     }
 }
@@ -1337,6 +1339,7 @@ fn harness_color(harness: HarnessKind) -> Ansi {
         HarnessKind::Hermes => Ansi::Yellow,
         HarnessKind::Vibe => Ansi::Red,
         HarnessKind::Antigravity => Ansi::Blue,
+        HarnessKind::Autolith => Ansi::Blue,
         HarnessKind::Opencode => Ansi::Cyan,
         HarnessKind::Pi => Ansi::Yellow,
         HarnessKind::Omp => Ansi::Red,
@@ -1412,6 +1415,7 @@ pub fn harness_name(harness: HarnessKind) -> &'static str {
         HarnessKind::Hermes => "hermes",
         HarnessKind::Vibe => "vibe",
         HarnessKind::Antigravity => "antigravity",
+        HarnessKind::Autolith => "autolith",
         HarnessKind::Opencode => "opencode",
         HarnessKind::Pi => "pi",
         HarnessKind::Omp => "omp",
@@ -1781,6 +1785,7 @@ mod tests {
     #[case(HarnessKind::Opencode)]
     #[case(HarnessKind::Pi)]
     #[case(HarnessKind::Omp)]
+    #[case(HarnessKind::Autolith)]
     fn a_harness_is_named_as_listed(#[case] kind: HarnessKind) {
         use clap::ValueEnum;
         let parsed = HarnessArg::from_str(harness_name(kind), false).unwrap();
@@ -2013,6 +2018,7 @@ mod tests {
     #[rstest]
     #[case(HarnessKind::ClaudeCode, "claude-code")]
     #[case(HarnessKind::Pi, "pi")]
+    #[case(HarnessKind::Autolith, "autolith")]
     #[case(HarnessKind::Unknown, "unknown")]
     fn harness_name_maps_known_and_unknown(#[case] harness: HarnessKind, #[case] expected: &str) {
         assert_eq!(harness_name(harness), expected);

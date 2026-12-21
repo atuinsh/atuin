@@ -8,6 +8,9 @@ use futures::{StreamExt, TryStreamExt};
 use crate::harnesstools::antigravity::session::{
     AntigravityListener, AntigravitySession, AntigravitySessions,
 };
+use crate::harnesstools::autolith::session::{
+    AutolithListener, AutolithSession, AutolithSessions,
+};
 use crate::harnesstools::ccode::session::{CcodeListener, CcodeSession, CcodeSessions};
 use crate::harnesstools::codex::session::{CodexListener, CodexSession, CodexSessions};
 use crate::harnesstools::copilot::session::{CopilotListener, CopilotSession, CopilotSessions};
@@ -87,6 +90,7 @@ pub enum AnySessions {
     Grok(GrokSessions),
     Hermes(HermesSessions),
     Antigravity(AntigravitySessions),
+    Autolith(AutolithSessions),
     Kiro(KiroSessions),
     Opencode(OpencodeSessions),
     Pi(PiSessions),
@@ -141,6 +145,7 @@ pub enum AnyListener {
     Grok(GrokListener),
     Hermes(HermesListener),
     Antigravity(AntigravityListener),
+    Autolith(AutolithListener),
     Kiro(KiroListener),
     Opencode(OpencodeListener),
     Pi(PiListener),
@@ -188,6 +193,7 @@ pub enum AnySession {
     Grok(GrokSession),
     Hermes(HermesSession),
     Antigravity(AntigravitySession),
+    Autolith(AutolithSession),
     Kiro(KiroSession),
     Opencode(OpencodeSession),
     Pi(PiSession),

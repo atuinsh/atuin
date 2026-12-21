@@ -1986,6 +1986,7 @@ impl AiSessionDatabase {
             10 => Ok(HarnessKind::Hermes),
             11 => Ok(HarnessKind::Vibe),
             12 => Ok(HarnessKind::Antigravity),
+            13 => Ok(HarnessKind::Autolith),
             other => Err(DbError::UnknownHarness(other)),
         }
     }
@@ -3605,6 +3606,95 @@ mod tests {
         assert_eq!(
             count("SELECT count(*) FROM pragma_table_info('messages') WHERE name = 'blocks'"),
             1
+        );
+    }
+
+    /// Migration 17 relabels Unknown sessions as Autolith without wiping the rest of the projection:
+    /// only their rows go, and only the `ai-session` watermarks of the hosts they came from are
+    /// forgotten, so the next reprojection replays those hosts' records. With no Unknown session
+    /// nothing changes, including the generation the published search index checks.
+    #[rstest]
+    #[case::with_unknown(true)]
+    #[case::without_unknown(false)]
+    fn the_autolith_migration_relabels_only_unknown_sessions(#[case] unknown: bool) {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for migration in [
+            include_str!("migrations/0001_init.sql"),
+            include_str!("migrations/0002_message_blocks.sql"),
+            include_str!("migrations/0003_message_provider.sql"),
+            include_str!("migrations/0004_drop_api_request_blobs.sql"),
+            include_str!("migrations/0005_reproject_for_kiro.sql"),
+            include_str!("migrations/0006_reproject_for_hermes.sql"),
+            include_str!("migrations/0007_reproject_for_vibe.sql"),
+            include_str!("migrations/0008_reproject_for_antigravity.sql"),
+            include_str!("migrations/0009_reproject_for_synthetic_rows.sql"),
+            include_str!("migrations/0010_fast_search.sql"),
+            include_str!("migrations/0011_binary_uuids.sql"),
+            include_str!("migrations/0013_unindexed_message_ids.sql"),
+            include_str!("migrations/0016_thread_search.sql"),
+        ] {
+            conn.execute_batch(migration).unwrap();
+        }
+        let schema = "INSERT INTO interned (id, value) VALUES
+                (1, '\"User\"'),
+                (2, '0190aaaa-0000-7000-8000-0000000000aa'),
+                (3, '0190aaaa-0000-7000-8000-0000000000bb');
+             INSERT INTO sessions (id, harness, session_id, atuin_id, host_id, started_at, updated_at)
+                VALUES (2, 1, 'known-1', x'01', '0190aaaa-0000-7000-8000-0000000000bb', 1, 1);
+             INSERT INTO messages (seq, id, harness, session, source_key, timestamp, role, content, host, blocks)
+                VALUES (2, x'02', 1, 2, 'm2', 2, 1, '[]', 3, 0);
+             INSERT INTO msg_meta (seq, session, role, blocks) VALUES (2, 2, 1, 0);
+             INSERT INTO session_terms (session, changed, meta) VALUES (2, 2, '');
+             INSERT INTO calls (harness, turn_id, scope, session_id, usage_input, usage_output, usage_cache_read, usage_cache_write, usage_reasoning)
+                VALUES (1, 'turn-known', '', 'known-1', 0, 0, 0, 0, 0);
+             INSERT INTO reproject_watermark (host, tag, idx, record_id) VALUES
+                ('0190aaaa-0000-7000-8000-0000000000bb', 'ai-session', 9, '0190aaaa-0000-7000-8000-0000000000cc'),
+                ('0190aaaa-0000-7000-8000-0000000000aa', 'ai-session', 3, '0190aaaa-0000-7000-8000-0000000000dd'),
+                ('0190aaaa-0000-7000-8000-0000000000aa', 'history', 4, '0190aaaa-0000-7000-8000-0000000000ee');";
+        conn.execute_batch(schema).unwrap();
+        if unknown {
+            conn.execute_batch(
+                "INSERT INTO sessions (id, harness, session_id, atuin_id, host_id, started_at, updated_at)
+                    VALUES (1, 0, 'unknown-1', x'03', '0190aaaa-0000-7000-8000-0000000000aa', 1, 1);
+                 INSERT INTO messages (seq, id, harness, session, source_key, timestamp, role, content, host, blocks)
+                    VALUES (1, x'04', 0, 1, 'm1', 1, 1, '[]', 2, 0);
+                 INSERT INTO msg_meta (seq, session, role, blocks) VALUES (1, 1, 1, 0);
+                 INSERT INTO session_terms (session, changed, meta) VALUES (1, 1, '');
+                 INSERT INTO calls (harness, turn_id, scope, session_id, usage_input, usage_output, usage_cache_read, usage_cache_write, usage_reasoning)
+                    VALUES (0, 'turn-unknown', '', 'unknown-1', 0, 0, 0, 0, 0);
+                 INSERT INTO regrouped (session) VALUES (1);",
+            )
+            .unwrap();
+        }
+        conn.execute_batch("UPDATE projection_state SET generation = 5 WHERE id = 0").unwrap();
+
+        conn.execute_batch(include_str!("migrations/0017_reproject_for_autolith.sql")).unwrap();
+
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT count(*) FROM sessions"), 1);
+        assert_eq!(count("SELECT count(*) FROM messages"), 1);
+        assert_eq!(count("SELECT count(*) FROM msg_meta"), 1);
+        assert_eq!(count("SELECT count(*) FROM session_terms"), 1);
+        assert_eq!(count("SELECT count(*) FROM calls"), 1);
+        assert_eq!(count("SELECT count(*) FROM regrouped"), 0);
+        assert_eq!(
+            count("SELECT count(*) FROM reproject_watermark WHERE host = \
+                   '0190aaaa-0000-7000-8000-0000000000bb' AND tag = 'ai-session'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM reproject_watermark WHERE host = \
+                   '0190aaaa-0000-7000-8000-0000000000aa' AND tag = 'ai-session'"),
+            if unknown { 0 } else { 1 }
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM reproject_watermark WHERE host = \
+                   '0190aaaa-0000-7000-8000-0000000000aa' AND tag = 'history'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT generation FROM projection_state WHERE id = 0"),
+            if unknown { 6 } else { 5 }
         );
     }
 
@@ -5937,7 +6027,7 @@ mod tests {
     }
 
     /// The newest schema. Only a packed database runs migrations 14 and 15 on the way there.
-    const SCHEMA_VERSION: i64 = 16;
+    const SCHEMA_VERSION: i64 = 17;
 
     #[rstest]
     #[case::per_row(ContentFormat::PerRow)]

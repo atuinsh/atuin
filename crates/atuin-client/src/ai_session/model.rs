@@ -49,6 +49,7 @@ pub enum HarnessKind {
     Hermes = 10,
     Vibe = 11,
     Antigravity = 12,
+    Autolith = 13,
     /// No harness atuin knows: unstated, or one a newer atuin added, whose records name it.
     #[serde(other)]
     Unknown = 0,
@@ -59,6 +60,7 @@ impl From<&AnyHarness> for HarnessKind {
         match value {
             AnyHarness::Amp(_) => Self::Amp,
             AnyHarness::Antigravity(_) => Self::Antigravity,
+            AnyHarness::Autolith(_) => Self::Autolith,
             AnyHarness::ClaudeCode(_) => Self::ClaudeCode,
             AnyHarness::Codex(_) => Self::Codex,
             AnyHarness::Copilot(_) => Self::Copilot,
@@ -81,11 +83,13 @@ impl HarnessKind {
     #[must_use]
     pub fn harness(self) -> Option<AnyHarness> {
         use atuin_common::harnesstools::{
-            amp, antigravity, ccode, codex, copilot, grok, hermes, kiro, opencode, pi, vibe,
+            amp, antigravity, autolith, ccode, codex, copilot, grok, hermes, kiro, opencode, pi,
+            vibe,
         };
         match self {
             Self::Amp => Some(AnyHarness::Amp(amp::Amp)),
             Self::Antigravity => Some(AnyHarness::Antigravity(antigravity::Antigravity)),
+            Self::Autolith => Some(AnyHarness::Autolith(autolith::Autolith)),
             Self::ClaudeCode => Some(AnyHarness::ClaudeCode(ccode::Ccode)),
             Self::Codex => Some(AnyHarness::Codex(codex::Codex)),
             Self::Copilot => Some(AnyHarness::Copilot(copilot::Copilot)),
@@ -750,6 +754,7 @@ mod tests {
     #[case::hermes(HarnessKind::Hermes, true)]
     #[case::vibe(HarnessKind::Vibe, true)]
     #[case::antigravity(HarnessKind::Antigravity, true)]
+    #[case::autolith(HarnessKind::Autolith, true)]
     #[case::unknown(HarnessKind::Unknown, false)]
     fn a_kind_has_harness_tools_only_when_atuin_knows_the_harness(
         #[case] kind: HarnessKind,
@@ -855,6 +860,7 @@ mod tests {
     #[case::kiro(HarnessKind::Kiro, None, None, RecordVersion::V5)]
     #[case::continued_from_kiro(HarnessKind::Pi, Some(HarnessKind::Kiro), None, RecordVersion::V5)]
     #[case::hermes(HarnessKind::Hermes, None, None, RecordVersion::V5)]
+    #[case::autolith(HarnessKind::Autolith, None, None, RecordVersion::V5)]
     #[case::grok_continued_from_amp(
         HarnessKind::Grok,
         Some(HarnessKind::Amp),

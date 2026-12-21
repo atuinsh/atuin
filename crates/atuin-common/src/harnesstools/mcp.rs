@@ -10,6 +10,7 @@ use toml_edit::{DocumentMut, Item};
 use super::Harness;
 use super::amp::{self, Amp};
 use super::antigravity::Antigravity;
+use super::autolith::{self, Autolith};
 use super::ccode::Ccode;
 use super::cli::{self, CliError};
 use super::codex::{self, Codex};
@@ -78,6 +79,9 @@ pub enum InstallMcpError {
         key: &'static str,
         cause: HermesCliError,
     },
+
+    #[error("{0}")]
+    Unsupported(&'static str),
 }
 
 impl From<CliError> for InstallMcpError {
@@ -121,6 +125,12 @@ pub trait InstallMcp: Harness {
     /// starting their executables. It does not check whether the atuin server is registered.
     fn has_mcp_config(&self) -> bool {
         self.mcp_config_path().is_file()
+    }
+
+    /// Whether Atuin can register its MCP server with this harness. Setup leaves a harness whose
+    /// config it cannot write alone, keeping whatever registration the user made by hand.
+    fn offers_mcp(&self) -> bool {
+        true
     }
 
     /// The program that [`Self::install_mcp`] runs to register the server. That program has to be
@@ -188,6 +198,34 @@ impl InstallMcp for Antigravity {
 
     async fn uninstall_mcp(&self) -> Result<bool, InstallMcpError> {
         remove_from_config(&self.mcp_config_path(), "mcpServers").await
+    }
+}
+
+impl InstallMcp for Autolith {
+    /// Autolith reads `${XDG_CONFIG_HOME:-~/.config}/autolith/mcp.sexp`, a Lisp S-expression
+    /// manifest. This build does not write it yet.
+    fn mcp_config_path(&self) -> PathBuf {
+        autolith::config_dir().joined("mcp.sexp")
+    }
+
+    fn mcp_program(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn offers_mcp(&self) -> bool {
+        false
+    }
+
+    async fn install_mcp(&self) -> Result<(), InstallMcpError> {
+        Err(InstallMcpError::Unsupported("Autolith MCP configuration can't be written yet"))
+    }
+
+    async fn has_mcp(&self) -> Result<bool, InstallMcpError> {
+        Ok(false)
+    }
+
+    async fn uninstall_mcp(&self) -> Result<bool, InstallMcpError> {
+        Ok(false)
     }
 }
 
@@ -1125,6 +1163,7 @@ impl Registration {
         let bytes = read.as_deref().unwrap_or_default();
         let atuin = executable().await?;
         let text = match agent {
+            AnyHarness::Autolith(_) => return Ok(None),
             AnyHarness::Codex(_) | AnyHarness::Grok(_) | AnyHarness::Vibe(_) => {
                 toml_registration(&path, bytes, atuin, matches!(agent, AnyHarness::Vibe(_)))?
             }
@@ -1325,6 +1364,21 @@ mod tests {
         ".hermes/config.yaml"
     };
 
+    /// Autolith's MCP manifest is not written in this build, so setup leaves it alone.
+    #[rstest]
+    #[tokio::test]
+    async fn autolith_mcp_install_reports_unsupported(
+        agent_home: (tempfile::TempDir, MockEnv),
+    ) {
+        let _ = agent_home;
+        let harness = AnyHarness::from_name("autolith").unwrap();
+        assert!(!harness.has_mcp().await.unwrap());
+        let err = harness.install_mcp().await.unwrap_err();
+        assert!(matches!(err, InstallMcpError::Unsupported(_)), "{err}");
+        assert!(!harness.uninstall_mcp().await.unwrap());
+        assert!(!harness.has_mcp().await.unwrap());
+    }
+
     /// A server atuin writes itself is found once registered, and not once unregistered.
     #[rstest]
     #[case("kiro")]
@@ -1425,6 +1479,7 @@ mod tests {
     #[rstest]
     #[case("amp", ".config/amp/settings.json")]
     #[case("antigravity", ".gemini/config/mcp_config.json")]
+    #[case("autolith", ".config/autolith/mcp.sexp")]
     #[case("claude-code", ".claude.json")]
     #[case("codex", ".codex/config.toml")]
     #[case("copilot", ".copilot/mcp-config.json")]
@@ -1454,6 +1509,7 @@ mod tests {
 
     #[rstest]
     #[case("amp", "XDG_CONFIG_HOME", "amp/settings.json")]
+    #[case("autolith", "XDG_CONFIG_HOME", "autolith/mcp.sexp")]
     #[case("claude-code", "CLAUDE_CONFIG_DIR", ".claude.json")]
     #[case("codex", "CODEX_HOME", "config.toml")]
     #[case("copilot", "COPILOT_HOME", "mcp-config.json")]

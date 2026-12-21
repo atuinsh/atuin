@@ -94,6 +94,7 @@ pub struct AiSessionResume {
     pub hermes: Option<String>,
     pub vibe: Option<String>,
     pub antigravity: Option<String>,
+    pub autolith: Option<String>,
 }
 
 impl AiSessionResume {
@@ -114,6 +115,7 @@ impl AiSessionResume {
             HarnessKind::Hermes => self.hermes.as_deref(),
             HarnessKind::Vibe => self.vibe.as_deref(),
             HarnessKind::Antigravity => self.antigravity.as_deref(),
+            HarnessKind::Autolith => self.autolith.as_deref(),
             HarnessKind::Unknown => None,
         }
     }

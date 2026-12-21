@@ -231,7 +231,8 @@ fn capture_follows_a_transcript_exactly_once_across_restarts(
         Agent::Hermes,
         Agent::Kiro,
         Agent::Opencode,
-        Agent::Pi
+        Agent::Pi,
+        Agent::Autolith
     )]
     agent: Agent,
 ) {
@@ -474,6 +475,7 @@ fn resume_line(transcript: &Transcript, cwd: &Path) -> String {
         Agent::Kiro => vec!["chat", "--resume-id", id],
         Agent::Opencode => vec!["--session", id],
         Agent::Pi => vec!["--session", transcript.path.to_str().unwrap()],
+        Agent::Autolith => vec!["open", id],
     };
     let mut line =
         format!("cd -- {} && {}", quote::sh(cwd.to_str().unwrap()), transcript.agent.program());
@@ -560,6 +562,7 @@ fn the_picker_needs_a_terminal_to_read_keys_from(machine: Machine) {
 #[case::kiro(Agent::Kiro, "agent id")]
 #[case::opencode(Agent::Opencode, "agent id")]
 #[case::pi(Agent::Pi, "agent id")]
+#[case::autolith(Agent::Autolith, "agent id")]
 #[case::by_atuin_id(Agent::Opencode, "atuin id")]
 #[case::by_atuin_id_prefix(Agent::Opencode, "atuin id prefix")]
 #[case::by_short_id(Agent::Opencode, "short id")]

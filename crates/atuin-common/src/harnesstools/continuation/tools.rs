@@ -624,6 +624,7 @@ const fn path_key(target: AnyHarness) -> &'static str {
         AnyHarness::Opencode(_) => "filePath",
         AnyHarness::Amp(_)
         | AnyHarness::Antigravity(_)
+        | AnyHarness::Autolith(_)
         | AnyHarness::Codex(_)
         | AnyHarness::Copilot(_)
         | AnyHarness::Hermes(_)
@@ -842,6 +843,8 @@ fn native(target: AnyHarness, name: &str) -> bool {
             "call_mcp_tool",
             "invoke_subagent",
         ],
+        // Autolith is read-only: it has no tool mapping.
+        AnyHarness::Autolith(_) => &[],
         // Kiro CLI 2.36.0's built-in tool ids (`execute_pwsh` is the shell on Windows).
         AnyHarness::Kiro(_) => &[
             "execute_bash",

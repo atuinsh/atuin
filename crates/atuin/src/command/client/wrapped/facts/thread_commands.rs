@@ -22,6 +22,7 @@ const fn harness_author(harness: HarnessKind) -> Option<&'static str> {
     match harness {
         HarnessKind::Amp => Some("amp"),
         HarnessKind::Antigravity => Some("antigravity"),
+        HarnessKind::Autolith => Some("autolith"),
         HarnessKind::ClaudeCode => Some("claude-code"),
         HarnessKind::Codex => Some("codex"),
         HarnessKind::Copilot => Some("copilot"),
@@ -37,9 +38,10 @@ const fn harness_author(harness: HarnessKind) -> Option<&'static str> {
 }
 
 /// Every harness that has an author.
-const HARNESSES: [HarnessKind; 12] = [
+const HARNESSES: [HarnessKind; 13] = [
     HarnessKind::Amp,
     HarnessKind::Antigravity,
+    HarnessKind::Autolith,
     HarnessKind::ClaudeCode,
     HarnessKind::Codex,
     HarnessKind::Copilot,
@@ -312,6 +314,7 @@ mod tests {
         let mut authors: Vec<_> = [
             HarnessKind::Amp,
             HarnessKind::Antigravity,
+            HarnessKind::Autolith,
             HarnessKind::ClaudeCode,
             HarnessKind::Codex,
             HarnessKind::Copilot,

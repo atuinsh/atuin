@@ -30,6 +30,7 @@ pub use capture::CommandCapture;
 pub const KNOWN_AGENTS: &[&str] = &[
     "amp",
     "antigravity",
+    "autolith",
     "claude-code",
     "codex",
     "copilot",

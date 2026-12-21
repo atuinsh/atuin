@@ -1382,7 +1382,8 @@ fn agent_changes(plan: &Plan, found: &Found, scope: Scope<'_>) -> AgentChanges {
         .then(|| mod_changes(plan, found, scope, hooks.as_ref()));
     let mcp = (mcp || alone).then(|| {
         let (on, had) = (plan.mcp.0, found.mcp_agents());
-        changes::<_, Mcp>(scope, on, agents, &had, named, same)
+        let mcp_agents: Vec<_> = agents.iter().copied().filter(|agent| agent.offers_mcp()).collect();
+        changes::<_, Mcp>(scope, on, &mcp_agents, &had, named, same)
     });
     AgentChanges { hooks, mods, mcp }
 }
@@ -1796,6 +1797,9 @@ impl McpAction {
         now: SystemTime,
         pool: &BlockingPool,
     ) -> Self {
+        if !agent.offers_mcp() {
+            return Self::Skip;
+        }
         let Some(command) = agent.mcp_program() else {
             return Self::Connect;
         };
@@ -2411,10 +2415,11 @@ async fn connections() -> Vec<(AnyHarness, Connection)> {
             tracing::debug!(?err, agent = agent.name(), "can't tell whether its hooks run atuin");
             HookSet::NONE
         });
-        let mcp = agent.has_mcp().await.unwrap_or_else(|err| {
-            tracing::debug!(?err, agent = agent.name(), "can't tell whether it has atuin's mcp");
-            false
-        });
+        let mcp = agent.offers_mcp()
+            && agent.has_mcp().await.unwrap_or_else(|err| {
+                tracing::debug!(?err, agent = agent.name(), "can't tell whether it has atuin's mcp");
+                false
+            });
         let plugin = agent.with_plugin().is_some_and(|agent| {
             agent.has_plugin().unwrap_or_else(|err| {
                 tracing::debug!(?err, "can't tell whether it has atuin's plugin");

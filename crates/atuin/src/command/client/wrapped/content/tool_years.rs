@@ -207,6 +207,8 @@ pub const TOOL_YEARS: &[ToolYear] = &[
     tool("pi", 2025),
     // Mistral Vibe, released with Devstral 2 in December 2025.
     tool("vibe", 2025),
+    // Autolith's latest release, 0.77.7, was published in December 2026.
+    tool("autolith", 2026),
     // xAI's Grok Build, released in May 2026.
     tool("grok", 2026),
     // Nous Research's Hermes Agent, released in February 2026.
@@ -268,6 +270,7 @@ pub const fn harness_tool(harness: HarnessKind) -> Option<&'static str> {
     match harness {
         HarnessKind::Amp => Some("amp"),
         HarnessKind::Antigravity => Some("agy"),
+        HarnessKind::Autolith => Some("autolith"),
         HarnessKind::ClaudeCode => Some("claude"),
         HarnessKind::Codex => Some("codex"),
         HarnessKind::Copilot => Some("copilot"),

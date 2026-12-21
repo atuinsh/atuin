@@ -265,6 +265,7 @@ mod tests {
     };
     use atuin_client::record::sqlite_store::SqliteStore;
     use atuin_common::encryption::paseto_v4::Key;
+    use atuin_common::harnesstools::autolith::session::AutolithSessions;
     use atuin_common::harnesstools::copilot::session::CopilotSessions;
     use atuin_common::harnesstools::hermes::session::HermesSessions;
     use atuin_common::harnesstools::kiro::session::KiroSessions;
@@ -814,6 +815,47 @@ mod tests {
         assert_eq!(subagent.cwd.as_deref(), Some(Path::new("/work/20261008T150143Z-K18-v3")));
         assert_eq!(subagent.parent.as_ref(), Some(&handle));
         assert_eq!(subagent.parent_kind, Some(ParentKind::Subagent));
+    }
+
+    /// An Autolith conversation directory imports as a captured session: its title, its working
+    /// directory, and its prompt and reply rows.
+    #[rstest]
+    #[tokio::test]
+    async fn import_reads_an_autolith_conversation() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "e6HAmDK";
+        let dir = root.path().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("00000000000000000001.sexp"),
+            r#"(:CONVERSATION :VERSION 2 :ID #1="e6HAmDK" :CREATED-AT 4006818143 :DIRECTORY #A((11) BASE-CHAR . "/home/user/") :PROMPT-CACHE-KEY #1# :TITLE NIL :TITLE-SOURCE NIL :MODEL "deepseek-v4.1-flash-1214" :MODEL-PROVIDER "refuseless")
+(:CONFIGURATION :SEQ 1 :TIME 4006818194 :MODEL "deepseek-v4.1-flash-1214" :MODEL-PROVIDER "refuseless")
+(:TITLE :SEQ 2 :TIME 4006818194 :VALUE "Hello" :SOURCE :INITIAL)
+(:MESSAGE :SEQ 3 :TIME 4006818194 :ROLE :USER :CONTENT "hello" :SUBMISSION (:ID "077a5159-04bd-4c47-a804-19cec2238585"))
+(:PROVIDER-ITEM :SEQ 4 :TIME 4006818199 :WIRE-JSON "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello! What do you need?\"}]}" :TOOL-LABEL NIL)
+(:PROVIDER :SEQ 5 :TIME 4006818199 :METADATA (:REQUEST-NUMBER 1 :RESPONSE-ID "chatcmpl-e152e2d460c0" :USAGE (("completion_tokens" 4) ("input_tokens" 25) ("output_tokens" 4) ("prompt_tokens" 25) ("total_tokens" 29)) :REQUEST-IDENTITY (:REFUSELESS "deepseek-v4.1-flash-1214")))
+"#,
+        )
+        .unwrap();
+
+        let sink =
+            Arc::new(Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap()));
+        let sessions = AnySessions::from(
+            AutolithSessions::builder().root(root.path().to_path_buf()).pool(pool()).build(),
+        );
+        let progress: Vec<_> = SessionImporter::new(sink.clone(), pool())
+            .harness(HarnessKind::Autolith, sessions)
+            .collect()
+            .await;
+        assert_eq!(sum_new(&progress), 3, "the title, the prompt and the reply");
+
+        let handle = HarnessSession {
+            harness: HarnessKind::Autolith,
+            session: NativeSessionId::from(id.to_owned()),
+        };
+        let session = sink.sidecar.get_session(&handle).await.unwrap().unwrap();
+        assert_eq!(session.title.as_deref(), Some("Hello"));
+        assert_eq!(session.cwd.as_deref(), Some(Path::new("/home/user/")));
     }
 
     #[cfg(unix)]

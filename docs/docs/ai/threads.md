@@ -88,10 +88,10 @@ the same, and then offers to import the sessions your agents already have.
 off, and `atuin setup --only --no-threads` turns it off again.
 
 With `enabled = true` under `[threads]`, the Atuin daemon records the sessions
-of your AI coding agents across **12 supported harnesses** (Claude Code, Codex,
+of your AI coding agents across **13 supported harnesses** (Claude Code, Codex,
 opencode, GitHub Copilot CLI, Antigravity (`agy`), Grok Build, Hermes Agent,
-Kiro, Pi, oh-my-pi (`omp`), Mistral Vibe, and Amp) as threads into the encrypted
-record store. If you enable personal sync, Atuin syncs them end-to-end encrypted like your shell history.
+Kiro, Pi, oh-my-pi (`omp`), Mistral Vibe, Amp, and Autolith) as threads into the
+encrypted record store. If you enable personal sync, Atuin syncs them end-to-end encrypted like your shell history.
 `atuin threads` lists, shows, searches, imports, and follows them; `atuin resume`
 picks and resumes them across machines or agents; and `atuin mcp` exposes them
 to any MCP-compatible agent.
@@ -113,15 +113,17 @@ agent's, with `--harness`), and running it again imports only what's new.
 
 ## Supported agents and capabilities
 
-- **Supported coding agents:** 12 harnesses (11 locally stored agents with full
+- **Supported coding agents:** 13 harnesses (11 locally stored agents with full
   cross-machine restore, `--fork`, and `--in` continue-in handoff, plus Amp with
-  capture, native resume, and continue-out).
+  capture, native resume, and continue-out, and Autolith with read-only capture,
+  native resume, and no cross-machine restore).
 - **End-to-end encrypted sync:** **Yes** — opt-in client-side E2EE via Atuin
   Cloud (free for personal use) or a self-hosted MIT-licensed sync server.
 - **MCP server (`atuin mcp`):** **Yes** — run `atuin setup --only --mcp` to
   register Atuin's local stdio MCP server (`atuin_threads_search`,
   `atuin_threads_list`, `atuin_threads_read`, `atuin_history`, `atuin_output`,
-  `atuin_output_search`) with any of the 12 supported agents.
+  `atuin_output_search`) with the 12 supported agents whose MCP configuration
+  Atuin can write (every one except Autolith).
 - **Atuin Hub for teams:** Opt-in web UI and organization-wide MCP search via
   `atuin setup --hub` (configured per repository with `.atuin.lua`).
 
@@ -132,6 +134,7 @@ agent's, with `--harness`), and running it again imports only what's new.
 | **opencode** | `opencode` | Yes | Yes | Yes | Yes | Yes | Yes |
 | **GitHub Copilot CLI** | `copilot` | Yes | Yes | Yes | Yes | Yes | Yes |
 | **Antigravity (`agy`)** | `antigravity`, `agy` | Yes (CLI only) | Yes | Yes | Yes | No | Yes |
+| **Autolith** | `autolith` | Yes | Yes (`autolith open <id>`) | Partial (E2EE sync; no cross-machine restore) | No (read-only) | No | No |
 | **Grok Build** | `grok`, `grok-build` | Yes | Yes | Yes | Yes | Yes | Yes |
 | **Hermes Agent** | `hermes`, `hermes-agent` | Yes | Yes | Yes (via plugin) | Yes (via plugin) | Yes | Yes |
 | **Kiro** | `kiro`, `kiro-cli` | Yes | Yes | Yes | Yes | Yes | Yes |
@@ -146,7 +149,7 @@ agent's, with `--harness`), and running it again imports only what's new.
     are **not currently supported** for Atuin Threads capture or resume.
     MCP-capable clients — including Cursor and Gemini CLI — can still connect
     manually to `atuin mcp` to search your shell history and threads captured
-    from the 12 supported agents; see [MCP Server](./mcp.md).
+    from the 13 supported agents; see [MCP Server](./mcp.md).
 
 ### Amp
 
@@ -298,6 +301,32 @@ behind, or gone another way, forks.
 agy's store isn't documented, and Atuin writes it as agy 1.5 does. If a later
 agy can't open a conversation Atuin wrote, `agy --conversation` starts a new
 one instead, and the thread is still in Atuin.
+
+### Autolith
+
+Atuin reads Autolith conversations from `$XDG_DATA_HOME/autolith/conversations`
+(by default `~/.local/share/autolith/conversations`). Each conversation is a
+directory named by its channel id, holding numbered segment files such as
+`<id>/00000000000000000001.sexp`. The segments are Common Lisp S-expression
+records: `:CONVERSATION`, `:CONFIGURATION`, `:MESSAGE`, `:PROVIDER-ITEM`,
+`:PROVIDER`, `:TURN-ABORTED`, and `:TITLE`. Atuin maps user messages to user
+rows, reasoning and assistant text items to assistant rows, provider usage to
+the call's usage (`input_tokens` minus cached tokens, `output_tokens` or
+`completion_tokens`, cached input as `cache_read`, and reasoning tokens), and
+`:TURN-ABORTED` to an assistant error row carrying the failure message. A
+`:TITLE` record supplies the thread title; `:SOURCE :INITIAL` maps to a
+generated title. This build does not map Autolith tool calls or tool results.
+
+`atuin resume` reopens a conversation with `autolith open <id>`, from the
+directory it worked in. Autolith capture is read-only: Atuin can list, show,
+search, and resume conversations already on this machine, and syncs the
+captured rows between machines, but it can't write a conversation back out.
+Restoring a conversation on another machine, forking it, continuing another
+agent's session in Autolith, and installing Atuin's MCP server in Autolith's
+`mcp.sexp` manifest are not supported yet. Autolith has no command hooks in
+this build, so Atuin doesn't record its shell commands in history. Autolith
+keeps its permission and task state outside these files, and Atuin does not
+read or change it.
 
 ## What's captured
 
@@ -597,7 +626,9 @@ synced messages:
   Pi hasn't opened since version 2 of its format; and opencode sessions, which
   live in a database. Hermes Agent and Antigravity sessions are neither caught
   up nor switched, since they take only new sessions from Atuin: a copy behind,
-  or gone another way, forks. Grok Build 2.0 ("unified") sessions catch up and
+  or gone another way, forks. Autolith sessions are read-only: Atuin can resume
+  a copy that is in sync here, but can't catch it up, switch it, or fork it.
+  Grok Build 2.0 ("unified") sessions catch up and
   switch in Grok Build's own database. Grok Build shows the messages Atuin adds
   like its own. Shell commands, file reads, globs and edits show as Grok
   Build's own tools, edits with their diffs; other tool calls show as calls of
@@ -646,7 +677,8 @@ The chooser still opens for a session its own agent can't resume.
 
 From the command line, `atuin resume <id>` resumes a session in its own
 agent directly (an id prefix works too), writing it out from sync first when it
-isn't on this machine, and `atuin resume <id> --in codex` continues it in
+isn't on this machine (Autolith conversations can't be written out, so only
+those already here resume), and `atuin resume <id> --in codex` continues it in
 another (`claude-code`, `codex`, `copilot`, `antigravity`, `grok`, `hermes`,
 `kiro`, `opencode`, `pi`, `omp` or `vibe`; `claude` is short for `claude-code`
 wherever Atuin takes an agent's name, `agy` for `antigravity`, and `kiro-cli`
@@ -697,7 +729,7 @@ mouse = true
 To resume an agent's sessions with a command of your own in place of the
 built-in one, give a template per agent under `[threads.resume]` (`claude`,
 `codex`, `copilot`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp`, `vibe`,
-`amp` or `antigravity`). It runs after `cd -- <cwd> &&`, with these
+`amp`, `antigravity` or `autolith`). It runs after `cd -- <cwd> &&`, with these
 substituted:
 
 - `{id}`: the agent's own id for the session;

@@ -7,6 +7,7 @@ use enum_dispatch::enum_dispatch;
 pub mod access;
 pub mod amp;
 pub mod antigravity;
+pub mod autolith;
 pub mod ccode;
 pub mod cli;
 pub mod codex;
@@ -31,6 +32,7 @@ pub mod vibe;
 
 use amp::Amp;
 use antigravity::Antigravity;
+use autolith::Autolith;
 use ccode::Ccode;
 use codex::Codex;
 use copilot::Copilot;
@@ -178,6 +180,7 @@ pub enum AnyHarness {
     Grok(Grok),
     Hermes(Hermes),
     Antigravity(Antigravity),
+    Autolith(Autolith),
     Kiro(Kiro),
     Opencode(Opencode),
     Pi(Pi),
@@ -295,6 +298,7 @@ impl AnyHarness {
             Self::Grok(Grok),
             Self::Hermes(Hermes),
             Self::Antigravity(Antigravity),
+            Self::Autolith(Autolith),
             Self::Kiro(Kiro),
             Self::Opencode(Opencode),
             Self::Pi(Pi::PI),
@@ -344,6 +348,19 @@ mod tests {
             HookSet::NONE
         );
         assert_eq!(harness.hooks().await.unwrap(), HookSet::NONE);
+    }
+
+    /// Autolith offers no hooks, so every change to Atuin's hooks leaves it as it was.
+    #[rstest]
+    #[tokio::test]
+    async fn autolith_offers_no_hooks_and_ignores_changes() {
+        let harness = AnyHarness::from_name("autolith").unwrap();
+        assert_eq!(harness.offered_hooks(), HookSet::NONE);
+        for hooks in [HookSet::HISTORY, HookSet::PROMPT, HookSet::ALL] {
+            let runs = harness.change_hooks(HookChanges::exactly(hooks)).await.unwrap();
+            assert_eq!(runs, HookSet::NONE);
+            assert_eq!(harness.hooks().await.unwrap(), HookSet::NONE);
+        }
     }
 
     /// A home for the harnesses, which their configs resolve into for as long as it lives.
