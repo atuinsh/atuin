@@ -1,7 +1,7 @@
 //! Shared filesystem checks and publication for native Kimi sessions.
 
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -78,6 +78,17 @@ pub(super) fn open_index(index: &Path) -> io::Result<fs::File> {
     Ok(out)
 }
 
+/// Reads the locked index again. Windows locks are mandatory, so there only the locked handle can
+/// read it.
+pub(super) fn reread(out: &mut fs::File, index: &Path) -> io::Result<String> {
+    if cfg!(windows) {
+        out.rewind()?;
+        io::read_to_string(out)
+    } else {
+        file(index)
+    }
+}
+
 fn verify(out: &fs::File, index: &Path) -> io::Result<()> {
     regular(index)?;
     let opened = out.metadata()?;
@@ -132,7 +143,7 @@ pub(super) fn publish(
     row: &Value,
 ) -> io::Result<()> {
     verify(out, index)?;
-    require(file(index)? == before, "the Kimi index changed during publication")?;
+    require(reread(out, index)? == before, "the Kimi index changed during publication")?;
     require(absent(dest)?, "Kimi session already exists")?;
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     rustix::fs::renameat_with(

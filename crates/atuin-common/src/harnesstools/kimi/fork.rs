@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::Kimi;
-use super::native::{absent, file, find_dir, open_index, publish, require, stage};
+use super::native::{absent, file, find_dir, open_index, publish, require, reread, stage};
 use super::session::{STATE_FILE, TRANSCRIPT_FILE};
 use crate::harnesstools::resume::ResumeTarget;
 use crate::harnesstools::{AnyHarness, continuation};
@@ -161,7 +161,7 @@ fn fork_at(home: &Path, id: &str) -> io::Result<ResumeTarget> {
             && file(&path)? == original
             && file(&state_path)? == raw
             && io::read_to_string(&mut out)? == before
-            && file(&index)? == before
+            && reread(&mut out, &index)? == before
             && file(&projects)? == catalog
             && absent(&dest)?,
         "the Kimi session changed while forking",

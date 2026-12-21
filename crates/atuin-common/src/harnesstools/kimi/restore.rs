@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::Kimi;
-use super::native::{absent, file, find_dir, open_index, publish, require, stage};
+use super::native::{absent, file, find_dir, open_index, publish, require, reread, stage};
 use super::session::{TRANSCRIPT_FILE, UNDO_PREFIX};
 use crate::harnesstools::rehydrate::{RehydrateMessage, RehydrateSession, Rehydrated};
 use crate::harnesstools::session::{Content, Role, StopReason};
@@ -611,7 +611,7 @@ pub(super) fn write(
         unused(&root, id)?;
         require(
             io::read_to_string(&mut out)? == before
-                && file(&index)? == before
+                && reread(&mut out, &index)? == before
                 && snapshot(&projects)? == original,
             STORE,
         )?;
