@@ -51,7 +51,9 @@ pub(crate) const TRANSCRIPT_FILE: &str = "wire.jsonl";
 /// fork was forked from.
 pub(crate) const STATE_FILE: &str = "state.json";
 
-pub(super) const UNDO_PREFIX: &str = "atuin-undo-";
+/// The source id prefix of the row that records an undo. The rest of the id names the tip that
+/// the undo withdrew.
+pub const UNDO_PREFIX: &str = "atuin-undo-";
 
 /// The directory each agent of a session keeps its log in.
 const AGENTS_DIR: &str = "agents";

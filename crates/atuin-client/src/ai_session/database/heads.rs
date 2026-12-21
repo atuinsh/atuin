@@ -72,6 +72,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
+use atuin_common::harnesstools::kimi::session::UNDO_PREFIX;
 use atuin_common::harnesstools::rehydrate::RehydrateMessage;
 use atuin_common::harnesstools::session::{Content, Role, is_substantive};
 use atuin_common::harnesstools::sync::LocalTip;
@@ -279,13 +280,19 @@ impl Analysis {
         // Each branch no fork closed ends in a leaf below all its substantive rows (which, with no
         // fork that counts, lie on one line: the leaves holding the most messages), the newest of
         // those, a header (a Pi `session` line) only if nothing else.
+        // A Kimi Code undo with no replacement leaves the withdrawn tip a leaf beside its marker.
         let header = |i: usize| rows[i].role == Role::Other("session".to_owned());
+        let withdrawn: HashSet<&str> =
+            rows.iter().filter_map(|r| r.source_id.as_ref().strip_prefix(UNDO_PREFIX)).collect();
         let mut tips: HashMap<usize, usize> = HashMap::new();
         for &i in &preorder {
             if !children[i].is_empty() || split[branch[i]] {
                 continue;
             }
-            let rank = |i: usize| (messages[i], !header(i), i);
+            let rank = |i: usize| {
+                let kept = !withdrawn.contains(rows[i].source_id.as_ref());
+                (kept, messages[i], !header(i), i)
+            };
             let better = tips.get(&branch[i]).is_none_or(|&t| rank(i) > rank(t));
             if better {
                 tips.insert(branch[i], i);
