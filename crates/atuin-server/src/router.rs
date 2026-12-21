@@ -4,7 +4,7 @@ use atuin_domain::api::{ATUIN_CARGO_VERSION, ATUIN_HEADER_VERSION, ErrorResponse
 use atuin_domain::caps::axum::{CapabilitiesRouterExt, get as capabilities_endpoint};
 use atuin_domain::caps::{CapServer, CapabilitiesCap, PageSizeCap};
 use axum::Router;
-use axum::extract::{FromRequestParts, Request};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum::http::{self};
 use axum::middleware::Next;
@@ -104,6 +104,13 @@ pub struct AppState {
     pub settings: Settings,
 }
 
+fn record_upload_limit(settings: &Settings) -> DefaultBodyLimit {
+    match settings.max_request_size.as_u64() {
+        0 => DefaultBodyLimit::disable(),
+        max => DefaultBodyLimit::max(usize::try_from(max).unwrap_or(usize::MAX)),
+    }
+}
+
 fn capabilities() -> CapServer {
     CapServer::new()
         .add(CapabilitiesCap { version: 1 })
@@ -128,7 +135,10 @@ pub fn router(database: Arc<dyn DynDatabase>, settings: Settings) -> Router {
         .route("/register", post(handlers::user::register))
         .route("/login", post(handlers::user::login))
         .route("/api/v0/me", get(handlers::v0::me::get))
-        .route("/api/v0/record", post(handlers::v0::record::post))
+        .route(
+            "/api/v0/record",
+            post(handlers::v0::record::post).layer(record_upload_limit(&settings)),
+        )
         .route("/api/v0/record", get(handlers::v0::record::index))
         .route("/api/v0/record/next", get(handlers::v0::record::next))
         .route("/api/v0/store", delete(handlers::v0::store::delete))

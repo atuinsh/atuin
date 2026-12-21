@@ -39,6 +39,7 @@ impl SyncServer {
             path: String::new(),
             open_registration: true,
             max_record_size: atuin_common::units::ByteSize::b(1024 * 1024 * 1024),
+            max_request_size: atuin_common::units::ByteSize::mib(64),
             register_webhook_url: None,
             register_webhook_username: String::new(),
             db_settings: atuin_server::db::DbSettings {

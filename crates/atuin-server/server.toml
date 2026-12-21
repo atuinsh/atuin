@@ -19,6 +19,12 @@
 ## 1024 * 1024 * 1024
 # max_record_size = 1073741824
 
+## Maximum size for one record upload request body (a page of up to 100 records)
+## A single record larger than this is rejected even when it fits max_record_size
+## Set to 0 to disable the limit
+## 64 * 1024 * 1024
+# max_request_size = 67108864
+
 ## Webhook to be called when user registers on the servers
 # register_webhook_username = ""
 

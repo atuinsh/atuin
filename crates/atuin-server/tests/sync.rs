@@ -72,8 +72,9 @@ impl Drop for TestServer {
     }
 }
 
-#[fixture]
-async fn server() -> TestServer {
+async fn server_with_max_request_size(
+    max_request_size: atuin_common::units::ByteSize,
+) -> TestServer {
     let db = temp_dir().joined(format!("atuin-record-sync-{}.db", uuid_v7().as_simple()));
 
     let server_settings = ServerSettings {
@@ -82,6 +83,7 @@ async fn server() -> TestServer {
         path: String::new(),
         open_registration: true,
         max_record_size: atuin_common::units::ByteSize::b(1024 * 1024 * 1024),
+        max_request_size,
         register_webhook_url: None,
         register_webhook_username: String::new(),
         db_settings: DbSettings {
@@ -115,6 +117,11 @@ async fn server() -> TestServer {
         shutdown: Some(shutdown_tx),
         handle,
     }
+}
+
+#[fixture]
+async fn server() -> TestServer {
+    server_with_max_request_size(atuin_common::units::ByteSize::mib(64)).await
 }
 
 fn key() -> paseto_v4::Key {
@@ -270,4 +277,57 @@ async fn upload_sends_exactly_the_missing_records(
 
     assert_eq!(remote_idx, local_max, "remote is missing records");
     assert_eq!(uploaded, expected);
+}
+
+fn large_records(count: u64, payload_bytes: usize) -> Vec<Record<EncryptedData>> {
+    let host = HostId(uuid_v7());
+    let tag = RecordTag::Other(uuid_v7().as_simple().to_string());
+    (0..count)
+        .map(|idx| {
+            Record::builder()
+                .host(Host::new(host))
+                .version("v0".to_string().into())
+                .tag(tag.clone())
+                .idx(idx)
+                .data(DecryptedData(vec![b'x'; payload_bytes]))
+                .build()
+                .encrypt(&key())
+        })
+        .collect()
+}
+
+/// A page of records larger than axum's default 2 MiB body limit uploads under the default
+/// `max_request_size`.
+#[rstest]
+#[tokio::test]
+async fn upload_accepts_a_page_over_two_mebibytes(#[future(awt)] server: TestServer) {
+    let client = server.register().await;
+    let records = large_records(4, 1024 * 1024);
+
+    client.post_records(&records).await.unwrap();
+}
+
+/// The server rejects a request body larger than `max_request_size` with HTTP 413. Setting
+/// `max_request_size = 0` disables the limit, which matches `max_record_size = 0`.
+#[rstest]
+#[case::over_limit(atuin_common::units::ByteSize::kib(64), 1, 128 * 1024, false)]
+#[case::disabled(atuin_common::units::ByteSize::b(0), 4, 1024 * 1024, true)]
+#[tokio::test]
+async fn upload_enforces_max_request_size(
+    #[case] max_request_size: atuin_common::units::ByteSize,
+    #[case] count: u64,
+    #[case] payload_bytes: usize,
+    #[case] accepted: bool,
+) {
+    let server = server_with_max_request_size(max_request_size).await;
+    let client = server.register().await;
+    let records = large_records(count, payload_bytes);
+
+    let result = client.post_records(&records).await;
+    if accepted {
+        result.unwrap();
+    } else {
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("413"), "expected 413 error, got: {err}");
+    }
 }
