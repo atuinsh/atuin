@@ -503,7 +503,12 @@ mod tests {
         fs::write(path, "").unwrap();
         assert_eq!(
             fs::read_to_string(
-                root.join("sessions/wd_calc").joined(ID).joined("agents/main/wire.jsonl")
+                root.join("sessions")
+                    .joined("wd_calc")
+                    .joined(ID)
+                    .joined("agents")
+                    .joined("main")
+                    .joined("wire.jsonl")
             )
             .unwrap(),
             bound_wire()
@@ -515,7 +520,14 @@ mod tests {
     fn index_open_rejects_a_transient_symlink(home: tempfile::TempDir) {
         let index = home.path().join("session_index.jsonl");
         let saved = home.path().join("saved");
-        let wire = home.path().join("sessions/wd_calc").joined(ID).joined("agents/main/wire.jsonl");
+        let wire = home
+            .path()
+            .join("sessions")
+            .joined("wd_calc")
+            .joined(ID)
+            .joined("agents")
+            .joined("main")
+            .joined("wire.jsonl");
         fs::rename(&index, &saved).unwrap();
         std::os::unix::fs::symlink(wire, &index).unwrap();
         let opened = super::open_index(&index);
@@ -570,7 +582,13 @@ mod tests {
         };
         if placement == "nested" {
             fs::create_dir(&cwd).unwrap();
-            let wire = root.join("sessions/wd_calc").joined(ID).joined("agents/main/wire.jsonl");
+            let wire = root
+                .join("sessions")
+                .joined("wd_calc")
+                .joined(ID)
+                .joined("agents")
+                .joined("main")
+                .joined("wire.jsonl");
             fs::write(
                 wire,
                 bound_wire().replace(
@@ -584,7 +602,7 @@ mod tests {
         if placement == "redirect" {
             std::os::unix::fs::symlink(other.path(), &cwd).unwrap();
         }
-        let dir = root.join("sessions/wd_calc").joined(ID);
+        let dir = root.join("sessions").joined("wd_calc").joined(ID);
         let path = dir.join("state.json");
         let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         state["cwd"] = json!(cwd);
@@ -597,7 +615,8 @@ mod tests {
         if placement == "nested" {
             let child = fork_at(root, ID).unwrap();
             assert_eq!(child.cwd, Some(cwd.clone()));
-            let path = root.join("sessions/wd_calc").joined(child.id).joined("state.json");
+            let path =
+                root.join("sessions").joined("wd_calc").joined(child.id).joined("state.json");
             let meta: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
             assert_eq!(meta["environmentCwd"], json!(cwd));
             return;
@@ -608,7 +627,14 @@ mod tests {
 
     #[rstest]
     fn an_immediate_undo_keeps_only_the_prior_turn(home: tempfile::TempDir) {
-        let wire = home.path().join("sessions/wd_calc").joined(ID).joined("agents/main/wire.jsonl");
+        let wire = home
+            .path()
+            .join("sessions")
+            .joined("wd_calc")
+            .joined(ID)
+            .joined("agents")
+            .joined("main")
+            .joined("wire.jsonl");
         let source = bound_wire().split_inclusive('\n').take(33).collect::<String>();
         fs::write(wire, source).unwrap();
         let fork = fork_at(home.path(), ID).unwrap();
@@ -619,7 +645,14 @@ mod tests {
 
     #[rstest]
     fn stale_controls_and_goal_reminders_stay_out_of_the_fork(home: tempfile::TempDir) {
-        let wire = home.path().join("sessions/wd_calc").joined(ID).joined("agents/main/wire.jsonl");
+        let wire = home
+            .path()
+            .join("sessions")
+            .joined("wd_calc")
+            .joined(ID)
+            .joined("agents")
+            .joined("main")
+            .joined("wire.jsonl");
         let mut input = bound_wire().replace("date_change", "goal_continuation");
         input.push_str(r#"{"type":"goal.create","agentId":"main","time":1,"objective":"private"}"#);
         input.push('\n');
@@ -661,9 +694,9 @@ mod tests {
     #[case("subagent")]
     fn invalid_sources_leave_no_fork(home: tempfile::TempDir, #[case] problem: &str) {
         let root = home.path();
-        let bucket = root.join("sessions/wd_calc");
+        let bucket = root.join("sessions").joined("wd_calc");
         let dir = bucket.join(ID);
-        let wire = dir.join("agents/main/wire.jsonl");
+        let wire = dir.join("agents").joined("main").joined("wire.jsonl");
         let index = root.join("session_index.jsonl");
         let log = bound_wire();
         match problem {
