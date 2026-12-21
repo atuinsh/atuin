@@ -776,12 +776,9 @@ impl AiSessionDatabase {
             .collect()
     }
 
+    /// Regroups every session and clears the replay queue (see [`Self::finish_replay`]).
     pub(super) async fn finish_harness_replay(&self) -> Result<(), DbError> {
-        db::query("DELETE FROM harness_replay")
-            .execute(self.db.pool())
-            .await
-            .checked(&self.damage)?;
-        Ok(())
+        self.write(Self::finish_replay).await
     }
 
     /// Whether the database holds any session.

@@ -1238,6 +1238,11 @@ mod tests {
         child.parent = Some(msg.session.clone());
         child.parent_kind = Some(atuin_common::harnesstools::session::ParentKind::Continuation);
         s.push(&child).await.unwrap();
+        let mut grandchild = message_in(&sample_handle(), 2, "again");
+        grandchild.session.harness = HarnessKind::ClaudeCode;
+        grandchild.parent = Some(child.session.clone());
+        grandchild.parent_kind = child.parent_kind;
+        s.push(&grandchild).await.unwrap();
         let known = sample_message();
         s.push(&known).await.unwrap();
         s.reproject(&db).await.unwrap();
@@ -1254,7 +1259,8 @@ mod tests {
             .await
             .unwrap();
         for sql in [
-            "UPDATE sessions SET parent_harness = 0, root_harness = 0 WHERE parent_harness = 13",
+            "UPDATE sessions SET parent_harness = 0 WHERE parent_harness = 13",
+            "UPDATE sessions SET root_harness = 0 WHERE root_harness = 13",
             "UPDATE messages SET parent_harness = 0 WHERE parent_harness = 13",
         ] {
             atuin_common::db::query(sql).execute(pool).await.unwrap();
@@ -1269,11 +1275,13 @@ mod tests {
         assert_eq!(s.reproject(&db).await.unwrap().replayed, 0);
         assert!(db.harness_replay().await.unwrap().is_empty());
         let handles = db.session_handles().await.unwrap();
-        assert_eq!(handles.len(), 3);
+        assert_eq!(handles.len(), 4);
         let parent = db.get_session(&msg.session).await.unwrap().unwrap();
         let continued = db.get_session(&child.session).await.unwrap().unwrap();
         assert_eq!(continued.parent_atuin_id, Some(parent.atuin_id));
         assert_eq!(continued.group(), &msg.session);
+        let deeper = db.get_session(&grandchild.session).await.unwrap().unwrap();
+        assert_eq!(deeper.group(), &msg.session);
         let found: Vec<_> = db
             .search(SearchTerms::All(vec!["continued".into()]), &SessionFilter::default(), 0)
             .map_ok(|m| m.session.group().clone())
