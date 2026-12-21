@@ -132,7 +132,7 @@ fn fork_at(home: &Path, id: &str) -> io::Result<ResumeTarget> {
     let time = now.as_millisecond();
     let bucket = dir.parent().unwrap();
     let dest = bucket.join(&child);
-    let agent = dest.join("agents/main");
+    let agent = dest.join("agents").joined("main");
     // A generated title can still describe a withdrawn prompt.
     let title = state["title"].as_str().filter(|s| !undone && !s.is_empty()).unwrap_or(id);
     let mut meta = json!({
@@ -436,8 +436,8 @@ mod tests {
     fn home() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
-        let dir = home.join("sessions/wd_calc").joined(ID);
-        let main = dir.join("agents/main");
+        let dir = home.join("sessions").joined("wd_calc").joined(ID);
+        let main = dir.join("agents").joined("main");
         fs::create_dir_all(&main).unwrap();
         fs::write(main.join("wire.jsonl"), bound_wire()).unwrap();
         fs::write(
@@ -475,8 +475,8 @@ mod tests {
         assert_ne!(target.id, ID);
         assert!(target.id.starts_with("session_"));
         assert_eq!(target.cwd.as_deref(), Some(root));
-        let dir = root.join("sessions/wd_calc").joined(&target.id);
-        let path = dir.join("agents/main/wire.jsonl");
+        let dir = root.join("sessions").joined("wd_calc").joined(&target.id);
+        let path = dir.join("agents").joined("main").joined("wire.jsonl");
         assert_eq!(target.native_path.as_ref(), Some(&path));
         let wire = fs::read_to_string(&path).unwrap();
         assert!(wire.contains("toolu_02") && wire.contains("msg_p0"));
@@ -489,7 +489,7 @@ mod tests {
             serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
         assert_eq!(state["forkedFrom"], ID);
         assert!(!state["title"].as_str().unwrap().contains("withdrawn"));
-        assert_eq!(state["agents"]["main"]["homedir"], json!(dir.join("agents/main")));
+        assert_eq!(state["agents"]["main"]["homedir"], json!(dir.join("agents").joined("main")));
         assert!(
             state["custom"]["goal"].is_null()
                 && state["lastPrompt"].is_null()

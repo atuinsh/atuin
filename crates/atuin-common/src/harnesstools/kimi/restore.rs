@@ -579,7 +579,7 @@ pub(super) fn write(
     let (key, create) = project(&mut catalog, cwd)?;
     let bucket = root.join(key);
     let dest = bucket.join(id);
-    let main = dest.join("agents/main");
+    let main = dest.join("agents").joined("main");
     let index = home.join("session_index.jsonl");
     let previous = snapshot(&index)?;
     let before = previous.as_deref().unwrap_or_default();
