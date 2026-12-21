@@ -16,7 +16,8 @@ use atuin_common::string::EscapeNonPrintablePosixExt as _;
 use atuin_common::userio::log::{Held, Message, Severity};
 use easy_cast::Conv;
 use eyre::Result;
-use futures_util::FutureExt;
+use futures_util::stream::BoxStream;
+use futures_util::{FutureExt, Stream, StreamExt as _};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ratatui::backend::{CrosstermBackend, FromCrossterm};
@@ -49,8 +50,47 @@ use crate::VERSION;
 use crate::command::client::halloween::HalloweenExt as _;
 use crate::command::client::search::engines;
 use crate::command::client::search::history_list::HistoryHighlighter;
-use crate::command::client::search::keybindings::KeymapSet;
+use crate::command::client::search::keybindings::{Action, EvalContext, KeymapSet, SingleKey};
 use crate::command::client::theme::{Meaning, Theme};
+
+type Batches<'db> = BoxStream<'db, Vec<Result<History>>>;
+
+fn batches<'db>(rows: impl Stream<Item = Result<History>> + Send + 'db) -> Batches<'db> {
+    // A warm query can finish in one draw. On a cold database, start the
+    // timer when the first row arrives so a gap in history can't hide it.
+    tokio_stream::StreamExt::chunks_timeout(
+        rows,
+        usize::from(engines::RECENT_LIMIT),
+        Duration::from_millis(8),
+    )
+    .boxed()
+}
+
+#[derive(Default)]
+struct TerminalInput {
+    poll: Option<tokio::task::JoinHandle<std::io::Result<bool>>>,
+    queued: Option<Event>,
+}
+
+impl TerminalInput {
+    async fn ready(&mut self) -> Result<bool> {
+        if self.queued.is_some() {
+            return Ok(true);
+        }
+        // A batch can arrive during a blocking poll. Keep polling the same
+        // task across redraws so only one task listens for input.
+        let poll = self.poll.get_or_insert_with(|| {
+            tokio::task::spawn_blocking(|| event::poll(Duration::from_millis(250)))
+        });
+        let ready = poll.await??;
+        self.poll = None;
+        Ok(ready)
+    }
+
+    fn read(&mut self) -> std::io::Result<Event> {
+        self.queued.take().map_or_else(event::read, Ok)
+    }
+}
 
 const TAB_TITLES: [&str; 2] = ["Search", "Inspect"];
 
@@ -257,6 +297,85 @@ impl State {
         }
     }
 
+    async fn append_results(
+        &mut self,
+        results: &mut Vec<History>,
+        pending: &mut Option<Batches<'_>>,
+    ) -> Result<()> {
+        let Some(rows) = pending else {
+            return Ok(());
+        };
+        if let Some(batch) = rows.next().await {
+            for row in batch {
+                results.push(row?);
+            }
+            self.results_len = results.len();
+            if self.results_len < usize::from(engines::RECENT_LIMIT) {
+                return Ok(());
+            }
+        }
+        *pending = None;
+        Ok(())
+    }
+
+    /// Whether another batch could change what this input does or which command it picks.
+    fn needs_more_results(&self, settings: &Settings, event: &Event) -> bool {
+        let ctx = self.eval_context();
+        let action = match event {
+            Event::Key(key) if key.kind != event::KeyEventKind::Release => {
+                let Some(key) = SingleKey::from_event(key) else {
+                    return false;
+                };
+                let resolved = self.resolve_key(&key, &ctx);
+
+                // The binding can depend on an empty list or its last row.
+                // One row beyond the selection makes both conditions stable.
+                for results_len in ctx.results_len + 1..=ctx.selected_index + 2 {
+                    let longer = EvalContext { results_len, ..ctx };
+                    if self.resolve_key(&key, &longer) != resolved {
+                        return true;
+                    }
+                }
+                resolved.0
+            }
+            Event::Mouse(mouse) => Self::mouse_action(*mouse),
+            _ => None,
+        };
+        let Some(action) = action else {
+            return false;
+        };
+        match action {
+            Action::Accept
+            | Action::AcceptCd
+            | Action::ReturnCd
+            | Action::ReturnSelection
+            | Action::Copy
+            | Action::SwitchContext => ctx.results_len == 0,
+            Action::AcceptNth(n) | Action::ReturnSelectionNth(n) => {
+                ctx.selected_index + usize::conv(n) >= ctx.results_len
+            }
+            Action::SelectNext | Action::SelectPrevious => {
+                let forward = (action == Action::SelectNext) == settings.invert;
+                ctx.selected_index + usize::from(forward) >= ctx.results_len
+            }
+            // Jumps and deletion can depend on the full list. Finish the
+            // search before switching to the inspector's independent state.
+            Action::ScrollHalfPageUp
+            | Action::ScrollHalfPageDown
+            | Action::ScrollPageUp
+            | Action::ScrollPageDown
+            | Action::ScrollToTop
+            | Action::ScrollToBottom
+            | Action::ScrollToScreenTop
+            | Action::ScrollToScreenMiddle
+            | Action::ScrollToScreenBottom
+            | Action::Delete
+            | Action::DeleteAll
+            | Action::ToggleTab => true,
+            _ => false,
+        }
+    }
+
     #[must_use]
     fn handle_input(&mut self, settings: &Arc<Settings>, input: &Event) -> InputAction {
         if whats_new::dismisses(input) {
@@ -271,13 +390,16 @@ impl State {
     }
 
     fn handle_mouse_input(&mut self, input: MouseEvent, settings: &Arc<Settings>) -> InputAction {
-        use super::keybindings::Action;
-        let action = match input.kind {
-            event::MouseEventKind::ScrollDown => Action::SelectNext,
-            event::MouseEventKind::ScrollUp => Action::SelectPrevious,
-            _ => return InputAction::Continue,
-        };
-        self.execute_action(&action, settings)
+        Self::mouse_action(input)
+            .map_or(InputAction::Continue, |a| self.execute_action(&a, settings))
+    }
+
+    fn mouse_action(input: MouseEvent) -> Option<Action> {
+        match input.kind {
+            event::MouseEventKind::ScrollDown => Some(Action::SelectNext),
+            event::MouseEventKind::ScrollUp => Some(Action::SelectPrevious),
+            _ => None,
+        }
     }
 
     fn handle_paste_input(&mut self, input: &str) -> InputAction {
@@ -367,7 +489,7 @@ impl State {
             )
     }
 
-    fn eval_context(&self) -> super::keybindings::EvalContext {
+    fn eval_context(&self) -> EvalContext {
         let (selected_index, results_len) = if self.tab_index == 1 {
             if self.inspecting_state.current.is_some() {
                 self.inspecting_state.browser.list_position()
@@ -377,7 +499,7 @@ impl State {
         } else {
             (self.results_state.selected(), self.results_len)
         };
-        super::keybindings::EvalContext {
+        EvalContext {
             cursor_position: self.search.input.position(),
             input_width: UnicodeWidthStr::width(self.search.input.as_str()),
             input_byte_len: self.search.input.as_str().len(),
@@ -389,10 +511,58 @@ impl State {
         }
     }
 
+    fn resolve_key(&self, single: &SingleKey, ctx: &EvalContext) -> (Option<Action>, Option<char>) {
+        use super::keybindings::key::{KeyCodeValue, KeyInput};
+
+        // If in prefix mode, try prefix keymap first (single keys only)
+        let prefix_action = if self.prefix {
+            let ki = KeyInput::Single(single.clone());
+            self.keymaps.prefix.resolve(&ki, ctx)
+        } else {
+            None
+        };
+
+        // The if-let/else-if chain here is clearer than map_or_else with nested closures.
+        #[allow(clippy::option_if_let_else)]
+        if prefix_action.is_some() {
+            (prefix_action, None)
+        } else {
+            // Use mode keymap (handles both single and multi-key sequences)
+            let keymap = self.mode_keymap();
+
+            if let Some(pending_char) = self.pending_vim_key {
+                // We have a pending key from a previous press (e.g., first 'g' of 'gg')
+                let pending_single = SingleKey {
+                    code: KeyCodeValue::Char(pending_char),
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                    super_key: false,
+                };
+                let seq = KeyInput::Sequence(vec![pending_single, single.clone()]);
+                let action = keymap
+                    .resolve(&seq, ctx)
+                    .or_else(|| keymap.resolve(&KeyInput::Single(single.clone()), ctx));
+                (action, None)
+            } else if keymap.has_sequence_starting_with(single)
+                && matches!(single.code, KeyCodeValue::Char(_))
+                && !single.ctrl
+                && !single.alt
+            {
+                // This key starts a multi-key sequence; wait for next key
+                let KeyCodeValue::Char(c) = single.code else {
+                    unreachable!()
+                };
+                (Some(Action::Noop), Some(c))
+            } else {
+                (keymap.resolve(&KeyInput::Single(single.clone()), ctx), None)
+            }
+        }
+    }
+
     #[must_use]
     fn handle_key_input(&mut self, settings: &Arc<Settings>, input: &KeyEvent) -> InputAction {
-        use super::keybindings::Action;
-        use super::keybindings::key::{KeyCodeValue, KeyInput, SingleKey};
+        use super::keybindings::key::KeyCodeValue;
 
         // Skip release events
         if input.kind == event::KeyEventKind::Release {
@@ -410,57 +580,7 @@ impl State {
             return InputAction::Continue;
         };
 
-        // --- Phase 1: Resolve (take pending key first, then immutable borrows) ---
-
-        // Take pending key before any immutable borrows of self
-        let pending = self.pending_vim_key.take();
-
-        // If in prefix mode, try prefix keymap first (single keys only)
-        let prefix_action = if self.prefix {
-            let ki = KeyInput::Single(single.clone());
-            self.keymaps.prefix.resolve(&ki, &ctx)
-        } else {
-            None
-        };
-
-        // The if-let/else-if chain here is clearer than map_or_else with nested closures.
-        #[allow(clippy::option_if_let_else)]
-        let (action, new_pending) = if prefix_action.is_some() {
-            (prefix_action, None)
-        } else {
-            // Use mode keymap (handles both single and multi-key sequences)
-            let keymap = self.mode_keymap();
-
-            if let Some(pending_char) = pending {
-                // We have a pending key from a previous press (e.g., first 'g' of 'gg')
-                let pending_single = SingleKey {
-                    code: KeyCodeValue::Char(pending_char),
-                    ctrl: false,
-                    alt: false,
-                    shift: false,
-                    super_key: false,
-                };
-                let seq = KeyInput::Sequence(vec![pending_single, single.clone()]);
-                let action = keymap
-                    .resolve(&seq, &ctx)
-                    .or_else(|| keymap.resolve(&KeyInput::Single(single.clone()), &ctx));
-                (action, None)
-            } else if keymap.has_sequence_starting_with(&single)
-                && matches!(single.code, KeyCodeValue::Char(_))
-                && !single.ctrl
-                && !single.alt
-            {
-                // This key starts a multi-key sequence; wait for next key
-                let KeyCodeValue::Char(c) = single.code else {
-                    unreachable!()
-                };
-                (Some(Action::Noop), Some(c))
-            } else {
-                (keymap.resolve(&KeyInput::Single(single.clone()), &ctx), None)
-            }
-        };
-
-        // --- Phase 2: Apply mutations ---
+        let (action, new_pending) = self.resolve_key(&single, &ctx);
         self.pending_vim_key = new_pending;
 
         // Reset prefix (before execute, so EnterPrefixMode can re-set it)
@@ -519,11 +639,9 @@ impl State {
     #[must_use]
     pub(crate) fn execute_action(
         &mut self,
-        action: &super::keybindings::Action,
+        action: &Action,
         settings: &Arc<Settings>,
     ) -> InputAction {
-        use crate::command::client::search::keybindings::Action;
-
         if self.tab_index == 1 {
             match action {
                 Action::Exit => {
@@ -2078,14 +2196,20 @@ pub async fn history(
         terminal.clear()?;
     }
 
-    // Paint the UI before running the first search: on a cold start the query can
-    // block for a while (cold database pages, sleeping daemon), and the user should
-    // see the search UI immediately rather than a frozen terminal.
-    terminal.draw(|f| {
-        app.draw(f, &[], None, None, settings, theme, popup_mode);
-    })?;
-
-    let mut results = app.query_results(&mut db, settings).await?;
+    let initial_db = db.clone();
+    let mut pending = None;
+    let mut results = if app.search.input.as_str().is_empty() && !settings.smart_sort {
+        // Recent commands arrive in display order. Keep the selection stable
+        // as the same SQLite query fills in the older commands.
+        pending = Some(batches(app.search.recent(&initial_db)?));
+        Vec::new()
+    } else {
+        // Ranking needs all the matches. Paint the UI while the search runs.
+        terminal.draw(|f| {
+            app.draw(f, &[], None, None, settings, theme, popup_mode);
+        })?;
+        app.query_results(&mut db, settings).await?
+    };
 
     let mut stats: Option<InspectorStats> = None;
     // Aggregates depend on the command, not the selected occurrence.
@@ -2094,6 +2218,7 @@ pub async fn history(
     let accept;
     let mut had_input = false;
     let mut seen_write = None;
+    let mut input = TerminalInput::default();
     let result = 'render: loop {
         if app.tab_index == 1 {
             let context = app.eval_context();
@@ -2121,13 +2246,20 @@ pub async fn history(
         let initial_search_mode = app.search_mode();
         let initial_custom_context = app.search.custom_context;
 
-        let event_ready = tokio::task::spawn_blocking(|| event::poll(Duration::from_millis(250)));
-
+        let waiting = pending.is_some()
+            && input.queued.as_ref().is_some_and(|e| app.needs_more_results(settings, e));
         tokio::select! {
-            event_ready = event_ready => {
-                if event_ready?? {
+            loaded = app.append_results(&mut results, &mut pending), if pending.is_some() => loaded?,
+            ready = input.ready(), if !waiting => {
+                if ready? {
                     loop {
-                        let event = event::read()?;
+                        let event = input.read()?;
+                        if pending.is_some() && app.needs_more_results(settings, &event) {
+                            // Draw each batch before retrying the key. A quick
+                            // Tab or Up must still address the requested row.
+                            input.queued = Some(event);
+                            break;
+                        }
                         had_input |= whats_new::dismisses(&event);
                         match app.handle_input(settings, &event) {
                             InputAction::Continue => {},
@@ -2234,6 +2366,12 @@ pub async fn history(
                                 break 'render r;
                             },
                         }
+                        // Apply a changed query before a queued key can accept an old result.
+                        if pending.is_some() && (initial_input != app.search.input.as_str()
+                            || initial_filter_mode != app.search.filter_mode
+                            || initial_search_mode != app.search_mode()) {
+                            break;
+                        }
                         if !event::poll(Duration::ZERO)? {
                             break;
                         }
@@ -2263,6 +2401,7 @@ pub async fn history(
             || initial_search_mode != app.search_mode()
             || initial_custom_context != app.search.custom_context
         {
+            pending = None;
             results = app.query_results(&mut db, settings).await?;
         }
 
@@ -2483,7 +2622,7 @@ mod tests {
     use jiff::Timestamp;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use rstest::{fixture, rstest};
 
     use super::{
@@ -2550,6 +2689,167 @@ mod tests {
         };
         state.results_state.select(selected);
         state
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn recent_commands_are_usable_before_the_scan_finishes(
+        #[with(KeymapMode::Emacs, 0)] mut state: State,
+        settings: Arc<Settings>,
+    ) {
+        use std::time::Duration;
+
+        use tokio::sync::mpsc;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let (send, recv) = mpsc::channel(4);
+        let mut pending = Some(super::batches(ReceiverStream::new(recv)));
+        let mut results = Vec::new();
+        let tab = Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let up = Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert!(state.needs_more_results(&settings, &tab));
+
+        // Keep the stream open, as if SQLite were scanning a long gap between commands.
+        for command in ["first", "second", "third"] {
+            let entry =
+                History::import().timestamp(Timestamp::UNIX_EPOCH).command(command).build().into();
+            send.send(Ok(entry)).await.unwrap();
+            // A redraw may win the select while a batch is still filling.
+            // Dropping the losing future must preserve the buffered row.
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(1),
+                    state.append_results(&mut results, &mut pending),
+                )
+                .await
+                .is_err()
+            );
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                state.append_results(&mut results, &mut pending),
+            )
+            .await
+            .expect("the next command should appear while the query is still open")
+            .unwrap();
+            assert_eq!(state.results_len, results.len());
+            assert!(!state.needs_more_results(&settings, &tab));
+            if command == "first" {
+                assert!(state.needs_more_results(&settings, &up));
+            } else if command == "second" {
+                assert!(!state.needs_more_results(&settings, &up));
+                assert_eq!(state.handle_input(&settings, &up), InputAction::Continue);
+            }
+        }
+        assert_eq!(state.handle_input(&settings, &tab), InputAction::Accept(1));
+        assert_eq!(results[1].command, "second");
+        drop(send);
+        state.append_results(&mut results, &mut pending).await.unwrap();
+        assert!(pending.is_none());
+        assert_eq!(state.results_state.selected(), 1);
+    }
+
+    #[rstest]
+    #[case::cancel(KeyCode::Esc, 0, false, false)]
+    #[case::start_typing(KeyCode::Char('x'), 0, false, false)]
+    #[case::cursor_movement(KeyCode::Home, 0, false, false)]
+    #[case::enter_before_first(KeyCode::Enter, 0, false, true)]
+    #[case::select_first(KeyCode::Enter, 1, false, false)]
+    #[case::up_at_boundary(KeyCode::Up, 1, false, true)]
+    #[case::down_at_boundary(KeyCode::Down, 1, false, false)]
+    #[case::inverted_up(KeyCode::Up, 1, true, false)]
+    #[case::inverted_down(KeyCode::Down, 1, true, true)]
+    #[case::page_jump(KeyCode::PageUp, 1, false, true)]
+    fn input_on_partial_results(
+        mut state: State,
+        #[case] key: KeyCode,
+        #[case] loaded: usize,
+        #[case] invert: bool,
+        #[case] wait: bool,
+    ) {
+        let mut settings = Settings::utc();
+        settings.invert = invert;
+        state.keymaps = KeymapSet::defaults(&settings);
+        state.results_len = loaded;
+        let event = Event::Key(KeyEvent::new(key, KeyModifiers::NONE));
+        assert_eq!(state.needs_more_results(&settings, &event), wait);
+    }
+
+    #[rstest]
+    #[case::cancel(KeyCode::Char('c'), KeyModifiers::CONTROL, 0, false)]
+    #[case::inspector(KeyCode::Char('o'), KeyModifiers::CONTROL, 1, true)]
+    #[case::missing_numbered_row(KeyCode::Char('3'), KeyModifiers::ALT, 3, true)]
+    #[case::loaded_numbered_row(KeyCode::Char('3'), KeyModifiers::ALT, 4, false)]
+    fn shortcuts_on_partial_results(
+        mut state: State,
+        settings: Arc<Settings>,
+        #[case] key: KeyCode,
+        #[case] modifiers: KeyModifiers,
+        #[case] loaded: usize,
+        #[case] wait: bool,
+    ) {
+        state.results_len = loaded;
+        let event = Event::Key(KeyEvent::new(key, modifiers));
+        assert_eq!(state.needs_more_results(&settings, &event), wait);
+    }
+
+    #[rstest]
+    #[case::empty(0, true)]
+    #[case::last_loaded(1, true)]
+    #[case::known_nonfinal(2, false)]
+    fn a_partial_list_cannot_trigger_an_end_binding(
+        mut state: State,
+        settings: Arc<Settings>,
+        #[case] loaded: usize,
+        #[case] wait: bool,
+    ) {
+        use crate::command::client::search::keybindings::{ConditionAtom, KeyInput, KeyRule};
+
+        state.results_len = loaded;
+        state.keymaps.emacs.bind_conditional(KeyInput::parse("tab").unwrap(), vec![
+            KeyRule::when(ConditionAtom::ListAtEnd, Action::ReturnOriginal),
+            KeyRule::always(Action::ReturnSelection),
+        ]);
+        let tab = Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(state.needs_more_results(&settings, &tab), wait);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn recent_commands_keep_the_latest_eligible_occurrence(mut state: State) {
+        use std::time::Duration;
+
+        use atuin_client::database::Sqlite;
+        use atuin_client::history::AuthorKind;
+        use atuin_common::filter::OrFilter;
+        use futures_util::TryStreamExt as _;
+
+        let db = Sqlite::in_memory(Duration::from_secs(2)).await.unwrap();
+        let mut entries = (0..=205)
+            .map(|i| {
+                History::import()
+                    .timestamp(Timestamp::UNIX_EPOCH + Duration::from_secs(i))
+                    .command(format!("cmd {i}"))
+                    .build()
+                    .into()
+            })
+            .collect::<Vec<History>>();
+        entries[205].author_kind = Some(AuthorKind::Agent);
+        entries[204].shell = Some(String::from("bash"));
+        entries[203].command = entries[202].command.clone();
+        entries[203].timestamp = entries[202].timestamp;
+        // The unique key includes (timestamp, cwd, command). Keep both tied rows.
+        entries[202].cwd = "/one".to_string();
+        entries[203].cwd = "/two".to_string();
+        entries[201].command = entries[200].command.clone();
+        db.save_bulk(&entries).await.unwrap();
+
+        state.search.shells = Shells::Fixed(OrFilter::from_list(vec![String::new()]).unwrap());
+        let rows: Vec<_> = state.search.recent(&db).unwrap().try_collect().await.unwrap();
+        assert_eq!(rows.len(), 200);
+        let newest = entries[202..=203].iter().max_by_key(|h| h.id.to_string()).unwrap();
+        assert_eq!(rows[0].id, newest.id);
+        assert_eq!(rows[1].id, entries[201].id);
+        assert_eq!(rows[199].id, entries[2].id);
     }
 
     #[rstest]

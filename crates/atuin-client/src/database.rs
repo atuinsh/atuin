@@ -777,6 +777,20 @@ impl Sqlite {
         query: &str,
         filter_options: OptFilters<'_>,
     ) -> Result<Vec<History>> {
+        let rows = self.search_rows(search_mode, filter, context, query, &filter_options)?;
+        let results = rows.try_collect().await?;
+        Ok(ordering::reorder_fuzzy(search_mode, &ranking_terms(query), results))
+    }
+
+    /// Stream matching entries in timestamp order. Use [`Self::search`] to rank fuzzy matches.
+    pub fn search_rows(
+        &self,
+        search_mode: DbSearchMode,
+        filter: FilterMode,
+        context: &Context,
+        query: &str,
+        filter_options: &OptFilters<'_>,
+    ) -> Result<BoxStream<'_, Result<History>>> {
         // Build the inner query holding all of the user's filters (filter mode,
         // fuzzy/regex command matches, exit/cwd/date filters, author, deleted_at).
         // Deduplication, ordering and limiting are applied by the outer query
@@ -805,8 +819,6 @@ impl Sqlite {
                 sql.and_where(filter)
             }
         };
-
-        let orig_query = query;
 
         let mut regexes = Vec::new();
         match search_mode {
@@ -944,9 +956,7 @@ impl Sqlite {
         for value in workspace_values.into_iter().flatten() {
             query = query.bind(value);
         }
-        let res = query.fetch_all(self.sqlite.pool()).await?;
-
-        Ok(ordering::reorder_fuzzy(search_mode, &ranking_terms(orig_query), res))
+        Ok(query.fetch(self.sqlite.pool()))
     }
 
     /// Get each distinct user-run command that was run at or after `since` and was also run before

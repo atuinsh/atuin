@@ -5,6 +5,7 @@ use atuin_client::history::{History, HistoryId, all_user_author_filter};
 use atuin_client::settings::{FilterMode, SearchMode, Settings, Shells};
 use enum_dispatch::enum_dispatch;
 use eyre::Result;
+use futures_util::{Stream, TryStreamExt as _};
 
 use super::cursor::Cursor;
 
@@ -28,6 +29,8 @@ pub fn engine(search_mode: SearchMode, settings: &Arc<Settings>) -> AnySearchEng
     }
 }
 
+pub(super) const RECENT_LIMIT: u16 = 200;
+
 pub struct SearchState {
     pub input: Cursor,
     pub filter_mode: FilterMode,
@@ -37,6 +40,27 @@ pub struct SearchState {
 }
 
 impl SearchState {
+    /// An empty query shows recent commands in the order SQLite returns them.
+    pub(super) fn recent<'db>(
+        &self,
+        db: &'db Sqlite,
+    ) -> Result<impl Stream<Item = Result<History>> + use<'db>> {
+        let shells = self.shells.to_filter();
+        let rows = db.search_rows(
+            DbSearchMode::FullText,
+            self.filter_mode,
+            &self.context,
+            "",
+            &OptFilters {
+                limit: Some(i64::from(RECENT_LIMIT)),
+                authors: all_user_author_filter(),
+                shells: shells.as_filter(),
+                ..Default::default()
+            },
+        )?;
+        Ok(rows.map_err(Into::into))
+    }
+
     pub(crate) fn rotate_filter_mode(&mut self, settings: &Settings, offset: isize) {
         let mut i =
             settings.search.filters.iter().position(|&m| m == self.filter_mode).unwrap_or_default();
@@ -65,17 +89,7 @@ pub trait SearchEngine: Send + Sync + 'static {
 
     async fn query(&mut self, state: &SearchState, db: &mut Sqlite) -> Result<Vec<History>> {
         if state.input.as_str().is_empty() {
-            let shells = state.shells.to_filter();
-            Ok(db
-                .search(DbSearchMode::FullText, state.filter_mode, &state.context, "", OptFilters {
-                    limit: Some(200),
-                    authors: all_user_author_filter(),
-                    shells: shells.as_filter(),
-                    ..Default::default()
-                })
-                .await?
-                .into_iter()
-                .collect::<Vec<_>>())
+            state.recent(db)?.try_collect().await
         } else {
             self.full_query(state, db).await
         }

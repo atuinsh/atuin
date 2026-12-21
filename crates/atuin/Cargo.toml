@@ -75,7 +75,7 @@ default = [
     "octavo",
     "wrapped-gfx",
 ]
-client = ["atuin-client"]
+client = ["atuin-client", "dep:tokio-stream"]
 sync = ["atuin-client/sync"]
 daemon = ["dep:async-stream", "atuin-client/daemon", "atuin-daemon", "dep:tokio-util"]
 ai = [
@@ -213,6 +213,7 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tiny-bip39 = { workspace = true }
 tokio = { workspace = true }
+tokio-stream = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 # settings editor with comment and relative ordering preservation
@@ -254,7 +255,6 @@ rusqlite = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-tokio-stream = { workspace = true }
 toml_edit = { workspace = true, features = ["serde"] }
 # A fake daemon for the prompt hook's tests.
 tonic = { workspace = true }
