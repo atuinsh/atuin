@@ -14,6 +14,9 @@
 CREATE TEMP TABLE autolith_going AS
 SELECT id, host_id FROM sessions WHERE harness = 0;
 
+CREATE TEMP TABLE autolith_unknown_ids AS
+SELECT session_id FROM sessions WHERE id IN (SELECT id FROM autolith_going);
+
 CREATE TEMP TABLE autolith_hosts AS
 SELECT host_id AS host FROM autolith_going WHERE host_id IS NOT NULL
 UNION
@@ -39,6 +42,24 @@ DELETE FROM calls WHERE (harness, session_id) IN (
 DELETE FROM regrouped;
 DELETE FROM sessions WHERE id IN (SELECT id FROM autolith_going);
 
+-- A surviving session or row whose parent (or group root) was one of the Unknown sessions names
+-- harness 0. Its parent replays as Autolith (13), and a link still naming 0 never joins it:
+-- replaying the child's messages cannot repair the link either, because a duplicate row is
+-- skipped. Relabel those links to Autolith; the root update fires the regrouped trigger, so the
+-- groups and their content-derived calls are attributed again. A link to a parent that was
+-- unknown only in its harness -- the child's own harness is known -- is repaired the same way.
+UPDATE messages SET parent_harness = 13
+WHERE parent_harness = 0
+  AND parent_session_id IN (SELECT session_id FROM autolith_unknown_ids);
+
+UPDATE sessions SET parent_harness = 13
+WHERE parent_harness = 0
+  AND parent_session_id IN (SELECT session_id FROM autolith_unknown_ids);
+
+UPDATE sessions SET root_harness = 13
+WHERE root_harness = 0
+  AND root_session_id IN (SELECT session_id FROM autolith_unknown_ids);
+
 DELETE FROM reproject_watermark
 WHERE tag = 'ai-session'
   AND (
@@ -51,4 +72,5 @@ WHERE id = 0 AND EXISTS (SELECT 1 FROM autolith_going);
 
 DROP TABLE autolith_hostless;
 DROP TABLE autolith_hosts;
+DROP TABLE autolith_unknown_ids;
 DROP TABLE autolith_going;

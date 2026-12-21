@@ -1,6 +1,6 @@
 use std::num::NonZeroUsize;
 
-use futures::TryStreamExt as _;
+use futures::{Stream, TryStreamExt as _};
 use rstest::rstest;
 
 use super::*;
@@ -315,7 +315,7 @@ async fn title_and_configuration_update_the_conversation() {
     let message = r#"(:MESSAGE :SEQ 3 :TIME 4006814300 :ROLE :USER :CONTENT "hi" :SUBMISSION (:ID "u-1"))"#;
     let skipped = [
         r#"(:USER-OPERATION :SEQ 4 :TIME 4006814301 :KIND :LISP :SOURCE "(models )" :STATUS :OK :RESULT "⇒ NIL")"#,
-        r#"(:CONTEXT-USAGE :SEQ 5 :TIME 4006814302 :SAMPLE (:FORMAT 2))"#,
+        r"(:CONTEXT-USAGE :SEQ 5 :TIME 4006814302 :SAMPLE (:FORMAT 2))",
         r#"(:TOOL-RESULT :SEQ 6 :TIME 4006814303 :CALL-ID "call-1" :OUTPUT "out")"#,
     ];
     let text = [header, title, config, message, skipped[0], skipped[1], skipped[2]].join("\n");
@@ -408,7 +408,7 @@ async fn a_changed_record_starts_the_read_over_with_a_later_generation() {
 
     // Change the record the checkpoint names while keeping its format.
     std::fs::write(
-        root.path().join(ID).join(FIRST_SEGMENT),
+        root.path().join(ID).joined(FIRST_SEGMENT),
         text.replace("\"hello\"", "\"hello!\""),
     )
     .unwrap();
@@ -443,7 +443,7 @@ async fn a_malformed_record_in_a_conversation_is_skipped() {
 fn locate_finds_the_first_segment_only_for_a_plain_name() {
     let root = conversation(ID, "x");
     let conversations = root.path();
-    let first = conversations.join(ID).join(FIRST_SEGMENT);
+    let first = conversations.join(ID).joined(FIRST_SEGMENT);
     assert_eq!(locate(conversations, ID), Some(first));
     assert_eq!(locate(conversations, "missing"), None);
     assert_eq!(locate(conversations, "../e6HAmDK"), None);
@@ -482,4 +482,76 @@ async fn sessions_lists_conversations_and_reports_the_newest_file() {
     let found: Vec<_> = sessions.existing().unwrap().try_collect().await.unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id(), SessionId::from(ID.to_owned()));
+}
+
+#[rstest]
+fn an_unreadable_conversation_directory_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_dir = dir.path().join("file");
+    std::fs::write(&not_a_dir, "x").unwrap();
+    assert!(has_segment(&not_a_dir).is_err());
+}
+
+async fn next_row<S>(rows: &mut S, what: &str, secs: u64) -> (Checkpoint, AutolithMessage)
+where
+    S: Stream<Item = Result<(Checkpoint, AutolithMessage), MessageError>> + Unpin,
+{
+    tokio::time::timeout(std::time::Duration::from_secs(secs), rows.next())
+        .await
+        .unwrap_or_else(|_| panic!("the next row didn't arrive: {what}"))
+        .expect("the stream ended")
+        .expect("the row read")
+}
+
+const USER_THREE: &str = r#"(:MESSAGE :SEQ 10 :TIME 4006818220 :ROLE :USER :CONTENT "third"
+ :SUBMISSION
+ (:ID "11111111-2222-3333-4444-555555555555" :CLIENT
+  "0C3958CD41E2C6E36365D54F26F1F375CB14BF5E5CD44662D5774886DE28667C" :SOURCE
+  :STEERING)
+ :WIRE-JSON
+ "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"third\"}]}")"#;
+
+/// A followed read wakes for a write to another segment of the same conversation: the listener
+/// feeds one change channel per conversation from every segment, so the single stream `events`
+/// keeps for the session id is woken by all of them. A later write yields only the new rows.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_read_wakes_on_a_write_to_another_segment() {
+    let root = conversation(ID, &[HEADER, CONFIG, USER_ONE].join("\n"));
+    let sessions = AutolithSessions::builder()
+        .root(root.path().to_path_buf())
+        .pool(pool())
+        .build();
+    let mut watched = Box::pin(sessions.listener().unwrap().watch());
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), watched.next())
+        .await
+        .expect("a segment is reported")
+        .unwrap()
+        .unwrap();
+    let mut rows = Box::pin(first.messages_from(None));
+    let (_, hello) = next_row(&mut rows, "the first row", 5).await;
+    assert_eq!(hello.content(), [Content::Text("hello".into())]);
+
+    let second = root.path().join(ID).joined("00000000000000000002.sexp");
+    std::fs::write(&second, [USER_TWO, REPLY_TWO, PROVIDER_TWO].join("\n")).unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), watched.next())
+        .await
+        .expect("the new segment is reported")
+        .unwrap()
+        .unwrap();
+    let (_, nano) = next_row(&mut rows, "the row in the second segment", 10).await;
+    assert_eq!(nano.content(), [Content::Text("just say 'nano'".into())]);
+    let (_, reply) = next_row(&mut rows, "the reply in the second segment", 10).await;
+    assert_eq!(reply.content(), [Content::Text("nano".into())]);
+
+    // A write to yet another segment yields only the new row, not the earlier rows again.
+    let third = root.path().join(ID).joined("00000000000000000003.sexp");
+    std::fs::write(&third, USER_THREE).unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), watched.next())
+        .await
+        .expect("the third segment is reported")
+        .unwrap()
+        .unwrap();
+    let (_, third_row) = next_row(&mut rows, "the row in the third segment", 10).await;
+    assert_eq!(third_row.content(), [Content::Text("third".into())]);
 }

@@ -85,9 +85,8 @@ fn session_of(root: &Path, path: &Path) -> Option<SessionId> {
         Component::Normal(name) => name.to_str()?,
         _ => return None,
     };
-    let file = match parts.next()? {
-        Component::Normal(name) => name,
-        _ => return None,
+    let Component::Normal(file) = parts.next()? else {
+        return None;
     };
     if parts.next().is_some() || !resume::is_plain_name(id) {
         return None;
@@ -106,6 +105,13 @@ struct Record {
     form: Sexp,
 }
 
+/// The record with `ordinal`, when it is there. [`read_records`] assigns contiguous, 1-based
+/// ordinals in the order of the returned vector, so a record is found by position.
+fn record_at(records: &[Record], ordinal: u64) -> Option<&Record> {
+    let index = usize::try_from(ordinal.checked_sub(1)?).ok()?;
+    records.get(index).filter(|record| record.ordinal == ordinal)
+}
+
 /// Read every complete record of the conversation directory `dir`, in segment file-name order.
 fn read_records(dir: &Path) -> std::io::Result<Vec<Record>> {
     let mut files = Vec::new();
@@ -114,9 +120,7 @@ fn read_records(dir: &Path) -> std::io::Result<Vec<Record>> {
             for entry in entries {
                 let entry = entry?;
                 let path = entry.path();
-                let Ok(file_type) = entry.file_type() else {
-                    continue;
-                };
+                let file_type = entry.file_type()?;
                 if file_type.is_file()
                     && path.extension() == Some(OsStr::new(SEGMENT_EXT))
                 {
@@ -158,6 +162,21 @@ impl AutolithSessions {
     }
 }
 
+/// Whether conversation directory `dir` holds a segment file. A directory or entry that cannot be
+/// read is an error, so a caller reports it instead of counting the conversation as empty.
+fn has_segment(dir: &Path) -> std::io::Result<bool> {
+    let mut found = false;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry.path().extension() == Some(OsStr::new(SEGMENT_EXT))
+        {
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
 /// Every conversation directory under `root` that holds a segment file.
 fn scan(root: &Path, pool: &BlockingPool) -> Vec<Result<AutolithSession, RuntimeError>> {
     let entries = match std::fs::read_dir(root) {
@@ -190,14 +209,12 @@ fn scan(root: &Path, pool: &BlockingPool) -> Vec<Result<AutolithSession, Runtime
             continue;
         }
         let dir = entry.path();
-        let has_segment = std::fs::read_dir(&dir).is_ok_and(|entries| {
-            entries.filter_map(Result::ok).any(|entry| {
-                entry.file_type().is_ok_and(|kind| kind.is_file())
-                    && entry.path().extension() == Some(OsStr::new(SEGMENT_EXT))
-            })
-        });
-        if has_segment {
-            out.push(Ok(AutolithSession::open(SessionId::from(id), dir, pool.clone())));
+        match has_segment(&dir) {
+            Ok(true) => {
+                out.push(Ok(AutolithSession::open(SessionId::from(id), dir, pool.clone())));
+            }
+            Ok(false) => {}
+            Err(err) => out.push(Err(RuntimeError::Io(err))),
         }
     }
     out
@@ -286,6 +303,13 @@ impl Listener for AutolithListener {
                     return;
                 }
             };
+            // Every segment of a conversation feeds one change channel. The default `events`
+            // keeps one live stream per session id and replaces it when the watcher reports the
+            // session again; a stream watching a single segment would miss writes to any of the
+            // conversation's other segments.
+            let mut conversations: HashMap<SessionId, (watch::Sender<FileStat>, watch::Receiver<FileStat>)> =
+                HashMap::new();
+            let mut forwards = Vec::new();
             for await file in files {
                 let (path, stat) = file.into_parts();
                 let Some(id) = session_of(&canonical, &path) else {
@@ -294,12 +318,27 @@ impl Listener for AutolithListener {
                 let Some(dir) = path.parent().map(Path::to_path_buf) else {
                     continue;
                 };
+                let now = *stat.borrow();
+                let (tx, rx) =
+                    conversations.entry(id.clone()).or_insert_with(|| watch::channel(now));
+                // The initial report is a change too: another segment appeared or changed.
+                let _ = tx.send(now);
+                let tx = tx.clone();
+                let mut forward = stat;
+                forwards.push(tokio::spawn(async move {
+                    while forward.changed().await.is_ok() {
+                        let _ = tx.send(*forward.borrow());
+                    }
+                }));
                 yield Ok(AutolithSession {
                     id,
                     dir,
-                    changes: Some(stat),
+                    changes: Some(rx.clone()),
                     pool: pool.clone(),
                 });
+            }
+            for forward in forwards {
+                forward.abort();
             }
         }
     }
@@ -371,9 +410,7 @@ impl AutolithSession {
                     let holds = if checkpoint.at == 0 {
                         checkpoint.names(b"")
                     } else {
-                        records
-                            .iter()
-                            .find(|record| record.ordinal == checkpoint.at)
+                        record_at(&records, checkpoint.at)
                             .is_some_and(|record| checkpoint.names(record.raw.as_bytes()))
                     };
                     if holds {
@@ -384,9 +421,7 @@ impl AutolithSession {
                         boundary = None;
                     }
                 } else if let Some((at, digest)) = boundary {
-                    let holds = records
-                        .iter()
-                        .find(|record| record.ordinal == at)
+                    let holds = record_at(&records, at)
                         .is_some_and(|record| xxh3_64(record.raw.as_bytes()) == digest);
                     if !holds {
                         tracing::debug!(
@@ -408,9 +443,7 @@ impl AutolithSession {
                     if ordinal <= suppress_through {
                         continue;
                     }
-                    let Some(record) =
-                        records.iter().find(|record| record.ordinal == ordinal)
-                    else {
+                    let Some(record) = record_at(&records, ordinal) else {
                         continue;
                     };
                     let checkpoint = Checkpoint {
@@ -418,6 +451,9 @@ impl AutolithSession {
                         ..Checkpoint::new(ordinal, record.raw.as_bytes())
                     };
                     boundary = Some((ordinal, checkpoint.digest));
+                    // Everything up to this row is now yielded: the next read resumes past it
+                    // instead of replaying the conversation's earlier rows.
+                    suppress_through = suppress_through.max(ordinal);
                     yield Ok((checkpoint, message));
                 }
 
@@ -627,7 +663,7 @@ impl Processor {
 
     fn message(&mut self, record: &Record, form: &Sexp, out: &mut Vec<(u64, AutolithMessage)>) {
         if !self.pending.is_empty() {
-            self.flush_pending(out, None, StopReason::EndTurn);
+            self.flush_pending(out, None, &StopReason::EndTurn);
         }
         let role = match prop(form, ":ROLE").and_then(Sexp::symbol) {
             Some(":ASSISTANT") => Role::Assistant,
@@ -745,14 +781,14 @@ impl Processor {
             self.failure = None;
             StopReason::EndTurn
         };
-        self.flush_pending(out, usage, stop);
+        self.flush_pending(out, usage, &stop);
     }
 
     fn flush_pending(
         &mut self,
         out: &mut Vec<(u64, AutolithMessage)>,
         usage: Option<Usage>,
-        stop: StopReason,
+        stop: &StopReason,
     ) {
         let turn_id = self.turn_id.take();
         let model = self.turn_model.take().or_else(|| self.model.clone());
@@ -762,8 +798,8 @@ impl Processor {
         for (n, item) in items.into_iter().enumerate() {
             let ordinal = item.ordinal;
             let mut message = item.into_message(model.clone(), provider.clone());
-            message.cwd = self.cwd.clone();
-            message.turn_id = turn_id.clone();
+            message.cwd.clone_from(&self.cwd);
+            message.turn_id.clone_from(&turn_id);
             if n == last {
                 message.usage = usage;
                 message.stop = Some(stop.clone());
@@ -791,7 +827,7 @@ impl Processor {
             _ => StopReason::Error,
         };
         if !self.pending.is_empty() {
-            self.flush_pending(out, None, stop.clone());
+            self.flush_pending(out, None, &stop);
         }
         let message = self
             .failure
@@ -821,7 +857,7 @@ impl Processor {
         ));
     }
 
-    fn title(&mut self, record: &Record, form: &Sexp, out: &mut Vec<(u64, AutolithMessage)>) {
+    fn title(&self, record: &Record, form: &Sexp, out: &mut Vec<(u64, AutolithMessage)>) {
         let text = prop(form, ":VALUE").and_then(Sexp::as_str).unwrap_or_default();
         let source = match prop(form, ":SOURCE").and_then(Sexp::symbol) {
             Some(":NAMED" | ":USER" | ":EXPLICIT") => TitleSource::Named,
@@ -1008,37 +1044,37 @@ enum Sexp {
     Char(char),
     /// A symbol or keyword, as written, with the colon of a keyword kept.
     Symbol(String),
-    List(Vec<Sexp>),
+    List(Vec<Self>),
     /// A dotted list, with the elements before the dot in the vector and the tail after it.
-    Dotted(Vec<Sexp>, Box<Sexp>),
-    Vector(Vec<Sexp>),
+    Dotted(Vec<Self>, Box<Self>),
+    Vector(Vec<Self>),
 }
 
 impl Sexp {
-    fn as_list(&self) -> Option<&[Sexp]> {
+    fn as_list(&self) -> Option<&[Self]> {
         match self {
-            Sexp::List(items) => Some(items),
+            Self::List(items) => Some(items),
             _ => None,
         }
     }
 
     fn as_str(&self) -> Option<&str> {
         match self {
-            Sexp::Str(text) => Some(text),
+            Self::Str(text) => Some(text),
             _ => None,
         }
     }
 
     fn symbol(&self) -> Option<&str> {
         match self {
-            Sexp::Symbol(symbol) => Some(symbol),
+            Self::Symbol(symbol) => Some(symbol),
             _ => None,
         }
     }
 
     fn as_int(&self) -> Option<i64> {
         match self {
-            Sexp::Int(value) => Some(*value),
+            Self::Int(value) => Some(*value),
             _ => None,
         }
     }
@@ -1046,7 +1082,7 @@ impl Sexp {
     /// The text of a string or symbol, for the keys of an alist.
     fn key_text(&self) -> Option<&str> {
         match self {
-            Sexp::Str(text) | Sexp::Symbol(text) => Some(text),
+            Self::Str(text) | Self::Symbol(text) => Some(text),
             _ => None,
         }
     }

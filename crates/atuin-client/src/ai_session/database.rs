@@ -3662,7 +3662,18 @@ mod tests {
                  INSERT INTO session_terms (session, changed, meta) VALUES (1, 1, '');
                  INSERT INTO calls (harness, turn_id, scope, session_id, usage_input, usage_output, usage_cache_read, usage_cache_write, usage_reasoning)
                     VALUES (0, 'turn-unknown', '', 'unknown-1', 0, 0, 0, 0, 0);
-                 INSERT INTO regrouped (session) VALUES (1);",
+                 INSERT INTO regrouped (session) VALUES (1);
+                 -- A known-harness continuation whose parent is the Unknown session, and a row
+                 -- whose parent message sat in it: both links name harness 0 until repaired.
+                 INSERT INTO sessions (id, harness, session_id, atuin_id, parent_harness, parent_session_id,
+                        root_harness, root_session_id, host_id, started_at, updated_at)
+                    VALUES (3, 1, 'known-child', x'05', 0, 'unknown-1', 0, 'unknown-1',
+                        '0190aaaa-0000-7000-8000-0000000000bb', 2, 2);
+                 INSERT INTO messages (seq, id, harness, session, parent_harness, parent_session_key,
+                        source_key, timestamp, role, content, host, blocks)
+                    VALUES (3, x'06', 1, 3, 0, 'unknown-1', 'm3', 3, 1, '[]', 3, 0);
+                 INSERT INTO msg_meta (seq, session, role, blocks) VALUES (3, 3, 1, 0);
+                 INSERT INTO session_terms (session, changed, meta) VALUES (3, 3, '');",
             )
             .unwrap();
         }
@@ -3671,12 +3682,23 @@ mod tests {
         conn.execute_batch(include_str!("migrations/0017_reproject_for_autolith.sql")).unwrap();
 
         let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!(count("SELECT count(*) FROM sessions"), 1);
-        assert_eq!(count("SELECT count(*) FROM messages"), 1);
-        assert_eq!(count("SELECT count(*) FROM msg_meta"), 1);
-        assert_eq!(count("SELECT count(*) FROM session_terms"), 1);
+        assert_eq!(count("SELECT count(*) FROM sessions"), if unknown { 2 } else { 1 });
+        assert_eq!(count("SELECT count(*) FROM messages"), if unknown { 2 } else { 1 });
+        assert_eq!(count("SELECT count(*) FROM msg_meta"), if unknown { 2 } else { 1 });
+        assert_eq!(count("SELECT count(*) FROM session_terms"), if unknown { 2 } else { 1 });
         assert_eq!(count("SELECT count(*) FROM calls"), 1);
-        assert_eq!(count("SELECT count(*) FROM regrouped"), 0);
+        // The child's root link moved to Autolith, so the trigger regroups its group.
+        assert_eq!(count("SELECT count(*) FROM regrouped"), if unknown { 1 } else { 0 });
+        assert_eq!(
+            count("SELECT count(*) FROM sessions WHERE parent_harness = 13 AND \
+                   parent_session_id = 'unknown-1' AND root_harness = 13 AND root_session_id = 'unknown-1'"),
+            if unknown { 1 } else { 0 }
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM messages WHERE parent_harness = 13 AND \
+                   parent_session_id = 'unknown-1'"),
+            if unknown { 1 } else { 0 }
+        );
         assert_eq!(
             count("SELECT count(*) FROM reproject_watermark WHERE host = \
                    '0190aaaa-0000-7000-8000-0000000000bb' AND tag = 'ai-session'"),
