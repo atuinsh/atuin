@@ -171,12 +171,15 @@ fn refuses_unsafe_history(#[case] problem: &str, mut history: RehydrateSession) 
 #[case("invalid catalog")]
 #[case("hard link")]
 fn conflicts_leave_no_registration(#[case] problem: &str, mut history: RehydrateSession) {
+    // Windows offers no stable way to count a file's links.
+    if cfg!(windows) && problem == "hard link" {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     history.cwd = home.to_owned();
     let index = home.join("session_index.jsonl");
     fs::write(&index, "").unwrap();
-    let mut held = None;
     match problem {
         "lock" => {
             fs::create_dir_all(home.join("locks/sessions")).unwrap();
@@ -195,17 +198,19 @@ fn conflicts_leave_no_registration(#[case] problem: &str, mut history: Rehydrate
             fs::write(&index, format!("{row}\n")).unwrap();
         }
         "other bucket" => fs::create_dir_all(home.join("sessions/elsewhere").joined(ID)).unwrap(),
-        "locked index" => {
-            let file = fs::File::open(&index).unwrap();
-            file.try_lock().unwrap();
-            held = Some(file);
-        }
+        "locked index" => {}
         "invalid catalog" => fs::write(home.join("projects.json"), "{}").unwrap(),
         "hard link" => fs::hard_link(&index, home.join("linked")).unwrap(),
         _ => unreachable!(),
     }
     let before = fs::read(&index).unwrap();
     let catalog = home.join("projects.json").metadata().ok().map(|m| m.len());
+    // Windows locks are mandatory, so take the lock only once the index has been read.
+    let held = (problem == "locked index").then(|| {
+        let file = fs::File::open(&index).unwrap();
+        file.try_lock().unwrap();
+        file
+    });
     assert!(restore::write(home, &history, false).is_err());
     drop(held);
     assert_eq!(fs::read(index).unwrap(), before);
