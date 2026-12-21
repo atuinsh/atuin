@@ -116,6 +116,7 @@ function promptContext(threadId: string, cwd: string | undefined): Promise<strin
 			const child = spawn(ATUIN, ["hook", "amp"], {
 				cwd,
 				stdio: ["pipe", "pipe", "ignore"],
+				windowsHide: true,
 			});
 			timer = setTimeout(() => {
 				settle("");
@@ -192,6 +193,7 @@ export default function (amp: PluginAPI) {
 			});
 			const push = spawn(ATUIN, ["threads", "push", "--harness", "amp", "--session", event.thread.id], {
 				stdio: ["pipe", "ignore", "ignore"],
+				windowsHide: true,
 			});
 			const done = new Promise((resolve) => {
 				const timer = setTimeout(() => {
