@@ -3,6 +3,13 @@ name: Deploy main docs
 # Redeploys the `main` (unreleased) docs version on every push to main
 # that touches docs/**.
 on:
+  # Only dispatch after reviewing the full docs diff since the latest CLI tag.
+  workflow_dispatch:
+    inputs:
+      stable:
+        description: 'Publish ALL docs on main to latest. Confirm the current stable minor (e.g. 18.29)'
+        required: true
+        type: string
   push:
     branches: [main]
     paths:
@@ -19,6 +26,7 @@ concurrency:
 
 jobs:
   main:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       MKDOCS_GIT_COMMITTERS_ENABLED: true
@@ -29,5 +37,22 @@ jobs:
         with:
           fetch-depth: 0
       - uses: $/.github/actions/docs-setup
+      - name: Refresh stable docs without a CLI release
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: docs
+        env:
+          STABLE: ${{ inputs.stable }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest=$(uv run mike list --json | jq -er '.[] | select(.aliases | index("latest")) | .version')
+          if [[ ! $latest =~ ^[0-9]+\.[0-9]+$ || $latest != "$STABLE" ]]; then
+            echo "::error::Expected the current stable minor ($latest). Check the release and try again."
+            exit 1
+          fi
+          # Keep the existing alias, default and prerelease previews intact.
+          uv run mike deploy --push "$latest" latest
       - uses: $/.github/actions/docs-deploy-main
+        if: github.event_name == 'push'
       - uses: $/.github/actions/docs-root-files
+        if: github.event_name == 'push'
