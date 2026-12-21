@@ -280,19 +280,29 @@ impl Analysis {
         // Each branch no fork closed ends in a leaf below all its substantive rows (which, with no
         // fork that counts, lie on one line: the leaves holding the most messages), the newest of
         // those, a header (a Pi `session` line) only if nothing else.
-        // A Kimi Code undo with no replacement leaves the withdrawn tip a leaf beside its marker.
+        // A Kimi Code undo with no replacement leaves the withdrawn turns beside its marker, which
+        // hangs from the row before them. A later undo can withdraw an earlier marker too.
         let header = |i: usize| rows[i].role == Role::Other("session".to_owned());
-        let withdrawn: HashSet<&str> =
-            rows.iter().filter_map(|r| r.source_id.as_ref().strip_prefix(UNDO_PREFIX)).collect();
+        let index: HashMap<&str, usize> =
+            rows.iter().enumerate().map(|(i, r)| (r.source_id.as_ref(), i)).collect();
+        let mut withdrawn = vec![false; n];
+        for (m, row) in rows.iter().enumerate() {
+            let tip = row.source_id.as_ref().strip_prefix(UNDO_PREFIX);
+            let mut at = tip.and_then(|tip| index.get(tip).copied());
+            while let Some(i) = at.filter(|&i| Some(i) != self.parent[m]) {
+                withdrawn[i] = true;
+                at = self.parent[i];
+            }
+        }
+        for &i in &preorder {
+            withdrawn[i] |= self.parent[i].is_some_and(|p| withdrawn[p]);
+        }
         let mut tips: HashMap<usize, usize> = HashMap::new();
         for &i in &preorder {
             if !children[i].is_empty() || split[branch[i]] {
                 continue;
             }
-            let rank = |i: usize| {
-                let kept = !withdrawn.contains(rows[i].source_id.as_ref());
-                (kept, messages[i], !header(i), i)
-            };
+            let rank = |i: usize| (!withdrawn[i], messages[i], !header(i), i);
             let better = tips.get(&branch[i]).is_none_or(|&t| rank(i) > rank(t));
             if better {
                 tips.insert(branch[i], i);

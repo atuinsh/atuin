@@ -958,3 +958,20 @@ fn a_kimi_undo_without_a_replacement_withdraws_its_tip() {
     ]);
     assert_eq!(tips(&analysis), [(format!("{UNDO_PREFIX}r2"), 2)]);
 }
+
+/// Two Kimi Code turns undone one after the other: the first undo's marker hangs inside the range
+/// the second withdrew, so the session goes on from the first turn.
+#[rstest]
+fn consecutive_kimi_undos_withdraw_every_turn() {
+    let analysis = analyse(HarnessKind::Kimi, &[
+        ("p1", None, 1, 0, Prompt),
+        ("r1", Some("p1"), 1, 1, Reply),
+        ("p2", Some("r1"), 1, 2, Prompt),
+        ("r2", Some("p2"), 1, 3, Reply),
+        ("p3", Some("r2"), 1, 4, Prompt),
+        ("r3", Some("p3"), 1, 5, Reply),
+        ("r3", Some("r2"), 1, 6, Undo),
+        ("r2", Some("r1"), 1, 7, Undo),
+    ]);
+    assert_eq!(tips(&analysis), [(format!("{UNDO_PREFIX}r2"), 2)]);
+}
