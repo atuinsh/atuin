@@ -1,12 +1,19 @@
-# MCP Server
+# Atuin MCP server
 
-Atuin ships with a built-in [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server, giving AI agents like Claude Code, Codex, Hermes Agent, Kiro CLI, Mistral Vibe, opencode, pi and Cursor access to your shell history. Your agent can look up commands you've run before, check whether they succeeded, and — with [output capture](../guide/output-capture.md) set up — read what they printed, or search that output for something it remembers seeing.
+Atuin's [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server
+lets a connected agent search and read conversations recorded by
+[Atuin Threads](threads.md). For example, Claude Code can look up which tests
+Codex ran and what they returned without leaving your current conversation.
 
-The history, output and [thread](./threads.md) tools are read-only. Your agent can read their results, but it can't use these tools to change or delete your history. The optional [feedback tool](#atuin_submit_feedback) sends a message to the Atuin team.
+Your agent can also search shell history, check a command's exit code and read
+saved output if you enabled [output capture](../guide/output-capture.md).
+
+The history, output and thread tools are read-only. Your agent can't use them to change or delete your history. The optional [feedback tool](#atuin_submit_feedback) sends a message to the Atuin team.
 
 ## Quick start
 
-Run `atuin threads setup` to enable [Threads](./threads.md) and register
+If you [set up Threads](getting-started.md), restart your agent to load the
+MCP server. Otherwise, run `atuin threads setup` to enable [Threads](./threads.md) and register
 local MCP for every detected supported agent. Builds that include the
 [Atuin mod](./threads.md#the-atuin-mod) install it where supported.
 Setup offers to import new local conversations. Use
@@ -17,6 +24,8 @@ read threads across agents, shell history and saved command output.
 With redirected input or output, setup skips import. Pass `--yes` to include
 local conversations without prompting. [Existing sync and Hub upload rules](./threads.md#import-and-sync-choices)
 apply either way.
+
+### Register MCP without setting up Threads
 
 To register MCP on its own, run
 

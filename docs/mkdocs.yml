@@ -137,22 +137,21 @@ plugins:
   - llmstxt:
       full_output: llms-full.txt
       markdown_description: |
-        Atuin records your shell history and your AI coding agent sessions (Atuin Threads) into
-        local SQLite databases. Threads captures every prompt, reply and tool call from Claude Code,
-        Codex, opencode and other agents, so you can search them and resume them on another machine
-        or in another agent. A built-in MCP server lets agents search all of it, and agent hooks
-        record the shell commands agents run. Shell history adds context (cwd, exit code, duration,
-        hostname), and everything can sync across machines with end-to-end encryption.
+        Atuin stores shell commands and coding agent conversations locally in SQLite.
+        Press Ctrl+R to search shell history or run `atuin resume` to reopen a conversation
+        with Atuin Threads. Connected agents can search both histories over MCP.
+        Personal sync is optional and end-to-end encrypted.
       sections:
         Overview:
-          - index.md: Getting started with Atuin - quickstart, supported shells, and links.
+          - index.md: Get started with shell history or Atuin Threads.
           - support.md: Support tiers and the platform/shell/feature matrix - which shells, OSes, terminals, and AI agents are supported and how well.
         AI agents:
+          - ai/getting-started.md: Set up Atuin Threads and resume a coding agent session.
           - ai/threads.md: Threads - search and resume the AI coding-agent sessions the daemon captures, and rebuild their index.
-          - ai/mcp.md: Built-in MCP server exposing history search and command output to Claude Code, Cursor, and other AI tools.
+          - ai/mcp.md: Let connected agents search past conversations, shell history and saved command output.
           - guide/agent-hooks.md: Capture commands from AI coding agents (Claude Code, Codex, opencode, pi) and filter by author.
         Guide:
-          - guide/getting-started.md: First steps - install, import history, and start using Atuin.
+          - guide/getting-started.md: Set up shell history and find a command with Ctrl+R.
           - guide/installation.md: Install via script, Homebrew, WinGet, Cargo, Nix, or from source.
           - guide/sync.md: Register an account and set up end-to-end encrypted history sync.
           - guide/import.md: Import existing shell history from bash, zsh, fish, and others.
@@ -260,15 +259,20 @@ extra:
 
 nav:
   - Home: index.md
-  - Guide:
-      - Getting Started: guide/getting-started.md
+  - Get started:
+      - Shell history quickstart: guide/getting-started.md
+      - Threads quickstart: ai/getting-started.md
       - Installation: guide/installation.md
+  - Threads:
+      - Capture, search and resume: ai/threads.md
+      - MCP server: ai/mcp.md
+  - Shell history:
+      - Basic usage: guide/basic-usage.md
       - Setting up sync: guide/sync.md
       - Import existing history: guide/import.md
-      - Basic usage: guide/basic-usage.md
       - Advanced usage: guide/advanced-usage.md
-      - Shell Integration: guide/shell-integration.md
-      - AI Agent Hooks: guide/agent-hooks.md
+      - Shell integration: guide/shell-integration.md
+      - Record commands run by agents: guide/agent-hooks.md
       - Keeping secrets out: guide/excluding-commands.md
       - Capturing command output: guide/output-capture.md
       - Deleting history: guide/delete-history.md
@@ -301,9 +305,6 @@ nav:
       - Docker: self-hosting/docker.md
       - Kubernetes: self-hosting/kubernetes.md
       - Systemd: self-hosting/systemd.md
-  - AI:
-      - Threads: ai/threads.md
-      - "MCP Server": ai/mcp.md
   - Known Issues: known-issues.md
   - Integrations: integrations.md
   - FAQ: faq.md
