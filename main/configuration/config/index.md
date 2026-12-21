@@ -460,7 +460,7 @@ Matches each command against a set of built-in regular expressions, and refuses 
 | Kubernetes         | `kubectl` commands that create, patch, replace or edit a secret                                                                                                                                                                                                                                                  |
 | Infrastructure     | DigitalOcean, Terraform Cloud, HashiCorp Vault, Fly.io, Heroku, Cloudflare origin CA, Databricks, PlanetScale, Supabase, Tailscale, Tigris, Dynatrace, Grafana, Sentry, Doppler and OpenShift tokens                                                                                                             |
 | Other services     | Netlify, Pulumi, Atlassian, Linear, Notion, Postman, Shopify, SendGrid, Brevo, Square, EasyPost, Duffel, Frame.io, ReadMe, Prefect, Infracost, PostHog, Resend, Firecrawl and Telegram tokens, Discord and Microsoft Teams webhooks, 1Password service account tokens, age secret keys and Phoenix signed tokens |
-| Atuin              | `atuin login`, which takes your password and encryption key as arguments, and Atuin Hub API tokens                                                                                                                                                                                                               |
+| Atuin              | `atuin login`, which takes your password and encryption key as arguments, and Atuin API tokens                                                                                                                                                                                                                   |
 
 Many of these come from the rules of [gitleaks](https://github.com/gitleaks/gitleaks). For the exact expressions, see [`secrets.rs`](https://github.com/atuinsh/atuin/blob/main/crates/atuin-common/src/secrets.rs).
 
@@ -876,7 +876,7 @@ strategy = "auto"
 
 Default: `true`
 
-When you're signed in and sync automatically with Atuin Hub, `atuin mcp` lets agents [send feedback to the Atuin team](https://docs.atuin.sh/latest/ai/mcp/#atuin_submit_feedback). Set `feedback = false` to disable the tool and the prompts in tool results. Feedback is always off if you self-host or have automatic sync turned off.
+When you're signed in and sync automatically with Atuin's hosted service, `atuin mcp` lets agents [send feedback to the Atuin team](https://docs.atuin.sh/latest/ai/mcp/#atuin_submit_feedback). Set `feedback = false` to disable the tool and the prompts in tool results. Feedback is always off if you self-host or have automatic sync turned off.
 
 ```
 [mcp]

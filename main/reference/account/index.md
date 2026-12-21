@@ -90,13 +90,3 @@ Deletes your account and all synchronized history from the server.
 Warning
 
 This doesn't prompt for confirmation, and it can't be undone. Your local history isn't affected — only the server copy.
-
-### `atuin account link`
-
-Link your CLI sync account to your [Atuin Hub](https://hub.atuin.sh/) account.
-
-```
-atuin account link
-```
-
-Opens a browser to authenticate with Hub, then associates the two accounts. If you're already signed in to Hub, the accounts are linked immediately.
