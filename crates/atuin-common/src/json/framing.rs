@@ -70,9 +70,10 @@ impl<W: Write> JsonFramer<W> {
         if self.written {
             self.out.write_all(self.delimiters.between)?;
         }
-        self.written = true;
         serde_json::to_writer(&mut self.out, value)?;
-        self.out.write_all(self.delimiters.after)
+        self.out.write_all(self.delimiters.after)?;
+        self.written = true;
+        Ok(())
     }
 
     /// End the run.
@@ -124,5 +125,42 @@ mod tests {
         let err = framer.write(&1).unwrap_err();
 
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    /// A writer that fails on the second write, i.e. the first value after the opening `[`.
+    struct FailsOnFirstValue {
+        out: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        calls: usize,
+    }
+
+    impl Write for FailsOnFirstValue {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls == 2 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.out.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_value_does_not_leave_a_separator() {
+        let out = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let writer = FailsOnFirstValue {
+            out: out.clone(),
+            calls: 0,
+        };
+        let mut framer = JsonFramer::new(writer, JsonFraming::Array).unwrap();
+
+        assert_eq!(framer.write(&1).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        framer.write(&2).unwrap();
+        framer.finish().unwrap();
+
+        assert_eq!(String::from_utf8(out.borrow().clone()).unwrap(), "[2]\n");
     }
 }
