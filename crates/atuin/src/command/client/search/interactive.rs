@@ -585,6 +585,12 @@ impl State {
         self.typed_char = single.text();
 
         let (action, new_pending) = self.resolve_key(&single, &ctx);
+        // With no entry to return, the typed character would be lost, so treat the key as unbound.
+        let action = action.filter(|action| {
+            *action != Action::ReturnSelectionWithKey
+                || self.typed_char.is_none()
+                || self.results_len > 0
+        });
         self.pending_vim_key = new_pending;
 
         // Reset prefix (before execute, so EnterPrefixMode can re-set it)
@@ -3060,6 +3066,36 @@ mod tests {
 
         assert!(matches!(result, InputAction::Accept(50)));
         assert_eq!(state.return_suffix, None);
+    }
+
+    #[rstest]
+    #[case::emacs(KeymapMode::Emacs, KeyCode::Char('x'), "gx")]
+    #[case::emacs_space(KeymapMode::Emacs, KeyCode::Char(' '), "g ")]
+    #[case::vim_insert(KeymapMode::VimInsert, KeyCode::Char('x'), "gx")]
+    #[case::vim_normal(KeymapMode::VimNormal, KeyCode::Char('z'), "g")]
+    fn return_selection_with_key_keeps_searching_without_results(
+        mut state: State,
+        settings: Arc<Settings>,
+        #[case] keymap_mode: KeymapMode,
+        #[case] code: KeyCode,
+        #[case] expected: &str,
+    ) {
+        use crate::command::client::search::keybindings::KeyInput;
+
+        state.keymap_mode = keymap_mode;
+        state.results_len = 0;
+        for keymap in
+            [&mut state.keymaps.emacs, &mut state.keymaps.vim_insert, &mut state.keymaps.vim_normal]
+        {
+            keymap.bind(KeyInput::parse("printable").unwrap(), Action::ReturnSelectionWithKey);
+        }
+        state.search.input.insert('g');
+
+        let result = state.handle_key_input(&settings, &KeyEvent::new(code, KeyModifiers::NONE));
+
+        assert!(matches!(result, InputAction::Continue));
+        assert_eq!(state.return_suffix, None);
+        assert_eq!(state.search.input.as_str(), expected);
     }
 
     #[rstest]

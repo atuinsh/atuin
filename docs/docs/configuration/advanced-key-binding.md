@@ -203,7 +203,7 @@ Note: `select-next` and `select-previous` respect the `invert` setting. When `in
 | `accept-N` | Accept the Nth entry below the selection and execute it (for example, `accept-1` through `accept-9`) |
 | `return-selection` | Return the selected entry to the command line **without executing** |
 | `return-selection-N` | Return the Nth entry below the selection without executing (for example, `return-selection-1` through `return-selection-9`) |
-| `return-selection-with-key` | Return the selected entry to the command line **without executing**, with the character of the pressed key on the end. Use it with the [`printable`](#the-printable-wildcard) key. On a key that types no character, it works like `return-selection` |
+| `return-selection-with-key` | Return the selected entry to the command line **without executing**, with the character of the pressed key on the end. Use it with the [`printable`](#the-printable-wildcard) key. On a key that types no character, it works like `return-selection`. When the search has no results, the key types into the search box as usual |
 | `accept-cd` | Change to the directory the selected entry ran in, **immediately** |
 | `return-cd` | Put a command changing to the directory the selected entry ran in on the command line **without executing** |
 | `return-original` | Close the TUI and return the original command line text |
