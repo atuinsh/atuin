@@ -230,7 +230,7 @@ mod tests {
     use std::net::IpAddr;
 
     use atuin_common::units::ByteSize;
-    use config::{Config, File as ConfigFile, FileFormat, Map};
+    use config::{File as ConfigFile, FileFormat, Map};
     use rstest::{fixture, rstest};
     use tempfile::TempDir;
 
@@ -309,16 +309,18 @@ port = 9001
     }
 
     #[rstest]
-    #[case::garbage_network("trusted_proxies = [\"not-a-network\"]")]
-    #[case::garbage_header("trusted_proxy_header = \"not a header\"")]
-    fn rejects(#[case] overrides: &str) {
-        let result: Result<Settings, _> = Config::builder()
+    #[case::garbage_network("trusted_proxies = [\"not-a-network\"]", "invalid trusted proxy network")]
+    #[case::garbage_header("trusted_proxy_header = \"not a header\"", "invalid header name")]
+    fn rejects(#[case] overrides: &str, #[case] expected: &str) {
+        let result: Result<Settings, _> = Settings::defaults()
+            .unwrap()
             .add_source(ConfigFile::from_str(BASE_TOML, FileFormat::Toml))
             .add_source(ConfigFile::from_str(overrides, FileFormat::Toml))
             .build()
             .unwrap()
             .try_deserialize();
-        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains(expected), "expected error containing {expected:?}, got: {err}");
     }
 
     /// A config dir whose `server.toml` sets `port` and `db_uri`, removed on drop.

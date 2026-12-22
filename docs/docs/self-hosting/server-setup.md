@@ -66,6 +66,9 @@ Service named `atuin`, is ignored with a warning; see
 | `trusted_proxies`      | Reverse proxies whose client address header is trusted (default: empty)            |
 | `trusted_proxy_header` | The header those proxies report the client address in (default: `X-Forwarded-For`) |
 
+An uploaded record must fit within both `max_record_size` and `max_request_size`. If you raise
+`max_record_size` above 64MiB, raise `max_request_size` as well.
+
 ## Database
 
 You **must** configure the database as Atuin can't proceed without one. You
