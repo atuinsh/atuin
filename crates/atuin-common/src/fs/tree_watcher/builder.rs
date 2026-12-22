@@ -216,12 +216,14 @@ mod tests {
             })
             .unwrap();
 
-        std::fs::write(root.path().join("a.log"), "a").unwrap();
-
-        let file = tokio::time::timeout(Duration::from_secs(10), watcher.next())
-            .await
-            .expect("a new file should be found by polling")
-            .unwrap();
-        assert_eq!(file.path().file_name().unwrap(), "a.log");
+        // The second file is written after the initial scan, so only the ticks can find it.
+        for name in ["a.log", "b.log"] {
+            std::fs::write(root.path().join(name), "a").unwrap();
+            let file = tokio::time::timeout(Duration::from_secs(10), watcher.next())
+                .await
+                .expect("a new file should be found by polling")
+                .unwrap();
+            assert_eq!(file.path().file_name().unwrap(), name);
+        }
     }
 }
