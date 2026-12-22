@@ -879,16 +879,27 @@ fn the_prompts_before_a_cut_leave_out_a_marker() {
     ]);
 }
 
-/// A conversation longer than a continuation carries (one captured before Codex's compactions
-/// were kept) starts at the prompt its last part does, saying so, with the latest prompts
-/// before it.
+/// A conversation that says more than a continuation carries starts at the prompt its last part
+/// does, saying so, with the last summary and the latest prompts before it.
 #[rstest]
-fn a_long_conversation_starts_where_it_fits() {
-    let big = "x".repeat(CARRIED / 3);
+#[case::no_summary(None, None, "")]
+#[case::before_the_cut(Some(2), None, "[Summary of the earlier conversation]\nsummary at 2\n\n")]
+#[case::the_last_one(Some(1), Some(3), "[Summary of the earlier conversation]\nsummary at 3\n\n")]
+#[case::a_later_one_stands_for_it(Some(2), Some(5), "")]
+fn a_long_conversation_starts_where_it_fits(
+    #[case] first: Option<i64>,
+    #[case] second: Option<i64>,
+    #[case] carried: &str,
+) {
+    let big = "x".repeat(SAID / 3);
     let mut rows = Vec::new();
     for n in 0..6 {
-        rows.push(msg(Role::User, vec![text(&format!("prompt {n}"))], 2 * n));
-        rows.push(msg(Role::Assistant, vec![text(&big)], 2 * n + 1));
+        if first == Some(n) || second == Some(n) {
+            let summary = Content::Summary(format!("summary at {n}"));
+            rows.push(msg(Role::System, vec![summary], 3 * n));
+        }
+        rows.push(msg(Role::User, vec![text(&format!("prompt {n}"))], 3 * n + 1));
+        rows.push(msg(Role::Assistant, vec![text(&big)], 3 * n + 2));
     }
     let original = session_of("orig", rows);
     let c = continue_at(CODEX, &original, None, CLAUDE, Timestamp::UNIX_EPOCH).unwrap();
@@ -897,9 +908,84 @@ fn a_long_conversation_starts_where_it_fits() {
     assert_eq!(turns.len(), 4, "{turns:.200?}");
     assert_eq!(
         turns[0].1,
-        format!("{TOO_LONG}\n\nprompt 0\n\nprompt 1\n\nprompt 2\n\nprompt 3\n\nprompt 4")
+        format!("{TOO_LONG}\n\n{carried}prompt 0\n\nprompt 1\n\nprompt 2\n\nprompt 3\n\nprompt 4")
     );
-    assert_eq!(turns[2].1, "prompt 5");
+    assert!(turns[2].1.ends_with("prompt 5"));
+}
+
+/// Calls whose results don't fit become notes, the oldest first, even within one turn: all that
+/// was said is carried over, and the continuation stays within what it carries.
+#[rstest]
+fn the_oldest_calls_of_a_long_session_become_notes() {
+    let mut rows = vec![msg(Role::User, vec![text("a long task")], 0)];
+    for n in 0..8 {
+        let id = ToolCallId::from(format!("c{n}"));
+        let call = Content::ToolUse(ToolUse {
+            id: id.clone(),
+            name: "Bash".to_owned(),
+            input: json!({"command": format!("step {n}")}),
+        });
+        let result = Content::ToolResult(ToolResult {
+            call: id,
+            output: json!("x".repeat(CARRIED / 4)),
+            error: false,
+        });
+        rows.push(msg(Role::Assistant, vec![text(&format!("reply {n}")), call], 2 * n + 1));
+        rows.push(msg(Role::Tool, vec![result], 2 * n + 2));
+    }
+    rows.push(msg(Role::Assistant, vec![text("Done.")], 17));
+    let original = session_of("orig", rows);
+    let c = continue_at(CLAUDE, &original, None, CODEX, Timestamp::UNIX_EPOCH).unwrap();
+    assert_eq!(c.flattened, Flattened {
+        tool_calls: 5,
+        tool_results: 5
+    });
+    let content = || c.session.messages.iter().flat_map(|m| &m.content);
+    let said: Vec<&str> = content()
+        .filter_map(|c| match c {
+            Content::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let said = said.join("\n");
+    for n in 0..8 {
+        assert!(said.contains(&format!("reply {n}")), "{said}");
+        assert_eq!(said.contains(&format!("[ran `step {n}`]")), n < 5, "{said}");
+    }
+    assert_eq!(content().filter(|c| matches!(c, Content::ToolResult(_))).count(), 3);
+    assert!(content().map(|c| serde_json::to_string(c).unwrap().len()).sum::<usize>() <= CARRIED);
+}
+
+/// Calls made together whose inputs don't fit become notes, though their results would fit.
+#[rstest]
+fn calls_with_inputs_too_long_become_notes() {
+    let ids = ["a", "b", "c"].map(|id| ToolCallId::from(id.to_owned()));
+    let writes = ids.iter().map(|id| {
+        Content::ToolUse(ToolUse {
+            id: id.clone(),
+            name: "Write".to_owned(),
+            input: json!({"file_path": id.as_ref() as &str, "content": "x".repeat(CARRIED / 2)}),
+        })
+    });
+    let results = ids.iter().map(|id| {
+        Content::ToolResult(ToolResult {
+            call: id.clone(),
+            output: json!("ok"),
+            error: false,
+        })
+    });
+    let original = session_of("orig", vec![
+        msg(Role::User, vec![text("write them")], 1),
+        msg(Role::Assistant, writes.collect(), 2),
+        msg(Role::Tool, results.collect(), 3),
+        msg(Role::Assistant, vec![text("Done.")], 4),
+    ]);
+    let c = continue_at(CLAUDE, &original, None, CODEX, Timestamp::UNIX_EPOCH).unwrap();
+    assert_eq!(c.flattened, Flattened {
+        tool_calls: 3,
+        tool_results: 3
+    });
+    assert_eq!(texts(&c)[1].1, "[wrote `a`]\n[wrote `b`]\n[wrote `c`]\n\nDone.");
 }
 
 /// Calls captured without their input (all of them, now) say only what they did, and the same
