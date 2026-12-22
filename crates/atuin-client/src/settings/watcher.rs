@@ -23,7 +23,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use atuin_common::path::AbsPathBuf;
 use eyre::{Result, WrapErr};
@@ -57,8 +57,8 @@ pub fn global_settings_watcher() -> Result<&'static SettingsWatcher> {
 pub struct SettingsWatcher {
     /// Receiver for settings updates. Clone this to subscribe.
     rx: watch::Receiver<Arc<Settings>>,
-    /// Keeps the file watcher alive for the lifetime of this struct.
-    _watcher: RecommendedWatcher,
+    /// Keeps the file watcher alive for the lifetime of this struct; `None` when polling.
+    _watcher: Option<RecommendedWatcher>,
 }
 
 impl SettingsWatcher {
@@ -73,7 +73,7 @@ impl SettingsWatcher {
         let config_path = Self::config_path();
         info!("starting config file watcher: {:?}", config_path);
 
-        let watcher = Self::create_watcher(tx, &config_path)?;
+        let watcher = Self::create_watcher(tx, &config_path);
 
         Ok(Self {
             rx,
@@ -102,11 +102,11 @@ impl SettingsWatcher {
         atuin_common::dirs::config_path("config.toml")
     }
 
-    /// Create the file watcher with debouncing.
+    /// Create the file watcher with debouncing, or poll the file if it cannot be watched.
     fn create_watcher(
         tx: watch::Sender<Arc<Settings>>,
         config_path: &Path,
-    ) -> Result<RecommendedWatcher> {
+    ) -> Option<RecommendedWatcher> {
         // Channel for debouncing file events
         let (debounce_tx, debounce_rx) = std::sync::mpsc::channel::<()>();
 
@@ -116,6 +116,25 @@ impl SettingsWatcher {
             Self::debounce_loop(&debounce_rx, &tx, &config_path_clone);
         });
 
+        match Self::watch_events(debounce_tx.clone(), config_path) {
+            Ok(watcher) => Some(watcher),
+            Err(e) => {
+                warn!("cannot watch the config file, polling it instead: {e:#}");
+                let config_path = config_path.to_path_buf();
+                let last = Self::file_stamp(&config_path);
+                std::thread::spawn(move || {
+                    Self::poll_loop(&debounce_tx, &config_path, last, Duration::from_secs(1));
+                });
+                None
+            }
+        }
+    }
+
+    /// Signal `debounce_tx` on every filesystem event which may have changed the config file.
+    fn watch_events(
+        debounce_tx: std::sync::mpsc::Sender<()>,
+        config_path: &Path,
+    ) -> Result<RecommendedWatcher> {
         // Clone config_path for use in the watcher callback
         let config_path_for_watcher = config_path.to_path_buf();
 
@@ -189,6 +208,30 @@ impl SettingsWatcher {
         Ok(watcher)
     }
 
+    /// The modification time and size of the file, if it exists.
+    fn file_stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+        std::fs::metadata(path).ok().map(|meta| (meta.modified().ok(), meta.len()))
+    }
+
+    /// Signal `debounce_tx` each time the file's stamp differs from the last one seen.
+    fn poll_loop(
+        debounce_tx: &std::sync::mpsc::Sender<()>,
+        config_path: &Path,
+        mut last: Option<(Option<SystemTime>, u64)>,
+        interval: Duration,
+    ) {
+        loop {
+            std::thread::sleep(interval);
+            let stamp = Self::file_stamp(config_path);
+            if stamp != last {
+                last = stamp;
+                if debounce_tx.send(()).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
     /// Debounce loop that batches file events and reloads settings.
     fn debounce_loop(
         rx: &std::sync::mpsc::Receiver<()>,
@@ -254,6 +297,23 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn polling_signals_a_changed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let poll_path = config.clone();
+        std::thread::spawn(move || {
+            SettingsWatcher::poll_loop(&tx, &poll_path, None, Duration::from_millis(10));
+        });
+
+        std::fs::write(&config, "a = 1").unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).expect("a new file should be signalled");
+
+        std::fs::write(&config, "a = 12").unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).expect("a write should be signalled");
+    }
 
     #[rstest]
     fn reloads_on_writes_creates_and_renames_onto_the_file() {

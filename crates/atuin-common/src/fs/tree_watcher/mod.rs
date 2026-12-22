@@ -331,7 +331,7 @@ impl WatchedFile {
 pub struct TreeWatcher {
     files: flume::r#async::RecvStream<'static, WatchedFile>,
     task: JoinHandle<()>,
-    _debouncer: Debouncer<RecommendedWatcher, NoCache>,
+    _debouncer: Option<Debouncer<RecommendedWatcher, NoCache>>,
 }
 
 impl TreeWatcher {

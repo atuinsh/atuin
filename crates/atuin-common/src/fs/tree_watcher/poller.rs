@@ -48,11 +48,14 @@ where
         poll_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         poll_tick.tick().await;
 
+        // False once there is no backend to send events; the ticks carry on without it.
+        let mut has_events = true;
+
         loop {
             tokio::select! {
                 _ = scan_tick.tick() => self.walk.poll(&mut self.tracker).await,
                 _ = poll_tick.tick() => self.stat.poll(&mut self.tracker).await,
-                received = events.recv_async() => {
+                received = events.recv_async(), if has_events => {
                     match received {
                         Ok(Ok(batch)) => {
                             let mut force_scan = false;
@@ -70,7 +73,7 @@ where
                             }
                         }
                         Ok(Err(errors)) => tracing::warn!(?errors, "tree watcher backend error"),
-                        Err(flume::RecvError::Disconnected) => break,
+                        Err(flume::RecvError::Disconnected) => has_events = false,
                     }
                 }
             }

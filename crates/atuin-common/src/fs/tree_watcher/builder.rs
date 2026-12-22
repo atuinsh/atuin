@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_full::{DebounceEventResult, NoCache, new_debouncer_opt};
+use notify_debouncer_full::{DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
 
 use super::poller::TreeWatcherPoller;
 use super::stat::StatPoller;
@@ -127,7 +127,37 @@ where
     }
 
     /// Start watching `root`, yielding each regular file the [`filter`](Self::filter) accepts.
+    ///
+    /// If filesystem events are unavailable (e.g. inotify instances are exhausted), the watcher
+    /// falls back to polling: full scans then run every
+    /// [`content_poll_interval`](Self::content_poll_interval).
     pub fn watch(self, root: impl AsRef<Path>) -> Result<TreeWatcher, TreeWatcherError> {
+        self.watch_with(root, |root, mode, timeout, tx| {
+            let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, _>(
+                timeout,
+                None,
+                move |result: DebounceEventResult| {
+                    let _ = tx.send(result);
+                },
+                NoCache,
+                notify::Config::default(),
+            )?;
+            debouncer.watch(root, mode)?;
+            Ok(debouncer)
+        })
+    }
+
+    /// [`watch`](Self::watch), with the event backend started by `start`.
+    fn watch_with(
+        self,
+        root: impl AsRef<Path>,
+        start: impl FnOnce(
+            &Path,
+            RecursiveMode,
+            Duration,
+            flume::Sender<DebounceEventResult>,
+        ) -> notify::Result<Debouncer<RecommendedWatcher, NoCache>>,
+    ) -> Result<TreeWatcher, TreeWatcherError> {
         let root = AbsPathBuf::canonicalize(root)?.into_path_buf();
         if !root.is_dir() {
             return Err(TreeWatcherError::NotADirectory(root));
@@ -140,16 +170,17 @@ where
             RecursiveMode::NonRecursive
         };
 
-        let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, _>(
-            self.debounce_timeout.get(),
-            None,
-            move |result: DebounceEventResult| {
-                let _ = tx.send(result);
-            },
-            NoCache,
-            notify::Config::default(),
-        )?;
-        debouncer.watch(&root, mode)?;
+        // On failure `tx` is dropped, and the poller runs on its ticks alone.
+        let debouncer = start(&root, mode, self.debounce_timeout.get(), tx)
+            .inspect_err(|error| {
+                tracing::warn!(%error, ?root, "cannot watch for filesystem events, polling instead");
+            })
+            .ok();
+        let scan_interval = if debouncer.is_some() {
+            self.scan_interval
+        } else {
+            self.scan_interval.min(self.content_poll_interval)
+        };
 
         let (found, files) = flume::unbounded();
         let tracker = FileTracker::new(self.filter, found);
@@ -157,12 +188,40 @@ where
         let walk = WalkPoller::new(pool.clone(), root, self.recursive);
         let stat = StatPoller::new(pool, self.hot_window);
         let poller = TreeWatcherPoller::new(walk, stat, tracker);
-        let task = tokio::spawn(poller.run(rx, self.scan_interval, self.content_poll_interval));
+        let task = tokio::spawn(poller.run(rx, scan_interval, self.content_poll_interval));
 
         Ok(TreeWatcher {
             files: files.into_stream(),
             task,
             _debouncer: debouncer,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::StreamExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn polls_when_the_event_backend_cannot_start() {
+        let root = tempfile::tempdir().unwrap();
+        let interval = NonZeroDuration::new(Duration::from_millis(20)).unwrap();
+        let mut watcher = TreeWatcherBuilder::new()
+            .content_poll_interval(interval)
+            .watch_with(root.path(), |_, _, _, _| {
+                // EMFILE, what `inotify_init1` returns once instances are exhausted.
+                Err(notify::Error::io(std::io::Error::from_raw_os_error(24)))
+            })
+            .unwrap();
+
+        std::fs::write(root.path().join("a.log"), "a").unwrap();
+
+        let file = tokio::time::timeout(Duration::from_secs(10), watcher.next())
+            .await
+            .expect("a new file should be found by polling")
+            .unwrap();
+        assert_eq!(file.path().file_name().unwrap(), "a.log");
     }
 }
