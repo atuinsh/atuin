@@ -9,15 +9,12 @@
 //! agent as context that the user doesn't see. Atuin doesn't add the note to the session's
 //! transcript, so atuin never syncs it.
 //!
-//! Where the session last ran comes from the newest row that both the agent's copy here holds and
-//! capture stored. A row that the agent wrote as it resumed isn't stored yet, so it doesn't count.
-//! For example, Codex writes the first lines of the new turn before it runs the hook. A row of
-//! another machine's branch of the session isn't in the copy, so it doesn't count either. When no
-//! row is found, there is no note.
-//!
-//! Unpacking a compressed Codex rollout rewrites Codex's files, which the hook must not do while
-//! Codex starts. For a Codex thread with a compressed rollout, the newest row that capture stored
-//! of the thread stands in for the copy's row.
+//! Where the session last ran comes from the row that the agent's copy here goes on from, as
+//! capture stored it. Codex writes the first lines of the new turn before it runs the hook, so
+//! for Codex that row is the last one before the turn that Codex is running. Unpacking a
+//! compressed Codex rollout rewrites Codex's files, which the hook must not do while Codex starts,
+//! so a Codex thread with a compressed rollout gets no note. When capture hasn't stored the row,
+//! there is no note either.
 //!
 //! The note says when the session last ran. Claude Code leaves out context that is the same as
 //! context it already gave, so a session that moves back to a place it ran in before still gets a
@@ -26,12 +23,13 @@
 //! Each difference is a `Fact`, and `note` writes the facts as text. A new kind of difference
 //! needs a new fact, a check in `facts` and a line in `note`.
 
-use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use atuin_client::ai_session::{
-    AiSessionDatabase, HarnessKind, HarnessSession, Message, NativeSessionId, sidecar_path,
+    AiSessionDatabase, HarnessKind, HarnessSession, Message, NativeSessionId, SourceId,
+    sidecar_path,
 };
 use atuin_client::settings::Settings;
 use atuin_common::harnesstools::AnyHarness;
@@ -52,9 +50,6 @@ const MOST_CHARS: usize = 2_000;
 
 /// How many earlier rows to look through for the directory of a row that names none.
 const EARLIER_ROWS: u32 = 50;
-
-/// How many of a session's newest rows to look through for one that the agent's copy holds.
-const NEWEST_ROWS: u32 = 5_000;
 
 /// Where a session runs, as far as each part is known.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -181,92 +176,68 @@ async fn last_ran(
     harness: AnyHarness,
     id: &str,
 ) -> Option<(Place, Timestamp)> {
-    let (session, tip) = match harness {
-        AnyHarness::Codex(codex) => match codex.local_tip_as_is(id).await {
-            Ok(Some(copy)) => {
-                let sessions = sessions_of_thread(db, id).await?;
-                newest_held(db, &sessions, &copy.known_source_ids).await?
-            }
-            Ok(None) => newest_of_thread(db, id).await?,
-            Err(err) => {
-                tracing::debug!(%err, "couldn't read the thread's copy");
-                return None;
-            }
-        },
-        _ => {
-            let copy = harness
-                .local_tip(id)
-                .await
-                .inspect_err(|err| tracing::debug!(%err, "couldn't read the session's copy"))
-                .ok()??;
-            let session = HarnessSession {
-                harness: HarnessKind::from(&harness),
-                session: NativeSessionId::from(id.to_owned()),
-            };
-            newest_held(db, &[session], &copy.known_source_ids).await?
-        }
+    let owned = id.to_owned();
+    let (session, tip) = if let AnyHarness::Codex(codex) = harness {
+        let tip = on_own_thread(move || async move { codex.resumed_tip(&owned).await })
+            .await?
+            .inspect_err(|err| tracing::debug!(%err, "couldn't read the thread's copy"))
+            .ok()??;
+        row_of_thread(db, id, &SourceId::from(tip)).await?
+    } else {
+        let copy = on_own_thread(move || async move { harness.local_tip(&owned).await })
+            .await?
+            .inspect_err(|err| tracing::debug!(%err, "couldn't read the session's copy"))
+            .ok()??;
+        let session = HarnessSession {
+            harness: HarnessKind::from(&harness),
+            session: NativeSessionId::from(id.to_owned()),
+        };
+        let tip = db.message(&session, &SourceId::from(copy.tip_source_id?)).await.ok()??;
+        (session, tip)
     };
     let ran_at = tip.timestamp;
     Some((place_of(db, &session, tip).await, ran_at))
 }
 
-/// The newest row of `sessions` that capture stored and that is one of `held`, the rows of the
-/// agent's copy, with the session that holds it.
-async fn newest_held(
-    db: &AiSessionDatabase,
-    sessions: &[HarnessSession],
-    held: &HashSet<String>,
-) -> Option<(HarnessSession, Message)> {
-    let mut newest: Option<(HarnessSession, Message)> = None;
-    for session in sessions {
-        let Ok(ids) = db.newest_source_ids(session, NEWEST_ROWS).await else {
-            continue;
-        };
-        let Some(id) = ids.into_iter().find(|id| held.contains(id.as_ref())) else {
-            continue;
-        };
-        let Ok(Some(row)) = db.message(session, &id).await else {
-            continue;
-        };
-        if newest.as_ref().is_none_or(|(_, newest)| row.timestamp > newest.timestamp) {
-            newest = Some((session.clone(), row));
+/// What the future that `work` makes gives, run on a thread of its own. Reading an agent's copy
+/// waits on the disk without yielding, so the hook's time limit holds only when the read runs on
+/// another thread.
+async fn on_own_thread<F, Fut, T>(work: F) -> Option<T>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = T>,
+    T: Send + 'static,
+{
+    let (sent, received) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+        if let Ok(runtime) = runtime {
+            let _ = sent.send(runtime.block_on(work()));
         }
-    }
-    newest
+    });
+    received.await.ok()
 }
 
-/// The newest row that capture stored of Codex thread `thread`, and the session that holds it.
-async fn newest_of_thread(
+/// The row that capture stored as `source_id` of Codex thread `thread`, and the session that
+/// holds it. Capture stores each rollout of a reverted thread as a session of its own, named
+/// `<thread>_<rollout>`, so the row may be in any of them.
+async fn row_of_thread(
     db: &AiSessionDatabase,
     thread: &str,
+    source_id: &SourceId,
 ) -> Option<(HarnessSession, Message)> {
-    let mut newest: Option<(HarnessSession, Message)> = None;
-    for handle in sessions_of_thread(db, thread).await? {
-        let Ok(Some(last)) = db.last_message(&handle).await else {
+    let segment = format!("{thread}_");
+    for session in db.sessions_with_id_prefix(thread).await.ok()? {
+        let handle = session.handle;
+        let id: &str = handle.session.as_ref();
+        if handle.harness != HarnessKind::Codex || (id != thread && !id.starts_with(&segment)) {
             continue;
-        };
-        if newest.as_ref().is_none_or(|(_, newest)| last.timestamp > newest.timestamp) {
-            newest = Some((handle, last));
+        }
+        if let Ok(Some(row)) = db.message(&handle, source_id).await {
+            return Some((handle, row));
         }
     }
-    newest
-}
-
-/// The sessions that capture stored of Codex thread `thread`. Capture stores each rollout of a
-/// reverted thread as a session of its own, named `<thread>_<rollout>`.
-async fn sessions_of_thread(db: &AiSessionDatabase, thread: &str) -> Option<Vec<HarnessSession>> {
-    let segment = format!("{thread}_");
-    let sessions = db.sessions_with_id_prefix(thread).await.ok()?;
-    Some(
-        sessions
-            .into_iter()
-            .map(|session| session.handle)
-            .filter(|handle| {
-                let id: &str = handle.session.as_ref();
-                handle.harness == HarnessKind::Codex && (id == thread || id.starts_with(&segment))
-            })
-            .collect(),
-    )
+    None
 }
 
 /// Where `session` ran at its row `tip`. Some agents record the directory and branch only on

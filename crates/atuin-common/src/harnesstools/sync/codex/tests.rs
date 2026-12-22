@@ -123,32 +123,47 @@ async fn a_compressed_rollout_is_made_plain_to_resume(dir: TempDir) {
     assert_eq!(tip.stamp, plain.stamp);
 }
 
-/// The copy as it is has the same tip as the copy that resuming reads, and a thread that has a
-/// compressed rollout has none, with the rollout left compressed.
+/// A hook reads the copy as it was before the turn that Codex is running. The second turn of the
+/// fixture starts on line 18 and finishes on line 39.
 #[rstest]
-#[case::plain(false)]
-#[case::compressed(true)]
+#[case::between_turns(17, 17)]
+#[case::while_a_turn_runs(38, 17)]
+#[case::after_a_turn(39, 39)]
 #[tokio::test]
-async fn the_copy_as_is_is_read_without_unpacking(dir: TempDir, #[case] compress: bool) {
+async fn the_resumed_tip_leaves_out_the_running_turn(
+    dir: TempDir,
+    #[case] lines: usize,
+    #[case] before: usize,
+) {
+    let text = fixture(PAGINATED);
+    let thread = thread(&text);
+    let earlier = tempfile::tempdir().unwrap();
+    rollout(earlier.path(), &thread, &text, before);
+    let want = local_tip_in(earlier.path(), &thread).await.unwrap().unwrap().tip_source_id;
+    rollout(dir.path(), &thread, &text, lines);
+    let tip = local_tip_in(dir.path(), &thread).await.unwrap().unwrap().tip_source_id;
+    assert_eq!(tip == want, lines == before, "the running turn has rows of its own");
+    assert_eq!(resumed_tip_in(dir.path(), &thread).await.unwrap(), want);
+}
+
+/// A thread that has a compressed rollout has no resumed tip, and the rollout stays compressed.
+#[rstest]
+#[tokio::test]
+async fn a_compressed_rollout_has_no_resumed_tip(dir: TempDir) {
     let text = fixture(PAGINATED);
     let thread = thread(&text);
     let path = rollout(dir.path(), &thread, &text, 20);
     let compressed = path.with_extension("jsonl.zst");
-    if compress {
-        std::fs::write(
-            &compressed,
-            zstd::encode_all(std::fs::read(&path).unwrap().as_slice(), 3).unwrap(),
-        )
-        .unwrap();
-        std::fs::remove_file(&path).unwrap();
-    }
+    std::fs::write(
+        &compressed,
+        zstd::encode_all(std::fs::read(&path).unwrap().as_slice(), 3).unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(&path).unwrap();
 
-    let as_is = local_tip_as_is_in(dir.path(), &thread).await.unwrap();
-    assert_eq!(compressed.exists(), compress);
-    assert_eq!(path.exists(), !compress);
-    let resumed = local_tip_in(dir.path(), &thread).await.unwrap().unwrap();
-    let want = (!compress).then_some(resumed.tip_source_id);
-    assert_eq!(as_is.map(|tip| tip.tip_source_id), want);
+    assert_eq!(resumed_tip_in(dir.path(), &thread).await.unwrap(), None);
+    assert!(compressed.exists());
+    assert!(!path.exists());
 }
 
 /// Appending the rows past the tip numbers each new line on from the rollout's last; Codex

@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use atuin_client::ai_session::{
@@ -10,7 +9,7 @@ use jiff::{SignedDuration, Timestamp};
 use rstest::{fixture, rstest};
 use uuid::Uuid;
 
-use super::{Fact, MOST_CHARS, Place, facts, newest_held, newest_of_thread, note, place_of};
+use super::{Fact, MOST_CHARS, Place, facts, note, place_of, row_of_thread};
 
 fn host(n: u128) -> HostId {
     HostId(Uuid::from_u128(n))
@@ -204,7 +203,8 @@ async fn tip(db: &AiSessionDatabase, session: &HarnessSession, id: &str) -> Mess
     db.message(session, &SourceId::from(id.to_owned())).await.unwrap().unwrap()
 }
 
-/// A tip that names its directory says where it ran, with its own branch.
+/// A tip that names its directory says where it ran, with its own branch. A newer row of a
+/// branch that a rewind left behind doesn't count.
 #[rstest]
 #[tokio::test]
 async fn a_tip_that_names_its_directory_is_where_it_ran(#[future] db: AiSessionDatabase) {
@@ -213,6 +213,7 @@ async fn a_tip_that_names_its_directory_is_where_it_ran(#[future] db: AiSessionD
     stored(&db, &[
         row(&session, "a", 0, 1, Some("/old"), Some("old")),
         row(&session, "b", 1, 2, Some("/home/b/atuin"), Some("feat/x")),
+        row(&session, "rewound", 2, 1, Some("/src/atuin"), Some("main")),
     ])
     .await;
     let found = place_of(&db, &session, tip(&db, &session, "b").await).await;
@@ -261,13 +262,18 @@ async fn a_tip_with_no_directory_known_says_only_its_machine(#[future] db: AiSes
     });
 }
 
-/// A reverted Codex thread is stored as a session for each rollout: the newest row of any of them
-/// is the thread's. Another thread whose id starts the same, or another agent's session, doesn't
-/// count.
+/// The row that a Codex copy goes on from is found in whichever of the thread's rollouts holds
+/// it, and not in another thread whose id starts the same.
 #[rstest]
+#[case::in_the_first_rollout("first", Some("019a"))]
+#[case::in_a_later_rollout("second", Some("019a_0002"))]
+#[case::in_a_lookalike_thread("lookalike", None)]
+#[case::not_captured("missing", None)]
 #[tokio::test]
-async fn a_codex_threads_newest_row_is_found_in_any_of_its_rollouts(
+async fn a_codex_copys_row_is_found_in_its_threads_rollouts(
     #[future] db: AiSessionDatabase,
+    #[case] id: &str,
+    #[case] want: Option<&str>,
 ) {
     let db = db.await;
     let thread = handle(HarnessKind::Codex, "019a");
@@ -277,46 +283,11 @@ async fn a_codex_threads_newest_row_is_found_in_any_of_its_rollouts(
     stored(&db, &[
         row(&thread, "first", 0, 1, Some("/a"), None),
         row(&segment, "second", 1, 1, Some("/a"), None),
-        row(&lookalike, "lookalike", 5, 1, Some("/a"), None),
-        row(&claude, "claude", 6, 1, Some("/a"), None),
+        row(&lookalike, "lookalike", 2, 1, Some("/a"), None),
+        row(&claude, "missing", 3, 1, Some("/a"), None),
     ])
     .await;
-    let (session, newest) = newest_of_thread(&db, "019a").await.unwrap();
-    assert_eq!(session, segment);
-    assert_eq!(newest.source_id, SourceId::from("second".to_owned()));
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_codex_thread_not_captured_has_no_newest_row(#[future] db: AiSessionDatabase) {
-    assert!(newest_of_thread(&db.await, "019a").await.is_none());
-}
-
-/// The copy goes on from its newest row that capture stored. A newer row of another machine's
-/// branch isn't the copy's, and a row the agent wrote as it resumed isn't stored yet.
-#[rstest]
-#[case::the_newest_of_any_rollout(&["first", "second", "resuming"], Some(("019a_0002", "second")))]
-#[case::an_older_row(&["first"], Some(("019a", "first")))]
-#[case::nothing_stored(&["resuming"], None)]
-#[tokio::test]
-async fn a_copy_goes_on_from_its_newest_stored_row(
-    #[future] db: AiSessionDatabase,
-    #[case] held: &[&str],
-    #[case] want: Option<(&str, &str)>,
-) {
-    let db = db.await;
-    let thread = handle(HarnessKind::Codex, "019a");
-    let segment = handle(HarnessKind::Codex, "019a_0002");
-    stored(&db, &[
-        row(&thread, "first", 0, 1, Some("/a"), None),
-        row(&segment, "second", 1, 1, Some("/a"), None),
-        row(&thread, "their-branch", 2, 2, Some("/b"), None),
-    ])
-    .await;
-    let held: HashSet<String> = held.iter().map(|id| (*id).to_owned()).collect();
-    let found = newest_held(&db, &[thread, segment], &held).await;
-    let found = found.map(|(session, row)| {
-        (session.session.as_ref().to_owned(), row.source_id.as_ref().to_owned())
-    });
-    assert_eq!(found.as_ref().map(|(s, r)| (s.as_str(), r.as_str())), want);
+    let found = row_of_thread(&db, "019a", &SourceId::from(id.to_owned())).await;
+    let session = found.map(|(session, _)| session.session.as_ref().to_owned());
+    assert_eq!(session.as_deref(), want);
 }

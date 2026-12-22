@@ -984,25 +984,6 @@ impl AiSessionDatabase {
         row.map(Self::message_from_row).transpose().checked(&self.damage)
     }
 
-    /// The source ids of the newest messages of `session`, newest first, at most `limit` of them.
-    pub async fn newest_source_ids(
-        &self,
-        session: &HarnessSession,
-        limit: u32,
-    ) -> Result<Vec<SourceId>, DbError> {
-        let ids: Vec<String> = db::query_scalar(
-            "SELECT m.source_id FROM messages m WHERE m.session = (SELECT id FROM sessions WHERE \
-             harness = ? AND session_id = ?) ORDER BY m.timestamp DESC, m.id DESC LIMIT ?",
-        )
-        .bind(session.harness as i64)
-        .bind(session.session.as_ref())
-        .bind(i64::from(limit))
-        .fetch_all(self.db.pool())
-        .await
-        .checked(&self.damage)?;
-        Ok(ids.into_iter().map(SourceId::from).collect())
-    }
-
     /// The newest messages of `session` at or before `at` that name a working directory, newest
     /// first, at most `limit` of them.
     pub async fn messages_with_cwd_until(
@@ -2630,19 +2611,6 @@ mod tests {
         assert_eq!(ids, ["source-2", "source-0"]);
         let one = db.messages_with_cwd_until(&session, until, 1).await.unwrap();
         assert_eq!(one.len(), 1);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn source_ids_are_found_newest_first() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = sample_handle();
-        for index in 0..3 {
-            db.append(&message_in(&session, index, "x")).await.unwrap();
-        }
-        let ids = db.newest_source_ids(&session, 2).await.unwrap();
-        let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
-        assert_eq!(ids, ["source-2", "source-1"]);
     }
 
     #[rstest]
