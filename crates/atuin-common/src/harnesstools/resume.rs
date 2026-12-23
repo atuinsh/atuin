@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::path::ShellExpanded;
 use crate::quote;
 
 /// A session to resume, as the harness recorded it.
@@ -118,17 +119,16 @@ impl ResumePlan {
     /// `{id}`, `{path}` and `{cwd}` stand for the target's session id, native transcript path and
     /// directory.
     ///
-    /// The template is split into words the way a POSIX shell would (so a literal word with a
-    /// space in it can be quoted), and each placeholder is then substituted inside its word. A
-    /// placeholder is therefore never quoted in the template itself: `--dir {cwd}` stays one
-    /// word whatever the directory holds. A placeholder whose value is unknown is an error.
+    /// Atuin expands the template's words before it fills in the placeholders. Each value
+    /// stays in its word even if it contains spaces, quotes, `$` or `~`. A placeholder whose
+    /// value is unknown is an error.
     pub fn with_template(
         mut self,
         template: &str,
         target: &ResumeTarget,
     ) -> Result<Self, ResumeError> {
-        let words = shlex::split(template)
-            .ok_or_else(|| ResumeError::InvalidTemplate("unbalanced quotes".into()))?;
+        let words = ShellExpanded::expand_words(template)
+            .map_err(|err| ResumeError::InvalidTemplate(err.to_string()))?;
         let mut words = words.into_iter().map(|word| substitute(&word, target));
         let program = words
             .next()
@@ -252,6 +252,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::env::MockEnv;
     use crate::path::{AbsPathBuf, PathBufExt as _};
 
     // These run the real shells, which only means anything for the POSIX shells' quoting on Unix: on
@@ -411,6 +412,45 @@ mod tests {
         assert_eq!(
             plan.render().unwrap(),
             r"cd -- '/w/it'\''s here' && my-agent --resume=abc 'literal word' '/s/x y.jsonl' --dir '/w/it'\''s here'"
+        );
+    }
+
+    #[rstest]
+    fn template_expands_the_command_before_substituting_session_values() {
+        let env = MockEnv::install();
+        env.set("HOME", "/home/a user");
+        env.set("SCRIPTS", "/my scripts");
+        let target =
+            ResumeTarget::new("$HOME").with_cwd("~/project").with_native_path("$SCRIPTS/a b");
+        let plan = plan(&target, CwdRequirement::None, "x", [])
+            .with_template("~/bin/rex run -c {cwd} -- $SCRIPTS/start-agent.sh {id} {path}", &target)
+            .unwrap();
+        assert_eq!(plan.program, "/home/a user/bin/rex");
+        assert_eq!(plan.args, [
+            "run",
+            "-c",
+            "~/project",
+            "--",
+            "/my scripts/start-agent.sh",
+            "$HOME",
+            "$SCRIPTS/a b",
+        ]);
+        assert_eq!(
+            plan.command(),
+            "'/home/a user/bin/rex' run -c '~/project' -- '/my scripts/start-agent.sh' '$HOME' \
+             '$SCRIPTS/a b'"
+        );
+    }
+
+    #[rstest]
+    fn template_reports_the_missing_variable() {
+        let _env = MockEnv::install();
+        let target = ResumeTarget::new("abc");
+        let err = plan(&target, CwdRequirement::None, "x", [])
+            .with_template("agent $MISSING {id}", &target)
+            .unwrap_err();
+        assert!(
+            matches!(err, ResumeError::InvalidTemplate(message) if message.contains("$MISSING"))
         );
     }
 

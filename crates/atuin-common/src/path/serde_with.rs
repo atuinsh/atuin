@@ -73,13 +73,22 @@ impl ShellExpanded {
         if raw.is_empty() {
             return Err(ExpandError::Empty);
         }
-        let home = || crate::dirs::try_home_dir().ok()?.into_os_string().into_string().ok();
-        shellexpand::full_with_context(raw, home, |var| crate::env::var(var).map(Some))
-            .map(Cow::into_owned)
-            .map_err(|err| ExpandError::Variable {
+        Self::expand_part(raw, true).map(Cow::into_owned)
+    }
+
+    pub(super) fn expand_part(raw: &str, expand_home: bool) -> Result<Cow<'_, str>, ExpandError> {
+        let home = || {
+            if !expand_home {
+                return None;
+            }
+            crate::dirs::try_home_dir().ok()?.into_os_string().into_string().ok()
+        };
+        shellexpand::full_with_context(raw, home, |var| crate::env::var(var).map(Some)).map_err(
+            |err| ExpandError::Variable {
                 var: err.var_name,
                 error: err.cause,
-            })
+            },
+        )
     }
 }
 
