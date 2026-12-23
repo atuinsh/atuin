@@ -585,11 +585,15 @@ impl State {
         self.typed_char = single.text();
 
         let (action, new_pending) = self.resolve_key(&single, &ctx);
+        // The inspector keeps its entry when the search has no results.
+        let has_entry = if self.tab_index == 1 {
+            self.inspecting_state.current.is_some()
+        } else {
+            self.results_len > 0
+        };
         // With no entry to return, the typed character would be lost, so treat the key as unbound.
         let action = action.filter(|action| {
-            *action != Action::ReturnSelectionWithKey
-                || self.typed_char.is_none()
-                || self.results_len > 0
+            *action != Action::ReturnSelectionWithKey || self.typed_char.is_none() || has_entry
         });
         self.pending_vim_key = new_pending;
 
@@ -3117,9 +3121,16 @@ mod tests {
     }
 
     #[rstest]
+    #[case::inspected_entry(true, 100, InputAction::AcceptInspecting, Some('x'))]
+    #[case::inspected_entry_without_results(true, 0, InputAction::AcceptInspecting, Some('x'))]
+    #[case::nothing_inspected(false, 0, InputAction::Continue, None)]
     fn typing_in_the_inspector_returns_the_inspected_entry_with_the_key(
         mut state: State,
         settings: Arc<Settings>,
+        #[case] inspecting: bool,
+        #[case] results_len: usize,
+        #[case] expected: InputAction,
+        #[case] expected_suffix: Option<char>,
     ) {
         use crate::command::client::search::keybindings::KeyInput;
 
@@ -3128,12 +3139,15 @@ mod tests {
             .inspector
             .bind(KeyInput::parse("printable").unwrap(), Action::ReturnSelectionWithKey);
         state.tab_index = 1;
+        state.results_len = results_len;
+        state.inspecting_state.current = inspecting
+            .then(|| atuin_client::history::HistoryId::new(atuin_common::utils::uuid_v7()));
 
         let result = state
             .handle_key_input(&settings, &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
 
-        assert!(matches!(result, InputAction::AcceptInspecting));
-        assert_eq!(state.return_suffix, Some('x'));
+        assert_eq!(result, expected);
+        assert_eq!(state.return_suffix, expected_suffix);
     }
 
     /// The title wears a pumpkin through the Halloween season by the user's clock, not UTC's.
