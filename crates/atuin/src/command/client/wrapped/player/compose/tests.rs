@@ -163,6 +163,8 @@ fn wait_for_key_before_content_keeps_its_segment(screen: Rect) {
     assert_eq!(spelled(&composition, "second")[0].at, Duration::ZERO);
 }
 
+// The check is a `debug_assert!`, so release builds don't panic.
+#[cfg(debug_assertions)]
 #[rstest]
 #[should_panic(expected = "a choice without options can't be answered")]
 fn choice_without_options_panics(screen: Rect) {
