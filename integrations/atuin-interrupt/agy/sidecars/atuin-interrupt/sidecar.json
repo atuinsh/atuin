@@ -1,0 +1,7 @@
+{
+  "display_name": "Atuin Interrupt",
+  "description": "Shared local background sidecar that watches active coding sessions and surfaces high-signal Atuin Threads and shell history context.",
+  "command": "node",
+  "args": ["../../bin/start-sidecar.mjs"],
+  "restart_policy": "on-failure"
+}
