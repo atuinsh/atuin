@@ -190,14 +190,31 @@ mod tests {
     #[cfg(unix)]
     use super::discard_queued_input;
     use super::{TerminalGuard, enter_full_screen, erase_images_on_exit, leave_full_screen};
+    use crate::command::client::wrapped::player::terminal::test_child;
 
     /// A held guard restores the screen when it drops. On a panic, the guard leaves the screen to
     /// the panic hooks, because leaving the alternate screen again would move the cursor back
     /// over the panic's message.
     ///
-    /// The cases share one test because every guard shares whether the screen is held.
+    /// The cases share one test because every guard shares whether the screen is held. The test
+    /// runs in a child process, so that no other test of this binary can change that state. A
+    /// panic in another test would end the hold. An eraser that another test sets would leak into
+    /// the cases.
     #[rstest]
     fn guard_restores_on_drop() {
+        const TEST: &str = concat!(module_path!(), "::guard_restores_on_drop");
+        if !test_child::is_child(TEST) {
+            let output = test_child::command(TEST).output().expect("the child");
+            assert!(
+                output.status.success(),
+                "the child failed: {}\n{}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
         // A guard that never held the screen leaves only raw mode.
         let mut out = Vec::new();
         drop(TerminalGuard::new(&mut out));
@@ -246,15 +263,14 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out), "\x1b[?1049l\x1b[?25h");
     }
 
-    /// Suspending leaves the screen like the guard's drop does, and keeps the eraser, so that the
-    /// resume and the final restore delete the images again.
+    /// Entering the screen hides the cursor, and leaving it deletes the images before it shows the
+    /// cursor again.
     #[rstest]
     fn suspend_leaves_the_screen_and_resume_enters_it() {
         let mut out = Vec::new();
         enter_full_screen(&mut out).unwrap();
         assert_eq!(String::from_utf8_lossy(&out), "\x1b[?1049h\x1b[?25l");
 
-        erase_images_on_exit("<erase>".to_owned());
         let mut out = Vec::new();
         leave_full_screen(&mut out, "<erase>").unwrap();
         assert_eq!(String::from_utf8_lossy(&out), "<erase>\x1b[?1049l\x1b[?25h");
