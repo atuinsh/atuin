@@ -217,6 +217,10 @@ pub struct State {
     current_cursor: Option<CursorStyle>,
     tab_index: usize,
     pending_vim_key: Option<char>,
+    /// The character typed by the key press being handled, if it types one.
+    typed_char: Option<char>,
+    /// The character that `return-selection-with-key` puts after the returned line.
+    return_suffix: Option<char>,
     original_input_empty: bool,
     shell_up_key_binding: bool,
 
@@ -349,6 +353,7 @@ impl State {
             | Action::AcceptCd
             | Action::ReturnCd
             | Action::ReturnSelection
+            | Action::ReturnSelectionWithKey
             | Action::Copy
             | Action::SwitchContext => ctx.results_len == 0,
             Action::AcceptNth(n) | Action::ReturnSelectionNth(n) => {
@@ -516,8 +521,7 @@ impl State {
 
         // If in prefix mode, try prefix keymap first (single keys only)
         let prefix_action = if self.prefix {
-            let ki = KeyInput::Single(single.clone());
-            self.keymaps.prefix.resolve(&ki, ctx)
+            self.keymaps.prefix.resolve_press(single, ctx)
         } else {
             None
         };
@@ -540,9 +544,8 @@ impl State {
                     super_key: false,
                 };
                 let seq = KeyInput::Sequence(vec![pending_single, single.clone()]);
-                let action = keymap
-                    .resolve(&seq, ctx)
-                    .or_else(|| keymap.resolve(&KeyInput::Single(single.clone()), ctx));
+                let action =
+                    keymap.resolve(&seq, ctx).or_else(|| keymap.resolve_press(single, ctx));
                 (action, None)
             } else if keymap.has_sequence_starting_with(single)
                 && matches!(single.code, KeyCodeValue::Char(_))
@@ -555,7 +558,7 @@ impl State {
                 };
                 (Some(Action::Noop), Some(c))
             } else {
-                (keymap.resolve(&KeyInput::Single(single.clone()), ctx), None)
+                (keymap.resolve_press(single, ctx), None)
             }
         }
     }
@@ -579,8 +582,19 @@ impl State {
         let Some(single) = SingleKey::from_event(input) else {
             return InputAction::Continue;
         };
+        self.typed_char = single.text();
 
         let (action, new_pending) = self.resolve_key(&single, &ctx);
+        // The inspector keeps its entry when the search has no results.
+        let has_entry = if self.tab_index == 1 {
+            self.inspecting_state.current.is_some()
+        } else {
+            self.results_len > 0
+        };
+        // With no entry to return, the typed character would be lost, so treat the key as unbound.
+        let action = action.filter(|action| {
+            *action != Action::ReturnSelectionWithKey || self.typed_char.is_none() || has_entry
+        });
         self.pending_vim_key = new_pending;
 
         // Reset prefix (before execute, so EnterPrefixMode can re-set it)
@@ -888,6 +902,10 @@ impl State {
                 InputAction::Accept(self.results_state.selected() + usize::conv(*n))
             }
             Action::ReturnSelection => self.accept_selection(),
+            Action::ReturnSelectionWithKey => {
+                self.return_suffix = self.typed_char;
+                self.accept_selection()
+            }
             Action::ReturnSelectionNth(n) => {
                 InputAction::Accept(self.results_state.selected() + usize::conv(*n))
             }
@@ -2185,6 +2203,8 @@ pub async fn history(
         },
         prefix: false,
         pending_vim_key: None,
+        typed_char: None,
+        return_suffix: None,
         original_input_empty: original_query.is_empty(),
         shell_up_key_binding: settings.shell_up_key_binding,
         messages: held.take(),
@@ -2492,11 +2512,16 @@ pub async fn history(
 
     match result {
         InputAction::AcceptInspecting => Ok(inspecting
-            .map(|entry| selection_output(entry, app.cd, accept, None, &shell))
+            .map(|entry| selection_output(entry, app.cd, accept, None, app.return_suffix, &shell))
             .unwrap_or_default()),
-        InputAction::Accept(index) if index < results.len() => {
-            Ok(selection_output(results.swap_remove(index), app.cd, accept, chain, &shell))
-        }
+        InputAction::Accept(index) if index < results.len() => Ok(selection_output(
+            results.swap_remove(index),
+            app.cd,
+            accept,
+            chain,
+            app.return_suffix,
+            &shell,
+        )),
         InputAction::ReturnOriginal => Ok(String::new()),
         InputAction::Copy(index) => {
             let cmd = if app.tab_index == 1 {
@@ -2531,12 +2556,14 @@ pub async fn history(
     }
 }
 
-/// The line returned to the shell for the selected `entry`; empty returns the original command line.
+/// The line returned to the shell for the selected `entry`, with `suffix` on the end; empty returns
+/// the original command line.
 fn selection_output(
     entry: History,
     cd: bool,
     accept: bool,
     chain: Option<&str>,
+    suffix: Option<char>,
     shell: &Shell,
 ) -> String {
     let command = if cd {
@@ -2547,11 +2574,13 @@ fn selection_output(
     } else {
         entry.command
     };
-    match chain {
+    let mut line = match chain {
         Some(query) => format!("{} {command}", query.trim_end()),
         None if accept => format!("{ACCEPT_PREFIX}{command}"),
         None => command,
-    }
+    };
+    line.extend(suffix);
+    line
 }
 
 /// Build a command that changes into `cwd` in `shell`, or `None` when no safe one exists: `cwd` is
@@ -2666,6 +2695,8 @@ mod tests {
             current_cursor: None,
             tab_index: 0,
             pending_vim_key: None,
+            typed_char: None,
+            return_suffix: None,
             original_input_empty: false,
             shell_up_key_binding: false,
             inspecting_state: InspectingState::default(),
@@ -2794,6 +2825,26 @@ mod tests {
 
     #[rstest]
     #[case::empty(0, true)]
+    #[case::first_loaded(1, false)]
+    fn return_selection_with_key_waits_for_the_first_result(
+        mut state: State,
+        settings: Arc<Settings>,
+        #[case] loaded: usize,
+        #[case] wait: bool,
+    ) {
+        use crate::command::client::search::keybindings::KeyInput;
+
+        state.results_len = loaded;
+        state
+            .keymaps
+            .emacs
+            .bind(KeyInput::parse("printable").unwrap(), Action::ReturnSelectionWithKey);
+        let event = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(state.needs_more_results(&settings, &event), wait);
+    }
+
+    #[rstest]
+    #[case::empty(0, true)]
     #[case::last_loaded(1, true)]
     #[case::known_nonfinal(2, false)]
     fn a_partial_list_cannot_trigger_an_end_binding(
@@ -2870,6 +2921,233 @@ mod tests {
             .handle_key_input(&settings, &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
 
         assert_eq!(state.build_warnings(&settings, theme).to_string(), "");
+    }
+
+    // The `printable` wildcard with `return-selection-with-key`: once the highlight has moved off
+    // the first entry, typing returns that entry with the typed character on the end. Before that,
+    // the character goes into the search as usual. The `state` fixture has 100 results, with the
+    // first one selected.
+    fn bind_typing_to_edit_after_moving(state: &mut State) {
+        use crate::command::client::search::keybindings::{
+            ConditionAtom, ConditionExpr, KeyInput, KeyRule,
+        };
+
+        let moved = ConditionExpr::Not(Box::new(ConditionAtom::ListAtStart.into()));
+        state.keymaps.emacs.bind_conditional(KeyInput::parse("printable").unwrap(), vec![
+            KeyRule::when(moved, Action::ReturnSelectionWithKey),
+        ]);
+    }
+
+    #[rstest]
+    #[case::letter(KeyCode::Char('x'), 'x')]
+    #[case::space(KeyCode::Char(' '), ' ')]
+    #[case::punctuation(KeyCode::Char('-'), '-')]
+    fn typing_after_moving_returns_the_selection_with_the_key(
+        mut state: State,
+        settings: Arc<Settings>,
+        #[case] code: KeyCode,
+        #[case] typed: char,
+    ) {
+        bind_typing_to_edit_after_moving(&mut state);
+        state.results_state.select(50);
+
+        let result = state.handle_key_input(&settings, &KeyEvent::new(code, KeyModifiers::NONE));
+
+        assert!(matches!(result, InputAction::Accept(50)));
+        assert_eq!(state.return_suffix, Some(typed));
+    }
+
+    #[rstest]
+    fn typing_before_moving_still_searches(mut state: State, settings: Arc<Settings>) {
+        bind_typing_to_edit_after_moving(&mut state);
+        state.results_state.select(0);
+        let before = state.search.input.as_str().to_owned();
+
+        let result = state
+            .handle_key_input(&settings, &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+
+        assert!(matches!(result, InputAction::Continue));
+        assert_eq!(state.return_suffix, None);
+        assert_eq!(state.search.input.as_str(), format!("{before}x"));
+    }
+
+    // Space on an empty search edits the first entry, with its own binding next to the printable
+    // one:
+    //   "space" = [
+    //     { when = "shell-up-key-binding && input-empty", action = "return-selection-with-key" },
+    //   ]
+    fn bind_space_on_an_empty_search(state: &mut State) {
+        use crate::command::client::search::keybindings::{ConditionExpr, KeyInput, KeyRule};
+
+        bind_typing_to_edit_after_moving(state);
+        let empty_up_search = ConditionExpr::parse("shell-up-key-binding && input-empty").unwrap();
+        state.keymaps.emacs.bind_conditional(KeyInput::parse("space").unwrap(), vec![
+            KeyRule::when(empty_up_search, Action::ReturnSelectionWithKey),
+        ]);
+        state.shell_up_key_binding = true;
+    }
+
+    #[rstest]
+    fn space_on_an_empty_search_returns_the_first_entry_with_a_space(
+        mut state: State,
+        settings: Arc<Settings>,
+    ) {
+        bind_space_on_an_empty_search(&mut state);
+
+        let result = state
+            .handle_key_input(&settings, &KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+
+        assert!(matches!(result, InputAction::Accept(0)));
+        assert_eq!(state.return_suffix, Some(' '));
+    }
+
+    #[rstest]
+    fn other_keys_on_an_empty_search_still_search(mut state: State, settings: Arc<Settings>) {
+        bind_space_on_an_empty_search(&mut state);
+
+        let result = state
+            .handle_key_input(&settings, &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+
+        assert!(matches!(result, InputAction::Continue));
+        assert_eq!(state.search.input.as_str(), "x");
+    }
+
+    #[rstest]
+    fn space_in_a_search_that_has_text_is_typed(mut state: State, settings: Arc<Settings>) {
+        bind_space_on_an_empty_search(&mut state);
+        state.search.input.insert('g');
+
+        let result = state
+            .handle_key_input(&settings, &KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+
+        assert!(matches!(result, InputAction::Continue));
+        assert_eq!(state.return_suffix, None);
+        assert_eq!(state.search.input.as_str(), "g ");
+    }
+
+    #[rstest]
+    fn space_after_moving_in_an_empty_search_returns_that_entry_with_a_space(
+        mut state: State,
+        settings: Arc<Settings>,
+    ) {
+        bind_space_on_an_empty_search(&mut state);
+        state.results_state.select(3);
+
+        let result = state
+            .handle_key_input(&settings, &KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+
+        assert!(matches!(result, InputAction::Accept(3)));
+        assert_eq!(state.return_suffix, Some(' '));
+    }
+
+    #[rstest]
+    fn a_modified_key_does_not_use_the_printable_binding(
+        mut state: State,
+        settings: Arc<Settings>,
+    ) {
+        bind_typing_to_edit_after_moving(&mut state);
+        state.results_state.select(50);
+
+        let result = state
+            .handle_key_input(&settings, &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+
+        assert!(matches!(result, InputAction::Continue));
+        assert_eq!(state.return_suffix, None);
+    }
+
+    #[rstest]
+    fn return_selection_with_key_on_a_key_that_types_nothing_returns_the_selection(
+        mut state: State,
+        settings: Arc<Settings>,
+    ) {
+        use crate::command::client::search::keybindings::KeyInput;
+
+        state.keymaps.emacs.bind(KeyInput::parse("tab").unwrap(), Action::ReturnSelectionWithKey);
+        state.results_state.select(50);
+
+        let result =
+            state.handle_key_input(&settings, &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+
+        assert!(matches!(result, InputAction::Accept(50)));
+        assert_eq!(state.return_suffix, None);
+    }
+
+    #[rstest]
+    #[case::emacs(KeymapMode::Emacs, KeyCode::Char('x'), "gx")]
+    #[case::emacs_space(KeymapMode::Emacs, KeyCode::Char(' '), "g ")]
+    #[case::vim_insert(KeymapMode::VimInsert, KeyCode::Char('x'), "gx")]
+    #[case::vim_normal(KeymapMode::VimNormal, KeyCode::Char('z'), "g")]
+    fn return_selection_with_key_keeps_searching_without_results(
+        mut state: State,
+        settings: Arc<Settings>,
+        #[case] keymap_mode: KeymapMode,
+        #[case] code: KeyCode,
+        #[case] expected: &str,
+    ) {
+        use crate::command::client::search::keybindings::KeyInput;
+
+        state.keymap_mode = keymap_mode;
+        state.results_len = 0;
+        for keymap in
+            [&mut state.keymaps.emacs, &mut state.keymaps.vim_insert, &mut state.keymaps.vim_normal]
+        {
+            keymap.bind(KeyInput::parse("printable").unwrap(), Action::ReturnSelectionWithKey);
+        }
+        state.search.input.insert('g');
+
+        let result = state.handle_key_input(&settings, &KeyEvent::new(code, KeyModifiers::NONE));
+
+        assert!(matches!(result, InputAction::Continue));
+        assert_eq!(state.return_suffix, None);
+        assert_eq!(state.search.input.as_str(), expected);
+    }
+
+    #[rstest]
+    fn printable_works_in_the_prefix_keymap(mut state: State, settings: Arc<Settings>) {
+        use crate::command::client::search::keybindings::KeyInput;
+
+        state
+            .keymaps
+            .prefix
+            .bind(KeyInput::parse("printable").unwrap(), Action::ReturnSelectionWithKey);
+        state.results_state.select(50);
+        state.prefix = true;
+
+        let result = state
+            .handle_key_input(&settings, &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+
+        assert!(matches!(result, InputAction::Accept(50)));
+        assert_eq!(state.return_suffix, Some('x'));
+    }
+
+    #[rstest]
+    #[case::inspected_entry(true, 100, InputAction::AcceptInspecting, Some('x'))]
+    #[case::inspected_entry_without_results(true, 0, InputAction::AcceptInspecting, Some('x'))]
+    #[case::nothing_inspected(false, 0, InputAction::Continue, None)]
+    fn typing_in_the_inspector_returns_the_inspected_entry_with_the_key(
+        mut state: State,
+        settings: Arc<Settings>,
+        #[case] inspecting: bool,
+        #[case] results_len: usize,
+        #[case] expected: InputAction,
+        #[case] expected_suffix: Option<char>,
+    ) {
+        use crate::command::client::search::keybindings::KeyInput;
+
+        state
+            .keymaps
+            .inspector
+            .bind(KeyInput::parse("printable").unwrap(), Action::ReturnSelectionWithKey);
+        state.tab_index = 1;
+        state.results_len = results_len;
+        state.inspecting_state.current = inspecting
+            .then(|| atuin_client::history::HistoryId::new(atuin_common::utils::uuid_v7()));
+
+        let result = state
+            .handle_key_input(&settings, &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+
+        assert_eq!(result, expected);
+        assert_eq!(state.return_suffix, expected_suffix);
     }
 
     /// The title wears a pumpkin through the Halloween season by the user's clock, not UTC's.
@@ -3453,7 +3731,30 @@ mod tests {
             .build()
             .into();
         assert_eq!(
-            selection_output(entry, cd, accept, chain, &Shell::Bash),
+            selection_output(entry, cd, accept, chain, None, &Shell::Bash),
+            expected.replacen('/', &on_host("/"), 1)
+        );
+    }
+
+    #[rstest]
+    #[case::command(false, None, "/a b", "echo hix")]
+    #[case::chained(false, Some("make && "), "/a b", "make && echo hix")]
+    #[case::cd(true, None, "/a b", "cd -- '/a b'x")]
+    #[case::cd_without_directory(true, None, "unknown", "")]
+    fn selection_output_puts_the_suffix_on_a_returned_line(
+        #[case] cd: bool,
+        #[case] chain: Option<&str>,
+        #[case] cwd: &str,
+        #[case] expected: &str,
+    ) {
+        let entry: History = History::capture()
+            .timestamp(Timestamp::now())
+            .command("echo hi")
+            .cwd(on_host(cwd))
+            .build()
+            .into();
+        assert_eq!(
+            selection_output(entry, cd, false, chain, Some('x'), &Shell::Bash),
             expected.replacen('/', &on_host("/"), 1)
         );
     }

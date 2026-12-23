@@ -35,6 +35,9 @@ pub enum KeyCodeValue {
     Space,
     F(u8),
     Media(MediaKeyCode),
+    /// Wildcard for keybindings only: any unmodified character key or space that has no binding of
+    /// its own. `from_event` never produces it.
+    Printable,
 }
 
 /// A key input that may be a single key or a multi-key sequence (e.g. `g g`).
@@ -112,6 +115,31 @@ impl SingleKey {
         })
     }
 
+    /// The wildcard that stands for any unmodified character key; see [`KeyCodeValue::Printable`].
+    #[must_use]
+    pub const fn printable() -> Self {
+        Self {
+            code: KeyCodeValue::Printable,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            super_key: false,
+        }
+    }
+
+    /// The character this key types, if it is an unmodified character key or space.
+    #[must_use]
+    pub const fn text(&self) -> Option<char> {
+        if self.ctrl || self.alt || self.super_key {
+            return None;
+        }
+        match self.code {
+            KeyCodeValue::Char(c) => Some(c),
+            KeyCodeValue::Space => Some(' '),
+            _ => None,
+        }
+    }
+
     /// Parse a key string like `"ctrl-c"`, `"alt-f"`, `"enter"`, `"G"`.
     pub fn parse(s: &str) -> Result<Self, String> {
         let s = s.trim();
@@ -150,6 +178,7 @@ impl SingleKey {
             "pageup" => KeyCodeValue::PageUp,
             "pagedown" => KeyCodeValue::PageDown,
             "space" => KeyCodeValue::Space,
+            "printable" => KeyCodeValue::Printable,
             s if s.starts_with('f') && s.len() > 1 => {
                 // Parse function keys like "f1", "f12"
                 if let Ok(n) = s[1..].parse::<u8>() {
@@ -201,6 +230,10 @@ impl SingleKey {
             }
         };
 
+        if code == KeyCodeValue::Printable && (ctrl || alt || shift || super_key) {
+            return Err("printable cannot have modifiers".to_string());
+        }
+
         Ok(Self {
             code,
             ctrl,
@@ -242,6 +275,7 @@ impl fmt::Display for SingleKey {
             KeyCodeValue::PageUp => write!(f, "pageup"),
             KeyCodeValue::PageDown => write!(f, "pagedown"),
             KeyCodeValue::Space => write!(f, "space"),
+            KeyCodeValue::Printable => write!(f, "printable"),
             KeyCodeValue::F(n) => write!(f, "f{n}"),
             KeyCodeValue::Media(m) => match m {
                 MediaKeyCode::Play => write!(f, "play"),
@@ -325,6 +359,7 @@ mod tests {
     #[case::esc("esc", KeyCodeValue::Esc, false, false, false, false)]
     #[case::tab("tab", KeyCodeValue::Tab, false, false, false, false)]
     #[case::space("space", KeyCodeValue::Space, false, false, false, false)]
+    #[case::printable("printable", KeyCodeValue::Printable, false, false, false, false)]
     #[case::ctrl_c("ctrl-c", KeyCodeValue::Char('c'), true, false, false, false)]
     #[case::alt_f("alt-f", KeyCodeValue::Char('f'), false, true, false, false)]
     #[case::ctrl_alt_x("ctrl-alt-x", KeyCodeValue::Char('x'), true, true, false, false)]
@@ -496,5 +531,27 @@ mod tests {
     #[case("insert", "insert")]
     fn display_exact(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(KeyInput::parse(input).unwrap().to_string(), expected);
+    }
+
+    #[rstest]
+    #[case("ctrl-printable")]
+    #[case("alt-printable")]
+    #[case("shift-printable")]
+    #[case("super-printable")]
+    fn printable_takes_no_modifiers(#[case] input: &str) {
+        assert!(SingleKey::parse(input).is_err());
+    }
+
+    #[rstest]
+    #[case("a", Some('a'))]
+    #[case("G", Some('G'))]
+    #[case("space", Some(' '))]
+    #[case("ctrl-a", None)]
+    #[case("alt-a", None)]
+    #[case("super-a", None)]
+    #[case("enter", None)]
+    #[case("printable", None)]
+    fn text_is_the_character_a_key_types(#[case] input: &str, #[case] expected: Option<char>) {
+        assert_eq!(SingleKey::parse(input).unwrap().text(), expected);
     }
 }
