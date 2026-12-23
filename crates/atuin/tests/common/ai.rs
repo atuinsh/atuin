@@ -17,6 +17,10 @@ use tempfile::TempDir;
 use crate::agents::{Agent, install_fakes};
 use crate::common::{FreshEnv, Process, TIMEOUT, output};
 
+/// What a daemon logs when it can't watch a directory because the host's inotify limits are
+/// reached: `EMFILE` when it is out of instances, and `MaxFilesWatch` when it is out of watches.
+const WATCH_LIMIT_ERRORS: [&str; 2] = ["Too many open files", "MaxFilesWatch"];
+
 /// An atuin sync server on a port of its own, run on a runtime of its own so the blocking tests
 /// that use it never starve it.
 pub struct SyncServer {
@@ -340,8 +344,23 @@ impl Machine {
 
     /// Wait for `check` to give a value, as [`wait_for`], saying on failure what the daemon
     /// logged as well.
+    ///
+    /// It fails at once if the daemon could not watch the agents' session directories, because
+    /// the daemon then captures nothing until the host's limits are raised.
     fn wait_for<T>(&self, what: &str, mut check: impl FnMut() -> Result<T, String>) -> T {
-        wait_for(what, || check().map_err(|why| format!("{why}\ndaemon log:\n{}", self.logs())))
+        wait_for(what, || {
+            check().map_err(|why| {
+                let logs = self.logs();
+                assert!(
+                    !WATCH_LIMIT_ERRORS.iter().any(|error| logs.contains(error)),
+                    "the daemon could not watch the agents' session directories while waiting \
+                     for {what}, because the host ran out of inotify instances or watches. \
+                     Raise `fs.inotify.max_user_instances` or `fs.inotify.max_user_watches`, or \
+                     run fewer tests at once.\ndaemon log:\n{logs}"
+                );
+                format!("{why}\ndaemon log:\n{logs}")
+            })
+        })
     }
 
     /// What session `id` says in conversation, or why there's nothing to say.
