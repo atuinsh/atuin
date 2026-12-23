@@ -1,16 +1,22 @@
 # Threads
 
-A thread is a conversation that Atuin captured from a coding agent. To get started locally, run the following command in a terminal.
+Atuin saves conversations with coding agents as threads. You can search for a conversation you started in Claude Code and continue it in Codex.
+
+On macOS or Linux, this command installs Atuin and sets up Threads without enabling shell history recording.
 
 ```
-atuin threads setup
+curl --proto '=https' --tlsv1.2 -LsSf https://setup.atuin.sh/threads | sh
 ```
+
+On Windows, [install Atuin with WinGet](https://docs.atuin.sh/latest/guide/installation/#on-windows) and run `atuin threads setup` in a new terminal.
+
+Follow the [Threads quickstart](https://docs.atuin.sh/latest/ai/getting-started/index.md) to import and resume a conversation. You can use Threads locally without an account.
 
 Setup registers the [local MCP server](https://docs.atuin.sh/latest/ai/mcp/index.md) for every supported agent it finds through your `PATH`, local session stores or MCP configuration files. It keeps existing Atuin registrations. Restart your agent and ask *"What did we work on in my last Atuin thread?"*
 
 Setup enables the daemon and ongoing capture for **all supported agents**. To limit MCP, mod installation and historical import to one agent, give its name. For example, run `atuin threads setup claude-code`. A conversation you resume can be captured in full, even if you declined import or chose a different agent. Amp stores conversations remotely and needs a [separate plugin](#amp) for live capture.
 
-Each connected agent can read threads across agents, shell history and saved command output. Setup leaves shell initialization files, keybinding settings and command logging hooks alone. It doesn't import shell history. If your shell already loads Atuin, `atuin init` can bind Ctrl-T on the next shell start when `bind_ai_resume` is on.
+Each connected agent can read threads across agents, shell history and saved command output. `atuin threads setup` leaves shell initialization files, keybinding settings and command logging hooks alone. It doesn't import shell history. If your shell already loads Atuin, `atuin init` can bind Ctrl-T on the next shell start when `bind_ai_resume` is on.
 
 ## The Atuin mod
 

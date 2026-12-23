@@ -1,6 +1,6 @@
 # Get started with Atuin Threads
 
-Atuin Threads records conversations with [supported coding agents](https://docs.atuin.sh/latest/ai/threads/#supported-agents-and-capabilities) so you can search them and pick up where you left off. If you already use Threads, [go straight to `atuin resume`](#resume-a-conversation).
+Atuin Threads records conversations with [supported coding agents](https://docs.atuin.sh/latest/ai/threads/#supported-agents-and-capabilities) so you can search them and [resume a conversation](#resume-a-conversation).
 
 ## Set up Threads
 
@@ -8,13 +8,13 @@ Install a supported agent such as Claude Code or Codex first. Setup starts Atuin
 
 If you've already enabled [sync](https://docs.atuin.sh/latest/ai/threads/#import-and-sync-choices), Atuin can upload new and imported conversations automatically. Sync is end-to-end encrypted.
 
-To install Atuin for Threads on macOS or Linux without changing your shell configuration, run:
+On macOS or Linux, this installer sets up Threads without enabling shell history recording. It can edit your shell startup files to add Atuin to `PATH`.
 
 ```
 curl --proto '=https' --tlsv1.2 -LsSf https://setup.atuin.sh/threads | sh
 ```
 
-If you already have Atuin, or [installed it on Windows](https://docs.atuin.sh/latest/guide/installation/#on-windows), run this instead:
+On Windows, [install Atuin with WinGet](https://docs.atuin.sh/latest/guide/installation/#on-windows). Then run the following command in a new terminal to set up Threads.
 
 ```
 atuin threads setup
@@ -24,7 +24,7 @@ If setup finds old conversations, it offers to import them. You can say no and s
 
 ## Resume a conversation
 
-If you didn't import anything, start a conversation in a supported agent first. Then run:
+If you didn't import anything, start a conversation in a supported agent first. Then run the following command in a new terminal.
 
 ```
 atuin resume
