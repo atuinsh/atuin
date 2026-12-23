@@ -20,7 +20,13 @@ pub struct Zsh {
 
 impl Zsh {
     fn num_entries(&self) -> usize {
-        super::count_lines(&self.bytes)
+        // A line ending in `\` continues the previous command, so it is part
+        // of that entry and not an entry of its own. Invalid UTF-8 is skipped
+        // by `load`, so it is not counted here either.
+        unix_byte_lines(&self.bytes)
+            .filter_map(unmetafy)
+            .filter(|line| !line.ends_with('\\'))
+            .count()
     }
 }
 
@@ -254,7 +260,8 @@ cargo update
         .to_owned();
 
         let mut zsh = Zsh { bytes };
-        assert_eq!(zsh.entries().await.unwrap(), 4);
+        // The continuation line belongs to the command above it.
+        assert_eq!(zsh.entries().await.unwrap(), 3);
 
         let mut loader = TestLoader::default();
         zsh.load(&mut loader).await.unwrap();
@@ -264,6 +271,20 @@ cargo update
             "cargo install atuin; \\\ncargo update",
             "cargo :b̷i̶t̴r̵o̴t̴ ̵i̷s̴ ̷r̶e̵a̸l̷",
         ]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn entries_count_matches_loaded_commands() {
+        let bytes = b"echo one \\\ntwo\n: 1613322469:0;cargo install atuin\n".to_vec();
+
+        let mut zsh = Zsh { bytes };
+        let entries = zsh.entries().await.unwrap();
+        let mut loader = TestLoader::default();
+        zsh.load(&mut loader).await.unwrap();
+
+        assert_eq!(entries, loader.buf.len());
+        assert_eq!(entries, 2);
     }
 
     #[rstest]
