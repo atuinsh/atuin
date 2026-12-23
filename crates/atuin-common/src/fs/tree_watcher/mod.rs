@@ -160,6 +160,10 @@
 //! [`ReadDirectoryChangesW`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw).
 //! This means that, for most uses, [`TreeWatcher`] will be relatively low latency.
 //!
+//! The watchers of a process that use the same [`TreeWatcherBuilder::debounce_timeout`] share one
+//! backend watcher, which is one inotify instance on Linux. Each watcher still receives only the
+//! events under its own root.
+//!
 //! Unfortunately, support for these systems is flaky at best, and, consequently, we have a fallback
 //! path ([`TreeWatcherBuilder::scan_interval`]) that performs a scan over the given directory,
 //! reconciling anything observed between the scan and the real-time notification system.
@@ -173,6 +177,7 @@
 //!   - Periodic polling of the whole directory tree.
 
 mod builder;
+mod hub;
 mod poller;
 mod stat;
 mod tracker;
@@ -188,8 +193,6 @@ use std::time::{Duration, SystemTime};
 
 pub use builder::TreeWatcherBuilder;
 use futures::{Stream, StreamExt};
-use notify::RecommendedWatcher;
-use notify_debouncer_full::{Debouncer, NoCache};
 use strum_macros::EnumDiscriminants;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -206,6 +209,37 @@ pub enum TreeWatcherError {
     Notify(#[from] notify::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl TreeWatcherError {
+    /// Whether the system refused a new watch because a limit was reached. On Linux, those are
+    /// the inotify limits `fs.inotify.max_user_instances` and `fs.inotify.max_user_watches`, and
+    /// the limits on open files.
+    #[must_use]
+    pub fn is_watch_limit(&self) -> bool {
+        let io = match self {
+            Self::NotADirectory(_) => return false,
+            Self::Notify(e) => match &e.kind {
+                notify::ErrorKind::MaxFilesWatch => return true,
+                notify::ErrorKind::Io(io) => io,
+                _ => return false,
+            },
+            Self::Io(io) => io,
+        };
+        is_open_files_limit(io)
+    }
+}
+
+#[cfg(unix)]
+fn is_open_files_limit(error: &io::Error) -> bool {
+    use rustix::io::Errno;
+    let code = error.raw_os_error();
+    code == Some(Errno::MFILE.raw_os_error()) || code == Some(Errno::NFILE.raw_os_error())
+}
+
+#[cfg(not(unix))]
+fn is_open_files_limit(_: &io::Error) -> bool {
+    false
 }
 
 /// What a stat reveals about a regular file, compared to detect content changes without
@@ -331,7 +365,8 @@ impl WatchedFile {
 pub struct TreeWatcher {
     files: flume::r#async::RecvStream<'static, WatchedFile>,
     task: JoinHandle<()>,
-    _debouncer: Debouncer<RecommendedWatcher, NoCache>,
+    #[cfg_attr(not(test), expect(dead_code, reason = "only its drop is needed"))]
+    route: hub::Registration,
 }
 
 impl TreeWatcher {
@@ -339,6 +374,12 @@ impl TreeWatcher {
     #[must_use]
     pub fn builder() -> TreeWatcherBuilder {
         TreeWatcherBuilder::new()
+    }
+
+    /// The hub this watcher's events come from.
+    #[cfg(test)]
+    fn hub(&self) -> &Arc<hub::Hub> {
+        self.route.hub()
     }
 }
 
@@ -364,7 +405,7 @@ mod tests {
     use super::*;
     use crate::time::NonZeroDuration;
 
-    fn nz(d: Duration) -> NonZeroDuration {
+    pub(super) fn nz(d: Duration) -> NonZeroDuration {
         NonZeroDuration::new(d).unwrap()
     }
 
@@ -404,7 +445,7 @@ mod tests {
     }
 
     /// The next file the watcher yields named `name`, skipping any others.
-    async fn found(watcher: &mut TreeWatcher, name: &str) -> WatchedFile {
+    pub(super) async fn found(watcher: &mut TreeWatcher, name: &str) -> WatchedFile {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let file = watcher.next().await.expect("the watcher never ends");
@@ -532,6 +573,28 @@ mod tests {
         } else {
             assert!(matches!(err, TreeWatcherError::Io(_)), "got {err:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::watches(
+        TreeWatcherError::Notify(notify::Error::new(notify::ErrorKind::MaxFilesWatch)),
+        true
+    )]
+    #[case::instances(
+        TreeWatcherError::Notify(notify::Error::io(io::Error::from_raw_os_error(
+            rustix::io::Errno::MFILE.raw_os_error()
+        ))),
+        true
+    )]
+    #[case::open_files(
+        TreeWatcherError::Io(io::Error::from_raw_os_error(rustix::io::Errno::NFILE.raw_os_error())),
+        true
+    )]
+    #[case::other_io(TreeWatcherError::Io(io::Error::from(io::ErrorKind::NotFound)), false)]
+    #[case::not_a_directory(TreeWatcherError::NotADirectory(PathBuf::from("/x")), false)]
+    fn watch_limits_are_recognized(#[case] error: TreeWatcherError, #[case] limit: bool) {
+        assert_eq!(error.is_watch_limit(), limit);
     }
 
     #[derive(Clone, Copy)]

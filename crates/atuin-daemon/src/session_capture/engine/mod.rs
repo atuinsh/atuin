@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use atuin_client::ai_session::{
@@ -12,6 +13,7 @@ use atuin_common::harnesstools::session::any::{
 };
 use atuin_common::harnesstools::session::{
     AnyMessage, CaptureError, Checkpoint, RuntimeError, SessionEvent, SessionId, TitleChange,
+    WatchError,
 };
 use atuin_common::sync::BlockingPool;
 use futures::{FutureExt, Stream, StreamExt};
@@ -190,7 +192,7 @@ async fn capture(
                 let SessionEvent { session, checkpoint, message } = match ev {
                     Ok(ev) => ev,
                     Err(e) => {
-                        tracing::warn!(?e, "capture error");
+                        report_capture_error(kind, &e);
                         continue;
                     }
                 };
@@ -250,6 +252,32 @@ async fn capture(
                 }
             }
         }
+    }
+}
+
+/// Whether `e` says that the system refused to watch another directory because a limit was
+/// reached.
+fn is_watch_limit(e: &CaptureError) -> bool {
+    matches!(e, CaptureError::Watch(WatchError::Tree(tree)) if tree.is_watch_limit())
+}
+
+/// Log a capture error. The first one of the daemon that hits a watch limit is logged as an
+/// error that names the limits, because capture stays down until the limit is raised. Its
+/// listener retries every [`LISTENER_RETRY_MAX`] at most, so later ones are only logged at debug.
+fn report_capture_error(kind: HarnessKind, e: &CaptureError) {
+    static REPORTED_WATCH_LIMIT: AtomicBool = AtomicBool::new(false);
+    if !is_watch_limit(e) {
+        tracing::warn!(?e, ?kind, "capture error");
+    } else if REPORTED_WATCH_LIMIT.swap(true, Ordering::Relaxed) {
+        tracing::debug!(?e, ?kind, "capture error: watch limit reached");
+    } else {
+        tracing::error!(
+            ?e,
+            ?kind,
+            "can't watch the agent's session directory, because a limit on watches or open files \
+             was reached; on Linux, raise `fs.inotify.max_user_instances` or \
+             `fs.inotify.max_user_watches` with sysctl, or close other programs that watch files"
+        );
     }
 }
 
