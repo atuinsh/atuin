@@ -32,6 +32,7 @@ fn each_harness_gets_its_output(
         "claude-code",
         "codex",
         "vibe",
+        "kimi",
         "kiro",
         "hermes",
         "pi",

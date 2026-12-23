@@ -18,6 +18,8 @@ use crate::harnesstools::grok::Grok;
 use crate::harnesstools::grok::session::GrokSession;
 use crate::harnesstools::hermes::Hermes;
 use crate::harnesstools::hermes::session::HermesSession;
+use crate::harnesstools::kimi::Kimi;
+use crate::harnesstools::kimi::session::KimiSession;
 use crate::harnesstools::kiro::Kiro;
 use crate::harnesstools::kiro::session::KiroSession;
 use crate::harnesstools::opencode::Opencode;
@@ -39,6 +41,7 @@ pub const CODEX: AnyHarness = AnyHarness::Codex(Codex);
 pub const COPILOT: AnyHarness = AnyHarness::Copilot(Copilot);
 pub const GROK: AnyHarness = AnyHarness::Grok(Grok);
 pub const HERMES: AnyHarness = AnyHarness::Hermes(Hermes);
+pub const KIMI: AnyHarness = AnyHarness::Kimi(Kimi);
 pub const KIRO: AnyHarness = AnyHarness::Kiro(Kiro);
 pub const OPENCODE: AnyHarness = AnyHarness::Opencode(Opencode);
 pub const PI: AnyHarness = AnyHarness::Pi(Pi::PI);
@@ -114,6 +117,13 @@ async fn read(source: AnyHarness) -> RehydrateSession {
             .try_collect()
             .await
             .unwrap();
+            session_of(id, rows_of(&lines))
+        }
+        AnyHarness::Kimi(_) => {
+            let id = "session_5c1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
+            let path = fixture("kimi/wire.jsonl");
+            let session = KimiSession::open(SessionId::from(id.to_owned()), path, pool());
+            let lines: Vec<_> = session.read().try_collect().await.unwrap();
             session_of(id, rows_of(&lines))
         }
         AnyHarness::Vibe(_) => {
@@ -246,7 +256,7 @@ fn assert_ids(target: AnyHarness, session: &RehydrateSession) {
     let id = &session.id;
     let uuid = |s: &str| Uuid::parse_str(s).is_ok();
     match target {
-        AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+        AnyHarness::Amp(_) | AnyHarness::Kimi(_) => unreachable!("atuin writes no such sessions"),
         // `YYYYMMDD_HHMMSS_<6 hex>`, as Hermes names a session it starts.
         AnyHarness::Hermes(_) => {
             let parts: Vec<&str> = id.split('_').collect();
@@ -283,7 +293,9 @@ fn assert_ids(target: AnyHarness, session: &RehydrateSession) {
         let id = m.source_id.as_str();
         assert!(seen.insert(id), "{id} is used twice");
         match target {
-            AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+            AnyHarness::Amp(_) | AnyHarness::Kimi(_) => {
+                unreachable!("atuin writes no such sessions")
+            }
             AnyHarness::Hermes(_) => {
                 assert!(id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
             }
@@ -405,7 +417,9 @@ fn assert_shape(target: AnyHarness, source: AnyHarness, original: &str, s: &Rehy
             continue;
         }
         let answered: Vec<String> = match target {
-            AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+            AnyHarness::Amp(_) | AnyHarness::Kimi(_) => {
+                unreachable!("atuin writes no such sessions")
+            }
             // A message of calls, then one of their results.
             AnyHarness::ClaudeCode(_) => ids(&rows[n + 1], true),
             // A message of calls, then a result each.
@@ -448,7 +462,7 @@ fn assert_shape(target: AnyHarness, source: AnyHarness, original: &str, s: &Rehy
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_pair_continues_in_the_targets_shape(
-    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
+    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIMI, KIRO, OPENCODE, PI, VIBE)]
     source: AnyHarness,
     #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
     target: AnyHarness,
@@ -515,7 +529,6 @@ async fn written(target: AnyHarness, session: &RehydrateSession) -> Vec<Rehydrat
     let root = dir.path();
     let id = SessionId::from(session.id.clone());
     match target {
-        AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
         AnyHarness::Antigravity(_) => {
             let lines = antigravity::rehydrate::tests::written(root, session).await;
             // The title row is the session's, no row of the continuation.
@@ -524,6 +537,7 @@ async fn written(target: AnyHarness, session: &RehydrateSession) -> Vec<Rehydrat
                 .filter(|r| r.role != Role::Other("atuin-title".into()))
                 .collect()
         }
+        AnyHarness::Amp(_) | AnyHarness::Kimi(_) => unreachable!("atuin writes no such sessions"),
         // Vibe imports the folder atuin writes, and the reader takes the rows atuin wrote to it
         // for the imported session's (see `vibe::rehydrate`).
         AnyHarness::Vibe(_) => {
@@ -667,10 +681,10 @@ fn conversation(rows: &[RehydrateMessage]) -> Vec<(Role, String)> {
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_target_reads_back_the_conversation_and_its_parent(
-    // A target's writer receives only the continued session, so three sources cover it.
+    // Kimi Code contributes a compaction summary and an undone turn.
     // Antigravity and Vibe bring reads, edits and commands. Codex brings calls that take text as
     // their input.
-    #[values(ANTIGRAVITY, CODEX, VIBE)] source: AnyHarness,
+    #[values(ANTIGRAVITY, CODEX, KIMI, VIBE)] source: AnyHarness,
     #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, VIBE)]
     target: AnyHarness,
 ) {
@@ -1016,6 +1030,7 @@ fn repeated_notes_are_counted() {
 #[rstest]
 #[case::claude(CLAUDE, "4bd6b5bd-7d34-4a39-a2d6-2e6f6a6c0b1d", Some(ATUIN_ID))]
 #[case::opencode(OPENCODE, "ses_f2b627a90ffe3Kkao0Ukcp43QI", None)]
+#[case::kimi_child(KIMI, "session_demo/agent-1", Some(ATUIN_ID))]
 fn markers_read_back(#[case] source: AnyHarness, #[case] id: &str, #[case] atuin_id: Option<&str>) {
     let text = marker_text(source, id, atuin_id);
     let (harness, got) = continued_from(&text).unwrap();
@@ -1035,6 +1050,7 @@ fn a_marker_names_both_ids() {
 #[rstest]
 #[case::typed_prompt("please continue from claude-code session abc via atuin.")]
 #[case::unknown_harness("Continued from cursor session abc via atuin.")]
+#[case::kimi_path("Continued from kimi session session_demo/.. via atuin.")]
 #[case::path_id("Continued from pi session ../x via atuin.")]
 #[case::not_first_line("hello\nContinued from pi session abc via atuin.")]
 #[case::unclosed_atuin_id("Continued from pi session abc (atuin id 01a0 via atuin.")]

@@ -1,3 +1,4 @@
+use atuin_common::harnesstools::kimi::session::UNDO_PREFIX;
 use atuin_common::harnesstools::session::{Content, Role};
 use atuin_common::harnesstools::sync::{LocalTip, Stamp};
 use atuin_domain::record::{HostId, RecordId};
@@ -27,8 +28,10 @@ enum Kind {
     Custom,
     /// The files a call changed (a Codex patch's row).
     Patched,
+    /// A Kimi Code undo marker, named for the tip it withdrew.
+    Undo,
 }
-use Kind::{Custom, Header, Patched, Prompt, Reply, Title, Tool};
+use Kind::{Custom, Header, Patched, Prompt, Reply, Title, Tool, Undo};
 
 /// A row: its source id, parent, host, timestamp (ms) and kind.
 type Row<'a> = (&'a str, Option<&'a str>, u8, i64, Kind);
@@ -56,11 +59,16 @@ fn message(harness: HarnessKind, (id, parent, on, at, kind): Row<'_>) -> Message
             call: format!("{id}-call").into(),
             files: Vec::new(),
         })]),
+        Undo => (Role::Other("kimi-undo".to_owned()), Vec::new()),
+    };
+    let id = match kind {
+        Undo => format!("{UNDO_PREFIX}{id}"),
+        _ => id.to_owned(),
     };
     Message::builder()
         .id(RecordId(atuin_common::utils::uuid_v7()))
         .session(handle(harness))
-        .source_id(SourceId::from(id.to_owned()))
+        .source_id(SourceId::from(id))
         .parent_source_id(parent.map(|p| SourceId::from(p.to_owned())))
         .timestamp(Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_millis(at))
         .role(role)
@@ -935,4 +943,35 @@ fn a_branchs_rows_keep_its_twigs_and_leave_the_undone_turn() {
         "a2"
     ]);
     assert!(analysis.branch_rows(&SourceId::from("nope".to_owned())).is_empty());
+}
+
+/// A Kimi Code turn undone with nothing in its place: the undo marker hangs from the turn before
+/// it, so the session goes on from there and the withdrawn reply is no head.
+#[rstest]
+fn a_kimi_undo_without_a_replacement_withdraws_its_tip() {
+    let analysis = analyse(HarnessKind::Kimi, &[
+        ("p1", None, 1, 0, Prompt),
+        ("r1", Some("p1"), 1, 1, Reply),
+        ("p2", Some("r1"), 1, 2, Prompt),
+        ("r2", Some("p2"), 1, 3, Reply),
+        ("r2", Some("r1"), 1, 4, Undo),
+    ]);
+    assert_eq!(tips(&analysis), [(format!("{UNDO_PREFIX}r2"), 2)]);
+}
+
+/// Two Kimi Code turns undone one after the other: the first undo's marker hangs inside the range
+/// the second withdrew, so the session goes on from the first turn.
+#[rstest]
+fn consecutive_kimi_undos_withdraw_every_turn() {
+    let analysis = analyse(HarnessKind::Kimi, &[
+        ("p1", None, 1, 0, Prompt),
+        ("r1", Some("p1"), 1, 1, Reply),
+        ("p2", Some("r1"), 1, 2, Prompt),
+        ("r2", Some("p2"), 1, 3, Reply),
+        ("p3", Some("r2"), 1, 4, Prompt),
+        ("r3", Some("p3"), 1, 5, Reply),
+        ("r3", Some("r2"), 1, 6, Undo),
+        ("r2", Some("r1"), 1, 7, Undo),
+    ]);
+    assert_eq!(tips(&analysis), [(format!("{UNDO_PREFIX}r2"), 2)]);
 }

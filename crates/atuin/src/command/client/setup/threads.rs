@@ -470,6 +470,43 @@ mod tests {
     }
 
     #[rstest]
+    #[tokio::test]
+    #[expect(clippy::future_not_send, reason = "the mock environment belongs to this thread")]
+    async fn threads_setup_finds_kimi_and_preserves_the_user_config() {
+        use atuin_common::env::MockEnv;
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let env = MockEnv::install();
+        env.set("KIMI_CODE_HOME", home.path());
+        let main = home.path().join("sessions/wd_demo/session_demo/agents/main");
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::write(main.join("wire.jsonl"), b"").unwrap();
+        let agent = AnyHarness::from_name("kimi-code").unwrap();
+        let agents = discover(&[agent]).await;
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].ids.len(), 1);
+        assert!(agent.offered_hooks().is_empty());
+        assert!(agent.with_plugin().is_none());
+
+        let path = home.path().join("mcp.json");
+        let original = json!({"custom":true,"mcpServers":{"other":{"command":"keep"}}});
+        std::fs::write(&path, original.to_string()).unwrap();
+        let (mut edits, kept) = prepare_registrations(&agents).await.unwrap();
+        assert!(kept.is_empty());
+        let (_, _, edit) = edits.pop().unwrap();
+        edit.save().await.unwrap();
+        let read =
+            || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(read()["mcpServers"]["atuin"]["args"], json!(["mcp"]));
+        let (edits, kept) = prepare_registrations(&agents).await.unwrap();
+        assert!(edits.is_empty());
+        assert_eq!(kept, ["Kimi Code"]);
+        assert!(agent.uninstall_mcp().await.unwrap());
+        assert_eq!(read(), original);
+    }
+
+    #[rstest]
     #[case("claude-code", 0)]
     #[case("codex", 1)]
     fn threads_setup_counts_only_unseen_conversations(#[case] name: &str, #[case] expected: usize) {

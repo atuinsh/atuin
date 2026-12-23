@@ -67,6 +67,7 @@ async fn written(
             (rows_of(&lines), links(&session.id, &lines))
         }
         AnyHarness::Vibe(_) => unreachable!("only Vibe reads back what atuin writes for it"),
+        AnyHarness::Kimi(_) => unreachable!("Kimi Code forks directly from its native log"),
         AnyHarness::Hermes(_) => {
             let lines = hermes::rehydrate::tests::written(root, session).await;
             (rows_of(&lines), links(&session.id, &lines))

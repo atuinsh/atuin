@@ -41,6 +41,7 @@ mod codex;
 mod copilot;
 mod grok;
 mod hermes;
+mod kimi;
 mod kiro;
 pub mod liveness;
 mod opencode;

@@ -14,6 +14,9 @@
 //!   (`parent_source_id`; Hermes's reader names it, and a turn `/undo` dropped hangs from the turn
 //!   before it as a dead end, as a Claude Code rewind does). Rows keyed on their content (`syn-`:
 //!   titles and other lines with no id) are no node; a session holding nothing else is linear.
+//! - **Kimi Code** rows name the row before them on their branch, as its reader follows Kimi
+//!   Code's branch switches (an undo goes on from an earlier row, which leaves the turn it undid
+//!   as a dead end).
 //! - **Copilot** rows name the row before them in their lane since the reader learnt to; those
 //!   captured before it did have no parent, and each follows on from the row before it (as a
 //!   row whose parent is not stored does, below). Its title rows (`syn-`) are no node.
@@ -69,6 +72,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
+use atuin_common::harnesstools::kimi::session::UNDO_PREFIX;
 use atuin_common::harnesstools::rehydrate::RehydrateMessage;
 use atuin_common::harnesstools::session::{Content, Role, is_substantive};
 use atuin_common::harnesstools::sync::LocalTip;
@@ -138,7 +142,8 @@ impl Model {
             | HarnessKind::Omp
             | HarnessKind::Hermes
             | HarnessKind::Vibe
-            | HarnessKind::Antigravity => Self::Tree {
+            | HarnessKind::Antigravity
+            | HarnessKind::Kimi => Self::Tree {
                 chained: false,
                 beside: true,
             },
@@ -275,13 +280,29 @@ impl Analysis {
         // Each branch no fork closed ends in a leaf below all its substantive rows (which, with no
         // fork that counts, lie on one line: the leaves holding the most messages), the newest of
         // those, a header (a Pi `session` line) only if nothing else.
+        // A Kimi Code undo with no replacement leaves the withdrawn turns beside its marker, which
+        // hangs from the row before them. A later undo can withdraw an earlier marker too.
         let header = |i: usize| rows[i].role == Role::Other("session".to_owned());
+        let index: HashMap<&str, usize> =
+            rows.iter().enumerate().map(|(i, r)| (r.source_id.as_ref(), i)).collect();
+        let mut withdrawn = vec![false; n];
+        for (m, row) in rows.iter().enumerate() {
+            let tip = row.source_id.as_ref().strip_prefix(UNDO_PREFIX);
+            let mut at = tip.and_then(|tip| index.get(tip).copied());
+            while let Some(i) = at.filter(|&i| Some(i) != self.parent[m]) {
+                withdrawn[i] = true;
+                at = self.parent[i];
+            }
+        }
+        for &i in &preorder {
+            withdrawn[i] |= self.parent[i].is_some_and(|p| withdrawn[p]);
+        }
         let mut tips: HashMap<usize, usize> = HashMap::new();
         for &i in &preorder {
             if !children[i].is_empty() || split[branch[i]] {
                 continue;
             }
-            let rank = |i: usize| (messages[i], !header(i), i);
+            let rank = |i: usize| (!withdrawn[i], messages[i], !header(i), i);
             let better = tips.get(&branch[i]).is_none_or(|&t| rank(i) > rank(t));
             if better {
                 tips.insert(branch[i], i);

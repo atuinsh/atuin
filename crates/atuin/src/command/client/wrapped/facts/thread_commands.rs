@@ -27,6 +27,7 @@ const fn harness_author(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Copilot => Some("copilot"),
         HarnessKind::Grok => Some("grok"),
         HarnessKind::Hermes => Some("hermes"),
+        HarnessKind::Kimi => Some("kimi"),
         HarnessKind::Kiro => Some("kiro"),
         HarnessKind::Omp => Some("omp"),
         HarnessKind::Opencode => Some("opencode"),
@@ -37,7 +38,7 @@ const fn harness_author(harness: HarnessKind) -> Option<&'static str> {
 }
 
 /// Every harness that has an author.
-const HARNESSES: [HarnessKind; 12] = [
+const HARNESSES: [HarnessKind; 13] = [
     HarnessKind::Amp,
     HarnessKind::Antigravity,
     HarnessKind::ClaudeCode,
@@ -45,6 +46,7 @@ const HARNESSES: [HarnessKind; 12] = [
     HarnessKind::Copilot,
     HarnessKind::Grok,
     HarnessKind::Hermes,
+    HarnessKind::Kimi,
     HarnessKind::Kiro,
     HarnessKind::Omp,
     HarnessKind::Opencode,
@@ -317,6 +319,7 @@ mod tests {
             HarnessKind::Copilot,
             HarnessKind::Grok,
             HarnessKind::Hermes,
+            HarnessKind::Kimi,
             HarnessKind::Kiro,
             HarnessKind::Omp,
             HarnessKind::Opencode,
@@ -492,6 +495,7 @@ mod tests {
     #[case::antigravity(HarnessKind::Antigravity, "run_command", json!({"CommandLine": "ls", "Cwd": "/work"}), &["ls"])]
     #[case::opencode(HarnessKind::Opencode, "bash", json!({"command": "ls", "description": "list"}), &["ls"])]
     #[case::pi(HarnessKind::Pi, "bash", json!({"command": "ls"}), &["ls"])]
+    #[case::kimi(HarnessKind::Kimi, "Bash", json!({"command": "ls"}), &["ls"])]
     #[case::amp(HarnessKind::Amp, "Bash", json!({"cmd": "ls"}), &["ls"])]
     #[case::copilot(HarnessKind::Copilot, "bash", json!({"command": "ls"}), &["ls"])]
     #[case::grok(HarnessKind::Grok, "run_terminal_cmd", json!({"command": "ls"}), &["ls"])]

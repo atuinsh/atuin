@@ -63,6 +63,7 @@ histdb
 IDE
 ignorespace
 Infracost
+Kimi
 Kiro
 launchd
 LLM

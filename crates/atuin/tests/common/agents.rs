@@ -22,18 +22,20 @@ pub enum Agent {
     Copilot,
     Grok,
     Hermes,
+    Kimi,
     Kiro,
     Opencode,
     Pi,
 }
 
 impl Agent {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Claude,
         Self::Codex,
         Self::Copilot,
         Self::Grok,
         Self::Hermes,
+        Self::Kimi,
         Self::Kiro,
         Self::Opencode,
         Self::Pi,
@@ -47,6 +49,7 @@ impl Agent {
             Self::Copilot => "copilot",
             Self::Grok => "grok",
             Self::Hermes => "hermes",
+            Self::Kimi => "kimi",
             Self::Kiro => "kiro",
             Self::Opencode => "opencode",
             Self::Pi => "pi",
@@ -61,6 +64,7 @@ impl Agent {
             Self::Copilot => "copilot",
             Self::Grok => "grok",
             Self::Hermes => "hermes",
+            Self::Kimi => "kimi",
             Self::Kiro => "kiro-cli",
             Self::Opencode => "opencode",
             Self::Pi => "pi",
@@ -70,7 +74,7 @@ impl Agent {
     /// The name it gives the shell tool every turn here calls.
     pub fn tool(self) -> &'static str {
         match self {
-            Self::Claude => "Bash",
+            Self::Claude | Self::Kimi => "Bash",
             Self::Codex => "exec_command",
             Self::Grok => "run_terminal_command",
             Self::Hermes => "terminal",
@@ -87,6 +91,7 @@ impl Agent {
             Self::Copilot => "Copilot",
             Self::Grok => "Grok Build",
             Self::Hermes => "Hermes Agent",
+            Self::Kimi => "Kimi Code",
             Self::Kiro => "Kiro",
             Self::Opencode => "opencode",
             Self::Pi => "Pi",
@@ -100,6 +105,7 @@ impl Agent {
             // What the gateway names every local chat (v0.23.0): a hash of the profile, the user and
             // the request that opened it.
             Self::Hermes => format!("local-{}", sha256_hex(uuid.as_simple().to_string())),
+            Self::Kimi => format!("session_{}", uuid::Uuid::new_v4()),
             Self::Kiro => format!("sess_{}", uuid::Uuid::new_v4()),
             Self::Opencode => format!("ses_{}", uuid.as_simple()),
             _ => uuid.as_hyphenated().to_string(),
@@ -115,6 +121,7 @@ impl Agent {
             Self::Copilot => home.join(".copilot/session-state"),
             Self::Grok => home.join(".grok/sessions"),
             Self::Hermes => home.join(".hermes/state.db"),
+            Self::Kimi => home.join(".kimi-code/sessions"),
             Self::Kiro => home.join(".kiro/sessions"),
             Self::Opencode => home.join(".local/share/opencode/opencode.db"),
             Self::Pi => home.join(".pi/agent/sessions"),
@@ -241,6 +248,15 @@ impl Transcript {
                 .joined(grok_workspace(cwd))
                 .joined(&id)
                 .joined("chat_history.jsonl"),
+            Agent::Kimi => {
+                let name = cwd.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+                let hash = sha256_hex(cwd.as_os_str().as_encoded_bytes());
+                agent
+                    .root(home)
+                    .joined(format!("wd_{name}_{}", &hash[..12]))
+                    .joined(&id)
+                    .joined("agents/main/wire.jsonl")
+            }
             Agent::Kiro => {
                 agent.root(home).joined(kiro_bucket(cwd)).joined(&id).joined("messages.jsonl")
             }
@@ -297,6 +313,46 @@ impl Transcript {
                 ]);
             }
             Agent::Hermes => transcript.create_hermes(cwd, started),
+            Agent::Kimi => {
+                let main = transcript.path.parent().unwrap();
+                fs::create_dir_all(main).unwrap();
+                let state = json!({
+                    "version": 2, "id": transcript.id, "cwd": cwd, "archived": false, "custom": {},
+                    "agents": {"main": {"homedir": main, "type": "main"}},
+                    "createdAt": started.as_millisecond(), "updatedAt": started.as_millisecond(),
+                    "title": "Kimi fixture", "titleKind": "custom", "isCustomTitle": true,
+                });
+                let dir = main.ancestors().nth(2).unwrap();
+                fs::write(dir.join("state.json"), state.to_string()).unwrap();
+                let kimi = home.join(".kimi-code");
+                let projects = kimi.join("projects.json");
+                let mut catalog: Value = if projects.exists() {
+                    serde_json::from_slice(&fs::read(&projects).unwrap()).unwrap()
+                } else {
+                    json!({"schema_version": 2, "projects": {}, "deleted_project_ids": []})
+                };
+                let bucket = dir.parent().unwrap().file_name().unwrap().to_str().unwrap();
+                catalog["projects"][bucket] = json!({
+                    "root": cwd, "name": cwd.file_name().unwrap().to_string_lossy(),
+                    "kind": "implicit", "created_at": rfc3339(started),
+                    "last_opened_at": rfc3339(started),
+                });
+                fs::write(projects, catalog.to_string()).unwrap();
+                write_lines(&kimi.joined("session_index.jsonl"), &[json!({
+                    "sessionId": transcript.id, "sessionDir": dir, "workDir": cwd,
+                    "clientKind": "cli", "visibility": ["cli"],
+                })]);
+                write_lines(&transcript.path, &[
+                    json!({"type": "metadata", "protocol_version": "1.5",
+                        "min_protocol_version": "1.5", "created_at": started.as_millisecond()}),
+                    json!({"type": "environment.set_binding", "agentId": "main",
+                        "environmentId": "local", "time": tick().as_millisecond()}),
+                    json!({"type": "profile.bind", "agentId": "main", "modelAlias": "fixture",
+                        "systemPrompt": "Fixture", "disallowedTools": [], "time": tick().as_millisecond()}),
+                    json!({"type": "permission.set_mode", "agentId": "main",
+                        "mode": "auto", "time": tick().as_millisecond()}),
+                ]);
+            }
             Agent::Kiro => transcript.create_kiro(home, cwd, started),
             Agent::Claude | Agent::Pi | Agent::Codex => {
                 fs::create_dir_all(transcript.path.parent().unwrap()).unwrap();
@@ -436,11 +492,16 @@ impl Transcript {
                 path,
             });
         }
-        if agent == Agent::Grok {
+        if matches!(agent, Agent::Grok | Agent::Kimi) {
+            let log = if agent == Agent::Kimi {
+                "agents/main/wire.jsonl"
+            } else {
+                "chat_history.jsonl"
+            };
             let workspaces = fs::read_dir(agent.root(home)).ok()?;
             let path = workspaces
                 .flatten()
-                .map(|workspace| workspace.path().joined(id).joined("chat_history.jsonl"))
+                .map(|workspace| workspace.path().joined(id).joined(log))
                 .find(|path| path.is_file())?;
             let id = id.to_owned();
             return Some(Self { agent, id, path });
@@ -550,6 +611,7 @@ impl Transcript {
             Agent::Copilot => self.append_copilot(turns),
             Agent::Grok => self.append_grok(turns),
             Agent::Hermes => self.append_hermes(turns),
+            Agent::Kimi => self.append_kimi(turns),
             Agent::Kiro => self.append_kiro(cwd, turns),
             Agent::Pi => self.append_pi(turns),
             Agent::Opencode => self.append_opencode(cwd, turns),
@@ -565,6 +627,61 @@ impl Transcript {
             .filter(|line| line["type"] != "session")
             .filter_map(|line| line[key].as_str().map(str::to_owned))
             .next_back()
+    }
+
+    /// Kimi Code 2.10.1 writes a prompt and two model steps around a Bash result.
+    /// The result names the call by both its tool id and its event UUID.
+    fn append_kimi(&self, turns: &[Turn]) {
+        let first = fs::read_to_string(&self.path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(r#""turn.ended""#))
+            .count();
+        let uuid = || uuid::Uuid::new_v4().to_string();
+        let mut lines = Vec::new();
+        for (index, turn) in turns.iter().enumerate() {
+            let number = first + index;
+            let id = number.to_string();
+            let step = uuid();
+            let call = uuid();
+            let tool = format!("call_{}", short());
+            let reply = uuid();
+            let prompt = format!("msg_{}", short());
+            let input = json!([{"type": "text", "text": turn.prompt}]);
+            lines.push(json!({
+                "type": "turn.prompt", "agentId": "main", "time": tick().as_millisecond(),
+                "turnId": number, "promptId": prompt, "origin": {"kind": "user"},
+                "trigger": "normal", "input": input,
+            }));
+            lines.push(json!({
+                "type": "context.append_message", "agentId": "main", "time": tick().as_millisecond(),
+                "message": {"id": prompt, "role": "user", "origin": {"kind": "user"},
+                    "content": input, "toolCalls": []}
+            }));
+            for event in [
+                json!({"type": "step.begin", "uuid": step, "step": 1, "turnId": id}),
+                json!({"type": "content.part", "uuid": uuid(), "stepUuid": step, "step": 1,
+                    "turnId": id, "block": 0, "part": {"type": "think", "think": turn.thinking}}),
+                json!({"type": "tool.call", "uuid": call, "stepUuid": step, "step": 1,
+                    "turnId": id, "toolCallId": tool, "name": "Bash", "args": {"command": turn.command}}),
+                json!({"type": "tool.result", "parentUuid": call, "toolCallId": tool,
+                    "result": {"output": turn.output, "isError": false}}),
+                json!({"type": "step.end", "uuid": step, "step": 1, "turnId": id, "finishReason": "tool_use"}),
+                json!({"type": "step.begin", "uuid": reply, "step": 2, "turnId": id}),
+                json!({"type": "content.part", "uuid": uuid(), "stepUuid": reply, "step": 2,
+                    "turnId": id, "block": 0, "part": {"type": "text", "text": turn.reply}}),
+                json!({"type": "step.end", "uuid": reply, "step": 2, "turnId": id, "finishReason": "end_turn"}),
+            ] {
+                lines.push(json!({"type": "context.append_loop_event", "agentId": "main",
+                    "event": event, "time": tick().as_millisecond()}));
+            }
+            lines.push(json!({"type": "turn.ended", "agentId": "main", "turnId": number,
+                "reason": "completed", "time": tick().as_millisecond()}));
+            let finished = tick();
+            lines.push(json!({"type": "prompt.completed", "agentId": "main", "promptId": prompt,
+                "reason": "completed", "finishedAt": rfc3339(finished), "time": finished.as_millisecond()}));
+        }
+        write_lines(&self.path, &lines);
     }
 
     fn append_claude(&self, cwd: &Path, turns: &[Turn]) {
@@ -1854,6 +1971,10 @@ pub fn install_fakes(bin: &Path, agents: &[Agent]) {
                 "case \" $* \" in *\" atuin import \"*) exec python3 '{}' \"$@\";; esac\n",
                 script.display()
             )
+        } else if *agent == Agent::Kimi {
+            r#"[ "$#" -eq 2 ] && [ "$1" = -S ] || exit 1
+"#
+            .to_owned()
         } else {
             String::new()
         };

@@ -17,6 +17,7 @@ pub mod grok;
 pub mod hermes;
 mod hook_set;
 mod json_hooks;
+pub mod kimi;
 pub mod kiro;
 pub mod mcp;
 pub mod note;
@@ -36,6 +37,7 @@ use codex::Codex;
 use copilot::Copilot;
 use grok::Grok;
 use hermes::Hermes;
+use kimi::Kimi;
 use kiro::Kiro;
 use mcp::{InstallMcp, InstallMcpError};
 use opencode::Opencode;
@@ -178,6 +180,7 @@ pub enum AnyHarness {
     Grok(Grok),
     Hermes(Hermes),
     Antigravity(Antigravity),
+    Kimi(Kimi),
     Kiro(Kiro),
     Opencode(Opencode),
     Pi(Pi),
@@ -295,6 +298,7 @@ impl AnyHarness {
             Self::Grok(Grok),
             Self::Hermes(Hermes),
             Self::Antigravity(Antigravity),
+            Self::Kimi(Kimi),
             Self::Kiro(Kiro),
             Self::Opencode(Opencode),
             Self::Pi(Pi::PI),
@@ -315,6 +319,16 @@ mod tests {
     use crate::env::MockEnv;
     use crate::harnesstools::session::any::SessionsExt as _;
     use crate::path::PathBufExt as _;
+
+    #[rstest]
+    fn kimi_code_resumes_in_its_workspace_without_hooks() {
+        let harness = AnyHarness::from_name("kimi-code").unwrap();
+        let target = ResumeTarget::new("session_123").with_cwd("/work");
+        let plan = harness.resume_plan(&target).unwrap();
+        assert_eq!(plan.program, "kimi");
+        assert_eq!(plan.args, ["-S", "session_123"]);
+        assert_eq!(harness.offered_hooks(), HookSet::NONE);
+    }
 
     /// Each agent's hooks are found once installed, and not once taken out. Hermes's need its CLI
     /// and opencode's its version, so their own tests have them.

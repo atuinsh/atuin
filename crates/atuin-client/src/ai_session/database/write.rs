@@ -459,6 +459,19 @@ impl AiSessionDatabase {
         })
     }
 
+    /// Group every session afresh and clear the harness replay queue. A replayed session can be
+    /// the parent of sessions that still name the root it had before the replay.
+    pub(super) fn finish_replay(conn: &mut Connection) -> Result<(), DbError> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::regroup_all(&tx)?;
+        for (harness, turn) in Self::take_regrouped_calls(&tx)? {
+            Self::attribute_call(&tx, harness, &turn)?;
+        }
+        query("DELETE FROM harness_replay").execute(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Append `msg` in its own transaction: see [`Self::append`].
     pub(super) fn append_one(
         conn: &mut Connection,
