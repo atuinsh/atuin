@@ -24,7 +24,7 @@ case "$1" in
     fi
     ;;
   tests)
-    section ":test_tube: cargo nextest" cargo nextest run --lib --bins ||
+    section ":test_tube: cargo nextest" run_affected_tests --lib --bins ||
       { .buildkite/scripts/proptest-regressions.sh; exit 1; }
     ;;
   *)

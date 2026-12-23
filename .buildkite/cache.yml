@@ -44,6 +44,9 @@ caches:
       - checksum: rust-toolchain.toml
         fallback_limit: true
       - checksum: Cargo.lock
+      # A trailing part lets the first run restore the previous entry as a
+      # fallback and save it again without unused dependency builds.
+      - pruned
     target_paths:
       - target
 

@@ -15,6 +15,16 @@ section() {
   return "$status"
 }
 
+run_affected_tests() {
+  local filter
+  filter=$(python3 .buildkite/scripts/test-filter.py) || return 1
+  if [ "$filter" = 'none()' ]; then
+    echo "The pull request only changes documentation. Skipping the Rust tests."
+    return 0
+  fi
+  cargo nextest run "$@" -E "$filter"
+}
+
 verify_sha256() { # <sha256> <file>
   if command -v sha256sum >/dev/null; then
     echo "$1  $2" | sha256sum -c -

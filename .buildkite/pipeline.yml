@@ -142,7 +142,7 @@ steps:
       - *restore
       - *toolchain
       - *save-toolchain
-      - 'section ":test_tube: cargo nextest (desktop capture)" cargo nextest run --features atuin/desktop-capture -p atuin -p atuin-ai -p atuin-client -p atuin-common -p atuin-daemon --lib --bins --test e2e_daemon'
+      - 'section ":test_tube: cargo nextest (desktop capture)" run_affected_tests --features atuin/desktop-capture -p atuin -p atuin-ai -p atuin-client -p atuin-common -p atuin-daemon --lib --bins --test e2e_daemon'
       - *prune
       - *save-target
 
