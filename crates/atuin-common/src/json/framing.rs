@@ -148,7 +148,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[rstest]
     fn a_failed_value_does_not_leave_a_separator() {
         let out = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let writer = FailsOnFirstValue {
