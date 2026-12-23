@@ -17,6 +17,11 @@ selectors=test-archive/selectors-${os}.txt
 section ":arrow_down: Download the tests" \
   buildkite-agent artifact download "test-archive/*-${os}.*" .
 
+if grep -Fxq 'docs-only' "$selectors"; then
+  echo "The pull request only changes documentation. Skipping the Rust tests."
+  exit 0
+fi
+
 # Compile-time paths in the tests and the binaries they run
 # (env!("CARGO_BIN_EXE_atuin"), env!("CARGO_MANIFEST_DIR"), rstest's
 # #[files], rust-embed's folders) point into the build job's checkout, which

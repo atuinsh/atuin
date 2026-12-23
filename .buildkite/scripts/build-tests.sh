@@ -13,6 +13,17 @@ os=$1
 shift
 mkdir -p test-archive
 
+filter=$(python3 .buildkite/scripts/test-filter.py)
+if [ "$filter" = 'none()' ]; then
+  # The Linux test jobs can have a different view of the PR base. Send
+  # them the build job's decision in place of the selectors and archive.
+  echo 'docs-only' >"test-archive/selectors-${os}.txt"
+  buildkite-agent artifact upload "test-archive/selectors-${os}.txt"
+  exit 0
+fi
+
+# The archive and the list for Test Engine must select the same binaries.
+set -- "$@" -E "$filter"
 section ":package: cargo nextest archive" \
   cargo nextest archive --archive-file "test-archive/tests-${os}.tar.zst" "$@"
 
