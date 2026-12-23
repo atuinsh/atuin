@@ -482,6 +482,18 @@ impl RecordsRequest {
     }
 }
 
+/// The standalone server can close an oversized request before its 413 reaches us.
+/// Return `None` to split the page. Give an indivisible record to the server to decide.
+fn record_upload_body(records: &[Record<EncryptedData>]) -> Result<Option<Vec<u8>>> {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    // Avoid allocating a large JSON buffer if the ciphertext alone is already too large.
+    if records.len() > 1 && records.iter().map(|r| r.data.raw.len()).sum::<usize>() > LIMIT {
+        return Ok(None);
+    }
+    let body = serde_json::to_vec(records)?;
+    Ok((records.len() <= 1 || body.len() <= LIMIT).then_some(body))
+}
+
 impl Client {
     #[instrument(level = "trace", skip_all, fields(connect_timeout, timeout), err)]
     pub fn new(
@@ -564,15 +576,28 @@ impl Client {
 
     #[instrument(level = "trace", skip_all, fields(count = records.len()), err)]
     pub async fn post_records(&self, records: &[Record<EncryptedData>]) -> Result<()> {
-        let url = self.sync_addr.append_path("api/v0/record")?;
-
-        debug!("uploading {} records to {url}", records.len());
-
-        // Servers skip a record whose (host, tag, idx) they already hold, so a resend is a no-op.
-        let resp = self.client.post(url).json(records).with_extension(Replay::Safe).send().await?;
-        handle_resp_error(resp).await?;
-
-        Ok(())
+        if let Some(body) = record_upload_body(records)? {
+            let url = self.sync_addr.append_path("api/v0/record")?;
+            debug!("uploading {} records to {url}", records.len());
+            // Servers skip a record whose (host, tag, idx) they already hold.
+            let resp = self
+                .client
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .with_extension(Replay::Safe)
+                .send()
+                .await?;
+            // A proxy or another server can enforce a smaller limit.
+            if resp.status() != StatusCode::PAYLOAD_TOO_LARGE || records.len() <= 1 {
+                handle_resp_error(resp).await?;
+                return Ok(());
+            }
+        }
+        // Upload the lower indices first so an interruption leaves a contiguous prefix.
+        let (first, rest) = records.split_at(records.len() / 2);
+        Box::pin(self.post_records(first)).await?;
+        Box::pin(self.post_records(rest)).await
     }
 
     /// Upload a stream of packfile blobs, transferring several concurrently.
@@ -1041,6 +1066,79 @@ mod records_stream_tests {
             caps,
         )
         .unwrap()
+    }
+
+    /// A server can close an oversized request before the client receives its 413.
+    #[rstest]
+    #[tokio::test]
+    async fn upload_pages_fit_the_standalone_limit_including_json_overhead() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v0/record"))
+            .and(wiremock::matchers::header("content-type", "application/json"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let host = HostId(uuid_v7());
+        let mut records = [history_record(host, 0), history_record(host, 1)];
+        for record in &mut records {
+            record.data.raw = "x".repeat(1024 * 1024);
+        }
+        let client = mock_client(&server.uri().parse().unwrap());
+        client.post_records(&records).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let pages: Vec<_> = requests.iter().filter(|r| r.url.path() == "/api/v0/record").collect();
+        assert_eq!(pages.len(), 2);
+        for (page, record) in pages.iter().zip(&records) {
+            assert!(page.body.len() <= 2 * 1024 * 1024);
+            assert_eq!(page.body, serde_json::to_vec(&[record]).unwrap());
+        }
+    }
+
+    #[rstest]
+    #[case::split_page(2, vec![vec![0, 1, 2, 3, 4], vec![0, 1], vec![2, 3, 4], vec![2], vec![3, 4]])]
+    #[case::single_record_too_large(0, vec![vec![0, 1, 2, 3, 4], vec![0, 1], vec![0]])]
+    #[tokio::test]
+    async fn oversized_uploads_split_in_index_order(
+        #[case] limit: usize,
+        #[case] expected: Vec<Vec<u64>>,
+    ) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v0/record"))
+            .respond_with(move |request: &wiremock::Request| {
+                let page = request.body_json::<Vec<Record<EncryptedData>>>().unwrap();
+                ResponseTemplate::new(if page.len() > limit {
+                    413
+                } else {
+                    200
+                })
+            })
+            .mount(&server)
+            .await;
+
+        let host = HostId(uuid_v7());
+        let records: Vec<_> = (0..5).map(|i| history_record(host, i)).collect();
+        let client = mock_client(&server.uri().parse().unwrap());
+        let result = client.post_records(&records).await;
+        if limit == 0 {
+            assert!(result.unwrap_err().to_string().contains("413"));
+        } else {
+            result.unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        let pages: Vec<Vec<_>> = requests
+            .iter()
+            .filter(|r| r.url.path() == "/api/v0/record")
+            .map(|r| {
+                r.body_json::<Vec<Record<EncryptedData>>>()
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.idx)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(pages, expected);
     }
 
     /// Serve `records` in pages of `serve_size`, keyed on the `start` query param

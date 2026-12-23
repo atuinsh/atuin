@@ -1,15 +1,20 @@
 //! Only the daemon builds indexes. A notification is a hint to catch up from SQLite,
 //! so a missed notification or a crash cannot lose an append.
 
+use std::collections::HashSet;
 use std::fs;
+use std::ops::Bound::Included;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use atuin_common::fs::lock::{LockError, LockMode, LockOptions};
 use atuin_common::fs::private;
 use itertools::Itertools as _;
 use rusqlite::{Connection, OpenFlags, params};
-use tantivy::{Index, IndexSettings, IndexWriter, TantivyDocument, Term};
+use tantivy::query::doc_predicate_query::{DocPredicateQuery, FunctionPredicate};
+use tantivy::query::{BooleanQuery, RangeQuery};
+use tantivy::{Index, IndexSettings, IndexWriter, SegmentReader, TantivyDocument, Term};
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 use tracing::warn;
@@ -170,7 +175,7 @@ fn update(
     stop: &watch::Receiver<()>,
 ) -> Result<(), Error> {
     let (generation, through, ready): (i64, i64, bool) = conn.query_row(
-        "SELECT generation, (SELECT coalesce(max(seq),0) FROM messages), search_index_ready
+        "SELECT generation, (SELECT seq FROM thread_search_head), search_index_ready
          FROM projection_state WHERE id=0",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -227,6 +232,10 @@ fn update(
                 through: through.min(commit.through + STEP),
                 ..commit.clone()
             };
+            // Remove the old documents before adding any session that reuses their local id.
+            if commit.through > 0 {
+                remove_documents(conn, &writer, commit.through, next.through)?;
+            }
             if !add_messages(conn, &writer, commit.through, next.through, stop)? {
                 return Ok(());
             }
@@ -263,14 +272,90 @@ impl Commit {
 
     /// Tell readers about this commit, unless its generation is over.
     fn publish(&self, conn: &Connection) -> rusqlite::Result<bool> {
-        let published = conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        let published = tx.execute(
             "INSERT OR REPLACE INTO search_commit(id, directory, version, generation, through_seq)
              SELECT 0, ?1, ?2, ?3, ?4 FROM projection_state
              WHERE id = 0 AND generation = ?3 AND search_index_ready",
             params![self.directory.to_string(), FORMAT, self.generation, self.through],
         )?;
+        if published != 0 {
+            tx.execute("DELETE FROM search_removals WHERE changed <= ?", [self.through])?;
+        }
+        tx.commit()?;
         Ok(published != 0)
     }
+}
+
+/// A message has an owner and a sequence number. A session document has no owner and
+/// can have the same numeric id as a message. SQLite excludes pending removals already.
+fn remove_documents(
+    conn: &Connection,
+    writer: &IndexWriter,
+    after: i64,
+    through: i64,
+) -> Result<(), Error> {
+    let mut stmt = conn.prepare(
+        "SELECT session, message FROM search_removals WHERE changed > ? AND changed <= ?",
+    )?;
+    let rows = stmt
+        .query_map([after, through], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)))?;
+    let mut removed = RemovedMessages::default();
+    for row in rows {
+        let (session, seq) = row?;
+        if let Some(seq) = seq {
+            removed.messages.insert((session, seq));
+        } else {
+            writer.delete_term(Term::from_field_i64(FIELDS.session, session));
+            removed.sessions.insert(session);
+        }
+    }
+
+    // Let Tantivy skip segments outside a single target's range.
+    let exact = |field, value| {
+        let term = Term::from_field_i64(field, value);
+        Box::new(RangeQuery::new(Included(term.clone()), Included(term)))
+    };
+    match (removed.sessions.len(), removed.messages.len()) {
+        (0, 0) => return Ok(()),
+        (1, 0) => {
+            writer.delete_query(exact(FIELDS.owner, *removed.sessions.iter().next().unwrap()))?
+        }
+        (0, 1) => {
+            let &(session, seq) = removed.messages.iter().next().unwrap();
+            writer.delete_query(Box::new(BooleanQuery::intersection(vec![
+                exact(FIELDS.id, seq),
+                exact(FIELDS.owner, session),
+            ])))?
+        }
+        _ => {
+            // Both fields are fast columns. A single predicate checks the batch in one
+            // pass per segment even when messages from other sessions are interleaved.
+            let removed = Arc::new(removed);
+            let predicate = FunctionPredicate::from(move |segment: &SegmentReader| {
+                let owners = segment.fast_fields().column_opt::<i64>("owner")?;
+                let ids = segment.fast_fields().i64("id")?;
+                let removed = Arc::clone(&removed);
+                Ok(move |doc| {
+                    owners.as_ref().and_then(|column| column.first(doc)).is_some_and(|owner| {
+                        removed.sessions.contains(&owner)
+                            || (!removed.messages.is_empty()
+                                && ids
+                                    .first(doc)
+                                    .is_some_and(|id| removed.messages.contains(&(owner, id))))
+                    })
+                })
+            });
+            writer.delete_query(Box::new(DocPredicateQuery::from(predicate)))?
+        }
+    };
+    Ok(())
+}
+
+#[derive(Default)]
+struct RemovedMessages {
+    sessions: HashSet<i64>,
+    messages: HashSet<(i64, i64)>,
 }
 
 fn retire(root: &Path, current: Option<&Commit>) {

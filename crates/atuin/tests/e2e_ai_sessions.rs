@@ -724,6 +724,103 @@ fn a_session_synced_by_hand_is_listed_at_once(project: TempDir) {
     assert_eq!(listed["host"], host, "not the other machine's");
 }
 
+#[rstest]
+fn thread_deletion_syncs_and_survives_recapture_and_rebuild(project: TempDir) {
+    let server = SyncServer::start();
+    let mut first = Machine::registered(&server);
+    let key = first.run(&["key", "--base64"]);
+    let second = Machine::logged_in(&server, &first, key.trim());
+    let turns = [Turn::new(), Turn::new()];
+    let thread = Transcript::create(first.home(), Agent::Claude, project.path(), &turns);
+    let one = Transcript::create(first.home(), Agent::Pi, project.path(), &turns);
+    let two = Transcript::create(first.home(), Agent::Pi, project.path(), &turns);
+    for id in [&thread.id, &one.id, &two.id] {
+        first.wait_until_said(id, &said(&turns));
+    }
+    first.run(&["sync"]);
+    second.run(&["sync"]);
+    let id = &thread.id;
+    second.wait_until_said(id, &said(&turns));
+    let show = second.show(id);
+    let message = show["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user" && m.to_string().contains(&turns[0].prompt))
+        .unwrap();
+    let full = message["id"].as_str().unwrap();
+    let suffix = &full[full.len() - 8..];
+    assert!(second.run(&["threads", "show", id]).contains(suffix));
+    second.run(&["threads", "delete", id, "--message", full, "--dry-run"]);
+    assert_eq!(second.show(id), show);
+    second.run(&["threads", "delete", id, "--message", suffix, "--yes"]);
+    let preview = second.run(&[
+        "threads",
+        "delete",
+        "--workspace",
+        project.path().to_str().unwrap(),
+        "--harness",
+        "pi",
+        "--dry-run",
+    ]);
+    assert!(preview.contains("Would delete 2 threads"), "{preview}");
+    assert_eq!(second.sessions().len(), 3);
+    second.run(&["threads", "delete", &one.id, &two.id, &one.id, "--yes"]);
+    let verify = |machine: &Machine| {
+        assert_eq!(machine.sessions().len(), 1);
+        assert_eq!(machine.said(id), &said(&turns)[1..]);
+        assert!(!finds(machine, last_word(&turns[0].prompt), id));
+        assert!(finds(machine, last_word(&turns[1].prompt), id));
+    };
+    verify(&second);
+    second.run(&["sync"]);
+    first.run(&["sync"]);
+    verify(&first);
+    first.stop_daemon();
+    one.append(project.path(), &[Turn::new()]);
+    first.start_daemon();
+    first.run(&["threads", "import"]);
+    verify(&first);
+    first.run(&["store", "rebuild", "threads"]);
+    verify(&first);
+    let fresh = Machine::logged_in(&server, &first, key.trim());
+    fresh.run(&["sync"]);
+    verify(&fresh);
+}
+
+#[rstest]
+fn thread_deletion_checks_the_entire_selection_before_writing(machine: Machine, project: TempDir) {
+    let turns = [Turn::new()];
+    let thread = Transcript::create(machine.home(), Agent::Claude, project.path(), &turns);
+    machine.wait_until_said(&thread.id, &said(&turns));
+    for args in [
+        vec!["--yes"],
+        vec!["latest"],
+        vec!["latest", "missing", "--yes"],
+        vec!["latest", "--harness", "pi", "--yes"],
+        vec!["--all", "--harness", "pi", "--yes"],
+        vec!["--all", "--message", "00000000", "--yes"],
+        vec!["--all", "--dry-run", "--yes"],
+        vec!["latest", "--message", "bad", "--yes"],
+        vec!["latest", "--message", "00000000000000000000000000000000", "--yes"],
+        vec!["latest", &thread.id, "--message", "00000000", "--yes"],
+    ] {
+        let mut command = vec!["threads", "delete"];
+        command.extend(args);
+        ai::failed(&machine.atuin(&command).output().unwrap());
+        assert_eq!(machine.said(&thread.id), said(&turns));
+    }
+    let preview = machine.run(&["threads", "delete", "--all", "--dry-run"]);
+    assert!(preview.contains("Would delete thread"), "{preview}");
+    let empty = machine.run(&["threads", "delete", "--before", "1970-01-01T00:00:00Z", "--yes"]);
+    assert!(empty.contains("No matching threads"), "{empty}");
+    assert_eq!(machine.said(&thread.id), said(&turns));
+    machine.run(&["threads", "delete", "latest", "--yes"]);
+    assert!(machine.sessions().is_empty());
+    machine.run(&["threads", "import"]);
+    assert!(machine.sessions().is_empty());
+}
+
 /// A copy behind the session's other machine catches up with it as it resumes, saying so, and
 /// once caught up resumes as it is.
 #[rstest]

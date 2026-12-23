@@ -85,7 +85,27 @@ impl Starts {
     /// Those of `messages`, as stored, whose threads go up, and the ids of those that wait: those
     /// whose threads' starts the sidecar can't say yet, and those not looked up by `until`. Rows
     /// that another host captured are left out of both lists, so the caller drops them.
-    pub(super) async fn uploads_stored(&self, messages: Vec<Message>, until: Deadline) -> Sorted {
+    pub(super) async fn uploads_stored(
+        &self,
+        mut messages: Vec<Message>,
+        until: Deadline,
+    ) -> Sorted {
+        if messages.is_empty() {
+            return Sorted::default();
+        }
+        // Backfills and retries read the original encrypted records even after a deletion.
+        if let Some(db) = self.sidecar.wait().await {
+            match db.deleted_message_ids(&messages).await {
+                Ok(deleted) => messages.retain(|m| !deleted.contains(&m.id)),
+                Err(err) => {
+                    tracing::warn!(?err, "could not check thread deletions, delaying uploads");
+                    return Sorted {
+                        waiting: messages.iter().map(|m| m.id).collect(),
+                        ..Sorted::default()
+                    };
+                }
+            }
+        }
         let goes = self.sort(Rows::Stored { until }, &messages).await;
         let mut sorted = Sorted::default();
         for message in messages.into_iter().filter(|message| self.captured_here(message)) {
@@ -445,6 +465,30 @@ mod tests {
             sidecar.append(&row).await.expect("an append");
         }
         sidecar
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn backfill_and_retries_skip_personal_deletions(root: TempDir) {
+        use atuin_client::ai_session::ThreadDeletion;
+        let held = [("a", 1, None), ("a", 2, None), ("b", 1, None)];
+        let db = sidecar(root.path(), &held).await;
+        db.apply_deletion(ThreadDeletion::Threads(vec![thread("b")])).await.unwrap();
+        db.apply_deletion(ThreadDeletion::Message {
+            session: thread("a"),
+            source_id: SourceId::from("a-1".to_owned()),
+            parent_source_id: None,
+            atuin_id: None,
+            cwd_at: None,
+            calls: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let starts = Starts::new(configs(root.path(), ON), Some(db), HERE);
+        let sorted = starts.uploads_stored(messages(root.path(), &held), unhurried()).await;
+        assert!(sorted.waiting.is_empty());
+        assert_eq!(sorted.going.len(), 1);
+        assert_eq!(sorted.going[0].source_id.as_ref(), "a-2");
     }
 
     /// A stored row of another host stays here, because only the machine that captured the row

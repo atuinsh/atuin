@@ -72,10 +72,11 @@ use std::collections::{HashMap, HashSet};
 use atuin_common::harnesstools::rehydrate::RehydrateMessage;
 use atuin_common::harnesstools::session::{Content, Role, is_substantive};
 use atuin_common::harnesstools::sync::LocalTip;
-use atuin_domain::record::HostId;
+use atuin_domain::record::{HostId, RecordId};
 use futures::TryStreamExt;
 use jiff::Timestamp;
 
+use super::damage::CheckDamage as _;
 use super::{AiSessionDatabase, DbError};
 use crate::ai_session::{HarnessKind, HarnessSession, Message, SourceId};
 
@@ -165,7 +166,7 @@ impl Model {
 
 impl Analysis {
     /// Work out the branches of a session of `harness` holding `rows`, in any order.
-    fn new(harness: HarnessKind, rows: Vec<Message>) -> Self {
+    fn new(harness: HarnessKind, rows: Vec<Message>, known_roots: &HashSet<RecordId>) -> Self {
         let mut model = Model::of(harness);
         let rows = time_order(model, rows);
         let substantive: Vec<bool> =
@@ -183,7 +184,7 @@ impl Analysis {
             }
         }
         let mut parent = match model {
-            Model::Tree { chained, .. } => tree_parents(&rows, &in_tree, chained),
+            Model::Tree { chained, .. } => tree_parents(&rows, &in_tree, chained, known_roots),
             Model::Interleaving => interleaved_parents(&rows),
             Model::Linear => (0..rows.len()).map(|i| i.checked_sub(1)).collect(),
         };
@@ -633,7 +634,12 @@ fn lineages(model: Model, rows: &[Message]) -> Vec<Lineage> {
 }
 
 /// Parent pointers resolved to rows (see [`Model::Tree`]).
-fn tree_parents(rows: &[Message], in_tree: &[bool], chained: bool) -> Vec<Option<usize>> {
+fn tree_parents(
+    rows: &[Message],
+    in_tree: &[bool],
+    chained: bool,
+    known_roots: &HashSet<RecordId>,
+) -> Vec<Option<usize>> {
     let by_id: HashMap<&SourceId, usize> = rows
         .iter()
         .enumerate()
@@ -647,6 +653,8 @@ fn tree_parents(rows: &[Message], in_tree: &[bool], chained: bool) -> Vec<Option
         let pointer = rows[i].parent_source_id.as_ref();
         parent[i] = match pointer.and_then(|p| by_id.get(p)) {
             Some(&p) if p != i => Some(p),
+            // A child of a deleted root starts its own branch, even in a chained harness.
+            _ if known_roots.contains(&rows[i].id) => None,
             // A parent that is not stored is a line capture kept no row of (or one not synced
             // yet), from the host's own transcript: the row follows on from its host's row before
             // it, not another host's that came between. A host's first row carries on from what
@@ -737,8 +745,40 @@ impl AiSessionDatabase {
     /// heads, whether it diverged, and the rows on each branch. Nothing is stored, so it reads a
     /// read-only database too; a session with no rows has no heads.
     pub async fn analyse(&self, session: &HarnessSession) -> Result<Analysis, DbError> {
-        let rows: Vec<Message> = self.messages(session).try_collect().await?;
-        Ok(Analysis::new(session.harness, rows))
+        let mut rows: Vec<Message> = self.messages(session).try_collect().await?;
+        // The nearest message in time might be on a different branch. Follow the saved
+        // links across any number of deleted lines before resolving the surviving tree.
+        let deleted: Vec<(String, Option<String>)> = atuin_common::db::query_as(
+            "SELECT source_id, parent_source_id FROM deleted_messages WHERE harness = ? AND \
+             session_id = ?",
+        )
+        .bind(session.harness as i64)
+        .bind(session.session.as_ref())
+        .fetch_all(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+        let mut known_roots = HashSet::new();
+        if !deleted.is_empty() {
+            let links: HashMap<SourceId, Option<SourceId>> = deleted
+                .into_iter()
+                .map(|(id, parent)| (id.into(), parent.map(Into::into)))
+                .collect();
+            for row in &mut rows {
+                // A malformed cycle can traverse at most as many links as there are deletions.
+                for _ in 0..links.len() {
+                    let Some(up) = row.parent_source_id.as_ref().and_then(|id| links.get(id))
+                    else {
+                        break;
+                    };
+                    row.parent_source_id.clone_from(up);
+                    if up.is_none() {
+                        known_roots.insert(row.id);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(Analysis::new(session.harness, rows, &known_roots))
     }
 }
 

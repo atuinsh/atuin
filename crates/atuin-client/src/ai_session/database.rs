@@ -9,7 +9,7 @@ use atuin_common::db::{self};
 use atuin_common::harnesstools::continuation;
 use atuin_common::harnesstools::rehydrate::RehydrateSession;
 use atuin_common::harnesstools::session::{
-    Checkpoint, Content, ParentKind, Role, TitleChange, TitleSource, Usage,
+    Checkpoint, Content, ParentKind, Role, TitleChange, TitleSource, ToolCallId, Usage,
 };
 use atuin_common::string::StrExt as _;
 use atuin_common::string::highlighted::HighlightedString;
@@ -25,7 +25,7 @@ use super::model::MaybeToolBlock;
 use super::{
     AtuinSessionId, ContentBlocks, HarnessKind, HarnessSession, Message, MessageRole,
     NativeSessionId, PreviewParts, SearchTerms, Session, SessionFilter, SessionMatch, SourceId,
-    ToolTraffic, UserPrompt,
+    ThreadDeletion, ToolTraffic, UserPrompt,
 };
 
 mod convert;
@@ -120,19 +120,19 @@ pub struct Conversation {
 }
 
 /// The `messages` columns [`MessageRow`] reads, from a table aliased `m`. A row's parent kind is
-/// its session's: rows do not store one.
+/// its session's for rows stored before the per-message column was added.
 macro_rules! message_columns {
     () => {
         "m.id, m.harness, (SELECT session_id FROM sessions WHERE id = m.session) AS session_id, \
-         (SELECT parent_kind FROM sessions WHERE id = m.session) AS parent_kind, m.source_id, \
-         m.parent_harness, m.parent_session_id, m.parent_source_id, m.timestamp, (SELECT value \
-         FROM interned WHERE id = m.role) AS role, m.content, m.content_z, (SELECT value FROM \
-         interned WHERE id = m.cwd) AS cwd, (SELECT value FROM interned WHERE id = m.git_branch) \
-         AS git_branch, (SELECT value FROM interned WHERE id = m.model) AS model, m.usage_input, \
-         m.usage_output, m.usage_cache_read, m.usage_cache_write, m.usage_reasoning, \
-         m.stop_reason, m.usage_present, m.turn_id, m.title_change, (SELECT value FROM interned \
-         WHERE id = m.host) AS host_id, (SELECT value FROM interned WHERE id = m.provider) AS \
-         provider"
+         coalesce(m.parent_kind, (SELECT parent_kind FROM sessions WHERE id = m.session)) AS \
+         parent_kind, m.source_id, m.parent_harness, m.parent_session_id, m.parent_source_id, \
+         m.timestamp, (SELECT value FROM interned WHERE id = m.role) AS role, m.content, \
+         m.content_z, (SELECT value FROM interned WHERE id = m.cwd) AS cwd, (SELECT value FROM \
+         interned WHERE id = m.git_branch) AS git_branch, (SELECT value FROM interned WHERE id = \
+         m.model) AS model, m.usage_input, m.usage_output, m.usage_cache_read, \
+         m.usage_cache_write, m.usage_reasoning, m.stop_reason, m.usage_present, m.turn_id, \
+         m.title_change, (SELECT value FROM interned WHERE id = m.host) AS host_id, (SELECT value \
+         FROM interned WHERE id = m.provider) AS provider"
     };
 }
 
@@ -267,6 +267,8 @@ pub enum DbError {
     Compress(std::io::Error),
     #[error("unknown thread harness discriminant {0}")]
     UnknownHarness(i64),
+    #[error("a deletion requires a known agent and a non-empty thread selection")]
+    InvalidDeletion,
     #[error("failed to decompress thread message content: {0}")]
     Decompress(std::io::Error),
     #[error("stored thread content is not valid utf-8")]
@@ -328,6 +330,14 @@ pub enum DbError {
         found: i64,
         expected: i64,
     },
+}
+
+/// The thread identity and the gaps capture must account for when judging tool output.
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureContext {
+    pub atuin_id: Option<AtuinSessionId>,
+    pub last_removal: Option<i64>,
+    pub deleted_cwd_at: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -754,13 +764,35 @@ impl AiSessionDatabase {
         msgs: Vec<PreparedMessage>,
         generation: Generation,
     ) -> Result<Option<Vec<NewRow>>, DbError> {
-        if msgs.is_empty() {
+        self.project_page(msgs, Vec::new(), generation).await
+    }
+
+    pub(super) async fn project_page(
+        &self,
+        msgs: Vec<PreparedMessage>,
+        deletions: Vec<ThreadDeletion>,
+        generation: Generation,
+    ) -> Result<Option<Vec<NewRow>>, DbError> {
+        if msgs.is_empty() && deletions.is_empty() {
             return Ok(Some(Vec::new()));
         }
         self.write_interning(move |conn, interned| {
-            Self::append_page(conn, interned, msgs, generation)
+            Self::append_page(conn, interned, msgs, &deletions, generation)
         })
         .await
+    }
+
+    /// Apply a deletion that the local host has durably appended to its sync stream.
+    pub async fn apply_deletion(&self, deletion: ThreadDeletion) -> Result<(), DbError> {
+        self.write(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            Self::delete_in(&tx, &deletion)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+        self.wake_index();
+        Ok(())
     }
 
     /// Whether the database holds any session.
@@ -809,17 +841,78 @@ impl AiSessionDatabase {
         Ok(found.is_some())
     }
 
-    /// Which of `source_ids` the session holds: [`Self::contains_message`] for many at once.
-    pub async fn stored_source_ids(
+    /// Read the id even when the last line was deleted. An unanswered tool result can
+    /// arrive after its call or the most recent directory change has been deleted.
+    pub async fn capture_context(
         &self,
         session: &HarnessSession,
-        source_ids: &[&SourceId],
-    ) -> Result<HashSet<SourceId>, DbError> {
-        let keys: Vec<IdKey> = source_ids.iter().map(|&id| IdKey::from(id)).collect();
+    ) -> Result<CaptureContext, DbError> {
+        let (id, last_removal, deleted_cwd_at): (Option<Uuid>, Option<i64>, Option<i64>) =
+            db::query_as(
+                "SELECT coalesce((SELECT atuin_id FROM sessions WHERE harness = ?1 AND session_id \
+                 = ?2),
+                             (SELECT min(atuin_id) FROM deleted_messages WHERE harness = ?1 AND \
+                 session_id = ?2)),
+                    CASE WHEN EXISTS (SELECT 1 FROM deleted_messages WHERE harness = ?1 AND \
+                 session_id = ?2)
+                         THEN last_removal END,
+                    (SELECT max(cwd_at) FROM deleted_messages WHERE harness = ?1 AND session_id = \
+                 ?2 AND cwd_at IS NOT NULL)
+             FROM projection_state WHERE id = 0",
+            )
+            .bind(session.harness as i64)
+            .bind(session.session.as_ref())
+            .fetch_one(self.db.pool())
+            .await
+            .checked(&self.damage)?;
+        Ok(CaptureContext {
+            atuin_id: id.map(Into::into),
+            last_removal,
+            deleted_cwd_at,
+        })
+    }
+
+    /// Only needed when warming a session that has had lines removed.
+    pub async fn deleted_tool_calls(
+        &self,
+        session: &HarnessSession,
+    ) -> Result<HashSet<ToolCallId>, DbError> {
         let ids: Vec<String> = db::query_scalar(
-            "SELECT source_id FROM messages WHERE session = (SELECT id FROM sessions WHERE \
-             harness = ? AND session_id = ?) AND source_key IN (SELECT coalesce(unhex(value ->> \
-             'uuid'), value ->> 'text') FROM json_each(?))",
+            "SELECT call_id FROM deleted_tool_calls WHERE harness = ? AND session_id = ?",
+        )
+        .bind(session.harness as i64)
+        .bind(session.session.as_ref())
+        .fetch_all(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+        Ok(ids.into_iter().map(ToolCallId::from).collect())
+    }
+
+    /// Skip stored or deleted rows. A local import can be the first time we see a
+    /// deleted line's tool ids or directory change. Extend its protection before
+    /// evaluating later results, without recording the line itself.
+    pub async fn capture_duplicates(
+        &self,
+        session: &HarnessSession,
+        incoming: &[&Message],
+    ) -> Result<(HashSet<SourceId>, Vec<ThreadDeletion>), DbError> {
+        // Tombstones keep native text. The message index packs canonical UUIDs.
+        let keys: Vec<_> = incoming
+            .iter()
+            .map(|msg| (&msg.source_id, matches!(IdKey::from(&msg.source_id), IdKey::Uuid(_))))
+            .collect();
+        let rows: Vec<(i64, bool, Option<i64>)> = db::query_as(
+            "SELECT k.key, d.source_id IS NOT NULL AND NOT gone, d.cwd_at
+             FROM json_each(?3) k
+             CROSS JOIN (SELECT EXISTS (SELECT 1 FROM deleted_threads
+                         WHERE harness = ?1 AND session_id = ?2) AS gone)
+             LEFT JOIN deleted_messages d ON d.harness = ?1 AND d.session_id = ?2
+                                          AND d.source_id = k.value ->> 0
+             WHERE gone OR d.source_id IS NOT NULL
+                OR EXISTS (SELECT 1 FROM messages WHERE session =
+                              (SELECT id FROM sessions WHERE harness = ?1 AND session_id = ?2)
+                           AND source_key = CASE WHEN k.value ->> 1 THEN unhex(k.value ->> 0, '-')
+                                                 ELSE k.value ->> 0 END)",
         )
         .bind(session.harness as i64)
         .bind(session.session.as_ref())
@@ -827,7 +920,126 @@ impl AiSessionDatabase {
         .fetch_all(self.db.pool())
         .await
         .checked(&self.damage)?;
-        Ok(ids.into_iter().map(SourceId::from).collect())
+        let mut seen = HashSet::with_capacity(rows.len());
+        let mut extra = Vec::new();
+        let mut protected = None;
+        for (index, deleted, prior) in rows {
+            let msg = incoming[usize::try_from(index).expect("index from this batch")];
+            seen.insert(msg.source_id.clone());
+            if !deleted {
+                continue;
+            }
+            let cwd_at = msg
+                .cwd
+                .as_ref()
+                .map(|_| Self::millis(msg.timestamp))
+                .filter(|&t| prior.is_none_or(|old| !msg.used_capture_time && t > old));
+            let mut calls = Self::tool_call_ids(&msg.content);
+            if !calls.is_empty() && protected.is_none() {
+                protected = Some(self.deleted_tool_calls(session).await?);
+            }
+            if let Some(ids) = &mut protected {
+                calls.retain(|id| ids.insert(id.clone()));
+            }
+            if !calls.is_empty() || cwd_at.is_some() {
+                extra.push(ThreadDeletion::Message {
+                    session: session.clone(),
+                    source_id: msg.source_id.clone(),
+                    parent_source_id: None,
+                    atuin_id: None,
+                    cwd_at,
+                    calls,
+                });
+            }
+        }
+        Ok((seen, extra))
+    }
+
+    fn tool_call_ids(content: &[Content]) -> Vec<ToolCallId> {
+        content
+            .iter()
+            .filter_map(|block| match block {
+                Content::ToolUse(call) => Some(call.id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn stored_call_ids(
+        content: Option<String>,
+        compressed: Option<Vec<u8>>,
+    ) -> Result<Vec<ToolCallId>, DbError> {
+        match content {
+            Some(content) => Ok(Self::tool_call_ids(&Self::read_content(content, compressed)?)),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Match a displayed id within a thread. Only a matching tool-use line needs decoding
+    /// to identify results that can still arrive after deletion.
+    /// Two matches suffice to flag an ambiguous suffix.
+    pub async fn message_deletions(
+        &self,
+        session: &HarnessSession,
+        suffix: &str,
+    ) -> Result<Vec<(String, ThreadDeletion)>, DbError> {
+        type Target =
+            (String, String, Option<String>, Uuid, Option<i64>, Option<String>, Option<Vec<u8>>);
+        let ids: Vec<Target> = db::query_as(
+            "SELECT lower(hex(m.id)), m.source_id, m.parent_source_id,
+                    s.atuin_id, CASE WHEN m.cwd IS NOT NULL THEN m.timestamp END,
+                    CASE WHEN m.blocks & ?4 THEN m.content END,
+                    CASE WHEN m.blocks & ?4 THEN m.content_z END
+             FROM sessions s JOIN messages m ON m.session = s.id
+             WHERE s.harness = ?1 AND s.session_id = ?2
+             AND substr(hex(m.id), -length(?3)) = upper(?3) LIMIT 2",
+        )
+        .bind(session.harness as i64)
+        .bind(session.session.as_ref())
+        .bind(suffix)
+        .bind(ContentBlocks::TOOL_USE)
+        .fetch_all(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+        ids.into_iter()
+            .map(|(full_id, source, parent, id, cwd_at, content, compressed)| {
+                Ok((full_id, ThreadDeletion::Message {
+                    session: session.clone(),
+                    source_id: SourceId::from(source),
+                    parent_source_id: parent.map(SourceId::from),
+                    atuin_id: Some(id.into()),
+                    cwd_at,
+                    calls: Self::stored_call_ids(content, compressed)?,
+                }))
+            })
+            .collect()
+    }
+
+    /// Return the ids in a page of encrypted history that personal Threads has deleted.
+    /// A queued upload can outlive the message that put it there.
+    pub async fn deleted_message_ids(
+        &self,
+        messages: &[Message],
+    ) -> Result<HashSet<RecordId>, DbError> {
+        let keys: Vec<_> = messages
+            .iter()
+            .map(|m| (m.session.harness as i64, m.session.session.as_ref(), m.source_id.as_ref()))
+            .collect();
+        let deleted: Vec<i64> = db::query_scalar(
+            "SELECT k.key FROM json_each(?) k
+             WHERE EXISTS (SELECT 1 FROM deleted_threads WHERE harness = k.value ->> 0
+                           AND session_id = k.value ->> 1)
+             OR EXISTS (SELECT 1 FROM deleted_messages WHERE harness = k.value ->> 0
+                        AND session_id = k.value ->> 1 AND source_id = k.value ->> 2)",
+        )
+        .bind(serde_json::to_string(&keys)?)
+        .fetch_all(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+        Ok(deleted
+            .into_iter()
+            .map(|i| messages[usize::try_from(i).expect("an index into the page")].id)
+            .collect())
     }
 
     /// Each directory the session's rows name, once, the one named first first.
@@ -883,6 +1095,8 @@ impl AiSessionDatabase {
         Ok(rows.iter().filter_map(|json| serde_json::from_str(json).ok()).collect())
     }
 
+    /// Include deleted synthetic ids so a resumed capture assigns the next occurrence of an
+    /// identical line a fresh ordinal.
     pub async fn source_ids_with_prefix(
         &self,
         session: &HarnessSession,
@@ -890,11 +1104,13 @@ impl AiSessionDatabase {
     ) -> Result<Vec<SourceId>, DbError> {
         let ids: Vec<String> = db::query_scalar(
             "SELECT source_id FROM messages WHERE session = (SELECT id FROM sessions WHERE \
-             harness = ? AND session_id = ?) AND substr(source_id, 1, length(?)) = ?",
+             harness = ?1 AND session_id = ?2) AND substr(source_id, 1, length(?3)) = ?3
+             UNION ALL SELECT source_id FROM deleted_messages WHERE harness = ?1 AND session_id = \
+             ?2
+             AND substr(source_id, 1, length(?3)) = ?3",
         )
         .bind(session.harness as i64)
         .bind(session.session.as_ref())
-        .bind(prefix)
         .bind(prefix)
         .fetch_all(self.db.pool())
         .await
@@ -998,7 +1214,8 @@ impl AiSessionDatabase {
         } else {
             ""
         };
-        let atuin_ids = AtuinSessionId::prefix_range(prefix);
+        let atuin_ids = AtuinSessionId::prefix_range(prefix)
+            .or_else(|| prefix.parse::<AtuinSessionId>().ok().map(|id| (id, id)));
         let atuin_clause = if atuin_ids.is_some() {
             " OR s.atuin_id BETWEEN ? AND ?"
         } else {
@@ -1159,7 +1376,7 @@ impl AiSessionDatabase {
     }
 
     /// [`Self::list_sessions`], at most `limit` of them (0 is unbounded).
-    async fn recent_sessions(
+    pub async fn recent_sessions(
         &self,
         filter: &SessionFilter,
         limit: u32,
@@ -1371,6 +1588,29 @@ impl AiSessionDatabase {
             }
         }
         Ok(out)
+    }
+
+    /// Read the surviving rows of a page for the live tail. A page is written under one
+    /// transaction, so no local captures can fall between its first and last sequence.
+    pub async fn projected_messages(
+        &self,
+        generation: Generation,
+        first: i64,
+        last: i64,
+    ) -> Result<Vec<Message>, DbError> {
+        let rows: Vec<MessageRow> = db::query_as(concat!(
+            "SELECT ",
+            message_columns!(),
+            " FROM messages m WHERE m.seq BETWEEN ? AND ?
+              AND (SELECT generation FROM projection_state WHERE id = 0) = ? ORDER BY m.seq",
+        ))
+        .bind(first)
+        .bind(last)
+        .bind(generation.0)
+        .fetch_all(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+        rows.into_iter().map(Self::message_from_row).collect::<Result<_, _>>().checked(&self.damage)
     }
 
     pub fn messages(
@@ -1770,8 +2010,11 @@ impl AiSessionDatabase {
         if msg.role != Role::Assistant {
             return None;
         }
-        let text = msg
-            .content
+        Self::assistant_text(&msg.content)
+    }
+
+    fn assistant_text(content: &[Content]) -> Option<String> {
+        let text = content
             .iter()
             .filter_map(|content| match content {
                 Content::Text(text) => Some(text.trim()),
@@ -1787,10 +2030,13 @@ impl AiSessionDatabase {
         if msg.role != Role::User {
             return None;
         }
+        Self::user_text(&msg.content)
+    }
 
+    fn user_text(content: &[Content]) -> Option<String> {
         // pi's continuation marker opens the prompt it rides on: the prompt is what was said.
-        let marker = usize::from(continuation::opens_with_marker(&msg.content));
-        msg.content[marker..].iter().find_map(|content| match content {
+        let marker = usize::from(continuation::opens_with_marker(content));
+        content[marker..].iter().find_map(|content| match content {
             Content::Text(text) => Some(Self::clip_summary(text)),
             _ => None,
         })
@@ -2411,7 +2657,7 @@ mod tests {
     };
     use crate::ai_session::{
         ContentBlocks, HarnessKind, HarnessSession, Message, MessageRole, NativeSessionId,
-        SearchTerms, Session, SessionFilter, SessionMatch, SourceId,
+        SearchTerms, Session, SessionFilter, SessionMatch, SourceId, ThreadDeletion,
     };
 
     fn harness_filter(harness: HarnessKind) -> SessionFilter {
@@ -2918,6 +3164,111 @@ mod tests {
         row.usage.output.unwrap()
     }
 
+    fn delete_line(msg: &Message) -> ThreadDeletion {
+        ThreadDeletion::Message {
+            session: msg.session.clone(),
+            source_id: msg.source_id.clone(),
+            parent_source_id: msg.parent_source_id.clone(),
+            atuin_id: msg.atuin_id,
+            cwd_at: msg.cwd.as_ref().map(|_| msg.timestamp.as_millisecond()),
+            calls: Vec::new(),
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn deleting_a_line_repairs_the_summary_and_suppresses_recapture(
+        #[values(ContentFormat::PerRow, ContentFormat::Smolqlite)] format: ContentFormat,
+    ) {
+        let db = AiSessionDatabase::in_memory_as(format).await.unwrap();
+        let mut rows = (1..=4)
+            .map(|i| {
+                let mut row =
+                    call_row("test", None, &format!("syn-{i}"), i, None, i.cast_unsigned());
+                row.content = vec![Content::Text(format!("text {i}"))];
+                if i % 2 == 0 {
+                    row.role = Role::Assistant;
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        rows[0].source_id = SourceId::from(atuin_common::utils::uuid_v7().to_string());
+        rows[0].atuin_id = Some(AtuinSessionId::default());
+        let session = &rows[0].session;
+        for row in &rows {
+            db.append(row).await.unwrap();
+        }
+        let suffix = rows[0].id.0.simple().to_string();
+        assert_eq!(db.message_deletions(session, &suffix[24..]).await.unwrap(), [(
+            suffix.clone(),
+            delete_line(&rows[0])
+        )]);
+        for i in [0, 3, 0] {
+            db.apply_deletion(delete_line(&rows[i])).await.unwrap();
+            assert_eq!(db.append(&rows[i]).await.unwrap(), Appended::Duplicate);
+        }
+        let got = db.get_session(session).await.unwrap().unwrap();
+        assert_eq!(got.preview.as_deref(), Some("text 3"));
+        assert_eq!(got.last_reply.as_deref(), Some("text 2"));
+        assert_eq!(got.started_at, rows[1].timestamp);
+        assert_eq!(got.updated_at, rows[2].timestamp);
+        assert_eq!(got.message_count, 2);
+        assert_eq!(got.usage.output, Some(5));
+        assert_eq!(db.source_ids_with_prefix(session, "syn-4").await.unwrap(), [rows[3]
+            .source_id
+            .clone()]);
+        assert!(db.message_deletions(session, &suffix).await.unwrap().is_empty());
+        let missing = message_in(session, 99, "missing");
+        let (seen, extra) =
+            db.capture_duplicates(session, &[&rows[0], &rows[1], &missing]).await.unwrap();
+        assert!(extra.is_empty());
+        assert_eq!(seen, HashSet::from([rows[0].source_id.clone(), rows[1].source_id.clone()]));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn only_a_thread_deletion_suppresses_future_lines() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let session = sample_handle();
+        let line = message_in(&session, 0, "old");
+        db.append(&line).await.unwrap();
+        db.apply_deletion(delete_line(&line)).await.unwrap();
+        assert!(db.get_session(&session).await.unwrap().is_none());
+        let later = message_in(&session, 1, "new");
+        assert_eq!(db.append(&later).await.unwrap(), Appended::New);
+        let delete = ThreadDeletion::Threads(vec![session.clone()]);
+        db.apply_deletion(delete.clone()).await.unwrap();
+        db.apply_deletion(delete).await.unwrap();
+        let mut future = message_in(&session, 2, "future");
+        assert_eq!(db.append(&future).await.unwrap(), Appended::Duplicate);
+        assert_eq!(
+            db.capture_duplicates(&session, &[&future]).await.unwrap().0,
+            HashSet::from([future.source_id.clone()])
+        );
+        future.session.harness = HarnessKind::Pi;
+        assert_eq!(db.append(&future).await.unwrap(), Appended::New);
+        assert!(db.get_session(&session).await.unwrap().is_none());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn deleting_a_parent_preserves_and_reattributes_its_forks() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let rows = shared_call_rows();
+        for row in &rows {
+            db.append(row).await.unwrap();
+        }
+        db.apply_deletion(delete_line(&rows[4])).await.unwrap();
+        db.apply_deletion(delete_line(&rows[1])).await.unwrap();
+        assert_eq!(output_of(&db, "parent").await, 10);
+        db.apply_deletion(ThreadDeletion::Threads(vec![rows[0].session.clone()])).await.unwrap();
+        assert_eq!(output_of(&db, "fork").await, 13);
+        assert_eq!(output_of(&db, "forkfork").await, 1);
+        let root = db.get_session(&rows[2].session).await.unwrap().unwrap();
+        assert_eq!(root.root, None);
+        assert_eq!(root.parent_atuin_id, None);
+    }
+
     /// Rows of one call count once, at the most any of them reported; rows outside any call
     /// count individually. Stored rows keep what they reported.
     #[rstest]
@@ -3087,9 +3438,10 @@ mod tests {
         assert_eq!(got[0].parent, m.parent);
         assert_eq!(got[0].parent_source_id, m.parent_source_id);
         assert!(db.contains_message(&s, &m.source_id).await.unwrap());
-        let absent = SourceId::from(parent.to_owned());
+        let mut absent = m.clone();
+        absent.source_id = SourceId::from(parent.to_owned());
         assert_eq!(
-            db.stored_source_ids(&s, &[&m.source_id, &absent]).await.unwrap(),
+            db.capture_duplicates(&s, &[&m, &absent]).await.unwrap().0,
             std::collections::HashSet::from([m.source_id.clone()])
         );
         assert_eq!(db.source_ids_with_prefix(&s, &source[..4]).await.unwrap(), [m.source_id]);
@@ -5937,7 +6289,7 @@ mod tests {
     }
 
     /// The newest schema. Only a packed database runs migrations 14 and 15 on the way there.
-    const SCHEMA_VERSION: i64 = 16;
+    const SCHEMA_VERSION: i64 = 19;
 
     #[rstest]
     #[case::per_row(ContentFormat::PerRow)]
@@ -6554,10 +6906,15 @@ mod tests {
         let forgotten = handle(HarnessKind::ClaudeCode, "forgotten");
         let before = {
             let mut conn = sidecar_at(&path, INDEXED_IDS);
-            // Let today's writer populate the legacy rows without changing the file schema.
+            // Supply today's extra column while populating the legacy rows, then drop it.
             conn.execute_batch(
-                "CREATE TEMP TABLE session_terms (session INTEGER PRIMARY KEY, changed INTEGER, \
-                 meta TEXT)",
+                "ALTER TABLE messages ADD COLUMN parent_kind INTEGER;
+                 CREATE TEMP TABLE session_terms (session INTEGER PRIMARY KEY, changed INTEGER, \
+                 meta TEXT);
+                 CREATE TEMP TABLE deleted_threads (harness, session_id);
+                 CREATE TEMP TABLE deleted_messages (harness, session_id, source_id, atuin_id);
+                 CREATE TEMP VIEW thread_search_head AS SELECT coalesce(max(seq), 0) AS seq FROM \
+                 messages;",
             )
             .unwrap();
             let mut interned = Interned::default();
@@ -6578,7 +6935,9 @@ mod tests {
             )
             .unwrap();
             assert_eq!(id_indexes(&conn), 1);
-            message_rows(&conn)
+            let rows = message_rows(&conn);
+            conn.execute("ALTER TABLE messages DROP COLUMN parent_kind", []).unwrap();
+            rows
         };
 
         let db = AiSessionDatabase::open(&path).await.unwrap();

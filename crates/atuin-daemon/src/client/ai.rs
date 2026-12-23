@@ -10,10 +10,10 @@ use super::{DaemonChannel, FromSettingsError};
 use crate::grpc::ai::agent::pb::{HarnessSession as AgentHarnessSession, Session as AiSession};
 use crate::grpc::ai::session::pb::ai_session_client::AiSessionClient as AiSessionServiceClient;
 use crate::grpc::ai::session::pb::{
-    GetSessionEvent, GetSessionRequest, ImportSessionsEvent, ImportSessionsRequest,
-    ListSessionsRequest, ProjectSyncedRequest, PushMessagesReply, PushMessagesRequest,
-    RebuildSessionsRequest, SearchSessionsMatch, SearchSessionsRequest, TailSessionsEvent,
-    TailSessionsRequest,
+    DeleteSessionsRequest, GetSessionEvent, GetSessionRequest, ImportSessionsEvent,
+    ImportSessionsRequest, ListSessionsRequest, ProjectSyncedRequest, PushMessagesReply,
+    PushMessagesRequest, RebuildSessionsRequest, SearchSessionsMatch, SearchSessionsRequest,
+    TailSessionsEvent, TailSessionsRequest,
 };
 use crate::grpc::request::ClientInterceptor;
 use crate::service::ActiveService;
@@ -79,6 +79,7 @@ impl AiClient {
         };
         let probe = ListSessionsRequest {
             filter: Some((&filter).into()),
+            selector: None,
         };
         match self.client.list_sessions(probe).await {
             Ok(_) => Ok(None),
@@ -99,6 +100,19 @@ impl AiClient {
     ) -> Result<tonic::Streaming<AiSession>> {
         let request = ListSessionsRequest {
             filter: Some(filter.into()),
+            selector: None,
+        };
+        Ok(self.client.list_sessions(request).await?.into_inner())
+    }
+
+    /// Candidates for a single selector. Callers resolve exact matches and ambiguity.
+    pub async fn session_candidates(
+        &mut self,
+        selector: &str,
+    ) -> Result<tonic::Streaming<AiSession>> {
+        let request = ListSessionsRequest {
+            filter: None,
+            selector: Some(selector.to_owned()),
         };
         Ok(self.client.list_sessions(request).await?.into_inner())
     }
@@ -113,6 +127,7 @@ impl AiClient {
     ) -> Result<Option<tonic::Streaming<AiSession>>> {
         let request = ListSessionsRequest {
             filter: Some(filter.into()),
+            selector: None,
         };
         match self.client.list_sessions(request).await {
             Ok(response) => Ok(Some(response.into_inner())),
@@ -130,6 +145,28 @@ impl AiClient {
             session: Some(session.into()),
         };
         Ok(self.client.get_session(request).await?.into_inner())
+    }
+
+    /// Delete specific personal threads or one message. A dry run only validates the selection.
+    pub async fn delete_sessions(
+        &mut self,
+        sessions: &[HarnessSession],
+        message_id: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Option<String>> {
+        let request = DeleteSessionsRequest {
+            sessions: sessions.iter().cloned().map(Into::into).collect(),
+            message_id: message_id.map(str::to_owned),
+            dry_run,
+        };
+        let response = self.client.delete_sessions(request).await.map_err(|status| {
+            if status.code() == tonic::Code::Unimplemented {
+                eyre::eyre!("restart the Atuin daemon with a version that supports thread deletion")
+            } else {
+                eyre::eyre!("{}", status.message())
+            }
+        })?;
+        Ok(response.into_inner().resolved_message_id)
     }
 
     /// Follow sessions and messages as they are recorded. `harness` filters to one harness when set.

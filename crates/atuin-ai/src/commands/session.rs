@@ -35,6 +35,7 @@ use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
 use serde::Serialize;
 
+mod delete;
 pub(super) mod octavo;
 
 /// How a subcommand's output is rendered.
@@ -91,6 +92,12 @@ pub enum Cmd {
         #[command(flatten)]
         output: Output,
     },
+
+    /// Delete personal threads or one message. Devices that sync Threads receive the deletion.
+    ///
+    /// A deleted thread stays deleted if the agent writes more lines to it. Agent files and
+    /// existing Hub copies stay in place. Encrypted sync history can still contain the data.
+    Delete(delete::Delete),
 
     /// Show whether a thread is captured, and who can open it on Atuin Hub.
     Status {
@@ -267,7 +274,7 @@ pub async fn run(cmd: Cmd, settings: Settings) -> Result<()> {
                 "thread capture is off; `atuin setup --only --threads --daemon` turns it on"
             ));
         }
-        Cmd::Push { .. } => Style::Plain,
+        Cmd::Push { .. } | Cmd::Delete(_) => Style::Plain,
     };
 
     // `status` reports capture itself.
@@ -316,6 +323,7 @@ pub async fn run(cmd: Cmd, settings: Settings) -> Result<()> {
             list(&mut client, &filter, limit, style).await
         }
         Cmd::Show { thread, .. } => show(&mut client, &thread, style).await,
+        Cmd::Delete(delete) => delete.run(&mut client).await,
         Cmd::Status { thread, .. } => octavo::status(&settings, &mut client, &thread, style).await,
         Cmd::Search {
             query,
@@ -871,21 +879,32 @@ async fn print_import(
 
 // --- selector resolution ------------------------------------------------------------------------
 
+/// Use the daemon's narrow lookup when possible. Older daemons return the full listing.
+async fn listing(
+    client: &mut AiClient,
+    filter: &SessionFilter,
+    selector: Option<&str>,
+) -> Result<Vec<Session>> {
+    let stream = match selector {
+        Some(id) => client.session_candidates(id).await?,
+        None => client.list_sessions(filter).await?,
+    };
+    let latest = selector.is_some_and(|id| id.eq_ignore_ascii_case("latest"));
+    stream
+        .take(if latest {
+            1
+        } else {
+            usize::MAX
+        })
+        .map(|s| Ok::<_, eyre::Report>(Session::try_from(s?)?))
+        .try_collect()
+        .await
+}
+
 /// Turn a `latest`/id selector into a full session handle by matching it against the session list
 /// (the harness is only known from the listing, so an id alone cannot address a session).
 pub(super) async fn resolve(client: &mut AiClient, selector: &str) -> Result<HarnessSession> {
-    let mut stream = client
-        .list_sessions(&SessionFilter::default())
-        .await?
-        .map(|session| Ok::<_, eyre::Report>(Session::try_from(session?)?));
-    // `latest` only needs the newest session, which the daemon streams first, so take a single
-    // item instead of draining the whole stream. Any id/prefix selector needs the full list to
-    // match and disambiguate.
-    let sessions: Vec<Session> = if selector.eq_ignore_ascii_case("latest") {
-        stream.try_next().await?.into_iter().collect()
-    } else {
-        stream.try_collect().await?
-    };
+    let sessions = listing(client, &SessionFilter::default(), Some(selector)).await?;
     select_session(sessions, selector).map_err(|e| match e {
         SelectError::NotFound(_) => eyre!("{e}. Run `atuin threads list`."),
         e => eyre!(e),
@@ -894,13 +913,8 @@ pub(super) async fn resolve(client: &mut AiClient, selector: &str) -> Result<Har
 
 /// Find the session matching `selector`, or [`None`] if no captured session matches.
 pub(super) async fn find(client: &mut AiClient, selector: &str) -> Result<Option<Session>> {
-    let sessions: Vec<Session> = client
-        .list_sessions(&SessionFilter::default())
-        .await?
-        .map(|session| Ok::<_, eyre::Report>(Session::try_from(session?)?))
-        .try_collect()
-        .await?;
-    let handle = match select_session(sessions.clone(), selector) {
+    let sessions = listing(client, &SessionFilter::default(), Some(selector)).await?;
+    let handle = match select_session(&sessions, selector) {
         Ok(handle) => handle,
         Err(SelectError::NoSessions | SelectError::NotFound(_)) => return Ok(None),
         Err(err) => return Err(eyre!(err)),
@@ -928,23 +942,35 @@ pub enum SelectError {
 
 /// Pure selector logic, split out from the RPC so it can be tested directly.
 pub fn select_session(
-    sessions: Vec<Session>,
+    sessions: impl AsRef<[Session]>,
     selector: &str,
 ) -> std::result::Result<HarnessSession, SelectError> {
+    select_candidates(sessions.as_ref().iter(), selector)
+}
+
+fn select_candidates<'a>(
+    mut sessions: impl Iterator<Item = &'a Session>,
+    selector: &str,
+) -> std::result::Result<HarnessSession, SelectError> {
+    if selector.is_empty() {
+        return Err(SelectError::NotFound(String::new()));
+    }
     if selector.eq_ignore_ascii_case("latest") {
         // The daemon lists newest-first, so the first entry is the most recent.
-        return sessions.into_iter().next().map(|s| s.handle).ok_or(SelectError::NoSessions);
+        return sessions.next().map(|s| s.handle.clone()).ok_or(SelectError::NoSessions);
     }
 
     // Accept a unique prefix of either id, or the end of the atuin id, as well as a full one.
     // An id given whole names its session, whatever longer ids it is a prefix of.
     let atuin_id = selector.parse::<AtuinSessionId>().ok();
-    let (exact, prefixed): (Vec<Session>, Vec<Session>) = sessions
-        .into_iter()
+    let prefix = AtuinSessionId::prefix_range(selector).map(|(low, high)| low..=high);
+    let suffix = AtuinSessionId::is_suffix(selector).then(|| selector.to_ascii_lowercase());
+    let (exact, prefixed): (Vec<&Session>, Vec<&Session>) = sessions
         .filter(|s| {
             s.handle.session.as_ref().starts_with(selector)
-                || s.atuin_id.has_prefix(selector)
-                || s.atuin_id.has_suffix(selector)
+                || atuin_id == Some(s.atuin_id)
+                || prefix.as_ref().is_some_and(|range| range.contains(&s.atuin_id))
+                || suffix.as_ref().is_some_and(|end| s.atuin_id.to_string().ends_with(end))
         })
         .partition(|s| s.handle.session.as_ref() == selector || atuin_id == Some(s.atuin_id));
     match (exact.as_slice(), prefixed.as_slice()) {
@@ -1012,7 +1038,8 @@ fn write_message_text(out: &mut dyn Write, m: &Message) -> io::Result<()> {
     if message_summary(m).is_none() {
         return Ok(());
     }
-    writeln!(out, "── {} · {} ──", message_role(m), age(m.timestamp))?;
+    let id = m.id.0.simple().to_string();
+    writeln!(out, "── {} · {} · {} ──", message_role(m), age(m.timestamp), &id[24..])?;
     for block in &m.content {
         match block {
             Content::Text(t) => writeln!(out, "{}", sanitize(t))?,
@@ -1785,6 +1812,62 @@ mod tests {
         use clap::ValueEnum;
         let parsed = HarnessArg::from_str(harness_name(kind), false).unwrap();
         assert_eq!(HarnessKind::from(parsed), kind);
+    }
+
+    #[rstest]
+    fn batch_deletion_resolves_the_same_ids_as_show_once_each() {
+        let sessions = vec![
+            session(HarnessKind::ClaudeCode, "newest"),
+            session(HarnessKind::Pi, "native"),
+            session(HarnessKind::Codex, "native-longer"),
+            session(HarnessKind::Pi, "other"),
+        ];
+        let id = sessions[3].atuin_id.to_string();
+        let ids = vec![
+            uuid::Uuid::parse_str(&id).unwrap().to_string(),
+            sessions[2].atuin_id.short().to_uppercase(),
+            "native".into(),
+            "latest".into(),
+            id[..20].to_owned(),
+            "other".to_owned(),
+        ];
+        let picked = delete::selection(&sessions, &ids, None).unwrap();
+        assert_eq!(picked.len(), sessions.len());
+        for (a, b) in picked.into_iter().zip(&sessions) {
+            assert_eq!(a.handle, b.handle);
+        }
+        for id in ["", "nativ", "NATIVE", "missing"] {
+            assert!(delete::selection(&sessions, &["latest".into(), id.into()], None).is_err());
+        }
+    }
+
+    #[rstest]
+    fn deletion_cannot_shadow_a_displayed_id_with_a_native_id() {
+        let first = session(HarnessKind::Codex, "one");
+        let shown = first.atuin_id.short();
+        let full = first.atuin_id.to_string();
+        let sessions = [first, session(HarnessKind::Pi, &shown)];
+        assert!(delete::selection(&sessions, std::slice::from_ref(&shown), None).is_err());
+        assert!(delete::selection(&sessions, &["one".into(), shown], None).is_err());
+        assert_eq!(
+            delete::selection(&sessions, &[full], None).unwrap()[0].handle,
+            sessions[0].handle
+        );
+    }
+
+    #[rstest]
+    fn a_batch_cannot_guess_the_harness_of_a_shared_id() {
+        let sessions = vec![session(HarnessKind::Codex, "same"), session(HarnessKind::Pi, "same")];
+        assert!(delete::selection(&sessions, &["latest".into(), "same".into()], None).is_err());
+    }
+
+    #[rstest]
+    fn a_deletion_cutoff_excludes_the_instant_it_names() {
+        let mut sessions = vec![session(HarnessKind::Pi, "at"), session(HarnessKind::Pi, "before")];
+        sessions[0].updated_at = Timestamp::from_second(1).unwrap();
+        let picked = delete::selection(&sessions, &[], Some(sessions[0].updated_at)).unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].handle, sessions[1].handle);
     }
 
     #[rstest]

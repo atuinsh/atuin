@@ -390,6 +390,58 @@ atuin threads search "flaky test"
   first, rather than returning nothing.
 - `--harness` limits the search to one agent.
 
+## Deleting threads and messages
+
+Run `atuin threads list` to find a thread ID. To remove one message, run
+`atuin threads show` with the thread ID and copy the short ID beside the
+message's timestamp. Replace the example IDs below with yours.
+
+```shell
+atuin threads show 1badcafe
+atuin threads delete 1badcafe --message a1b2c3d4
+atuin threads delete 1badcafe
+atuin threads delete 9fe8a741 70b4a287 --dry-run
+```
+
+A short ID must identify just one thread or, for `--message`, one message
+within that thread. If a thread ID is ambiguous, use the full `atuin_id`
+from `atuin threads list --style json`. For a message, use the full `id` from
+`atuin threads show 1badcafe --style json`. You can also use a harness's
+thread ID or `latest` for the most recently active thread.
+
+To select a group, combine any of `--workspace`, `--harness` and `--before`.
+The thread must match every filter. This example previews Codex threads
+whose recorded working directory is in the current directory or below it
+and whose last activity was strictly before the specified time.
+
+```shell
+atuin threads delete --workspace . --harness codex --before 2026-11-01T00:00:00Z --dry-run
+```
+
+- `--dry-run` lists the selection without deleting anything. Running a new
+  command selects again. Use `--all --dry-run` to preview every local thread.
+- Without `--dry-run`, Atuin asks for confirmation. Pressing Enter cancels.
+  Use `--yes` to skip the prompt, including in scripts.
+- Deleting one message keeps the rest of the thread open for new replies.
+  If you delete a tool call, Atuin withholds any output that arrives for
+  that call later. If you delete the last known working directory, Atuin
+  withholds tool inputs and outputs until the agent supplies a directory.
+  Deleting a thread also stops Atuin from capturing new messages with that
+  same agent and session ID. A separately identified fork or subagent
+  survives unless you select it too.
+
+Deletion takes effect locally, including offline. With [sync](../guide/sync.md)
+enabled for Threads, other updated devices apply the deletion when they
+sync. They receive the exact selection, so the filters won't remove a new
+thread that matches later. Re-importing the same transcript or rebuilding
+the index won't bring the deleted items back. You can't undo a deletion.
+
+**This affects your personal Threads.** Your agent's own transcript, copies
+you shared elsewhere and text quoted in other messages stay in place.
+Resuming an agent's existing local transcript can still show that text.
+Older Atuin versions can still show deleted messages. Encrypted sync history
+and backups can retain their contents.
+
 ## Resuming
 
 `atuin resume` (or [a key bound to it](../configuration/key-binding.md#thread-resume-key))

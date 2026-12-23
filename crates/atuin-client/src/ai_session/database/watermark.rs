@@ -257,6 +257,10 @@ impl AiSessionDatabase {
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         // Messages first: they reference their sessions.
         for sql in [
+            "DELETE FROM search_removals",
+            "DELETE FROM deleted_messages",
+            "DELETE FROM deleted_tool_calls",
+            "DELETE FROM deleted_threads",
             "DELETE FROM session_terms",
             "DELETE FROM msg_meta",
             "DELETE FROM messages",
@@ -270,9 +274,11 @@ impl AiSessionDatabase {
         if packed {
             db::query(CLAMP_CHECKPOINTS).execute(&mut *tx).await?;
         }
-        db::query("UPDATE projection_state SET search_index_ready = 1 WHERE id = 0")
-            .execute(&mut *tx)
-            .await?;
+        db::query(
+            "UPDATE projection_state SET search_index_ready = 1, last_removal = 0 WHERE id = 0",
+        )
+        .execute(&mut *tx)
+        .await?;
         Self::bump_generation(&mut tx).await?;
         tx.commit().await?;
         self.wake_index();

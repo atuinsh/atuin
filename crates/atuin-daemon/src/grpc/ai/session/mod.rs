@@ -3,7 +3,9 @@ pub mod pb;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use atuin_client::ai_session::{Appended, HarnessSession, SearchTerms, SessionFilter};
+use atuin_client::ai_session::{
+    Appended, HarnessSession, SearchTerms, SessionFilter, ThreadDeletion,
+};
 use atuin_common::harnesstools::session::SessionId;
 use atuin_common::harnesstools::session::pushed::PushedMessage;
 use futures::StreamExt;
@@ -17,12 +19,12 @@ use crate::grpc::ai::agent::pb as agent;
 use crate::grpc::ai::agent::pb::ParseError;
 use crate::grpc::ai::session::pb::ai_session_server::AiSession as GrpcService;
 use crate::grpc::ai::session::pb::{
-    GetSessionEvent, GetSessionRequest, HarnessFilterRequest, ImportSessionsEvent,
-    ImportSessionsProgress, ImportSessionsRequest, ImportSessionsSummary, ListSessionsRequest,
-    ProjectSyncedReply, ProjectSyncedRequest, PushMessagesReply, PushMessagesRequest,
-    RebuildSessionsReply, RebuildSessionsRequest, SearchSessionsMatch, SearchSessionsRequest,
-    SessionRefRequest, TailSessionsEvent, TailSessionsRequest, get_session_event,
-    import_sessions_event, tail_sessions_event,
+    DeleteSessionsReply, DeleteSessionsRequest, GetSessionEvent, GetSessionRequest,
+    HarnessFilterRequest, ImportSessionsEvent, ImportSessionsProgress, ImportSessionsRequest,
+    ImportSessionsSummary, ListSessionsRequest, ProjectSyncedReply, ProjectSyncedRequest,
+    PushMessagesReply, PushMessagesRequest, RebuildSessionsReply, RebuildSessionsRequest,
+    SearchSessionsMatch, SearchSessionsRequest, SessionRefRequest, TailSessionsEvent,
+    TailSessionsRequest, get_session_event, import_sessions_event, tail_sessions_event,
 };
 use crate::grpc::common::pb as common;
 use crate::grpc::common::pb::Lagged;
@@ -131,10 +133,17 @@ impl GrpcService for Service {
         request: Request<ListSessionsRequest>,
     ) -> Result<Response<Self::ListSessionsStream>, Status> {
         let capture = self.recovered()?;
-        let filter = SessionFilter::try_from(request.into_inner().filter.unwrap_or_default())?;
-
-        let sessions =
-            capture.list_sessions(&filter).await.map_err(|e| Status::internal(e.to_string()))?;
+        let request = request.into_inner();
+        let sessions = match (request.selector, request.filter) {
+            (Some(_), Some(_)) => {
+                return Err(Status::invalid_argument("use either selector or filter"));
+            }
+            (Some(selector), None) => capture.session_candidates(&selector).await,
+            (None, filter) => {
+                capture.list_sessions(&SessionFilter::try_from(filter.unwrap_or_default())?).await
+            }
+        }
+        .map_err(|e| Status::internal(e.to_string()))?;
 
         // Stream one session per message so a long list never exceeds the gRPC message size limit.
         let stream = futures::stream::iter(
@@ -172,6 +181,65 @@ impl GrpcService for Service {
         let stream = futures::stream::once(async move { Ok(leading) }).chain(messages);
 
         Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn delete_sessions(
+        &self,
+        request: Request<DeleteSessionsRequest>,
+    ) -> Result<Response<DeleteSessionsReply>, Status> {
+        let capture = self.recovered()?;
+        if !capture.is_available() {
+            return Err(Status::failed_precondition("Thread capture is unavailable"));
+        }
+        let request = request.into_inner();
+        let sessions = request
+            .sessions
+            .into_iter()
+            .map(HarnessSession::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let (resolved_message_id, deletion) = if let Some(id) = request.message_id {
+            let [session] = sessions.as_slice() else {
+                return Err(Status::invalid_argument("a message needs exactly one thread"));
+            };
+            let suffix = if let Ok(uuid) = uuid::Uuid::try_parse(&id) {
+                uuid.simple().to_string()
+            } else if (8..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                id
+            } else {
+                return Err(Status::invalid_argument("use a message id from `atuin threads show`"));
+            };
+            let matches = capture
+                .message_deletions(session, &suffix)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+            match matches.as_slice() {
+                [] => return Err(Status::not_found("no such message in this thread")),
+                [(id, deletion)] => (Some(id.clone()), deletion.clone()),
+                _ => {
+                    return Err(Status::invalid_argument(
+                        "ambiguous message id. Use the full id from `atuin threads show --style \
+                         json`",
+                    ));
+                }
+            }
+        } else {
+            (None, ThreadDeletion::Threads(sessions))
+        };
+        if !deletion.is_valid() {
+            return Err(Status::invalid_argument("unknown or empty deletion target"));
+        }
+        if !request.dry_run {
+            capture.delete(deletion).await.map_err(|e| match e {
+                AppendError::Unavailable => Status::failed_precondition(e.to_string()),
+                e => Status::internal(e.to_string()),
+            })?;
+            if let Some(daemon) = &self.daemon {
+                daemon.request_sync();
+            }
+        }
+        Ok(Response::new(DeleteSessionsReply {
+            resolved_message_id,
+        }))
     }
 
     async fn search_sessions(
@@ -461,7 +529,7 @@ mod tests {
     async fn reads_are_refused_until_recovery_finishes() {
         let (cap, state) = AiHarnessSessionCapture::with_state(StoreState::Recovering).await;
         let svc = Service::new(Arc::new(cap));
-        let list = || svc.list_sessions(Request::new(ListSessionsRequest { filter: None }));
+        let list = || svc.list_sessions(Request::new(ListSessionsRequest::default()));
         let search = || {
             svc.search_sessions(Request::new(SearchSessionsRequest {
                 terms: vec!["x".to_owned()],
@@ -490,9 +558,7 @@ mod tests {
         // Recovery ending without reporting (a panic) must not leave reads refused forever.
         drop(state);
 
-        assert!(
-            svc.list_sessions(Request::new(ListSessionsRequest { filter: None })).await.is_ok()
-        );
+        assert!(svc.list_sessions(Request::new(ListSessionsRequest::default())).await.is_ok());
     }
 
     #[rstest]

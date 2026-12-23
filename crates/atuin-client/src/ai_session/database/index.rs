@@ -100,7 +100,7 @@ impl Commit {
                 "SELECT directory, c.generation, through_seq FROM search_commit c
                  JOIN projection_state p ON p.id = c.id AND p.generation = c.generation
                  WHERE version = ? AND search_index_ready
-                 AND through_seq <= (SELECT coalesce(max(seq), 0) FROM messages)",
+                 AND through_seq <= (SELECT seq FROM thread_search_head)",
                 [FORMAT],
                 |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -195,8 +195,7 @@ impl Cache {
     /// The index, for a search that reads the database through `conn`.
     pub(super) fn snapshot(&self, conn: &Connection) -> rusqlite::Result<Snapshot> {
         let snapshot = self.published(conn)?;
-        let last: i64 =
-            conn.query_row("SELECT coalesce(max(seq), 0) FROM messages", [], |r| r.get(0))?;
+        let last: i64 = conn.query_row("SELECT seq FROM thread_search_head", [], |r| r.get(0))?;
         Ok(Snapshot {
             ahead: snapshot.through > last,
             ..snapshot

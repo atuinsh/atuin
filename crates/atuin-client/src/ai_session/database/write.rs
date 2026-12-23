@@ -22,7 +22,11 @@ use super::{
     AiSessionDatabase, Appended, COMPRESS_THRESHOLD, CallRow, Claimant, ContentFormat, Damage,
     DbError, Generation, IdKey, Inflater, SessionKey, Tokens, WAL_CHECKPOINT_BYTES, ZSTD_LEVEL,
 };
-use crate::ai_session::{AtuinSessionId, ContentBlocks, Message, ReprojectProgress, SourceId};
+use crate::ai_session::{
+    AtuinSessionId, ContentBlocks, Message, ReprojectProgress, SourceId, ThreadDeletion,
+};
+
+mod delete;
 
 /// These blocks can contribute text to [`AiSessionDatabase::has_searchable_body`].
 /// Backfill skips decompression for messages containing only other kinds of blocks.
@@ -264,7 +268,7 @@ impl StoredContent {
         macro_rules! insert {
             ($columns:literal, $placeholders:literal) => {
                 concat!(
-                    "INSERT INTO messages (
+                    "INSERT INTO messages (seq,
                         id, harness, session, source_key, parent_harness, \
                      parent_session_key,
                         parent_source_key, timestamp, role, cwd, git_branch, model, \
@@ -272,12 +276,12 @@ impl StoredContent {
                         usage_output, usage_cache_read, usage_cache_write, \
                      usage_reasoning,
                         stop_reason, usage_present, turn_id, title_change, host, \
-                     blocks, provider,
+                     blocks, provider, parent_kind,
                         ",
                     $columns,
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                     ?,
-                        ?, ",
+                    ") VALUES ((SELECT seq + 1 FROM thread_search_head), ?, ?, ?, ?, ?, ?, ?, ?, \
+                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ",
                     $placeholders,
                     ") ON CONFLICT(session, source_key) DO NOTHING"
                 )
@@ -293,6 +297,9 @@ impl StoredContent {
 /// A row [`AiSessionDatabase::append_all`] appended, not projected before.
 #[derive(Debug, Clone)]
 pub struct NewRow {
+    /// The local position, valid only in this projection generation.
+    pub seq: i64,
+    pub generation: Generation,
     pub message: Message,
     /// Whether it began its session.
     pub started: bool,
@@ -436,6 +443,7 @@ impl AiSessionDatabase {
         conn: &mut Connection,
         interned: &mut Interned,
         msgs: Vec<PreparedMessage>,
+        deletions: &[ThreadDeletion],
         generation: Generation,
     ) -> Result<Option<Vec<NewRow>>, DbError> {
         interned.transaction(|interned| {
@@ -445,10 +453,16 @@ impl AiSessionDatabase {
             if current != generation.0 {
                 return Ok((None, false));
             }
+            // Delete first so a line and its deletion in one page never reach the live tail.
+            for deletion in deletions {
+                Self::delete_in(&tx, deletion)?;
+            }
             let mut new = Vec::new();
             for msg in msgs {
-                if let (Appended::New, started) = Self::append_in(&tx, interned, &msg)? {
+                if let Some((seq, started)) = Self::append_in(&tx, interned, &msg)? {
                     new.push(NewRow {
+                        seq,
+                        generation,
                         message: msg.msg,
                         started,
                     });
@@ -467,18 +481,27 @@ impl AiSessionDatabase {
     ) -> Result<Appended, DbError> {
         interned.transaction(|interned| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (appended, _) = Self::append_in(&tx, interned, msg)?;
+            let appended = if Self::append_in(&tx, interned, msg)?.is_some() {
+                Appended::New
+            } else {
+                Appended::Duplicate
+            };
             tx.commit()?;
             Ok((appended, true))
         })
     }
 
+    /// Returns the new sequence and whether this row started the session, or None for a duplicate.
     fn append_in(
         conn: &Connection,
         interned: &mut Interned,
         prepared: &PreparedMessage,
-    ) -> Result<(Appended, bool), DbError> {
+    ) -> Result<Option<(i64, bool)>, DbError> {
         let msg = &prepared.msg;
+        let (deleted, edited, pinned) = Self::deletion_state(conn, msg)?;
+        if deleted {
+            return Ok(None);
+        }
         let harness = msg.session.harness as i64;
         let session_id = msg.session.session.as_ref();
         let id = msg.id.0.as_bytes().as_slice();
@@ -546,7 +569,8 @@ impl AiSessionDatabase {
             .bind(prepared.title_change.as_deref())
             .bind(interned.id(conn, host.as_deref())?)
             .bind(prepared.blocks.0)
-            .bind(interned.id(conn, msg.provider.as_deref())?);
+            .bind(interned.id(conn, msg.provider.as_deref())?)
+            .bind(msg.parent.as_ref().and(msg.parent_kind).map(Self::parent_kind_repr));
         let insert = match &prepared.content {
             StoredContent::PerRow(content, content_z) => {
                 insert.bind(content).bind(content_z.as_deref())
@@ -562,11 +586,13 @@ impl AiSessionDatabase {
                 Self::backfill_host(conn, session, &msg.source_id, host)?;
             }
             // Another host may have captured this row under another id.
-            query("UPDATE sessions SET atuin_id = MIN(atuin_id, ?) WHERE id = ?")
-                .bind(atuin_id)
-                .bind(session)
-                .execute(conn)?;
-            return Ok((Appended::Duplicate, false));
+            if !pinned {
+                query("UPDATE sessions SET atuin_id = MIN(atuin_id, ?) WHERE id = ?")
+                    .bind(atuin_id)
+                    .bind(session)
+                    .execute(conn)?;
+            }
+            return Ok(None);
         }
 
         let rowid = inserted.last_insert_rowid();
@@ -582,6 +608,8 @@ impl AiSessionDatabase {
         // Session title denormalised onto the message so it survives a reproject from records
         // (which carry messages only). The session upsert below takes the newest row's, so a
         // cleared title clears; the capture pipeline stamps every row with the ranked title.
+        // A later line can carry the title that a deleted line set. In an edited session
+        // only the surviving title changes can establish the title.
         let title = msg.session_title.as_deref();
         let (preview, last_reply) = (&prepared.preview, &prepared.last_reply);
 
@@ -596,7 +624,8 @@ impl AiSessionDatabase {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(harness, session_id) DO UPDATE SET
                 host_id = COALESCE(sessions.host_id, excluded.host_id),
-                atuin_id = MIN(sessions.atuin_id, excluded.atuin_id),
+                atuin_id = CASE WHEN ?20 THEN sessions.atuin_id ELSE MIN(sessions.atuin_id, \
+             excluded.atuin_id) END,
                 parent_harness = COALESCE(excluded.parent_harness, sessions.parent_harness),
                 parent_session_id = COALESCE(excluded.parent_session_id, \
              sessions.parent_session_id),
@@ -607,10 +636,10 @@ impl AiSessionDatabase {
                 started_at = MIN(sessions.started_at, excluded.started_at),
                 updated_at = MAX(sessions.updated_at, excluded.updated_at),
                 message_count = sessions.message_count + excluded.message_count,
-                title = CASE WHEN excluded.updated_at >= sessions.updated_at THEN excluded.title \
-             ELSE sessions.title END,
-                title_source = CASE WHEN excluded.updated_at >= sessions.updated_at THEN \
-             excluded.title_source ELSE sessions.title_source END,
+                title = CASE WHEN NOT ?19 AND excluded.updated_at >= sessions.updated_at THEN \
+             excluded.title ELSE sessions.title END,
+                title_source = CASE WHEN NOT ?19 AND excluded.updated_at >= sessions.updated_at \
+             THEN excluded.title_source ELSE sessions.title_source END,
                 preview = COALESCE(sessions.preview, excluded.preview),
                 last_reply = CASE WHEN excluded.last_reply_at >= COALESCE(sessions.last_reply_at, \
              excluded.last_reply_at) THEN excluded.last_reply ELSE sessions.last_reply END,
@@ -635,7 +664,12 @@ impl AiSessionDatabase {
         .bind(msg.parent.as_ref().and(msg.parent_kind).map(Self::parent_kind_repr))
         .bind(host.as_deref())
         .bind(atuin_id)
+        .bind(edited)
+        .bind(pinned)
         .execute(conn)?;
+        if edited && (before.is_none() || msg.title_change.is_some()) {
+            Self::refresh_edited_session(conn, session)?;
+        }
 
         // A session is on the host of its earliest row, whatever order its rows arrive in (a
         // replay takes one host's series at a time). A row at or before the earliest so far may
@@ -758,7 +792,7 @@ impl AiSessionDatabase {
                 .execute(conn)?;
         }
 
-        Ok((Appended::New, !existed))
+        Ok(Some((rowid, !existed)))
     }
 
     /// Every distinct `cwd`, `git_branch`, and `model` recorded across `session`'s messages (plus
@@ -1341,14 +1375,7 @@ impl AiSessionDatabase {
         .bind(&host)
         .fetch_one(&tx)?;
 
-        let mut turns: BTreeSet<(i64, String)> = query_as(
-            "SELECT DISTINCT m.harness, m.turn_id FROM messages m WHERE m.session IN (SELECT \
-             value FROM json_each(?)) AND m.turn_id IS NOT NULL AND m.usage_present = 1",
-        )
-        .bind(&going)
-        .fetch_all(&tx)?
-        .into_iter()
-        .collect();
+        let turns = Self::usage_turns(&tx, &going)?;
         // Every other host with a row in the sessions going: NULL for a row of unknown host.
         let contributors: Vec<Option<String>> = query_scalar(
             "SELECT DISTINCT (SELECT value FROM interned WHERE id = m.host) FROM messages m WHERE \
@@ -1399,13 +1426,7 @@ impl AiSessionDatabase {
         for (harness, session_id) in &stranded {
             relinked |= Self::relink(&tx, *harness, session_id)?;
         }
-        if orphaned > 0 || relinked {
-            Self::regroup_all(&tx)?;
-        }
-        turns.extend(Self::take_regrouped_calls(&tx)?);
-        for (harness, turn) in &turns {
-            Self::attribute_call(&tx, *harness, turn)?;
-        }
+        Self::finish_removal(&tx, orphaned > 0 || relinked, turns)?;
 
         if contributors.iter().any(Option::is_none) {
             query("DELETE FROM reproject_watermark WHERE tag = ?").bind(tag).execute(&tx)?;

@@ -505,11 +505,14 @@ mod tests {
 
         let before = source.stamp();
         assert!(before.is_some());
-        source.search(&roots("")).await.unwrap();
-        assert_eq!(source.stamp(), before, "reading changes nothing");
-
         writer.append(&message("root", None, Role::Assistant, "second", 1)).await.unwrap();
         assert_ne!(source.stamp(), before);
+
+        // The writer's background indexer can still publish a commit to the WAL after append.
+        writer.close().await;
+        let after = source.stamp();
+        source.search(&roots("")).await.unwrap();
+        assert_eq!(source.stamp(), after, "reading changes nothing");
     }
 
     // --- hosts ----------------------------------------------------------------------------------

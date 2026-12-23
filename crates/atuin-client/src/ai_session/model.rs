@@ -229,6 +229,11 @@ pub struct Message {
     pub parent_source_id: Option<SourceId>,
     #[serde_as(as = "OffsetDateTimeTuple")]
     pub timestamp: Timestamp,
+    /// If the transcript supplied no times, capture had to use its own clock.
+    /// A later import's clock tells us nothing new about a deleted line.
+    #[serde(skip)]
+    #[builder(default)]
+    pub used_capture_time: bool,
     pub role: Role,
     pub content: Vec<Content>,
     #[builder(default)]
@@ -829,7 +834,10 @@ mod tests {
         record.extend(zstd::bulk::compress(body, 0).unwrap());
 
         let AiSessionRecord::Message(read) =
-            AiSessionRecord::deserialize(&record, &RecordVersion::V2).unwrap();
+            AiSessionRecord::deserialize(&record, &RecordVersion::V2).unwrap()
+        else {
+            panic!("expected a message")
+        };
         assert_eq!(read, record_message());
     }
 
@@ -879,7 +887,10 @@ mod tests {
 
         assert_eq!(record.version(), want);
         let AiSessionRecord::Message(read) =
-            AiSessionRecord::deserialize(&record.serialize(), &want).unwrap();
+            AiSessionRecord::deserialize(&record.serialize(), &want).unwrap()
+        else {
+            panic!("expected a message")
+        };
         assert_eq!(read, msg);
     }
 
@@ -915,7 +926,10 @@ mod tests {
         record.extend(zstd::bulk::compress(&renamed, 3).unwrap());
 
         let AiSessionRecord::Message(read) =
-            AiSessionRecord::deserialize(&record, &RecordVersion::V6).unwrap();
+            AiSessionRecord::deserialize(&record, &RecordVersion::V6).unwrap()
+        else {
+            panic!("expected a message")
+        };
 
         assert_eq!(read.content[..read.content.len() - 1], msg.content[..msg.content.len() - 1]);
         assert_eq!(
@@ -970,7 +984,10 @@ mod tests {
         let record = crate::ai_session::AiSessionRecord::Message(kinded(kind)).serialize();
         let crate::ai_session::AiSessionRecord::Message(back) =
             crate::ai_session::AiSessionRecord::deserialize(&record, &AiSessionRecord::VERSION)
-                .unwrap();
+                .unwrap()
+        else {
+            panic!("expected a message")
+        };
         assert_eq!(back.parent_kind, kind);
     }
 

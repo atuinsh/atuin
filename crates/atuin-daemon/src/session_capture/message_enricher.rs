@@ -204,6 +204,7 @@ impl MessageEnricher {
         let mut rows = std::mem::take(&mut state.untimed);
         for row in &mut rows {
             row.timestamp = now;
+            row.used_capture_time = true;
         }
         rows
     }

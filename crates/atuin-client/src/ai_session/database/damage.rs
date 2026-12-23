@@ -82,6 +82,7 @@ impl DbError {
             Self::Open(_)
             | Self::Migrate(_)
             | Self::WriterCancelled
+            | Self::InvalidDeletion
             | Self::Replacing
             | Self::ReadOnly
             | Self::Compress(_)

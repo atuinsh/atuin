@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use atuin_common::harnesstools::session::{Content, Role};
 use atuin_common::harnesstools::sync::{LocalTip, Stamp};
 use atuin_domain::record::{HostId, RecordId};
@@ -70,7 +72,7 @@ fn message(harness: HarnessKind, (id, parent, on, at, kind): Row<'_>) -> Message
 }
 
 fn analyse(harness: HarnessKind, rows: &[Row<'_>]) -> Analysis {
-    Analysis::new(harness, rows.iter().map(|&r| message(harness, r)).collect())
+    Analysis::new(harness, rows.iter().map(|&r| message(harness, r)).collect(), &HashSet::new())
 }
 
 /// (tip, messages) of each head, newest first.
@@ -385,7 +387,7 @@ fn a_long_line_at_one_time_has_one_head() {
             )
         })
         .collect();
-    let analysis = Analysis::new(CODEX, rows);
+    let analysis = Analysis::new(CODEX, rows, &HashSet::new());
     assert_eq!(tips(&analysis), [(ids[19_999].clone(), 20_000)]);
 }
 
@@ -534,6 +536,66 @@ async fn a_stored_sessions_branches_and_their_paths() {
     assert!(empty.heads().is_empty());
 }
 
+#[rstest]
+#[tokio::test]
+async fn deleting_a_middle_line_keeps_the_surviving_branches_separate() {
+    use crate::ai_session::ThreadDeletion;
+
+    let db = AiSessionDatabase::in_memory().await.unwrap();
+    let rows = [
+        ("root", None, 1, 0, Prompt),
+        ("first", Some("root"), 1, 1, Reply),
+        ("second", Some("first"), 1, 2, Prompt),
+        ("other", Some("root"), 1, 3, Prompt),
+        ("tip", Some("second"), 1, 4, Reply),
+    ];
+    for row in rows {
+        db.append(&message(CC, row)).await.unwrap();
+    }
+    for row in [rows[1], rows[2]] {
+        let msg = message(CC, row);
+        db.apply_deletion(ThreadDeletion::Message {
+            session: msg.session,
+            source_id: msg.source_id,
+            parent_source_id: msg.parent_source_id,
+            atuin_id: None,
+            cwd_at: None,
+            calls: Vec::new(),
+        })
+        .await
+        .unwrap();
+    }
+    let analysis = db.analyse(&handle(CC)).await.unwrap();
+    assert_eq!(path(&analysis, "tip"), ["root", "tip"]);
+    assert_eq!(path(&analysis, "other"), ["root", "other"]);
+}
+
+/// Once their shared root is gone, neither host continues the other host's branch.
+#[rstest]
+#[tokio::test]
+async fn deleting_a_shared_root_keeps_chained_branches_separate(
+    #[values(CODEX, HarnessKind::Copilot)] harness: HarnessKind,
+) {
+    let db = AiSessionDatabase::in_memory().await.unwrap();
+    let root = message(harness, ("root", None, 1, 0, Prompt));
+    db.append(&root).await.unwrap();
+    for row in [
+        ("left", Some("root"), 1, 1, Reply),
+        ("right", Some("root"), 2, 2, Reply),
+        ("next", None, 2, 3, Prompt), // A legacy row still follows its host's previous row.
+    ] {
+        db.append(&message(harness, row)).await.unwrap();
+    }
+    let id = root.id.0.simple().to_string();
+    let mut targets = db.message_deletions(&root.session, &id).await.unwrap();
+    db.apply_deletion(targets.pop().unwrap().1).await.unwrap();
+
+    let analysis = db.analyse(&root.session).await.unwrap();
+    assert!(analysis.diverged());
+    assert_eq!(path(&analysis, "left"), ["left"]);
+    assert_eq!(path(&analysis, "next"), ["right", "next"]);
+}
+
 /// An arbitrary forest of rows: each row's parent is an earlier one (or none, or one not
 /// stored), on one of three hosts, of any kind. With a coarse clock, rows share timestamps.
 fn arb_rows() -> impl Strategy<Value = Vec<(String, Option<String>, u8, i64, Kind)>> {
@@ -608,8 +670,8 @@ proptest! {
         seed in any::<u64>(),
     ) {
         let rows = messages(harness, &rows);
-        let analysis = Analysis::new(harness, rows.clone());
-        let again = Analysis::new(harness, shuffled(rows, seed));
+        let analysis = Analysis::new(harness, rows.clone(), &HashSet::new());
+        let again = Analysis::new(harness, shuffled(rows, seed), &HashSet::new());
         prop_assert_eq!(analysis.heads(), again.heads());
         prop_assert_eq!(analysis.diverged(), again.diverged());
 
@@ -662,12 +724,12 @@ proptest! {
             parent = id.clone();
         }
         let rows = messages(harness, &rows);
-        let analysis = Analysis::new(harness, rows.clone());
+        let analysis = Analysis::new(harness, rows.clone(), &HashSet::new());
         prop_assert_eq!(tips(&analysis), [(ids[9].clone(), 4)]);
         let want: Vec<&str> =
             std::iter::once("atuin-meta-s").chain(ids.iter().map(String::as_str)).collect();
         prop_assert_eq!(path(&analysis, &ids[9]), want);
-        let again = Analysis::new(harness, shuffled(rows, seed));
+        let again = Analysis::new(harness, shuffled(rows, seed), &HashSet::new());
         prop_assert_eq!(analysis.heads(), again.heads());
     }
 }

@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use super::super::tests::{host, message_in, sample_handle, search, search_in, tree_row};
 use super::super::{AiSessionDatabase, QueryTerms};
 use super::{Cache, Candidates, Commit, FIELDS, FORMAT, Scope, worker};
-use crate::ai_session::{SearchTerms, SessionFilter};
+use crate::ai_session::{SearchTerms, SessionFilter, ThreadDeletion};
 
 #[fixture]
 fn home() -> TempDir {
@@ -188,6 +188,144 @@ async fn unpublished_changes_override_older_hits_and_a_reset_can_reuse_ids(home:
     assert_eq!(search(&reader, "replacement").await.len(), 1);
     assert_ne!(before.directory, publish(&home).await.directory);
     assert!(search(&reader, "oldbody").await.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_later_message_cannot_restore_a_deleted_title(
+    home: TempDir,
+    #[values(true, false)] missing: bool,
+) {
+    let db = writer(&home).await;
+    let s = sample_handle();
+    let mut first = message_in(&s, 0, "before");
+    first.session_title = Some("obsolete".to_owned());
+    let mut next = message_in(&s, 1, "after");
+    next.session_title = first.session_title.clone();
+    // A peer independently minted an earlier id. It can arrive before or after the deletion.
+    next.atuin_id = Some(crate::ai_session::AtuinSessionId::default());
+    if missing {
+        // Another host sent the later snapshot and an empty slot for the deleted row.
+        db.append(&next).await.unwrap();
+        publish(&home).await;
+        assert_eq!(search(&db, "obsolete").await.len(), 1);
+    } else {
+        db.append(&first).await.unwrap();
+    }
+    let original = crate::ai_session::AtuinSessionId::mint(first.timestamp);
+    db.apply_deletion(ThreadDeletion::Message {
+        session: s.clone(),
+        source_id: first.source_id,
+        parent_source_id: None,
+        atuin_id: Some(original),
+        cwd_at: None,
+        calls: Vec::new(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(db.capture_context(&s).await.unwrap().atuin_id, Some(original));
+    if !missing {
+        db.append(&next).await.unwrap();
+    }
+    next.id = atuin_domain::record::RecordId(atuin_common::utils::uuid_v7());
+    db.append(&next).await.unwrap();
+    let session = db.get_session(&s).await.unwrap().unwrap();
+    assert_eq!(session.title, None);
+    assert_eq!(session.atuin_id, original);
+    publish(&home).await;
+    assert!(search(&db, "obsolete").await.is_empty());
+    assert_eq!(search(&db, "after").await.len(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn removing_interleaved_sessions_preserves_other_search_hits(home: TempDir) {
+    let db = writer(&home).await;
+    let mut remove = Vec::new();
+    for i in 0..16 {
+        let mut session = sample_handle();
+        session.session = format!("thread-{i}").into();
+        let word = if i % 2 == 0 {
+            "deleted"
+        } else {
+            "retained"
+        };
+        let mut line = message_in(&session, i, word);
+        line.session_title = Some(format!("title{word}"));
+        db.append(&line).await.unwrap();
+        if i % 2 == 0 {
+            remove.push(session);
+        }
+    }
+    let before = publish(&home).await;
+    for term in ["deleted", "titledeleted", "retained", "titleretained"] {
+        assert_eq!(search(&db, term).await.len(), 8, "{term}");
+    }
+    db.apply_deletion(ThreadDeletion::Threads(remove)).await.unwrap();
+    let after = publish(&home).await;
+    assert_eq!(before.directory, after.directory);
+    for word in ["retained", "titleretained"] {
+        assert_eq!(search(&db, word).await.len(), 8, "{word}");
+    }
+    let conn = rusqlite::Connection::open(home.path().join("threads.db")).unwrap();
+    let index = db.reader.index.snapshot(&conn).unwrap();
+    for (word, scope) in [("deleted", Scope::Body), ("titledeleted", Scope::Session)] {
+        let query = QueryTerms::parse(&SearchTerms::Typed(word.to_owned()));
+        assert_eq!(index.candidates(&query, scope, None).hits.count(), 0);
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn deletions_remove_hits_across_commits_without_replacing_the_index(home: TempDir) {
+    let db = writer(&home).await;
+    let reader = AiSessionDatabase::open_read_only(home.path().join("threads.db")).await.unwrap();
+    let s = sample_handle();
+    let mut keep = message_in(&s, 0, "preserved");
+    keep.session_title = None;
+    db.append(&keep).await.unwrap();
+    let line = message_in(&s, 1, "discarded");
+    db.append(&line).await.unwrap();
+    let mut other = s.clone();
+    other.session = "another".to_owned().into();
+    let mut last = message_in(&other, 2, "removed");
+    last.session_title = Some("forgotten".to_owned());
+    db.append(&last).await.unwrap();
+    let before = publish(&home).await;
+    for word in ["discarded", "removed", "forgotten", "preserved"] {
+        assert_eq!(search(&reader, word).await.len(), 1);
+    }
+    db.apply_deletion(ThreadDeletion::Message {
+        session: s.clone(),
+        source_id: line.source_id,
+        parent_source_id: None,
+        atuin_id: None,
+        cwd_at: None,
+        calls: Vec::new(),
+    })
+    .await
+    .unwrap();
+    db.apply_deletion(ThreadDeletion::Threads(vec![other.clone()])).await.unwrap();
+    other.session = "replacement".to_owned().into();
+    db.append(&message_in(&other, 3, "replacement")).await.unwrap();
+    for committed in [false, true] {
+        if committed {
+            let after = publish(&home).await;
+            assert_eq!(before.directory, after.directory);
+            let conn = rusqlite::Connection::open(home.path().join("threads.db")).unwrap();
+            let index = reader.reader.index.snapshot(&conn).unwrap();
+            for word in ["discarded", "removed"] {
+                let query = QueryTerms::parse(&SearchTerms::Typed(word.to_owned()));
+                assert_eq!(index.candidates(&query, Scope::Body, None).hits.count(), 0);
+            }
+        }
+        for word in ["discarded", "removed", "forgotten"] {
+            assert!(search(&reader, word).await.is_empty(), "{word}");
+        }
+        for word in ["preserved", "replacement"] {
+            assert_eq!(search(&reader, word).await.len(), 1);
+        }
+    }
 }
 
 #[rstest]

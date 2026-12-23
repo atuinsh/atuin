@@ -4,6 +4,8 @@ use crate::settings::Settings;
 
 pub mod model;
 pub use model::*;
+mod deletion;
+pub use deletion::ThreadDeletion;
 mod store;
 pub use store::*;
 mod database;
