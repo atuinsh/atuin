@@ -40,6 +40,10 @@ ignore = [
     # Atuin uses only v4.local, so it never calls curve code. Remove once rusty_paserk lets us
     # drop the v4 public half.
     "RUSTSEC-2026-0620",
+    # The affected claim checks live behind rusty_paseto's generic feature. Atuin
+    # uses the core API, and the feature ban below keeps the parser out of the build.
+    # Remove both entries once rusty_paserk allows rusty_paseto >= 0.10.2.
+    "RUSTSEC-2026-0714",
 ]
 
 [licenses]
@@ -79,6 +83,11 @@ deny = [
 ]
 skip = []
 skip-tree = []
+
+[[bans.features]]
+# RUSTSEC-2026-0714 also affects the default features, which enable generic.
+crate = "rusty_paseto:<0.10.2"
+deny = ["generic"]
 
 [sources]
 unknown-registry = "deny"
