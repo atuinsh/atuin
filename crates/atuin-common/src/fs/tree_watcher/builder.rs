@@ -2,9 +2,7 @@ use std::num::{NonZeroU8, NonZeroU64};
 use std::path::Path;
 use std::time::Duration;
 
-use notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_full::{DebounceEventResult, NoCache, new_debouncer_opt};
-
+use super::hub;
 use super::poller::TreeWatcherPoller;
 use super::stat::StatPoller;
 use super::tracker::FileTracker;
@@ -134,22 +132,7 @@ where
         }
 
         let (tx, rx) = flume::unbounded();
-        let mode = if self.recursive {
-            RecursiveMode::Recursive
-        } else {
-            RecursiveMode::NonRecursive
-        };
-
-        let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, _>(
-            self.debounce_timeout.get(),
-            None,
-            move |result: DebounceEventResult| {
-                let _ = tx.send(result);
-            },
-            NoCache,
-            notify::Config::default(),
-        )?;
-        debouncer.watch(&root, mode)?;
+        let route = hub::register(self.debounce_timeout.get(), root.clone(), self.recursive, &tx)?;
 
         let (found, files) = flume::unbounded();
         let tracker = FileTracker::new(self.filter, found);
@@ -162,7 +145,7 @@ where
         Ok(TreeWatcher {
             files: files.into_stream(),
             task,
-            _debouncer: debouncer,
+            route,
         })
     }
 }
