@@ -123,6 +123,49 @@ async fn a_compressed_rollout_is_made_plain_to_resume(dir: TempDir) {
     assert_eq!(tip.stamp, plain.stamp);
 }
 
+/// A hook reads the copy as it was before the turn that Codex is running. The second turn of the
+/// fixture starts on line 18 and finishes on line 39.
+#[rstest]
+#[case::between_turns(17, 17)]
+#[case::while_a_turn_runs(38, 17)]
+#[case::after_a_turn(39, 39)]
+#[tokio::test]
+async fn the_resumed_tip_leaves_out_the_running_turn(
+    dir: TempDir,
+    #[case] lines: usize,
+    #[case] before: usize,
+) {
+    let text = fixture(PAGINATED);
+    let thread = thread(&text);
+    let earlier = tempfile::tempdir().unwrap();
+    rollout(earlier.path(), &thread, &text, before);
+    let want = local_tip_in(earlier.path(), &thread).await.unwrap().unwrap().tip_source_id;
+    rollout(dir.path(), &thread, &text, lines);
+    let tip = local_tip_in(dir.path(), &thread).await.unwrap().unwrap().tip_source_id;
+    assert_eq!(tip == want, lines == before, "the running turn has rows of its own");
+    assert_eq!(resumed_tip_in(dir.path(), &thread).await.unwrap(), want);
+}
+
+/// A thread that has a compressed rollout has no resumed tip, and the rollout stays compressed.
+#[rstest]
+#[tokio::test]
+async fn a_compressed_rollout_has_no_resumed_tip(dir: TempDir) {
+    let text = fixture(PAGINATED);
+    let thread = thread(&text);
+    let path = rollout(dir.path(), &thread, &text, 20);
+    let compressed = path.with_extension("jsonl.zst");
+    std::fs::write(
+        &compressed,
+        zstd::encode_all(std::fs::read(&path).unwrap().as_slice(), 3).unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    assert_eq!(resumed_tip_in(dir.path(), &thread).await.unwrap(), None);
+    assert!(compressed.exists());
+    assert!(!path.exists());
+}
+
 /// Appending the rows past the tip numbers each new line on from the rollout's last; Codex
 /// resumes from the last row, and capture reads back nothing it did not sync. The thread's
 /// writer lock is taken while writing, where Codex keeps them, and let go after.

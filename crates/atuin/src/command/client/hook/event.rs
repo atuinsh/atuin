@@ -13,7 +13,7 @@ use serde_json::error::Category;
 
 use super::wire::{
     HermesEventName, HermesTerminalOutcome, HermesToolName, HookEventName, WireHermesEvent,
-    WireHookEvent, WireToolName,
+    WireHookEvent, WireStartSource, WireToolName,
 };
 use crate::i18n::fl;
 
@@ -40,10 +40,12 @@ pub enum ParseError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookEvent {
     /// A session started in `cwd`, before any of its messages; tell the daemon, so who its thread
-    /// will be shared with can be told before its first message is captured.
+    /// will be shared with can be told before its first message is captured. `resumed` is set when
+    /// the agent resumed an earlier session.
     SessionStart {
         session_id: String,
         cwd: PathBuf,
+        resumed: bool,
     },
     /// A Bash command is about to run; open a history entry.
     Start {
@@ -108,6 +110,7 @@ impl HookEvent {
             return Some(HookEvent::SessionStart {
                 session_id: wire.session_id.filter(|id| !id.is_empty())?,
                 cwd: wire.cwd?,
+                resumed: wire.source == Some(WireStartSource::Resume),
             });
         }
         if !matches!(wire.tool_name, Some(WireToolName::Bash)) {
@@ -576,6 +579,52 @@ mod tests {
         Some(HookEvent::SessionStart {
             session_id: "5f3c1d2e-8a4b-4c6d-9e7f-0a1b2c3d4e5f".to_owned(),
             cwd: PathBuf::from("/repo"),
+            resumed: false,
+        })
+    )]
+    #[case::session_resumed(
+        json!({
+            "session_id": "5f3c1d2e-8a4b-4c6d-9e7f-0a1b2c3d4e5f",
+            "cwd": "/repo",
+            "hook_event_name": "SessionStart",
+            "source": "resume"
+        }),
+        Some(HookEvent::SessionStart {
+            session_id: "5f3c1d2e-8a4b-4c6d-9e7f-0a1b2c3d4e5f".to_owned(),
+            cwd: PathBuf::from("/repo"),
+            resumed: true,
+        })
+    )]
+    #[case::session_start_cleared(
+        json!({"session_id": "5f3c1d2e", "cwd": "/repo", "hook_event_name": "SessionStart",
+               "source": "clear"}),
+        Some(HookEvent::SessionStart {
+            session_id: "5f3c1d2e".to_owned(),
+            cwd: PathBuf::from("/repo"),
+            resumed: false,
+        })
+    )]
+    #[case::session_start_compacted(
+        json!({"session_id": "5f3c1d2e", "cwd": "/repo", "hook_event_name": "SessionStart",
+               "source": "compact"}),
+        Some(HookEvent::SessionStart {
+            session_id: "5f3c1d2e".to_owned(),
+            cwd: PathBuf::from("/repo"),
+            resumed: false,
+        })
+    )]
+    // A source this build doesn't know is no resume.
+    #[case::session_start_from_an_unknown_source(
+        json!({
+            "session_id": "5f3c1d2e-8a4b-4c6d-9e7f-0a1b2c3d4e5f",
+            "cwd": "/repo",
+            "hook_event_name": "SessionStart",
+            "source": "teleport"
+        }),
+        Some(HookEvent::SessionStart {
+            session_id: "5f3c1d2e-8a4b-4c6d-9e7f-0a1b2c3d4e5f".to_owned(),
+            cwd: PathBuf::from("/repo"),
+            resumed: false,
         })
     )]
     // A start with nowhere to say has nothing to tell the daemon.
@@ -695,6 +744,7 @@ mod tests {
         Some(HookEvent::SessionStart {
             session_id: "sess_0550199b-937b-4dd4-94e0-6901bd990fb0".to_owned(),
             cwd: PathBuf::from("/tmp/kiro-play"),
+            resumed: false,
         })
     )]
     #[case::kiro_user_prompt_submit(

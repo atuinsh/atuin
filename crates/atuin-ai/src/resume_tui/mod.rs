@@ -125,7 +125,7 @@ impl ResumeContext {
 /// whose branch is another.
 ///
 /// [`in_git_repo`]: atuin_common::utils::in_git_repo
-fn checkout(cwd: &Path) -> (Option<PathBuf>, Option<String>) {
+pub fn checkout(cwd: &Path) -> (Option<PathBuf>, Option<String>) {
     let root = atuin_common::utils::git_checkout_root(cwd);
     let branch = root.as_deref().and_then(current_branch);
     (root, branch)

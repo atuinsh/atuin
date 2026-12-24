@@ -56,6 +56,17 @@ use crate::harnesstools::session::Session;
 use crate::path::PathBufExt as _;
 use crate::sync::BlockingPool;
 
+impl Codex {
+    /// The [tip](LocalTip::tip_source_id) of this machine's copy of session `id` as it was
+    /// before the turn that Codex is running, read without changing any of Codex's files. Codex
+    /// writes the first lines of a turn before it runs the hooks for its start, so a hook reads
+    /// the copy while that turn is open. A thread that has a compressed rollout has no tip here,
+    /// because reading that rollout needs it unpacked.
+    pub async fn resumed_tip(&self, id: &str) -> Result<Option<String>, SyncError> {
+        resumed_tip_in(&crate::harnesstools::codex::home(), id).await
+    }
+}
+
 impl SessionSync for Codex {
     async fn local_tip(&self, id: &str) -> Result<Option<LocalTip>, SyncError> {
         local_tip_in(&crate::harnesstools::codex::home(), id).await
@@ -230,15 +241,7 @@ fn files_under(root: &Path) -> impl Iterator<Item = PathBuf> + use<> {
 /// into plain ones, as Codex does before it appends to one (codex-rs `rollout/compression.rs`),
 /// keeping when each was last written: one whose plain sibling is there is Codex's to finish.
 fn decompress_rollouts(home: &Path, thread: &str) -> Result<(), SyncError> {
-    let compressed: Vec<(PathBuf, PathBuf)> = ["sessions", "archived_sessions"]
-        .into_iter()
-        .flat_map(|root| files_under(&home.join(root)))
-        .filter_map(|path| {
-            let plain = PathBuf::from(path.to_str()?.strip_suffix(".zst")?);
-            let of_thread = thread_of(&plain).is_some_and(|(t, _)| t == thread);
-            (of_thread && !plain.exists()).then_some((path, plain))
-        })
-        .collect();
+    let compressed = compressed_rollouts(home, thread);
     if compressed.is_empty() {
         return Ok(());
     }
@@ -251,6 +254,20 @@ fn decompress_rollouts(home: &Path, thread: &str) -> Result<(), SyncError> {
         std::fs::remove_file(&path)?;
     }
     Ok(())
+}
+
+/// The compressed rollouts of thread `thread` under Codex home `home` that have no plain sibling,
+/// each with the path of the plain rollout that it unpacks to.
+fn compressed_rollouts(home: &Path, thread: &str) -> Vec<(PathBuf, PathBuf)> {
+    ["sessions", "archived_sessions"]
+        .into_iter()
+        .flat_map(|root| files_under(&home.join(root)))
+        .filter_map(|path| {
+            let plain = PathBuf::from(path.to_str()?.strip_suffix(".zst")?);
+            let of_thread = thread_of(&plain).is_some_and(|(t, _)| t == thread);
+            (of_thread && !plain.exists()).then_some((path, plain))
+        })
+        .collect()
 }
 
 /// The thread a rollout file is of, and its own rollout id (the thread's, for its first).
@@ -410,6 +427,50 @@ pub(super) async fn local_tip_in(home: &Path, id: &str) -> Result<Option<LocalTi
         cwd,
         unswitchable,
     }))
+}
+
+/// [`Codex::resumed_tip`] of session `id` under Codex home `home`.
+pub(super) async fn resumed_tip_in(home: &Path, id: &str) -> Result<Option<String>, SyncError> {
+    let thread = resume_id(id);
+    if !is_plain_name(thread) || !compressed_rollouts(home, thread).is_empty() {
+        return Ok(None);
+    }
+    let Some(path) = rollouts_of(&home.join("sessions"), thread).pop() else {
+        return Ok(None);
+    };
+    let pool = BlockingPool::new(std::num::NonZeroUsize::MIN);
+    let mut head = Rollout::read(&path, &pool).await?;
+    if let Some(start) = open_turn_start(&head.bytes) {
+        head.rows.retain(|(end, _)| *end <= start);
+    }
+    let lineage = Lineage::of(home, thread, head, &pool).await;
+    Ok(lineage.tip().map(str::to_owned))
+}
+
+/// Where the line that starts the rollout `bytes`'s last turn begins, if that turn hasn't
+/// finished.
+fn open_turn_start(bytes: &[u8]) -> Option<u64> {
+    let mut open: Option<(u64, String)> = None;
+    let mut at = 0u64;
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let start = at;
+        at += line.len() as u64;
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let payload = &event["payload"];
+        let turn = payload["turn_id"].as_str();
+        match (payload["type"].as_str(), turn) {
+            (Some("task_started"), Some(turn)) => open = Some((start, turn.to_owned())),
+            (Some("task_complete" | "turn_aborted"), Some(turn))
+                if open.as_ref().is_some_and(|(_, started)| started == turn) =>
+            {
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    open.map(|(start, _)| start)
 }
 
 /// [`SessionSync::append`] to thread `thread` under Codex home `home`, once it is known to be
