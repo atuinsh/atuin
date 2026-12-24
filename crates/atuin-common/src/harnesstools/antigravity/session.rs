@@ -1,6 +1,8 @@
-//! Reading Antigravity CLI conversations.
+//! Reading Antigravity conversations.
 //!
-//! `agy` keeps each conversation under `~/.gemini/antigravity-cli`:
+//! The CLI uses `~/.gemini/antigravity-cli` and the desktop apps use `~/.gemini/antigravity`.
+//! Both stores can index the same conversation. Atuin discovers sessions by their transcripts
+//! and reads each session's metadata from the store that holds its transcript.
 //!
 //! - `brain/<id>/.system_generated/logs/transcript_full.jsonl`: one line per step of the
 //!   conversation, appended as the agent works (a user prompt, a model response with its thinking
@@ -31,7 +33,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use futures::{Stream, StreamExt};
 use jiff::Timestamp;
@@ -58,7 +60,7 @@ use crate::harnesstools::session::{
     Checkpoint, Listener, Message, MessageError, Observable, RuntimeError, Session, Sessions,
     WatchError, modified_after,
 };
-use crate::path::{AbsPathBuf, PathBufExt as _};
+use crate::path::{AbsPathBuf, PathBufExt as _, PathExt as _};
 use crate::sync::BlockingPool;
 
 /// The transcript capture reads, with every field whole.
@@ -67,9 +69,20 @@ pub(crate) const TRANSCRIPT_FILE: &str = "transcript_full.jsonl";
 /// The role of the reader's own title rows, which no step has.
 const TITLE_ROW: &str = "atuin-title";
 
-/// Where agy keeps its conversations: `brain/` under its app data directory.
-pub(crate) fn default_root() -> PathBuf {
-    super::app_dir().joined("brain")
+fn default_roots() -> [PathBuf; 2] {
+    super::app_dirs().map(|app| app.joined("brain"))
+}
+
+/// The brain directory and native file of the local copy of conversation `id`.
+pub(crate) async fn locate_local(id: &str) -> Option<(PathBuf, PathBuf)> {
+    let (roots, id) = (default_roots(), id.to_owned());
+    resume::blocking(move || {
+        roots.into_iter().find_map(|root| {
+            let native = locate(&root, &id)?;
+            Some((root, native))
+        })
+    })
+    .await
 }
 
 /// Conversation `id`'s transcript under the brain directory `root`.
@@ -108,8 +121,16 @@ pub struct AntigravitySessions {
 }
 
 impl AntigravitySessions {
-    fn resolve_root(&self) -> PathBuf {
-        self.root.clone().unwrap_or_else(default_root)
+    fn resolve_roots(&self) -> Result<Vec<PathBuf>, RuntimeError> {
+        let mut roots = match &self.root {
+            Some(root) => vec![root.clone()],
+            None => default_roots().into(),
+        };
+        if !roots.iter().any(|root| root.is_dir()) {
+            return Err(RuntimeError::NotFound(roots[0].clone()));
+        }
+        roots.dedup_by(|a, b| a.is_same_path(b));
+        Ok(roots)
     }
 }
 
@@ -117,19 +138,18 @@ impl Sessions for AntigravitySessions {
     type Listener = AntigravityListener;
 
     fn last_active(&self) -> Option<SystemTime> {
-        crate::fs::newest_modified_where(self.resolve_root(), |entry| {
-            let name = entry.file_name();
-            name == TRANSCRIPT_FILE || name == SIDECAR
-        })
+        let newest = |root| {
+            crate::fs::newest_modified_where(root, |entry| {
+                let name = entry.file_name();
+                name == TRANSCRIPT_FILE || name == SIDECAR
+            })
+        };
+        self.resolve_roots().ok()?.into_iter().filter_map(newest).max()
     }
 
     fn listener(&self) -> Result<AntigravityListener, RuntimeError> {
-        let root = self.resolve_root();
-        if !root.is_dir() {
-            return Err(RuntimeError::NotFound(root));
-        }
         Ok(AntigravityListener {
-            root,
+            roots: self.resolve_roots()?,
             pool: self.pool.clone(),
         })
     }
@@ -140,21 +160,20 @@ impl Sessions for AntigravitySessions {
         impl Stream<Item = Result<AntigravitySession, RuntimeError>> + Send + 'static,
         RuntimeError,
     > {
-        let root = self.resolve_root();
-        if !root.is_dir() {
-            return Err(RuntimeError::NotFound(root));
-        }
+        let roots = self.resolve_roots()?;
         let pool = self.pool.clone();
         Ok(async_stream::stream! {
-            let sessions_pool = pool.clone();
-            let scan = pool.run(move || scan(&root, &sessions_pool)).await;
-            match scan {
-                Ok(items) => {
-                    for item in items {
-                        yield item;
+            for root in roots {
+                let sessions_pool = pool.clone();
+                let scan = pool.run(move || scan(&root, &sessions_pool)).await;
+                match scan {
+                    Ok(items) => {
+                        for item in items {
+                            yield item;
+                        }
                     }
+                    Err(cancelled) => yield Err(RuntimeError::Io(std::io::Error::other(cancelled))),
                 }
-                Err(cancelled) => yield Err(RuntimeError::Io(std::io::Error::other(cancelled))),
             }
         })
     }
@@ -164,6 +183,7 @@ impl Sessions for AntigravitySessions {
 fn scan(root: &Path, pool: &BlockingPool) -> Vec<Result<AntigravitySession, RuntimeError>> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(err) => return vec![Err(RuntimeError::Io(err))],
     };
     entries
@@ -193,7 +213,7 @@ impl Observable for Antigravity {
 
 #[derive(Debug, Clone)]
 pub struct AntigravityListener {
-    root: PathBuf,
+    roots: Vec<PathBuf>,
     pool: BlockingPool,
 }
 
@@ -201,35 +221,59 @@ impl Listener for AntigravityListener {
     type Session = AntigravitySession;
 
     fn watch(self) -> impl Stream<Item = Result<AntigravitySession, WatchError>> + Send + 'static {
-        let (root, pool) = (self.root, self.pool);
+        futures::stream::select_all(
+            self.roots.into_iter().map(|root| Box::pin(Self::watch_root(root, self.pool.clone()))),
+        )
+    }
+}
+
+impl AntigravityListener {
+    fn watch_files(root: &Path) -> Result<(PathBuf, TreeWatcher), WatchError> {
+        // TreeWatcher reports canonical paths, including the /private prefix on macOS.
+        let root = AbsPathBuf::canonicalize(root)?.into_path_buf();
+        let filter_root = root.clone();
+        let files = TreeWatcher::builder()
+            .filter(move |path| session_of(&filter_root, path).is_some())
+            .watch(&root)?;
+        Ok((root, files))
+    }
+
+    fn watch_root(
+        root: PathBuf,
+        pool: BlockingPool,
+    ) -> impl Stream<Item = Result<AntigravitySession, WatchError>> + Send + 'static {
         async_stream::stream! {
-            let root = AbsPathBuf::canonicalize(&root).map_or(root, PathBuf::from);
-            let filter_root = root.clone();
-            let files = TreeWatcher::builder()
-                .filter(move |path| session_of(&filter_root, path).is_some())
-                .watch(&root);
-            let files = match files {
-                Ok(files) => files,
-                Err(err) => {
-                    yield Err(WatchError::from(err));
-                    return;
-                }
-            };
-            for await file in files {
-                let (path, stat) = file.into_parts();
-                let Some(id) = session_of(&root, &path) else { continue };
-                let transcript = transcript_path(&root, id.as_ref());
-                let is_sidecar = path.file_name().is_some_and(|n| n == SIDECAR);
-                if is_sidecar && transcript.is_file() {
-                    // Never let a sidecar event replace the live transcript watcher.
+            // Each app can start for the first time or lose its watcher while the other runs.
+            let mut retry = tokio::time::interval(Duration::from_secs(5));
+            retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                retry.tick().await;
+                if !root.is_dir() {
                     continue;
                 }
-                yield Ok(AntigravitySession {
-                    id,
-                    path: transcript,
-                    changes: (!is_sidecar).then_some(stat),
-                    pool: pool.clone(),
-                });
+                let (root, files) = match Self::watch_files(&root) {
+                    Ok(watch) => watch,
+                    Err(err) => {
+                        yield Err(err);
+                        continue;
+                    }
+                };
+                for await file in files {
+                    let (path, stat) = file.into_parts();
+                    let Some(id) = session_of(&root, &path) else { continue };
+                    let transcript = transcript_path(&root, id.as_ref());
+                    let is_sidecar = path.file_name().is_some_and(|n| n == SIDECAR);
+                    if is_sidecar && transcript.is_file() {
+                        // Never let a sidecar event replace the live transcript watcher.
+                        continue;
+                    }
+                    yield Ok(AntigravitySession {
+                        id,
+                        path: transcript,
+                        changes: (!is_sidecar).then_some(stat),
+                        pool: pool.clone(),
+                    });
+                }
             }
         }
     }

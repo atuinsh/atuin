@@ -1,10 +1,13 @@
 use std::num::NonZeroUsize;
 
 use futures::TryStreamExt as _;
-use rstest::rstest;
+use rstest::{fixture, rstest};
 use serde_json::json;
 
 use super::*;
+use crate::env::MockEnv;
+use crate::harnesstools::Harness as _;
+use crate::harnesstools::sync::{Liveness, SessionSync as _};
 
 const ID: &str = "c5efc5c4-6406-4ebd-9d32-2f4e90314063";
 
@@ -35,10 +38,15 @@ fn output(step: u64, text: &str) -> Value {
 /// transcript.
 fn conversation(lines: &[Value]) -> (tempfile::TempDir, PathBuf) {
     let app = tempfile::tempdir().unwrap();
-    let path = transcript_path(&app.path().join("brain"), ID);
+    let path = write_transcript(app.path(), ID, lines);
+    (app, path)
+}
+
+fn write_transcript(app: &Path, id: &str, lines: &[Value]) -> PathBuf {
+    let path = transcript_path(&app.join("brain"), id);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, jsonl(lines)).unwrap();
-    (app, path)
+    path
 }
 
 fn jsonl(lines: &[Value]) -> String {
@@ -375,6 +383,95 @@ fn scan_discovers_sidecar_only_conversations() {
 
     let found: Vec<_> = scan(&brain, &pool()).into_iter().map(|s| s.unwrap().id()).collect();
     assert_eq!(found, [SessionId::from(ID.to_owned())]);
+}
+
+#[fixture]
+fn home() -> (tempfile::TempDir, MockEnv) {
+    let dir = tempfile::tempdir().unwrap();
+    let env = MockEnv::install();
+    env.set("HOME", dir.path());
+    (dir, env)
+}
+
+#[rstest]
+#[case::cli("antigravity-cli")]
+#[case::desktop("antigravity")]
+#[tokio::test]
+async fn either_app_alone_has_sessions(home: (tempfile::TempDir, MockEnv), #[case] name: &str) {
+    let app = home.0.path().join(".gemini").joined(name);
+    let sessions = Antigravity.sessions(pool());
+    assert!(matches!(sessions.listener(), Err(RuntimeError::NotFound(_))));
+    assert!(matches!(sessions.existing(), Err(RuntimeError::NotFound(_))));
+    let path = write_transcript(&app, ID, &[prompt(0, "hello")]);
+    let found: Vec<_> = sessions.existing().unwrap().try_collect().await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, path);
+    assert_eq!(sessions.last_active(), Some(std::fs::metadata(&path).unwrap().modified().unwrap()));
+    assert!(sessions.listener().is_ok());
+    assert_eq!(Antigravity.locate(ID).await.as_ref(), Some(&path));
+    let tip = Antigravity.local_tip(ID).await.unwrap().unwrap();
+    assert_eq!(tip.native_path, path);
+    assert_eq!(tip.tip_source_id, Some(id(&read(&path).await[0])));
+
+    let lock = app.join("presence").joined(format!("{ID}.lock"));
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let held = std::fs::File::create(lock).unwrap();
+    held.lock().unwrap();
+    assert!(matches!(Antigravity.is_live(ID, None).await, Liveness::Live { .. }));
+    drop(held);
+    assert_eq!(Antigravity.is_live(ID, None).await, Liveness::NotLive);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_cross_indexed_subagent_uses_its_own_apps_summary(home: (tempfile::TempDir, MockEnv)) {
+    let gemini = home.0.path().join(".gemini");
+    let cli = gemini.join("antigravity-cli");
+    let desktop = gemini.joined("antigravity");
+    let cli_path = write_transcript(&cli, "cli", &[prompt(0, "cli")]);
+    std::fs::File::options()
+        .write(true)
+        .open(&cli_path)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let desktop_path = write_transcript(&desktop, ID, &[prompt(0, "desktop")]);
+    for (app, title, parent) in [(&cli, "Stale", ""), (&desktop, "Desktop", "parent")] {
+        write_summary(app, SummaryRow {
+            title,
+            workspaces: "[]",
+            parent,
+            raw_summary: None,
+        })
+        .await;
+    }
+
+    let sessions = Antigravity.sessions(pool());
+    let latest = std::fs::metadata(&desktop_path).unwrap().modified().unwrap();
+    assert_eq!(sessions.last_active(), Some(latest));
+    let found: Vec<_> = sessions.existing().unwrap().try_collect().await.unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().any(|s| s.path == cli_path));
+    let subagent = found.iter().find(|s| s.path == desktop_path).unwrap();
+    let rows: Vec<_> = subagent.read().try_collect().await.unwrap();
+    assert_eq!(rows[0].parent_session(), Some(SessionId::from("parent".to_owned())));
+    assert_eq!(rows[0].parent_kind(), Some(ParentKind::Subagent));
+    assert_eq!(rows.last().unwrap().title().unwrap().text.as_deref(), Some("Desktop"));
+}
+
+#[cfg(unix)]
+#[rstest]
+#[tokio::test]
+async fn linked_app_directories_are_scanned_and_watched_once(home: (tempfile::TempDir, MockEnv)) {
+    let gemini = home.0.path().join(".gemini");
+    let desktop = gemini.join("antigravity");
+    write_transcript(&desktop, ID, &[prompt(0, "shared")]);
+    std::os::unix::fs::symlink(&desktop, gemini.joined("antigravity-cli")).unwrap();
+
+    let sessions = Antigravity.sessions(pool());
+    let found: Vec<_> = sessions.existing().unwrap().try_collect().await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(sessions.listener().unwrap().roots.len(), 1);
 }
 
 /// A background command's completion system message becomes a tool result linked to the original

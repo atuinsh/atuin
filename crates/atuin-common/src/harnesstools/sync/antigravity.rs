@@ -1,5 +1,5 @@
-//! agy resumes a conversation from its own protobuf store (see `antigravity::session`), which
-//! atuin reads around but never writes: a copy that's behind is resumed as it is, or forked.
+//! Atuin checks both the CLI and desktop stores for a local conversation. If the local copy
+//! is behind, Atuin can resume it as it stands or fork the newer branch.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -13,10 +13,11 @@ use super::{
     Stamp, SyncError, blocking_liveness,
 };
 use crate::harnesstools::antigravity::session::{
-    AntigravitySession, default_root, locate, transcript_path,
+    AntigravitySession, locate_local, transcript_path,
 };
-use crate::harnesstools::antigravity::{Antigravity, app_dir};
+use crate::harnesstools::antigravity::{Antigravity, app_dirs};
 use crate::harnesstools::rehydrate::RehydrateMessage;
+use crate::harnesstools::resume;
 use crate::harnesstools::session::{Message as _, Session as _, SessionId};
 use crate::path::PathBufExt as _;
 use crate::sync::BlockingPool;
@@ -26,8 +27,7 @@ const PRIVATE: &str = "Antigravity's conversation store can't be written to";
 impl SessionSync for Antigravity {
     /// The rows capture reads from the conversation's transcript; agy goes on from its last.
     async fn local_tip(&self, id: &str) -> Result<Option<LocalTip>, SyncError> {
-        let root = default_root();
-        let Some(native) = locate(&root, id) else {
+        let Some((root, native)) = locate_local(id).await else {
             return Ok(None);
         };
         // A conversation atuin wrote has no transcript until agy goes on with it.
@@ -68,11 +68,21 @@ impl SessionSync for Antigravity {
         }))
     }
 
-    /// Whether an agy process holds the conversation's `flock` on `presence/<id>.lock`, which it
-    /// holds while the conversation is open.
+    /// Each app holds a lock under `presence/` while it has a conversation open.
     async fn is_live(&self, id: &str, _cwd: Option<&Path>) -> Liveness {
-        let lock = app_dir().joined("presence").joined(format!("{id}.lock"));
-        blocking_liveness(move || flock_holder(&lock, &Processes::here())).await
+        if !resume::is_plain_name(id) {
+            return Liveness::Unknown;
+        }
+        let locks = app_dirs().map(|app| app.joined("presence").joined(format!("{id}.lock")));
+        blocking_liveness(move || {
+            let processes = Processes::here();
+            locks
+                .iter()
+                .map(|lock| flock_holder(lock, &processes))
+                .find(|&state| state != Liveness::NotLive)
+                .unwrap_or(Liveness::NotLive)
+        })
+        .await
     }
 
     async fn append(

@@ -1,7 +1,7 @@
-//! Integrations and utilities for interacting with Google Antigravity's CLI (`agy`).
+//! Integrations and utilities for Google Antigravity.
 //!
-//! agy keeps its conversations under `~/.gemini/antigravity-cli`. Atuin reads their transcripts
-//! (see [`session`]), and writes a conversation agy resumes into its store (see [`rehydrate`]).
+//! Atuin reads the CLI and desktop apps' conversations (see [`session`]). It writes restored
+//! conversations to the CLI's store for `agy` to resume (see [`rehydrate`]).
 
 use std::path::{Path, PathBuf};
 
@@ -19,9 +19,16 @@ pub mod session;
 /// Top-level hook name Atuin owns inside Antigravity's global `~/.gemini/config/hooks.json`.
 const ATUIN_HOOK_NAME: &str = "atuin";
 
-/// agy's app data directory: `~/.gemini/antigravity-cli`.
-pub(crate) fn app_dir() -> PathBuf {
-    home_dir().joined(".gemini").joined("antigravity-cli")
+const CLI: &str = "antigravity-cli";
+const DESKTOP: &str = "antigravity";
+
+fn app_dir(name: &str) -> PathBuf {
+    home_dir().joined(".gemini").joined(name)
+}
+
+/// The Antigravity CLI has its own store. The Antigravity desktop app and Gemini for Mac share one.
+pub(crate) fn app_dirs() -> [PathBuf; 2] {
+    [CLI, DESKTOP].map(app_dir)
 }
 
 /// Antigravity's global customization hooks file: `~/.gemini/config/hooks.json`.
@@ -142,16 +149,18 @@ impl Harness for Antigravity {
         })
     }
 
-    /// `agy --conversation <id>`. agy finds a conversation from any directory, and works in the
-    /// directory it is started from.
+    /// Run `agy` in the conversation's workspace and point it at the store that owns the session.
     fn resume_plan(&self, target: &ResumeTarget) -> Result<ResumePlan, ResumeError> {
-        let args = ["--conversation".to_owned(), target.id.clone()];
+        let mut args = Vec::new();
+        if target.native_path.as_deref().is_some_and(|path| path.starts_with(app_dir(DESKTOP))) {
+            args.push(format!("--app_data_dir={DESKTOP}"));
+        }
+        args.extend(["--conversation".to_owned(), target.id.clone()]);
         Ok(resume::plan(target, CwdRequirement::Preferred, self.program(), args))
     }
 
     async fn locate(&self, id: &str) -> Option<PathBuf> {
-        let (root, id) = (session::default_root(), id.to_owned());
-        resume::blocking(move || session::locate(&root, &id)).await
+        session::locate_local(id).await.map(|(_, native)| native)
     }
 
     /// agy's steps are a line, so a turn `/rewind` dropped stays out of what atuin writes.
@@ -165,7 +174,7 @@ impl Harness for Antigravity {
     }
 
     async fn rehydrate(&self, session: &RehydrateSession) -> Result<Rehydrated, RehydrateError> {
-        rehydrate::rehydrate(&app_dir(), session).await.map(Rehydrated::at)
+        rehydrate::rehydrate(&app_dir(CLI), session).await.map(Rehydrated::at)
     }
 }
 

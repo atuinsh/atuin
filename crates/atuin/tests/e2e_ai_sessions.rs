@@ -352,6 +352,60 @@ fn capture_starts_when_the_config_turns_it_on(
     machine.wait_until_said(&untouched.id, &said(&idle));
 }
 
+/// The second Antigravity app may start for the first time while the daemon is already
+/// capturing the first one's sessions.
+#[rstest]
+#[case::cli_first("antigravity-cli", "antigravity")]
+#[case::desktop_first("antigravity", "antigravity-cli")]
+fn antigravity_imports_and_watches_both_apps(#[case] first: &str, #[case] second: &str) {
+    let mut machine = Machine::new();
+    std::os::unix::fs::symlink("/usr/bin/false", machine.home().join("bin").joined("agy")).unwrap();
+    let gemini = machine.home().join(".gemini");
+    let write = |app: &str, id: &str, text: &str| {
+        let logs = gemini.join(app).joined("brain").joined(id).joined(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.joined("transcript_full.jsonl");
+        let line = serde_json::json!({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+            "created_at": "2026-11-20T04:35:43Z", "content": text,
+        });
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        path
+    };
+    let old = write(first, "older", "past conversation");
+    std::fs::File::open(old).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    machine.start_daemon();
+    assert!(machine.sessions().is_empty());
+    machine.run(&["threads", "import", "--harness", "antigravity"]);
+    assert_eq!(machine.said("older"), ["past conversation"]);
+
+    for app in [first, second] {
+        let id = atuin_common::utils::uuid_v7().to_string();
+        let text = word();
+        write(app, &id, &text);
+        machine.wait_until_said(&id, std::slice::from_ref(&text));
+        assert_eq!(machine.session(&id).unwrap()["harness"], "antigravity");
+        assert!(finds(&machine, &text, &id));
+
+        let (stdout, stderr) = succeeded(&machine.resume(&[&id, "--print"], machine.home()));
+        let agy = if app == "antigravity" {
+            "agy --app_data_dir=antigravity"
+        } else {
+            "agy"
+        };
+        assert!(
+            stdout.trim().ends_with(&format!("{agy} --conversation {id}")),
+            "{stdout} {stderr}"
+        );
+    }
+
+    let repeat = machine.run(&["threads", "import", "--harness", "agy", "--style", "json"]);
+    let repeat: serde_json::Value = serde_json::from_str(&repeat).unwrap();
+    assert_eq!(repeat["summary"]["sessions"], 3);
+    assert_eq!(repeat["summary"]["imported"], 0);
+    assert_eq!(repeat["summary"]["failed"], 0);
+}
+
 /// Grok Build 2.0 ("unified") keeps each session in its agent host's store, whose directory may
 /// appear only once the daemon runs: captured as its turns land, each call with what it was given
 /// and returned and its reasoning kept only as a marker, and resumed as itself where it ran.

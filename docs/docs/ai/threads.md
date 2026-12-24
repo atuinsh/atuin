@@ -141,7 +141,7 @@ agent's, with `--harness`), and running it again imports only what's new.
 | **Codex** | `codex` | Yes | Yes | Yes | Yes | Yes | Yes |
 | **opencode** | `opencode` | Yes | Yes | Yes | Yes | Yes | Yes |
 | **GitHub Copilot CLI** | `copilot` | Yes | Yes | Yes | Yes | Yes | Yes |
-| **Antigravity (`agy`)** | `antigravity`, `agy` | Yes (CLI only) | Yes | Yes | Yes | No | Yes |
+| **Antigravity (`agy`)** | `antigravity`, `agy` | Yes (CLI and desktop apps) | Yes (`agy`) | Yes | Yes | No | Yes |
 | **Grok Build** | `grok`, `grok-build` | Yes | Yes | Yes | Yes | Yes | Yes |
 | **Hermes Agent** | `hermes`, `hermes-agent` | Yes | Yes | Yes (via plugin) | Yes (via plugin) | Yes | Yes |
 | **Kiro** | `kiro`, `kiro-cli` | Yes | Yes | Yes | Yes | Yes | Yes |
@@ -285,16 +285,25 @@ it runs, but its threads are captured all the same.
 
 ### Antigravity
 
-Atuin reads the conversations of Antigravity's CLI, `agy`, from
-`~/.gemini/antigravity-cli`: each one's transcript in
-`brain/<id>/.system_generated/logs/`, and its title, directory and the
-conversation that started it (for a subagent) from agy's
+Atuin watches two directories for Antigravity conversations.
+
+- `~/.gemini/antigravity-cli` holds conversations from the CLI (`agy`).
+- `~/.gemini/antigravity` holds conversations from the Antigravity desktop
+  app and Antigravity sessions started in Gemini for Mac.
+
+Desktop capture works without installing `agy`. Run
+`atuin threads import --harness antigravity` to import past conversations
+from both directories. Use `--harness antigravity` to search them together.
+
+Atuin reads each transcript from `brain/<id>/.system_generated/logs/` and
+looks up its title, workspace and subagent parent in the same app's
 `conversation_summaries.db`. A `/fork` is a child of the conversation it was
 forked from, and a turn `/rewind` dropped stays in the thread as a branch the
-conversation left. The Antigravity editor and desktop app aren't read.
+conversation left.
 
-`atuin resume` reopens a conversation with `agy --conversation <id>`, from the
-directory it worked in. Atuin writes a conversation into agy's own store
+`atuin resume` runs `agy --conversation <id>` in the conversation's workspace.
+For a local desktop session, Atuin adds `--app_data_dir=antigravity` so that
+`agy` opens the desktop copy. Atuin writes a conversation into agy's CLI store
 (`conversations/<id>.db`) to restore one recorded on another machine, fork
 one, or continue another agent's session in agy, with the other agent's shell,
 read, write and edit calls as agy's `run_command`, `read_file`, `write_file`
