@@ -13,11 +13,12 @@ pub fn reorder_fuzzy(mode: DbSearchMode, terms: &[&str], res: Vec<History>) -> V
 
 /// Find the shortest window that contains the term as a subsequence.
 /// Keep the earliest window on ties because its position affects the score across terms.
-fn shortest_span<T: Copy + Eq>(
+fn shortest_span<T: Copy + Eq + Into<u32>>(
     term: &[T],
     command: &[T],
     exact: bool,
     lowercase: impl Fn(&T) -> T,
+    starts: &mut Vec<usize>,
 ) -> Option<Range<usize>> {
     if command.is_empty() || command.len() < term.len() {
         return None;
@@ -35,6 +36,7 @@ fn shortest_span<T: Copy + Eq>(
         }
     };
     let mut best: Option<Range<usize>> = None;
+    let mut previous_end = 0;
     let mut cursor = 0;
     while cursor <= command.len() - term.len() {
         // Find the earliest possible end of a match.
@@ -58,18 +60,76 @@ fn shortest_span<T: Copy + Eq>(
             }
         }
 
-        let span = cursor..end;
-        if span.len() == term.len() {
-            return Some(span);
+        let width = end - cursor;
+        if width == term.len() {
+            return Some(cursor..end);
         }
-        if best.as_ref().is_none_or(|prev| span.len() < prev.len()) {
-            best = Some(span);
+        let shortest = best.get_or_insert(cursor..end);
+        if width < shortest.len() {
+            *shortest = cursor..end;
         }
 
-        // A tighter match must start later, but it can overlap this one.
+        // The backward scan found the latest start for this end.
+        // A tighter window must end later.
+        if end == command.len() {
+            break;
+        }
+
+        // Once windows overlap, the scans can keep revisiting the same
+        // characters. Check all remaining starts in one forward pass.
+        if cursor < previous_end {
+            finish_overlaps(term, cursor + 1..command.len(), at, starts, shortest);
+            break;
+        }
+        previous_end = end;
         cursor += 1;
     }
     best
+}
+
+/// Update the best match if a shorter window starts in the remaining suffix.
+fn finish_overlaps<T: Copy + Eq + Into<u32>>(
+    term: &[T],
+    rest: Range<usize>,
+    at: impl Fn(usize) -> T,
+    starts: &mut Vec<usize>,
+    best: &mut Range<usize>,
+) {
+    // Skip characters absent from the term. Characters sharing a bit are
+    // distinguished by the exact comparisons below.
+    let bit = |c: T| 1_u64.wrapping_shl(c.into());
+    let mask = term.iter().fold(0, |bits, &c| bits | bit(c));
+
+    // Each slot holds the latest start of a match for that prefix of the
+    // term. A prefix that has yet to match keeps the sentinel usize::MAX.
+    starts.clear();
+    starts.resize(term.len(), usize::MAX);
+    for i in rest {
+        let c = at(i);
+        if mask & bit(c) == 0 {
+            continue;
+        }
+
+        // Keep the previous start so one character cannot match twice.
+        let mut previous = i;
+        for (start, &needle) in starts.iter_mut().zip(term) {
+            let old = *start;
+            *start = if c == needle {
+                previous
+            } else {
+                old
+            };
+            previous = old;
+        }
+
+        let start = starts[term.len() - 1];
+        if start != usize::MAX && i + 1 - start < best.len() {
+            *best = start..i + 1;
+            if best.len() == term.len() {
+                break;
+            }
+        }
+    }
 }
 
 /// Ranks each term against the command on its own. SQL emits one independent condition per term
@@ -108,6 +168,8 @@ where
         .collect();
 
     let mut command_chars = Vec::new();
+    // Only overlapping matches need storage. Reuse it across terms and commands.
+    let mut starts = Vec::new();
     r.sort_by_cached_key(|h| {
         // ASCII byte offsets are already character offsets. Decode other
         // commands once per row so all terms use the same unit of distance.
@@ -123,9 +185,15 @@ where
         let (mut lo, mut hi) = (usize::MAX, 0usize);
         for (bytes, chars, exact) in &terms {
             let found = if ascii {
-                shortest_span(bytes, command.as_bytes(), *exact, u8::to_ascii_lowercase)
+                shortest_span(
+                    bytes,
+                    command.as_bytes(),
+                    *exact,
+                    u8::to_ascii_lowercase,
+                    &mut starts,
+                )
             } else {
-                shortest_span(chars, &command_chars, *exact, char::to_ascii_lowercase)
+                shortest_span(chars, &command_chars, *exact, char::to_ascii_lowercase, &mut starts)
             };
             match found {
                 Some(span) => {
@@ -179,7 +247,13 @@ mod tests {
         let exact = term.contains(char::is_uppercase);
         if command.is_ascii() {
             assert_eq!(
-                shortest_span(term.as_bytes(), command.as_bytes(), exact, u8::to_ascii_lowercase),
+                shortest_span(
+                    term.as_bytes(),
+                    command.as_bytes(),
+                    exact,
+                    u8::to_ascii_lowercase,
+                    &mut Vec::new()
+                ),
                 expected
             );
         }
@@ -188,10 +262,43 @@ mod tests {
                 &term.chars().collect::<Vec<_>>(),
                 &command.chars().collect::<Vec<_>>(),
                 exact,
-                char::to_ascii_lowercase
+                char::to_ascii_lowercase,
+                &mut Vec::new(),
             ),
             expected
         );
+    }
+
+    #[rstest]
+    #[case::earliest_tie("a-", "aaaaaaaaaaaaaaaa", "", 0..31)]
+    #[case::shared_bit("a!", "aaaaaaaa", "", 0..15)]
+    #[case::unicode("é-", "éééé", "éééé", 512..516)]
+    #[case::tighter_suffix("ab-", "baaaaaaa", "b-aaaaaaa", 768..777)]
+    #[case::contiguous_suffix("ab-", "baaaaaaa", "baaaaaaa", 768..776)]
+    fn overlapping_windows_bound_rescans(
+        #[case] block: &str,
+        #[case] term: &str,
+        #[case] suffix: &str,
+        #[case] expected: Range<usize>,
+    ) {
+        let command: Vec<_> = (block.repeat(256) + suffix).chars().collect();
+        let reads = std::cell::Cell::new(0);
+        let span = shortest_span(
+            &term.chars().collect::<Vec<_>>(),
+            &command,
+            false,
+            |c| {
+                reads.set(reads.get() + 1);
+                c.to_ascii_lowercase()
+            },
+            &mut Vec::new(),
+        );
+
+        assert_eq!(span, Some(expected));
+        // Before the first overlap the backward scans are disjoint. The
+        // overlapping scan can add at most one more command-length rewind.
+        // Each backward step adds one forward step to a single pass.
+        assert!(reads.get() <= 5 * command.len(), "{} character reads", reads.get());
     }
 
     #[rstest]
@@ -208,10 +315,10 @@ mod tests {
             let expected = minspan::minspan::span(&term_chars, haystack)
                 .map(|(start, end)| start..end + 1);
             if command.is_ascii() {
-                let found = shortest_span(term.as_bytes(), command.as_bytes(), exact, u8::to_ascii_lowercase);
+                let found = shortest_span(term.as_bytes(), command.as_bytes(), exact, u8::to_ascii_lowercase, &mut Vec::new());
                 prop_assert_eq!(&found, &expected);
             }
-            let found = shortest_span(&term_chars, &chars, exact, char::to_ascii_lowercase);
+            let found = shortest_span(&term_chars, &chars, exact, char::to_ascii_lowercase, &mut Vec::new());
             prop_assert_eq!(&found, &expected);
         });
     }
