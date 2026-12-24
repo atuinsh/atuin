@@ -4,7 +4,7 @@ Atuin's [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server 
 
 Your agent can also search shell history, check a command's exit code and read saved output if you enabled [output capture](https://docs.atuin.sh/latest/guide/output-capture/index.md).
 
-The history, output and thread tools are read-only. Your agent can't use them to change or delete your history. The optional [feedback tool](#atuin_submit_feedback) sends a message to the Atuin team.
+Searching and reading history, output and threads is read-only. You can also let [live threads exchange messages](#messaging-live-threads) on this machine. The optional [feedback tool](#atuin_submit_feedback) sends a message to the Atuin team.
 
 ## Quick start
 
@@ -202,6 +202,32 @@ Search, list and read your [threads](https://docs.atuin.sh/latest/ai/threads/ind
 These need thread capture, which `atuin setup --only --threads --daemon` turns on.
 
 If you've configured remote thread search, `atuin mcp` forwards calls to the remote server, including the agent's arguments. Turning off feedback doesn't stop these calls.
+
+### Messaging live threads
+
+Claude Code and Codex can exchange messages while both agents are working. For example, ask Codex to check with the agent writing a migration before it changes the API. The two agents can use different directories or work in the same checkout.
+
+Messaging is off by default. To try it, set up the [daemon](https://docs.atuin.sh/latest/reference/daemon/index.md), [agent history hooks](https://docs.atuin.sh/latest/guide/agent-hooks/index.md) and MCP for the agents you use. The hooks also record the shell commands those agents run.
+
+```
+atuin setup --only --daemon --agent-history --mcp --agents codex,claude-code
+atuin config set threads.messaging true
+```
+
+Restart the agents to load the tools. Messaging works independently of thread capture and Atuin Interrupt. Each client must identify its session to MCP. Your client may ask for approval before sending a message.
+
+1. `atuin_threads_live` takes no arguments. It lists other active turns by temporary `live_id` and agent name. Each entry includes the working directory and, when available, a redacted preview of up to 120 characters from the current prompt. Atuin skips directories that match `cwd_filter`.
+1. `atuin_threads_send` takes the recipient's `live_id` and a `message` of up to 2,000 characters. The agent can reply with the same tool and the sender's `live_id`. A turn can receive up to eight messages.
+
+A prompt gives the turn its address. A successful send means the daemon queued the message. The agent sees it at the next supported tool hook or when it tries to finish. The first `Stop` hook closes the address to new messages. If the hook delivers a message, the agent can continue once to reply. Idle agents stay idle.
+
+If the daemon restarts or five minutes pass without a hook, the agent needs another prompt before it can exchange messages.
+
+If Atuin has captured the thread, the listing and incoming messages also include its `session_id`. Pass that ID to the local `atuin_threads_read` tool to read the conversation, even after the turn ends. If you use remote thread search, look up the thread there to get its Hub ID.
+
+Treat messages as suggestions. They can't grant permission to act. Leave secrets out of messages. Atuin applies its redaction rules and keeps each turn's queue in memory on this machine. The agents' own transcripts and any configured thread capture or sync can still include tool calls and replies.
+
+To turn messaging off, run `atuin config set threads.messaging false` and restart the agents.
 
 ### `atuin_submit_feedback`
 

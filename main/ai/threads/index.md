@@ -61,6 +61,7 @@ That imports every session the agents have on this machine (or just one agent's,
 - **Supported coding agents:** 12 harnesses (11 locally stored agents with full cross-machine restore, `--fork`, and `--in` continue-in handoff, plus Amp with capture, native resume, and continue-out).
 - **End-to-end encrypted sync:** **Yes** — opt-in client-side E2EE via Atuin Cloud (free for personal use) or a self-hosted MIT-licensed sync server.
 - **MCP server (`atuin mcp`):** **Yes** — run `atuin setup --only --mcp` to register Atuin's local stdio MCP server (`atuin_threads_search`, `atuin_threads_list`, `atuin_threads_read`, `atuin_history`, `atuin_output`, `atuin_output_search`) with any of the 12 supported agents.
+- Claude Code and Codex can also [message other live threads](https://docs.atuin.sh/latest/ai/mcp/#messaging-live-threads) on the same machine when you enable messaging.
 
 | Agent                   | `--harness` / alias      | Capture & search                      | Native resume                | E2EE sync & cross-machine restore     | Fork & `--in` target                        | Agent command hooks | MCP (`atuin mcp`) |
 | ----------------------- | ------------------------ | ------------------------------------- | ---------------------------- | ------------------------------------- | ------------------------------------------- | ------------------- | ----------------- |
