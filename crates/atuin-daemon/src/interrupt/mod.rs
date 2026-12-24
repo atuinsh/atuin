@@ -9,6 +9,7 @@
 pub mod context;
 pub mod evaluator;
 pub mod judge;
+pub mod messaging;
 pub mod retrieve;
 pub mod state;
 
@@ -142,6 +143,7 @@ struct Inner {
     config_enabled_snapshot: bool,
     global_enabled: bool,
     sessions: HashMap<String, SessionRecord>,
+    messaging: Option<messaging::LiveThreads>,
     last_org_slugs: Vec<String>,
     judge: Arc<dyn JudgeBackend>,
     judge_semaphore: Arc<Semaphore>,
@@ -174,14 +176,16 @@ impl InterruptEngine {
         );
         let judge: Arc<dyn JudgeBackend> = Arc::new(CliJudgeBackend::new(judge_cfg));
         let initially_enabled = interrupt.enabled || env_flag_enabled("ATUIN_INTERRUPT_ENABLED");
-        Self::with_backends_and_policy(
+        let engine = Self::with_backends_and_policy(
             initially_enabled,
             config,
             retriever,
             judge,
             Arc::new(system_clock_ms),
             Arc::new(CapturePolicy::from_settings(settings)),
-        )
+        );
+        engine.set_messaging(&settings.threads);
+        engine
     }
 
     /// Construct an engine with explicit dependencies (used by tests).
@@ -220,6 +224,7 @@ impl InterruptEngine {
                 config_enabled_snapshot: initially_enabled,
                 global_enabled: initially_enabled,
                 sessions: HashMap::new(),
+                messaging: None,
                 last_org_slugs: Vec::new(),
                 judge,
                 judge_semaphore: semaphore,
@@ -237,6 +242,7 @@ impl InterruptEngine {
             &settings.interrupt,
             Some(Arc::new(CapturePolicy::from_settings(settings))),
         );
+        self.set_messaging(&settings.threads);
     }
 
     /// Apply hot-reloaded `[interrupt]` settings (and optional [`CapturePolicy`]).
@@ -263,6 +269,9 @@ impl InterruptEngine {
             inner.judge_semaphore = Arc::new(Semaphore::new(new_limit));
         }
         if let Some(policy) = policy {
+            if let Some(live) = &mut inner.messaging {
+                live.apply_policy(&policy);
+            }
             inner.policy = policy;
         }
         if effective_enabled != inner.config_enabled_snapshot {
@@ -312,6 +321,9 @@ impl InterruptEngine {
             let config = inner.config.clone();
             prune_all_stale_evaluators(&mut inner.sessions, &config, now_ms);
             evict_idle_sessions(&mut inner.sessions, now_ms);
+            if let Some(live) = &mut inner.messaging {
+                live.expire(now_ms);
+            }
             inner
                 .sessions
                 .values()
@@ -1278,6 +1290,40 @@ mod tests {
             external_judge: false,
             meta: SessionMeta::default(),
         }
+    }
+
+    #[rstest::rstest]
+    fn messaging_follows_settings_independently_of_interrupts() {
+        use atuin_client::ai_session::{HarnessKind, HarnessSession};
+        use messaging::{Hook, MessageError};
+
+        let mut settings = Settings::utc();
+        let retriever = FakeRetriever::new(RetrievalOutcome::default());
+        let engine = InterruptEngine::new(&settings, retriever.clone());
+        let thread = |id: &str| HarnessSession {
+            harness: HarnessKind::Codex,
+            session: id.to_owned().into(),
+        };
+        assert!(matches!(engine.live_threads(&thread("a")), Err(MessageError::Disabled)));
+        settings.threads.messaging = true;
+        engine.apply_settings(&settings);
+        engine.message_hook(thread("a"), "/a", Hook::Prompt(None));
+        engine.message_hook(thread("b"), "/b", Hook::Prompt(None));
+        let target = engine.live_threads(&thread("a")).unwrap()[0].id;
+        engine.send_message(&thread("a"), target, "hello", None).unwrap();
+        assert!(engine.drain("b", true).is_empty());
+        assert_eq!(engine.message_hook(thread("b"), "/b", Hook::Tool).len(), 1);
+        assert_eq!(retriever.calls.load(Ordering::SeqCst), 0);
+
+        settings.cwd_filter = regex::RegexSet::new(["^/b$"]).unwrap();
+        engine.apply_settings(&settings);
+        assert!(engine.live_threads(&thread("a")).unwrap().is_empty());
+        settings.threads.messaging = false;
+        engine.apply_settings(&settings);
+        assert!(matches!(engine.live_threads(&thread("a")), Err(MessageError::Disabled)));
+        settings.threads.messaging = true;
+        engine.apply_settings(&settings);
+        assert!(matches!(engine.live_threads(&thread("a")), Err(MessageError::Inactive)));
     }
 
     #[rstest::rstest]

@@ -1,8 +1,8 @@
-//! MCP tools over AI-agent sessions captured by the daemon: `atuin_threads_list`,
-//! `atuin_threads_search`, and `atuin_threads_read`.
+//! MCP tools for searching captured threads and messaging active agents.
 
 pub mod caller;
 pub mod list;
+pub mod live;
 pub mod read;
 pub mod search;
 

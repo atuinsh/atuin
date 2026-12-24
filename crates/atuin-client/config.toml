@@ -355,6 +355,11 @@ enter_accept = true
 ## files read and written), with secrets redacted. Off keeps only each tool's name.
 # capture_tools = true
 
+## Let active Claude Code and Codex threads on this machine exchange messages.
+## Each can see the other's working directory and a short redacted prompt preview.
+## Requires the daemon, MCP and agent history hooks. See the MCP guide for setup.
+# messaging = false
+
 ## The rest are settings for `atuin threads resume`, the picker over captured threads.
 ## It follows the history search's style, invert, show_preview, max_preview_height,
 ## enter_accept, keymap_mode and theme settings.

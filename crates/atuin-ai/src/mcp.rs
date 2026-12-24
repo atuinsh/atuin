@@ -9,9 +9,8 @@
 //! daemon; output retrieval and output search talk to the daemon and return a
 //! tool error when it is not running.
 //!
-//! While the user uploads threads to Octavo, the thread tools are Octavo's own, forwarded to its
-//! MCP server, in place of the local ones: they search every machine's threads and the threads
-//! the user's organizations share.
+//! When the user uploads threads to Octavo, its MCP server handles thread search and reads
+//! across machines and organizations. Live messages always go through the local daemon.
 
 use std::io::BufWriter;
 use std::path::PathBuf;
@@ -49,6 +48,7 @@ use crate::tools::desktop::DesktopTools;
 use crate::tools::output::search::AtuinOutputSearchToolCall;
 use crate::tools::session::caller::{Caller, OwnSession};
 use crate::tools::session::list::AtuinThreadsListToolCall;
+use crate::tools::session::live;
 use crate::tools::session::read::AtuinThreadsReadToolCall;
 use crate::tools::session::search::AtuinThreadsSearchToolCall;
 use crate::tools::{
@@ -117,6 +117,8 @@ fn needs_daemon(tool: &str) -> bool {
             | "atuin_threads_search"
             | "atuin_threads_list"
             | "atuin_threads_read"
+            | live::LIST
+            | live::SEND
             | "atuin_ai_session_search"
             | "atuin_ai_session_list"
             | "atuin_ai_session_read"
@@ -185,15 +187,25 @@ struct Remote {
 
 const FEEDBACK_TOOL: &str = "atuin_submit_feedback";
 
-/// Octavo replaces the local thread tools. Feedback always belongs to the local server. The
-/// desktop capture tools are local, so they stay in either case, once the store exists.
-fn listed_tools(settings: &Settings, octavo: Option<&[Tool]>, feedback: bool) -> Vec<Tool> {
+/// Feedback and live messages always go through the local server.
+/// Reserve these names even when the local tools are off.
+fn local_only(name: &str) -> bool {
+    matches!(name, FEEDBACK_TOOL | live::LIST | live::SEND)
+}
+
+fn listed_tools(
+    settings: &Settings,
+    octavo: Option<&[Tool]>,
+    feedback: bool,
+    client: Option<&str>,
+) -> Vec<Tool> {
     TOOLS
         .iter()
         .filter(|t| octavo.is_none() || !t.name.starts_with("atuin_threads_"))
         .filter(|t| feedback || t.name != FEEDBACK_TOOL)
+        .chain(live::TOOLS.iter().filter(|_| live::enabled(settings, client)))
         .chain(DesktopTools::listed(settings))
-        .chain(octavo.unwrap_or_default().iter().filter(|t| t.name != FEEDBACK_TOOL))
+        .chain(octavo.unwrap_or_default().iter().filter(|t| !local_only(&t.name)))
         .cloned()
         .collect()
 }
@@ -379,12 +391,13 @@ impl ServerHandler for AtuinMcp {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let tools = listed_tools(
             &self.settings,
             self.octavo.as_ref().map(|remote| &remote.tools[..]),
             self.settings.mcp_feedback_enabled().await,
+            context.client_info().as_ref().map(|c| c.name.as_str()),
         );
         Ok(ListToolsResult::with_all_items(tools)
             .with_ttl_ms(0)
@@ -393,7 +406,7 @@ impl ServerHandler for AtuinMcp {
 
     async fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         // Stateless clients (protocol 2026-07-28, e.g. Claude Code) skip `initialize` and send
@@ -404,7 +417,11 @@ impl ServerHandler for AtuinMcp {
             own: &self.own_session,
         };
         let feedback = self.settings.mcp_feedback_enabled().await;
-        if request.name != FEEDBACK_TOOL
+        let live_call = matches!(request.name.as_ref(), live::LIST | live::SEND);
+        if live_call && !live::enabled(&self.settings, caller.client) {
+            return Err(unknown_tool(&request.name));
+        }
+        if !local_only(&request.name)
             && let Some(remote) = &self.octavo
             && remote.tools.iter().any(|t| t.name == request.name)
         {
@@ -414,10 +431,16 @@ impl ServerHandler for AtuinMcp {
         if needs_daemon(&request.name) {
             match self.daemon_worker(client.clone()).await {
                 Ok(None) => {}
-                Ok(Some(worker)) => match worker.server.peer().call_tool(request).await {
-                    Ok(result) => return Ok(client_result(result, false).into()),
-                    Err(e) => return Ok(client_result(daemon_error(e), feedback).into()),
-                },
+                Ok(Some(worker)) => {
+                    // rmcp moves the request metadata into the handler's context.
+                    if live_call {
+                        request.meta = Some(context.meta);
+                    }
+                    match worker.server.peer().call_tool(request).await {
+                        Ok(result) => return Ok(client_result(result, false).into()),
+                        Err(e) => return Ok(client_result(daemon_error(e), feedback).into()),
+                    }
+                }
                 Err(e) => return Ok(client_result(daemon_error(e), feedback).into()),
             }
         }
@@ -456,6 +479,9 @@ impl ServerHandler for AtuinMcp {
                     Ok(call) => call.execute(&self.settings, &caller).await,
                     Err(e) => Err(e),
                 }
+            }
+            live::LIST | live::SEND => {
+                live::call(&request.name, arguments, &self.settings, &caller, &context.meta).await
             }
             FEEDBACK_TOOL if feedback => self.submit_feedback(arguments, &caller).await,
             name => match self.desktop.call(name, arguments, &self.settings).await {
@@ -791,16 +817,13 @@ fn tool_definitions() -> Vec<Tool> {
         .annotate(ToolAnnotations::with_title("List agent threads").read_only(true)),
         Tool::new(
             "atuin_threads_read",
-            "Read a captured thread's transcript, a page of messages at a time: what the user \
-             asked, what the agent replied, and which tools it used. Capture keeps the \
-             conversation, not tool arguments or output, so runs of tool calls appear as one line \
-             of tool names. Messages are numbered; page with start (negative counts from the end, \
-             e.g. -10 for how the thread ended) and limit. Pages abridge long messages; read one \
-             message (limit: 1) to see it in full; one over 20,000 characters comes in parts, \
-             each giving the offset to read the next from. To find where something was said in a \
-             long thread, pass query (only messages with every word) or roles (['user'] for what \
-             the person said) instead of paging through it. Takes a thread id or unique prefix \
-             from atuin_threads_list or atuin_threads_search, or 'latest'.",
+            "Read a captured thread's transcript. Pass the session_id from a local thread \
+             listing, search result or agent message. A unique prefix or 'latest' also works. \
+             Tool arguments and output depend on capture settings. Page with start and limit. A \
+             negative start counts from the end. For example, use -10 for the last ten messages. \
+             Pages abridge long messages. Set limit to 1 to read a message in full. Messages over \
+             20,000 characters come in parts with an offset for the next part. Filter with query \
+             to match every word or roles to see who said what.",
             schema_for_type::<AtuinThreadsReadToolCall>(),
         )
         .annotate(ToolAnnotations::with_title("Read an agent thread").read_only(true)),
@@ -849,17 +872,22 @@ mod tests {
             "atuin_threads_search",
             "atuin_threads_list",
             "atuin_threads_read",
+            live::LIST,
+            live::SEND,
         ];
         daemon_tools.extend(desktop_tool_names());
-        for tool in tool_definitions().iter().chain(DesktopTools::definitions()) {
+        for tool in
+            tool_definitions().iter().chain(live::TOOLS.iter()).chain(DesktopTools::definitions())
+        {
             let name = tool.name.as_ref();
             assert_eq!(needs_daemon(name), daemon_tools.contains(&name), "{name}");
         }
     }
 
     #[rstest]
-    fn tool_definitions_list_all_tools_but_feedback_as_read_only() {
+    fn only_feedback_and_sending_a_message_are_writes() {
         let mut tools = tool_definitions();
+        tools.extend(live::TOOLS.iter().cloned());
         tools.extend(DesktopTools::definitions().iter().cloned());
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         let mut expected = vec![
@@ -870,12 +898,15 @@ mod tests {
             "atuin_threads_list",
             "atuin_threads_read",
             "atuin_submit_feedback",
+            live::LIST,
+            live::SEND,
         ];
         expected.extend(desktop_tool_names());
         assert_eq!(names, expected);
 
-        for tool in tools.iter().filter(|t| t.name != "atuin_submit_feedback") {
-            assert_eq!(tool.annotations.as_ref().unwrap().read_only_hint, Some(true));
+        for tool in &tools {
+            let read_only = !matches!(tool.name.as_ref(), FEEDBACK_TOOL | live::SEND);
+            assert_eq!(tool.annotations.as_ref().unwrap().read_only_hint, Some(read_only));
         }
 
         let always_loaded: Vec<&str> = tools
@@ -897,9 +928,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut settings = Settings::utc();
         settings.data_dir = dir.path().to_path_buf().try_into().unwrap();
-        let listed = listed_tools(&settings, Some(&tools), false);
+        let listed = listed_tools(&settings, Some(&tools), false, None);
         assert!(listed.iter().all(|t| t.name != FEEDBACK_TOOL));
-        assert_eq!(listed.len() + 1, listed_tools(&settings, Some(&tools), true).len());
+        assert_eq!(listed.len() + 1, listed_tools(&settings, Some(&tools), true, None).len());
     }
 
     #[rstest]
@@ -1057,13 +1088,47 @@ mod tests {
     }
 
     #[rstest]
+    #[case::codex(Some("codex-mcp-client"), true, true)]
+    #[case::claude(Some("claude-code"), true, true)]
+    #[case::off(Some("claude-code"), false, false)]
+    #[case::unknown(Some("another-client"), true, false)]
+    #[case::anonymous(None, true, false)]
+    fn messaging_tools_are_local_and_opt_in(
+        #[case] client: Option<&str>,
+        #[case] enabled: bool,
+        #[case] visible: bool,
+        #[values(false, true)] remote: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::utc();
+        settings.data_dir = dir.path().to_path_buf().try_into().unwrap();
+        settings.threads.messaging = enabled;
+        let collisions = [live::LIST, live::SEND].map(octavo_tool);
+        let tools = listed_tools(&settings, remote.then_some(&collisions), false, client);
+        for tool in live::TOOLS.iter() {
+            assert!(local_only(&tool.name));
+            let matches: Vec<_> = tools.iter().filter(|t| t.name == tool.name).collect();
+            assert_eq!(
+                matches,
+                if visible {
+                    vec![tool]
+                } else {
+                    vec![]
+                }
+            );
+        }
+    }
+
+    #[rstest]
     fn octavo_thread_tools_replace_the_local_ones() {
         let dir = tempfile::tempdir().unwrap();
         let mut settings = Settings::utc();
         settings.data_dir = dir.path().to_path_buf().try_into().unwrap();
         let octavo = ["search_threads", "get_thread"].map(octavo_tool).to_vec();
-        let names: Vec<_> =
-            listed_tools(&settings, Some(&octavo), true).into_iter().map(|t| t.name).collect();
+        let names: Vec<_> = listed_tools(&settings, Some(&octavo), true, None)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
         assert_eq!(names, [
             "atuin_history",
             "atuin_output",
@@ -1072,7 +1137,7 @@ mod tests {
             "search_threads",
             "get_thread",
         ]);
-        assert_eq!(listed_tools(&settings, None, true).len(), TOOLS.len());
+        assert_eq!(listed_tools(&settings, None, true, None).len(), TOOLS.len());
     }
 
     #[rstest]
@@ -1177,8 +1242,10 @@ mod tests {
             settings.data_dir = dir.path().to_path_buf().try_into().unwrap();
             make_desktop_store(&settings);
             let octavo = ["search_threads", "get_thread"].map(octavo_tool).to_vec();
-            let names: Vec<_> =
-                listed_tools(&settings, Some(&octavo), true).into_iter().map(|t| t.name).collect();
+            let names: Vec<_> = listed_tools(&settings, Some(&octavo), true, None)
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
             let mut expected = vec![
                 "atuin_history",
                 "atuin_output",
@@ -1204,7 +1271,7 @@ mod tests {
                 make_desktop_store(&settings);
             }
 
-            let tools = listed_tools(&settings, None, true);
+            let tools = listed_tools(&settings, None, true, None);
 
             assert_eq!(tools.len(), count);
             assert_eq!(tools.iter().any(|t| t.name == "atuin_desktop_read"), exists);

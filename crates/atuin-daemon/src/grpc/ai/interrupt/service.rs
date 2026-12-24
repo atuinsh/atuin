@@ -1,10 +1,13 @@
 use std::sync::Arc;
 
+use atuin_client::ai_session::{AtuinSessionId, HarnessSession};
 use tonic::{Request, Response, Status};
 
 use super::pb;
 use super::pb::interrupt_server::Interrupt;
+use crate::grpc::AiSessionService;
 use crate::interrupt::evaluator::TriggerKind;
+use crate::interrupt::messaging::{Hook, MessageError};
 use crate::interrupt::state::{
     DeliveryKind, HarnessName, PendingDelivery, SessionMeta, SessionMetrics,
 };
@@ -13,12 +16,25 @@ use crate::interrupt::{ControlAction, EventKind, InterruptEngine, SessionEvent};
 #[derive(Clone)]
 pub struct Service {
     engine: Arc<InterruptEngine>,
+    sessions: Option<AiSessionService>,
 }
 
 impl Service {
     #[must_use]
     pub const fn new(engine: Arc<InterruptEngine>) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            sessions: None,
+        }
+    }
+
+    pub(crate) fn with_threads(mut self, sessions: AiSessionService) -> Self {
+        self.sessions = Some(sessions);
+        self
+    }
+
+    async fn captured_id(&self, session: &HarnessSession) -> Option<AtuinSessionId> {
+        self.sessions.as_ref()?.captured_id(session).await
     }
 }
 
@@ -76,9 +92,69 @@ impl Interrupt for Service {
         if session_id.is_empty() {
             return Err(Status::invalid_argument("session_id is required"));
         }
-        let deliveries =
-            self.engine.drain(session_id, req.include_toasts).into_iter().map(Into::into).collect();
-        Ok(Response::new(pb::DrainReply { deliveries }))
+        let mut deliveries = if let Some(live) = req.live {
+            use pb::live_hook::Stage;
+
+            let hook = match live.stage() {
+                Stage::Prompt => Hook::Prompt(live.prompt.as_deref()),
+                Stage::Tool => Hook::Tool,
+                Stage::Stop => Hook::Stop,
+                Stage::Close => Hook::Close,
+                Stage::Unspecified => return Err(Status::invalid_argument("missing hook stage")),
+            };
+            let session = HarnessSession {
+                harness: live.harness(),
+                session: session_id.to_owned().into(),
+            };
+            self.engine.message_hook(session, &live.cwd, hook)
+        } else {
+            Vec::new()
+        };
+        if !req.skip_interrupts {
+            deliveries.extend(self.engine.drain(session_id, req.include_toasts));
+        }
+        Ok(Response::new(pb::DrainReply {
+            deliveries: deliveries.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    async fn list_live_threads(
+        &self,
+        request: Request<pb::ListLiveThreadsRequest>,
+    ) -> Result<Response<pb::ListLiveThreadsReply>, Status> {
+        let caller = request
+            .into_inner()
+            .caller
+            .ok_or_else(|| Status::invalid_argument("missing caller"))?
+            .try_into()?;
+        let live = self.engine.live_threads(&caller)?;
+        let mut threads = Vec::with_capacity(live.len());
+        for thread in live {
+            threads.push(pb::LiveThread {
+                live_id: thread.id.to_string(),
+                harness: thread.session.harness as i32,
+                cwd: thread.cwd,
+                preview: thread.preview,
+                session_id: self.captured_id(&thread.session).await.map(|id| id.to_string()),
+            });
+        }
+        Ok(Response::new(pb::ListLiveThreadsReply { threads }))
+    }
+
+    async fn send_message(
+        &self,
+        request: Request<pb::SendMessageRequest>,
+    ) -> Result<Response<pb::SendMessageReply>, Status> {
+        let req = request.into_inner();
+        let caller =
+            req.caller.ok_or_else(|| Status::invalid_argument("missing caller"))?.try_into()?;
+        let id = req
+            .live_id
+            .parse()
+            .map_err(|_| Status::invalid_argument("Use a live_id from atuin_threads_live."))?;
+        let captured = self.captured_id(&caller).await;
+        self.engine.send_message(&caller, id, &req.message, captured)?;
+        Ok(Response::new(pb::SendMessageReply {}))
     }
 
     async fn prepare(
@@ -163,6 +239,21 @@ impl Interrupt for Service {
     }
 }
 
+impl From<MessageError> for Status {
+    fn from(error: MessageError) -> Self {
+        match error {
+            MessageError::Disabled | MessageError::Inactive => {
+                Self::failed_precondition(error.to_string())
+            }
+            MessageError::Unavailable => Self::not_found(error.to_string()),
+            MessageError::Full => Self::resource_exhausted(error.to_string()),
+            MessageError::Invalid | MessageError::ToSelf | MessageError::Redaction => {
+                Self::invalid_argument(error.to_string())
+            }
+        }
+    }
+}
+
 impl From<PendingDelivery> for pb::PendingDelivery {
     fn from(value: PendingDelivery) -> Self {
         Self {
@@ -170,6 +261,7 @@ impl From<PendingDelivery> for pb::PendingDelivery {
             kind: match value.kind {
                 DeliveryKind::Toast => pb::DeliveryKind::Toast as i32,
                 DeliveryKind::Interrupt => pb::DeliveryKind::Interrupt as i32,
+                DeliveryKind::AgentMessage => pb::DeliveryKind::AgentMessage as i32,
             },
             text: value.text,
             markdown: value.markdown,

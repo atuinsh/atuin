@@ -132,6 +132,8 @@ agent's, with `--harness`), and running it again imports only what's new.
   register Atuin's local stdio MCP server (`atuin_threads_search`,
   `atuin_threads_list`, `atuin_threads_read`, `atuin_history`, `atuin_output`,
   `atuin_output_search`) with any of the 12 supported agents.
+- Claude Code and Codex can also [message other live threads](./mcp.md#messaging-live-threads)
+  on the same machine when you enable messaging.
 
 | Agent | `--harness` / alias | Capture & search | Native resume | E2EE sync & cross-machine restore | Fork & `--in` target | Agent command hooks | MCP (`atuin mcp`) |
 | --- | --- | --- | --- | --- | --- | --- | --- |

@@ -3,8 +3,7 @@
 //!
 //! Guarantees:
 //! - Short-circuits immediately when `ATUIN_INTERRUPT_EVALUATOR=1` (zero recursion).
-//! - Completely inactive (zero IPC, zero stdout changes) unless `interrupt.enabled = true`
-//!   (or `ATUIN_INTERRUPT_ENABLED=1`).
+//! - Inactive unless background interrupts or local thread messaging are enabled.
 //! - Strictly non-blocking (<10ms typical, hard bounded IPC timeout) and fails open (`{}`).
 //! - Drops medium-signal `toast`s on CLI harnesses to preserve prompt prefix caching.
 //! - Enforces single-shot `Stop` continuation guards (`stop_hook_active` / `continuationActive`).
@@ -12,11 +11,13 @@
 use std::path::Path;
 use std::time::Duration;
 
+use atuin_client::ai_session::HarnessKind;
 use atuin_client::settings::Settings;
-use atuin_common::harnesstools::{AnyHarness, codex};
+use atuin_common::harnesstools::{AnyHarness, Harness as _, codex};
 use atuin_daemon::InterruptClient;
+use atuin_daemon::grpc::ai::interrupt::pb::live_hook::Stage;
 use atuin_daemon::grpc::ai::interrupt::pb::{
-    DeliveryKind, EventKind, IngestEventRequest, PendingDelivery,
+    DeliveryKind, DrainRequest, EventKind, IngestEventRequest, LiveHook, PendingDelivery,
 };
 use atuin_daemon::service::ActiveService;
 use serde_json::{Value, json};
@@ -344,16 +345,16 @@ fn base_event(
 
 /// Build a pure [`HookPlan`] from raw hook JSON input.
 #[must_use]
-pub fn plan_hook(harness: InterruptHarness, payload: &Value) -> HookPlan {
+pub fn plan_hook(harness: InterruptHarness, payload: &Value, background: bool) -> HookPlan {
     match harness {
         InterruptHarness::Antigravity => plan_antigravity_hook(payload),
         InterruptHarness::ClaudeCode | InterruptHarness::Codex | InterruptHarness::Opencode => {
-            plan_session_hook(harness, payload)
+            plan_session_hook(harness, payload, background)
         }
     }
 }
 
-fn plan_session_hook(harness: InterruptHarness, payload: &Value) -> HookPlan {
+fn plan_session_hook(harness: InterruptHarness, payload: &Value, background: bool) -> HookPlan {
     let event_name = non_empty_str(payload, "hook_event_name")
         .or_else(|| non_empty_str(payload, "hookEventName"))
         .unwrap_or("")
@@ -381,9 +382,26 @@ fn plan_session_hook(harness: InterruptHarness, payload: &Value) -> HookPlan {
         plan.stop_guard_active = event_name == "Stop";
         return plan;
     }
+    // Messaging needs only the hook lifecycle. Skip parsing edits and reading
+    // command failures from the transcript unless background evaluation needs them.
+    match event_name.as_str() {
+        "SessionStart" | "UserPromptSubmit" => plan.allow_autostart = true,
+        "PreToolUse" | "PostToolUse" | "PostToolUseFailure" => {
+            plan.budget = HookLatencyBudget::FastPath;
+        }
+        "Stop" => {
+            plan.stop_guard_active =
+                payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
+        }
+        _ => return plan,
+    }
+    if !background || plan.stop_guard_active {
+        return plan;
+    }
+    plan.should_drain =
+        matches!(event_name.as_str(), "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "Stop");
     match event_name.as_str() {
         "SessionStart" => {
-            plan.allow_autostart = true;
             plan.events.push(base_event(
                 harness,
                 &session_id,
@@ -394,21 +412,13 @@ fn plan_session_hook(harness: InterruptHarness, payload: &Value) -> HookPlan {
             ));
         }
         "UserPromptSubmit" => {
-            plan.allow_autostart = true;
-            plan.should_drain = true;
             if let Some(prompt) = non_empty_str(payload, "prompt") {
                 let mut ev = base_event(harness, &session_id, cwd, EventKind::Prompt, None, None);
                 ev.text = Some(prompt.to_owned());
                 plan.events.push(ev);
             }
         }
-        "PreToolUse" => {
-            // Fast path: single drain RPC, no spawning, <2ms when empty.
-            plan.budget = HookLatencyBudget::FastPath;
-            plan.should_drain = true;
-        }
         "PostToolUse" | "PostToolUseFailure" => {
-            plan.budget = HookLatencyBudget::FastPath;
             let tool_name = non_empty_str(payload, "tool_name").unwrap_or("unknown");
             let tool_input = payload.get("tool_input");
 
@@ -426,23 +436,11 @@ fn plan_session_hook(harness: InterruptHarness, payload: &Value) -> HookPlan {
                 ev.error = Some(err);
                 plan.events.push(ev);
             }
-
-            if event_name == "PostToolUse" {
-                plan.should_drain = true;
-            }
         }
         "Stop" => {
-            let stop_hook_active =
-                payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
-            plan.stop_guard_active = stop_hook_active;
-            if !plan.stop_guard_active {
-                let mut ev =
-                    base_event(harness, &session_id, cwd, EventKind::TurnComplete, None, None);
-                ev.text = non_empty_str(payload, "last_assistant_message").map(str::to_owned);
-                ev.is_aborted = false;
-                plan.events.push(ev);
-                plan.should_drain = true;
-            }
+            let mut ev = base_event(harness, &session_id, cwd, EventKind::TurnComplete, None, None);
+            ev.text = non_empty_str(payload, "last_assistant_message").map(str::to_owned);
+            plan.events.push(ev);
         }
         _ => {}
     }
@@ -586,10 +584,39 @@ fn plan_antigravity_hook(payload: &Value) -> HookPlan {
     plan
 }
 
-/// Format strict harness hook JSON output from drained deliveries.
-///
-/// Always filters strictly to high-signal [`DeliveryKind::Interrupt`] deliveries (dropping any
-/// medium-signal `Toast` to protect prompt prefix caching).
+/// Only main turns with a real session id can collect messages. A guarded Stop
+/// retires the address without asking the harness to continue a second time.
+fn live_hook(plan: &HookPlan, payload: &Value) -> Option<LiveHook> {
+    non_empty_str(payload, "session_id")?;
+    if non_empty_str(payload, "agent_id").is_some() {
+        return None;
+    }
+    let harness = match plan.harness {
+        InterruptHarness::ClaudeCode => HarnessKind::ClaudeCode,
+        InterruptHarness::Codex => HarnessKind::Codex,
+        _ => return None,
+    };
+    let stage = match plan.event_name.as_str() {
+        "UserPromptSubmit" => Stage::Prompt,
+        "PreToolUse" | "PostToolUse" => Stage::Tool,
+        "Stop" if !plan.stop_guard_active => Stage::Stop,
+        "Stop" | "SessionStart" => Stage::Close,
+        _ => return None,
+    };
+    Some(LiveHook {
+        harness: harness as i32,
+        stage: stage as i32,
+        cwd: non_empty_str(payload, "cwd").unwrap_or_default().to_owned(),
+        prompt: if stage == Stage::Prompt {
+            // Skip large pastes. Cutting a secret in half before redaction could expose it.
+            non_empty_str(payload, "prompt").filter(|p| p.len() <= 16 * 1024).map(str::to_owned)
+        } else {
+            None
+        },
+    })
+}
+
+/// Deliver agent messages and high-signal interrupts. Dropping toasts preserves prompt caching.
 #[must_use]
 pub fn format_hook_output(
     harness: InterruptHarness,
@@ -599,7 +626,7 @@ pub fn format_hook_output(
 ) -> Value {
     let interrupts: Vec<&str> = deliveries
         .iter()
-        .filter(|d| d.kind == DeliveryKind::Interrupt as i32)
+        .filter(|d| matches!(d.kind(), DeliveryKind::Interrupt | DeliveryKind::AgentMessage))
         .map(|d| d.text.trim())
         .filter(|t| !t.is_empty())
         .collect();
@@ -641,20 +668,39 @@ pub fn format_hook_output(
     }
 }
 
-/// Execute the interrupt portion of `atuin hook <harness>` against the running daemon.
+/// Return the daemon's hook response when the user enabled interrupts or messaging.
 ///
 /// Strictly bounded by a short timeout and fails open with `{}` so a stopped/busy daemon can
 /// NEVER stall or break a harness turn.
-pub async fn handle_hook(harness: InterruptHarness, raw_input: &str, settings: &Settings) -> Value {
+pub async fn handle_hook(
+    agent: AnyHarness,
+    author: &str,
+    raw_input: &str,
+    settings: &Settings,
+) -> Option<Value> {
+    let harness = InterruptHarness::from_any(agent)?;
+    let background = is_interrupt_opted_in(settings);
+    // Other agents can run Claude Code's hooks under their own names.
+    let messaging = settings.threads.messaging
+        && author == agent.name()
+        && matches!(harness, InterruptHarness::ClaudeCode | InterruptHarness::Codex);
+    if !background && !messaging {
+        return None;
+    }
     let Ok(payload) = serde_json::from_str::<Value>(raw_input) else {
-        return json!({});
+        return Some(json!({}));
     };
     if harness == InterruptHarness::Opencode && non_empty_str(&payload, "session_id").is_none() {
-        return json!({});
+        return Some(json!({}));
     }
-    let plan = plan_hook(harness, &payload);
-    if plan.events.is_empty() && !plan.should_drain {
-        return json!({});
+    let plan = plan_hook(harness, &payload, background);
+    let live = if messaging {
+        live_hook(&plan, &payload)
+    } else {
+        None
+    };
+    if live.is_none() && !plan.should_drain && plan.events.is_empty() {
+        return Some(json!({}));
     }
 
     let timeout = match plan.budget {
@@ -674,9 +720,16 @@ pub async fn handle_hook(harness: InterruptHarness, raw_input: &str, settings: &
             let _ = client.ingest_event(ev).await;
         }
 
-        if plan.should_drain {
-            // CLI harnesses always drop toasts (`include_toasts = false`).
-            client.drain(plan.session_id, false).await.unwrap_or_default()
+        if plan.should_drain || live.is_some() {
+            client
+                .drain_hook(DrainRequest {
+                    session_id: plan.session_id,
+                    include_toasts: false,
+                    live,
+                    skip_interrupts: !plan.should_drain,
+                })
+                .await
+                .unwrap_or_default()
         } else {
             Vec::new()
         }
@@ -684,7 +737,7 @@ pub async fn handle_hook(harness: InterruptHarness, raw_input: &str, settings: &
     .await
     .unwrap_or_default();
 
-    format_hook_output(plan.harness, &plan.event_name, &res, plan.stop_guard_active)
+    Some(format_hook_output(plan.harness, &plan.event_name, &res, plan.stop_guard_active))
 }
 
 #[cfg(test)]
@@ -786,7 +839,7 @@ mod tests {
             "conversationId": "conv-1",
             "toolCall": { "name": "read_file", "args": { "Path": "/repo/foo.rs" } }
         });
-        let read_plan = plan_hook(InterruptHarness::Antigravity, &read_payload);
+        let read_plan = plan_hook(InterruptHarness::Antigravity, &read_payload, true);
         assert_eq!(read_plan.events, []);
         assert!(!read_plan.should_drain);
 
@@ -796,7 +849,7 @@ mod tests {
             "conversationId": "conv-1",
             "toolCall": { "name": "edit_file", "args": { "Path": "/repo/foo.rs" } }
         });
-        let edit_plan = plan_hook(InterruptHarness::Antigravity, &edit_payload);
+        let edit_plan = plan_hook(InterruptHarness::Antigravity, &edit_payload, true);
         assert_eq!(edit_plan.events.len(), 1);
         assert_eq!(edit_plan.events[0].kind, EventKind::ToolEdit as i32);
         assert_eq!(edit_plan.events[0].file_path.as_deref(), Some("/repo/foo.rs"));
@@ -808,7 +861,7 @@ mod tests {
             "terminationReason": "NO_TOOL_CALL",
             "continuationActive": true
         });
-        let stop_plan = plan_hook(InterruptHarness::Antigravity, &stop_payload);
+        let stop_plan = plan_hook(InterruptHarness::Antigravity, &stop_payload, true);
         assert!(stop_plan.stop_guard_active);
         assert!(!stop_plan.should_drain);
     }
@@ -821,7 +874,7 @@ mod tests {
             "cwd": "/repo",
             "prompt": "Fix the wal_checkpoint bug"
         });
-        let plan = plan_hook(InterruptHarness::ClaudeCode, &prompt);
+        let plan = plan_hook(InterruptHarness::ClaudeCode, &prompt, true);
         assert!(plan.should_drain);
         assert!(plan.allow_autostart);
         assert_eq!(plan.events.len(), 1);
@@ -832,10 +885,29 @@ mod tests {
             "session_id": "sess-9",
             "stop_hook_active": true
         });
-        let stop_plan = plan_hook(InterruptHarness::Codex, &stop_active);
+        let stop_plan = plan_hook(InterruptHarness::Codex, &stop_active, true);
         assert!(stop_plan.stop_guard_active);
         assert!(!stop_plan.should_drain);
         assert_eq!(stop_plan.events, []);
+    }
+
+    #[rstest]
+    #[case::prompt(json!({"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt": "hi"}), Some(Stage::Prompt))]
+    #[case::edit(json!({"hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "Edit", "tool_input": {"file_path": "x"}}), Some(Stage::Tool))]
+    #[case::stop(json!({"hook_event_name": "Stop", "session_id": "s"}), Some(Stage::Stop))]
+    #[case::guarded(json!({"hook_event_name": "Stop", "session_id": "s", "stop_hook_active": true}), Some(Stage::Close))]
+    #[case::start(json!({"hook_event_name": "SessionStart", "session_id": "s"}), Some(Stage::Close))]
+    #[case::anonymous(json!({"hook_event_name": "PreToolUse"}), None)]
+    #[case::subagent(json!({"hook_event_name": "Stop", "session_id": "s", "agent_id": "sub"}), None)]
+    #[case::failure(json!({"hook_event_name": "PostToolUseFailure", "session_id": "s"}), None)]
+    fn messaging_alone_skips_interrupt_events(
+        #[case] payload: Value,
+        #[case] stage: Option<Stage>,
+    ) {
+        let plan = plan_hook(InterruptHarness::Codex, &payload, false);
+        assert!(!plan.should_drain);
+        assert!(plan.events.is_empty());
+        assert_eq!(live_hook(&plan, &payload).map(|hook| hook.stage()), stage);
     }
 
     #[rstest]
@@ -847,7 +919,7 @@ mod tests {
             "tool_name": "Bash",
             "tool_input": { "command": "ls" }
         });
-        let plan = plan_hook(InterruptHarness::ClaudeCode, &subagent_pre);
+        let plan = plan_hook(InterruptHarness::ClaudeCode, &subagent_pre, true);
         assert!(!plan.should_drain);
 
         let child = json!({
@@ -858,7 +930,7 @@ mod tests {
             "tool_name": "Edit",
             "tool_input": { "file_path": "private.txt" }
         });
-        let plan = plan_hook(InterruptHarness::ClaudeCode, &child);
+        let plan = plan_hook(InterruptHarness::ClaudeCode, &child, true);
         assert!(plan.events.is_empty());
         assert!(!plan.should_drain);
 
@@ -867,7 +939,7 @@ mod tests {
             "session_id": "parent-sess-1",
             "agent_id": "subagent-abc"
         });
-        let stop_plan = plan_hook(InterruptHarness::Codex, &subagent_stop);
+        let stop_plan = plan_hook(InterruptHarness::Codex, &subagent_stop, true);
         assert!(stop_plan.stop_guard_active);
         assert!(!stop_plan.should_drain);
     }

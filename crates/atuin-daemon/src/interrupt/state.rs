@@ -120,6 +120,7 @@ impl EngineConfig {
 pub enum DeliveryKind {
     Toast,
     Interrupt,
+    AgentMessage,
 }
 
 /// Queued delivery ready to be drained by a harness hook or external plugin.
@@ -145,6 +146,7 @@ impl PendingDelivery {
         let markdown = match kind {
             DeliveryKind::Interrupt => format!("**[Atuin Interrupt]**\n\n{text}"),
             DeliveryKind::Toast => format!("**[Atuin FYI]** {text}"),
+            DeliveryKind::AgentMessage => text.clone(),
         };
         Self {
             id: Uuid::now_v7().to_string(),

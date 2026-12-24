@@ -1,6 +1,8 @@
 syntax = "proto3";
 package ai.interrupt;
 
+import "ai/agent.proto";
+
 enum EventKind {
   EVENT_KIND_UNSPECIFIED = 0;
   EVENT_KIND_SESSION_START = 1;
@@ -21,6 +23,7 @@ enum DeliveryKind {
   DELIVERY_KIND_UNSPECIFIED = 0;
   DELIVERY_KIND_TOAST = 1;
   DELIVERY_KIND_INTERRUPT = 2;
+  DELIVERY_KIND_AGENT_MESSAGE = 3;
 }
 
 enum ControlAction {
@@ -80,11 +83,55 @@ message DrainRequest {
   string session_id = 1;
   // When false (CLI harnesses), medium-signal toasts are dropped to protect prompt prefix caching.
   bool include_toasts = 2;
+  // Agent messages can be enabled independently of background interrupts.
+  LiveHook live = 3;
+  bool skip_interrupts = 4;
 }
 
 message DrainReply {
   repeated PendingDelivery deliveries = 1;
 }
+
+// Only a hook can open a turn or collect its messages.
+message LiveHook {
+  enum Stage {
+    STAGE_UNSPECIFIED = 0;
+    STAGE_PROMPT = 1;
+    STAGE_TOOL = 2;
+    STAGE_STOP = 3;
+    STAGE_CLOSE = 4;
+  }
+  ai.agent.HarnessKind harness = 1;
+  Stage stage = 2;
+  string cwd = 3;
+  optional string prompt = 4;
+}
+
+message LiveThread {
+  // This address expires when the turn ends.
+  string live_id = 1;
+  ai.agent.HarnessKind harness = 2;
+  string cwd = 3;
+  optional string preview = 4;
+  // The existing Atuin id, when this thread has been captured.
+  optional string session_id = 5;
+}
+
+message ListLiveThreadsRequest {
+  ai.agent.HarnessSession caller = 1;
+}
+
+message ListLiveThreadsReply {
+  repeated LiveThread threads = 1;
+}
+
+message SendMessageRequest {
+  ai.agent.HarnessSession caller = 1;
+  string live_id = 2;
+  string message = 3;
+}
+
+message SendMessageReply {}
 
 message PrepareRequest {
   string session_id = 1;
@@ -134,6 +181,8 @@ message ControlReply {
 service Interrupt {
   rpc IngestEvent(IngestEventRequest) returns (IngestEventReply);
   rpc Drain(DrainRequest) returns (DrainReply);
+  rpc ListLiveThreads(ListLiveThreadsRequest) returns (ListLiveThreadsReply);
+  rpc SendMessage(SendMessageRequest) returns (SendMessageReply);
   rpc Prepare(PrepareRequest) returns (PrepareReply);
   rpc RecordVerdict(VerdictRequest) returns (VerdictReply);
   rpc Control(ControlRequest) returns (ControlReply);

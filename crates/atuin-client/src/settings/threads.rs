@@ -1,4 +1,4 @@
-//! `[threads]`: capturing coding agents' threads, and the `atuin threads resume` picker.
+//! The `[threads]` settings control thread capture, live messaging and the resume picker.
 //!
 //! Before `[threads]`, these were `ai.capture_sessions`, `ai.capture_tools` and `[ai.sessions]`,
 //! which are still read for any it doesn't set (see `Settings::with_legacy_keys`).
@@ -136,6 +136,10 @@ pub struct Threads {
     /// tool's name.
     pub capture_tools: bool,
 
+    /// Let active Claude Code and Codex threads on this daemon exchange messages through MCP.
+    /// Agents can see each other's working directory and a short preview of the current prompt.
+    pub messaging: bool,
+
     /// The filter the picker opens in. Unset: `global`. A mode that can't apply here opens in
     /// `workspace` inside a git repository (`branch` on a detached `HEAD`), else in `global`; and
     /// `workspace` opens in `global` when the workspace has no threads at all.
@@ -164,6 +168,7 @@ impl Default for Threads {
         Self {
             enabled: false,
             capture_tools: true,
+            messaging: false,
             filter_mode: None,
             inline_height: None,
             resume_chooser: true,
@@ -185,6 +190,7 @@ mod tests {
             r#"
             enabled = true
             capture_tools = false
+            messaging = true
             filter_mode = "global"
             inline_height = 20
             resume_chooser = false
@@ -198,6 +204,7 @@ mod tests {
         .unwrap();
         assert!(parsed.enabled);
         assert!(!parsed.capture_tools);
+        assert!(parsed.messaging);
         assert_eq!(parsed.filter_mode, Some(AiSessionFilterMode::Global));
         assert_eq!(parsed.inline_height, Some(20));
         assert!(!parsed.resume_chooser);

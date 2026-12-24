@@ -192,13 +192,10 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
     }
 
     #[cfg(feature = "daemon")]
-    let interrupt = match interrupt::InterruptHarness::from_any(harness) {
-        Some(irq_harness)
-            if asks != Asks::DesktopContext && interrupt::is_interrupt_opted_in(settings) =>
-        {
-            Some(interrupt::handle_hook(irq_harness, &input, settings).await)
-        }
-        _ => None,
+    let interrupt = if asks == Asks::DesktopContext {
+        None
+    } else {
+        interrupt::handle_hook(harness, author, &input, settings).await
     };
     #[cfg(not(feature = "daemon"))]
     let interrupt = None;

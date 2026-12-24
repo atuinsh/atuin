@@ -1,5 +1,6 @@
 //! Client for the daemon's `ai.interrupt.Interrupt` gRPC service.
 
+use atuin_client::ai_session::HarnessSession;
 use atuin_client::settings::Settings;
 use tonic::transport::Channel;
 
@@ -45,15 +46,45 @@ impl InterruptClient {
         session_id: impl Into<String>,
         include_toasts: bool,
     ) -> Result<Vec<pb::PendingDelivery>, tonic::Status> {
-        let resp = self
-            .client
-            .drain(pb::DrainRequest {
-                session_id: session_id.into(),
-                include_toasts,
+        self.drain_hook(pb::DrainRequest {
+            session_id: session_id.into(),
+            include_toasts,
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn drain_hook(
+        &mut self,
+        request: pb::DrainRequest,
+    ) -> Result<Vec<pb::PendingDelivery>, tonic::Status> {
+        Ok(self.client.drain(request).await?.into_inner().deliveries)
+    }
+
+    pub async fn list_live_threads(
+        &mut self,
+        caller: HarnessSession,
+    ) -> Result<Vec<pb::LiveThread>, tonic::Status> {
+        let request = pb::ListLiveThreadsRequest {
+            caller: Some(caller.into()),
+        };
+        Ok(self.client.list_live_threads(request).await?.into_inner().threads)
+    }
+
+    pub async fn send_message(
+        &mut self,
+        caller: HarnessSession,
+        live_id: String,
+        message: String,
+    ) -> Result<(), tonic::Status> {
+        self.client
+            .send_message(pb::SendMessageRequest {
+                caller: Some(caller.into()),
+                live_id,
+                message,
             })
-            .await?
-            .into_inner();
-        Ok(resp.deliveries)
+            .await?;
+        Ok(())
     }
 
     pub async fn prepare(

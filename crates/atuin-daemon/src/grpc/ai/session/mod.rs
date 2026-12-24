@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use atuin_client::ai_session::{
-    Appended, HarnessSession, SearchTerms, SessionFilter, ThreadDeletion,
+    Appended, AtuinSessionId, HarnessSession, SearchTerms, SessionFilter, ThreadDeletion,
 };
 use atuin_common::harnesstools::session::SessionId;
 use atuin_common::harnesstools::session::pushed::PushedMessage;
@@ -69,6 +69,12 @@ impl Service {
             return Err(rebuilding_status(capture.recovery_progress()));
         }
         Ok(capture)
+    }
+
+    /// A live turn can exist before any of its messages have been captured.
+    pub(crate) async fn captured_id(&self, handle: &HarnessSession) -> Option<AtuinSessionId> {
+        let capture = self.recovered().ok()?;
+        Some(capture.get_session(handle).await.ok()??.atuin_id)
     }
 
     async fn opened(&self) -> Result<Arc<AiHarnessSessionCapture>, Status> {

@@ -2076,6 +2076,7 @@ impl Settings {
 
         let defaults = Config::builder()
             .set_default("threads.enabled", false)?
+            .set_default("threads.messaging", false)?
             .set_default("threads.capture_tools", true)?;
         legacy
             .into_iter()
@@ -2931,6 +2932,7 @@ mod tests {
     fn threads_default_off_with_tools() {
         let settings = parse_settings("");
         assert!(!settings.threads.enabled);
+        assert!(!settings.threads.messaging);
         assert!(settings.threads.capture_tools);
         assert!(settings.threads.resume_chooser);
     }
@@ -2978,6 +2980,7 @@ mod tests {
     fn threads_defaults_resolve() {
         let config = Settings::with_legacy_keys(config::Config::default()).unwrap();
         assert!(!config.get_bool("threads.enabled").unwrap());
+        assert!(!config.get_bool("threads.messaging").unwrap());
         assert!(config.get_bool("threads.capture_tools").unwrap());
     }
 

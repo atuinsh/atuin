@@ -434,70 +434,227 @@ async fn ai_session_rebuild_without_the_daemon_fails_and_touches_nothing(
 }
 
 #[cfg(feature = "ai")]
-#[rstest]
-#[tokio::test]
-async fn mcp_starts_the_daemon_only_for_daemon_tools(
-    daemon: Daemon,
-    #[values(false, true)] replacement: bool,
-    #[values(true, false)] autostart: bool,
-) {
+mod mcp {
     use std::process::Stdio;
 
     use serde_json::{Value, json};
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
+    use tokio::process::{Child, ChildStdout, Command};
 
-    daemon.env.write_config(&format!("[daemon]\nenabled = true\nautostart = {autostart}\n"));
-    let args: &[&str] = if replacement {
-        &["mcp", "serve-local", "2026-01-01T00:00:00Z"]
-    } else {
-        &["mcp"]
-    };
-    let mut server = tokio::process::Command::from(daemon.env.atuin(args))
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = server.stdin.take().unwrap();
-    let mut output = BufReader::new(server.stdout.take().unwrap()).lines();
-    let mut request = async |id: i32, method: &str, params: Value| {
-        let message = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
-        input.write_all(format!("{message}\n").as_bytes()).await.unwrap();
-        let line =
-            tokio::time::timeout(TIMEOUT, output.next_line()).await.unwrap().unwrap().unwrap();
-        let response: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["id"], id, "{response}");
-        if id == 1 {
-            input
+    use super::*;
+
+    struct Mcp {
+        server: Child,
+        output: Lines<BufReader<ChildStdout>>,
+        id: u32,
+    }
+
+    impl Mcp {
+        async fn start(command: std::process::Command, name: &str) -> Self {
+            let mut server = Command::from(command)
+                .kill_on_drop(true)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let output = BufReader::new(server.stdout.take().unwrap()).lines();
+            let mut client = Self {
+                server,
+                output,
+                id: 0,
+            };
+            let init = client
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion":"2025-06-18", "capabilities":{},
+                        "clientInfo":{"name":name, "version":"1"}
+                    }),
+                )
+                .await;
+            assert!(init["serverInfo"].is_object(), "{init}");
+            client
+                .server
+                .stdin
+                .as_mut()
+                .unwrap()
                 .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
                 .await
                 .unwrap();
+            client
         }
-        response["result"].clone()
-    };
-    let init = request(
-        1,
-        "initialize",
-        json!({
-            "protocolVersion":"2025-06-18", "capabilities":{},
-            "clientInfo":{"name":"test", "version":"1"}
-        }),
-    )
-    .await;
-    assert!(init["serverInfo"].is_object(), "{init}");
-    let history =
-        request(2, "tools/call", json!({"name":"atuin_history", "arguments":{"query":"xyz"}}))
-            .await;
-    assert_ne!(history["isError"], true, "{history}");
-    assert!(!daemon.env.socket().exists());
 
-    let result = request(
-        3,
-        "tools/call",
-        json!({"name":"atuin_output",
-        "arguments":{"history_id":"00000000000000000000000000000001"}}),
-    )
-    .await;
-    assert_eq!(daemon.env.socket().exists(), autostart, "{result}");
-    assert_eq!(result["isError"] == true, !autostart, "{result}");
+        async fn request(&mut self, method: &str, params: Value) -> Value {
+            self.id += 1;
+            let message = json!({"jsonrpc":"2.0", "id":self.id, "method":method, "params":params});
+            self.server
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .unwrap();
+            let line = tokio::time::timeout(TIMEOUT, self.output.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["id"], self.id, "{response}");
+            assert!(response["result"].is_object(), "{response}");
+            response["result"].clone()
+        }
+
+        async fn call(&mut self, name: &str, args: Value, meta: &Value) -> Result<String, String> {
+            let result = self
+                .request("tools/call", json!({"name":name,"arguments":args,"_meta":meta}))
+                .await;
+            let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+            if result["isError"] == true {
+                Err(text)
+            } else {
+                Ok(text)
+            }
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn mcp_starts_the_daemon_only_for_daemon_tools(
+        daemon: Daemon,
+        #[values(false, true)] replacement: bool,
+        #[values(true, false)] autostart: bool,
+    ) {
+        daemon.env.write_config(&format!("[daemon]\nenabled = true\nautostart = {autostart}\n"));
+        let args: &[&str] = if replacement {
+            &["mcp", "serve-local", "2026-01-01T00:00:00Z"]
+        } else {
+            &["mcp"]
+        };
+        let mut client = Mcp::start(daemon.env.atuin(args), "test").await;
+        client.call("atuin_history", json!({"query":"xyz"}), &json!({})).await.unwrap();
+        assert!(!daemon.env.socket().exists());
+
+        let result = client
+            .call(
+                "atuin_output",
+                json!({"history_id":"00000000000000000000000000000001"}),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(daemon.env.socket().exists(), autostart, "{result:?}");
+        assert_eq!(result.is_ok(), autostart, "{result:?}");
+    }
+
+    async fn hook(env: &FreshEnv, harness: &str, id: &str, mut event: Value) -> Value {
+        event["session_id"] = json!(id);
+        event["cwd"] = json!(env.home());
+        let stdout = with_input(env.atuin(&["hook", harness]), event).await;
+        serde_json::from_slice(&stdout).unwrap()
+    }
+
+    async fn with_input(command: std::process::Command, event: Value) -> Vec<u8> {
+        let mut process = Command::from(command)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        process.stdin.take().unwrap().write_all(event.to_string().as_bytes()).await.unwrap();
+        let output =
+            tokio::time::timeout(TIMEOUT, process.wait_with_output()).await.unwrap().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn live_threads_exchange_messages_through_hooks(
+        mut daemon: Daemon,
+        #[values(false, true)] capture: bool,
+    ) {
+        daemon.env.write_config(&format!(
+            "[daemon]\nenabled = true\nautostart = false\n[threads]\nmessaging = true\nenabled = \
+             {capture}\n",
+        ));
+        daemon.start_foreground().await;
+        let env = &daemon.env;
+        let mut codex = Mcp::start(env.atuin(&["mcp"]), "codex-mcp-client").await;
+        let mut command = env.atuin(&["mcp"]);
+        command.env("CLAUDE_CODE_SESSION_ID", "migration");
+        let mut claude = Mcp::start(command, "claude-code").await;
+        let meta = json!({"threadId":"api", "sessionId":"other"});
+
+        for (harness, id, prompt) in
+            [("codex", "api", "Update the API"), ("claude-code", "migration", "Write a migration")]
+        {
+            hook(env, harness, id, json!({"hook_event_name":"UserPromptSubmit","prompt":prompt}))
+                .await;
+            if capture {
+                let command =
+                    env.atuin(&["threads", "push", "--harness", harness, "--session", id]);
+                let message = json!({
+                    "v":1, "id":"m1", "role":"user", "cwd":env.home(),
+                    "content":[{"type":"text", "text":prompt}]
+                });
+                with_input(command, message).await;
+            }
+        }
+        let listed = codex.request("tools/list", json!({})).await;
+        let tools = listed["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "atuin_threads_send"));
+        assert!(
+            codex.call("atuin_threads_live", json!({}), &json!({"sessionId":"api"})).await.is_err()
+        );
+        let result = codex.call("atuin_threads_live", json!({}), &meta).await.unwrap();
+        let list: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(list["threads"].as_array().unwrap().len(), 1);
+        let target = &list["threads"][0];
+        assert_eq!(target["harness"], "claude-code");
+        assert_eq!(target["preview"], "Write a migration");
+        assert_eq!(target["session_id"].is_string(), capture, "{target}");
+        if capture {
+            let read = json!({"session_id":target["session_id"]});
+            let text = codex.call("atuin_threads_read", read, &meta).await.unwrap();
+            assert!(text.contains("Write a migration"), "{text}");
+        }
+        let message = json!({"live_id":target["live_id"], "message":"Which table?"});
+        codex.call("atuin_threads_send", message, &meta).await.unwrap();
+
+        let child = json!({"hook_event_name":"PreToolUse","tool_name":"Edit","agent_id":"child"});
+        assert_eq!(hook(env, "claude-code", "migration", child).await, json!({}));
+        let edit = json!({"hook_event_name":"PreToolUse","tool_name":"Edit"});
+        let answer = hook(env, "claude-code", "migration", edit).await;
+        let context = answer["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert!(context.contains("Which table?"), "{context}");
+        let after = json!({"hook_event_name":"PostToolUse","tool_name":"Edit"});
+        assert_eq!(hook(env, "claude-code", "migration", after).await, json!({}));
+
+        let result = claude.call("atuin_threads_live", json!({}), &json!({})).await.unwrap();
+        let list: Value = serde_json::from_str(&result).unwrap();
+        let sender = list["threads"][0]["live_id"].as_str().unwrap();
+        assert!(context.contains(sender), "{context}");
+        assert_eq!(context.contains("session_id="), capture, "{context}");
+        let from = &list["threads"][0]["session_id"];
+        if capture {
+            assert!(context.contains(from.as_str().unwrap()), "{context}");
+            assert_ne!(from, &target["session_id"]);
+        }
+        let reply = json!({"live_id":sender,"message":"The records table."});
+        claude.call("atuin_threads_send", reply.clone(), &json!({})).await.unwrap();
+        let stop = hook(env, "codex", "api", json!({"hook_event_name":"Stop"})).await;
+        assert_eq!(stop["decision"], "block", "{stop}");
+        let reason = stop["reason"].as_str().unwrap();
+        assert!(reason.contains("The records table."), "{reason}");
+        assert!(reason.contains(target["live_id"].as_str().unwrap()), "{reason}");
+        let end = json!({"hook_event_name":"Stop","stop_hook_active":true});
+        assert_eq!(hook(env, "codex", "api", end).await, json!({}));
+        assert!(claude.call("atuin_threads_send", reply, &json!({})).await.is_err());
+        if capture {
+            let read = json!({"session_id":from});
+            let text = claude.call("atuin_threads_read", read, &json!({})).await.unwrap();
+            assert!(text.contains("Update the API"), "{text}");
+        }
+    }
 }

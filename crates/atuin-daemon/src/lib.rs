@@ -257,10 +257,12 @@ pub async fn boot(
     let history_service = HistoryServer::new(history);
     // A push's message can be one large line (a tool's whole result), clipped only in capture.
     #[cfg(feature = "ai")]
-    let ai_session_service = AiSessionServer::new(sessions).max_decoding_message_size(usize::MAX);
+    let ai_session_service =
+        AiSessionServer::new(sessions.clone()).max_decoding_message_size(usize::MAX);
     #[cfg(feature = "ai")]
-    let interrupt_service =
-        InterruptServer::new(grpc::InterruptService::new(interrupt_engine.clone()));
+    let interrupt_service = InterruptServer::new(
+        grpc::InterruptService::new(interrupt_engine.clone()).with_threads(sessions),
+    );
 
     // Start all components first (so gRPC services can work)
     daemon.start_components().await?;

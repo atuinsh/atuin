@@ -511,7 +511,8 @@ mod tests {
         // The writer's background indexer can still publish a commit to the WAL after append.
         writer.close().await;
         let after = source.stamp();
-        source.search(&roots("")).await.unwrap();
+        assert!(after.is_some());
+        assert_eq!(source.search(&roots("")).await.unwrap().len(), 1);
         assert_eq!(source.stamp(), after, "reading changes nothing");
     }
 
