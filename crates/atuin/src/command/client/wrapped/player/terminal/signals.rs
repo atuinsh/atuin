@@ -129,9 +129,6 @@ mod tests {
         }
     }
 
-    /// The environment variable that makes the test below run as the child that stops its group.
-    const CHILD: &str = "ATUIN_TEST_STOP_PROCESS_GROUP_CHILD";
-
     /// A child that starts a `sleep` in its group and then calls [`stop_process`] stops the
     /// `sleep` as well.
     #[cfg(target_os = "linux")]
@@ -140,34 +137,50 @@ mod tests {
         use std::io::{BufRead, BufReader};
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
+        use std::sync::mpsc;
         use std::time::Instant;
 
         use rustix::process::{Pid, kill_process_group};
 
-        if atuin_common::env::var_os(CHILD).is_some() {
-            // The parent kills the group, which ends the sleeper.
+        use crate::command::client::wrapped::player::terminal::test_child;
+
+        const TEST: &str = concat!(module_path!(), "::stopping_the_process_stops_its_group");
+        if test_child::is_child(TEST) {
+            // The parent kills the group, which ends the sleeper. The id goes to stderr because
+            // the test harness writes its progress to stdout, sometimes without ending the line.
             let sleeper = Command::new("sleep").arg("60").spawn().expect("sleep").id();
-            println!("sleeper={sleeper}");
+            eprintln!("sleeper={sleeper}");
             super::stop_process().expect("the stop");
             return;
         }
 
-        // The name that the test harness knows this test by lacks the crate prefix.
-        let name = concat!(module_path!(), "::stopping_the_process_stops_its_group");
-        let name = name.split_once("::").expect("a crate prefix").1;
-        let mut child = Command::new(std::env::current_exe().expect("the test binary"))
-            .args(["--exact", name, "--nocapture"])
-            .env(CHILD, "1")
+        let mut child = test_child::command(TEST)
+            .arg("--nocapture")
             .process_group(0)
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("the child");
-        let sleeper = BufReader::new(child.stdout.take().expect("stdout"))
-            .lines()
-            .map_while(Result::ok)
-            .find_map(|line| line.strip_prefix("sleeper=")?.parse::<u32>().ok())
-            .expect("the sleeper's id");
         let group = Pid::from_raw(child.id().cast_signed()).expect("a group id");
+        let stderr = BufReader::new(child.stderr.take().expect("stderr"));
+        // The child stops itself and keeps its stderr open, so the pipe never ends. Only a timeout
+        // can therefore tell that the id never came.
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let sleeper = stderr.lines().map_while(Result::ok).find_map(|line| {
+                let (_, sleeper) = line.split_once("sleeper=")?;
+                sleeper.trim().parse::<u32>().ok()
+            });
+            let _ = sender.send(sleeper);
+        });
+        let sleeper = match receiver.recv_timeout(Duration::from_secs(10)) {
+            Ok(Some(sleeper)) => sleeper,
+            other => {
+                let _ = kill_process_group(group, Signal::KILL);
+                let _ = child.wait();
+                panic!("the child never reported the sleeper's id: {other:?}");
+            }
+        };
 
         let state = |pid: u32| {
             let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
