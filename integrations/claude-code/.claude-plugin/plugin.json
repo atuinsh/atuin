@@ -1,0 +1,9 @@
+{
+  "name": "atuin-hooks",
+  "author": {
+    "name": "Atuin"
+  },
+  "homepage": "https://atuin.sh",
+  "repository": "https://github.com/atuinsh/atuin",
+  "license": "MIT"
+}
