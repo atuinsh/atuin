@@ -171,6 +171,20 @@ async fn run_the_test(db: &dyn DynDatabase) -> eyre::Result<()> {
     assert_eq!(recs[0].idx, 4); // check the head record is idx 4
     assert_eq!(recs.last().unwrap().idx, 6);
 
+    // A replay mixed with new records across insert chunks must preserve the first record.
+    let batch_host = Host::new(HostId(uuid_v7()));
+    let batch: Vec<_> = (0..205).map(|idx| generate_record(&batch_host, idx)).collect();
+    db.add_records(&user, &[]).await?;
+    db.add_records(&user, &batch[..101]).await?;
+    db.add_records(&user, &batch).await?;
+    let saved = db
+        .next_records(&user, &RecordSeriesKey::new(batch_host.id, RecordTag::History), None, 205)
+        .await?;
+    assert_eq!(saved.len(), batch.len());
+    for (stored, original) in saved.iter().zip(&batch) {
+        assert_eq!((stored.idx, stored.id), (original.idx, original.id));
+    }
+
     // delete_store
     db.delete_store(&user).await?;
     let recs = db
