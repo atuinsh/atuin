@@ -2533,6 +2533,12 @@ fn hangul_jamo(c: char) -> HangulJamo {
     }
 }
 
+/// Whether `c` is a precomposed Hangul syllable without a trailing consonant. NFC completes
+/// such a syllable with a following trailing Jamo.
+fn hangul_lv_syllable(c: char) -> bool {
+    matches!(c, '\u{AC00}'..='\u{D7A3}') && (u32::from(c) - 0xAC00).is_multiple_of(28)
+}
+
 /// The byte ranges of the tokens in folded text. Every CJK character is a token of its own,
 /// every run of other alphanumerics is one token, and kept kana marks stay with their token.
 fn folded_token_ranges(folded: &str) -> Vec<std::ops::Range<usize>> {
@@ -2659,7 +2665,14 @@ fn fts_token_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
         }
         token = match class {
             RawChar::Alnum => Some((i, TokenKind::Alnum)),
-            RawChar::Cjk => Some((i, TokenKind::Cjk)),
+            RawChar::Cjk => {
+                let kind = if hangul_lv_syllable(c) {
+                    TokenKind::HangulLv
+                } else {
+                    TokenKind::Cjk
+                };
+                Some((i, kind))
+            }
             RawChar::HangulLeading => Some((i, TokenKind::HangulLeading)),
             RawChar::HangulVowel | RawChar::HangulTrailing => Some((i, TokenKind::Cjk)),
             RawChar::Mark | RawChar::Split => None,
@@ -4377,6 +4390,8 @@ mod tests {
     #[case::mixed("修复login问题")]
     #[case::kana("か\u{3099}っこう デバッグ")]
     #[case::hangul_nfd("\u{1100}\u{1161}\u{1102}\u{1161}")]
+    #[case::hangul_nfd_trailing("\u{1100}\u{1161}\u{11A8}")]
+    #[case::hangul_mixed("\u{AC00}\u{11A8}")]
     #[case::hangul_nfc("가나")]
     #[case::diacritics("Café\u{301}s 北京")]
     fn token_spans_agree_with_folded_tokens(#[case] text: &str) {
@@ -4847,6 +4862,7 @@ mod tests {
     )]
     #[case::cjk_and_latin(SearchTerms::All(words("login")), "修复login问题", "修复[login]问题")]
     #[case::kana_nfd(SearchTerms::All(words("が")), "か\u{3099}", "[か\u{3099}]")]
+    #[case::hangul_mixed(SearchTerms::All(words("각")), "\u{AC00}\u{11A8}", "[가\u{11A8}]")]
     #[case::unvoiced_kana_does_not_match_voiced(
         SearchTerms::All(words("か")),
         "か\u{3099}",
