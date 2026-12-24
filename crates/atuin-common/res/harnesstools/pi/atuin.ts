@@ -79,6 +79,7 @@ function sessionStarted(sessionId: string, cwd: string): Promise<void> {
 			const child = spawn(ATUIN, ["hook", ATUIN_AUTHOR], {
 				cwd,
 				stdio: ["pipe", "ignore", "ignore"],
+				windowsHide: true,
 			});
 			const timer = setTimeout(() => child.kill("SIGKILL"), ATUIN_TIMEOUT_MS);
 			const settle = () => {
@@ -114,6 +115,7 @@ function promptContext(sessionId: string, cwd: string): Promise<string> {
 			const child = spawn(ATUIN, ["hook", ATUIN_AUTHOR], {
 				cwd,
 				stdio: ["pipe", "pipe", "ignore"],
+				windowsHide: true,
 			});
 			timer = setTimeout(() => {
 				child.kill("SIGKILL");

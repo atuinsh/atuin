@@ -133,7 +133,7 @@ function atuin(args: string[], cwd: string, input?: string, timeout = ATUIN_TIME
 		let child: ReturnType<typeof spawn>;
 		try {
 			const stdin = input === undefined ? "ignore" : "pipe";
-			child = spawn(ATUIN, args, { cwd, stdio: [stdin, "pipe", "ignore"] });
+			child = spawn(ATUIN, args, { cwd, stdio: [stdin, "pipe", "ignore"], windowsHide: true });
 		} catch {
 			resolve({ code: null, stdout: "" });
 			return;
@@ -184,6 +184,7 @@ function promptContext(sessionId: string, cwd: string): Promise<string> {
 			const child = spawn(ATUIN, ["hook", ATUIN_AUTHOR], {
 				cwd,
 				stdio: ["pipe", "pipe", "ignore"],
+				windowsHide: true,
 			});
 			// Settles before the kill because a child that left the pipe to a
 			// grandchild closes only once the grandchild exits.
