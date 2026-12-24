@@ -43,7 +43,7 @@ use super::{QueryTerms, prefix_successor};
 ///
 /// [`fts_fold`]: super::fts_fold
 /// [`folded_tokens`]: super::folded_tokens
-const FORMAT: &str = "1";
+const FORMAT: &str = "2";
 
 fn sort_order() -> IndexSortByField {
     IndexSortByField {

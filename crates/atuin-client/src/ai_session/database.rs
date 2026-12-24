@@ -2445,48 +2445,225 @@ fn prefix_successor(prefix: &str) -> Option<String> {
     None
 }
 
-/// Fold case and strip combining marks for indexing, matching and highlighting.
+/// Whether `c` is one of the two combining marks that distinguish Japanese kana: the voiced
+/// sound mark (dakuten) and the semi-voiced sound mark (handakuten).
+fn is_kana_mark(c: char) -> bool {
+    matches!(c, '\u{3099}' | '\u{309A}')
+}
+
+/// Fold case and strip combining marks for indexing, matching and highlighting. The kana marks
+/// stay, so kana that differ only by voicing fold to different text.
 fn fts_fold(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
     use unicode_normalization::UnicodeNormalization as _;
     use unicode_normalization::char::is_combining_mark;
-    text.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
+    // NFD splits voiced and semi-voiced kana into a base kana and one of the two marks that the
+    // filter keeps. NFC then puts them back together, and Hangul syllables recompose too.
+    text.nfd()
+        .filter(|c| !is_combining_mark(*c) || is_kana_mark(*c))
+        .nfc()
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
-/// The folded alphanumeric runs in the text. Cap individual tokens at a character
-/// boundary so Tantivy never discards an oversized term from a pasted blob.
+/// Whether `c` is a CJK character. Chinese, Japanese and Korean text runs without spaces
+/// between words, so each CJK character is a token of its own.
+fn is_cjk(c: char) -> bool {
+    c.is_alphanumeric()
+        && matches!(
+            u32::from(c),
+            // Hangul Jamo and syllables
+            0x1100..=0x11FF
+                | 0xA960..=0xA97F
+                | 0xAC00..=0xD7AF
+                | 0xD7B0..=0xD7FF
+                | 0x3130..=0x318F
+                | 0xFFA0..=0xFFDC
+                // CJK radicals, symbols and strokes
+                | 0x2E80..=0x2EFF
+                | 0x2F00..=0x2FDF
+                | 0x3000..=0x303F
+                | 0x31C0..=0x31EF
+                // Hiragana and Katakana, including halfwidth Katakana
+                | 0x3040..=0x309F
+                | 0x30A0..=0x30FF
+                | 0x31F0..=0x31FF
+                | 0xFF65..=0xFF9F
+                | 0x1B000..=0x1B2FF
+                // Bopomofo, Kanbun and enclosed or compatibility CJK
+                | 0x3100..=0x312F
+                | 0x3190..=0x319F
+                | 0x31A0..=0x31BF
+                | 0x3200..=0x32FF
+                | 0x3300..=0x33FF
+                | 0xF900..=0xFAFF
+                | 0xFE30..=0xFE4F
+                | 0x1F200..=0x1F2FF
+                // CJK Unified Ideographs and their extensions
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0x20000..=0x3FFFF
+        )
+}
+
+/// Whether `token` is a single CJK character. A loose search matches such a token exactly.
+fn is_cjk_unigram(token: &str) -> bool {
+    let mut chars = token.chars();
+    chars.next().is_some_and(is_cjk) && chars.next().is_none()
+}
+
+/// The Hangul Jamo that NFC composes into one syllable: the leading consonant, the vowel and
+/// the optional trailing consonant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HangulJamo {
+    None,
+    Leading,
+    Vowel,
+    Trailing,
+}
+
+fn hangul_jamo(c: char) -> HangulJamo {
+    match c {
+        '\u{1100}'..='\u{1112}' => HangulJamo::Leading,
+        '\u{1161}'..='\u{1175}' => HangulJamo::Vowel,
+        '\u{11A8}'..='\u{11C2}' => HangulJamo::Trailing,
+        _ => HangulJamo::None,
+    }
+}
+
+/// The byte ranges of the tokens in folded text. Every CJK character is a token of its own,
+/// every run of other alphanumerics is one token, and kept kana marks stay with their token.
+fn folded_token_ranges(folded: &str) -> Vec<std::ops::Range<usize>> {
+    use unicode_normalization::char::is_combining_mark;
+    let mut ranges = Vec::new();
+    let mut start = None;
+    let mut in_alnum = false;
+    for (i, c) in folded.char_indices().chain(std::iter::once((folded.len(), ' '))) {
+        if is_combining_mark(c) && start.is_some() {
+            continue;
+        }
+        if is_cjk(c) {
+            if let Some(from) = start.take() {
+                ranges.push(from..i);
+            }
+            start = Some(i);
+            in_alnum = false;
+            continue;
+        }
+        if c.is_alphanumeric() && !is_combining_mark(c) {
+            if start.is_none() || !in_alnum {
+                if let Some(from) = start.take() {
+                    ranges.push(from..i);
+                }
+                start = Some(i);
+                in_alnum = true;
+            }
+            continue;
+        }
+        if let Some(from) = start.take() {
+            ranges.push(from..i);
+            in_alnum = false;
+        }
+    }
+    ranges
+}
+
+/// The folded tokens in the text. Cap individual tokens at a character boundary so Tantivy
+/// never discards an oversized term from a pasted blob.
 fn folded_tokens(folded: &str) -> impl Iterator<Item = &str> {
-    folded
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(|t| &t[..t.floor_char_boundary(tantivy::tokenizer::MAX_TOKEN_LEN)])
+    folded_token_ranges(folded).into_iter().map(move |range| {
+        let token = &folded[range];
+        &token[..token.floor_char_boundary(tantivy::tokenizer::MAX_TOKEN_LEN)]
+    })
 }
 
 fn fts_tokens(text: &str) -> impl Iterator<Item = String> + use<> {
     folded_tokens(&fts_fold(text)).map(str::to_owned).collect::<Vec<_>>().into_iter()
 }
 
-/// The byte ranges of `text`'s tokens, each with its folded form.
-fn fts_token_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenKind {
+    Alnum,
+    Cjk,
+    HangulLeading,
+    HangulLv,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawChar {
+    Alnum,
+    Cjk,
+    HangulLeading,
+    HangulVowel,
+    HangulTrailing,
+    Mark,
+    Split,
+}
+
+fn raw_char_class(c: char) -> RawChar {
     use unicode_normalization::char::is_combining_mark;
-    let is_token = |c: char| c.is_alphanumeric() || is_combining_mark(c);
+    if is_combining_mark(c) {
+        return RawChar::Mark;
+    }
+    if is_cjk(c) {
+        return match hangul_jamo(c) {
+            HangulJamo::Leading => RawChar::HangulLeading,
+            HangulJamo::Vowel => RawChar::HangulVowel,
+            HangulJamo::Trailing => RawChar::HangulTrailing,
+            HangulJamo::None => RawChar::Cjk,
+        };
+    }
+    if c.is_alphanumeric() {
+        RawChar::Alnum
+    } else {
+        RawChar::Split
+    }
+}
+
+/// The byte ranges of `text`'s tokens, each with its folded form. The tokens are the ones
+/// [`folded_tokens`] finds in the folded text; a decomposed Hangul syllable stays one token.
+fn fts_token_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
     let mut spans = Vec::new();
-    let mut start = None;
-    for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
-        match (start, is_token(c)) {
-            (None, true) => start = Some(i),
-            (Some(from), false) => {
-                start = None;
-                let mut folded = fts_fold(&text[from..i]);
-                folded.truncate(folded.floor_char_boundary(tantivy::tokenizer::MAX_TOKEN_LEN));
-                if !folded.is_empty() {
-                    spans.push((from..i, folded));
-                }
-            }
-            _ => {}
+    let mut token: Option<(usize, TokenKind)> = None;
+    let flush = |spans: &mut Vec<(std::ops::Range<usize>, String)>, from: usize, to: usize| {
+        let mut folded = fts_fold(&text[from..to]);
+        folded.truncate(folded.floor_char_boundary(tantivy::tokenizer::MAX_TOKEN_LEN));
+        if !folded.is_empty() {
+            spans.push((from..to, folded));
         }
+    };
+    for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        let class = raw_char_class(c);
+        if class == RawChar::Mark && token.is_some() {
+            continue;
+        }
+        if class == RawChar::Alnum && token.is_some_and(|(_, kind)| kind == TokenKind::Alnum) {
+            continue;
+        }
+        if class == RawChar::HangulVowel
+            && token.is_some_and(|(_, kind)| kind == TokenKind::HangulLeading)
+        {
+            token = token.map(|(from, _)| (from, TokenKind::HangulLv));
+            continue;
+        }
+        if class == RawChar::HangulTrailing
+            && token.is_some_and(|(_, kind)| kind == TokenKind::HangulLv)
+        {
+            token = token.map(|(from, _)| (from, TokenKind::Cjk));
+            continue;
+        }
+        if let Some((from, _)) = token.take() {
+            flush(&mut spans, from, i);
+        }
+        token = match class {
+            RawChar::Alnum => Some((i, TokenKind::Alnum)),
+            RawChar::Cjk => Some((i, TokenKind::Cjk)),
+            RawChar::HangulLeading => Some((i, TokenKind::HangulLeading)),
+            RawChar::HangulVowel | RawChar::HangulTrailing => Some((i, TokenKind::Cjk)),
+            RawChar::Mark | RawChar::Split => None,
+        };
     }
     spans
 }
@@ -2526,7 +2703,13 @@ impl QueryTerms {
     fn from_parts<'a>(parts: impl IntoIterator<Item = (&'a str, bool)>, any: bool) -> Self {
         let phrases = parts
             .into_iter()
-            .map(|(term, prefix)| (fts_tokens(term).collect::<Vec<_>>(), prefix))
+            .map(|(term, prefix)| {
+                let words = fts_tokens(term).collect::<Vec<_>>();
+                // A CJK unigram is a whole token, so prefix expansion would only build a regex
+                // phrase that matches the same single token.
+                let prefix = prefix && !words.last().is_some_and(|word| is_cjk_unigram(word));
+                (words, prefix)
+            })
             .filter(|(phrase, _)| !phrase.is_empty())
             .collect();
         Self { phrases, any }
@@ -2653,7 +2836,8 @@ mod tests {
     use super::{
         AiSessionDatabase, Appended, AtuinSessionId, COMPRESS_THRESHOLD, ContentFormat, DbError,
         IdKey, Interned, PAGE_SIZE, PreparedMessage, QueryTerms, TitleSource, Uuid,
-        WAL_CHECKPOINT_BYTES, prefix_successor,
+        WAL_CHECKPOINT_BYTES, folded_tokens, fts_fold, fts_token_spans, fts_tokens,
+        prefix_successor,
     };
     use crate::ai_session::{
         ContentBlocks, HarnessKind, HarnessSession, Message, MessageRole, NativeSessionId,
@@ -4151,7 +4335,138 @@ mod tests {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         db.append(&message_in(&sample_handle(), 0, "café エラー logs")).await.unwrap();
         assert_eq!(search(&db, "cafe").await.len(), 1, "unicode61 folds diacritics");
-        assert_eq!(search(&db, "エラー").await.len(), 1, "a whole CJK token is matchable");
+        assert_eq!(search(&db, "エラー").await.len(), 1, "CJK text is matchable");
+    }
+
+    /// Kana that differ only by a voiced or semi-voiced mark are different words. Folding keeps
+    /// the marks, and the NFC and NFD spellings of a kana fold to the same text.
+    #[rstest]
+    #[case::dakuten("デバッグ", "デバッグ", "テハック")]
+    #[case::handakuten("ぱん", "ぱん", "はん")]
+    #[case::voiced("ばん", "ばん", "はん")]
+    #[case::hiragana_voiced("がっこう", "がっこう", "かっこう")]
+    fn kana_marks_survive_folding(#[case] text: &str, #[case] same: &str, #[case] different: &str) {
+        use unicode_normalization::UnicodeNormalization as _;
+
+        let folded = fts_fold(text);
+        assert_eq!(folded, same);
+        assert_eq!(fts_fold(same), folded);
+        assert_ne!(folded, fts_fold(different));
+        let nfd: String = same.nfd().collect();
+        assert_eq!(fts_fold(&nfd), folded, "NFD input folds like NFC input");
+    }
+
+    /// Chinese and Japanese text runs without spaces between words, so each CJK character is
+    /// its own token and a run of other alphanumerics stays one token.
+    #[rstest]
+    #[case::chinese("我们正在修复登录问题", &["我", "们", "正", "在", "修", "复", "登", "录", "问", "题"])]
+    #[case::japanese("このバグを修正する", &["こ", "の", "バ", "グ", "を", "修", "正", "す", "る"])]
+    #[case::mixed("修复login问题", &["修", "复", "login", "问", "题"])]
+    #[case::kana_marks("デバッグ", &["デ", "バ", "ッ", "グ"])]
+    #[case::hangul("가나다", &["가", "나", "다"])]
+    #[case::punctuation("修复，登录。", &["修", "复", "登", "录"])]
+    fn cjk_text_is_tokenized_by_character(#[case] text: &str, #[case] expected: &[&str]) {
+        let tokens: Vec<String> = fts_tokens(text).collect();
+        assert_eq!(tokens, expected);
+    }
+
+    /// The spans that highlighting marks and the tokens that the index holds agree on every
+    /// script, including decomposed Hangul.
+    #[rstest]
+    #[case::chinese("我们正在修复登录问题")]
+    #[case::mixed("修复login问题")]
+    #[case::kana("か\u{3099}っこう デバッグ")]
+    #[case::hangul_nfd("\u{1100}\u{1161}\u{1102}\u{1161}")]
+    #[case::hangul_nfc("가나")]
+    #[case::diacritics("Café\u{301}s 北京")]
+    fn token_spans_agree_with_folded_tokens(#[case] text: &str) {
+        let spans: Vec<String> =
+            fts_token_spans(text).into_iter().map(|(_, token)| token).collect();
+        let tokens: Vec<String> = fts_tokens(text).collect();
+        let folded: Vec<String> = folded_tokens(&fts_fold(text)).map(str::to_owned).collect();
+        assert_eq!(spans, tokens);
+        assert_eq!(tokens, folded);
+    }
+
+    /// A word inside an unspaced CJK clause matches, including a single character and a query
+    /// that crosses from CJK into Latin letters.
+    #[rstest]
+    #[case::chinese_word("我们正在修复登录问题", "登录")]
+    #[case::chinese_clause("我们正在修复登录问题", "修复登录")]
+    #[case::chinese_character("我们正在修复登录问题", "修")]
+    #[case::japanese_word("このバグを修正する", "修正")]
+    #[case::japanese_katakana("このバグを修正する", "バグ")]
+    #[case::japanese_character("このバグを修正する", "を")]
+    #[case::latin_inside_cjk("修复login问题", "login")]
+    #[case::cjk_then_latin("修复login问题", "修复login")]
+    #[case::latin_then_cjk("修复login问题", "login问题")]
+    #[case::kana_word("デバッグ", "バッグ")]
+    #[case::kana_word_alone("バグ", "バグ")]
+    #[case::korean_word("로그인문제", "로그인")]
+    #[tokio::test]
+    async fn words_inside_unspaced_cjk_text_are_searchable(
+        #[case] body: &str,
+        #[case] query: &str,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        db.append(&message_in(&sample_handle(), 0, body)).await.unwrap();
+        assert_eq!(search(&db, query).await.len(), 1, "query {query:?} in body {body:?}");
+    }
+
+    /// Querying a word that differs only by a kana mark does not match another word.
+    #[rstest]
+    #[case::dakuten("デバッグ", "テハック")]
+    #[case::handakuten("ぱん", "はん")]
+    #[case::voiced("ばん", "はん")]
+    #[case::handakuten_vs_voiced("ぱん", "ばん")]
+    #[case::hiragana_nfd_body("か\u{3099}っこう", "かっこう")]
+    #[tokio::test]
+    async fn kana_marks_are_not_stripped_when_matching(#[case] body: &str, #[case] query: &str) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        db.append(&message_in(&sample_handle(), 0, body)).await.unwrap();
+        assert!(search(&db, query).await.is_empty(), "query {query:?} must not match {body:?}");
+    }
+
+    /// NFC and NFD spellings of the same kana match each other.
+    #[rstest]
+    #[case::nfd_body("か\u{3099}っこう", "がっこう")]
+    #[case::nfc_body("がっこう", "か\u{3099}っこう")]
+    #[tokio::test]
+    async fn nfc_and_nfd_kana_match_each_other(#[case] body: &str, #[case] query: &str) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        db.append(&message_in(&sample_handle(), 0, body)).await.unwrap();
+        assert_eq!(search(&db, query).await.len(), 1, "query {query:?} in body {body:?}");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn cjk_words_match_in_session_titles() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let mut msg = message_in(&sample_handle(), 0, "unrelated body");
+        msg.session_title = Some("修复登录问题".into());
+        db.append(&msg).await.unwrap();
+        assert_eq!(search(&db, "登录").await.len(), 1);
+        assert_eq!(search(&db, "修复登录").await.len(), 1);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn any_term_search_finds_words_inside_cjk_text() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        db.append(&message_in(&sample_handle(), 0, "我们正在修复登录问题")).await.unwrap();
+        for terms in [&["登录", "missing"][..], &["修", "missing"][..]] {
+            let hits: Vec<_> = search_in(&db, terms, None, true).try_collect().await.unwrap();
+            assert_eq!(hits.len(), 1, "any-term query {terms:?}");
+        }
+    }
+
+    /// A loose search expands the last token of each term as a prefix. A CJK unigram is
+    /// already a whole token, so the loose search keeps it exact.
+    #[rstest]
+    fn loose_cjk_unigrams_are_not_prefix_expanded() {
+        let terms = QueryTerms::parse(&SearchTerms::Any(words("登录 foo")));
+        let prefixes: Vec<bool> = terms.phrases.iter().map(|(_, prefix)| *prefix).collect();
+        assert_eq!(prefixes, [false, true]);
     }
 
     #[rstest]
@@ -4519,6 +4834,28 @@ mod tests {
         SearchTerms::All(words("foo-bar")),
         "foo bar foo baz",
         "[foo] [bar] foo baz"
+    )]
+    #[case::cjk_chinese(
+        SearchTerms::All(words("登录")),
+        "我们正在修复登录问题",
+        "我们正在修复[登][录]问题"
+    )]
+    #[case::cjk_japanese(
+        SearchTerms::All(words("修正")),
+        "このバグを修正する",
+        "このバグを[修][正]する"
+    )]
+    #[case::cjk_and_latin(SearchTerms::All(words("login")), "修复login问题", "修复[login]问题")]
+    #[case::kana_nfd(SearchTerms::All(words("が")), "か\u{3099}", "[か\u{3099}]")]
+    #[case::unvoiced_kana_does_not_match_voiced(
+        SearchTerms::All(words("か")),
+        "か\u{3099}",
+        "か\u{3099}"
+    )]
+    #[case::dakuten_does_not_match_unvoiced(
+        SearchTerms::All(words("テハック")),
+        "デバッグ",
+        "デバッグ"
     )]
     #[case::stray_markers_are_stripped(SearchTerms::All(words("x")), "a\u{E000}b x", "ab [x]")]
     #[case::typed_only_the_last_term_a_prefix(

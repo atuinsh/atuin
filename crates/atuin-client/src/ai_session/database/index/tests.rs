@@ -81,6 +81,38 @@ async fn the_worker_publishes_searchable_rows_for_an_independent_reader(home: Te
     assert_eq!(search(&reader, "telescope").await.len(), 1);
 }
 
+/// CJK words, including a loose query and a query that crosses from CJK into Latin, find the
+/// same rows through the Tantivy index and through a scan of every message.
+#[rstest]
+#[case::chinese_word("我们正在修复登录问题", SearchTerms::All(vec!["登录".into()]), 1)]
+#[case::chinese_loose("我们正在修复登录问题", SearchTerms::Any(vec!["登录".into(), "missing".into()]), 1)]
+#[case::japanese("このバグを修正する", SearchTerms::Typed("修正".into()), 1)]
+#[case::latin_in_cjk("修复login问题", SearchTerms::Typed("login".into()), 1)]
+#[case::cjk_then_latin_prefix("修复login问题", SearchTerms::Typed("修复login".into()), 1)]
+#[case::kana("デバッグ", SearchTerms::Typed("バッグ".into()), 1)]
+#[case::kana_loose("デバッグ", SearchTerms::Any(vec!["バッグ".into()]), 1)]
+#[case::unvoiced_kana("デバッグ", SearchTerms::Typed("テハック".into()), 0)]
+#[case::unvoiced_kana_loose("デバッグ", SearchTerms::Any(vec!["テハック".into()]), 0)]
+#[tokio::test]
+async fn cjk_search_agrees_between_the_index_and_a_scan(
+    home: TempDir,
+    #[case] body: &str,
+    #[case] terms: SearchTerms,
+    #[case] expected: usize,
+) {
+    let indexed = writer(&home).await;
+    let scanned = AiSessionDatabase::in_memory().await.unwrap();
+    for db in [&indexed, &scanned] {
+        db.append(&message_in(&sample_handle(), 1, body)).await.unwrap();
+    }
+    publish(&home).await;
+    let filter = SessionFilter::default();
+    let from_index = found(&indexed, &terms, &filter).await;
+    let from_scan = found(&scanned, &terms, &filter).await;
+    assert_eq!(from_index, from_scan, "the index and a scan disagree on {terms:?}");
+    assert_eq!(from_index.len(), expected, "{terms:?} in {body:?}");
+}
+
 #[rstest]
 #[case::short(0)]
 #[case::long(1000)]
@@ -470,7 +502,7 @@ fn what_an_index_holds_is_tied_to_its_format() {
             worker::normalize("Café\u{301}s: don't-STOP crates/Straße_42 北京").as_str()
         ),
         (
-            "1",
+            "2",
             vec![
                 ("id", false, true),
                 ("session", true, false),
@@ -479,7 +511,7 @@ fn what_an_index_holds_is_tied_to_its_format() {
                 ("title", true, false),
                 ("meta", true, false),
             ],
-            "cafes don t stop crates straße 42 北京",
+            "cafes don t stop crates straße 42 北 京",
         )
     );
 }
