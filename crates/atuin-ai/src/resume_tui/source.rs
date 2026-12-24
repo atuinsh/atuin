@@ -4,6 +4,7 @@
 //! (read-only, never through the daemon, so the first frame doesn't wait on it); tests use
 //! `super::fake::FakeSource`.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -14,7 +15,7 @@ use atuin_client::ai_session::{
 };
 use atuin_common::harnesstools::rehydrate::RehydrateSession;
 use atuin_common::harnesstools::session::Usage;
-use time::OffsetDateTime;
+use jiff::Timestamp;
 
 /// What to list. The picker resolves its filter mode and query tokens into the database's filter,
 /// so a source never needs to know about modes or the current directory.
@@ -92,15 +93,15 @@ pub struct SessionRow {
     /// The host the session was recorded on, by id (a UUID's simple form; see
     /// [`super::simple_host_id`]).
     pub host_id: String,
-    pub started_at: OffsetDateTime,
+    pub started_at: Timestamp,
     /// The newest message in the session or any of its grouped children.
-    pub updated_at: OffsetDateTime,
+    pub updated_at: Timestamp,
     /// The newest message in the session itself, its grouped children not counted: whether it is
     /// the one still running.
-    pub active_at: OffsetDateTime,
+    pub active_at: Timestamp,
     /// The newest message in the forks and continuations listed beneath the row; `None` with
     /// none.
-    pub forks_at: Option<OffsetDateTime>,
+    pub forks_at: Option<Timestamp>,
     /// How many messages the session holds: every row stored of it
     /// ([`atuin_client::ai_session::Session::message_count`]).
     pub messages: u64,
@@ -274,6 +275,21 @@ pub trait SessionSource: Send + Sync {
     /// among its children, never its subagents.
     async fn children(&self, session: &HarnessSession) -> eyre::Result<Vec<SessionRow>>;
 
+    /// [`Self::children`] for many roots at once, keyed by root handle.
+    async fn children_of_many(
+        &self,
+        sessions: &[HarnessSession],
+    ) -> eyre::Result<HashMap<HarnessSession, Vec<SessionRow>>> {
+        let mut out = HashMap::with_capacity(sessions.len());
+        for session in sessions {
+            let children = self.children(session).await?;
+            if !children.is_empty() {
+                out.insert(session.clone(), children);
+            }
+        }
+        Ok(out)
+    }
+
     /// The session's whole conversation, oldest first, for the reader. Reasoning and tool
     /// results never appear; tool calls are folded into [`TranscriptEntry::Tools`].
     async fn transcript(&self, _session: &HarnessSession) -> eyre::Result<Transcript> {
@@ -336,6 +352,8 @@ pub fn harness_badge(harness: HarnessKind) -> &'static str {
         HarnessKind::Amp => "AM",
         HarnessKind::Kiro => "KI",
         HarnessKind::Hermes => "HE",
+        HarnessKind::Vibe => "VI",
+        HarnessKind::Antigravity => "AG",
         HarnessKind::Unknown => "??",
     }
 }
@@ -352,6 +370,8 @@ pub fn harness_arg(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Copilot => Some("copilot"),
         HarnessKind::Kiro => Some("kiro"),
         HarnessKind::Hermes => Some("hermes"),
+        HarnessKind::Vibe => Some("vibe"),
+        HarnessKind::Antigravity => Some("antigravity"),
         HarnessKind::Amp | HarnessKind::Unknown => None,
     }
 }
@@ -369,6 +389,8 @@ pub fn harness_label(harness: HarnessKind) -> &'static str {
         HarnessKind::Amp => "Amp",
         HarnessKind::Kiro => "Kiro",
         HarnessKind::Hermes => "Hermes Agent",
+        HarnessKind::Vibe => "Mistral Vibe",
+        HarnessKind::Antigravity => "Antigravity",
         HarnessKind::Unknown => "unknown",
     }
 }

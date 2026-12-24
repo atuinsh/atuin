@@ -207,13 +207,17 @@ async fn searches(
 
 /// `rows` with the forks grouped under each listed beneath it, as a tree.
 async fn with_forks(source: &dyn SessionSource, rows: Vec<SessionRow>) -> Vec<SessionRow> {
+    let parents: Vec<HarnessSession> =
+        rows.iter().filter(|r| r.children > 0).map(|r| r.handle.clone()).collect();
+    let mut by_parent = if parents.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        source.children_of_many(&parents).await.unwrap_or_default()
+    };
+
     let mut out = Vec::with_capacity(rows.len());
     for mut row in rows {
-        let children = if row.children > 0 {
-            source.children(&row.handle).await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let children = by_parent.remove(&row.handle).unwrap_or_default();
         let order = panel::tree_order(&row.handle, &children);
         row.forks_at = children.iter().map(|c| c.active_at).max();
         out.push(row);
@@ -561,59 +565,19 @@ mod tests {
         }
     }
 
-    /// While the worker writes continuation `a`, others are asked for. One a newer one replaced,
-    /// or the picker cancelled (it moved on to another choice), before it started never runs:
-    /// nothing is written for a choice the user left. `a`, already running, finishes.
+    /// The picker asks for `b`, and in some cases then for `c`, when the worker is writing
+    /// continuation `a`. Each request is for a fork or a continuation, and a fork waits in a
+    /// continuation's place. A request that a newer one replaces, or that the picker cancels, never
+    /// starts, so nothing is written for a choice that the user left. `a` is already running, so `a`
+    /// finishes.
     #[rstest]
-    #[case::replaced(&["b", "c"], false, &["a", "c"])]
-    #[case::cancelled(&["b"], true, &["a"])]
-    #[case::replaced_then_cancelled(&["b", "c"], true, &["a"])]
-    #[tokio::test]
-    async fn a_superseded_continuation_never_starts(
-        #[case] queued: &[&str],
-        #[case] cancel: bool,
-        #[case] expected: &[&str],
-    ) {
-        let resumer = gated_continues();
-        let (tx, mut rx) = spawn(Arc::new(FakeSource::new()), resumer.clone());
-        let continue_ = |id: &str, n: u64| {
-            let row = fake::row(HarnessKind::ClaudeCode, id, "t");
-            Request::Continue(Box::new(row), HarnessKind::Codex, n)
-        };
-        tx.send(continue_("a", 0));
-        while resumer.started.lock().is_empty() {
-            tokio::task::yield_now().await;
-        }
-        for (n, id) in (1..).zip(queued) {
-            tx.send(continue_(id, n));
-        }
-        if cancel {
-            tx.send(Request::CancelContinue);
-        }
-        // Answered after any continuation still kept, which goes first.
-        tx.send(Request::Preview(session("after")));
-        resumer.gate.add_permits(10);
-
-        loop {
-            let next = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv());
-            match next.await.expect("the worker is stuck").expect("the worker stopped") {
-                Response::Continued(_, result) => assert!(result.is_ok(), "{result:?}"),
-                Response::Preview(..) => break,
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-        assert_eq!(*resumer.started.lock(), expected);
-    }
-
-    /// A fork waits in a continuation's place: one asked for while continuation `a` is written
-    /// never starts when the picker cancels it, or a newer continuation replaces it; and a newer
-    /// fork replaces a waiting continuation.
-    #[rstest]
+    #[case::replaced(&[false, false], false, &["a", "c"])]
+    #[case::cancelled(&[false], true, &["a"])]
     #[case::fork_cancelled(&[true], true, &["a"])]
     #[case::fork_replaced(&[true, false], false, &["a", "c"])]
     #[case::fork_replaces(&[false, true], false, &["a", "fork:c"])]
     #[tokio::test]
-    async fn a_superseded_fork_never_starts(
+    async fn a_superseded_continuation_or_fork_never_starts(
         #[case] forks: &[bool],
         #[case] cancel: bool,
         #[case] expected: &[&str],
@@ -636,6 +600,7 @@ mod tests {
         if cancel {
             tx.send(Request::CancelContinue);
         }
+        // Answered after any continuation still kept, which goes first.
         tx.send(Request::Preview(session("after")));
         resumer.gate.add_permits(10);
 

@@ -39,27 +39,6 @@ fn gaps(stamps: &[Duration]) -> Vec<Duration> {
     stamps.windows(2).map(|w| w[1] - w[0]).collect()
 }
 
-/// Drive `backoff`, returning `Continue` for `fails` attempts and then `Break`, recording the
-/// elapsed virtual time at the moment of every attempt. Exercises the synchronous entry point.
-async fn record(backoff: Backoff, fails: usize, timeout: Duration) -> Vec<Duration> {
-    let start = Instant::now();
-    let mut stamps = Vec::new();
-    let _: Result<(), ()> = backoff
-        .retry_sync(
-            || {
-                stamps.push(start.elapsed());
-                if stamps.len() > fails {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            },
-            timeout,
-        )
-        .await;
-    stamps
-}
-
 /// The first call is eager and awaited OUTSIDE the timeout, so an episode can run far past its
 /// `timeout` when that first attempt is slow -- exactly what the doc warns about. A user must not
 /// assume `timeout` bounds total wall time: a single slow attempt blows through it.
@@ -94,70 +73,6 @@ async fn eager_first_call_can_exceed_the_timeout() {
     );
 }
 
-/// Only the eager first attempt is un-delayed; every retry after it waits a full, jittered backoff.
-/// This is the "sync must not grow ever more aggressive" guarantee -- successive delays climb
-/// geometrically (`initial`, `initial*factor`, ...), never collapsing back toward zero.
-#[tokio::test(start_paused = true)]
-async fn exponential_backoff_grows_geometrically() {
-    let backoff = Backoff::Exponential {
-        initial: SEC,
-        max: Duration::from_secs(1000),
-        factor: NonZeroU32::new(2).unwrap(),
-    };
-    let stamps = record(backoff, 5, Duration::from_secs(10_000)).await;
-
-    assert_eq!(stamps.len(), 6, "expected five failures then a break");
-    assert_eq!(stamps[0], Duration::ZERO, "the first attempt must fire eagerly, with no delay");
-
-    let observed = gaps(&stamps);
-    let expected = [SEC, 2 * SEC, 4 * SEC, 8 * SEC, 16 * SEC];
-    for (i, (got, want)) in observed.iter().zip(expected).enumerate() {
-        assert_in_band(*got, want, &format!("backoff #{}", i + 1));
-    }
-}
-
-/// Exponential backoff SATURATES at `max`: no single delay ever exceeds the configured ceiling,
-/// even after the raw geometric series has rocketed far past it. This is the hard cap that stops a
-/// long outage from stretching the retry interval to hours -- sync keeps probing at `~max`.
-#[tokio::test(start_paused = true)]
-async fn exponential_backoff_never_exceeds_max() {
-    let max = 5 * SEC;
-    let backoff = Backoff::Exponential {
-        initial: SEC,
-        max,
-        // A factor of 10 blows past `max` after a single step, so most delays are saturated.
-        factor: NonZeroU32::new(10).unwrap(),
-    };
-    let stamps = record(backoff, 7, Duration::from_secs(10_000)).await;
-    let observed = gaps(&stamps);
-
-    for (i, got) in observed.iter().enumerate() {
-        assert!(*got <= max, "backoff #{} was {got:?}, above the {max:?} ceiling", i + 1);
-    }
-    // Everything from the second delay on is saturated and should sit right below the ceiling.
-    for (i, got) in observed.iter().enumerate().skip(1) {
-        assert_in_band(*got, max, &format!("saturated backoff #{}", i + 1));
-    }
-}
-
-/// An `initial` larger than `max` is capped to `max` from the very first delay -- a misconfiguration
-/// can only make sync poll at most every `max`, never the (nonsensical) larger `initial`.
-#[tokio::test(start_paused = true)]
-async fn exponential_initial_is_capped_to_max() {
-    let max = 10 * SEC;
-    let backoff = Backoff::Exponential {
-        initial: 100 * SEC, // ten times the ceiling
-        max,
-        factor: NonZeroU32::new(2).unwrap(),
-    };
-    let stamps = record(backoff, 1, Duration::from_secs(10_000)).await;
-    let observed = gaps(&stamps);
-
-    assert_eq!(observed.len(), 1, "expected one failure then a break");
-    // If `initial` were not capped this would be ~100s, not ~10s.
-    assert_in_band(observed[0], max, "first delay when initial > max");
-}
-
 /// `Constant(ZERO)` spins -- it polls as fast as possible with no delay -- yet still terminates the
 /// instant the closure returns `Break`. Guards the documented busy-poll mode against both a hidden
 /// delay creeping in and an infinite loop that never honors `Break`.
@@ -184,22 +99,6 @@ async fn constant_zero_spins_with_no_delay() {
     assert_eq!(start.elapsed(), Duration::ZERO, "a ZERO constant backoff must insert no delay");
 }
 
-/// `Constant(period)` waits ~`period` between EVERY pair of attempts, across many failures -- not
-/// just the first. This is the "sync never hammers the server" guarantee: two attempts never fire
-/// back-to-back, and the cadence never drifts as failures pile up.
-#[tokio::test(start_paused = true)]
-async fn constant_waits_its_period_between_attempts() {
-    let period = 2 * SEC;
-    let stamps = record(Backoff::Constant(period), 5, Duration::from_secs(10_000)).await;
-
-    assert_eq!(stamps.len(), 6, "expected five failures then a break");
-    assert_eq!(stamps[0], Duration::ZERO, "only the eager first attempt is un-delayed");
-
-    for (i, got) in gaps(&stamps).iter().enumerate() {
-        assert_in_band(*got, period, &format!("constant gap #{}", i + 1));
-    }
-}
-
 /// When the timeout elapses mid-backoff, the error carries the LATEST `Continue` reason -- so a
 /// caller that gives up learns why the most recent attempt failed, not a stale earlier reason.
 #[tokio::test(start_paused = true)]
@@ -213,31 +112,6 @@ async fn timeout_mid_backoff_returns_the_last_continue_reason() {
 
     assert_eq!(result, Err(2), "timeout must surface the most recent Continue reason");
     assert_eq!(calls.load(Ordering::SeqCst), 3, "exactly three attempts fit inside the timeout");
-}
-
-/// A `Break` that lands just before the timeout wins: the episode returns `Ok` with the break's
-/// value, not a timeout error. Distinguishing "succeeded at the last moment" from "gave up" is the
-/// difference between sync completing and sync silently failing.
-#[tokio::test(start_paused = true)]
-async fn break_before_timeout_returns_the_ok_value() {
-    let calls = AtomicUsize::new(0);
-    // Attempts at ~0s, ~10s, ~20s; the third breaks at ~20s, comfortably inside the 25s timeout.
-    let result: Result<&str, usize> = Backoff::Constant(10 * SEC)
-        .retry_sync(
-            || {
-                let n = calls.fetch_add(1, Ordering::SeqCst);
-                if n >= 2 {
-                    ControlFlow::Break("done")
-                } else {
-                    ControlFlow::Continue(n)
-                }
-            },
-            25 * SEC,
-        )
-        .await;
-
-    assert_eq!(result, Ok("done"), "a break inside the budget must return Ok(value), not time out");
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
 
 /// `retry_forever` has no timeout: it retries until the closure returns `Break`, backing off

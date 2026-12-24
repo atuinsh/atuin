@@ -12,6 +12,9 @@ mod contributors;
 
 mod gen_completions;
 
+#[cfg(feature = "client")]
+mod gen_reference;
+
 mod external;
 
 #[derive(Subcommand, Couture)]
@@ -47,6 +50,16 @@ pub enum AtuinCmd {
     #[command(hide = true, about = fl!("cmd-uuid"))]
     Uuid,
 
+    // Plumbing: `web/apps/docs/scripts/gen-reference.ts` renders the docs site's reference from its output.
+    #[cfg(feature = "client")]
+    #[command(hide = true)]
+    GenReference,
+
+    // Plumbing: `atuin wrapped` runs atuin itself with this to play the shader film.
+    #[cfg(feature = "wrapped-gfx")]
+    #[command(hide = true)]
+    WrappedGfx(atuin_wrapped_gfx::Sidecar),
+
     #[command(about = fl!("cmd-contributors"))]
     #[couture(category = "advanced")]
     Contributors,
@@ -68,6 +81,9 @@ impl AtuinCmd {
         let _log_guard = match &self {
             #[cfg(feature = "client")]
             Self::Client(_) => None,
+            // The side-car's stderr is the terminal it draws on; it logs to ATUIN_WRAPPED_GFX_LOG.
+            #[cfg(feature = "wrapped-gfx")]
+            Self::WrappedGfx(_) => None,
             _ => Some(crate::logs::LogCtx::try_enable("atuin", &LogConfig::stderr_only())?),
         };
 
@@ -87,6 +103,9 @@ impl AtuinCmd {
                 std::process::exit(1);
             }
 
+            #[cfg(feature = "wrapped-gfx")]
+            Self::WrappedGfx(sidecar) => std::process::exit(i32::from(sidecar.run())),
+
             Self::Contributors => {
                 contributors::run();
                 Ok(())
@@ -96,6 +115,8 @@ impl AtuinCmd {
                 Ok(())
             }
             Self::GenCompletions(gen_completions) => gen_completions.run(),
+            #[cfg(feature = "client")]
+            Self::GenReference => gen_reference::run(),
             Self::External(args) => external::run(&args),
         }
     }
@@ -131,11 +152,10 @@ fn semantic_command_capture_config() -> Option<atuin_pty_proxy::CaptureConfig> {
     )>(128);
 
     tokio::spawn(async move {
-        let Ok(mut client) = atuin_daemon::HistoryClient::from_settings(&settings).await else {
-            return;
-        };
+        // The daemon may start after this terminal does, so the first output opens the connection.
+        let mut client = None;
 
-        let redactor = Arc::new(settings.security.redactor(settings.secrets_filter));
+        let redactor = Arc::new(settings.security.redactor(settings.builtin_secrets()));
         while let Some((history_id, capture)) = rx.recv().await {
             // Output can carry credentials the command line never showed, e.g. `cat .env`.
             // Swap the string only when something was actually taken out, so that clean
@@ -173,6 +193,13 @@ fn semantic_command_capture_config() -> Option<atuin_pty_proxy::CaptureConfig> {
                 }
             };
 
+            if client.is_none() {
+                client = atuin_daemon::HistoryClient::from_settings(&settings).await.ok();
+            }
+            let Some(client) = &mut client else {
+                tracing::debug!(%history_id, "could not reach the daemon; dropping command output");
+                continue;
+            };
             if let Err(err) = client
                 .register_command_output(
                     history_id,

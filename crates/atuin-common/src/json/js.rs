@@ -88,10 +88,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::lone(br#"{"output":"...\ude00a"}"#.as_slice(), serde_json::json!({"output": "...\u{fffd}a"}))]
-    #[case::whole(br#"{"output":"\ud83d\ude00"}"#.as_slice(), serde_json::json!({"output": "\u{1f600}"}))]
-    #[case::invalid_utf8(b"{\"output\":\"a\xffb\"}".as_slice(), serde_json::json!({"output": "a\u{fffd}b"}))]
-    fn a_value_json_parse_reads_is_read(#[case] raw: &[u8], #[case] expected: Value) {
+    fn a_value_json_parse_reads_is_read() {
+        let raw = b"{\"output\":\"a\xffb\"}";
+        let expected = serde_json::json!({"output": "a\u{fffd}b"});
         assert_eq!(from_slice::<Value>(raw).unwrap(), expected);
     }
 

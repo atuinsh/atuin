@@ -181,3 +181,9 @@ impl TryFrom<&str> for CmdOrigin {
         Self::try_from(value.to_string())
     }
 }
+
+impl serde::Serialize for CmdOrigin {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}

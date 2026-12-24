@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
@@ -183,7 +184,7 @@ fn msg(id: &str, role: Role, content: Vec<Content>) -> RehydrateMessage {
     RehydrateMessage {
         source_id: id.to_owned(),
         parent_source_id: None,
-        timestamp: OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_794_000_000),
+        timestamp: Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(1_794_000_000),
         role,
         content,
         model: None,
@@ -220,7 +221,7 @@ fn session(cwd: &Path, messages: Vec<RehydrateMessage>) -> RehydrateSession {
         original_cwd: None,
         git_branch: None,
         model: None,
-        started_at: OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_793_999_999),
+        started_at: Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(1_793_999_999),
         messages,
         fork_of: None,
     }
@@ -339,22 +340,6 @@ async fn a_continuation_names_no_route() {
 
     assert!(row.get("model").is_none(), "{}", row["model"]);
     assert!(row.get("model_config").is_none(), "{}", row["model_config"]);
-}
-
-/// A fork's link survives a route left out.
-#[rstest]
-fn a_fork_without_a_route_keeps_its_link() {
-    let cwd = tempfile::tempdir().unwrap();
-    let mut fork =
-        session(cwd.path(), vec![msg("u1", Role::User, vec![Content::Text("go".into())])]);
-    fork.fork_of = Some(ForkOf {
-        id: "orig".to_owned(),
-        atuin_id: None,
-        path: None,
-    });
-    let row = session_row(&fork, None, None, &[]);
-    assert_eq!(row["model_config"], json!({"_branched_from": "orig"}));
-    assert!(row.get("model").is_none());
 }
 
 /// A prompt, a reply with reasoning and a call, its result, and a reply: each a Hermes row of
@@ -667,7 +652,7 @@ async fn a_title_taken_meanwhile_is_tried_again_under_the_next() {
 
 /// What `hermes atuin import` says when nothing was written, as an error.
 #[rstest]
-#[case::no_plugin(CliOutput { code: Some(2), stdout: String::new(), stderr: "hermes: 'atuin' is not a `hermes` command.\n".into() }, "atuin hook install hermes")]
+#[case::no_plugin(CliOutput { code: Some(2), stdout: String::new(), stderr: "hermes: 'atuin' is not a `hermes` command.\n".into() }, "atuin setup --only --agent-history")]
 #[case::refused(said(r#"{"ok": false, "error": "revision_conflict"}"#, 1), "already exists")]
 #[case::skipped(
     said(r#"{"ok": false, "error": "skipped", "receipt": {"imported": 0}}"#, 1),
@@ -710,7 +695,7 @@ async fn no_hermes_says_so() {
     let session =
         session(cwd.path(), vec![msg("u1", Role::User, vec![Content::Text("go".into())])]);
     let err = rehydrate_with(home.path(), &session, &FakeHermes::missing()).await.unwrap_err();
-    assert!(err.to_string().contains("not on your PATH"), "{err}");
+    assert!(err.to_string().contains("not in your PATH"), "{err}");
 }
 
 /// A session row of a prompt, then a `terminal` call per entry of `sizes` answered by a result

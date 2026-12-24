@@ -6,16 +6,17 @@ use atuin_client::theme::{Meaning, Theme};
 use atuin_common::string::align::Alignment;
 use atuin_common::string::ellipsis::{Indicator, Pos};
 use atuin_common::string::{EllipsizeExt as _, EscapeNonPrintablePosixExt as _, Measure};
-use atuin_common::time::{DurationExt, OffsetDateTimeExt};
+use atuin_common::time::{DateTimeExt, DurationExt, TimestampExt};
 use easy_cast::Conv;
 use itertools::Itertools;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use ratatui::backend::FromCrossterm;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::style;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, StatefulWidget, Widget};
-use time::{OffsetDateTime, UtcOffset};
 
 use super::engines::{AnySearchEngine, SearchEngine};
 use super::syntax;
@@ -31,6 +32,12 @@ impl HistoryHighlighter<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmptyHistoryRow {
+    Hidden,
+    Prompt,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct HistoryList<'a> {
     history: &'a [History],
@@ -38,14 +45,15 @@ pub struct HistoryList<'a> {
     inverted: bool,
     /// Apply an alternative highlighting to the selected row
     alternate_highlight: bool,
-    now: &'a dyn Fn() -> OffsetDateTime,
-    /// Offset absolute timestamps are rendered in
-    tz: UtcOffset,
+    now: &'a dyn Fn() -> Timestamp,
+    /// Time zone absolute timestamps are rendered in
+    tz: &'a TimeZone,
     indicator: &'a str,
     theme: &'a Theme,
     history_highlighter: HistoryHighlighter<'a>,
     show_numeric_shortcuts: bool,
     syntax_highlight: bool,
+    empty_history_row: EmptyHistoryRow,
     /// Columns to display (in order, after the indicator)
     columns: &'a [UiColumn],
 }
@@ -85,9 +93,41 @@ impl StatefulWidget for HistoryList<'_> {
             inner_area
         });
 
-        if list_area.width < 1 || list_area.height < 1 || self.history.is_empty() {
+        if list_area.width < 1 || list_area.height < 1 {
             return;
         }
+
+        if self.history.is_empty() {
+            state.offset = 0;
+            state.max_entries = 0;
+
+            // Ultracompact mode renders the prompt as part of the selected
+            // history row. Preserve that prompt when the current filter has no
+            // matches so the UI does not appear blank.
+            if self.empty_history_row == EmptyHistoryRow::Prompt {
+                DrawState {
+                    buf,
+                    list_area,
+                    x: 0,
+                    y: 0,
+                    state,
+                    inverted: self.inverted,
+                    alternate_highlight: self.alternate_highlight,
+                    now: &self.now,
+                    tz: self.tz,
+                    indicator: self.indicator,
+                    theme: self.theme,
+                    history_highlighter: self.history_highlighter,
+                    show_numeric_shortcuts: self.show_numeric_shortcuts,
+                    syntax_highlight: self.syntax_highlight,
+                    columns: self.columns,
+                }
+                .render_empty_row();
+            }
+
+            return;
+        }
+
         let list_height = usize::conv(list_area.height);
 
         let (start, end) = self.get_items_bounds(state.selected, state.offset, list_height);
@@ -128,8 +168,8 @@ impl<'a> HistoryList<'a> {
         history: &'a [History],
         inverted: bool,
         alternate_highlight: bool,
-        now: &'a dyn Fn() -> OffsetDateTime,
-        tz: UtcOffset,
+        now: &'a dyn Fn() -> Timestamp,
+        tz: &'a TimeZone,
         indicator: &'a str,
         theme: &'a Theme,
         history_highlighter: HistoryHighlighter<'a>,
@@ -149,12 +189,22 @@ impl<'a> HistoryList<'a> {
             history_highlighter,
             show_numeric_shortcuts,
             syntax_highlight,
+            empty_history_row: EmptyHistoryRow::Hidden,
             columns,
         }
     }
 
     pub fn block(mut self, block: Block<'a>) -> Self {
         self.block = Some(block);
+        self
+    }
+
+    pub fn ultracompact(mut self, ultracompact: bool) -> Self {
+        self.empty_history_row = if ultracompact {
+            EmptyHistoryRow::Prompt
+        } else {
+            EmptyHistoryRow::Hidden
+        };
         self
     }
 
@@ -173,6 +223,53 @@ impl<'a> HistoryList<'a> {
     }
 }
 
+/// Cell widths of one result row: the selection indicator, then each configured column.
+#[derive(Clone, Copy)]
+pub struct RowLayout<'a> {
+    columns: &'a [UiColumn],
+    width: u16,
+}
+
+impl<'a> RowLayout<'a> {
+    /// Width of the indicator (`" > "`, a numeric shortcut, or blanks) that starts every row.
+    const INDICATOR_WIDTH: u16 = 3;
+
+    pub fn new(columns: &'a [UiColumn], width: u16) -> Self {
+        Self { columns, width }
+    }
+
+    /// Width every expanding column gets once the indicator and the fixed columns are placed.
+    fn expand_width(self) -> u16 {
+        let fixed = self
+            .columns
+            .iter()
+            .filter(|c| !c.expand)
+            .map(|c| c.width.saturating_add(1))
+            .fold(0, u16::saturating_add);
+        self.width.saturating_sub(Self::INDICATOR_WIDTH.saturating_add(fixed))
+    }
+
+    fn column_width(self, column: &UiColumn) -> u16 {
+        if column.expand {
+            self.expand_width()
+        } else {
+            column.width
+        }
+    }
+
+    /// Cells the command text gets before it is ellipsized, or `None` without a command column.
+    ///
+    /// The command runs to the end of the row whether or not its column expands.
+    pub fn command_width(self) -> Option<u16> {
+        let command = self.columns.iter().position(|c| c.column_type == UiColumnType::Command)?;
+        let start = self.columns[..command]
+            .iter()
+            .map(|c| self.column_width(c).saturating_add(1))
+            .fold(Self::INDICATOR_WIDTH, u16::saturating_add);
+        Some(self.width.saturating_sub(start))
+    }
+}
+
 #[allow(clippy::struct_excessive_bools)]
 struct DrawState<'a> {
     buf: &'a mut Buffer,
@@ -182,9 +279,9 @@ struct DrawState<'a> {
     state: &'a ListState,
     inverted: bool,
     alternate_highlight: bool,
-    now: &'a dyn Fn() -> OffsetDateTime,
-    /// Offset absolute timestamps are rendered in
-    tz: UtcOffset,
+    now: &'a dyn Fn() -> Timestamp,
+    /// Time zone absolute timestamps are rendered in
+    tz: &'a TimeZone,
     indicator: &'a str,
     theme: &'a Theme,
     history_highlighter: HistoryHighlighter<'a>,
@@ -198,16 +295,19 @@ struct DrawState<'a> {
 static SLICES: &str = " > 1 2 3 4 5 6 7 8 9   ";
 
 impl DrawState<'_> {
+    fn render_empty_row(&mut self) {
+        self.index();
+        self.draw(
+            self.history_highlighter.search_input,
+            Style::from_crossterm(self.theme.as_style(Meaning::Base)),
+        );
+    }
+
     /// Render a complete row for a history item based on configured columns.
     fn render_row(&mut self, h: &History) {
-        // Always render the indicator first (width 3)
         self.index();
 
-        // Calculate the width for the expanding column
-        // Fixed columns use their configured width + 1 (trailing space)
-        let indicator_width: u16 = 3;
-        let fixed_width: u16 = self.columns.iter().filter(|c| !c.expand).map(|c| c.width + 1).sum();
-        let expand_width = self.list_area.width.saturating_sub(indicator_width + fixed_width);
+        let layout = RowLayout::new(self.columns, self.list_area.width);
 
         let style = self.theme.as_style(Meaning::Base);
         // Render each configured column
@@ -215,11 +315,7 @@ impl DrawState<'_> {
             if idx != 0 {
                 self.draw(" ", Style::from_crossterm(style));
             }
-            let width = if column.expand {
-                expand_width
-            } else {
-                column.width
-            };
+            let width = layout.column_width(column);
             match column.column_type {
                 UiColumnType::Duration => self.duration(h, width),
                 UiColumnType::Time => self.time(h, width),
@@ -359,7 +455,7 @@ impl DrawState<'_> {
     /// Render the absolute datetime column (e.g., "2025-01-22 14:35")
     fn datetime(&mut self, h: &History, width: u16) {
         let style = self.theme.as_style(Meaning::Annotation);
-        let formatted = h.timestamp.to_offset(self.tz).display().ymd_hm().to_string();
+        let formatted = self.tz.to_datetime(h.timestamp).display().ymd_hm().to_string();
         let w = usize::conv(width);
         let display = formatted.pad_ellipsize(
             Measure::Columns(w),

@@ -1,22 +1,110 @@
 # Threads
 
-A thread is an AI coding agent's session as Atuin captured it. To turn capture
-on, run:
+Atuin saves conversations with coding agents as threads. You can search for
+a conversation you started in Claude Code and continue it in Codex.
 
-```shell
-atuin threads enable
+On macOS or Linux, this command installs Atuin and sets up Threads without
+enabling shell history recording.
+
+```{.sh .install-command}
+curl --proto '=https' --tlsv1.2 -LsSf https://setup.atuin.sh/threads | sh
 ```
 
-That's short for `atuin config enable threads`. It sets `capture = true` under `[threads]`, turns on the daemon if it
-isn't already, and offers to import the sessions your agents already have.
-`atuin resume` offers the same each time it runs while capture is off, and
-`atuin config disable threads` turns it off again.
+On Windows, [install Atuin with WinGet](../guide/installation.md#on-windows)
+and run `atuin threads setup` in a new terminal.
 
-With `capture = true` under `[threads]`, the Atuin daemon records the
-sessions of your AI coding agents (Claude Code, Codex, Copilot, Grok Build,
-Hermes Agent, Kiro, opencode, Pi and Amp) as threads into the encrypted record
-store, and syncs them like your history.
-`atuin threads` lists, shows, searches and follows them.
+Follow the [Threads quickstart](getting-started.md) to import and resume a
+conversation. You can use Threads locally without an account.
+
+Setup registers the [local MCP server](./mcp.md) for every supported agent it
+finds through your `PATH`, local session stores or MCP configuration files.
+It keeps existing Atuin registrations. Restart your agent and ask
+*"What did we work on in my last Atuin thread?"*
+
+Setup enables the daemon and ongoing capture for **all supported agents**.
+To limit MCP, mod installation and historical import to one agent, give its name.
+For example, run `atuin threads setup claude-code`. A conversation you resume
+can be captured in full, even if you declined import or chose a different
+agent. Amp stores conversations remotely and needs a [separate plugin](#amp)
+for live capture.
+
+Each connected agent can read threads across agents, shell history and saved
+command output. `atuin threads setup` leaves shell initialization files,
+keybinding settings and command logging hooks alone. It doesn't import shell
+history. If your shell already loads Atuin, `atuin init` can bind Ctrl-T on
+the next shell start when `bind_ai_resume` is on.
+
+## The Atuin mod
+
+Builds with the `ai-harness` feature also install the mod automatically,
+including with `--yes`. Restart Claude Code, Pi or opencode 2 or later and
+type `/atuin` to open the thread pane. The agent must be on your `PATH`.
+Setup keeps existing mod registrations, including ones you turned off. If an
+installation fails, setup reports the reason and continues with Threads.
+
+Codex supports the status line only. Its plugin runs a separate Node.js
+server and needs a recent Node.js with explicit resource management.
+Approve the plugin in `/hooks`, enable **Custom status line** in
+`/experimental` and select `atuin` in `/statusline`.
+
+The mod uses its own agent events to check sharing when directories change.
+If you've enabled remote search, the mod can send words from failed commands'
+output to the server to find related threads. It doesn't enable shell capture
+or add commands to Atuin history.
+The [agent command hooks](../guide/agent-hooks.md) are a separate choice.
+
+## Import and sync choices
+
+Setup estimates the number of new local conversations by agent. It compares
+session IDs with the Threads index without reading every message. Empty or
+unreadable transcripts can make the estimate differ from the final count.
+When there are candidates, **Import existing conversations? [Y/n]** defaults
+to yes. Answering no leaves MCP and ongoing capture on. Setup skips the
+question when it finds nothing new. Run `atuin threads import` to check for
+missing messages in conversations that Atuin already knows.
+
+**Existing upload settings still apply.** Atuin Sync can automatically
+upload imported and new threads with end-to-end encryption. If you've also
+configured separate uploads for team sharing, the receiving server can read
+those copies. Import alone doesn't share threads with teammates. Live capture
+can trigger your sharing rules. Your existing
+[MCP feedback setting](./mcp.md#atuin_submit_feedback) also applies.
+
+After enabling capture for the first time with default sync settings and no
+signed-in account, setup asks **Sync your threads across machines? [y/N]**.
+The default is no. Sync includes threads, shell history, scripts,
+key-value data and any saved aliases and variables. If you answer yes, setup
+shows how to finish separately with `atuin register` for a new account or
+`atuin login` for an existing account. Setup keeps your
+[sync](../guide/sync.md) and upload settings unchanged.
+
+If either standard input or standard output is redirected, setup skips both
+questions and historical import. To import without prompts, run
+`atuin threads setup --yes` or `atuin threads setup claude-code --yes`.
+The flag never signs you in or enables cloud services. Existing upload rules
+still apply.
+
+## Capture without registration or import
+
+```shell
+atuin setup --only --threads --daemon --no-import
+```
+
+That sets `enabled = true` under `[threads]`, and turns on the daemon that
+capture needs if it isn't on already. `atuin setup` without `--only` offers
+the same, and then offers to import the sessions your agents already have.
+`atuin resume` offers to turn capture on each time it runs while capture is
+off, and `atuin setup --only --no-threads` turns it off again.
+
+With `enabled = true` under `[threads]`, the Atuin daemon records the sessions
+of your AI coding agents across **12 supported harnesses** (Claude Code, Codex,
+opencode, GitHub Copilot CLI, Antigravity (`agy`), Grok Build, Hermes Agent,
+Kiro, Pi, oh-my-pi (`omp`), Mistral Vibe, and Amp) as threads into the encrypted
+record store. If you enable sync, Atuin encrypts both threads and shell history
+end to end before uploading them.
+`atuin threads` lists, shows, searches, imports, and follows them; `atuin resume`
+picks and resumes them across machines or agents; and `atuin mcp` exposes them
+to any MCP-compatible agent.
 
 The daemon keeps a local search index of these threads beside the record
 store, and brings it up to date as threads are captured, synced in from your
@@ -33,15 +121,55 @@ atuin threads import
 That imports every session the agents have on this machine (or just one
 agent's, with `--harness`), and running it again imports only what's new.
 
+## Supported agents and capabilities
+
+- **Supported coding agents:** 12 harnesses (11 locally stored agents with full
+  cross-machine restore, `--fork`, and `--in` continue-in handoff, plus Amp with
+  capture, native resume, and continue-out).
+- **End-to-end encrypted sync:** **Yes** — opt-in client-side E2EE via Atuin
+  Cloud (free for personal use) or a self-hosted MIT-licensed sync server.
+- **MCP server (`atuin mcp`):** **Yes** — run `atuin setup --only --mcp` to
+  register Atuin's local stdio MCP server (`atuin_threads_search`,
+  `atuin_threads_list`, `atuin_threads_read`, `atuin_history`, `atuin_output`,
+  `atuin_output_search`) with any of the 12 supported agents.
+- Claude Code and Codex can also [message other live threads](./mcp.md#messaging-live-threads)
+  on the same machine when you enable messaging.
+
+| Agent | `--harness` / alias | Capture & search | Native resume | E2EE sync & cross-machine restore | Fork & `--in` target | Agent command hooks | MCP (`atuin mcp`) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Claude Code** | `claude-code`, `claude` | Yes | Yes | Yes | Yes | Yes | Yes |
+| **Codex** | `codex` | Yes | Yes | Yes | Yes | Yes | Yes |
+| **opencode** | `opencode` | Yes | Yes | Yes | Yes | Yes | Yes |
+| **GitHub Copilot CLI** | `copilot` | Yes | Yes | Yes | Yes | Yes | Yes |
+| **Antigravity (`agy`)** | `antigravity`, `agy` | Yes (CLI and desktop apps) | Yes (`agy`) | Yes | Yes | No | Yes |
+| **Grok Build** | `grok`, `grok-build` | Yes | Yes | Yes | Yes | Yes | Yes |
+| **Hermes Agent** | `hermes`, `hermes-agent` | Yes | Yes | Yes (via plugin) | Yes (via plugin) | Yes | Yes |
+| **Kiro** | `kiro`, `kiro-cli` | Yes | Yes | Yes | Yes | Yes | Yes |
+| **Pi** | `pi` | Yes | Yes | Yes | Yes | Yes | Yes |
+| **oh-my-pi (`omp`)** | `omp` | Yes | Yes | Yes | Yes | Yes | Yes |
+| **Mistral Vibe** | `vibe`, `mistral-vibe` | Yes (local only) | Yes | Yes | Yes | No | Yes |
+| **Amp** | `amp` | Yes (plugin + `import --harness amp`) | Yes (`amp threads continue`) | Yes (E2EE sync; server-hosted resume) | Continue-out only (no fork / `--in` target) | Yes | Yes |
+
+!!! note "Not currently supported"
+
+    **Gemini CLI**, **Cursor IDE sidebar** (editor UI), **Cline**, and **Aider**
+    are **not currently supported** for Atuin Threads capture or resume.
+    MCP-capable clients — including Cursor and Gemini CLI — can still connect
+    manually to `atuin mcp` to search your shell history and threads captured
+    from the 12 supported agents; see [MCP Server](./mcp.md).
+
 ### Amp
 
 Amp keeps its threads on its servers, not on disk, so a plugin hands them to
 Atuin instead:
 
 ```shell
-atuin hook install amp
+atuin setup --only --agent-history
 ```
 
+That installs the hooks of every agent that setup finds, Amp's among them. For
+Amp, it writes Atuin's plugin to `~/.config/amp/plugins/atuin.ts`, or to
+`$XDG_CONFIG_HOME/amp/plugins/atuin.ts` if you have set `XDG_CONFIG_HOME`.
 Then restart Amp. At the end of each turn, the plugin pushes the turn's
 messages with `atuin threads push`. Only turns taken with the plugin installed,
 while the daemon is running, are captured. To bring in the rest (threads from
@@ -92,7 +220,7 @@ recorded on another machine, forking one, or continuing another agent's
 session in Hermes needs it installed, as Amp's capture does:
 
 ```shell
-atuin hook install hermes
+atuin setup --only --agent-history
 ```
 
 That installs it into the profile a bare `hermes` uses, which is where Atuin
@@ -122,6 +250,74 @@ Atuin still holds the whole session. A session over 10,000 messages, or still ov
 5 MiB with every tool output cut, isn't written, and Atuin says which limit
 it's over.
 
+### Mistral Vibe
+
+Every Vibe surface that runs on your machine keeps its sessions in one store:
+the `vibe` terminal UI, `vibe -p`, the editors that run `vibe-acp` (the VS Code
+extension, Zed, JetBrains IDEs and Xcode), and Vibe Desktop's local sessions.
+The store is `logs/session/unified/` in Vibe's home (`$VIBE_HOME`, else
+`~/.vibe`). Atuin captures a turn as it runs: each tool call once it has
+settled, with its output, and an edit or a file write with its diff. Vibe keeps
+token usage only for its latest turns, so a session Atuin captures long after
+it ran has no usage for its older turns. A
+subagent is a thread of its own, a child of the session that spawned it. Vibe
+Code Web's sessions live on Mistral's servers, so Atuin can't capture them.
+Atuin reads stores from Vibe 3.1.3. Vibe doesn't document its store, so a
+newer Vibe may change what Atuin can read.
+
+`atuin resume` reopens a session with `vibe --resume <id>`, in the directory the
+session worked in.
+
+Vibe's store is private to Vibe, so Atuin never writes it. To restore a
+session, fork one, or continue another agent's session in Vibe, Atuin writes
+it out as one of the session folders Vibe 2 kept, beside the store. Vibe
+imports such a folder into its store when the session is resumed, and resumes
+that import whenever the session is resumed again. Atuin reads the import as
+the session it wrote. A system message, such as a compaction summary, goes in
+as a user message, since Vibe's import drops system messages. Vibe needs a
+result for every tool call, so a call that has none is answered with a note
+that says so. Until Vibe has imported the folder, Atuin can catch it up with
+messages from your other machines. After that, Atuin can't catch up the
+session or switch its branch, so it forks instead.
+
+Atuin doesn't yet use Vibe's hooks (added in Vibe 3.1.1) to record the commands
+it runs, but its threads are captured all the same.
+
+### Antigravity
+
+Atuin watches two directories for Antigravity conversations.
+
+- `~/.gemini/antigravity-cli` holds conversations from the CLI (`agy`).
+- `~/.gemini/antigravity` holds conversations from the Antigravity desktop
+  app and Antigravity sessions started in Gemini for Mac.
+
+Desktop capture works without installing `agy`. Run
+`atuin threads import --harness antigravity` to import past conversations
+from both directories. Use `--harness antigravity` to search them together.
+
+Atuin reads each transcript from `brain/<id>/.system_generated/logs/` and
+looks up its title, workspace and subagent parent in the same app's
+`conversation_summaries.db`. A `/fork` is a child of the conversation it was
+forked from, and a turn `/rewind` dropped stays in the thread as a branch the
+conversation left.
+
+`atuin resume` runs `agy --conversation <id>` in the conversation's workspace.
+For a local desktop session, Atuin adds `--app_data_dir=antigravity` so that
+`agy` opens the desktop copy. Atuin writes a conversation into agy's CLI store
+(`conversations/<id>.db`) to restore one recorded on another machine, fork
+one, or continue another agent's session in agy, with the other agent's shell,
+read, write and edit calls as agy's `run_command`, `read_file`, `write_file`
+and `edit_file`. agy keeps a conversation as one line of steps, so what Atuin
+writes is the branch agy resumes: a turn undone with `/rewind` stays out of it.
+Beside it, `brain/<id>/atuin.json` holds the messages Atuin wrote, which agy
+doesn't put in its own transcript. agy takes no messages added to a
+conversation it has, so Atuin never catches up or switches an agy copy: a copy
+behind, or gone another way, forks.
+
+agy's store isn't documented, and Atuin writes it as agy 1.5 does. If a later
+agy can't open a conversation Atuin wrote, `agy --conversation` starts a new
+one instead, and the thread is still in Atuin.
+
 ## What's captured
 
 Capture keeps the conversation (what you and the agent said) and its tool
@@ -132,10 +328,11 @@ in another agent (see [Resuming](#resuming)). Reasoning is kept only as a marker
 that the model reasoned.
 
 When an agent edits a file, capture also keeps the diff the agent recorded for
-the edit (Claude Code, Codex, Copilot, opencode and pi each keep one; for Grok
-Build, Atuin works it out from the file as the turn found it), so a resumed
-session shows its edits as the agent showed them, and `atuin threads show`
-prints them. A diff names its file and the lines changed, with a few lines
+the edit (Claude Code, Codex, Copilot, Mistral Vibe, opencode and pi each keep
+one; for Grok Build, Atuin works it out from the file as the turn found it), so
+a resumed session shows its edits as the agent showed them, and `atuin threads
+show` prints them. A session continued in another agent keeps its diffs too,
+except in Hermes Agent and Kiro, which have nowhere to keep them. A diff names its file and the lines changed, with a few lines
 around them, not the whole file. Search covers the names of the files a session
 changed.
 
@@ -181,7 +378,7 @@ only the name of each tool called (and whether the call failed), and no diffs, s
 
 ```toml
 [threads]
-capture = true
+enabled = true
 capture_tools = false
 ```
 
@@ -204,40 +401,93 @@ atuin threads search "flaky test"
   first, rather than returning nothing.
 - `--harness` limits the search to one agent.
 
+## Deleting threads and messages
+
+Run `atuin threads list` to find a thread ID. To remove one message, run
+`atuin threads show` with the thread ID and copy the short ID beside the
+message's timestamp. Replace the example IDs below with yours.
+
+```shell
+atuin threads show 1badcafe
+atuin threads delete 1badcafe --message a1b2c3d4
+atuin threads delete 1badcafe
+atuin threads delete 9fe8a741 70b4a287 --dry-run
+```
+
+A short ID must identify just one thread or, for `--message`, one message
+within that thread. If a thread ID is ambiguous, use the full `atuin_id`
+from `atuin threads list --style json`. For a message, use the full `id` from
+`atuin threads show 1badcafe --style json`. You can also use a harness's
+thread ID or `latest` for the most recently active thread.
+
+To select a group, combine any of `--workspace`, `--harness` and `--before`.
+The thread must match every filter. This example previews Codex threads
+whose recorded working directory is in the current directory or below it
+and whose last activity was strictly before the specified time.
+
+```shell
+atuin threads delete --workspace . --harness codex --before 2026-11-01T00:00:00Z --dry-run
+```
+
+- `--dry-run` lists the selection without deleting anything. Running a new
+  command selects again. Use `--all --dry-run` to preview every local thread.
+- Without `--dry-run`, Atuin asks for confirmation. Pressing Enter cancels.
+  Use `--yes` to skip the prompt, including in scripts.
+- Deleting one message keeps the rest of the thread open for new replies.
+  If you delete a tool call, Atuin withholds any output that arrives for
+  that call later. If you delete the last known working directory, Atuin
+  withholds tool inputs and outputs until the agent supplies a directory.
+  Deleting a thread also stops Atuin from capturing new messages with that
+  same agent and session ID. A separately identified fork or subagent
+  survives unless you select it too.
+
+Deletion takes effect locally, including offline. With [sync](../guide/sync.md)
+enabled for Threads, other updated devices apply the deletion when they
+sync. They receive the exact selection, so the filters won't remove a new
+thread that matches later. Re-importing the same transcript or rebuilding
+the index won't bring the deleted items back. You can't undo a deletion.
+
+**This affects your personal Threads.** Your agent's own transcript, copies
+you shared elsewhere and text quoted in other messages stay in place.
+Resuming an agent's existing local transcript can still show that text.
+Older Atuin versions can still show deleted messages. Encrypted sync history
+and backups can retain their contents.
+
 ## Resuming
 
-`atuin resume` (or a key you bind to it, see
-[Binding `atuin resume`](../reference/init.md#binding-atuin-resume)) opens a picker over
-your threads. It works like the history search: type to search, ++ctrl+o++
-inspects the selected thread, and ++esc++ leaves. `atuin threads resume` is the
-same command, under its longer name.
+`atuin resume` (or [a key bound to it](../configuration/key-binding.md#thread-resume-key))
+opens a picker over your threads. It works like the history search: type to
+search, ++ctrl+o++ inspects the selected thread, and ++esc++ leaves. `atuin
+threads resume` is the same command, under its longer name.
 
-No key opens it by default. To open it with ++ctrl+bracket-right++ (which
-replaces the shell's own character search on that key), pass `--bind-ai-resume`
-to `atuin init`; or bind the widget to a key of your choice after the
-`atuin init` line:
+++ctrl+t++ opens `atuin resume` when `threads.enabled` is true. This key might replace
+your shell's built-in `transpose-chars` binding in emacs mode. To disable the keybinding,
+set `bind_ai_resume = false` in your config, or run `atuin setup --only --no-ai-resume`.
+
+To bind the `resume` widget yourself, add these lines after the `atuin init`
+line:
 
 === "zsh"
 
     ```shell
-    bindkey -M emacs '^]' atuin-ai-resume
-    bindkey -M viins '^]' atuin-ai-resume-viins
-    bindkey -M vicmd '^]' atuin-ai-resume-vicmd
+    bindkey -M emacs '^T' atuin-ai-resume
+    bindkey -M viins '^T' atuin-ai-resume-viins
+    bindkey -M vicmd '^T' atuin-ai-resume-vicmd
     ```
 
 === "bash"
 
     ```shell
-    atuin-bind -m emacs      '\C-]' atuin-ai-resume-emacs
-    atuin-bind -m vi-insert  '\C-]' atuin-ai-resume-viins
-    atuin-bind -m vi-command '\C-]' atuin-ai-resume-vicmd
+    atuin-bind -m emacs      '\C-t' atuin-ai-resume-emacs
+    atuin-bind -m vi-insert  '\C-t' atuin-ai-resume-viins
+    atuin-bind -m vi-command '\C-t' atuin-ai-resume-vicmd
     ```
 
 === "fish"
 
     ```fish
-    bind ctrl-] _atuin_ai_resume
-    bind -M insert ctrl-] _atuin_ai_resume
+    bind ctrl-t _atuin_ai_resume
+    bind -M insert ctrl-t _atuin_ai_resume
     ```
 
 Through the widget, the command it picks lands in your shell, as with the
@@ -350,7 +600,7 @@ back.
   original is left as it is. The fork is linked to it the way the agent links
   its own forks (Claude Code's `forkedFrom`, Codex's `forked_from_id`, Grok
   Build's `parent_session_id`, Hermes Agent's `_branched_from`, Kiro's
-  `parentSessionId`, Pi's `parentSession`;
+  `parentSessionId`, Pi's `parentSession`, Antigravity's parent reference;
   Copilot's start event gets a note it keeps; opencode gets a line it keeps
   from the model), so it's
   grouped under the original, with an Atuin id of its own. It keeps the
@@ -416,14 +666,21 @@ synced messages:
   reverted, so its history spans several files, or that Codex wrote in its
   older format; a Pi session file
   Pi hasn't opened since version 2 of its format; and opencode sessions, which
-  live in a database. Hermes Agent sessions are neither caught up nor switched,
-  since Hermes takes only new sessions from Atuin: a copy behind, or gone
-  another way, forks.
+  live in a database. Hermes Agent and Antigravity sessions are neither caught
+  up nor switched, since they take only new sessions from Atuin: a copy behind,
+  or gone another way, forks. Grok Build 2.0 ("unified") sessions catch up and
+  switch in Grok Build's own database. Grok Build shows the messages Atuin adds
+  like its own. Shell commands, file reads, globs and edits show as Grok
+  Build's own tools, edits with their diffs; other tool calls show as calls of
+  an `atuin` MCP server. A switch can't cut into what Grok Build copied from a session
+  it kept before version 2, so a branch that leaves there forks.
 
 Atuin never merges branches, and never writes to a session its agent has open.
 Claude Code, Copilot, and Codex where it keeps session locks, say which session
 they have open. Kiro says while a turn runs (its header's status), and so
-does Hermes Agent (a turn's lease in its database). Grok Build,
+does Hermes Agent (a turn's lease in its database). Antigravity holds a lock on
+`presence/<id>.lock` while a conversation is open, and Grok Build 2.0 holds a
+lock on `agent-host/session-writers/<id>.lock`. Grok Build 1.0,
 opencode, Pi, Kiro between turns and other Codex installs don't, so Atuin treats a
 session as possibly open, and doesn't catch it up, while one of that agent's
 processes works in the session's directory or below it: the directory this
@@ -461,9 +718,10 @@ The chooser still opens for a session its own agent can't resume.
 From the command line, `atuin resume <id>` resumes a session in its own
 agent directly (an id prefix works too), writing it out from sync first when it
 isn't on this machine, and `atuin resume <id> --in codex` continues it in
-another (`claude-code`, `codex`, `copilot`, `grok`, `hermes`, `kiro`,
-`opencode`, `pi` or `omp`; `claude` is short for `claude-code` wherever Atuin
-takes an agent's name, and `kiro-cli` for `kiro`). `atuin resume
+another (`claude-code`, `codex`, `copilot`, `antigravity`, `grok`, `hermes`,
+`kiro`, `opencode`, `pi`, `omp` or `vibe`; `claude` is short for `claude-code`
+wherever Atuin takes an agent's name, `agy` for `antigravity`, and `kiro-cli`
+for `kiro`). `atuin resume
 <id> --fork` forks it. It catches the session up with sync as the picker does, and fails
 when that needs a choice, saying which: `--as-is` resumes this copy unchanged,
 `--switch` switches it to another branch, and `--fork` forks it from its newest
@@ -509,7 +767,8 @@ mouse = true
 
 To resume an agent's sessions with a command of your own in place of the
 built-in one, give a template per agent under `[threads.resume]` (`claude`,
-`codex`, `copilot`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp` or `amp`). It runs after `cd -- <cwd> &&`, with these
+`codex`, `copilot`, `grok`, `hermes`, `kiro`, `opencode`, `pi`, `omp`, `vibe`,
+`amp` or `antigravity`). It runs after `cd -- <cwd> &&`, with these
 substituted:
 
 - `{id}`: the agent's own id for the session;
@@ -520,14 +779,25 @@ substituted:
 ```toml
 [threads.resume]
 claude = "claude --resume {id} --model opus"
+codex = "rex run -c {cwd} -- ~/.config/rex/scripts/start-agent.sh codex resume {id}"
 pi = "pi --session {path}"
 ```
 
-Each value is substituted within its word, unquoted, so don't quote them, and
-don't pass them through another shell (`sh -c "..."`), which would split and
-expand them. The program is looked up on `PATH` only: shell aliases, functions
-and `~/` aren't expanded, so give a full path for a program that isn't on
-`PATH`.
+Atuin expands `~` on its own or at the start of a path like `~/bin`. It also
+expands environment variables like `$HOME` and `${HOME}`. If a variable is
+unset, Atuin reports an error unless you supply a default such as
+`${EDITOR:-vi}`.
+
+Double quotes allow variables to expand and keep `~` literal. To pass both
+literally, use single quotes inside the template, as in `'$HOME'` or `'~/bin'`.
+You can also escape them with a backslash. In a double-quoted TOML string,
+write `\\$HOME` or `\\~/bin`.
+
+Atuin then fills in `{id}`, `{path}` and `{cwd}`. Each value stays in its word,
+even if it contains spaces, `$` or `~`. Leave the placeholders unquoted and
+avoid passing them through another shell (`sh -c "..."`), which could split
+or expand them. Give the program's path or a name in `PATH`. Atuin can't
+look up shell aliases or functions.
 
 Before `[threads]`, these settings were `capture_sessions` and `capture_tools`
 under `[ai]`, and the picker's under `[ai.sessions]`. Those still work for any

@@ -8,7 +8,7 @@ use atuin_client::ai_session::Message;
 use atuin_domain::record::RecordId;
 use atuin_octavo::hub::{HubCallError, HubLogin, UserId};
 use atuin_octavo::pb;
-use atuin_octavo::queue::{PendingOpen, QueueError, UploadQueue};
+use atuin_octavo::queue::{PendingOpen, QueueError, Revoke, RevokeError, UploadQueue};
 use atuin_octavo::shares::{Configs, LookupError};
 use tokio::time::Instant;
 
@@ -58,6 +58,59 @@ impl<'a> Closes<'a> {
             sent.settle().await?;
         }
         Ok(ClosesSent(()))
+    }
+}
+
+/// A login's private threads whose shares are queued to be deleted, which revokes their links.
+#[derive(Debug)]
+pub(super) struct Revokes<'a> {
+    queue: &'a UploadQueue,
+    login: &'a HubLogin,
+}
+
+impl<'a> Revokes<'a> {
+    pub(super) const fn of(queue: &'a UploadQueue, login: &'a HubLogin) -> Self {
+        Self { queue, login }
+    }
+
+    /// Sends them, starting none after `deadline`, and settles each whose shares Octavo deleted.
+    /// One that fails, or whose thread isn't found yet, stays queued. Says whether one is still
+    /// searching for its thread, for the next pass to go at once.
+    pub(super) async fn send(self, deadline: Instant) -> Result<bool, CloseHalt> {
+        let user = self.login.user_id();
+        let mut searching = false;
+        for revoke in self.queue.pending_revokes(self.login).await? {
+            if Instant::now() >= deadline {
+                // What the budget left unsent is still to search for.
+                return Ok(true);
+            }
+            let thread = revoke.thread().clone();
+            match revoke.send().await {
+                Ok(Revoke::Sent(sent)) => {
+                    clear_off(self.queue, user).await;
+                    sent.settle().await?;
+                }
+                Ok(Revoke::NotStored) => {
+                    clear_off(self.queue, user).await;
+                }
+                Ok(Revoke::Searching) => searching = true,
+                Err(RevokeError::Hub(HubCallError::OctavoOff(_))) => {
+                    tracing::debug!(
+                        "octavo is off for the account; leaving its link revocations queued"
+                    );
+                    mark_off(self.queue, user).await;
+                    return Err(CloseHalt::Off);
+                }
+                Err(RevokeError::Hub(error)) => tracing::warn!(
+                    ?error,
+                    harness = thread.harness,
+                    session_id = thread.session_id,
+                    "failed to revoke a private thread's share links; retrying later"
+                ),
+                Err(RevokeError::Queue(err)) => return Err(err.into()),
+            }
+        }
+        Ok(searching)
     }
 }
 
@@ -130,8 +183,8 @@ impl<'a> Rows<'a> {
             if queued.knows_dir(dir).await? {
                 continue;
             }
-            match configs.orgs_of_dir(dir.clone()).await {
-                Ok(orgs) => queued.record_dir(dir, &orgs).await?,
+            match configs.org_of_dir(dir.clone()).await {
+                Ok(org) => queued.record_dir(dir, org.as_slice()).await?,
                 Err(LookupError::Config(err)) => {
                     tracing::warn!(
                         ?err,
@@ -222,6 +275,12 @@ impl<'a> Opening<'a> {
         })
     }
 
+    /// Leaves `threads` out of the lookups that follow.
+    pub(super) fn without(mut self, threads: &HashSet<pb::HarnessSession>) -> Self {
+        self.threads.retain(|thread| !threads.contains(thread));
+        self
+    }
+
     /// Looks up each of their directories' configs again, as one may have named an organization
     /// since a thread's rows went up, which is what queues it, or dropped one. A thread with a
     /// config that can't be run, or a directory that can't be looked up, waits.
@@ -230,8 +289,8 @@ impl<'a> Opening<'a> {
         for thread in &self.threads {
             let queued = self.queue.thread(self.login.user_id(), thread);
             for dir in queued.dirs().await? {
-                match configs.orgs_of_dir(dir.clone()).await {
-                    Ok(orgs) => queued.refresh_dir(&dir, &orgs).await?,
+                match configs.org_of_dir(dir.clone()).await {
+                    Ok(org) => queued.refresh_dir(&dir, org.as_slice()).await?,
                     Err(err) => {
                         tracing::warn!(
                             ?err,
@@ -273,18 +332,20 @@ impl<'a> LookedAgain<'a> {
 pub(super) struct OpensNarrowed<'a>(LookedAgain<'a>);
 
 impl<'a> OpensNarrowed<'a> {
-    /// The opens that may go, once the closes are sent: not an unsure thread's.
+    /// The opens that may go, once the closes are sent: neither an unsure thread's nor one of
+    /// those `held`, which stay queued.
     pub(super) async fn pending(
         self,
         _sent: ClosesSent,
+        held: HashSet<pb::HarnessSession>,
     ) -> Result<Vec<PendingOpen<'a>>, QueueError> {
         let LookedAgain {
             queue,
             login,
-            unsure,
+            mut unsure,
         } = self.0;
-        let opens = queue.pending_opens(login).await?;
-        Ok(opens.into_iter().filter(|open| !unsure.contains(open.thread())).collect())
+        unsure.extend(held);
+        queue.pending_opens(login, &unsure).await
     }
 }
 
@@ -297,8 +358,8 @@ mod tests {
     use atuin_client::lua_config::OrgSlug;
     use atuin_common::harnesstools::session::Role;
     use atuin_common::utils::uuid_v7;
+    use jiff::Timestamp;
     use rstest::rstest;
-    use time::OffsetDateTime;
 
     use super::*;
 
@@ -314,16 +375,16 @@ mod tests {
             .id(RecordId(uuid_v7()))
             .session(session(thread))
             .source_id(SourceId::from(uuid_v7().to_string()))
-            .timestamp(OffsetDateTime::UNIX_EPOCH)
+            .timestamp(Timestamp::UNIX_EPOCH)
             .role(Role::User)
             .content(Vec::new())
             .cwd(cwd.map(Into::into))
             .build()
     }
 
-    fn write(dir: &Path, orgs: &str) {
+    fn write(dir: &Path, org: &str) {
         fs::create_dir_all(dir).expect("mkdir");
-        let source = format!("-- atuin:version=1\natuin.config = {{ orgs = {orgs} }}");
+        let source = format!("-- atuin:version=1\natuin.config = {{ org = {org} }}");
         fs::write(dir.join("atuin.lua"), source).expect("write");
     }
 
@@ -335,8 +396,8 @@ mod tests {
         let root = tempfile::tempdir().expect("a temp dir");
         let queue = UploadQueue::open(root.path().join("octavo.db")).await.expect("a queue");
         let (work, private) = (root.path().join("work"), root.path().join("private"));
-        write(&work, r#"{ "acme" }"#);
-        write(&private, "{}");
+        write(&work, r#""acme""#);
+        write(&private, "false");
         let configs = Configs::new(None);
         let user = UserId::new("alice");
         let acme: Vec<OrgSlug> = vec!["acme".parse().expect("a slug")];

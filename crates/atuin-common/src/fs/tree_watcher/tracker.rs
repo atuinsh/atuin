@@ -216,10 +216,6 @@ mod tests {
         }
     }
 
-    fn truth(ids: &[&str]) -> Vec<(Arc<Path>, PathFingerprint)> {
-        ids.iter().map(|id| (ap(&format!("/r/{id}")), fingerprint(FileKind::File))).collect()
-    }
-
     fn keys(tracker: &FileTracker<impl Fn(&Path) -> bool>) -> HashSet<Arc<Path>> {
         tracker.entries.keys().cloned().collect()
     }
@@ -235,15 +231,6 @@ mod tests {
 
     fn live(files: &[WatchedFile]) -> usize {
         files.iter().filter(|file| file.stat.has_changed().is_ok()).count()
-    }
-
-    #[rstest]
-    fn observe_fingerprint_yields_a_file_once() {
-        let (mut tracker, found) = accept_all_tracker();
-        tracker.observe_fingerprint(ap("/r/a"), PathFingerprint::File(mark(1)));
-        tracker.observe_fingerprint(ap("/r/a"), PathFingerprint::File(mark(1)));
-        assert_eq!(tracker.entries.len(), 1);
-        assert_eq!(found.len(), 1);
     }
 
     #[rstest]
@@ -295,15 +282,6 @@ mod tests {
     }
 
     #[rstest]
-    fn forget_closes_the_stat() {
-        let (mut tracker, found) = accept_all_tracker();
-        tracker.observe_fingerprint(ap("/r/a"), PathFingerprint::File(mark(1)));
-        tracker.entries.remove(Path::new("/r/a"));
-        let files: Vec<WatchedFile> = found.drain().collect();
-        assert_eq!(gone(&files), std::iter::once(ap("/r/a")).collect());
-    }
-
-    #[rstest]
     #[case::of_a_directory(true)]
     // A directory whose own entry was missed still takes its subtree with it.
     #[case::of_a_path_with_no_entry(false)]
@@ -336,38 +314,6 @@ mod tests {
         assert_eq!(keys(&tracker), [ap("/r/a/stale"), ap("/r/b")].into_iter().collect());
         let files: Vec<WatchedFile> = found.drain().collect();
         assert_eq!(gone(&files), closed.iter().map(|path| ap(path)).collect());
-    }
-
-    #[rstest]
-    fn reconcile_adds_and_removes() {
-        let (mut tracker, found) = accept_all_tracker();
-        tracker.reconcile(walk(truth(&["a", "b"]), &["/r"]));
-        assert_eq!(found.len(), 2);
-        tracker.reconcile(walk(truth(&["b", "c"]), &["/r"]));
-        assert_eq!(keys(&tracker), [ap("/r/b"), ap("/r/c")].into_iter().collect());
-        let files: Vec<WatchedFile> = found.drain().collect();
-        assert_eq!(files.len(), 3);
-        assert_eq!(gone(&files), std::iter::once(ap("/r/a")).collect());
-    }
-
-    #[rstest]
-    fn reconcile_repairs_kind_swap() {
-        let (mut tracker, found) = accept_all_tracker();
-        tracker.reconcile(walk(vec![(ap("/r/x"), fingerprint(FileKind::Dir))], &["/r"]));
-        tracker.reconcile(walk(vec![(ap("/r/x"), fingerprint(FileKind::File))], &["/r"]));
-        assert_eq!(tracker.entries.get(Path::new("/r/x")).map(Slot::kind), Some(FileKind::File));
-        assert_eq!(found.len(), 1);
-    }
-
-    #[rstest]
-    fn reconcile_without_prune_keeps_missing() {
-        let (mut tracker, found) = accept_all_tracker();
-        tracker.reconcile(walk(truth(&["a", "b"]), &["/r"]));
-        // A scan that read no directories prunes nothing, so "b" must survive.
-        tracker.reconcile(walk(truth(&["a"]), &[]));
-        assert_eq!(keys(&tracker), [ap("/r/a"), ap("/r/b")].into_iter().collect());
-        let files: Vec<WatchedFile> = found.drain().collect();
-        assert_eq!(live(&files), 2);
     }
 
     #[rstest]

@@ -10,6 +10,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
+use crate::harnesstools::access::script::{self, Call};
 use crate::harnesstools::note::command_line;
 use crate::harnesstools::rehydrate::UNCAPTURED_OUTPUT;
 use crate::harnesstools::session::{ToolCallId, ToolResult, ToolUse};
@@ -23,6 +24,9 @@ const MAX_NAME: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Canonical {
     Shell {
+        command: String,
+    },
+    PowerShell {
         command: String,
     },
     Read {
@@ -121,7 +125,9 @@ impl Canonical {
                 | "run_terminal_command"
                 | "execute_bash"
                 | "execute_pwsh"
+                | "powershell"
                 | "terminal"
+                | "run_command"
                 | "read"
                 | "read_file"
                 | "view"
@@ -129,8 +135,10 @@ impl Canonical {
                 | "create"
                 | "fs_write"
                 | "edit"
+                | "edit_file"
                 | "search_replace"
                 | "str_replace"
+                | "strreplace"
                 | "grep"
                 | "grep_search"
                 | "glob"
@@ -146,8 +154,13 @@ impl Canonical {
             return None;
         }
         let input = object(input)?;
-        let path = || string(&input, &["file_path", "filePath", "target_file", "path"]);
+        // Antigravity's tools capitalise their keys.
+        let path = || string(&input, &["file_path", "filePath", "target_file", "path", "Path"]);
         Some(match kind.as_str() {
+            "powershell" => {
+                let command = command(input.get("command").or_else(|| input.get("cmd")))?;
+                Self::PowerShell { command }
+            }
             "bash"
             | "shell"
             | "shell_command"
@@ -156,14 +169,13 @@ impl Canonical {
             | "run_terminal_command"
             | "execute_bash"
             | "execute_pwsh"
-            | "terminal" => {
+            | "terminal"
+            | "run_command" => {
                 let (command, workdir) = if name == "local_shell" {
                     (command(input.get("command")), string(&input, &["working_directory"]))
                 } else {
-                    (
-                        command(input.get("command").or_else(|| input.get("cmd"))),
-                        string(&input, &["workdir"]),
-                    )
+                    let line = ["command", "cmd", "CommandLine"].iter().find_map(|k| input.get(*k));
+                    (command(line), string(&input, &["workdir", "Cwd"]))
                 };
                 let mut command = command?;
                 let dir = workdir.and_then(|dir| match Path::new(&dir).strip_prefix(ran_in) {
@@ -180,8 +192,8 @@ impl Canonical {
             "read" | "read_file" => Self::Read {
                 path: path()?,
                 offset: match source {
-                    // Kiro's `read_file` counts lines from 0, the others from 1.
-                    AnyHarness::Kiro(_) => {
+                    // Kiro's and Vibe's `read_file` count lines from 0, the others from 1.
+                    AnyHarness::Kiro(_) | AnyHarness::Vibe(_) => {
                         input.get("offset").and_then(Value::as_u64).map(|n| json!(n + 1))
                     }
                     _ => input.get("offset").filter(|v| v.is_number()).cloned(),
@@ -203,10 +215,17 @@ impl Canonical {
             }
             "write" | "create" | "fs_write" | "write_file" => Self::Write {
                 path: path()?,
-                content: string(&input, &["content", "file_text", "text"])?,
+                content: string(&input, &["content", "file_text", "text", "Content"])?,
+            },
+            // Antigravity's `edit_file` replaces every occurrence of its target.
+            "edit_file" => Self::Edit {
+                path: path()?,
+                old: string(&input, &["Target"])?,
+                new: string(&input, &["Replacement"])?,
+                all: true,
             },
             // Hermes's `patch` replaces as an edit does, unless given a patch's text instead.
-            "edit" | "search_replace" | "str_replace" | "patch" | "multiedit" => {
+            "edit" | "search_replace" | "str_replace" | "strreplace" | "patch" | "multiedit" => {
                 // pi's edit and Claude Code's `MultiEdit` take their replacements as `edits`.
                 let mut edits = match input.get("edits") {
                     Some(Value::Array(edits)) => edits
@@ -279,9 +298,26 @@ impl Canonical {
         })
     }
 
+    /// What the calls of a Codex `exec` script did, when they are all shell commands: one
+    /// command running each in turn, in a shell of its own as each call had.
+    fn shells(source: AnyHarness, calls: &[Call], ran_in: &Path) -> Option<Self> {
+        let commands = calls
+            .iter()
+            .map(|call| match Self::parse(source, &call.name, &call.input, ran_in)? {
+                Self::Shell { command } => Some(format!("({command}\n)")),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (commands.len() > 1).then(|| Self::Shell {
+            command: commands.join("\n"),
+        })
+    }
+
     /// This call as `target`'s own tool, when it has one that does the same: its name and input.
     fn render(&self, target: AnyHarness, cwd: &Path) -> Option<(&'static str, Value)> {
-        use AnyHarness::{ClaudeCode, Codex, Copilot, Grok, Hermes, Kiro, Opencode, Pi};
+        use AnyHarness::{
+            Antigravity, ClaudeCode, Codex, Copilot, Grok, Hermes, Kiro, Opencode, Pi, Vibe,
+        };
 
         let mut input = Map::new();
         let mut put = |key: &str, value: Option<Value>| {
@@ -290,6 +326,48 @@ impl Canonical {
             }
         };
         let name = match (self, target) {
+            (Self::PowerShell { command }, ClaudeCode(_)) => {
+                put("command", Some(json!(command)));
+                "PowerShell"
+            }
+            (Self::PowerShell { command }, Kiro(_)) => {
+                put("command", Some(json!(command)));
+                "execute_pwsh"
+            }
+            // Other harnesses have no PowerShell tool, so leave the call unchanged instead of
+            // rewriting it as a Bash command.
+            (Self::PowerShell { .. }, _) => return None,
+            (Self::Shell { command }, Antigravity(_)) => {
+                put("CommandLine", Some(json!(command)));
+                "run_command"
+            }
+            // agy's `read_file` takes no range.
+            (
+                Self::Read {
+                    path,
+                    offset: None,
+                    limit: None,
+                },
+                Antigravity(_),
+            ) => {
+                put("Path", Some(json!(path)));
+                "read_file"
+            }
+            (Self::Write { path, content }, Antigravity(_)) => {
+                put("Path", Some(json!(path)));
+                put("Content", Some(json!(content)));
+                put("Overwrite", Some(json!(true)));
+                "write_file"
+            }
+            // agy's `edit_file` replaces every occurrence, as a one-occurrence edit's unique
+            // target is replaced too.
+            (Self::Edit { path, old, new, .. }, Antigravity(_)) => {
+                put("Path", Some(json!(path)));
+                put("Target", Some(json!(old)));
+                put("Replacement", Some(json!(new)));
+                "edit_file"
+            }
+            (_, Antigravity(_)) => return None,
             (Self::Shell { command }, Codex(_)) => {
                 put("cmd", Some(json!(command)));
                 put("workdir", Some(json!(cwd)));
@@ -356,8 +434,8 @@ impl Canonical {
                 };
                 put(key, Some(json!(path)));
                 let offset = match target {
-                    // Kiro counts lines from 0 (see `parse`).
-                    Kiro(_) => {
+                    // Kiro and Vibe count lines from 0 (see `parse`).
+                    Kiro(_) | Vibe(_) => {
                         offset.as_ref().and_then(Value::as_u64).map(|n| json!(n.saturating_sub(1)))
                     }
                     _ => offset.clone(),
@@ -366,7 +444,7 @@ impl Canonical {
                 put("limit", limit.clone());
                 match target {
                     ClaudeCode(_) => "Read",
-                    Grok(_) | Hermes(_) | Kiro(_) => "read_file",
+                    Grok(_) | Hermes(_) | Kiro(_) | Vibe(_) => "read_file",
                     _ => "read",
                 }
             }
@@ -385,12 +463,28 @@ impl Canonical {
                 put("content", Some(json!(content)));
                 match target {
                     ClaudeCode(_) => "Write",
-                    Hermes(_) => "write_file",
+                    Hermes(_) | Vibe(_) => "write_file",
                     _ => "write",
                 }
             }
             // pi's and Copilot's edits replace one occurrence only.
             (Self::Edit { all: true, .. }, Pi(_) | Copilot(_)) => return None,
+            // Vibe's edit names its file `file_path`, unlike its other file tools.
+            (
+                Self::Edit {
+                    path,
+                    old,
+                    new,
+                    all,
+                },
+                Vibe(_),
+            ) => {
+                put("file_path", Some(json!(path)));
+                put("old_string", Some(json!(old)));
+                put("new_string", Some(json!(new)));
+                put("replace_all", all.then_some(json!(true)));
+                "edit"
+            }
             (
                 Self::Edit {
                     path,
@@ -424,7 +518,9 @@ impl Canonical {
             // Copilot's searches (`rg`, `glob`) take input atuin hasn't seen: a search stays
             // the tool it was, which the model reads like any other. So does a `Glob` into Kiro,
             // whose `file_search` may take a substring rather than a glob (see `parse`).
-            (Self::Grep { .. } | Self::Glob { .. }, Copilot(_)) | (Self::Glob { .. }, Kiro(_)) => {
+            // Vibe searches through its shell.
+            (Self::Grep { .. } | Self::Glob { .. }, Copilot(_) | Vibe(_))
+            | (Self::Glob { .. }, Kiro(_)) => {
                 return None;
             }
             // Kiro's `grep_search` searches the whole workspace: one under a path stays foreign.
@@ -527,11 +623,13 @@ const fn path_key(target: AnyHarness) -> &'static str {
         AnyHarness::ClaudeCode(_) | AnyHarness::Grok(_) => "file_path",
         AnyHarness::Opencode(_) => "filePath",
         AnyHarness::Amp(_)
+        | AnyHarness::Antigravity(_)
         | AnyHarness::Codex(_)
         | AnyHarness::Copilot(_)
         | AnyHarness::Hermes(_)
         | AnyHarness::Kiro(_)
-        | AnyHarness::Pi(_) => "path",
+        | AnyHarness::Pi(_)
+        | AnyHarness::Vibe(_) => "path",
     }
 }
 
@@ -597,6 +695,9 @@ impl CallIds {
 /// Whether `name` is one of `target`'s own tools, or a name its writer reads as one of its own
 /// items (Codex's): a call kept as the tool it was, under such a name, would read as that tool.
 fn native(target: AnyHarness, name: &str) -> bool {
+    if matches!(target, AnyHarness::ClaudeCode(_)) && name.eq_ignore_ascii_case("powershell") {
+        return true;
+    }
     let names: &[&str] = match target {
         // The `hermes-cli` toolset from `toolsets.py`, and the deferred tools it reaches.
         AnyHarness::Hermes(_) => &[
@@ -680,6 +781,24 @@ fn native(target: AnyHarness, name: &str) -> bool {
             "patch",
         ],
         AnyHarness::Pi(_) => &["bash", "read", "write", "edit", "grep", "find", "ls"],
+        // What Vibe 3.1.3 offers the model, by the names it calls them (after their group).
+        AnyHarness::Vibe(_) => &[
+            "bash",
+            "read_file",
+            "write_file",
+            "edit",
+            "search_replace",
+            "todo",
+            "ask_user_question",
+            "spawn",
+            "send_message",
+            "wait",
+            "sleep",
+            "web_search",
+            "open_url",
+            "cron",
+            "search_tool_functions",
+        ],
         // What Copilot CLI 1.0.104 offers the model, its agent-management tools aside.
         AnyHarness::Copilot(_) => &[
             "bash",
@@ -701,6 +820,27 @@ fn native(target: AnyHarness, name: &str) -> bool {
             "sql",
             "store_memory",
             "vote_memory",
+        ],
+        // What agy 1.5.13 offers the model, its browser and agent-management tools aside.
+        AnyHarness::Antigravity(_) => &[
+            "run_command",
+            "command_status",
+            "send_command_input",
+            "read_file",
+            "view_file",
+            "write_file",
+            "write_to_file",
+            "edit_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "sed_file",
+            "list_dir",
+            "find_by_name",
+            "grep_search",
+            "read_url_content",
+            "search_web",
+            "call_mcp_tool",
+            "invoke_subagent",
         ],
         // Kiro CLI 2.36.0's built-in tool ids (`execute_pwsh` is the shell on Windows).
         AnyHarness::Kiro(_) => &[
@@ -726,11 +866,23 @@ fn native(target: AnyHarness, name: &str) -> bool {
     names.contains(&name.to_ascii_lowercase().as_str())
 }
 
+/// The tool calls a Codex `exec` call's script makes (see the `script` module), when it was
+/// read whole and each ran once, in turn.
+fn script_calls(source: AnyHarness, call: &ToolUse) -> Option<Vec<Call>> {
+    let script = match (source, &call.input) {
+        (AnyHarness::Codex(_), Value::String(text)) if call.name == "exec" => script::calls(text),
+        _ => return None,
+    };
+    (script.whole && script.straight).then_some(script.calls)
+}
+
 /// `call` (made in `source`, in a session that ran in `ran_in`) and its `result` as `target`
 /// writes them, in a session resuming in `cwd`. That is one call, or for Hermes, a `patch` call per
 /// replacement of a multi-edit, each answered by the edit's result. A call kept as the tool it
 /// was, whose name is one of the target's own tools, is named for its source, since the target's
-/// tool of that name takes other input. For example, pi's `edit` becomes `pi_edit`.
+/// tool of that name takes other input. For example, pi's `edit` becomes `pi_edit`. A Codex
+/// `exec` script making one call is carried as that call; one making several, as one shell
+/// command when they all are.
 pub(super) fn carry(
     source: AnyHarness,
     target: AnyHarness,
@@ -740,7 +892,13 @@ pub(super) fn carry(
     cwd: &Path,
     ids: &mut CallIds,
 ) -> Vec<(ToolUse, ToolResult)> {
-    let canonical = Canonical::parse(source, &call.name, &call.input, ran_in);
+    let calls = script_calls(source, call);
+    let (name, input) = match calls.as_deref() {
+        Some([one]) => (&one.name, &one.input),
+        _ => (&call.name, &call.input),
+    };
+    let canonical = Canonical::parse(source, name, input, ran_in)
+        .or_else(|| Canonical::shells(source, calls.as_deref()?, ran_in));
     let calls = match canonical {
         Some(Canonical::MultiEdit { path, edits }) if matches!(target, AnyHarness::Hermes(_)) => {
             edits
@@ -769,12 +927,12 @@ pub(super) fn carry(
         .flatten();
     let carried = rendered.map_or_else(
         || {
-            let name = if native(target, &call.name) {
-                format!("{}_{}", source.name(), call.name)
+            let name = if native(target, name) {
+                format!("{}_{}", source.name(), name)
             } else {
-                call.name.clone()
+                name.clone()
             };
-            vec![(api_name(&name, "tool"), call.input.clone(), None)]
+            vec![(api_name(&name, "tool"), input.clone(), None)]
         },
         |calls| {
             calls
@@ -814,7 +972,7 @@ fn output_for(
     match (target, canonical) {
         // Kiro's shell tool reports its output with the command's exit code, which capture
         // didn't keep: a command that failed is given 1, so the model still reads it as failed.
-        (AnyHarness::Kiro(_), _) if name == "execute_bash" => {
+        (AnyHarness::Kiro(_), _) if matches!(name, "execute_bash" | "execute_pwsh") => {
             let code = i32::from(result.error);
             format!("Output:\n{text}\n\n\nExit Code: {code}")
         }
@@ -832,7 +990,7 @@ fn output_for(
 fn hermes_output(canonical: &Canonical, text: String, error: bool) -> String {
     let failed = |key: &str| json!({ key: text }).to_string();
     let shaped = match canonical {
-        Canonical::Shell { .. } => {
+        Canonical::Shell { .. } | Canonical::PowerShell { .. } => {
             // Hermes's own, carried back into it: as it was.
             if serde_json::from_str::<Value>(&text).is_ok_and(|v| v.get("exit_code").is_some()) {
                 return text;
@@ -970,11 +1128,14 @@ mod tests {
     #[case::patch_freeform("apply_patch", json!("*** Begin Patch\n*** End Patch"), CLAUDE, "apply_patch", json!({"input": "*** Begin Patch\n*** End Patch"}))]
     #[case::odd_name("atuin.history:search", json!({}), CLAUDE, "atuin_history_search", json!({}))]
     #[case::claude_to_copilot("Bash", json!({"command": "ls"}), COPILOT, "bash", json!({"command": "ls"}))]
+    #[case::antigravity_command("run_command", json!({"CommandLine": "ls", "Cwd": "/work/src", "WaitMsBeforeAsync": 5000}), CLAUDE, "Bash", json!({"command": "cd src && ls"}))]
+    #[case::antigravity_read("read_file", json!({"Path": "/a.rs"}), CLAUDE, "Read", json!({"file_path": "/a.rs"}))]
+    #[case::antigravity_write("write_file", json!({"Path": "/a.rs", "Content": "x", "Overwrite": true}), CLAUDE, "Write", json!({"file_path": "/a.rs", "content": "x"}))]
+    #[case::antigravity_edit("edit_file", json!({"Path": "/a.rs", "Target": "a", "Replacement": "b"}), OPENCODE, "edit", json!({"filePath": "/a.rs", "oldString": "a", "newString": "b", "replaceAll": true}))]
     #[case::read_to_copilot("Read", json!({"file_path": "/a.rs", "offset": 10, "limit": 5}), COPILOT, "view", json!({"path": "/a.rs", "view_range": [10, 14]}))]
     #[case::whole_read_to_copilot("Read", json!({"file_path": "/a.rs"}), COPILOT, "view", json!({"path": "/a.rs"}))]
     #[case::read_from_an_offset_kept_foreign_by_copilot("Read", json!({"file_path": "/a.rs", "offset": 10}), COPILOT, "Read", json!({"file_path": "/a.rs", "offset": 10}))]
     #[case::read_of_a_limit_kept_foreign_by_copilot("Read", json!({"file_path": "/a.rs", "limit": 5}), COPILOT, "Read", json!({"file_path": "/a.rs", "limit": 5}))]
-    #[case::whole_read_to_copilot("Read", json!({"file_path": "/a.rs"}), COPILOT, "view", json!({"path": "/a.rs"}))]
     #[case::copilot_view_to_claude("view", json!({"path": "/a.rs", "view_range": [10, 14]}), CLAUDE, "Read", json!({"file_path": "/a.rs", "offset": 10, "limit": 5}))]
     #[case::write_to_copilot("Write", json!({"file_path": "/a.rs", "content": "x"}), COPILOT, "create", json!({"path": "/a.rs", "file_text": "x"}))]
     #[case::copilot_create_to_pi("create", json!({"path": "/a.rs", "file_text": "x"}), PI, "write", json!({"path": "/a.rs", "content": "x"}))]
@@ -1058,6 +1219,43 @@ mod tests {
         let (call, _) =
             carry(source, CLAUDE, &call, &result, here, here, &mut CallIds::default()).remove(0);
         assert_eq!((call.name.as_str(), call.input), ("Read", want));
+    }
+
+    /// Codex 0.160+ makes its calls from a JavaScript `exec` script: one call is carried as that
+    /// call, several shell commands as one, and anything else as the script it was.
+    #[rstest]
+    #[case::shell(r#"text(await tools.exec_command({cmd: "cargo test", workdir: "/work"}));"#, CLAUDE, "Bash", json!({"command": "cargo test"}))]
+    #[case::shell_to_copilot(r#"await tools.exec_command({cmd: "ls", workdir: "/work/x"})"#, COPILOT, "bash", json!({"command": "cd x && ls"}))]
+    #[case::patch(r#"await tools.apply_patch("*** Begin Patch\n*** End Patch")"#, CLAUDE, "apply_patch", json!({"input": "*** Begin Patch\n*** End Patch"}))]
+    #[case::patch_to_copilot(r#"await tools.apply_patch("*** Begin Patch\n*** End Patch")"#, COPILOT, "codex_apply_patch", json!({"input": "*** Begin Patch\n*** End Patch"}))]
+    #[case::shells(r#"text(await tools.exec_command({cmd: "echo a", workdir: "/work"})); text(await tools.exec_command({cmd: "ls", workdir: "/work/x"}));"#, PI, "bash", json!({"command": "(echo a\n)\n(cd x && ls\n)"}))]
+    #[case::shells_ending_in_a_comment(r#"await tools.exec_command({cmd: "echo a # note"}); await tools.exec_command({cmd: "ls"})"#, PI, "bash", json!({"command": "(echo a # note\n)\n(ls\n)"}))]
+    #[case::shell_and_patch(r#"await tools.exec_command({cmd: "ls"}); await tools.apply_patch("*** Begin Patch\n*** End Patch")"#, CLAUDE, "exec", json!({"input": r#"await tools.exec_command({cmd: "ls"}); await tools.apply_patch("*** Begin Patch\n*** End Patch")"#}))]
+    #[case::branch(r#"if (false) { await tools.exec_command({cmd: "touch done"}) }"#, CLAUDE, "exec", json!({"input": r#"if (false) { await tools.exec_command({cmd: "touch done"}) }"#}))]
+    #[case::loop_(r#"for (const d of ["a", "b"]) await tools.exec_command({cmd: "ls"})"#, CLAUDE, "exec", json!({"input": r#"for (const d of ["a", "b"]) await tools.exec_command({cmd: "ls"})"#}))]
+    #[case::callback(r#"["a"].map(() => tools.exec_command({cmd: "ls"}))"#, CLAUDE, "exec", json!({"input": r#"["a"].map(() => tools.exec_command({cmd: "ls"}))"#}))]
+    #[case::method(r#"const o = { run() { tools.exec_command({cmd: "ls"}) } }"#, CLAUDE, "exec", json!({"input": r#"const o = { run() { tools.exec_command({cmd: "ls"}) } }"#}))]
+    #[case::not_whole(r"await tools.exec_command({cmd: process.argv[2]})", CLAUDE, "exec", json!({"input": r"await tools.exec_command({cmd: process.argv[2]})"}))]
+    fn codex_exec_scripts_are_carried_as_their_calls(
+        #[case] script: &str,
+        #[case] target: AnyHarness,
+        #[case] want_name: &str,
+        #[case] want_input: Value,
+    ) {
+        let call = ToolUse {
+            id: ToolCallId::from("call_1".to_owned()),
+            name: "exec".to_owned(),
+            input: json!(script),
+        };
+        let result = ToolResult {
+            call: call.id.clone(),
+            output: json!("ok"),
+            error: false,
+        };
+        let (ran_in, cwd) = (Path::new("/work"), Path::new("/here"));
+        let carried = carry(CODEX, target, &call, &result, ran_in, cwd, &mut CallIds::default());
+        let [(call, _)] = carried.try_into().unwrap();
+        assert_eq!((call.name.as_str(), call.input), (want_name, want_input));
     }
 
     #[rstest]
@@ -1210,5 +1408,40 @@ mod tests {
         assert_eq!(b.as_ref(), "call_x_fc_y_2");
         let long = ids.mint(&ToolCallId::from("x".repeat(100)));
         assert_eq!(long.as_ref().len(), MAX_NAME);
+    }
+
+    #[rstest]
+    fn powershell_calls_preserve_shell_kind_across_harnesses() {
+        let call = ToolUse {
+            id: ToolCallId::from("toolu_ps1".to_owned()),
+            name: "PowerShell".to_owned(),
+            input: json!({"command": "Get-ChildItem"}),
+        };
+        let result = ToolResult {
+            call: call.id.clone(),
+            output: json!("a.rs"),
+            error: false,
+        };
+        let here = Path::new("/work");
+
+        let to_claude = carry(CLAUDE, CLAUDE, &call, &result, here, here, &mut CallIds::default());
+        assert_eq!(to_claude[0].0.name, "PowerShell");
+        assert_eq!(to_claude[0].0.input, json!({"command": "Get-ChildItem"}));
+
+        let to_kiro = carry(CLAUDE, KIRO, &call, &result, here, here, &mut CallIds::default());
+        assert_eq!(to_kiro[0].0.name, "execute_pwsh");
+        assert_eq!(to_kiro[0].0.input, json!({"command": "Get-ChildItem"}));
+        assert_eq!(to_kiro[0].1.output, json!("Output:\na.rs\n\n\nExit Code: 0"));
+
+        let to_codex = carry(CLAUDE, CODEX, &call, &result, here, here, &mut CallIds::default());
+        assert_eq!(to_codex[0].0.name, "PowerShell");
+        assert_eq!(
+            to_codex[0].0.input,
+            Value::String(json!({"command": "Get-ChildItem"}).to_string())
+        );
+
+        let to_hermes = carry(CLAUDE, HERMES, &call, &result, here, here, &mut CallIds::default());
+        assert_eq!(to_hermes[0].0.name, "PowerShell");
+        assert_eq!(to_hermes[0].0.input, json!({"command": "Get-ChildItem"}));
     }
 }

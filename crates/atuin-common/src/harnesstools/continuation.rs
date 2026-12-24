@@ -15,17 +15,21 @@
 //!   is carried over as a call of the target, with its result: as the target's own tool where it
 //!   has one that does the same (a shell command, a file read, written or edited, a search: see
 //!   `tools`), else as the tool it was. A model reads a call to a tool it doesn't have like any
-//!   other; it just can't make it again.
+//!   other; it just can't make it again. The changes a carried call made go with it, where
+//!   the target keeps them (all but Kiro and Hermes).
 //! - **Other calls, as notes**: a short line of text in the assistant's turn saying what was
 //!   called (see [`tool_note`]): `[ran a shell command]`, ``[edited `src/store.rs`]``. That is a
 //!   call captured without its input (`threads.capture_tools` off, or a policy withheld it), one with no
-//!   result (interrupted, or a Codex web search), and one the model's provider ran itself (a
-//!   Claude Code web search), whose result only that provider reads.
-//! - Summaries (compactions, abandoned branches), as text of the user's turn. A compaction
-//!   whose summary couldn't be read is where the conversation carried over starts, and so is
-//!   the prompt the last ~100k tokens of a longer conversation start at: with a note, and the
-//!   prompts before it, as Codex goes on after a compaction.
+//!   result (interrupted, or a Codex web search), an old one of a long session (below), and one the
+//!   model's provider ran itself (a Claude Code web search), whose result only that provider reads.
 //! - Failed model calls, as a short note of the error in the assistant's turn.
+//! - Summaries (compactions, abandoned branches), as text of the user's turn. A compaction
+//!   whose summary couldn't be read is where the conversation carried over starts: with a note,
+//!   and the prompts before it, as Codex goes on after a compaction.
+//!
+//! A continuation carries about 100k tokens at most. What was said comes first, so in a longer
+//! session the oldest calls become notes. When what was said is itself too long, the conversation
+//! starts at a later prompt, with a note, the last summary before it and the prompts before it.
 //!
 //! Dropped: reasoning (only the model that wrote it can read it back), text the source harness
 //! injected itself (its system context, reminders, environment), usage (it belongs to the
@@ -35,9 +39,9 @@
 //! user and assistant turns alternate, starting with the user and ending with the assistant.
 //! Rows of one role in a row (two prompts whose reply was only tool calls, say) are merged into
 //! one turn. An assistant turn's calls are written in the target's own rows, each answered by
-//! its result before the turn goes on. Timestamps keep the original's, nudged forward where
-//! needed so every row is later than the one before (opencode orders messages by ids minted from
-//! their time).
+//! its result before the turn goes on. Timestamps keep the original's (each step of a turn the
+//! time of the row it was in), nudged forward where needed so every row is later than the one
+//! before (opencode orders messages by ids minted from their time).
 //!
 //! # The marker
 //!
@@ -57,7 +61,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use time::{Duration, OffsetDateTime};
+use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
 
 use super::note::{Part, clip, render, tool_note};
@@ -65,7 +69,7 @@ use super::rehydrate::{RehydrateMessage, RehydrateSession};
 use super::resume::is_plain_name;
 use super::{AnyHarness, Harness as _, opencode};
 use crate::harnesstools::session::{
-    Content, Message, ParentKind, Role, StopReason, ToolCallId, ToolResult, ToolUse,
+    Content, Message, ParentKind, Patch, Role, StopReason, ToolCallId, ToolResult, ToolUse,
     UNREADABLE_SUMMARY,
 };
 
@@ -281,7 +285,7 @@ pub fn continue_in(
     atuin_id: Option<&str>,
     target: AnyHarness,
 ) -> Result<Continuation, NothingToContinue> {
-    continue_at(source, original, atuin_id, target, OffsetDateTime::now_utc())
+    continue_at(source, original, atuin_id, target, Timestamp::now())
 }
 
 /// [`continue_in`], its new session minted at `now`.
@@ -290,7 +294,7 @@ fn continue_at(
     original: &RehydrateSession,
     atuin_id: Option<&str>,
     target: AnyHarness,
-    now: OffsetDateTime,
+    now: Timestamp,
 ) -> Result<Continuation, NothingToContinue> {
     let (turns, flattened) = turns(&original.messages);
     let Some(start) = turns.first().map(|t| t.at) else {
@@ -304,6 +308,15 @@ fn continue_at(
         target,
         ids,
         calls: tools::CallIds::default(),
+        patches: original
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|c| match c {
+                Content::Patch(patch) => Some((patch.call.clone(), patch)),
+                _ => None,
+            })
+            .collect(),
         rows: Vec::with_capacity(turns.len() + 1),
         last: start,
         steps: 0,
@@ -314,7 +327,7 @@ fn continue_at(
     // message. So the marker is the first block of the first prompt, as the module docs say.
     let in_prompt = matches!(target, AnyHarness::Pi(_) | AnyHarness::Hermes(_));
     if in_prompt {
-        rows.last -= Duration::milliseconds(1);
+        rows.last -= SignedDuration::from_millis(1);
     } else {
         rows.push(start, Role::System, vec![Content::Text(marker.clone())], None);
     }
@@ -328,12 +341,11 @@ fn continue_at(
                 rows.push(turn.at, Role::User, content, None);
             }
             Kind::Assistant => {
-                let at = turn.at;
                 // The calls ran where the session did, which a continuation on another machine
                 // resumes elsewhere.
                 let ran_in = original.original_cwd.as_deref().unwrap_or(&original.cwd);
                 for step in turn.steps() {
-                    rows.step(at, &step, ran_in, &original.cwd);
+                    rows.step(step.at, &step, ran_in, &original.cwd);
                 }
             }
         }
@@ -348,9 +360,15 @@ fn continue_at(
         rows.push(at, Role::Assistant, vec![note], Some(StopReason::EndTurn));
     }
     let mut rows = rows.rows;
-    // Only Claude Code, Grok Build and Pi keep a tree; opencode reads a row's parent as the
-    // message it answers, which it finds on its own.
-    if !matches!(target, AnyHarness::ClaudeCode(_) | AnyHarness::Grok(_) | AnyHarness::Pi(_)) {
+    // Antigravity, Claude Code, Grok Build and Pi keep a tree; opencode reads a row's parent as
+    // the message it answers, which it finds on its own.
+    if !matches!(
+        target,
+        AnyHarness::Antigravity(_)
+            | AnyHarness::ClaudeCode(_)
+            | AnyHarness::Grok(_)
+            | AnyHarness::Pi(_)
+    ) {
         for message in &mut rows {
             message.parent_source_id = None;
         }
@@ -374,13 +392,15 @@ fn continue_at(
 
 /// A continuation's rows as they are written, each later than the one before and hanging from
 /// it.
-struct Rows {
+struct Rows<'m> {
     source: AnyHarness,
     target: AnyHarness,
     ids: Ids,
     calls: tools::CallIds,
+    /// The original's patches, by the call that made them.
+    patches: HashMap<ToolCallId, &'m Patch>,
     rows: Vec<RehydrateMessage>,
-    last: OffsetDateTime,
+    last: Timestamp,
     /// The steps written so far, and the key of the one being written, for opencode: its rows
     /// are its parts, which it folds into one message for as long as their turn is the same (see
     /// `opencode::rehydrate::Draft::holds`), so each step's rows name one of their own. Else
@@ -389,15 +409,9 @@ struct Rows {
     step: Option<String>,
 }
 
-impl Rows {
-    fn push(
-        &mut self,
-        at: OffsetDateTime,
-        role: Role,
-        content: Vec<Content>,
-        stop: Option<StopReason>,
-    ) {
-        let at = at.max(self.last + Duration::milliseconds(1));
+impl Rows<'_> {
+    fn push(&mut self, at: Timestamp, role: Role, content: Vec<Content>, stop: Option<StopReason>) {
+        let at = at.max(self.last + SignedDuration::from_millis(1));
         self.last = at;
         self.rows.push(RehydrateMessage {
             source_id: self.ids.row(at),
@@ -419,7 +433,7 @@ impl Rows {
     /// answered by its result. Claude Code and pi send a message's text and calls together,
     /// then the results (Claude Code all in one message, pi one each); Codex and Kiro write
     /// every item as a row of its own, and opencode every part, a call and its result being one.
-    fn step(&mut self, at: OffsetDateTime, step: &Step<'_>, ran_in: &Path, cwd: &Path) {
+    fn step(&mut self, at: Timestamp, step: &Step<'_>, ran_in: &Path, cwd: &Path) {
         self.open_step();
         self.write_step(at, step, ran_in, cwd);
         self.step = None;
@@ -433,15 +447,39 @@ impl Rows {
         }
     }
 
-    fn write_step(&mut self, at: OffsetDateTime, step: &Step<'_>, ran_in: &Path, cwd: &Path) {
+    fn write_step(&mut self, at: Timestamp, step: &Step<'_>, ran_in: &Path, cwd: &Path) {
         let text = (!step.parts.is_empty()).then(|| Content::Text(render(&step.parts)));
+        // A call carried as several (one edit each) has its changes on the last.
+        let mut patches = Vec::new();
         let (calls, results): (Vec<_>, Vec<_>) = step
             .calls
             .iter()
             .flat_map(|(call, result)| {
-                tools::carry(self.source, self.target, call, result, ran_in, cwd, &mut self.calls)
+                let carried = tools::carry(
+                    self.source,
+                    self.target,
+                    call,
+                    result,
+                    ran_in,
+                    cwd,
+                    &mut self.calls,
+                );
+                if let (Some(patch), Some((_, last))) = (self.patches.get(&call.id), carried.last())
+                    && !matches!(self.target, AnyHarness::Kiro(_) | AnyHarness::Hermes(_))
+                {
+                    patches.push(Patch {
+                        call: last.call.clone(),
+                        files: patch.files.clone(),
+                    });
+                }
+                carried
             })
             .unzip();
+        // A result, with the changes its call made.
+        let answer = |result: ToolResult| {
+            let patch = patches.iter().find(|p| p.call == result.call).cloned();
+            std::iter::once(Content::ToolResult(result)).chain(patch.map(Content::Patch))
+        };
         if calls.is_empty() {
             self.push(at, Role::Assistant, text.into_iter().collect(), Some(StopReason::EndTurn));
             return;
@@ -450,19 +488,21 @@ impl Rows {
         match self.target {
             // Copilot and Hermes answer each call with a result row of its own, as pi does.
             AnyHarness::Amp(_)
+            | AnyHarness::Antigravity(_)
             | AnyHarness::ClaudeCode(_)
             | AnyHarness::Pi(_)
             | AnyHarness::Copilot(_)
             | AnyHarness::Grok(_)
-            | AnyHarness::Hermes(_) => {
+            | AnyHarness::Hermes(_)
+            | AnyHarness::Vibe(_) => {
                 let content = text.into_iter().chain(calls.into_iter().map(Content::ToolUse));
                 self.push(at, Role::Assistant, content.collect(), calling);
                 if matches!(self.target, AnyHarness::ClaudeCode(_)) {
-                    let results = results.into_iter().map(Content::ToolResult).collect();
+                    let results = results.into_iter().flat_map(answer).collect();
                     self.push(at, Role::Tool, results, None);
                 } else {
                     for result in results {
-                        self.push(at, Role::Tool, vec![Content::ToolResult(result)], None);
+                        self.push(at, Role::Tool, answer(result).collect(), None);
                     }
                 }
             }
@@ -471,13 +511,19 @@ impl Rows {
                     self.push(at, Role::Assistant, vec![text], Some(StopReason::EndTurn));
                 }
                 let codex = matches!(self.target, AnyHarness::Codex(_) | AnyHarness::Kiro(_));
+                // Codex writes a call's changes as an item of their own, after its output.
                 for (call, result) in calls.into_iter().zip(results) {
-                    let (call, result) = (Content::ToolUse(call), Content::ToolResult(result));
+                    let call = Content::ToolUse(call);
                     if codex {
+                        let mut answered = answer(result);
                         self.push(at, Role::Assistant, vec![call], calling.clone());
-                        self.push(at, Role::Tool, vec![result], None);
+                        self.push(at, Role::Tool, answered.next().into_iter().collect(), None);
+                        if let Some(patch) = answered.next() {
+                            self.push(at, Role::Tool, vec![patch], None);
+                        }
                     } else {
-                        self.push(at, Role::Assistant, vec![call, result], calling.clone());
+                        let content = std::iter::once(call).chain(answer(result)).collect();
+                        self.push(at, Role::Assistant, content, calling.clone());
                     }
                 }
             }
@@ -500,27 +546,29 @@ enum Item<'m> {
     Answered,
 }
 
-/// One side's turn: the rows of one role in a row, merged.
+/// One side's turn: the rows of one role in a row, merged, each item at its row's time.
 #[derive(Debug)]
 struct Turn<'m> {
     kind: Kind,
-    at: OffsetDateTime,
-    items: Vec<Item<'m>>,
+    at: Timestamp,
+    items: Vec<(Timestamp, Item<'m>)>,
 }
 
-/// A stretch of an assistant's turn: what it said, then the calls it made.
-#[derive(Debug, Default)]
+/// A stretch of an assistant's turn, at the time of the row it starts in: what it said, then
+/// the calls it made.
+#[derive(Debug)]
 struct Step<'m> {
+    at: Timestamp,
     parts: Vec<Part>,
     calls: Vec<(&'m ToolUse, &'m ToolResult)>,
 }
 
 impl<'m> Turn<'m> {
-    fn parts(kind: Kind, at: OffsetDateTime, parts: Vec<Part>) -> Self {
+    fn parts(kind: Kind, at: Timestamp, parts: Vec<Part>) -> Self {
         Self {
             kind,
             at,
-            items: parts.into_iter().map(Item::Part).collect(),
+            items: parts.into_iter().map(|p| (at, Item::Part(p))).collect(),
         }
     }
 
@@ -529,7 +577,7 @@ impl<'m> Turn<'m> {
         let parts: Vec<Part> = self
             .items
             .iter()
-            .filter_map(|item| match item {
+            .filter_map(|(_, item)| match item {
                 Item::Part(part) => Some(part.clone()),
                 Item::Call(..) | Item::Answered => None,
             })
@@ -541,19 +589,25 @@ impl<'m> Turn<'m> {
     /// called again.
     fn steps(self) -> Vec<Step<'m>> {
         let mut steps: Vec<Step<'m>> = Vec::new();
-        for item in self.items {
+        for (at, item) in self.items {
             match (item, steps.last_mut()) {
                 (Item::Answered, Some(step)) if !step.calls.is_empty() => {
-                    steps.push(Step::default());
+                    steps.push(Step {
+                        at,
+                        parts: Vec::new(),
+                        calls: Vec::new(),
+                    });
                 }
                 (Item::Answered, _) => {}
                 (Item::Part(part), Some(step)) if step.calls.is_empty() => step.parts.push(part),
                 (Item::Part(part), _) => steps.push(Step {
+                    at,
                     parts: vec![part],
                     calls: Vec::new(),
                 }),
                 (Item::Call(call, result), Some(step)) => step.calls.push((call, result)),
                 (Item::Call(call, result), None) => steps.push(Step {
+                    at,
                     parts: Vec::new(),
                     calls: vec![(call, result)],
                 }),
@@ -563,42 +617,107 @@ impl<'m> Turn<'m> {
     }
 }
 
-/// How much of a conversation's rows (their content, as JSON) a continuation carries, about
-/// 100k tokens: more is past what a model takes, with room to go on.
+/// How much of a conversation a continuation carries, in bytes, about 100k tokens: more is past
+/// what a model takes, with room to go on.
 const CARRIED: usize = 400 * 1024;
+
+/// How much of [`CARRIED`] what was said may take. The rest is left for the latest calls.
+const SAID: usize = CARRIED / 2;
 
 /// How much of the prompts before where a continuation starts it carries, as Codex does after a
 /// compaction (codex-rs `compact.rs`, 20k tokens of them).
 const PROMPTS: usize = 80 * 1024;
 
-/// Where a continuation of `messages` starts, and why there, when not at the start: after the
-/// last compaction whose summary couldn't be read ([`UNREADABLE_SUMMARY`]), the model saw only
-/// what came after it; and a conversation longer than [`CARRIED`] (one captured before such
-/// compactions were) starts at the prompt it fits from.
-fn start(messages: &[RehydrateMessage]) -> (usize, Option<&'static str>) {
+/// What a continuation carries of a conversation.
+struct Cut {
+    /// The row the conversation starts at.
+    from: usize,
+    /// Why it starts there, when that isn't the start.
+    why: Option<&'static str>,
+    /// The row whose calls, and those after it, are carried over with their results. Earlier
+    /// calls become notes.
+    calls: usize,
+}
+
+/// What a continuation of `messages` carries. After the last compaction whose summary couldn't be
+/// read ([`UNREADABLE_SUMMARY`]), the model saw only what came after it, so the conversation
+/// starts there. One that says more than [`SAID`] starts at the prompt it fits from. The latest
+/// calls fill what is left of [`CARRIED`].
+fn cut(messages: &[RehydrateMessage]) -> Cut {
     let compacted = messages.iter().rposition(|m| {
         m.content.iter().any(|c| matches!(c, Content::Summary(s) if s == UNREADABLE_SUMMARY))
     });
-    let (from, why) = match compacted {
+    let (mut from, mut why) = match compacted {
         Some(at) => (at, Some(COMPACTED)),
         None => (0, None),
     };
     let mut size = 0;
+    // The prompt it fits from, and how much is said from there.
     let mut fits = None;
     for (at, m) in messages.iter().enumerate().skip(from).rev() {
-        size += serde_json::to_string(&m.content).map_or(0, |json| json.len());
+        size += said_size(m);
         // The last prompt, at least, whatever its turn holds.
-        if m.role == Role::User && said(m) && (size <= CARRIED || fits.is_none()) {
-            fits = Some(at);
+        if m.role == Role::User && said(m) && (size <= SAID || fits.is_none()) {
+            fits = Some((at, size));
         }
-        if size > CARRIED && fits.is_some() {
+        if size > SAID && fits.is_some() {
             break;
         }
     }
-    match fits {
-        Some(at) if size > CARRIED && at > from => (at, Some(TOO_LONG)),
-        _ => (from, why),
+    if let Some((at, fitting)) = fits.filter(|(at, _)| size > SAID && *at > from) {
+        (from, why, size) = (at, Some(TOO_LONG), fitting);
     }
+    let mut left = CARRIED.saturating_sub(size);
+    let mut calls = messages.len();
+    for (at, m) in messages.iter().enumerate().skip(from).rev() {
+        let Some(rest) = left.checked_sub(calls_size(m)) else {
+            break;
+        };
+        left = rest;
+        calls = at;
+    }
+    Cut { from, why, calls }
+}
+
+/// How much of `m` is carried over as text, its calls counted as notes.
+fn said_size(m: &RehydrateMessage) -> usize {
+    let spoken = matches!(m.role, Role::User | Role::Assistant);
+    m.content
+        .iter()
+        .map(|c| match c {
+            Content::Text(text) if spoken => text.len(),
+            Content::Summary(summary) => summary.len(),
+            Content::ToolUse(call) => tool_note(&call.name, &call.input).len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// How much of `m` is calls, their results and the changes they made.
+fn calls_size(m: &RehydrateMessage) -> usize {
+    m.content
+        .iter()
+        .filter(|c| matches!(c, Content::ToolUse(_) | Content::ToolResult(_) | Content::Patch(_)))
+        .map(|c| serde_json::to_string(c).map_or(0, |json| json.len()))
+        .sum()
+}
+
+/// The summary `m` holds of the conversation before it. A summary of the harness's own (Claude
+/// Code's away recap) is only for show, and an unreadable one says nothing.
+fn summary(m: &RehydrateMessage) -> Option<String> {
+    m.content.iter().find_map(|c| match c {
+        Content::Summary(s) => summary_text(m, s),
+        _ => None,
+    })
+}
+
+/// `summary`, which `m` holds, as text of the user's turn (see [`summary`]).
+fn summary_text(m: &RehydrateMessage, summary: &str) -> Option<String> {
+    let summary = summary.trim();
+    let shown = !summary.is_empty()
+        && summary != UNREADABLE_SUMMARY.trim()
+        && !matches!(m.role, Role::Other(_));
+    shown.then(|| format!("[Summary of the earlier conversation]\n{summary}"))
 }
 
 /// Whether `m` says something in text.
@@ -608,14 +727,15 @@ fn said(m: &RehydrateMessage) -> bool {
 
 const COMPACTED: &str = "[the conversation before this was compacted, and its summary can't be \
                          read: only the prompts of it are carried over]";
-const TOO_LONG: &str =
-    "[the conversation before this is too long to carry over: only the prompts of it are]";
+const TOO_LONG: &str = "[the conversation before this is too long to carry over: only its last \
+                        summary, if it had one, and its prompts are]";
 
 /// The conversation of `messages` as alternating turns, user first and assistant last, and
-/// what was left out of it: from where [`start`] says, after a note saying why and the prompts
-/// before it (the latest [`PROMPTS`] of them).
+/// what was left out of it: as [`cut`] says. A conversation cut short opens with a note saying
+/// why, the last summary before the cut unless a later one stands for it, and the prompts before
+/// the cut (the latest [`PROMPTS`] of them).
 fn turns(messages: &[RehydrateMessage]) -> (Vec<Turn<'_>>, Flattened) {
-    let (from, why) = start(messages);
+    let Cut { from, why, calls } = cut(messages);
     let mut opening = Vec::new();
     if let Some(why) = why {
         let mut budget = PROMPTS;
@@ -637,6 +757,9 @@ fn turns(messages: &[RehydrateMessage]) -> (Vec<Turn<'_>>, Flattened) {
             .collect();
         prompts.reverse();
         opening.push(Part::Note(why.to_owned()));
+        if !messages[from..].iter().any(|m| summary(m).is_some()) {
+            opening.extend(messages[..from].iter().rev().find_map(summary).map(Part::Text));
+        }
         opening.extend(prompts);
     }
     let messages = &messages[from..];
@@ -669,23 +792,15 @@ fn turns(messages: &[RehydrateMessage]) -> (Vec<Turn<'_>>, Flattened) {
     // another call of the model. (opencode answers calls in the assistant's own rows.)
     let mut answered = false;
     let mut call_of: Option<&str> = None;
-    for m in messages {
+    for (at, m) in messages.iter().enumerate() {
         let mut user = Vec::new();
         let mut assistant = Vec::new();
         // A continuation's own marker: the new one names this session instead.
         let marker = usize::from(m.role == Role::User && opens_with_marker(&m.content));
         for content in &m.content[marker..] {
             match content {
-                // Said by the note the continuation opens with.
-                Content::Summary(summary) if summary == UNREADABLE_SUMMARY => {}
-                // A summary of the harness's own (Claude Code's away recap) is only for show.
-                Content::Summary(summary)
-                    if !summary.trim().is_empty() && !matches!(m.role, Role::Other(_)) =>
-                {
-                    user.push(Part::Text(format!(
-                        "[Summary of the earlier conversation]\n{}",
-                        summary.trim()
-                    )));
+                Content::Summary(summary) => {
+                    user.extend(summary_text(m, summary).map(Part::Text));
                 }
                 Content::Text(text) if !text.trim().is_empty() => match m.role {
                     Role::User => user.push(Part::Text(text.clone())),
@@ -694,7 +809,7 @@ fn turns(messages: &[RehydrateMessage]) -> (Vec<Turn<'_>>, Flattened) {
                     _ => {}
                 },
                 Content::ToolUse(call) if m.role == Role::Assistant => {
-                    match results.get(&call.id).filter(|_| !hosted(call)) {
+                    match results.get(&call.id).filter(|_| from + at >= calls && !hosted(call)) {
                         Some(result) if !call.input.is_null() => {
                             carried.insert(&call.id);
                             assistant.push(Item::Call(call, result));
@@ -731,12 +846,13 @@ fn turns(messages: &[RehydrateMessage]) -> (Vec<Turn<'_>>, Flattened) {
             if items.is_empty() {
                 continue;
             }
+            let items = items.into_iter().map(|item| (m.timestamp, item));
             match turns.last_mut() {
                 Some(turn) if turn.kind == kind => turn.items.extend(items),
                 _ => turns.push(Turn {
                     kind,
                     at: m.timestamp,
-                    items,
+                    items: items.collect(),
                 }),
             }
         }
@@ -760,19 +876,19 @@ fn turns(messages: &[RehydrateMessage]) -> (Vec<Turn<'_>>, Flattened) {
 }
 
 /// A new session's id for `harness`, in its own format, minted at `now`.
-pub(crate) fn new_session_id(harness: AnyHarness, now: OffsetDateTime) -> String {
+pub(crate) fn new_session_id(harness: AnyHarness, now: Timestamp) -> String {
     Ids::new(harness, now).session()
 }
 
 /// Fresh ids in the target's own formats.
 struct Ids {
     target: AnyHarness,
-    now: OffsetDateTime,
+    now: Timestamp,
     seen: HashSet<String>,
 }
 
 impl Ids {
-    fn new(target: AnyHarness, now: OffsetDateTime) -> Self {
+    fn new(target: AnyHarness, now: Timestamp) -> Self {
         Self {
             target,
             now,
@@ -787,17 +903,14 @@ impl Ids {
     fn session(&self) -> String {
         match self.target {
             AnyHarness::Hermes(_) => {
-                let at = self.now.to_offset(time::UtcOffset::UTC);
-                let stamp = at
-                    .format(time::macros::format_description!(
-                        "[year][month][day]_[hour][minute][second]"
-                    ))
-                    .expect("a UTC time formats");
+                let stamp = self.now.strftime("%Y%m%d_%H%M%S");
                 format!("{stamp}_{}", &Uuid::new_v4().as_simple().to_string()[..6])
             }
-            AnyHarness::Amp(_) | AnyHarness::ClaudeCode(_) | AnyHarness::Copilot(_) => {
-                Uuid::new_v4().to_string()
-            }
+            AnyHarness::Amp(_)
+            | AnyHarness::Antigravity(_)
+            | AnyHarness::ClaudeCode(_)
+            | AnyHarness::Copilot(_)
+            | AnyHarness::Vibe(_) => Uuid::new_v4().to_string(),
             AnyHarness::Kiro(_) => format!("sess_{}", Uuid::new_v4()),
             AnyHarness::Codex(_) | AnyHarness::Grok(_) | AnyHarness::Pi(_) => {
                 Uuid::now_v7().to_string()
@@ -814,15 +927,17 @@ impl Ids {
     /// message it names no id; an opencode `prt_` part id, in time order (rows of one message,
     /// the marker and the first prompt, are read in id order); a pi entry id (8 hex digits,
     /// unique in the session); a Hermes `message_uid`, 32 hex digits as Hermes mints them.
-    fn row(&mut self, at: OffsetDateTime) -> String {
+    fn row(&mut self, at: Timestamp) -> String {
         loop {
             let id = match self.target {
                 AnyHarness::Hermes(_) => Uuid::new_v4().as_simple().to_string(),
                 AnyHarness::Amp(_)
+                | AnyHarness::Antigravity(_)
                 | AnyHarness::ClaudeCode(_)
                 | AnyHarness::Copilot(_)
                 | AnyHarness::Grok(_)
-                | AnyHarness::Kiro(_) => Uuid::new_v4().to_string(),
+                | AnyHarness::Kiro(_)
+                | AnyHarness::Vibe(_) => Uuid::new_v4().to_string(),
                 AnyHarness::Codex(_) => format!("syn-{}", Uuid::new_v4().as_simple()),
                 AnyHarness::Opencode(_) => {
                     opencode::rehydrate::mint_part(at, &Uuid::new_v4().to_string())

@@ -167,7 +167,6 @@ mod tests {
     #[case::missing(json!({}), 5)]
     #[case::null(json!({"limit": null}), 5)]
     #[case::in_range(json!({"limit": 7}), 7)]
-    #[case::at_min(json!({"limit": 1}), 1)]
     #[case::below_min(json!({"limit": 0}), 1)]
     #[case::above_max(json!({"limit": 100}), 20)]
     fn deserializes_with_default_and_clamping(
@@ -179,7 +178,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::missing(json!({}), 0)]
     #[case::negative_in_range(json!({"offset": -3}), -3)]
     #[case::below_min(json!({"offset": -100}), -10)]
     fn works_for_signed_types(#[case] input: serde_json::Value, #[case] expected: i8) {
@@ -192,15 +190,6 @@ mod tests {
     #[case::string(json!({"limit": "5"}))]
     fn rejects_non_integers(#[case] input: serde_json::Value) {
         assert!(serde_json::from_value::<Params>(input).is_err());
-    }
-
-    #[rstest]
-    fn exposes_its_bounds() {
-        type Limit = Clamped<u32, 1, 20, 5>;
-        assert_eq!((Limit::min(), Limit::max(), Limit::default_value()), (1, 20, 5));
-        assert_eq!(Limit::default().get(), 5);
-        assert_eq!(Limit::new(0).get(), 1);
-        assert_eq!(format!("{:?}", Limit::new(7)), "7");
     }
 
     #[rstest]

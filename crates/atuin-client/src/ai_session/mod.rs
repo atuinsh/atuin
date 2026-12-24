@@ -1,9 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::settings::Settings;
 
 pub mod model;
 pub use model::*;
+mod deletion;
+pub use deletion::ThreadDeletion;
 mod store;
 pub use store::*;
 mod database;
@@ -12,25 +14,28 @@ pub use database::*;
 /// The sidecar's name before threads; [`migrate_sidecar_name`] moves it.
 const LEGACY_SIDECAR: &str = "ai_session_sidecar.db";
 
-/// Where the daemon keeps the threads sidecar (see [`Settings::threads_db_path`]). Until a daemon
-/// has run [`migrate_sidecar_name`], that is still the legacy file.
+/// Where the daemon keeps the threads sidecar that is in use (see [`ThreadsFiles`]).
 #[must_use]
 pub fn sidecar_path(settings: &Settings) -> PathBuf {
-    let path = settings.threads_db_path();
-    let legacy = settings.data_dir.join(LEGACY_SIDECAR);
-    if !path.exists() && legacy.exists() {
-        legacy
-    } else {
-        path
+    ThreadsFiles::new(settings).current()
+}
+
+/// Whether the sidecar holds any thread to resume. The daemon makes the sidecar whether or not
+/// capture is on, so the sidecar can exist and still hold none.
+pub async fn sidecar_has_threads(settings: &Settings) -> Result<bool, DbError> {
+    let path = sidecar_path(settings);
+    if !path.exists() {
+        return Ok(false);
     }
+    AiSessionDatabase::open_read_only(path).await?.has_sessions().await
 }
 
 /// Rename a legacy `ai_session_sidecar.db` to `threads.db`, for the daemon to call before it
 /// opens the sidecar. The WAL and shared-memory files move first and the database last, so a
 /// crash midway leaves the legacy database to finish moving on the next start.
-pub fn migrate_sidecar_name(settings: &Settings) -> std::io::Result<()> {
-    let path = settings.threads_db_path();
-    let legacy = settings.data_dir.join(LEGACY_SIDECAR);
+fn migrate_sidecar_name(data_dir: &Path) -> std::io::Result<()> {
+    let path = data_dir.join("threads.db");
+    let legacy = data_dir.join(LEGACY_SIDECAR);
     if path.exists() || !legacy.exists() {
         return Ok(());
     }
@@ -65,7 +70,7 @@ mod tests {
         }
         assert_eq!(sidecar_path(&settings), dir.path().join(LEGACY_SIDECAR));
 
-        migrate_sidecar_name(&settings).unwrap();
+        migrate_sidecar_name(dir.path()).unwrap();
 
         assert_eq!(sidecar_path(&settings), dir.path().join("threads.db"));
         for suffix in ["", "-wal", "-shm"] {

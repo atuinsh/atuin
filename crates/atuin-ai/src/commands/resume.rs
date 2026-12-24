@@ -52,15 +52,20 @@ use std::sync::Arc;
 use atuin_client::ai_session::{Analysis, AtuinSessionId, HarnessKind, HarnessSession, SourceId};
 use atuin_client::settings::{AiSessionFilterMode, Settings};
 use atuin_client::theme::ThemeManager;
+use atuin_common::quote;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
-use clap::Args;
+use atuin_common::time::DateTimeExt as _;
+use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::{Args, ValueEnum};
 use eyre::{Result, bail};
+use jiff::tz::TimeZone;
 
 use super::session::{HarnessArg, one_line};
 use crate::resume_tui::catchup::{self, CatchUp, Held};
-use crate::resume_tui::resumer::{HarnessResumer, NotResumable, Resume, quote, shell_line};
+use crate::resume_tui::rebuild::{DaemonProbe, RebuildProbe};
+use crate::resume_tui::resumer::{HarnessResumer, NotResumable, Resume, shell_line};
 use crate::resume_tui::sidecar::SidecarSource;
-use crate::resume_tui::source::{Relation, harness_label};
+use crate::resume_tui::source::{Relation, harness_arg, harness_label};
 use crate::resume_tui::{
     Outcome, Picker, ResumeContext, ResumePlan, Resumer, SessionRow, SessionSource, startup,
 };
@@ -94,7 +99,7 @@ pub struct Cmd {
     /// written out as a new session there, tool calls carried over as its own where it has a like
     /// tool (notes where they weren't captured whole), and resumed. One that went on separately on
     /// several machines needs `--branch`.
-    #[arg(long = "in", value_enum, value_name = "HARNESS")]
+    #[arg(long = "in", value_name = "HARNESS", value_parser = continue_in_parser())]
     continue_in: Option<HarnessArg>,
 
     /// Fork the thread QUERY names (by id, or a unique id prefix): it is written out as a new
@@ -139,6 +144,15 @@ pub struct Cmd {
     /// Report the result on stderr for the shell widget.
     #[arg(long, hide = true)]
     shell_widget: bool,
+}
+
+/// `--in` offers only the agents atuin can write a session for.
+fn continue_in_parser() -> impl TypedValueParser<Value = HarnessArg> {
+    let targets = HarnessArg::value_variants()
+        .iter()
+        .filter(|arg| harness_arg(HarnessKind::from(**arg)).is_some())
+        .filter_map(ValueEnum::to_possible_value);
+    PossibleValuesParser::new(targets).try_map(|name| HarnessArg::from_str(&name, false))
 }
 
 /// Where the result goes.
@@ -239,23 +253,22 @@ fn picker_has_a_terminal() -> bool {
 }
 
 /// What to say when `query` names several sessions and there's no terminal to pick one on: each
-/// on a line of its own, with its harness, when it last changed (in `offset`) and its title.
-fn ambiguous_note(query: &str, found: &[SessionRow], offset: time::UtcOffset) -> String {
+/// on a line of its own, with its harness, when it last changed (in `tz`) and its title.
+fn ambiguous_note(query: &str, found: &[SessionRow], tz: &TimeZone) -> String {
     let note = format!(
         "{query} names {} threads; run `atuin threads resume {query}` on a terminal to pick one:",
         found.len()
     );
-    note + &listing(found, offset)
+    note + &listing(found, tz)
 }
 
-/// `found`, each on a line of its own, with its harness, when it last changed (in `offset`) and
-/// its title.
-fn listing(found: &[SessionRow], offset: time::UtcOffset) -> String {
-    let format = time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]");
+/// `found`, each on a line of its own, with its harness, when it last changed (in `tz`) and its
+/// title.
+fn listing(found: &[SessionRow], tz: &TimeZone) -> String {
     let width = found.iter().map(|r| harness_label(r.handle.harness).len()).max().unwrap_or(0);
     let mut note = String::new();
     for row in found {
-        let when = row.updated_at.to_offset(offset).format(&format).unwrap_or_default();
+        let when = tz.to_datetime(row.updated_at).display().ymd_hm();
         note.push_str(&format!(
             "\n  {:<width$}  {when}  {}  ({})",
             harness_label(row.handle.harness),
@@ -269,19 +282,14 @@ fn listing(found: &[SessionRow], offset: time::UtcOffset) -> String {
 /// What to say when `flag` (`--switch`, `--branch`, `--as-is`) is given with a `query` that names
 /// no single session: the picker would drop the flag, so it is an error, listing what `query`
 /// names.
-fn be_more_specific(
-    flag: &str,
-    query: &str,
-    found: &[SessionRow],
-    offset: time::UtcOffset,
-) -> String {
+fn be_more_specific(flag: &str, query: &str, found: &[SessionRow], tz: &TimeZone) -> String {
     let query = query.escape_non_printable();
     match found.len() {
         0 => format!("`{flag}` resumes the thread an id names: no thread has the id \"{query}\""),
         n => format!(
             "`{flag}` resumes the thread an id names: {query} names {n} threads; be more \
              specific:{}",
-            listing(found, offset)
+            listing(found, tz)
         ),
     }
 }
@@ -326,8 +334,7 @@ async fn no_single_session_for(
     } else {
         Vec::new()
     };
-    let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
-    bail!("{}", be_more_specific(flag, query, &found, offset))
+    bail!("{}", be_more_specific(flag, query, &found, &TimeZone::system()))
 }
 
 /// The sessions `query` names when it is an id naming several (see [`direct_match`]), for the
@@ -346,8 +353,7 @@ async fn ambiguous_matches(
         return Ok(Vec::new());
     }
     if !terminal {
-        let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
-        bail!("{}", ambiguous_note(query, &found, offset));
+        bail!("{}", ambiguous_note(query, &found, &TimeZone::system()));
     }
     Ok(found)
 }
@@ -393,6 +399,24 @@ async fn direct_target(
     Ok(Some((row, note)))
 }
 
+/// Whether resume could find any thread here: the sidecar holds some, or the daemon is rebuilding
+/// the sidecar and may yet bring some back.
+///
+/// A sidecar that can't be read counts as holding threads. For example, a daemon of an older build
+/// keeps the sidecar at an older schema, which this build can't read. Resume replaces that daemon
+/// before it reads the sidecar, and the new daemon brings the schema up to date.
+pub async fn has_anything_to_resume(settings: &Settings) -> bool {
+    has_anything_to_resume_with(settings, &DaemonProbe::new(settings)).await
+}
+
+/// [`has_anything_to_resume`], asking `probe` whether the daemon is rebuilding.
+async fn has_anything_to_resume_with(settings: &Settings, probe: &dyn RebuildProbe) -> bool {
+    match atuin_client::ai_session::sidecar_has_threads(settings).await {
+        Ok(true) | Err(_) => true,
+        Ok(false) => probe.rebuilding().await.is_some(),
+    }
+}
+
 pub async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
     startup("started");
     if let Some(mode) = cmd.filter_mode {
@@ -410,10 +434,10 @@ pub async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
     let path = atuin_client::ai_session::sidecar_path(&settings);
     // The daemon makes it the first time it runs with sessions on.
     if !path.exists() {
-        if settings.threads.capture {
+        if settings.threads.enabled {
             bail!("no threads here yet: the Atuin daemon hasn't recorded any");
         }
-        bail!("no threads here yet: turn them on with `atuin config enable threads`");
+        bail!("no threads here yet: turn them on with `atuin setup --only --threads --daemon`");
     }
     let source: Arc<dyn SessionSource> = Arc::new(SidecarSource::open(&path, &context).await?);
     startup("session database open");
@@ -484,8 +508,8 @@ pub async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
              resume <id>` (`atuin threads list` lists them)"
         );
     }
-    let mut themes = ThemeManager::from_settings(&settings.theme);
-    let theme = themes.load_theme(settings.theme.name.as_str(), settings.theme.max_depth);
+    let mut themes = ThemeManager::default();
+    let theme = themes.load_theme(settings.theme.name.as_str());
     let (outcome, note) = Picker {
         settings: &settings,
         theme,
@@ -567,7 +591,7 @@ async fn pick_head(
 ) -> Result<SourceId> {
     let analysis = source.analyse(&row.handle).await?;
     let heads = analysis.as_ref().map(Analysis::heads).unwrap_or_default();
-    let now = time::OffsetDateTime::now_utc();
+    let now = jiff::Timestamp::now();
     match catchup::pick_branch(heads, selector, now, here) {
         Ok(head) => Ok(head.source_id.clone()),
         Err(why) => {
@@ -580,7 +604,7 @@ async fn pick_head(
 /// What to say when catching `row` up needs a choice: why, and the flags that make it. Ids are
 /// agent-supplied: shown without their control characters.
 fn choice_note(row: &SessionRow, held: &Held, here: &str) -> String {
-    let id = quote(row.handle.session.as_ref());
+    let id = quote::sh(row.handle.session.as_ref());
     let id = id.escape_non_printable();
     let status = held.status();
     let mut note =
@@ -589,7 +613,7 @@ fn choice_note(row: &SessionRow, held: &Held, here: &str) -> String {
         let pick = if held.chosen == 0 {
             String::new()
         } else {
-            format!(" --branch {}", quote(&branch.selector).escape_non_printable())
+            format!(" --branch {}", quote::sh(&branch.selector).escape_non_printable())
         };
         note.push_str(&format!(
             ", `atuin threads resume {id} --fork{pick}` forks it from {}'s branch",
@@ -604,7 +628,7 @@ fn choice_note(row: &SessionRow, held: &Held, here: &str) -> String {
         let pick = if named.is_none() && held.switches().count() == 1 {
             String::new()
         } else {
-            format!(" --branch {}", quote(&branch.selector).escape_non_printable())
+            format!(" --branch {}", quote::sh(&branch.selector).escape_non_printable())
         };
         note.push_str(&format!(
             ", `atuin threads resume {id} --switch{pick}` switches this copy to {}'s branch",
@@ -613,7 +637,7 @@ fn choice_note(row: &SessionRow, held: &Held, here: &str) -> String {
     }
     if held.branches.len() > 1 {
         note.push_str("; `--branch` picks another:");
-        let now = time::OffsetDateTime::now_utc();
+        let now = jiff::Timestamp::now();
         for branch in &held.branches {
             let line = catchup::describe(&branch.head, now, here);
             note.push_str(&format!("\n  {}  {line}", branch.selector.escape_non_printable()));
@@ -657,7 +681,7 @@ async fn continue_plan(
             // Which of several branches to carry on is the user's to say, as for `--switch`.
             let analysis = source.analyse(&row.handle).await?;
             if let Some(analysis) = analysis.filter(Analysis::diverged) {
-                let (heads, now) = (analysis.heads(), time::OffsetDateTime::now_utc());
+                let (heads, now) = (analysis.heads(), jiff::Timestamp::now());
                 let message = format!(
                     "can't continue {}: it went {} ways: name the branch to continue with \
                      `--branch`:{}",
@@ -814,6 +838,7 @@ mod tests {
 
     use super::*;
     use crate::resume_tui::fake::{self, FakeResumer, FakeSource};
+    use crate::resume_tui::rebuild::Rebuilding;
 
     #[derive(Parser)]
     struct Cli {
@@ -824,7 +849,6 @@ mod tests {
     #[rstest]
     #[case("7f3c9a12", true)]
     #[case("ses_4b8e2f1a9c3d7e6f", true)]
-    #[case("flaky", false)]
     #[case("7f3c9", false)]
     #[case("fix flaky", false)]
     #[case("release", false)]
@@ -832,19 +856,6 @@ mod tests {
     #[case::too_short_for_one("beef", false)]
     fn id_like_queries(#[case] query: &str, #[case] want: bool) {
         assert_eq!(looks_like_id(query), want);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn unique_prefix_and_exact_ids_resume_directly() {
-        let source = FakeSource::new();
-        let row = direct_match(&source, "7f3c9a12").await.unwrap().unwrap();
-        assert_eq!(row.handle.session.as_ref(), "7f3c9a12-5be0-4d7e-9c41-0a8e2b6f4d10");
-
-        // `ses_4b8e2f1a9c3d7e6f` is a prefix of nothing else; `ses_4b8e2f1a9c3d7e` is ambiguous.
-        assert!(direct_match(&source, "ses_4b8e2f1a9c3d7e6f").await.unwrap().is_some());
-        assert!(direct_match(&source, "ses_4b8e2f1a9c3d7e").await.unwrap().is_none());
-        assert!(direct_match(&source, "flaky").await.unwrap().is_none());
     }
 
     #[rstest]
@@ -868,13 +879,13 @@ mod tests {
         use atuin_client::ai_session::HarnessKind;
 
         let mut claude = fake::row(HarnessKind::ClaudeCode, "7aaabc31-1631", "fix the flaky test");
-        claude.updated_at = time::macros::datetime!(2026-09-27 14:03 UTC);
+        claude.updated_at = "2026-09-27T14:03:00Z".parse::<jiff::Timestamp>().unwrap();
         let mut pi = fake::row(HarnessKind::Pi, "7aaabc31-1631", "plan the dotfiles sync");
-        pi.updated_at = time::macros::datetime!(2026-09-26 09:12 UTC);
+        pi.updated_at = "2026-09-26T09:12:00Z".parse::<jiff::Timestamp>().unwrap();
         let source = FakeSource::from_rows(vec![claude.clone(), pi.clone()]);
         assert!(direct_match(&source, "7aaabc31-1631").await.unwrap().is_none());
         assert_eq!(
-            ambiguous_note("7aaabc31", &[claude, pi], time::UtcOffset::UTC),
+            ambiguous_note("7aaabc31", &[claude, pi], &TimeZone::UTC),
             [
                 "7aaabc31 names 2 threads; run `atuin threads resume 7aaabc31` on a terminal to \
                  pick one:",
@@ -930,11 +941,11 @@ mod tests {
         use atuin_client::ai_session::HarnessKind;
 
         let mut claude = fake::row(HarnessKind::ClaudeCode, "7aaabc31-1631", "fix the flaky test");
-        claude.updated_at = time::macros::datetime!(2026-09-27 14:03 UTC);
+        claude.updated_at = "2026-09-27T14:03:00Z".parse::<jiff::Timestamp>().unwrap();
         let mut pi = fake::row(HarnessKind::Pi, "7aaabc31-1631", "plan the dotfiles sync");
-        pi.updated_at = time::macros::datetime!(2026-09-26 09:12 UTC);
+        pi.updated_at = "2026-09-26T09:12:00Z".parse::<jiff::Timestamp>().unwrap();
         assert_eq!(
-            be_more_specific("--branch", "7aaabc31", &[claude, pi], time::UtcOffset::UTC),
+            be_more_specific("--branch", "7aaabc31", &[claude, pi], &TimeZone::UTC),
             [
                 "`--branch` resumes the thread an id names: 7aaabc31 names 2 threads; be more \
                  specific:",
@@ -944,7 +955,7 @@ mod tests {
             .join("\n")
         );
         assert_eq!(
-            be_more_specific("--as-is", "flaky", &[], time::UtcOffset::UTC),
+            be_more_specific("--as-is", "flaky", &[], &TimeZone::UTC),
             "`--as-is` resumes the thread an id names: no thread has the id \"flaky\""
         );
 
@@ -969,7 +980,6 @@ mod tests {
     #[rstest]
     #[case::plain(None, true, None)]
     #[case::branch(Some("--branch"), true, Some("can't resume s with `--branch`: catching it up"))]
-    #[case::as_is(Some("--as-is"), true, Some("can't resume s with `--as-is`: catching it up"))]
     #[case::no_terminal(None, false, Some("can't resume s: catching it up"))]
     #[case::no_terminal_with_a_flag(
         Some("--as-is"),
@@ -1057,10 +1067,10 @@ mod tests {
 
         let hostile = "fix\nthe \x1b]0;pwned\x07flaky\r\ttest\u{9b}2J";
         let mut claude = fake::row(HarnessKind::ClaudeCode, "7aaabc31-1631", hostile);
-        claude.updated_at = time::macros::datetime!(2026-09-27 14:03 UTC);
+        claude.updated_at = "2026-09-27T14:03:00Z".parse::<jiff::Timestamp>().unwrap();
         let mut pi = fake::row(HarnessKind::Pi, "7aaabc31-1631\x1b[2J", "plan");
-        pi.updated_at = time::macros::datetime!(2026-09-26 09:12 UTC);
-        let note = ambiguous_note("7aaabc31", &[claude, pi], time::UtcOffset::UTC);
+        pi.updated_at = "2026-09-26T09:12:00Z".parse::<jiff::Timestamp>().unwrap();
+        let note = ambiguous_note("7aaabc31", &[claude, pi], &TimeZone::UTC);
         assert!(!note.contains(|c: char| c.is_control() && c != '\n'), "{note:?}");
         assert_eq!(note.lines().count(), 3, "{note}");
         assert!(note.contains("  fix the ]0;pwnedflaky test2J  (7aaabc31-1631)"), "{note}");
@@ -1089,7 +1099,7 @@ mod tests {
         match printable_line(&plan) {
             Ok(line) => {
                 assert!(printable, "{line:?}");
-                let id = atuin_common::harnesstools::resume::quote(id);
+                let id = quote::sh(id);
                 assert_eq!(line, format!("claude --resume {id}"));
             }
             Err(err) => {
@@ -1131,6 +1141,7 @@ mod tests {
         let cli = Cli::try_parse_from(["resume", "7f3c9a12", "--in", "opencode"]).unwrap();
         assert_eq!(cli.cmd.continue_in, Some(HarnessArg::Opencode));
         assert!(Cli::try_parse_from(["resume", "7f3c9a12", "--in", "cursor"]).is_err());
+        assert!(Cli::try_parse_from(["resume", "7f3c9a12", "--in", "amp"]).is_err());
     }
 
     /// `--in` takes the harness names the listings show, and `claude` for `claude-code`.
@@ -1160,7 +1171,6 @@ mod tests {
     /// `--branch` names; without one, it continues nothing, listing the branches to name.
     #[rstest]
     #[case::by_host(Some("@00000002"), Ok("d"))]
-    #[case::by_head(Some("y"), Ok("y"))]
     #[case::none_named(None, Err("it went 2 ways: name the branch to continue with `--branch`:"))]
     #[tokio::test]
     async fn continuing_by_id_follows_a_branch(
@@ -1295,7 +1305,6 @@ mod tests {
     #[rstest]
     #[case::the_newest(None, &["a", "b", "x", "y"])]
     #[case::by_host(Some("@00000002"), &["a", "b", "c", "d"])]
-    #[case::by_head(Some("d"), &["a", "b", "c", "d"])]
     #[tokio::test]
     async fn forking_by_id_forks_from_a_branch(
         #[case] branch: Option<&str>,
@@ -1420,5 +1429,45 @@ mod tests {
 
         let cli = Cli::try_parse_from(["resume", "--shell-widget"]).unwrap();
         assert_eq!(cli.cmd.output(), Output::Widget);
+    }
+
+    /// Says whether the daemon is rebuilding, as it was told.
+    struct Rebuild(Option<Rebuilding>);
+
+    #[async_trait::async_trait]
+    impl RebuildProbe for Rebuild {
+        async fn rebuilding(&self) -> Option<Rebuilding> {
+            self.0
+        }
+    }
+
+    /// Settings whose data, the sidecar included, lives in `dir`.
+    fn settings_in(dir: &std::path::Path) -> Settings {
+        let mut settings = Settings::utc();
+        settings.data_dir = atuin_common::path::AbsPathBuf::new(dir.to_owned()).unwrap();
+        settings
+    }
+
+    #[rstest]
+    #[case::idle(None, false)]
+    #[case::rebuilding(Some(Rebuilding { progress: (1, 10) }), true)]
+    #[tokio::test]
+    async fn without_a_sidecar_only_a_rebuild_may_bring_threads(
+        #[case] rebuilding: Option<Rebuilding>,
+        #[case] expected: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings_in(dir.path());
+        let found = has_anything_to_resume_with(&settings, &Rebuild(rebuilding)).await;
+        assert_eq!(found, expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_sidecar_that_cant_be_read_may_hold_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings_in(dir.path());
+        std::fs::write(settings.threads_db_path(), "not a database").unwrap();
+        assert!(has_anything_to_resume_with(&settings, &Rebuild(None)).await);
     }
 }

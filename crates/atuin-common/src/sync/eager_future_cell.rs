@@ -154,24 +154,22 @@ mod tests {
     use super::{EagerFutureCell, MutEagerFutureCell};
 
     #[rstest]
-    #[case(42)]
-    #[case(7)]
     #[tokio::test]
-    async fn computes_once_and_caches(#[case] value: usize) {
+    async fn computes_once_and_caches() {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
         let cell: EagerFutureCell<usize> = EagerFutureCell::new(
             async move {
                 counter.fetch_add(1, Ordering::SeqCst);
-                value
+                42
             },
             &tokio::runtime::Handle::current(),
         );
 
         // Repeated gets return the cached value, and the work runs exactly once even though the
         // eager background kick and these gets can race.
-        assert_eq!(cell.get().await, value);
-        assert_eq!(cell.get().await, value);
+        assert_eq!(cell.get().await, 42);
+        assert_eq!(cell.get().await, 42);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 

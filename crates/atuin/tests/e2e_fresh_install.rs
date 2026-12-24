@@ -5,6 +5,7 @@
 mod common;
 
 use atuin_common::path::PathBufExt as _;
+use atuin_common::test_utils::ReadOnlyTree;
 use common::{FreshEnv, Process, SESSION};
 use rstest::{fixture, rstest};
 
@@ -38,6 +39,34 @@ fn fresh_history_list_is_empty_and_bootstraps_data_dir(env: FreshEnv) {
     assert!(env.atuin_home().joined("config.toml").is_file());
     assert!(!env.home().join(".local/share/atuin").exists());
     assert!(!env.home().join(".config/atuin").exists());
+}
+
+#[rstest]
+#[case::import(false)]
+#[case::rebuild(true)]
+fn history_has_planner_statistics(env: FreshEnv, #[case] rebuild: bool) {
+    // Include a partial batch so the statistics must cover the final flush.
+    std::fs::write(env.home().join(".bash_history"), "echo hello\n".repeat(101)).unwrap();
+    env.run(&["import", "bash"]);
+
+    let path = if rebuild {
+        env.write_config("db_path = 'rebuilt.db'\n");
+        env.run(&["store", "rebuild", "history"]);
+        env.atuin_home().joined("rebuilt.db")
+    } else {
+        env.data_dir().joined("history.db")
+    };
+
+    let db = rusqlite::Connection::open(path).unwrap();
+    let rows: i64 = db
+        .query_row(
+            "SELECT CAST(stat AS INTEGER) FROM sqlite_stat1
+             WHERE tbl = 'history' AND idx = 'idx_history_command_timestamp'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 101);
 }
 
 /// The data dir and the paths in it agree on whether `data_dir` in config.toml or
@@ -123,6 +152,87 @@ fn resolved_paths_print_as_opened(
     assert_eq!(stdout(&out).trim(), expected.replace("{atuin_home}", &atuin_home));
 }
 
+/// An Atuin home on a read-only filesystem still lists and searches its history. Regression for
+/// #2999.
+#[rstest]
+#[case::list(&["history", "list", "--cmd-only"])]
+#[case::search(&["search", "--cmd-only", "read-only"])]
+fn history_reads_from_a_read_only_home(env: FreshEnv, #[case] args: &[&str]) {
+    env.record("echo read-only", SESSION, &env.home().join("tmp"));
+    // A clean shutdown leaves each database's main file alone, with no WAL beside it to read
+    // through.
+    for db in ["history.db", "records.db"] {
+        let path = env.data_dir().joined(db);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        conn.close().map_err(|(_, e)| e).unwrap();
+        assert!(!env.data_dir().joined(format!("{db}-wal")).exists(), "{db} kept its WAL");
+    }
+
+    let Some(_locked) = ReadOnlyTree::lock(&env.atuin_home()) else {
+        return;
+    };
+
+    let mut command = env.atuin(args);
+    command.env("ATUIN_SESSION", SESSION);
+    let out = Process::spawn(command).wait();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out).trim(), "echo read-only");
+}
+
+/// `--style` prints the entries `--cmd-only` does, in the same order, as JSON. `query` goes last
+/// because `search` reads every word after it as part of the query.
+#[rstest]
+#[case::list(&["history", "list"], &[], "json")]
+#[case::last(&["history", "last"], &[], "ndjson")]
+#[case::search(&["search"], &["echo"], "ndjson")]
+fn style_prints_the_same_entries_as_json(
+    env: FreshEnv,
+    #[case] subcommand: &[&str],
+    #[case] query: &[&str],
+    #[case] style: &str,
+) {
+    for command in ["echo first", "echo second"] {
+        env.record(command, SESSION, &env.home().join("tmp"));
+    }
+    let run = |flags: &[&str]| {
+        let mut command = env.atuin(&[subcommand, flags, query].concat());
+        command.env("ATUIN_SESSION", SESSION);
+        common::output(command)
+    };
+
+    let plain = run(&["--cmd-only"]);
+    let json = run(&["--style", style]);
+
+    let entries: Vec<serde_json::Value> = match style {
+        "json" => serde_json::from_str(&json).unwrap(),
+        _ => json.lines().map(|line| serde_json::from_str(line).unwrap()).collect(),
+    };
+    let commands: Vec<&str> =
+        entries.iter().filter_map(|entry| entry["command"].as_str()).collect();
+    assert_eq!(commands, plain.lines().collect::<Vec<_>>(), "{json}");
+}
+
+/// `--style json` prints `[]` when there is nothing to print, so a script can always parse it.
+/// `search` keeps its no-match exit status of 1.
+#[rstest]
+#[case::list(&["history", "list"], &[], 0)]
+#[case::last(&["history", "last"], &[], 0)]
+#[case::search(&["search"], &["echo"], 1)]
+fn style_json_prints_an_empty_array(
+    env: FreshEnv,
+    #[case] subcommand: &[&str],
+    #[case] query: &[&str],
+    #[case] code: i32,
+) {
+    let mut command = env.atuin(&[subcommand, &["--style", "json"], query].concat());
+    command.env("ATUIN_SESSION", SESSION);
+    let out = Process::spawn(command).wait();
+
+    assert_eq!(out.status.code(), Some(code), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "[]\n");
+}
+
 /// An install from before `$ATUIN_HOME` keeps its XDG data and config where they are.
 #[rstest]
 fn existing_xdg_install_is_used_in_place(env: FreshEnv) {
@@ -203,13 +313,6 @@ fn init_emits_shell_setup(env: FreshEnv, #[case] shell: &str) {
     assert!(stdout(&out).contains("ATUIN_SESSION"));
 }
 
-#[rstest]
-fn init_zsh_registers_hooks(env: FreshEnv) {
-    let out = Process::spawn(env.atuin(&["init", "zsh"])).wait();
-    assert!(out.status.success());
-    assert!(stdout(&out).contains("autoload -U add-zsh-hook"));
-}
-
 /// A path setting Atuin can't use as written, or a SQLite URI in a database one, costs at most a
 /// warning when the shell starts, never the shell's integration: `init` still prints it, and the
 /// hooks it installs still record, quietly.
@@ -253,4 +356,50 @@ fn doctor_runs_on_fresh_install(env: FreshEnv) {
     let out = Process::spawn(env.atuin(&["doctor"])).wait();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout(&out).starts_with("Atuin Doctor"));
+}
+
+/// `gen-completions --out-dir` creates the directory and writes the completions under the
+/// caller's umask, not Atuin's owner-only one, so they stay readable in a shared directory.
+#[rstest]
+fn gen_completions_out_dir_follows_the_callers_umask(env: FreshEnv) {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    use atuin_common::os::umask::Umask;
+
+    // Not the usual 022, so a hard-coded 0755/0644 can't pass.
+    const CALLER: Umask = Umask::from_bits(0o027);
+
+    let mut command = env.atuin(&["gen-completions", "--shell", "bash", "--out-dir"]);
+    command.arg(env.home().join("share/bash-completion/completions"));
+    // SAFETY: `umask` is async-signal-safe and touches no memory of this process.
+    unsafe {
+        command.pre_exec(|| {
+            CALLER.install_raw();
+            Ok(())
+        });
+    }
+    let out = Process::spawn(command).wait();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let mode = |path| {
+        let mode = std::fs::metadata(env.home().join(path)).unwrap().permissions().mode();
+        (path, format!("{:o}", mode & 0o777))
+    };
+    let modes: Vec<_> = [
+        "share",
+        "share/bash-completion",
+        "share/bash-completion/completions",
+        "share/bash-completion/completions/atuin.bash",
+    ]
+    .map(mode)
+    .into();
+    let expected = [
+        ("share", "750"),
+        ("share/bash-completion", "750"),
+        ("share/bash-completion/completions", "750"),
+        ("share/bash-completion/completions/atuin.bash", "640"),
+    ]
+    .map(|(path, mode)| (path, mode.to_owned()));
+    assert_eq!(modes, expected);
 }

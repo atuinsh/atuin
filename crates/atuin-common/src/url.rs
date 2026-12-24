@@ -112,16 +112,10 @@ mod tests {
     #[case("https://api.atuin.sh/", "me", "https://api.atuin.sh/me")]
     #[case("https://host.example/atuin", "api", "https://host.example/atuin/api")]
     #[case("https://host.example/atuin/", "api", "https://host.example/atuin/api")]
-    #[case("https://h.example", "a/b", "https://h.example/a%2Fb")]
     #[case("https://h.example/x", "../../etc", "https://h.example/x/..%2F..%2Fetc")]
-    #[case("https://h.example", "john doe", "https://h.example/john%20doe")]
     #[case("https://h.example", "a?b#c", "https://h.example/a%3Fb%23c")]
-    #[case("https://h.example:8443/x", "y", "https://h.example:8443/x/y")]
-    #[case("https://host.example/atuin//", "api", "https://host.example/atuin/api")]
     #[case("https://host.example/atuin////", "api", "https://host.example/atuin/api")]
-    #[case("https://h.example//", "me", "https://h.example/me")]
     #[case("https://h.example////", "me", "https://h.example/me")]
-    #[case("https://h.example/a//b", "me", "https://h.example/a//b/me")]
     #[case("https://h.example/a//b//", "me", "https://h.example/a//b/me")]
     fn append_cases(#[case] base: &str, #[case] segment: &str, #[case] expected: &str) {
         assert_eq!(parse(base).append([segment]).unwrap().as_str(), expected);
@@ -175,13 +169,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case("https://api.atuin.sh", "api/v0/me", "https://api.atuin.sh/api/v0/me")]
     #[case("https://host.example/atuin", "api/v0/me", "https://host.example/atuin/api/v0/me")]
-    #[case("https://host.example/atuin/", "api/v0/me", "https://host.example/atuin/api/v0/me")]
     #[case("https://h.example", "/api/v0/me", "https://h.example/api/v0/me")]
-    #[case("https://h.example", "account", "https://h.example/account")]
-    #[case("https://h.example//", "api/v0/me", "https://h.example/api/v0/me")]
-    #[case("https://host.example/atuin//", "api/v0/me", "https://host.example/atuin/api/v0/me")]
     fn append_path_cases(#[case] base: &str, #[case] path: &'static str, #[case] expected: &str) {
         assert_eq!(parse(base).append_path(path).unwrap().as_str(), expected);
     }

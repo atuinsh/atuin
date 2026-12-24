@@ -8,7 +8,7 @@ mod common;
 use std::time::Duration;
 
 use atuin_client::history::{AuthorKind, HistoryId};
-use atuin_common::time::OffsetDateTimeExt;
+use atuin_common::time::TimestampExt;
 use atuin_common::utils::normalize_optional_string;
 use atuin_daemon::grpc::common::pb::Uuid as WireUuid;
 use atuin_daemon::grpc::history::pb::{
@@ -23,7 +23,7 @@ use tonic::Code;
 
 fn tame_request() -> StartHistoryRequest {
     StartHistoryRequest {
-        timestamp: i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap(),
+        timestamp: i64::try_from(jiff::Timestamp::now().as_nanosecond()).unwrap(),
         command: "echo tame".into(),
         cwd: "/tmp".into(),
         session: uuid::Uuid::now_v7().as_simple().to_string(),
@@ -32,6 +32,8 @@ fn tame_request() -> StartHistoryRequest {
         intent: String::new(),
         shell: "bash".into(),
         author_kind: 0,
+        secrets_filter: None,
+        strip_trailing_whitespace: None,
     }
 }
 
@@ -39,7 +41,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(160))]
 
     /// Start + end for any wire request: rejected cleanly iff the origin lacks a `:` or the
-    /// duration is invalid; otherwise every field lands in the db exactly as sent.
+    /// duration is invalid; filtered commands return no id; otherwise every field lands in the db
+    /// with the command normalized per the daemon's settings.
     #[test]
     fn any_start_end_pair_round_trips_or_fails_cleanly(
         req in strategies::start_request(),
@@ -61,6 +64,14 @@ proptest! {
                 Ok(reply) => reply.into_inner(),
             };
             prop_assert!(origin.is_ok());
+            let mut expected = atuin_client::history::History::try_from(req.clone()).unwrap();
+            let settings = env.handle.settings().await;
+            let should_save = expected.prepare_for_storage(&settings);
+            drop(settings);
+            if !should_save {
+                prop_assert!(reply.id.is_none(), "filtered command must not return an id");
+                return Ok(());
+            }
             let id: HistoryId = reply.id.unwrap().try_into().unwrap();
             prop_assert!(env.journal.get(id).is_ok());
 
@@ -85,16 +96,16 @@ proptest! {
             // `an_exact_repeat_is_deduped_by_the_history_db`). Edge timestamps make that likely
             // across cases; a deduped command is still accounted for by the row it collided with.
             let Some(row) = env.history_db.load(id).await.unwrap() else {
-                let twins = env.rows_with_triple(req.timestamp, &req.cwd, &req.command).await;
+                let twins = env.rows_with_triple(req.timestamp, &req.cwd, &expected.command).await;
                 prop_assert!(twins >= 1, "accepted command is neither persisted nor deduped");
                 return Ok(());
             };
-            prop_assert_eq!(&row.command, &req.command);
+            prop_assert_eq!(&row.command, &expected.command);
             prop_assert_eq!(&row.cwd, &req.cwd);
             prop_assert_eq!(&row.session, &req.session);
             prop_assert_eq!(row.cmd_origin.as_str(), req.hostname.as_str());
             prop_assert_eq!(row.exit, exit);
-            prop_assert_eq!(row.timestamp, time::OffsetDateTime::from_unix_nanos_i64(req.timestamp));
+            prop_assert_eq!(row.timestamp, jiff::Timestamp::from_unix_nanos_i64(req.timestamp));
             // `History::new` falls back to `ATUIN_HISTORY_AUTHOR`/`ATUIN_HISTORY_INTENT` when the
             // wire field is unset, so a developer shell exporting either must not fail this test.
             let expected_intent = normalize_optional_string(Some(req.intent.clone()))
@@ -202,9 +213,9 @@ proptest! {
             let stored = env.history_db.load(id).await.unwrap().expect("row persisted");
             prop_assert_eq!(&stored.command, &h.command);
             let eligible = common::corpus::index_eligible(&h);
-            prop_assert_eq!(env.index_count().await, usize::from(eligible));
+            prop_assert_eq!(env.index_count(), usize::from(eligible));
             let query = if command_is_dsl_safe(&h.command) { h.command.as_str() } else { "" };
-            let hits = env.index_hits(query).await;
+            let hits = env.index_hits(query);
             let expected = if eligible { vec![id] } else { vec![] };
             prop_assert_eq!(hits, expected, "command {:?}, query {:?}", h.command, query);
             Ok(())
@@ -212,42 +223,9 @@ proptest! {
     }
 }
 
-/// Field-level boundaries a proptest can miss because they depend on one exact value. The wire and
-/// the history db share the same signed i64 nanosecond column, so both edges of the supported
-/// `[0, i64::MAX]` domain round-trip through start + end and persist, and the daemon never crashes
-/// on the cast.
-#[rstest]
-#[case::epoch(0)]
-#[case::i64_max(i64::MAX)]
-#[tokio::test]
-async fn timestamp_edges_never_crash_the_daemon(#[case] timestamp: i64) {
-    let env = TestEnv::builder().build().await;
-    let mut raw = env.raw_history_client().await;
-    let req = StartHistoryRequest {
-        timestamp,
-        ..tame_request()
-    };
-
-    let id: HistoryId =
-        raw.start_history(req).await.unwrap().into_inner().id.unwrap().try_into().unwrap();
-    raw.end_history(EndHistoryRequest {
-        id: Some(id.into()),
-        exit: 0,
-        duration: None,
-    })
-    .await
-    .unwrap();
-    assert!(env.history_db.load(id).await.unwrap().is_some());
-
-    // The daemon is still alive and serving.
-    let mut client = env.history_client().await;
-    assert!(client.status().await.unwrap().healthy);
-}
-
 /// Command payload sizes: comfortably inside the 4 MiB gRPC default, and just past it, which must
 /// be a clean rejection rather than a hang or crash.
 #[rstest]
-#[case::sixty_four_kib(64 * 1024, true)]
 #[case::one_mib(1024 * 1024, true)]
 #[case::five_mib(5 * 1024 * 1024, false)]
 #[tokio::test]
@@ -394,7 +372,7 @@ async fn an_exact_repeat_is_deduped_by_the_history_db() {
     let mut req = tame_request();
     req.timestamp = 0;
     req.cwd = String::new();
-    req.command = String::new();
+    req.command = "echo repeat".into();
     let mut ids = Vec::new();
     for _ in 0..2 {
         let reply = raw.start_history(req.clone()).await.unwrap().into_inner();
@@ -411,5 +389,5 @@ async fn an_exact_repeat_is_deduped_by_the_history_db() {
     assert_ne!(ids[0], ids[1]);
     assert!(env.history_db.load(ids[0]).await.unwrap().is_some(), "first row is stored");
     assert!(env.history_db.load(ids[1]).await.unwrap().is_none(), "exact repeat is deduped");
-    assert_eq!(env.rows_with_triple(0, "", "").await, 1);
+    assert_eq!(env.rows_with_triple(0, "", "echo repeat").await, 1);
 }

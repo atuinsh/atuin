@@ -7,8 +7,8 @@
 //! parser that drops tool calls. So atuin's plugin carries a command of its own, `hermes atuin
 //! import <file>`, which the plugin's docs describe. This writer builds the session row in the
 //! shape `hermes sessions export` writes, and runs that command under the home's profile, with
-//! `-p` and with `HERMES_HOME` set to the home. The command exists only where `atuin hook install
-//! hermes` put the plugin. Elsewhere Hermes says the command is unknown, and the user is told to
+//! `-p` and with `HERMES_HOME` set to the home. The command exists only where `atuin setup
+//! --agent-history` put the plugin. Elsewhere Hermes says the command is unknown, and the user is told to
 //! install it. Import never touches a session the store holds: an id it holds fails
 //! `revision_conflict`, and an id it deleted is never taken back.
 //!
@@ -78,7 +78,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
-use time::OffsetDateTime;
 
 use super::cli::{CliOutput, HermesCli, HermesCliError, HermesCommand};
 use super::home::InstallHome;
@@ -88,6 +87,7 @@ use crate::harnesstools::rehydrate::{
     merge_uncaptured_runs, parent_order,
 };
 use crate::harnesstools::session::{Content, Role, StopReason, ToolCallId, ToolResult, ToolUse};
+use crate::time::TimestampExt as _;
 
 /// The `display_metadata` key that records the synced rows a row holds without one of their own.
 /// The module docs say when a writer records them.
@@ -242,7 +242,7 @@ impl Refusal {
         RehydrateError::Other(match self {
             Self::Taken => return RehydrateError::AlreadyExists(db.to_owned()),
             Self::NoCommand => "this Hermes profile has no `hermes atuin` command, which atuin \
-                                writes sessions with: run `atuin hook install hermes`"
+                                writes sessions with: run `atuin setup --only --agent-history`"
                 .to_owned(),
             Self::Storage => format!(
                 "Hermes's store at {} refused the session (storage_unavailable)",
@@ -264,7 +264,7 @@ async fn import(hermes: &impl HermesCli, row: &Value) -> Result<(), Refusal> {
     drop(file);
     match output {
         Ok(output) => verdict(&output),
-        Err(HermesCliError::NotFound) => Err(Refusal::Other("`hermes` is not on your PATH".into())),
+        Err(HermesCliError::NotFound) => Err(Refusal::Other("`hermes` is not in your PATH".into())),
         Err(err) => Err(Refusal::Other(err.to_string())),
     }
 }
@@ -390,13 +390,6 @@ fn trim_result(content: &str, tool: Option<&str>) -> String {
     TRIMMED_OUTPUT.to_owned()
 }
 
-/// Unix seconds, as Hermes stamps its rows.
-fn secs(at: OffsetDateTime) -> f64 {
-    #[allow(clippy::cast_precision_loss)]
-    let nanos = at.unix_timestamp_nanos() as f64;
-    nanos / 1e9
-}
-
 /// The file of a Hermes home holding its settings, the profile's default model among them.
 const CONFIG_FILE: &str = "config.yaml";
 
@@ -442,11 +435,11 @@ fn session_row(
     let ended = messages
         .iter()
         .filter_map(|row| row["timestamp"].as_f64())
-        .fold(secs(session.started_at), f64::max);
+        .fold(session.started_at.to_unix_secs_f64(), f64::max);
     let mut row = json!({
         "id": session.id,
         "source": "cli",
-        "started_at": secs(session.started_at),
+        "started_at": session.started_at.to_unix_secs_f64(),
         "ended_at": ended,
         "end_reason": "cli_close",
         "messages": messages,
@@ -575,7 +568,7 @@ impl Writer {
             format!("{}#{n}", m.source_id)
         };
         row["message_uid"] = json!(uid);
-        row["timestamp"] = json!(secs(m.timestamp));
+        row["timestamp"] = json!(m.timestamp.to_unix_secs_f64());
         self.rows.push(row);
     }
 

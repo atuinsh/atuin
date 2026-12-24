@@ -20,7 +20,7 @@ derive_more = { workspace = true }
 easy-cast = { workspace = true }
 eyre = { workspace = true }
 i18n-embed = { workspace = true }
-minijinja = { workspace = true }
+minijinja = { workspace = true, features = ["serde"] }
 rmp = { workspace = true }
 rust-embed = { workspace = true }
 semver = { workspace = true }

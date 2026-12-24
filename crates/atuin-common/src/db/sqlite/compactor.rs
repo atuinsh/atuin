@@ -7,7 +7,8 @@ use std::time::Duration;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Connection, SqliteConnection};
 use thiserror::Error;
-use tokio_util::task::AbortOnDropHandle;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::warn;
 
 use crate::db::sqlite::Info;
@@ -23,6 +24,9 @@ enum WalCompactionError {
 
 #[derive(Debug, Clone)]
 struct ActiveCompactor {
+    stop: CancellationToken,
+    /// Tracks the task alone, to wait for the task to end.
+    tracker: TaskTracker,
     _task: Arc<AbortOnDropHandle<()>>,
 }
 
@@ -42,14 +46,34 @@ impl ActiveCompactor {
 
     #[must_use]
     fn spawn(conn: SqliteConnection, info: EagerFutureCell<Info>) -> Self {
-        let task = tokio::spawn(Self::run(conn, info));
+        let (stop, tracker) = (CancellationToken::new(), TaskTracker::new());
+        let task = tracker.spawn(Self::run(conn, info, stop.clone()));
+        tracker.close();
 
         Self {
+            stop,
+            tracker,
             _task: Arc::new(AbortOnDropHandle::new(task)),
         }
     }
 
-    async fn run(mut conn: SqliteConnection, info: EagerFutureCell<Info>) {
+    /// Close the compactor's connection, and wait until it is closed.
+    async fn stop(&self) {
+        self.stop.cancel();
+        self.tracker.wait().await;
+    }
+
+    async fn run(mut conn: SqliteConnection, info: EagerFutureCell<Info>, stop: CancellationToken) {
+        tokio::select! {
+            () = stop.cancelled() => {}
+            () = Self::compact_periodically(&mut conn, info) => {}
+        }
+        if let Err(error) = conn.close().await {
+            warn!(%error, "failed to close the WAL compactor connection");
+        }
+    }
+
+    async fn compact_periodically(conn: &mut SqliteConnection, info: EagerFutureCell<Info>) {
         let wal_path = match info.get().await.wal_path().map(Path::to_path_buf) {
             Ok(wal_path) => wal_path,
             Err(error) => {
@@ -70,7 +94,7 @@ impl ActiveCompactor {
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            if let Err(error) = Self::compact_wal(&mut conn, &wal).await {
+            if let Err(error) = Self::compact_wal(conn, &wal).await {
                 warn!(%error, "failed to compact the WAL");
             }
         }
@@ -113,7 +137,7 @@ impl ActiveCompactor {
 #[derive(Debug, Clone)]
 enum CompactorInner {
     Active {
-        _compactor: ActiveCompactor,
+        compactor: ActiveCompactor,
     },
     Inactive,
 }
@@ -128,7 +152,7 @@ enum CompactorInner {
 /// This seems to be generally present in high parallel uses of AI agents.
 #[derive(Debug, Clone)]
 pub(super) struct Compactor {
-    _inner: CompactorInner,
+    inner: CompactorInner,
 }
 
 impl Compactor {
@@ -138,8 +162,8 @@ impl Compactor {
     ) -> Self {
         match ActiveCompactor::connect(opts).await {
             Ok(conn) => Self {
-                _inner: CompactorInner::Active {
-                    _compactor: ActiveCompactor::spawn(conn, info),
+                inner: CompactorInner::Active {
+                    compactor: ActiveCompactor::spawn(conn, info),
                 },
             },
             Err(error) => {
@@ -151,7 +175,15 @@ impl Compactor {
 
     pub(super) fn inactive() -> Self {
         Self {
-            _inner: CompactorInner::Inactive,
+            inner: CompactorInner::Inactive,
+        }
+    }
+
+    /// Close the compactor's connection, if it has one, and wait until it is closed.
+    pub(super) async fn stop(&self) {
+        match &self.inner {
+            CompactorInner::Active { compactor } => compactor.stop().await,
+            CompactorInner::Inactive => {}
         }
     }
 }

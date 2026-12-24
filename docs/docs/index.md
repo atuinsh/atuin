@@ -1,42 +1,42 @@
 # Atuin
 
-Atuin replaces your shell history with a SQLite database, and records extra
-context for every command: the directory it ran in, how long it took, whether it
-succeeded, and which machine and session it came from. That context is what
-makes search actually useful.
+Atuin is a command-line tool for searching your shell history and past
+conversations with coding agents. Connect an agent to [Atuin over MCP](ai/mcp.md)
+so it can search both. For example, Claude Code can look up which tests Codex
+ran and which ones failed.
 
-It can also sync your history across all of your machines, end-to-end encrypted.
-Use our server, [host your own](self-hosting/server-setup.md), or skip sync
-entirely and stay local.
+Atuin stores your history locally in SQLite, so you can search it offline
+without an account. Sync is optional and end-to-end encrypted.
 
 ## Quickstart
 
-```bash
+[Set up shell history](guide/getting-started.md) to find a command with
+++ctrl+r++. Atuin records where you ran it, how long it took and whether it
+succeeded.
+
+[Set up Atuin Threads](ai/getting-started.md) to search conversations from
+Claude Code, Codex and [other agents](ai/threads.md#supported-agents-and-capabilities).
+Run `atuin resume` to pick up a conversation in the original agent or [continue in another
+supported agent](ai/threads.md#resuming).
+
+## Installation
+
+If you only want Threads, use the [Threads installer](ai/getting-started.md).
+For the full setup on macOS or Linux, run:
+
+```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://setup.atuin.sh | sh
 ```
 
-Restart your shell, then press ++ctrl+r++ or the ++up++ arrow to search. Type a
-query, press enter to run the selected command, or tab to put it on your command
-line for editing.
+The installer runs `atuin setup`. See [Installation](guide/installation.md)
+for Windows and package managers.
 
-To bring your existing history with you:
+## Already using Atuin?
 
-```bash
-atuin import auto
-```
-
-To sync it across machines — optional, and covered in
-[Setting up sync](guide/sync.md):
-
-```bash
-atuin register -u <USERNAME> -e <EMAIL>
-atuin sync
-```
-
-If you'd rather take it one step at a time, [Getting Started](guide/getting-started.md)
-walks through the same thing with more explanation. From there,
-[Basic usage](guide/basic-usage.md) covers driving the TUI, and
-[Config](configuration/config.md) documents every setting.
+- [Search past conversations from your agent with MCP](ai/mcp.md)
+- [Sync your history across machines](guide/sync.md)
+- [Change your key bindings](configuration/key-binding.md)
+- [Configure Atuin](configuration/config.md)
 
 ## Supported platforms
 

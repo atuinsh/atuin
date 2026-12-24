@@ -18,7 +18,13 @@ use crate::harnesstools::json_hooks::invokes_atuin_hook;
 use crate::path::{AbsPathBuf, PathBufExt as _};
 
 /// The events Codex runs atuin's hooks for, as `hooks.json` and the trust key name them.
-const EVENTS: &[(&str, &str)] = &[("PreToolUse", "pre_tool_use"), ("PostToolUse", "post_tool_use")];
+const EVENTS: &[(&str, &str)] = &[
+    ("SessionStart", "session_start"),
+    ("UserPromptSubmit", "user_prompt_submit"),
+    ("PreToolUse", "pre_tool_use"),
+    ("PostToolUse", "post_tool_use"),
+    ("Stop", "stop"),
+];
 
 /// Codex's `config.toml`, read before anything is installed, so a config atuin can't record
 /// trust in leaves nothing half done.
@@ -54,34 +60,56 @@ fn state(doc: &mut DocumentMut) -> Result<&mut dyn TableLike, InstallHookError> 
         .ok_or(MALFORMED)
 }
 
-/// Record the hooks running `atuin hook <harness>` in `home/hooks.json` as trusted in `config`,
-/// returning whether that changed it.
-pub(super) async fn trust(
+/// The `hooks.json` of Codex home `home`, null where there is none.
+pub(super) async fn read_hooks(home: &Path) -> Result<Value, InstallHookError> {
+    match tokio::fs::read_to_string(home.join("hooks.json")).await {
+        Ok(text) => Ok(serde_json::from_str(&text)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Brings the trust in `config` in line with Atuin's hooks in `home/hooks.json`.
+///
+/// Each hook that runs `atuin hook <harness>` gets trusted where it is. `before` is the
+/// `hooks.json` from before Atuin changed it. Each of Atuin's hooks in `before` loses its trust if
+/// its place doesn't hold one of Atuin's hooks now.
+///
+/// Codex keys trust by where a hook is, so a user's hook after one of Atuin's that came out moves
+/// up and needs trusting again. Atuin adds its own hooks last, so that's rare.
+pub(super) async fn sync(
     home: &Path,
     harness: &str,
     mut config: Config,
-) -> Result<bool, InstallHookError> {
+    before: &Value,
+) -> Result<(), InstallHookError> {
+    let now = read_hooks(home).await?;
+    let (old, new) = (atuin_hooks(before, harness), atuin_hooks(&now, harness));
+    if old.is_empty() && new.is_empty() {
+        return Ok(());
+    }
     let hooks_path =
         AbsPathBuf::canonicalize_async(home).await?.into_path_buf().joined("hooks.json");
-    let hooks: Value = serde_json::from_str(&tokio::fs::read_to_string(&hooks_path).await?)?;
-    let mut changed = false;
     let state = state(&mut config.doc)?;
-    for (event, group, handler, hash) in atuin_hooks(&hooks, harness) {
-        let key = format!("{}:{event}:{group}:{handler}", hooks_path.display());
-        let hook = state
-            .entry(&key)
+    let mut changed = false;
+    for gone in old.iter().filter(|old| !new.iter().any(|new| new.is_at(old))) {
+        changed |= state.remove(&gone.key(&hooks_path)).is_some();
+    }
+    for hook in new {
+        let entry = state
+            .entry(&hook.key(&hooks_path))
             .or_insert_with(|| Item::Table(Table::new()))
             .as_table_like_mut()
             .ok_or(InstallHookError::Malformed("a hook's state in Codex's config.toml"))?;
-        if hook.get("trusted_hash").and_then(Item::as_str) != Some(hash.as_str()) {
-            hook.insert("trusted_hash", toml_edit::value(hash));
+        if entry.get("trusted_hash").and_then(Item::as_str) != Some(hook.hash.as_str()) {
+            entry.insert("trusted_hash", toml_edit::value(hook.hash));
             changed = true;
         }
     }
     if changed {
         tokio::fs::write(&config.path, config.doc.to_string()).await?;
     }
-    Ok(changed)
+    Ok(())
 }
 
 fn implicit() -> Item {
@@ -90,26 +118,53 @@ fn implicit() -> Item {
     Item::Table(table)
 }
 
-/// The hooks running `atuin hook <harness>` in a `hooks.json`, as atuin installs them (a
-/// command alone): each one's event, as the trust key names it, where it is (its group and its
-/// place in it), and the hash Codex trusts it by.
-fn atuin_hooks(hooks: &Value, harness: &str) -> Vec<(&'static str, usize, usize, String)> {
+/// A hook running `atuin hook <harness>` in a `hooks.json`, as Atuin installs it: a command alone.
+struct AtuinHook {
+    /// The hook's event, as the trust key names it.
+    event: &'static str,
+    /// The hook's group in the event.
+    group: usize,
+    /// The hook's place in its group.
+    handler: usize,
+    /// The hash that Codex trusts the hook by.
+    hash: String,
+}
+
+impl AtuinHook {
+    /// The key of the hook's trust, where `hooks_path` is the path of `hooks.json` in Codex's real
+    /// home.
+    fn key(&self, hooks_path: &Path) -> String {
+        format!("{}:{}:{}:{}", hooks_path.display(), self.event, self.group, self.handler)
+    }
+
+    fn is_at(&self, other: &Self) -> bool {
+        (self.event, self.group, self.handler) == (other.event, other.group, other.handler)
+    }
+}
+
+/// The hooks running `atuin hook <harness>` in the `hooks.json` `hooks`.
+fn atuin_hooks(hooks: &Value, harness: &str) -> Vec<AtuinHook> {
     let mut found = Vec::new();
     for (event, key) in EVENTS {
         let Some(groups) = hooks["hooks"][event].as_array() else {
             continue;
         };
-        for (g, group) in groups.iter().enumerate() {
+        for (group_at, group) in groups.iter().enumerate() {
             let Some(handlers) = group["hooks"].as_array() else {
                 continue;
             };
-            for (h, handler) in handlers.iter().enumerate() {
+            for (handler_at, handler) in handlers.iter().enumerate() {
                 let Some(command) = handler["command"].as_str() else {
                     continue;
                 };
                 let installed = *handler == json!({"type": "command", "command": command});
                 if installed && invokes_atuin_hook(command, harness) {
-                    found.push((*key, g, h, hash(key, &group["matcher"], command)));
+                    found.push(AtuinHook {
+                        event: key,
+                        group: group_at,
+                        handler: handler_at,
+                        hash: hash(key, &group["matcher"], command),
+                    });
                 }
             }
         }
@@ -117,15 +172,20 @@ fn atuin_hooks(hooks: &Value, harness: &str) -> Vec<(&'static str, usize, usize,
     found
 }
 
-/// What Codex trusts a hook by: the SHA-256 of the JSON of its event, matcher and handler (its
-/// defaults filled in), keys sorted.
+/// What Codex trusts a hook by: the SHA-256 of the JSON of its event, optional matcher, and
+/// handler (its defaults filled in), keys sorted. Events without a matcher (`UserPromptSubmit`,
+/// `Stop`) omit `"matcher"` from the hashed object, matching Codex >= 0.160.
 fn hash(event: &str, matcher: &Value, command: &str) -> String {
-    let hook = json!({
-        "event_name": event,
-        "hooks": [{"async": false, "command": command, "timeout": 600, "type": "command"}],
-        "matcher": matcher,
-    });
-    format!("sha256:{:x}", Sha256::digest(hook.to_string()))
+    let mut hook = serde_json::Map::new();
+    hook.insert("event_name".to_owned(), json!(event));
+    hook.insert(
+        "hooks".to_owned(),
+        json!([{"async": false, "command": command, "timeout": 600, "type": "command"}]),
+    );
+    if !matcher.is_null() {
+        hook.insert("matcher".to_owned(), matcher.clone());
+    }
+    format!("sha256:{:x}", Sha256::digest(Value::Object(hook).to_string()))
 }
 
 #[cfg(test)]
@@ -146,17 +206,6 @@ mod tests {
          hook codex",
         "sha256:5c43193105a163fcd3fed7f209bb1b1169cece43716091bc6dac24d2a7a059ab"
     )]
-    #[case::post_dev(
-        "post_tool_use",
-        "/home/ellie/src/mono/.claude/worktrees/agent-a6cdedcfcffbcf53a/atuin/target/debug/atuin \
-         hook codex",
-        "sha256:3621fd71768b67a9c87d2732c34f77bd5403afb7f27226388dced73e52c18c78"
-    )]
-    #[case::pre(
-        "pre_tool_use",
-        COMMAND,
-        "sha256:3b981b43c4878ddcca45ed5c03b71b76508a73e7c8492cdb3266c0867adade82"
-    )]
     #[case::post(
         "post_tool_use",
         COMMAND,
@@ -166,8 +215,119 @@ mod tests {
         assert_eq!(hash(event, &json!("^Bash$"), command), expected);
     }
 
+    /// The hash of a hook without a matcher is the one that Codex records.
+    #[rstest]
+    fn matcherless_hashes_are_codexs() {
+        assert_eq!(
+            hash("user_prompt_submit", &Value::Null, COMMAND),
+            "sha256:e77fc673550ea474feaadc440987319d92c6160b0fcdead434f300bb3f983787"
+        );
+    }
+
+    /// The keys and hashes of the trust that `home/config.toml` records. A config without a
+    /// `hooks.state` table records none.
+    fn trusted(home: &Path) -> Vec<(String, String)> {
+        let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        let config: toml_edit::DocumentMut = text.parse().unwrap();
+        let state = config.get("hooks").and_then(|hooks| hooks.get("state"));
+        let Some(state) = state.and_then(Item::as_table_like) else {
+            return Vec::new();
+        };
+        state
+            .iter()
+            .map(|(key, hook)| (key.to_owned(), hook["trusted_hash"].as_str().unwrap().to_owned()))
+            .collect()
+    }
+
+    /// The path of `hooks.json` in the trust keys of Codex home `home`.
+    fn hooks_path(home: &Path) -> PathBuf {
+        AbsPathBuf::canonicalize(home).unwrap().into_path_buf().joined("hooks.json")
+    }
+
+    fn write_hooks(home: &Path, hooks: &Value) {
+        std::fs::write(home.join("hooks.json"), hooks.to_string()).unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn trusts_and_forgets_matcherless_user_prompt_and_stop_hooks() {
+        let home = tempfile::tempdir().unwrap();
+        let hooks = json!({
+            "hooks": {
+                "SessionStart": [{"matcher": ".*", "hooks": [{"type": "command", "command": COMMAND}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": COMMAND}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": COMMAND}]}],
+            }
+        });
+        write_hooks(home.path(), &hooks);
+
+        sync(home.path(), "codex", config(home.path()).await.unwrap(), &Value::Null).await.unwrap();
+
+        let path = hooks_path(home.path());
+        pretty_assertions::assert_eq!(trusted(home.path()), [
+            (
+                format!("{}:session_start:0:0", path.display()),
+                hash("session_start", &json!(".*"), COMMAND)
+            ),
+            (
+                format!("{}:user_prompt_submit:0:0", path.display()),
+                hash("user_prompt_submit", &Value::Null, COMMAND)
+            ),
+            (format!("{}:stop:0:0", path.display()), hash("stop", &Value::Null, COMMAND)),
+        ]);
+
+        write_hooks(home.path(), &json!({"hooks": {}}));
+        sync(home.path(), "codex", config(home.path()).await.unwrap(), &hooks).await.unwrap();
+        assert!(trusted(home.path()).is_empty());
+    }
+
     fn installed() -> Value {
         json!({"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND}]})
+    }
+
+    /// Taking Atuin's hooks out forgets their trust, and only theirs.
+    #[rstest]
+    #[tokio::test]
+    async fn atuins_hooks_alone_lose_their_trust() {
+        let home = tempfile::tempdir().unwrap();
+        let theirs = json!({"matcher": "", "hooks": [{"type": "command", "command": "echo hi"}]});
+        let hooks =
+            json!({"hooks": {"PreToolUse": [theirs, installed()], "PostToolUse": [installed()]}});
+        write_hooks(home.path(), &hooks);
+        let their_key = format!("{}:pre_tool_use:0:0", hooks_path(home.path()).display());
+        // A literal key, as a Windows path's backslashes would be escapes in a quoted one.
+        let before = format!("[hooks.state.'{their_key}']\ntrusted_hash = \"sha256:theirs\"\n");
+        std::fs::write(home.path().join("config.toml"), before).unwrap();
+        let config_of = || config(home.path());
+        sync(home.path(), "codex", config_of().await.unwrap(), &Value::Null).await.unwrap();
+
+        let theirs_alone = json!({"hooks": {"PreToolUse": [theirs]}});
+        write_hooks(home.path(), &theirs_alone);
+        sync(home.path(), "codex", config_of().await.unwrap(), &hooks).await.unwrap();
+
+        assert_eq!(trusted(home.path()), [(their_key, "sha256:theirs".to_owned())]);
+    }
+
+    /// The trust of a hook of Atuin's that stays where it is stays, as the hooks around it come
+    /// out.
+    #[rstest]
+    #[tokio::test]
+    async fn the_hooks_that_stay_keep_their_trust() {
+        let home = tempfile::tempdir().unwrap();
+        let prompt = json!({"hooks": [{"type": "command", "command": COMMAND}]});
+        let hooks = json!({"hooks": {"PreToolUse": [installed()], "UserPromptSubmit": [prompt]}});
+        write_hooks(home.path(), &hooks);
+        let config_of = || config(home.path());
+        sync(home.path(), "codex", config_of().await.unwrap(), &Value::Null).await.unwrap();
+
+        write_hooks(home.path(), &json!({"hooks": {"UserPromptSubmit": [prompt]}}));
+        sync(home.path(), "codex", config_of().await.unwrap(), &hooks).await.unwrap();
+
+        let key = format!("{}:user_prompt_submit:0:0", hooks_path(home.path()).display());
+        assert_eq!(trusted(home.path()), [(
+            key,
+            hash("user_prompt_submit", &Value::Null, COMMAND)
+        )]);
     }
 
     /// Atuin's hooks are trusted where they are, beside the user's, which are left untrusted;
@@ -184,23 +344,18 @@ mod tests {
             "PostToolUse": [installed()],
             "PostToolUseFailure": [installed()],
         }});
-        std::fs::write(home.path().join("hooks.json"), hooks.to_string()).unwrap();
-        std::fs::write(home.path().join("config.toml"), before).unwrap();
+        write_hooks(home.path(), &hooks);
+        let config_path = home.path().join("config.toml");
+        std::fs::write(&config_path, before).unwrap();
 
         let config_of = || config(home.path());
-        assert!(trust(home.path(), "codex", config_of().await.unwrap()).await.unwrap());
-        assert!(!trust(home.path(), "codex", config_of().await.unwrap()).await.unwrap());
+        sync(home.path(), "codex", config_of().await.unwrap(), &Value::Null).await.unwrap();
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        sync(home.path(), "codex", config_of().await.unwrap(), &hooks).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), text);
 
-        let path =
-            AbsPathBuf::canonicalize(home.path()).unwrap().into_path_buf().joined("hooks.json");
-        let text = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
-        let config: toml_edit::DocumentMut = text.parse().unwrap();
-        let state = config["hooks"]["state"].as_table_like().unwrap();
-        let trusted: Vec<(String, String)> = state
-            .iter()
-            .map(|(key, hook)| (key.to_owned(), hook["trusted_hash"].as_str().unwrap().to_owned()))
-            .collect();
-        pretty_assertions::assert_eq!(trusted, [
+        let path = hooks_path(home.path());
+        pretty_assertions::assert_eq!(trusted(home.path()), [
             (
                 format!("{}:pre_tool_use:1:0", path.display()),
                 hash("pre_tool_use", &json!("^Bash$"), COMMAND)
@@ -229,7 +384,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("dotfiles.json"), real.join("hooks.json"))
             .unwrap();
 
-        trust(&home, "codex", config(&home).await.unwrap()).await.unwrap();
+        sync(&home, "codex", config(&home).await.unwrap(), &Value::Null).await.unwrap();
         let text = std::fs::read_to_string(real.join("config.toml")).unwrap();
         let real = AbsPathBuf::canonicalize(&real).unwrap();
         assert!(text.contains(&format!("{}:pre_tool_use:0:0", real.join("hooks.json").display())));

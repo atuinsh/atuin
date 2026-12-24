@@ -305,6 +305,9 @@ pub enum AnyComponent {
 pub struct Daemon {
     components: Vec<AnyComponent>,
     handle: DaemonHandle,
+    /// The event loop's receiver, which subscribes when the daemon is built. The event loop then
+    /// sees what was emitted before it ran, such as a shutdown that a task requested.
+    events: broadcast::Receiver<DaemonEvent>,
 }
 
 impl Daemon {
@@ -342,9 +345,8 @@ impl Daemon {
     /// This processes events until a ShutdownRequested event is received.
     /// Components must be started first via `start_components()`.
     pub async fn run_event_loop(&mut self) -> Result<()> {
-        let mut event_rx = self.handle.subscribe();
         loop {
-            match event_rx.recv().await {
+            match self.events.recv().await {
                 Ok(DaemonEvent::ShutdownRequested) => {
                     tracing::info!("shutdown requested, stopping daemon");
                     break;
@@ -501,7 +503,7 @@ impl DaemonBuilder {
             .context("could not load encryption key")?;
 
         // Create the event bus
-        let (event_tx, _) = broadcast::channel(64);
+        let (event_tx, events) = broadcast::channel(64);
 
         // One capability reader for the whole daemon: shared by the history component's packing
         // path and injected into every sync tick's client, so the server is only polled by one
@@ -527,6 +529,50 @@ impl DaemonBuilder {
         Ok(Daemon {
             components: self.components,
             handle,
+            events,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use atuin_client::settings::DbLocation;
+    use atuin_common::path::AbsPathBuf;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_shutdown_before_the_event_loop_runs_stops_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = |name: &str| AbsPathBuf::new(tmp.path().join(name)).unwrap();
+        let mut settings = Settings::utc();
+        settings.db_path = DbLocation::File(file("history.db"));
+        settings.record_store_path = DbLocation::File(file("records.db"));
+        settings.key_path = file("key");
+        settings.kv.db_path = DbLocation::File(file("kv.db"));
+        settings.scripts.db_path = DbLocation::File(file("scripts.db"));
+        let timeout = Duration::from_secs(5);
+        let store = SqliteStore::new(&settings.record_store_path, timeout).await.unwrap();
+        let history_db = HistoryDatabase::new(&settings.db_path, timeout).await.unwrap();
+        let kv_db = KvDatabase::new(&settings.kv.db_path, timeout).await.unwrap();
+        let scripts_db = ScriptsDatabase::new(&settings.scripts.db_path, timeout).await.unwrap();
+        let mut daemon = Daemon::builder(Arc::new(settings))
+            .store(store)
+            .history_db(history_db)
+            .kv_db(kv_db)
+            .scripts_db(scripts_db)
+            .build()
+            .unwrap();
+
+        daemon.handle().shutdown();
+
+        tokio::time::timeout(timeout, daemon.run_event_loop())
+            .await
+            .expect("the event loop sees the shutdown")
+            .unwrap();
     }
 }

@@ -26,7 +26,7 @@ use atuin_common::harnesstools::continuation::{self, Flattened};
 use atuin_common::harnesstools::rehydrate::{
     ForkOf, RehydrateError, RehydrateMessage, RehydrateSession, Rehydrated,
 };
-pub use atuin_common::harnesstools::resume::{ResumeError, ResumePlan, ResumeTarget, quote};
+pub use atuin_common::harnesstools::resume::{ResumeError, ResumePlan, ResumeTarget};
 use atuin_common::harnesstools::sync::{
     AppendOptions, AppendOutcome, Liveness, LocalTip, ReplaceOutcome, SessionSync as _, SyncError,
 };
@@ -43,7 +43,7 @@ pub enum NotResumable {
     #[error("atuin can't resume {0} sessions")]
     Unsupported(&'static str),
 
-    #[error("`{0}` isn't installed here (not found on PATH)")]
+    #[error("`{0}` isn't installed here (not found in PATH)")]
     NotInstalled(String),
 
     #[error("restoring it from sync failed: {0}")]
@@ -315,7 +315,7 @@ pub fn shell_line(plan: &ResumePlan) -> String {
 }
 
 /// What a [`HarnessResumer`] reads and writes on this machine: the harness's transcripts and
-/// the programs on `PATH`. Tests swap it for one that touches nothing.
+/// the programs in `PATH`. Tests swap it for one that touches nothing.
 #[async_trait]
 pub trait Machine: Send + Sync {
     /// Where `harness` keeps session `id` here ([`Harness::locate`]).
@@ -877,7 +877,7 @@ impl Resumer for HarnessResumer {
         let analysis = analysis.ok_or_else(|| {
             fail("its branches aren't known yet: the daemon hasn't synced its messages".to_owned())
         })?;
-        let (now, here) = (time::OffsetDateTime::now_utc(), &self.context.host_id);
+        let (now, here) = (jiff::Timestamp::now(), &self.context.host_id);
         let head = catchup::switch_to(&analysis, kind, head, &tip, now, here).map_err(fail)?;
         let running = || fail(format!("{} is running this session here", harness_label(kind)));
         // Never under an agent that may be writing the session: checked again as it is written.

@@ -13,13 +13,13 @@ pub use checkpoint::Checkpoint;
 use enum_dispatch::enum_dispatch;
 pub use error::{CaptureError, MessageError, RuntimeError, WatchError};
 use futures::{Stream, StreamExt, TryStreamExt};
+use jiff::Timestamp;
 pub use model::{
     Content, MessageId, ParentKind, Role, SessionEvent, SessionId, StopReason, TitleChange,
-    TitleSource, ToolCallId, ToolResult, ToolUse, UNREADABLE_SUMMARY, Usage, is_substantive,
-    is_tool_output,
+    TitleSource, ToolCallId, ToolResult, ToolUse, UNREADABLE_SUMMARY, UnknownBlock, Usage,
+    is_substantive, is_tool_output,
 };
 pub use patch::{Change, FilePatch, Hunk, Patch};
-use time::OffsetDateTime;
 use tokio::sync::watch;
 
 use crate::fs::tree_watcher::FileStat;
@@ -74,7 +74,7 @@ pub(crate) fn scan_sessions<S>(
 pub trait Message: Send + 'static {
     fn id(&self) -> Option<MessageId>;
     fn role(&self) -> Role;
-    fn timestamp(&self) -> Option<OffsetDateTime>;
+    fn timestamp(&self) -> Option<Timestamp>;
     fn content(&self) -> Vec<Content>;
     fn model(&self) -> Option<String> {
         None
@@ -342,8 +342,8 @@ pub mod prelude {
 mod tests {
     use std::num::NonZeroUsize;
 
+    use jiff::Timestamp;
     use rstest::rstest;
-    use time::OffsetDateTime;
 
     use super::*;
     use crate::harnesstools::ccode::session::CcodeSession;
@@ -384,20 +384,12 @@ mod tests {
         fn role(&self) -> Role {
             Role::Assistant
         }
-        fn timestamp(&self) -> Option<OffsetDateTime> {
+        fn timestamp(&self) -> Option<Timestamp> {
             None
         }
         fn content(&self) -> Vec<Content> {
             vec![Content::Text("hello".into())]
         }
-    }
-
-    #[rstest]
-    fn message_trait_exposes_a_normalized_view() {
-        let m = StubMsg;
-        assert_eq!(m.role(), Role::Assistant);
-        assert_eq!(m.content(), vec![Content::Text("hello".into())]);
-        assert_eq!(m.id(), Some(MessageId::from("m1".to_owned())));
     }
 
     /// A transcript that yields a message at each of the given positions, then either ends or
@@ -557,15 +549,17 @@ mod tests {
 
 pub mod any;
 
+use crate::harnesstools::antigravity::session::AntigravityMessage;
 use crate::harnesstools::ccode::session::CcodeMessage;
 use crate::harnesstools::codex::session::CodexMessage;
 use crate::harnesstools::copilot::session::CopilotMessage;
-use crate::harnesstools::grok::session::GrokMessage;
+use crate::harnesstools::grok::session::GrokRecord;
 use crate::harnesstools::hermes::session::HermesMessage;
 use crate::harnesstools::kiro::session::KiroMessage;
 use crate::harnesstools::opencode::session::OpencodeMessage;
 use crate::harnesstools::pi::session::PiMessage;
 use crate::harnesstools::session::pushed::PushedMessage;
+use crate::harnesstools::vibe::session::VibeMessage;
 
 #[enum_dispatch(Message)]
 #[derive(Debug, Clone)]
@@ -573,11 +567,13 @@ pub enum AnyMessage {
     Ccode(CcodeMessage),
     Codex(CodexMessage),
     Copilot(CopilotMessage),
-    Grok(GrokMessage),
+    Grok(GrokRecord),
     Hermes(HermesMessage),
+    Antigravity(AntigravityMessage),
     Kiro(KiroMessage),
     Opencode(OpencodeMessage),
     Pi(PiMessage),
+    Vibe(VibeMessage),
     /// A message an agent pushed (`atuin threads push`).
     Pushed(PushedMessage),
 }

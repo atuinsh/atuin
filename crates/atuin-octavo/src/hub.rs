@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use atuin_client::history::{CommandCapture, HistoryId};
 use atuin_client::lua_config::OrgSlug;
 use atuin_client::settings::{DEFAULT_HUB_URL, DEFAULT_SYNC_URL, Settings, SyncAuth};
 use hyper_tls::HttpsConnector;
@@ -17,11 +16,14 @@ use url::Url;
 
 use crate::pb;
 use crate::pb::hub_service_client::HubServiceClient;
-use crate::pb::{NotUuidV7, OutputTooLarge};
+
+mod threads;
+
+pub use threads::{ShareLink, ThreadLookup};
 
 #[derive(Debug, Error)]
 pub enum ConnectError {
-    #[error("the Octavo endpoint {address} is not a valid URI")]
+    #[error("the Atuin Hub endpoint {address} is not a valid URI")]
     Endpoint {
         address: Url,
         #[source]
@@ -33,15 +35,9 @@ pub enum ConnectError {
 
 #[derive(Debug, Error)]
 pub enum HubCallError {
-    #[error("history {0}")]
-    Id(#[from] NotUuidV7<HistoryId>),
-    #[error(transparent)]
-    OutputTooLarge(#[from] OutputTooLarge),
-    #[error("the hub has not stored the history entry yet")]
-    HistoryNotStored(#[source] tonic::Status),
     #[error("the hub has not stored the thread yet")]
     ThreadNotStored(#[source] tonic::Status),
-    #[error("Octavo needs a hub login; run `atuin login`")]
+    #[error("Atuin Hub needs you logged in; run `atuin login`")]
     NotLoggedIn,
     #[error("the hub login was saved without its user, which the next upload pass learns")]
     UnknownUser,
@@ -49,18 +45,27 @@ pub enum HubCallError {
     Meta(eyre::Report),
     #[error(transparent)]
     Connect(#[from] ConnectError),
-    #[error("Octavo runs only on Atuin's hosted hub, not {0}")]
+    #[error("Atuin Hub runs only on Atuin's hosted hub, not {0}")]
     SelfHostedHub(Url),
-    #[error("the hub changed to {0} after Octavo connected; restart atuin")]
+    #[error("the hub changed to {0} after Atuin Hub connected; restart atuin")]
     HubChanged(Url),
     #[error("the hub token is not a valid header value")]
     InvalidToken(#[source] InvalidMetadataValue),
     #[error("the hub named no user for the token")]
     NoUserId,
-    #[error("Octavo is not enabled for this account")]
+    #[error("Atuin Hub is not enabled for this account")]
     OctavoOff(#[source] Status),
     #[error("the hub refused the call")]
     Hub(#[source] Status),
+    #[error("the hub's answer has no {0}")]
+    Incomplete(&'static str),
+    #[error("the hub refused the label name {0:?}")]
+    InvalidLabel(String, #[source] Status),
+    #[error("a thread takes up to {max} labels, and this would give it {count}")]
+    TooManyLabels {
+        count: usize,
+        max: usize,
+    },
 }
 
 impl From<Status> for HubCallError {
@@ -84,7 +89,7 @@ impl HubCallError {
     #[must_use]
     pub fn is_permanent(&self) -> bool {
         match self {
-            Self::Id(_) | Self::OutputTooLarge(_) => true,
+            Self::Incomplete(_) | Self::InvalidLabel(..) | Self::TooManyLabels { .. } => true,
             Self::Hub(status) => status.code() == Code::InvalidArgument,
             Self::NotLoggedIn
             | Self::UnknownUser
@@ -93,7 +98,6 @@ impl HubCallError {
             | Self::SelfHostedHub(_)
             | Self::HubChanged(_)
             | Self::InvalidToken(_)
-            | Self::HistoryNotStored(_)
             | Self::ThreadNotStored(_)
             | Self::NoUserId
             // Until the account has Octavo again.
@@ -125,7 +129,7 @@ enum Target {
     Official,
     /// A self-hosted hub, which Octavo refuses: there is nowhere to upload to.
     SelfHosted,
-    /// The `octavo.__debug__.address` of a self-hosted hub.
+    /// The `__debug__.hub_address` of a self-hosted hub.
     Debug(Url),
 }
 
@@ -134,7 +138,7 @@ impl Target {
         if settings.hub_endpoint() == *DEFAULT_HUB_URL {
             return Self::Official;
         }
-        match &settings.octavo.debug.address {
+        match &settings.debug.hub_address {
             Some(address) => Self::Debug(address.clone()),
             None => Self::SelfHosted,
         }
@@ -163,15 +167,17 @@ pub struct HubClient {
 impl HubClient {
     pub fn new(settings: &Settings) -> Result<Self, ConnectError> {
         let target = Target::of(settings);
-        if settings.octavo.debug.address.is_some() && matches!(target, Target::Official) {
+        if settings.debug.hub_address.is_some() && matches!(target, Target::Official) {
             warn!(
-                "octavo.__debug__.address is honored only while sync_address is a self-hosted hub \
+                "__debug__.hub_address is honored only while sync_address is a self-hosted hub \
                  (sync_protocol = \"hub\"); uploading to Atuin's hub"
             );
         }
         let channel = connect(target.address(), settings.network_connect_timeout)?;
         Ok(Self {
-            service: HubServiceClient::new(channel),
+            // Uploads are mostly text: gzip shrinks them several times over a slow uplink.
+            service: HubServiceClient::new(channel)
+                .send_compressed(tonic::codec::CompressionEncoding::Gzip),
             hub: settings.hub_endpoint(),
             target,
         })
@@ -287,46 +293,6 @@ pub struct HubLogin {
 impl HubLogin {
     pub fn user_id(&self) -> &UserId {
         &self.user_id
-    }
-
-    pub async fn upload_history(&self, batch: pb::HistoryBatch) -> Result<(), HubCallError> {
-        let request = self.caller.request(pb::InsertHistoryRequest::from(batch));
-
-        self.caller.service.clone().insert_history(request).await.map_err(HubCallError::from)?;
-        Ok(())
-    }
-
-    /// Stores `capture` as the output of the entry with `id`.
-    ///
-    /// Fails with [`HubCallError::HistoryNotStored`] until the entry itself is stored.
-    pub async fn upload_output(
-        &self,
-        id: HistoryId,
-        capture: CommandCapture,
-    ) -> Result<(), HubCallError> {
-        let request = self.caller.request(pb::InsertHistoryOutputRequest {
-            id: Some(id.try_into()?),
-            output: Some(capture.try_into()?),
-        });
-
-        match self.caller.service.clone().insert_history_output(request).await {
-            Ok(_) => Ok(()),
-            Err(status) if status.code() == Code::AlreadyExists => Ok(()),
-            Err(status) if status.code() == Code::NotFound => {
-                Err(HubCallError::HistoryNotStored(status))
-            }
-            Err(status) => Err(status.into()),
-        }
-    }
-
-    /// Deletes the entry with `id`, and keeps it from being stored again.
-    pub async fn delete(&self, id: HistoryId) -> Result<(), HubCallError> {
-        let request = self.caller.request(pb::DeleteHistoryRequest {
-            id: Some(id.try_into()?),
-        });
-
-        self.caller.service.clone().delete_history(request).await.map_err(HubCallError::from)?;
-        Ok(())
     }
 
     /// Stores `batch`'s messages, all or none.
@@ -463,7 +429,7 @@ fn connector() -> Result<HttpsConnector<HttpConnector>, ConnectError> {
 #[cfg(test)]
 mod tests {
     use atuin_client::settings::{
-        DEFAULT_SYNC_URL, DbLocation, Octavo, OctavoDebug, Settings, SyncProtocol,
+        DEFAULT_SYNC_URL, DbLocation, DebugSettings, Settings, SyncProtocol,
     };
     use atuin_common::path::AbsPathBuf;
     use rstest::rstest;
@@ -481,11 +447,9 @@ mod tests {
             sync_address: Url::parse(sync_address).unwrap(),
             sync_protocol: SyncProtocol::Hub,
             data_dir: AbsPathBuf::new(&dir).unwrap(),
-            octavo: Octavo {
-                debug: OctavoDebug {
-                    address: debug_address.map(|url| Url::parse(url).unwrap()),
-                },
-                ..Octavo::default()
+            debug: DebugSettings {
+                hub_address: debug_address.map(|url| Url::parse(url).unwrap()),
+                hub_mcp_address: None,
             },
             ..Settings::default()
         };

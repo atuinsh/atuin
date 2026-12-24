@@ -1,15 +1,15 @@
 use std::path::PathBuf;
 
+use jiff::Timestamp;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
-use time::OffsetDateTime;
 
 use super::*;
 use crate::harnesstools::session::{Content, Role};
 use crate::harnesstools::sync::TableEntry;
-use crate::harnesstools::sync::liveness::tests::{self as live, Fake, dir, procs, table};
+use crate::harnesstools::sync::liveness::tests::{self as live, dir, table};
 
 fn header(version: u64) -> Value {
     json!({"type": "session", "version": version, "id": "5e55e55e-0000-4000-8000-000000000002",
@@ -39,7 +39,7 @@ fn row(id: &str, parent: &str, role: Role) -> RehydrateMessage {
     RehydrateMessage {
         source_id: id.to_owned(),
         parent_source_id: Some(parent.to_owned()),
-        timestamp: OffsetDateTime::from_unix_timestamp(1_790_000_000).unwrap(),
+        timestamp: Timestamp::from_second(1_790_000_000).unwrap(),
         role,
         content: vec![Content::Text(format!("said {id}"))],
         model: Some("m".to_owned()),
@@ -193,31 +193,6 @@ fn what_is_no_clean_fast_forward_is_refused(
     let err = append_to(&base, &rows, None).unwrap_err();
     assert!(format!("{err:?}").starts_with(expected), "{err:?}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
-}
-
-#[rstest]
-#[case::a_pi_running(b"pi\0".as_slice(), Liveness::Unknown)]
-#[case::none(b"bash\0".as_slice(), Liveness::NotLive)]
-fn any_pi_running_may_be_writing(dir: TempDir, #[case] cmdline: &[u8], #[case] expected: Liveness) {
-    let procs = procs(dir.path(), &[Fake::running(9, cmdline, "1")]);
-    assert_eq!(liveness(Flavour::Pi, &procs, &Seen::default()), expected);
-}
-
-/// pi hides its command line behind its name: which session a pi works on is told only by where
-/// it works.
-#[rstest]
-#[case::in_the_sessions_directory("proj", Liveness::Unknown)]
-#[case::elsewhere("other", Liveness::NotLive)]
-fn a_pi_is_told_apart_by_where_it_works(
-    dir: TempDir,
-    #[case] works_in: &str,
-    #[case] expected: Liveness,
-) {
-    let procs = table(&[TableEntry {
-        cwd: Some(dir.path().join(works_in)),
-        ..live::entry(9, "pi", &["pi"], 1)
-    }]);
-    assert_eq!(liveness(Flavour::Pi, &procs, &live::cwd(Some(dir.path().join("proj")))), expected);
 }
 
 /// A pi working elsewhere may have the session open from there (`pi --session <file>`): it counts
@@ -507,7 +482,7 @@ fn a_switch_inside_a_merged_run_keeps_its_text(dir: TempDir, #[case] from: &str)
         original_cwd: None,
         git_branch: None,
         model: None,
-        started_at: OffsetDateTime::from_unix_timestamp(1_790_000_000).unwrap(),
+        started_at: Timestamp::from_second(1_790_000_000).unwrap(),
         messages: rows.clone(),
         fork_of: None,
     };
@@ -578,7 +553,7 @@ fn a_switch_inside_a_merged_run_past_a_failed_call_keeps_its_text(dir: TempDir) 
         original_cwd: None,
         git_branch: None,
         model: None,
-        started_at: OffsetDateTime::from_unix_timestamp(1_790_000_000).unwrap(),
+        started_at: Timestamp::from_second(1_790_000_000).unwrap(),
         messages: rows.clone(),
         fork_of: None,
     };

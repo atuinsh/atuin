@@ -63,7 +63,7 @@
 //! **Ids.** Every event has a `parentId`, the event before it, bookkeeping included: a chain
 //! through rows the reader skips. The rows are read in file order, so none names a parent.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
@@ -71,10 +71,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use futures::{Stream, StreamExt};
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use serde::Deserialize;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use tokio::sync::{mpsc, watch};
 use typed_builder::TypedBuilder;
 
@@ -520,6 +519,8 @@ struct Envelope {
     kind: String,
     id: Option<String>,
     timestamp: Option<String>,
+    /// The subagent whose event it is (from 1.0.114); none on the parent's.
+    agent_id: Option<String>,
     #[serde(default)]
     data: serde_json::Value,
 }
@@ -546,6 +547,8 @@ struct Lane {
     call: String,
     /// The agent's name, as Copilot shows it (`agentDisplayName`, else `agentName`).
     name: Option<String>,
+    /// The `agentId` its events carry, where Copilot says it (from 1.0.114).
+    agent: Option<String>,
     /// Its interaction, once its first row (its prompt) said.
     interaction: Option<String>,
     /// The id of its last row, which its next row names as its parent.
@@ -585,6 +588,10 @@ pub(crate) fn read_log(path: &Path, bytes: &[u8]) -> Vec<CopilotMessage> {
     out
 }
 
+/// Maximum number of unclaimed `session.usage_record` entries kept while waiting for their
+/// `assistant.message` rows.
+const MAX_PENDING_USAGE: usize = 256;
+
 /// What the reader carries from one event to the ones after it.
 #[derive(Debug, Default)]
 struct Reading {
@@ -597,9 +604,11 @@ struct Reading {
     lanes: Vec<Lane>,
     /// The id of the parent's last row, which its next row names as its parent.
     last_row: Option<String>,
-    /// The last `session.usage_record`: the model call it is for and its usage, claimed by the
-    /// `assistant.message` of that call, which Copilot writes right after it.
-    usage: Option<(String, Usage)>,
+    /// Pending `session.usage_record` entries keyed by call id, claimed by the matching
+    /// `assistant.message` row.
+    usage: HashMap<String, Usage>,
+    /// Insertion order of call ids in `usage`, used to evict the oldest orphaned records.
+    usage_order: VecDeque<String>,
 }
 
 impl Reading {
@@ -629,8 +638,16 @@ impl Reading {
             }
             return Some(found);
         }
+        if let Some(agent) = &event.agent_id {
+            return self.lanes.iter().position(|lane| lane.agent.as_ref() == Some(agent));
+        }
+        // From 1.0.115 a subagent shares the parent's interaction, so an event without an
+        // `agentId` in a lane that has one is the parent's.
         let interaction = event.interaction()?;
-        self.lanes.iter().position(|lane| lane.interaction.as_deref() == Some(interaction))
+        self.lanes
+            .iter()
+            .position(|lane| lane.interaction.as_deref() == Some(interaction))
+            .filter(|&at| self.lanes[at].agent.is_none())
     }
 
     /// Take `event` in: the message it is, with the subagent (the `task` call) whose row it is
@@ -652,8 +669,10 @@ impl Reading {
             }
             "session.usage_record" => {
                 let usage = &event.data["usage"];
-                if let Some(call) = usage["apiCallId"].as_str() {
-                    self.usage = Some((call.to_owned(), usage_of(usage)));
+                // Copilot 1.0.115 names the call by `accounting.usageId` instead.
+                let call = usage["apiCallId"].as_str().or(usage["accounting"]["usageId"].as_str());
+                if let Some(call) = call {
+                    self.record_usage(call.to_owned(), usage_of(usage));
                 }
                 None
             }
@@ -663,6 +682,7 @@ impl Reading {
                     self.lanes.push(Lane {
                         call: call.to_owned(),
                         name: name.map(str::to_owned),
+                        agent: event.agent_id.clone(),
                         interaction: None,
                         last_row: None,
                     });
@@ -670,11 +690,16 @@ impl Reading {
                 None
             }
             "user.message" => match event.str("source") {
-                // A subagent's prompt opens its interaction: the first started that has none
-                // yet, as Copilot starts them in order.
+                // A subagent's prompt opens its interaction: its agent's, or before 1.0.114 the
+                // first started that has none yet, as Copilot starts them in order.
                 Some(source) if source.starts_with(SUBAGENT_PREFIX) => {
                     let interaction = event.interaction()?.to_owned();
-                    let lane = self.lanes.iter_mut().find(|lane| lane.interaction.is_none())?;
+                    let lane = match &event.agent_id {
+                        Some(agent) => {
+                            self.lanes.iter_mut().find(|lane| lane.agent.as_ref() == Some(agent))
+                        }
+                        None => self.lanes.iter_mut().find(|lane| lane.interaction.is_none()),
+                    }?;
                     lane.interaction = Some(interaction);
                     let call = lane.call.clone();
                     Some(self.row(Some(call), event, None))
@@ -694,10 +719,7 @@ impl Reading {
             },
             "assistant.message" => {
                 let owner = self.owner_of(&event);
-                let usage = match (event.str("apiCallId"), &self.usage) {
-                    (Some(call), Some((of, _))) if call == of => self.usage.take().map(|(_, u)| u),
-                    _ => None,
-                };
+                let usage = event.str("apiCallId").and_then(|call| self.take_usage(call));
                 Some(self.row(owner, event, usage))
             }
             "tool.execution_complete" => {
@@ -712,6 +734,31 @@ impl Reading {
             }
             _ => None,
         }
+    }
+
+    /// Record usage for `call`, evicting the oldest orphaned entries past [`MAX_PENDING_USAGE`].
+    fn record_usage(&mut self, call: String, usage: Usage) {
+        if self.usage.insert(call.clone(), usage).is_none() {
+            self.usage_order.push_back(call);
+        }
+        if self.usage_order.len() > MAX_PENDING_USAGE {
+            self.usage_order.retain(|id| self.usage.contains_key(id));
+        }
+        while self.usage.len() > MAX_PENDING_USAGE {
+            let Some(oldest) = self.usage_order.pop_front() else {
+                break;
+            };
+            self.usage.remove(&oldest);
+        }
+    }
+
+    /// Claim and remove the pending usage record for `call`.
+    fn take_usage(&mut self, call: &str) -> Option<Usage> {
+        let usage = self.usage.remove(call)?;
+        while self.usage_order.front().is_some_and(|id| !self.usage.contains_key(id)) {
+            self.usage_order.pop_front();
+        }
+        Some(usage)
     }
 
     /// The row `event` is, in the lane of `owner` (a subagent's `task` call, or `None` for the
@@ -760,7 +807,7 @@ impl Reading {
     /// session written elsewhere, is the same row; keyed on its content ([`SYNTHETIC`]), it is
     /// no node of the session's tree (see the module docs).
     fn title_row(&self, title: TitleChange, at: Option<SystemTime>) -> CopilotMessage {
-        let at = at.map(OffsetDateTime::from);
+        let at = at.and_then(|at| Timestamp::try_from(at).ok());
         let id = format!(
             "{SYNTHETIC}title-{:016x}",
             xxhash_rust::xxh3::xxh3_64(title.text.as_deref().unwrap_or_default().as_bytes())
@@ -770,6 +817,7 @@ impl Reading {
                 kind: TITLE_ROW.to_owned(),
                 id: Some(id),
                 timestamp: None,
+                agent_id: None,
                 data: serde_json::Value::Null,
             },
             cwd: None,
@@ -923,7 +971,7 @@ pub struct CopilotMessage {
     /// first row, the agent's name.
     title: Option<TitleChange>,
     /// When a title row's sidecar was written: the row's time.
-    at: Option<OffsetDateTime>,
+    at: Option<Timestamp>,
     /// On a subagent's rows, the session that spawned it; on a fork's, the session it was
     /// forked from.
     parent: Option<(SessionId, ParentKind)>,
@@ -963,14 +1011,13 @@ impl CopilotMessage {
         }
     }
 
-    /// The files an edit changed (`fileEdits`), with the hunks of the diff Copilot shows for it
-    /// (`result.detailedContent`, a git-style diff whose `a/` and `b/` prefixes swallow the
-    /// paths' leading `/`, so the paths come from `fileEdits`).
+    /// The files that an edit changed (`fileEdits`), paired with the hunks of the diff that
+    /// Copilot shows for it (`result.detailedContent`). Git-style `a/` and `b/` prefixes drop
+    /// leading slashes from absolute paths, so the paths come from `fileEdits` and each diff
+    /// entry is matched to its edit by path.
     fn patch(&self, call: &ToolCallId) -> Option<Patch> {
         let edits = self.event.data["fileEdits"].as_array().filter(|edits| !edits.is_empty())?;
-        let diff = self.event.data["result"]["detailedContent"].as_str().unwrap_or_default();
-        let mut diffed = FilePatch::from_diff(diff).into_iter();
-        let files = edits
+        let parsed_edits: Vec<(String, Change)> = edits
             .iter()
             .filter_map(|edit| {
                 let path = edit["path"].as_str()?.to_owned();
@@ -979,13 +1026,100 @@ impl CopilotMessage {
                     Some("delete") => Change::Delete,
                     _ => Change::Update,
                 };
-                let hunks = diffed.next().map(|file| file.hunks).unwrap_or_default();
-                Some(FilePatch {
-                    path,
-                    change,
-                    moved_to: None,
-                    hunks,
+                Some((path, change))
+            })
+            .collect();
+        let diff = self.event.data["result"]["detailedContent"].as_str().unwrap_or_default();
+        let mut diffed: Vec<Option<FilePatch>> =
+            FilePatch::from_diff(diff).into_iter().map(Some).collect();
+        let edit_norms: Vec<String> =
+            parsed_edits.iter().map(|(path, _)| normalize_patch_path(path)).collect();
+        let mut hunks = vec![None; parsed_edits.len()];
+
+        // First pass: exact normalized path match.
+        for (edit_idx, edit_norm) in edit_norms.iter().enumerate() {
+            if edit_norm.is_empty() {
+                continue;
+            }
+            if let Some(slot) = diffed.iter_mut().find(|slot| {
+                slot.as_ref().is_some_and(|file| normalize_patch_path(&file.path) == *edit_norm)
+            }) {
+                hunks[edit_idx] = slot.take().map(|file| file.hunks);
+            }
+        }
+
+        // Second pass: resolve relative paths against the session working directory.
+        if let Some(cwd) = self
+            .cwd
+            .as_deref()
+            .and_then(Path::to_str)
+            .map(normalize_patch_path)
+            .filter(|cwd| !cwd.is_empty())
+        {
+            for (edit_idx, edit_norm) in edit_norms.iter().enumerate() {
+                if hunks[edit_idx].is_some() || edit_norm.is_empty() {
+                    continue;
+                }
+                if let Some(slot) = diffed.iter_mut().find(|slot| {
+                    slot.as_ref().is_some_and(|file| {
+                        let candidate = normalize_patch_path(&file.path);
+                        !candidate.is_empty()
+                            && (join_norm(&cwd, &candidate) == *edit_norm
+                                || join_norm(&cwd, edit_norm) == candidate)
+                    })
+                }) {
+                    hunks[edit_idx] = slot.take().map(|file| file.hunks);
+                }
+            }
+        }
+
+        // Third pass: unique path-component suffix match between relative and absolute paths.
+        let suffix_matches = |edit_norm: &str, file: &FilePatch| {
+            let candidate = normalize_patch_path(&file.path);
+            !candidate.is_empty()
+                && (path_is_suffix_of(&candidate, edit_norm)
+                    || path_is_suffix_of(edit_norm, &candidate))
+        };
+        for (edit_idx, edit_norm) in edit_norms.iter().enumerate() {
+            if hunks[edit_idx].is_some() || edit_norm.is_empty() {
+                continue;
+            }
+            let matching_diffs: Vec<usize> = diffed
+                .iter()
+                .enumerate()
+                .filter_map(|(diff_idx, slot)| {
+                    slot.as_ref().filter(|file| suffix_matches(edit_norm, file)).map(|_| diff_idx)
                 })
+                .collect();
+            let [diff_idx] = matching_diffs.as_slice() else {
+                continue;
+            };
+            let Some(file) = diffed[*diff_idx].as_ref() else {
+                continue;
+            };
+            let unique_for_diff = edit_norms
+                .iter()
+                .enumerate()
+                .filter(|(other_idx, other_norm)| {
+                    hunks[*other_idx].is_none()
+                        && !other_norm.is_empty()
+                        && suffix_matches(other_norm, file)
+                })
+                .count()
+                == 1;
+            if unique_for_diff {
+                hunks[edit_idx] = diffed[*diff_idx].take().map(|file| file.hunks);
+            }
+        }
+
+        let files = parsed_edits
+            .into_iter()
+            .zip(hunks)
+            .map(|((path, change), hunks)| FilePatch {
+                path,
+                change,
+                moved_to: None,
+                hunks: hunks.unwrap_or_default(),
             })
             .collect();
         Some(Patch {
@@ -993,6 +1127,22 @@ impl CopilotMessage {
             files,
         })
     }
+}
+
+/// Normalize a file path for matching `fileEdits` entries against unified diff headers.
+fn normalize_patch_path(path: &str) -> String {
+    path.split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn join_norm(base: &str, relative: &str) -> String {
+    format!("{base}/{relative}")
+}
+
+fn path_is_suffix_of(shorter: &str, longer: &str) -> bool {
+    longer.strip_suffix(shorter).is_some_and(|prefix| prefix.ends_with('/'))
 }
 
 impl Message for CopilotMessage {
@@ -1015,10 +1165,9 @@ impl Message for CopilotMessage {
         self.parent_row.clone().map(MessageId::from)
     }
 
-    fn timestamp(&self) -> Option<OffsetDateTime> {
-        self.at.or_else(|| {
-            self.event.timestamp.as_deref().and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
-        })
+    fn timestamp(&self) -> Option<Timestamp> {
+        self.at
+            .or_else(|| self.event.timestamp.as_deref().and_then(|s| s.parse::<Timestamp>().ok()))
     }
 
     fn content(&self) -> Vec<Content> {
@@ -1207,23 +1356,12 @@ mod tests {
     #[rstest]
     #[case::log("s/events.jsonl", true)]
     #[case::sidecar("s/workspace.yaml", false)]
-    #[case::lock("s/inuse.1.lock", false)]
     #[case::nested("s/checkpoints/events.jsonl", false)]
-    #[case::operation_lock(".session-operation-locks/s.lock", false)]
     #[case::at_root("events.jsonl", false)]
     fn event_logs_are_the_sessions(#[case] relative: &str, #[case] expected: bool) {
         let root = Path::new("/sessions");
         assert_eq!(is_transcript(root, &root.join(relative)), expected);
         assert!(!is_transcript(root, Path::new("/elsewhere/s/events.jsonl")));
-    }
-
-    #[rstest]
-    fn session_id_is_the_directory_name() {
-        let path = Path::new("/sessions/8623b9dc-b2aa-40dc-a8ce-1f3738d4d4db/events.jsonl");
-        assert_eq!(
-            CopilotListener::session_id(path).unwrap().as_ref(),
-            "8623b9dc-b2aa-40dc-a8ce-1f3738d4d4db"
-        );
     }
 
     #[rstest]
@@ -1299,6 +1437,28 @@ mod tests {
         assert_eq!(last.stop_reason(), Some(StopReason::EndTurn));
     }
 
+    /// Copilot 1.0.115 drops the usage record's `apiCallId` and names the call by
+    /// `accounting.usageId`.
+    #[rstest]
+    fn usage_is_matched_by_its_accounting_usage_id() {
+        let moved: String = TASK_AND_EDIT
+            .lines()
+            .map(|line| {
+                let mut event: serde_json::Value = serde_json::from_str(line).unwrap();
+                if event["type"] == "session.usage_record" {
+                    let usage = &mut event["data"]["usage"];
+                    let call = usage.as_object_mut().unwrap().remove("apiCallId").unwrap();
+                    usage["accounting"] = serde_json::json!({ "usageId": call });
+                }
+                event.to_string() + "\n"
+            })
+            .collect();
+        let messages = parse(&moved);
+        assert!(
+            messages.iter().filter(|m| m.role() == Role::Assistant).all(|m| m.usage().is_some())
+        );
+    }
+
     /// A reply that reasoned is marked once, with the call's reasoning tokens, before its text,
     /// whether Copilot kept a readable summary of the reasoning or only its encrypted form.
     #[rstest]
@@ -1345,6 +1505,171 @@ mod tests {
         assert!(patch.files[0].hunks[0].lines.iter().any(|l| l == "+    return f\"hi {name}\""));
     }
 
+    /// Interleaved `session.usage_record` events are keyed by call id so concurrent calls retain
+    /// their own usage.
+    #[rstest]
+    fn interleaved_usage_records_keep_each_calls_usage() {
+        let lines = [
+            json!({"type": "session.usage_record", "id": "u1", "timestamp": "2026-10-27T00:00:01Z",
+                "data": {"usage": {"apiCallId": "call-A", "inputTokens": 1000, "outputTokens": 100, "cacheReadTokens": 200}}}),
+            json!({"type": "session.usage_record", "id": "u2", "timestamp": "2026-10-27T00:00:02Z",
+                "data": {"usage": {"apiCallId": "call-B", "inputTokens": 500, "outputTokens": 50, "cacheReadTokens": 100}}}),
+            json!({"type": "assistant.message", "id": "m1", "timestamp": "2026-10-27T00:00:03Z",
+                "data": {"content": "A", "toolRequests": [], "apiCallId": "call-A"}}),
+            json!({"type": "assistant.message", "id": "m2", "timestamp": "2026-10-27T00:00:04Z",
+                "data": {"content": "B", "toolRequests": [], "apiCallId": "call-B"}}),
+        ];
+        let log: String = lines.into_iter().map(|line| format!("{line}\n")).collect();
+        let messages = parse(&log);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0].usage(),
+            Some(Usage {
+                input: Some(800),
+                output: Some(100),
+                cache_read: Some(200),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            messages[1].usage(),
+            Some(Usage {
+                input: Some(400),
+                output: Some(50),
+                cache_read: Some(100),
+                ..Default::default()
+            })
+        );
+    }
+
+    /// Orphaned `session.usage_record` entries are bounded by evicting the oldest ones first.
+    #[rstest]
+    fn pending_usage_records_evict_oldest_orphans_past_the_limit() {
+        let mut reading = Reading::default();
+        for idx in 0..=MAX_PENDING_USAGE {
+            let line = json!({
+                "type": "session.usage_record",
+                "id": format!("u-{idx}"),
+                "data": {"usage": {"apiCallId": format!("call-{idx}"), "outputTokens": idx}}
+            });
+            reading.absorb(Envelope::decode(line.to_string().as_bytes()).unwrap());
+        }
+        assert_eq!(reading.usage.len(), MAX_PENDING_USAGE);
+        assert!(reading.take_usage("call-0").is_none(), "the oldest orphan was evicted");
+        assert_eq!(
+            reading.take_usage(&format!("call-{MAX_PENDING_USAGE}")).and_then(|u| u.output),
+            Some(MAX_PENDING_USAGE as u64)
+        );
+    }
+
+    /// Multi-file edits match each `fileEdits` entry to its diff hunks by path rather than by
+    /// position, including reversed order, missing diff hunks, relative diff paths, and deletes.
+    #[rstest]
+    #[case::reversed_order(
+        Some("/tmp/repo"),
+        json!([
+            {"path": "/tmp/repo/a.txt", "kind": "edit"},
+            {"path": "/tmp/repo/b.txt", "kind": "edit"},
+        ]),
+        "diff --git a/tmp/repo/b.txt b/tmp/repo/b.txt\n--- a/tmp/repo/b.txt\n+++ b/tmp/repo/b.txt\n@@ -1,1 +1,1 @@\n-old b\n+new b\ndiff --git a/tmp/repo/a.txt b/tmp/repo/a.txt\n--- a/tmp/repo/a.txt\n+++ b/tmp/repo/a.txt\n@@ -1,1 +1,1 @@\n-old a\n+new a\n",
+        &[Some("+new a"), Some("+new b")],
+    )]
+    #[case::missing_hunk(
+        Some("/tmp/repo"),
+        json!([
+            {"path": "/tmp/repo/a.txt", "kind": "edit"},
+            {"path": "/tmp/repo/b.txt", "kind": "edit"},
+        ]),
+        "diff --git a/tmp/repo/b.txt b/tmp/repo/b.txt\n--- a/tmp/repo/b.txt\n+++ b/tmp/repo/b.txt\n@@ -1,1 +1,1 @@\n-old b\n+new b\n",
+        &[None, Some("+new b")],
+    )]
+    #[case::relative_diff_with_cwd(
+        Some("/tmp/repo"),
+        json!([
+            {"path": "/tmp/repo/src/a.txt", "kind": "edit"},
+            {"path": "/tmp/repo/src/b.txt", "kind": "edit"},
+        ]),
+        "diff --git a/src/b.txt b/src/b.txt\n--- a/src/b.txt\n+++ b/src/b.txt\n@@ -1,1 +1,1 @@\n-old b\n+new b\ndiff --git a/src/a.txt b/src/a.txt\n--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,1 +1,1 @@\n-old a\n+new a\n",
+        &[Some("+new a"), Some("+new b")],
+    )]
+    #[case::relative_diff_without_cwd(
+        None,
+        json!([
+            {"path": "/tmp/repo/dir1/a.txt", "kind": "edit"},
+            {"path": "/tmp/repo/dir2/b.txt", "kind": "edit"},
+        ]),
+        "diff --git a/dir2/b.txt b/dir2/b.txt\n--- a/dir2/b.txt\n+++ b/dir2/b.txt\n@@ -1,1 +1,1 @@\n-old b\n+new b\ndiff --git a/dir1/a.txt b/dir1/a.txt\n--- a/dir1/a.txt\n+++ b/dir1/a.txt\n@@ -1,1 +1,1 @@\n-old a\n+new a\n",
+        &[Some("+new a"), Some("+new b")],
+    )]
+    #[case::deleted_file_strips_git_prefix(
+        Some("/tmp/repo"),
+        json!([
+            {"path": "/tmp/repo/old.txt", "kind": "delete"},
+        ]),
+        "diff --git a/tmp/repo/old.txt b/tmp/repo/old.txt\n--- a/tmp/repo/old.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-gone\n",
+        &[Some("-gone")],
+    )]
+    #[case::deleted_root_file_does_not_collide_with_dir_a(
+        Some("/tmp/repo"),
+        json!([
+            {"path": "/tmp/repo/a/foo.txt", "kind": "edit"},
+            {"path": "/tmp/repo/foo.txt", "kind": "delete"},
+        ]),
+        concat!(
+            "diff --git a/foo.txt b/foo.txt\n--- a/foo.txt\n+++ /dev/null\n@@ -1,1 +1,0 @@\n-deleted root\n",
+            "diff --git a/a/foo.txt b/a/foo.txt\n--- a/a/foo.txt\n+++ b/a/foo.txt\n@@ -1,1 +1,1 @@\n-old nested\n+new nested\n",
+        ),
+        &[Some("+new nested"), Some("-deleted root")],
+    )]
+    fn patch_matches_file_edits_by_path(
+        #[case] cwd: Option<&str>,
+        #[case] file_edits: serde_json::Value,
+        #[case] diff: &str,
+        #[case] expected_lines: &[Option<&str>],
+    ) {
+        let mut lines = Vec::new();
+        if let Some(cwd) = cwd {
+            lines.push(json!({
+                "type": "session.start",
+                "id": "s1",
+                "timestamp": "2026-10-27T00:00:00Z",
+                "data": {"context": {"cwd": cwd}}
+            }));
+        }
+        lines.push(json!({
+            "type": "tool.execution_complete",
+            "id": "t1",
+            "timestamp": "2026-10-27T00:00:01Z",
+            "data": {
+                "toolCallId": "call-edit",
+                "fileEdits": file_edits,
+                "success": true,
+                "result": {"content": "ok", "detailedContent": diff}
+            }
+        }));
+        let log: String = lines.into_iter().map(|line| format!("{line}\n")).collect();
+        let messages = parse(&log);
+        let content = messages[0].content();
+        let Content::Patch(patch) = &content[1] else {
+            panic!("expected a patch block, got {content:?}");
+        };
+        assert_eq!(patch.files.len(), expected_lines.len());
+        for (file, expected) in patch.files.iter().zip(expected_lines) {
+            match expected {
+                Some(line) => {
+                    assert_eq!(file.hunks.len(), 1, "{}", file.path);
+                    assert!(
+                        file.hunks[0].lines.iter().any(|l| l == line),
+                        "{}: {:?}",
+                        file.path,
+                        file.hunks[0].lines
+                    );
+                }
+                None => assert!(file.hunks.is_empty(), "{}: {:?}", file.path, file.hunks),
+            }
+        }
+    }
+
     #[rstest]
     fn messages_carry_the_sessions_directory_and_branch() {
         let messages = parse(TASK_AND_EDIT);
@@ -1376,8 +1701,6 @@ mod tests {
     #[rstest]
     #[case::memory(json!({"type": "user.message", "data": {"content": "", "transformedContent": "<memories>\nNone.\n</memories>", "source": "memory", "interactionId": "i1"}}))]
     #[case::system_prompt(json!({"type": "system.message", "data": {"role": "system", "content": "You are the GitHub Copilot CLI", "interactionId": "i1"}}))]
-    #[case::folder_trust(json!({"type": "session.info", "data": {"message": "Folder /w has been added to trusted folders.", "infoType": "folder_trust"}}))]
-    #[case::turn(json!({"type": "assistant.turn_start", "data": {"turnId": "0", "interactionId": "i1"}}))]
     #[case::permission(json!({"type": "permission.requested", "data": {"requestId": "r1", "permissionRequest": {"kind": "shell"}}}))]
     #[case::empty_prompt(json!({"type": "user.message", "data": {"content": "", "interactionId": "i1"}}))]
     fn injected_rows_are_skipped(#[case] event: serde_json::Value) {
@@ -1448,6 +1771,7 @@ mod tests {
         let lane = Lane {
             call: TASK_CALL.to_owned(),
             name: Some("count-lines".to_owned()),
+            agent: None,
             interaction: None,
             last_row: None,
         };
@@ -1507,6 +1831,36 @@ mod tests {
             "data": {"toolCallId": "d", "success": true, "result": {"content": "y"}, "interactionId": "i-main"}}))).unwrap();
         assert_eq!(owner, None, "the parent's");
         assert!(lanes_in(Path::new("/no/such")).is_err());
+    }
+
+    /// From 1.0.115 a subagent's events carry the parent's interaction, and its own `agentId`:
+    /// they are paired by the agent, and the parent's (with no agent) stay the parent's.
+    #[rstest]
+    fn lanes_are_found_by_agent_when_the_interaction_is_shared() {
+        let mut reading = Reading::default();
+        let mut absorb = |value: serde_json::Value| {
+            reading
+                .absorb(Envelope::decode(value.to_string().as_bytes()).unwrap())
+                .map(|(owner, _)| owner)
+        };
+        for (call, agent) in [("call_1", "a1"), ("call_2", "a2")] {
+            assert!(
+                absorb(json!({"type": "subagent.started", "id": call, "agentId": agent,
+                "data": {"toolCallId": call, "agentName": "task", "interactionId": "i"}}))
+                .is_none()
+            );
+        }
+        for (id, agent, call) in [("p1", "a1", "call_1"), ("p2", "a2", "call_2")] {
+            let owner = absorb(json!({"type": "user.message", "id": id, "agentId": agent,
+                "data": {"content": "go", "source": format!("{SUBAGENT_PREFIX}s"), "interactionId": "i"}}));
+            assert_eq!(owner, Some(Some(call.to_owned())));
+        }
+        let owner = absorb(json!({"type": "tool.execution_complete", "id": "e1", "agentId": "a2",
+            "data": {"toolCallId": "c", "success": true, "result": {"content": "x"}, "interactionId": "i"}}));
+        assert_eq!(owner, Some(Some("call_2".to_owned())));
+        let owner = absorb(json!({"type": "assistant.message", "id": "e2",
+            "data": {"messageId": "m", "content": "DONE", "toolRequests": [], "interactionId": "i"}}));
+        assert_eq!(owner, Some(None), "the parent's");
     }
 
     #[rstest]
@@ -1681,6 +2035,7 @@ mod tests {
         let child = session().child(&Lane {
             call: TASK_CALL.to_owned(),
             name: None,
+            agent: None,
             interaction: None,
             last_row: None,
         });

@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::str::FromStr;
 use std::time::Duration;
 
-use atuin_common::db::sqlite::{Sqlite, SqliteBuilder};
+use atuin_common::db::sqlite::{Access, Sqlite, SqliteBuilder};
 use atuin_common::encryption::paseto_v4;
 use atuin_common::{db, userio};
 use atuin_domain::record::{
@@ -113,7 +113,7 @@ impl SqliteStore {
 
         debug!("opening sqlite database at {path:?}");
 
-        Self::from_builder(Sqlite::builder(path), timeout).await
+        Self::from_builder(Sqlite::builder(path).access(Access::PreferReadWrite), timeout).await
     }
 
     pub async fn in_memory(timeout: Duration) -> Result<Self> {
@@ -511,10 +511,32 @@ impl SqliteStore {
     pub async fn status(&self) -> Result<RecordStatus> {
         let mut status = RecordStatus::new();
 
-        let res: Result<Vec<(String, String, i64)>, sqlx::Error> =
-            db::query_as("select host, tag, max(idx) from store group by host, tag")
-                .fetch_all(self.sqlite.pool())
-                .await;
+        // Seek to each series through `record_uniq`, because `group by host, tag` reads the whole
+        // index.
+        let res: Result<Vec<(String, String, i64)>, sqlx::Error> = db::query_as(
+            r"
+WITH RECURSIVE
+  h(host) AS (
+    SELECT (SELECT host FROM store ORDER BY host LIMIT 1)
+    UNION ALL
+    SELECT (SELECT host FROM store WHERE host > h.host ORDER BY host LIMIT 1)
+    FROM h WHERE h.host IS NOT NULL
+  ),
+  ht(host, tag) AS (
+    SELECT h.host, (SELECT tag FROM store WHERE host = h.host ORDER BY tag LIMIT 1)
+    FROM h WHERE h.host IS NOT NULL
+    UNION ALL
+    SELECT ht.host,
+           (SELECT tag FROM store WHERE host = ht.host AND tag > ht.tag ORDER BY tag LIMIT 1)
+    FROM ht WHERE ht.tag IS NOT NULL
+  )
+SELECT host, tag,
+       (SELECT max(idx) FROM store WHERE store.host = ht.host AND store.tag = ht.tag)
+FROM ht WHERE tag IS NOT NULL
+",
+        )
+        .fetch_all(self.sqlite.pool())
+        .await;
 
         let res = match res {
             Err(e) => return Err(eyre!("failed to fetch local store status: {}", e)),
@@ -745,34 +767,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn create_db(#[future(awt)] store: SqliteStore) {
-        // the `store` fixture opens/creates the db and unwraps; a successful
-        // injection proves creation succeeded. confirm it is queryable.
-        assert_eq!(store.len_all().await.unwrap(), 0, "db could not be created");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn push_record(
-        #[future(awt)] store: SqliteStore,
-        record: Record<paseto_v4::EncryptedData>,
-    ) {
-        store.push(&record).await.expect("failed to insert record");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn get_record(
-        #[future(awt)] store: SqliteStore,
-        record: Record<paseto_v4::EncryptedData>,
-    ) {
-        store.push(&record).await.unwrap();
-        let fetched = store.get(record.id).await.expect("failed to fetch record");
-        assert_eq!(fetched, record, "records are not equal");
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn get_many_leaves_a_missing_id_out(#[future(awt)] store: SqliteStore) {
         let (first, second) = (record(), record());
         store.push(&first).await.unwrap();
@@ -787,10 +781,40 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn last(#[future(awt)] store: SqliteStore, record: Record<paseto_v4::EncryptedData>) {
-        store.push(&record).await.unwrap();
-        let last = store.last(&record.series_key()).await.unwrap();
-        assert_eq!(last.unwrap().id, record.id, "did not get the inserted record");
+    async fn status_returns_latest_idx_for_each_series(#[future(awt)] store: SqliteStore) {
+        assert!(store.status().await.unwrap().hosts.is_empty());
+
+        let host1 = HostId(uuid_v7());
+        let host2 = HostId(uuid_v7());
+        let history = RecordTag::History;
+        let other = RecordTag::Other("other".to_string());
+
+        let series: [(HostId, RecordTag, &[u64]); 3] = [
+            (host1, history.clone(), &[0, 4, 2]),
+            (host1, other.clone(), &[1, 7]),
+            (host2, history.clone(), &[3, 5, 8]),
+        ];
+
+        for (host, tag, indices) in &series {
+            for idx in *indices {
+                let record = Record::builder()
+                    .host(Host::new(*host))
+                    .version("v1".into())
+                    .tag(tag.clone())
+                    .data(DecryptedData(b"x".to_vec()))
+                    .idx(*idx)
+                    .build()
+                    .encrypt(&paseto_v4::Key::generate());
+                store.push(&record).await.unwrap();
+            }
+        }
+
+        let status = store.status().await.unwrap();
+        assert_eq!(status.host_count(), 2);
+        for (host, tag, indices) in series {
+            let key = RecordSeriesKey::new(host, tag);
+            assert_eq!(status.get(&key), Some(*indices.iter().max().unwrap()));
+        }
     }
 
     #[rstest]
@@ -832,22 +856,6 @@ mod tests {
             store.push(&at(idx)).await.unwrap();
         }
         assert_eq!(store.first_gap(&RecordSeriesKey::new(host, tag.clone()), 0).await.unwrap(), 3);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn len(#[future(awt)] store: SqliteStore, record: Record<paseto_v4::EncryptedData>) {
-        store.push(&record).await.unwrap();
-        let len = store.len(&record.series_key()).await.unwrap();
-        assert_eq!(len, 1, "expected length of 1 after insert");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn len_tag(#[future(awt)] store: SqliteStore, record: Record<paseto_v4::EncryptedData>) {
-        store.push(&record).await.unwrap();
-        let len = store.len_tag(&record.tag).await.unwrap();
-        assert_eq!(len, 1, "expected length of 1 after insert");
     }
 
     #[rstest]

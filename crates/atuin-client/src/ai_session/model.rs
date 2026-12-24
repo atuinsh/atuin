@@ -1,23 +1,38 @@
+use std::borrow::Cow;
+use std::fmt;
 use std::path::PathBuf;
 
 use atuin_common::harnesstools::AnyHarness;
 use atuin_common::harnesstools::pi::Flavour;
 use atuin_common::harnesstools::rehydrate::{RehydrateMessage, RehydrateSession, parent_order};
 use atuin_common::harnesstools::session::{
-    Content, ParentKind, Role, StopReason, TitleChange, TitleSource, Usage, is_tool_output,
+    Content, ParentKind, Role, StopReason, TitleChange, TitleSource, ToolCallId, ToolUse, Usage,
+    is_tool_output,
 };
 use atuin_common::string::highlighted::HighlightedString;
+use atuin_common::time::OffsetDateTimeTuple;
 use atuin_domain::record::{HostId, RecordId};
 use derive_more::{AsRef, Display, From, Into};
+use jiff::Timestamp;
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
+use serde_with::serde_as;
 use typed_builder::TypedBuilder;
 use uuid::{Builder, Uuid};
 
 /// Records name the harness (the variant's name), and a name this build doesn't know reads as
-/// [`Self::Unknown`]. A new variant needs no new record version, but does need a sidecar migration
-/// that bumps `projection_state.generation`, so rows projected as unknown before are projected
-/// again under it.
+/// [`Self::Unknown`]. A new variant needs no new record version. It does need a sidecar migration,
+/// because sessions that older builds stored before they knew the harness are still labeled
+/// [`Self::Unknown`]. The migration has to relabel those sessions with the new variant.
+//
+// Don't copy migrations 5 through 8 (`0008_reproject_for_antigravity.sql` and the ones before it)
+// for this. They empty the whole projection, so every user waits for a full rebuild of threads.db
+// just to relabel the few sessions whose harness was `Unknown` (stored as 0). A new harness should
+// instead delete only the rows of `Unknown` sessions (their messages, calls, FTS entries, and
+// `regrouped` rows, then the sessions), and replay only the records of those sessions. That is
+// far faster. A replay never rewrites a row that it already has, so the targeted replay must still
+// reach those records without clearing every series' watermark. A targeted version was written
+// once and held back only because it was too risky right before a release.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "proto", derive(prost::Enumeration))]
@@ -32,6 +47,8 @@ pub enum HarnessKind {
     Amp = 8,
     Kiro = 9,
     Hermes = 10,
+    Vibe = 11,
+    Antigravity = 12,
     /// No harness atuin knows: unstated, or one a newer atuin added, whose records name it.
     #[serde(other)]
     Unknown = 0,
@@ -41,6 +58,7 @@ impl From<&AnyHarness> for HarnessKind {
     fn from(value: &AnyHarness) -> Self {
         match value {
             AnyHarness::Amp(_) => Self::Amp,
+            AnyHarness::Antigravity(_) => Self::Antigravity,
             AnyHarness::ClaudeCode(_) => Self::ClaudeCode,
             AnyHarness::Codex(_) => Self::Codex,
             AnyHarness::Copilot(_) => Self::Copilot,
@@ -48,6 +66,7 @@ impl From<&AnyHarness> for HarnessKind {
             AnyHarness::Hermes(_) => Self::Hermes,
             AnyHarness::Kiro(_) => Self::Kiro,
             AnyHarness::Opencode(_) => Self::Opencode,
+            AnyHarness::Vibe(_) => Self::Vibe,
             AnyHarness::Pi(pi) => match pi.flavour() {
                 Flavour::Pi => Self::Pi,
                 Flavour::Omp => Self::Omp,
@@ -62,10 +81,11 @@ impl HarnessKind {
     #[must_use]
     pub fn harness(self) -> Option<AnyHarness> {
         use atuin_common::harnesstools::{
-            amp, ccode, codex, copilot, grok, hermes, kiro, opencode, pi,
+            amp, antigravity, ccode, codex, copilot, grok, hermes, kiro, opencode, pi, vibe,
         };
         match self {
             Self::Amp => Some(AnyHarness::Amp(amp::Amp)),
+            Self::Antigravity => Some(AnyHarness::Antigravity(antigravity::Antigravity)),
             Self::ClaudeCode => Some(AnyHarness::ClaudeCode(ccode::Ccode)),
             Self::Codex => Some(AnyHarness::Codex(codex::Codex)),
             Self::Copilot => Some(AnyHarness::Copilot(copilot::Copilot)),
@@ -75,6 +95,7 @@ impl HarnessKind {
             Self::Opencode => Some(AnyHarness::Opencode(opencode::Opencode)),
             Self::Pi => Some(AnyHarness::Pi(pi::Pi::PI)),
             Self::Omp => Some(AnyHarness::Pi(pi::Pi::OMP)),
+            Self::Vibe => Some(AnyHarness::Vibe(vibe::Vibe)),
             Self::Unknown => None,
         }
     }
@@ -120,8 +141,8 @@ pub struct AtuinSessionId(Uuid);
 impl AtuinSessionId {
     /// A random UUIDv7 at `started_at`.
     #[must_use]
-    pub fn mint(started_at: OffsetDateTime) -> Self {
-        let millis = u64::try_from(started_at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
+    pub fn mint(started_at: Timestamp) -> Self {
+        let millis = u64::try_from(started_at.as_millisecond()).unwrap_or(0);
         Self(Builder::from_unix_timestamp_millis(millis, &rand::random()).into_uuid())
     }
 
@@ -190,6 +211,7 @@ impl std::str::FromStr for AtuinSessionId {
 
 /// Records encode these fields by position: adding, removing or reordering one needs a new
 /// [record version](super::AiSessionRecord::VERSION).
+#[serde_as]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypedBuilder)]
 pub struct Message {
     pub id: RecordId,
@@ -205,7 +227,13 @@ pub struct Message {
     pub parent_kind: Option<ParentKind>,
     #[builder(default)]
     pub parent_source_id: Option<SourceId>,
-    pub timestamp: OffsetDateTime,
+    #[serde_as(as = "OffsetDateTimeTuple")]
+    pub timestamp: Timestamp,
+    /// If the transcript supplied no times, capture had to use its own clock.
+    /// A later import's clock tells us nothing new about a deleted line.
+    #[serde(skip)]
+    #[builder(default)]
+    pub used_capture_time: bool,
     pub role: Role,
     pub content: Vec<Content>,
     #[builder(default)]
@@ -263,11 +291,37 @@ pub struct Message {
 
 impl Message {
     /// The earliest and latest [`Self::timestamp`] stored: a day inside the years
-    /// [`OffsetDateTime`] can name, so either is still a date in any offset. A harness line can
-    /// name an instant past them (Claude Code's `9999-12-31T23:59:59-23:59` is in year 10000 in
-    /// UTC), which capture and the sidecar hold to these.
-    pub const EARLIEST: OffsetDateTime = time::macros::datetime!(-9999-01-02 0:00 UTC);
-    pub const LATEST: OffsetDateTime = time::macros::datetime!(9999-12-30 0:00 UTC);
+    /// [`Timestamp`] can name, so either is still a date in any offset. A harness line can
+    /// name an instant just past them (`9999-12-30T23:00:00Z` is past [`Self::LATEST`]), which
+    /// capture and the sidecar hold to these.
+    pub const EARLIEST: Timestamp = Timestamp::constant(Self::EARLIEST_SECOND, 0);
+    pub const LATEST: Timestamp = Timestamp::constant(Self::LATEST_SECOND, 0);
+    /// `-009999-01-03T00:00:00Z`, [`Self::EARLIEST`] in seconds since the Unix epoch.
+    pub(crate) const EARLIEST_SECOND: i64 = -377_704_944_000;
+    /// `9999-12-30T00:00:00Z`, [`Self::LATEST`] in seconds since the Unix epoch.
+    pub(crate) const LATEST_SECOND: i64 = 253_402_128_000;
+
+    /// The message's text blocks, joined with newlines.
+    #[must_use]
+    pub fn text(&self) -> Cow<'_, str> {
+        let mut texts = self.content.iter().filter_map(|content| match content {
+            Content::Text(text) => Some(text.as_str()),
+            _ => None,
+        });
+        let Some(first) = texts.next() else {
+            return Cow::Borrowed("");
+        };
+        let mut rest = texts.peekable();
+        if rest.peek().is_none() {
+            return Cow::Borrowed(first);
+        }
+        let mut joined = first.to_owned();
+        for text in rest {
+            joined.push('\n');
+            joined.push_str(text);
+        }
+        Cow::Owned(joined)
+    }
 }
 
 /// [`Message::parent_kind`] as a record holds it: `None` for a kind this build does not know,
@@ -320,8 +374,8 @@ pub struct Session {
     pub git_branch: Option<String>,
     #[builder(default)]
     pub model: Option<String>,
-    pub started_at: OffsetDateTime,
-    pub updated_at: OffsetDateTime,
+    pub started_at: Timestamp,
+    pub updated_at: Timestamp,
     #[builder(default)]
     pub message_count: u64,
     /// Usage attributed to this session: each model call counted once across every session
@@ -362,7 +416,7 @@ pub struct Session {
     /// The newest `updated_at` across this session and the sessions grouped under it, which is
     /// what roots-only queries order by. Only set by roots-only queries.
     #[builder(default)]
-    pub group_updated_at: Option<OffsetDateTime>,
+    pub group_updated_at: Option<Timestamp>,
     #[builder(default)]
     pub atuin_id: AtuinSessionId,
     /// The atuin id of [`Self::parent`], resolved when read: `None` while the parent is not
@@ -382,6 +436,15 @@ pub struct Session {
 }
 
 impl Session {
+    #[must_use]
+    pub fn sharing(&self) -> &HarnessSession {
+        // A subagent has no share of its own: its parent's decides who can open it.
+        match (&self.parent, self.parent_kind) {
+            (Some(parent), Some(ParentKind::Subagent)) => parent,
+            _ => &self.handle,
+        }
+    }
+
     /// This session and its `messages` (in transcript order), as its harness can write them back
     /// out to be resumed in `cwd` (see [`atuin_common::harnesstools::Harness::rehydrate`]).
     #[must_use]
@@ -432,6 +495,81 @@ impl Session {
     }
 }
 
+/// What the person typed to an agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserPrompt {
+    pub timestamp: Timestamp,
+    /// The text blocks of the prompt, one per line.
+    pub text: String,
+    /// Whether the prompt is initial: no assistant message comes before it in its session. A fork's
+    /// first new prompt follows the assistant messages that the fork copied, so it isn't initial.
+    pub initial: bool,
+}
+
+/// The tool calls and results of a message, read without the rest of its content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolTraffic {
+    pub session: HarnessSession,
+    pub timestamp: Timestamp,
+    /// The directory that the message was written in.
+    pub cwd: Option<String>,
+    pub blocks: Vec<ToolBlock>,
+}
+
+/// A tool call or the outcome of one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolBlock {
+    Use(ToolUse),
+    /// A tool result that reports an error, without its output.
+    Result(ToolOutcome),
+}
+
+/// Whether a tool call failed.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ToolOutcome {
+    pub call: ToolCallId,
+    pub error: bool,
+}
+
+/// A content block that [`ToolBlock`] keeps, or nothing for any other block.
+pub(super) struct MaybeToolBlock(pub Option<ToolBlock>);
+
+impl<'de> Deserialize<'de> for MaybeToolBlock {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BlockVisitor;
+
+        impl<'de> Visitor<'de> for BlockVisitor {
+            type Value = MaybeToolBlock;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a content block")
+            }
+
+            fn visit_str<E: de::Error>(self, _kind: &str) -> Result<MaybeToolBlock, E> {
+                Ok(MaybeToolBlock(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<MaybeToolBlock, A::Error> {
+                let Some(kind) = map.next_key::<std::borrow::Cow<str>>()? else {
+                    return Ok(MaybeToolBlock(None));
+                };
+                let block = match &*kind {
+                    "ToolUse" => Some(ToolBlock::Use(map.next_value()?)),
+                    "ToolResult" => Some(ToolBlock::Result(map.next_value()?)),
+                    _ => {
+                        map.next_value::<de::IgnoredAny>()?;
+                        None
+                    }
+                };
+                map.next_key::<de::IgnoredAny>()?;
+                Ok(MaybeToolBlock(block))
+            }
+        }
+
+        deserializer.deserialize_any(BlockVisitor)
+    }
+}
+
 /// Who a message is from, as a search's [`SessionFilter::roles`] tells them apart: tool output
 /// is [`Self::Tool`] whatever its envelope role, and whatever is neither the person, the model
 /// nor a tool was written by the harness.
@@ -463,8 +601,7 @@ impl MessageRole {
 ///
 /// The bits are stored, so never renumber or reuse one: a new kind of block takes the next free
 /// bit (there are 63), and needs a sidecar migration that rebuilds the projection, as
-/// `0002_message_blocks.sql` does, so rows stored before it get the bit too. A block this build
-/// does not know arrives as [`Content::Other`].
+/// `0002_message_blocks.sql` does, so rows stored before it get the bit too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, From, Into)]
 pub struct ContentBlocks(pub i64);
 
@@ -480,6 +617,10 @@ impl ContentBlocks {
     pub const ERROR: i64 = 1 << 7;
     pub const OTHER: i64 = 1 << 8;
     pub const REASONING_SUMMARY: i64 = 1 << 9;
+    /// A block of a kind that this build doesn't know, which is a [`Content::Unknown`]. No
+    /// migration gave this bit to rows stored before it. None of those rows could hold such a
+    /// block, because older builds skipped the whole record.
+    pub const UNKNOWN: i64 = 1 << 10;
     /// What tool output holds: anything else makes a message more than tool output.
     pub const TOOL_OUTPUT: i64 = Self::TOOL_RESULT | Self::TOOL_ERROR | Self::PATCH;
 
@@ -497,6 +638,7 @@ impl ContentBlocks {
                 Content::Error(_) => Self::ERROR,
                 Content::Other(_) => Self::OTHER,
                 Content::ReasoningSummary { .. } => Self::REASONING_SUMMARY,
+                Content::Unknown(_) => Self::UNKNOWN,
             }
         }))
     }
@@ -541,21 +683,18 @@ pub struct SessionFilter {
     /// such messages match.
     pub roles: Vec<MessageRole>,
     /// Active at or after this time (its `updated_at`).
-    pub updated_since: Option<OffsetDateTime>,
+    pub updated_since: Option<Timestamp>,
 }
 
 /// What a search looks for, and how it matches a message.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SearchTerms {
-    /// Every term, each as whole words (`app` finds `app`, not `apple`). A term of several words
-    /// is a phrase: they must appear together, in that order.
+    /// Match all terms as whole words. The words of a phrase must appear together in order.
     All(Vec<String>),
-    /// A line being typed (search as you type): [`Self::All`] over its whitespace-separated
-    /// words, the last also matching as a prefix unless the line ends in whitespace (see
-    /// [`atuin_common::db::sqlite::fts::prefix_match_expression`]).
+    /// Match the whitespace-separated words of a line as the user types. A final token
+    /// of at least two characters matches prefixes until the user types a trailing space.
     Typed(String),
-    /// Any term, each as a prefix: the fallback when no message holds every term (see
-    /// [`atuin_common::db::sqlite::fts::match_any_expression`]).
+    /// Match any term with prefix matching on its last token.
     Any(Vec<String>),
 }
 
@@ -598,6 +737,7 @@ pub struct MatchedSession {
 
 #[cfg(test)]
 mod tests {
+    use atuin_common::harnesstools::session::UnknownBlock;
     use atuin_domain::record::RecordVersion;
     use rstest::rstest;
 
@@ -613,6 +753,8 @@ mod tests {
     #[case::copilot(HarnessKind::Copilot, true)]
     #[case::kiro(HarnessKind::Kiro, true)]
     #[case::hermes(HarnessKind::Hermes, true)]
+    #[case::vibe(HarnessKind::Vibe, true)]
+    #[case::antigravity(HarnessKind::Antigravity, true)]
     #[case::unknown(HarnessKind::Unknown, false)]
     fn a_kind_has_harness_tools_only_when_atuin_knows_the_harness(
         #[case] kind: HarnessKind,
@@ -633,12 +775,41 @@ mod tests {
                 session: NativeSessionId::from("s".to_owned()),
             })
             .source_id(SourceId::from("x".to_owned()))
-            .timestamp(OffsetDateTime::UNIX_EPOCH)
+            .timestamp(Timestamp::UNIX_EPOCH)
             .role(Role::User)
             .content(vec![Content::Text("hi".to_owned())])
             .turn_id(Some("t".to_owned()))
             .atuin_id(Some(AtuinSessionId::from(Uuid::from_u128(2))))
             .build()
+    }
+
+    /// A message's text joins its text blocks with newlines, and borrows a single block.
+    #[rstest]
+    #[case::one_block(vec![Content::Text("hi".to_owned())], Cow::Borrowed("hi"))]
+    #[case::two_blocks(
+        vec![Content::Text("first".to_owned()), Content::Text("second".to_owned())],
+        Cow::Owned("first\nsecond".to_owned())
+    )]
+    #[case::other_blocks_left_out(
+        vec![
+            Content::Reasoning("hmm".to_owned()),
+            Content::Text("asked".to_owned()),
+            Content::Summary("summed up".to_owned()),
+        ],
+        Cow::Borrowed("asked")
+    )]
+    #[case::no_text(vec![Content::Reasoning("hmm".to_owned())], Cow::Borrowed(""))]
+    fn text_joins_the_text_blocks(
+        #[case] content: Vec<Content>,
+        #[case] expected: Cow<'static, str>,
+    ) {
+        let message = Message {
+            content,
+            ..record_message()
+        };
+        let text = message.text();
+        assert_eq!(text, expected);
+        assert_eq!(matches!(text, Cow::Borrowed(_)), matches!(expected, Cow::Borrowed(_)));
     }
 
     /// Changing `Message`'s fields breaks v1 and v2 records: bump the record version instead.
@@ -663,7 +834,10 @@ mod tests {
         record.extend(zstd::bulk::compress(body, 0).unwrap());
 
         let AiSessionRecord::Message(read) =
-            AiSessionRecord::deserialize(&record, &RecordVersion::V2).unwrap();
+            AiSessionRecord::deserialize(&record, &RecordVersion::V2).unwrap()
+        else {
+            panic!("expected a message")
+        };
         assert_eq!(read, record_message());
     }
 
@@ -713,7 +887,10 @@ mod tests {
 
         assert_eq!(record.version(), want);
         let AiSessionRecord::Message(read) =
-            AiSessionRecord::deserialize(&record.serialize(), &want).unwrap();
+            AiSessionRecord::deserialize(&record.serialize(), &want).unwrap()
+        else {
+            panic!("expected a message")
+        };
         assert_eq!(read, msg);
     }
 
@@ -732,10 +909,42 @@ mod tests {
         assert_eq!(read.session.harness, HarnessKind::Unknown);
     }
 
+    /// A newer build's v6 record can hold a block of a kind that this build doesn't know. The
+    /// record reads with that block as [`Content::Unknown`], beside the blocks that this build
+    /// knows. Before v6, the record failed to decode and was skipped for good.
+    #[rstest]
+    fn a_block_of_an_unknown_kind_reads_as_unknown() {
+        let mut msg = record_message();
+        msg.content.push(Content::Summary("so far".to_owned()));
+        let body = rmp_serde::to_vec(&msg).unwrap();
+        // The block's kind as msgpack writes a short string. The new name is a kind that this
+        // build doesn't know.
+        let (known, newer) = (b"\xa7Summary".as_slice(), b"\xa7Shelved".as_slice());
+        let at = body.windows(known.len()).position(|w| w == known).unwrap();
+        let renamed = [&body[..at], newer, &body[at + known.len()..]].concat();
+        let mut record = vec![0];
+        record.extend(zstd::bulk::compress(&renamed, 3).unwrap());
+
+        let AiSessionRecord::Message(read) =
+            AiSessionRecord::deserialize(&record, &RecordVersion::V6).unwrap()
+        else {
+            panic!("expected a message")
+        };
+
+        assert_eq!(read.content[..read.content.len() - 1], msg.content[..msg.content.len() - 1]);
+        assert_eq!(
+            read.content.last(),
+            Some(&Content::Unknown(UnknownBlock {
+                kind: "Shelved".to_owned(),
+                value: Some(serde_json::json!("so far")),
+            }))
+        );
+    }
+
     #[rstest]
     fn an_unknown_version_is_refused() {
         let record = AiSessionRecord::Message(record_message()).serialize();
-        let version = RecordVersion::Other("v6".to_owned());
+        let version = RecordVersion::Other("v7".to_owned());
         let err = AiSessionRecord::deserialize(&record, &version).unwrap_err();
         assert!(matches!(err, DecodeError::UnknownVersion(v) if v == version));
     }
@@ -759,7 +968,7 @@ mod tests {
             .source_id(SourceId::from("x".to_owned()))
             .parent(Some(session))
             .parent_kind(kind)
-            .timestamp(OffsetDateTime::UNIX_EPOCH)
+            .timestamp(Timestamp::UNIX_EPOCH)
             .role(Role::User)
             .content(vec![])
             .build()
@@ -775,7 +984,10 @@ mod tests {
         let record = crate::ai_session::AiSessionRecord::Message(kinded(kind)).serialize();
         let crate::ai_session::AiSessionRecord::Message(back) =
             crate::ai_session::AiSessionRecord::deserialize(&record, &AiSessionRecord::VERSION)
-                .unwrap();
+                .unwrap()
+        else {
+            panic!("expected a message")
+        };
         assert_eq!(back.parent_kind, kind);
     }
 
@@ -797,50 +1009,6 @@ mod tests {
         });
     }
 
-    /// A recorded kind is the session's kind, whatever its harness and id.
-    #[rstest]
-    #[case::codex_subagent(HarnessKind::Codex, "s", ParentKind::Subagent)]
-    #[case::codex_fork(HarnessKind::Codex, "s", ParentKind::Fork)]
-    #[case::opencode_fork(HarnessKind::Opencode, "ses_1", ParentKind::Fork)]
-    #[case::claude_fork_named_like_an_agent(HarnessKind::ClaudeCode, "agent-a1", ParentKind::Fork)]
-    #[case::pi_continuation(HarnessKind::Pi, "s", ParentKind::Continuation)]
-    fn a_recorded_kind_decides(
-        #[case] harness: HarnessKind,
-        #[case] id: &str,
-        #[case] kind: ParentKind,
-    ) {
-        let handle = |id: &str| HarnessSession {
-            harness,
-            session: NativeSessionId::from(id.to_owned()),
-        };
-        let session = Session::builder()
-            .handle(handle(id))
-            .parent(Some(handle("parent")))
-            .parent_kind(Some(kind))
-            .started_at(OffsetDateTime::UNIX_EPOCH)
-            .updated_at(OffsetDateTime::UNIX_EPOCH)
-            .usage(Usage::default())
-            .build();
-        assert_eq!(session.inferred_parent_kind(), Some(kind));
-    }
-
-    /// A parentless session copied from another (a Claude Code `--fork-session`) is its fork.
-    #[rstest]
-    fn a_copied_session_is_a_fork() {
-        let handle = |id: &str| HarnessSession {
-            harness: HarnessKind::ClaudeCode,
-            session: NativeSessionId::from(id.to_owned()),
-        };
-        let session = Session::builder()
-            .handle(handle("copy"))
-            .copy_of(Some(handle("original")))
-            .started_at(OffsetDateTime::UNIX_EPOCH)
-            .updated_at(OffsetDateTime::UNIX_EPOCH)
-            .usage(Usage::default())
-            .build();
-        assert_eq!(session.inferred_parent_kind(), Some(ParentKind::Fork));
-    }
-
     #[rstest]
     fn harness_kind_covers_every_known_harness() {
         for harness in AnyHarness::all() {
@@ -848,8 +1016,8 @@ mod tests {
         }
     }
 
-    fn at(millis: i64) -> OffsetDateTime {
-        OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000).unwrap()
+    fn at(millis: i64) -> Timestamp {
+        Timestamp::from_millisecond(millis).unwrap()
     }
 
     fn millis_of(id: AtuinSessionId) -> i64 {

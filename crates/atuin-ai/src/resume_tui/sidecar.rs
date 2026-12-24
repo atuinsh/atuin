@@ -140,10 +140,19 @@ fn text_of(content: &[Content]) -> Option<String> {
 #[async_trait]
 impl SessionSource for SidecarSource {
     async fn search(&self, filter: &SessionFilter) -> Result<Vec<SessionRow>> {
+        // Hydrate match snippets and exact message indices for the top visible rows immediately;
+        // off-screen rows still get full metadata and highlighted titles, and the reader falls
+        // back to locating the query in the loaded transcript if opened past this window.
+        const PICKER_SNIPPET_LIMIT: usize = 25;
         let limit = u32::try_from(filter.limit).unwrap_or(u32::MAX);
         let matches: Vec<_> = self
             .db
-            .search(SearchTerms::Typed(filter.text.clone()), &filter.db, limit)
+            .search_for_picker(
+                SearchTerms::Typed(filter.text.clone()),
+                &filter.db,
+                limit,
+                PICKER_SNIPPET_LIMIT,
+            )
             .try_collect()
             .await?;
 
@@ -167,9 +176,11 @@ impl SessionSource for SidecarSource {
                 }
                 let preview = snippet(&m.preview);
                 row.matched = (!preview.text.is_empty()).then_some(preview);
-                // Where the reader opens: only a match in the session's own messages has a place
-                // in its transcript.
-                row.matched_at = m.matched.is_none().then_some(m.message_index);
+                // Where the reader opens: only a hydrated match in the session's own messages has
+                // a known place in its transcript; rows past the snippet window leave it unset so
+                // the reader falls back to locating the query in the loaded transcript.
+                row.matched_at =
+                    (row.matched.is_some() && m.matched.is_none()).then_some(m.message_index);
             }
             rows.push(row);
         }
@@ -220,6 +231,25 @@ impl SessionSource for SidecarSource {
             .collect())
     }
 
+    async fn children_of_many(
+        &self,
+        sessions: &[HarnessSession],
+    ) -> Result<HashMap<HarnessSession, Vec<SessionRow>>> {
+        let grouped = self.db.children_of_many(sessions.to_vec()).await?;
+        let mut out = HashMap::with_capacity(grouped.len());
+        for (root, children) in grouped {
+            let listed: Vec<SessionRow> = children
+                .into_iter()
+                .map(|s| self.row(s))
+                .filter(|r| r.relation.is_listed())
+                .collect();
+            if !listed.is_empty() {
+                out.insert(root, listed);
+            }
+        }
+        Ok(out)
+    }
+
     async fn rehydrate(&self, session: &HarnessSession, cwd: &Path) -> Result<RehydrateSession> {
         self.db
             .rehydrate_session(session, cwd.to_owned())
@@ -247,8 +277,8 @@ mod tests {
     use atuin_common::harnesstools::session::Role;
     use atuin_common::utils::uuid_v7;
     use atuin_domain::record::{HostId, RecordId};
+    use jiff::{SignedDuration, Timestamp};
     use rstest::{fixture, rstest};
-    use time::{Duration, OffsetDateTime};
     use uuid::Uuid;
 
     use super::*;
@@ -276,7 +306,7 @@ mod tests {
             .source_id(SourceId::from(format!("{id}-{minutes}")))
             .parent(parent.map(handle))
             .parent_kind(parent.map(|_| kind))
-            .timestamp(OffsetDateTime::UNIX_EPOCH + Duration::minutes(minutes))
+            .timestamp(Timestamp::UNIX_EPOCH + SignedDuration::from_mins(minutes))
             .role(role)
             .content(vec![Content::Text(text.to_owned())])
             .cwd(Some(PathBuf::from("/tmp")))
@@ -475,11 +505,15 @@ mod tests {
 
         let before = source.stamp();
         assert!(before.is_some());
-        source.search(&roots("")).await.unwrap();
-        assert_eq!(source.stamp(), before, "reading changes nothing");
-
         writer.append(&message("root", None, Role::Assistant, "second", 1)).await.unwrap();
         assert_ne!(source.stamp(), before);
+
+        // The writer's background indexer can still publish a commit to the WAL after append.
+        writer.close().await;
+        let after = source.stamp();
+        assert!(after.is_some());
+        assert_eq!(source.search(&roots("")).await.unwrap().len(), 1);
+        assert_eq!(source.stamp(), after, "reading changes nothing");
     }
 
     // --- hosts ----------------------------------------------------------------------------------
@@ -545,5 +579,32 @@ mod tests {
             |id: &str| rows.iter().find(|r| r.handle == handle(id)).unwrap().git_root.clone();
         assert_eq!(root("here"), Some(repo.path().to_owned()));
         assert_eq!(root("there"), None);
+    }
+
+    /// Rows beyond the picker's immediate snippet window leave `matched` and `matched_at` unset so
+    /// the transcript reader falls back to locating the query rather than opening at message 0.
+    #[rstest]
+    #[tokio::test]
+    async fn rows_past_snippet_limit_leave_matched_at_unset() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        for i in 0..30i64 {
+            let sid = format!("sess-{i:02}");
+            let opener = message(&sid, None, Role::User, "opening prompt", i * 10);
+            let hit = message(&sid, None, Role::Assistant, "needle in body", i * 10 + 1);
+            db.append(&opener).await.unwrap();
+            db.append(&hit).await.unwrap();
+        }
+        let source = SidecarSource::new(db, &context());
+        let rows = source.search(&roots("needle")).await.unwrap();
+        assert_eq!(rows.len(), 30);
+        for (idx, row) in rows.iter().enumerate() {
+            if idx < 25 {
+                assert!(row.matched.is_some(), "row {idx} should hydrate its snippet");
+                assert_eq!(row.matched_at, Some(1), "row {idx} should point at message 1");
+            } else {
+                assert!(row.matched.is_none(), "row {idx} should defer snippet hydration");
+                assert_eq!(row.matched_at, None, "row {idx} must not claim message 0 matched");
+            }
+        }
     }
 }

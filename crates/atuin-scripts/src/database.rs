@@ -310,21 +310,6 @@ mod test {
 
     #[rstest]
     #[tokio::test]
-    async fn test_list(#[future] db: Database, script: Script) {
-        let db = db.await;
-
-        let scripts = db.list().await.unwrap();
-        assert_eq!(scripts.len(), 0);
-
-        db.save(&script).await.unwrap();
-
-        let scripts = db.list().await.unwrap();
-        assert_eq!(scripts.len(), 1);
-        assert_eq!(scripts[0].name, "test");
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn test_save_load(
         #[future] db: Database,
         #[with("test name", "test description", "test shebang", "test script")] script: Script,

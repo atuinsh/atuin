@@ -24,6 +24,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteRow};
 use sqlx::{AssertSqlSafe, Connection, Row, Sqlite};
 
 use crate::db::{query, query_scalar};
+use crate::harnesstools::session::model::Usage;
 use crate::path::PathBufExt as _;
 
 /// The store's file name, in a Hermes home and in each profile's.
@@ -129,11 +130,16 @@ pub fn profile_of(db: &Path) -> Option<String> {
         .then(|| home.file_name()?.to_str().map(str::to_owned))?
 }
 
+/// Hermes's per-model token counts (its v20 migration).
+const MODEL_USAGE: &str = "session_model_usage";
+
 /// Which optional columns this store has.
 #[derive(Debug, Clone)]
 struct Columns {
     sessions: HashSet<String>,
     messages: HashSet<String>,
+    /// `session_model_usage`'s, empty without one.
+    usage: HashSet<String>,
     tables: HashSet<String>,
 }
 
@@ -179,6 +185,23 @@ pub struct SessionRow {
     pub tip: Option<i64>,
     /// When the newest row was written.
     pub tip_at: Option<f64>,
+    /// When Hermes last added to the session's token counts.
+    pub spent_at: Option<f64>,
+}
+
+/// What a session spent on one model for one task, as Hermes's `session_model_usage` counts it
+/// so far: the main conversation's calls (no task) and each auxiliary task's, such as compression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelUsage {
+    pub model: String,
+    pub provider: String,
+    pub base_url: String,
+    pub mode: String,
+    pub task: String,
+    /// When Hermes first counted for it, which a session restored on another machine has anew.
+    pub first_seen: f64,
+    pub last_seen: f64,
+    pub usage: Usage,
 }
 
 impl SessionRow {
@@ -315,9 +338,13 @@ impl Store {
             names("SELECT name FROM pragma_table_info('sessions')").fetch_all(&mut *conn).await?;
         let messages =
             names("SELECT name FROM pragma_table_info('messages')").fetch_all(&mut *conn).await?;
+        let usage = names("SELECT name FROM pragma_table_info('session_model_usage')")
+            .fetch_all(&mut *conn)
+            .await?;
         Ok(Columns {
             sessions: sessions.into_iter().collect(),
             messages: messages.into_iter().collect(),
+            usage: usage.into_iter().collect(),
             tables: tables.into_iter().collect(),
         })
     }
@@ -404,14 +431,20 @@ impl Store {
         } else {
             "NULL AS parent_end_reason"
         };
+        let spent_at = if self.columns.tables.contains(MODEL_USAGE) {
+            "(SELECT max(u.last_seen) FROM session_model_usage u WHERE u.session_id = s.id) AS \
+             spent_at"
+        } else {
+            "NULL AS spent_at"
+        };
         let delegated_by = format!(
             "CASE WHEN s.source = 'subagent' THEN {} END AS delegated_by",
             self.delegator()
         );
         format!(
             "SELECT s.id AS id, {}, {}, {}, {}, {}, {}, {parent_end}, {delegated_by}, \
-             s.started_at AS started_at, {}, {}, (SELECT max(m.id) FROM messages m WHERE \
-             m.session_id = s.id) AS tip, (SELECT max(m.timestamp) FROM messages m WHERE \
+             s.started_at AS started_at, {}, {}, {spent_at}, (SELECT max(m.id) FROM messages m \
+             WHERE m.session_id = s.id) AS tip, (SELECT max(m.timestamp) FROM messages m WHERE \
              m.session_id = s.id) AS tip_at{extra} FROM sessions s",
             pick("title"),
             pick("title_source"),
@@ -440,7 +473,53 @@ impl Store {
             last_activity_at: row.try_get("last_activity_at")?,
             tip: row.try_get("tip")?,
             tip_at: row.try_get("tip_at")?,
+            spent_at: row.try_get("spent_at")?,
         })
+    }
+
+    /// What session `id` spent, per model and task; nothing in a store from before Hermes
+    /// counted per model.
+    pub async fn usage(&mut self, id: &str) -> Result<Vec<ModelUsage>, sqlx::Error> {
+        if !self.columns.tables.contains(MODEL_USAGE) {
+            return Ok(Vec::new());
+        }
+        // `task` came in Hermes's v22.
+        let task = if self.columns.usage.contains("task") {
+            "task"
+        } else {
+            "''"
+        };
+        let sql = format!(
+            "SELECT model, billing_provider, billing_base_url, billing_mode, {task} AS task, \
+             coalesce(first_seen, 0.0) AS first_seen, coalesce(last_seen, 0.0) AS last_seen, \
+             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens \
+             FROM session_model_usage WHERE session_id = ?1 ORDER BY first_seen, model, \
+             billing_provider, task"
+        );
+        let rows = query::<Sqlite>(AssertSqlSafe(sql)).bind(id).fetch_all(&mut self.conn).await?;
+        let count = |row: &SqliteRow, column: &str| -> Result<Option<u64>, sqlx::Error> {
+            Ok(u64::try_from(row.try_get::<i64, _>(column)?).ok())
+        };
+        rows.iter()
+            .map(|row| {
+                Ok(ModelUsage {
+                    model: row.try_get("model")?,
+                    provider: row.try_get("billing_provider")?,
+                    base_url: row.try_get("billing_base_url")?,
+                    mode: row.try_get("billing_mode")?,
+                    task: row.try_get("task")?,
+                    first_seen: row.try_get("first_seen")?,
+                    last_seen: row.try_get("last_seen")?,
+                    usage: Usage {
+                        input: count(row, "input_tokens")?,
+                        output: count(row, "output_tokens")?,
+                        cache_read: count(row, "cache_read_tokens")?,
+                        cache_write: count(row, "cache_write_tokens")?,
+                        reasoning: count(row, "reasoning_tokens")?,
+                    },
+                })
+            })
+            .collect()
     }
 
     /// The SQL (on `sessions` as `s`) for the session a subagent's `s` works for: Hermes's own
@@ -775,6 +854,7 @@ mod tests {
             last_activity_at: None,
             tip: None,
             tip_at: None,
+            spent_at: None,
         }
     }
 

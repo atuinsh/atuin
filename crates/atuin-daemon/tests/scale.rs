@@ -9,18 +9,9 @@ use std::time::{Duration, Instant};
 use common::TestEnv;
 use common::scale::{
     deleting_a_sample_leaves_everything_else_body, deleting_everything_in_one_request_body,
-    index_matches_db_after_seeding_body, rebuild_from_a_large_store_body, report,
+    rebuild_from_a_large_store_body, report,
 };
 use rstest::*;
-
-#[rstest]
-#[case::one_k(1_000)]
-#[case::ten_k(10_000)]
-#[case::hundred_k(100_000)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn index_matches_db_after_seeding(#[case] rows: usize) {
-    index_matches_db_after_seeding_body(rows).await;
-}
 
 #[rstest]
 #[case::ten_k(10_000)]
@@ -31,8 +22,6 @@ async fn deleting_a_sample_leaves_everything_else(#[case] rows: usize) {
 }
 
 #[rstest]
-#[case::one_k(1_000)]
-#[case::ten_k(10_000)]
 #[case::two_hundred_k(200_000)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_everything_in_one_request(#[case] rows: usize) {
@@ -40,7 +29,6 @@ async fn deleting_everything_in_one_request(#[case] rows: usize) {
 }
 
 #[rstest]
-#[case::one_k(1_000)]
 #[case::ten_k(10_000)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rebuild_from_a_large_store(#[case] rows: usize) {

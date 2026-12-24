@@ -1,11 +1,27 @@
 use std::path::PathBuf;
 
+use super::json_hooks::{ConfigFile, HookConfig, HookEvent, HookStyle};
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
-use super::{Harness, InstallHookError, json_hooks};
+use super::{Harness, HookChanges, HookSet, InstallHookError, json_hooks};
 use crate::dirs::home_dir;
 use crate::env::var_nonempty;
 use crate::path::PathBufExt as _;
+
+/// Codex lifecycle hooks installed by `atuin setup`:
+/// - `SessionStart` (`.*`): thread sharing + interrupt session registration
+/// - `UserPromptSubmit` (no matcher): interrupt prompt capture + drain
+/// - `PreToolUse` / `PostToolUse` (`.*`): Bash shell history + interrupt edit/error tracking & drain
+/// - `PostToolUseFailure` (`^Bash$`): Bash failure exit codes + interrupt error context
+/// - `Stop` (no matcher): turn completion + single-shot interrupt delivery
+const CODEX_HOOK_EVENTS: &[HookEvent<'static>] = &[
+    HookEvent::matching("SessionStart", ".*"),
+    HookEvent::unmatched("UserPromptSubmit"),
+    HookEvent::matching("PreToolUse", ".*"),
+    HookEvent::matching("PostToolUse", ".*"),
+    HookEvent::matching("PostToolUseFailure", "^Bash$"),
+    HookEvent::unmatched("Stop"),
+];
 
 mod hook_trust;
 pub mod rehydrate;
@@ -40,23 +56,37 @@ impl Harness for Codex {
         "codex"
     }
 
-    /// Install the hooks on the current active user's machine, trusted (see `hook_trust`).
-    async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        // Codex reads Claude-Code-style hooks from $CODEX_HOME/hooks.json.
+    fn home_vars(&self) -> &'static [&'static str] {
+        &["CODEX_HOME"]
+    }
+
+    fn offered_hooks(&self) -> HookSet {
+        HookSet::ALL
+    }
+
+    /// The hooks go in `hooks.json`, trusted (see `hook_trust`).
+    ///
+    /// The history hooks include the prompt hook, which Atuin Interrupt also needs. The prompt hook
+    /// on its own serves a Codex that has Atuin's MCP server without the history hooks.
+    async fn change_hooks(&self, changes: HookChanges) -> Result<HookSet, InstallHookError> {
         let home = home();
-        let config_path = home.join("hooks.json");
-        let config = hook_trust::config(&home).await?;
-        let installed = match json_hooks::install(&config_path, "^Bash$", self.name()).await {
-            Ok(()) => true,
-            Err(InstallHookError::AlreadyInstalled) => false,
-            Err(err) => return Err(err),
+        let path = home.join("hooks.json");
+        let config = HookConfig {
+            path: &path,
+            harness: self.name(),
+            style: HookStyle::Shell,
+            file: ConfigFile::Shared,
         };
-        // Hooks installed before atuin trusted them are trusted on installing them again.
-        let trusted = hook_trust::trust(&home, self.name(), config).await?;
-        if !installed && !trusted {
-            return Err(InstallHookError::AlreadyInstalled);
-        }
-        Ok(config_path)
+        // Codex keys trust by where each hook is, so the trust follows what the hooks were.
+        let before = hook_trust::read_hooks(&home).await?;
+        let trust = hook_trust::config(&home).await?;
+        let runs = json_hooks::change(&config, CODEX_HOOK_EVENTS, changes).await?;
+        hook_trust::sync(&home, self.name(), trust, &before).await?;
+        Ok(runs)
+    }
+
+    async fn hooks(&self) -> Result<HookSet, InstallHookError> {
+        json_hooks::installed(&home().joined("hooks.json"), self.name()).await
     }
 
     /// `codex resume <id>`. Codex finds the id from any directory, but asks whether to work in

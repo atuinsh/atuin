@@ -242,8 +242,12 @@ fn opening_entry(transcript: &Transcript, row: &SessionRow, query: &str) -> usiz
         && let Some(last) = transcript.entry_at(m)
     {
         let first = transcript.messages.iter().position(|x| *x >= m).unwrap_or(last).min(last);
-        let has =
-            |i: &usize| text(&entries[*i]).is_some_and(|t| !title::highlights(t, query).is_empty());
+        let has = |i: &usize| {
+            text(&entries[*i]).is_some_and(|t| {
+                !title::highlights(t, query).is_empty()
+                    || atuin_client::ai_session::matches_typed_query(query, t, false)
+            })
+        };
         let tools = |i: &usize| text(&entries[*i]).is_none();
         if let Some(at) = (first..=last).find(has).or_else(|| (first..=last).find(tools)) {
             return at;
@@ -255,9 +259,12 @@ fn opening_entry(transcript: &Transcript, row: &SessionRow, query: &str) -> usiz
     quoted
         .and_then(|m| entries.iter().position(|e| text(e).is_some_and(|t| words(t).contains(&m))))
         .or_else(|| {
-            entries
-                .iter()
-                .position(|e| text(e).is_some_and(|t| !title::highlights(t, query).is_empty()))
+            entries.iter().position(|e| {
+                text(e).is_some_and(|t| {
+                    !title::highlights(t, query).is_empty()
+                        || atuin_client::ai_session::matches_typed_query(query, t, false)
+                })
+            })
         })
         .unwrap_or(0)
 }
@@ -483,5 +490,26 @@ mod tests {
     #[case::a_word_of_the_query(row(None, None), 0)]
     fn the_reader_opens_at_the_match(#[case] row: SessionRow, #[case] want: usize) {
         assert_eq!(opening_entry(&transcript(), &row, "fixed clock"), want);
+    }
+
+    /// Without `matched_at` (e.g. picker rows past the immediate snippet window), `opening_entry`
+    /// still folds accents and splits punctuation like FTS5 so `cafe` jumps to `café` and
+    /// `foo-bar` jumps to `foo bar`.
+    #[rstest]
+    #[case::diacritic_folding("cafe", "opening prompt", "the café opens", 1)]
+    #[case::punctuation_splitting("foo-bar", "opening prompt", "matched foo bar here", 1)]
+    fn opening_entry_folds_accents_and_punctuation_without_matched_at(
+        #[case] query: &str,
+        #[case] first_msg: &str,
+        #[case] second_msg: &str,
+        #[case] want: usize,
+    ) {
+        let mut t = TranscriptBuilder::default();
+        t.at(0);
+        t.prompt(first_msg);
+        t.at(1);
+        t.reply(second_msg);
+        let transcript = t.finish();
+        assert_eq!(opening_entry(&transcript, &row(None, None), query), want);
     }
 }

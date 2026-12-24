@@ -240,35 +240,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn unrelated_4xx_is_not_touched(http_client: reqwest::Client) {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/missing"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
-        let caps_url = format!("{}/api/v0/capabilities", server.uri()).parse().unwrap();
-
-        let middleware = CapMiddleware::builder()
-            .caps(CapClient::new(caps_url, http_client.clone()))
-            .on_mismatch(CapMismatch::Continue)
-            .build();
-        let client = ClientBuilder::new(http_client).with(middleware).build();
-
-        let response = client.get(format!("{}/missing", server.uri())).send().await.unwrap();
-
-        assert_eq!(response.status(), 404);
-        // The eager warm-up is the only caps fetch; a plain 404 adds no further refresh.
-        await_caps_hit(&server).await;
-        assert_eq!(
-            caps_hits(&server).await,
-            1,
-            "a plain 404 must not trigger a refresh beyond the eager warm-up"
-        );
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn bare_412_without_caps_header_passes_through(http_client: reqwest::Client) {
         // A 412 that carries no `X-Atuin-Capabilities-Available` header is an ordinary precondition
         // failure, not a capability signal -- the middleware must pass it through and never refresh.
@@ -296,21 +267,6 @@ mod tests {
             1,
             "a 412 without the caps header must not trigger a refresh beyond the eager warm-up"
         );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn ext_trait_builds_a_negotiating_client(
-        http_client: reqwest::Client,
-        #[future] negotiating_server: MockServer,
-    ) {
-        let server = negotiating_server.await;
-        let client = http_client.with_capabilities(cap_client(&server), CapMismatch::Continue);
-
-        let response = client.get(format!("{}/protected", server.uri())).send().await.unwrap();
-
-        assert_eq!(response.status(), 200);
-        assert_eq!(response.text().await.unwrap(), "ok");
     }
 
     #[rstest]

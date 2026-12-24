@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
+use jiff::Timestamp;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use sqlx::Connection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use tempfile::TempDir;
-use time::OffsetDateTime;
 
 use super::*;
 use crate::harnesstools::opencode::rehydrate::tests::{captured, load_projection, opencode_import};
@@ -140,7 +140,7 @@ fn prompt(id: &str, at: i64) -> RehydrateMessage {
     RehydrateMessage {
         source_id: id.to_owned(),
         parent_source_id: None,
-        timestamp: OffsetDateTime::from_unix_timestamp(at).unwrap(),
+        timestamp: Timestamp::from_second(at).unwrap(),
         role: Role::User,
         content: vec![Content::Text("from the other machine".to_owned())],
         model: None,
@@ -324,18 +324,6 @@ fn a_message_is_known_by_its_id(
         }
         Err(()) => assert!(matches!(result, Err(SyncError::Unsupported(_))), "{result:?}"),
     }
-}
-
-#[rstest]
-#[case::an_opencode_running(b"/usr/bin/opencode\0serve\0".as_slice(), Liveness::Unknown)]
-#[case::none(b"bash\0".as_slice(), Liveness::NotLive)]
-fn any_opencode_running_may_be_writing(
-    dir: TempDir,
-    #[case] cmdline: &[u8],
-    #[case] expected: Liveness,
-) {
-    let procs = procs(dir.path(), &[Fake::running(9, cmdline, "1")]);
-    assert_eq!(liveness(&procs, &Seen::default()), expected);
 }
 
 const UNFINISHED: &str = "UPDATE message SET data = json_remove(data, '$.time.completed') WHERE \

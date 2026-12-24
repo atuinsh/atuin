@@ -1,26 +1,55 @@
 //! The organizations a user's config had their threads shared with, how far each got, and the
 //! directories each thread's rows went up from, which keep it to those they all share with.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use atuin_client::lua_config::OrgSlug;
 use atuin_common::db;
+use tonic::Code;
 
 use super::{PAGE_SIZE, QueueError, UploadQueue};
-use crate::hub::{HubCallError, HubLogin, UserId};
+use crate::hub::{HubCallError, HubLogin, ThreadLookup, UserId};
 use crate::pb;
 
 /// How far one of a thread's organizations got, as `thread_org_shares.state` stores it.
-#[derive(Debug, Clone, Copy)]
-enum ShareState {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareState {
     /// Queued to be opened.
     Opening = 0,
     Open = 1,
-    /// Queued to be closed, as the thread went where the organization's members mustn't follow.
+    /// Queued to be closed, as the thread went where the organization's members mustn't follow,
+    /// or the user made it private.
     Closing = 2,
     /// Never opened again.
     Closed = 3,
+}
+
+impl ShareState {
+    fn stored(state: i64) -> Option<Self> {
+        match state {
+            0 => Some(Self::Opening),
+            1 => Some(Self::Open),
+            2 => Some(Self::Closing),
+            3 => Some(Self::Closed),
+            _ => None,
+        }
+    }
+}
+
+/// An organization a thread is shared with and its share state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgShare {
+    pub org: OrgSlug,
+    pub state: ShareState,
+}
+
+/// A directory a thread uploaded messages from and its last-seen configured organizations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirShares {
+    pub dir: PathBuf,
+    pub orgs: Vec<OrgSlug>,
 }
 
 impl UploadQueue {
@@ -39,12 +68,13 @@ impl UploadQueue {
     }
 
     /// The first page of `login`'s threads queued to be opened to organizations, the longest
-    /// queued first.
+    /// queued first, past those that wait: the `waiting` threads stay queued, and fill no page.
     pub async fn pending_opens<'a>(
         &'a self,
         login: &'a HubLogin,
+        waiting: &HashSet<pb::HarnessSession>,
     ) -> Result<Vec<PendingOpen<'a>>, QueueError> {
-        let pending = self.pending_in(login, ShareState::Opening).await?;
+        let pending = self.pending_in(login, ShareState::Opening, waiting).await?;
         Ok(pending.into_iter().map(PendingOpen).collect())
     }
 
@@ -54,8 +84,61 @@ impl UploadQueue {
         &'a self,
         login: &'a HubLogin,
     ) -> Result<Vec<PendingClose<'a>>, QueueError> {
-        let pending = self.pending_in(login, ShareState::Closing).await?;
+        let pending = self.pending_in(login, ShareState::Closing, &HashSet::new()).await?;
         Ok(pending.into_iter().map(PendingClose).collect())
+    }
+
+    /// The first page of `login`'s private threads whose shares are queued to be deleted, the
+    /// longest queued first.
+    pub async fn pending_revokes<'a>(
+        &'a self,
+        login: &'a HubLogin,
+    ) -> Result<Vec<PendingRevoke<'a>>, QueueError> {
+        let rows: Vec<(String, String, i64, Option<String>)> = db::query_as(
+            "SELECT harness, session_id, requests, lookup_page_token FROM private_threads WHERE \
+             user_id = ?1 AND links_revoked = 0 ORDER BY queued_at, harness, session_id LIMIT ?2",
+        )
+        .bind(login.user_id().as_str())
+        .bind(PAGE_SIZE.get())
+        .fetch_all(self.db.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(harness, session_id, requests, page_token)| PendingRevoke {
+                queue: self,
+                login,
+                thread: pb::HarnessSession {
+                    harness,
+                    session_id,
+                },
+                requests,
+                page_token,
+            })
+            .collect())
+    }
+
+    /// Note that messages of `threads` are about to be uploaded, which moves each in Octavo's
+    /// list of the user's: a search for one whose shares are still to delete may be past where
+    /// it lands.
+    pub async fn mark_threads_moved<'t>(
+        &self,
+        user: &UserId,
+        threads: impl IntoIterator<Item = &'t pb::HarnessSession>,
+    ) -> Result<(), QueueError> {
+        let threads: Vec<[&str; 2]> = threads
+            .into_iter()
+            .map(|thread| [thread.harness.as_str(), thread.session_id.as_str()])
+            .collect();
+        db::query(
+            "UPDATE private_threads SET lookup_moved = 1 WHERE user_id = ?1 AND links_revoked = 0 \
+             AND EXISTS (SELECT 1 FROM json_each(?2) w WHERE w.value ->> 0 = harness AND w.value \
+             ->> 1 = session_id)",
+        )
+        .bind(user.as_str())
+        .bind(serde_json::to_string(&threads).expect("a list of string pairs serializes"))
+        .execute(self.db.pool())
+        .await?;
+        Ok(())
     }
 
     /// Each of `user`'s threads queued to be opened to an organization.
@@ -114,14 +197,20 @@ impl UploadQueue {
         &'a self,
         login: &'a HubLogin,
         state: ShareState,
+        waiting: &HashSet<pb::HarnessSession>,
     ) -> Result<Vec<Pending<'a>>, QueueError> {
+        let waiting: Vec<[&str; 2]> =
+            waiting.iter().map(|thread| [thread.harness.as_str(), &thread.session_id]).collect();
         let rows: Vec<(String, String, String)> = db::query_as(
             "SELECT harness, session_id, org_slug FROM thread_org_shares WHERE user_id = ?1 AND \
-             state = ?2 ORDER BY queued_at, harness, session_id LIMIT ?3",
+             state = ?2 AND NOT EXISTS (SELECT 1 FROM json_each(?4) w WHERE w.value ->> 0 = \
+             harness AND w.value ->> 1 = session_id) ORDER BY queued_at, harness, session_id \
+             LIMIT ?3",
         )
         .bind(login.user_id().as_str())
         .bind(state as i64)
         .bind(PAGE_SIZE.get())
+        .bind(serde_json::to_string(&waiting).expect("a list of string pairs serializes"))
         .fetch_all(self.db.pool())
         .await?;
 
@@ -171,6 +260,17 @@ impl UploadQueue {
     }
 }
 
+/// A thread's shares, directories and private mark, read together.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadSharing {
+    pub orgs: Vec<OrgShare>,
+    pub dirs: Vec<DirShares>,
+    /// Whether the user made the thread private.
+    pub is_private: bool,
+    /// Whether a private thread's shares are still queued to be deleted, which revokes its links.
+    pub revoking_links: bool,
+}
+
 /// One of a user's threads, as the queue knows it.
 #[derive(Debug, Clone, Copy)]
 pub struct QueuedThread<'q> {
@@ -181,14 +281,15 @@ pub struct QueuedThread<'q> {
 
 impl QueuedThread<'_> {
     /// Queues the thread to be opened to each of `orgs` it never was queued for, returning how
-    /// many that was.
+    /// many that was: none once it's private.
     pub async fn push_shares(&self, orgs: &[OrgSlug]) -> Result<u64, QueueError> {
         let mut tx = self.queue.db.pool().begin().await?;
         let mut queued = 0;
         for org in orgs {
             queued += db::query(
                 "INSERT OR IGNORE INTO thread_org_shares (user_id, harness, session_id, org_slug) \
-                 VALUES (?1, ?2, ?3, ?4)",
+                 SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM private_threads WHERE \
+                 user_id = ?1 AND harness = ?2 AND session_id = ?3)",
             )
             .bind(self.user.as_str())
             .bind(&self.thread.harness)
@@ -200,6 +301,97 @@ impl QueuedThread<'_> {
         }
         tx.commit().await?;
         Ok(queued)
+    }
+
+    /// Mark this thread private, and queue its open and opening shares to close and its links to
+    /// be revoked. A repeat queues the revocation again.
+    pub async fn make_private(&self) -> Result<(), QueueError> {
+        let mut tx = self.queue.db.pool().begin().await?;
+        db::query(
+            "INSERT INTO private_threads (user_id, harness, session_id) VALUES (?1, ?2, ?3) ON \
+             CONFLICT DO UPDATE SET requests = requests + 1, links_revoked = 0, queued_at = \
+             unixepoch()",
+        )
+        .bind(self.user.as_str())
+        .bind(&self.thread.harness)
+        .bind(&self.thread.session_id)
+        .execute(&mut *tx)
+        .await?;
+        db::query(
+            "UPDATE thread_org_shares SET state = ?4, queued_at = unixepoch() WHERE user_id = ?1 \
+             AND harness = ?2 AND session_id = ?3 AND state IN (?5, ?6)",
+        )
+        .bind(self.user.as_str())
+        .bind(&self.thread.harness)
+        .bind(&self.thread.session_id)
+        .bind(ShareState::Closing as i64)
+        .bind(ShareState::Opening as i64)
+        .bind(ShareState::Open as i64)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Read this thread's shares, directories and private mark from one snapshot of the queue,
+    /// with organizations ordered by slug and directories by path.
+    pub async fn sharing(&self) -> Result<ThreadSharing, QueueError> {
+        let mut tx = self.queue.db.pool().begin().await?;
+        let orgs: Vec<(String, i64)> = db::query_as(
+            "SELECT org_slug, state FROM thread_org_shares WHERE user_id = ?1 AND harness = ?2 \
+             AND session_id = ?3 ORDER BY org_slug",
+        )
+        .bind(self.user.as_str())
+        .bind(&self.thread.harness)
+        .bind(&self.thread.session_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let dirs: Vec<(String, String)> = db::query_as(
+            "SELECT dir, org_slugs FROM thread_dirs WHERE user_id = ?1 AND harness = ?2 AND \
+             session_id = ?3 ORDER BY dir",
+        )
+        .bind(self.user.as_str())
+        .bind(&self.thread.harness)
+        .bind(&self.thread.session_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let links_revoked: Option<i64> = db::query_scalar(
+            "SELECT links_revoked FROM private_threads WHERE user_id = ?1 AND harness = ?2 AND \
+             session_id = ?3",
+        )
+        .bind(self.user.as_str())
+        .bind(&self.thread.harness)
+        .bind(&self.thread.session_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(ThreadSharing {
+            // Written as a slug and a state.
+            orgs: orgs
+                .into_iter()
+                .filter_map(|(slug, state)| {
+                    Some(OrgShare {
+                        org: slug.parse().ok()?,
+                        state: ShareState::stored(state)?,
+                    })
+                })
+                .collect(),
+            dirs: dirs
+                .into_iter()
+                .map(|(dir, slugs)| {
+                    let slugs: Vec<String> =
+                        serde_json::from_str(&slugs).map_err(QueueError::Malformed)?;
+                    Ok(DirShares {
+                        dir: PathBuf::from(dir),
+                        // Written as slugs.
+                        orgs: slugs.iter().filter_map(|slug| slug.parse().ok()).collect(),
+                    })
+                })
+                .collect::<Result<_, QueueError>>()?,
+            is_private: links_revoked.is_some(),
+            revoking_links: links_revoked == Some(0),
+        })
     }
 
     /// Whether it's queued to be closed to an organization.
@@ -377,19 +569,15 @@ impl<'a> PendingOpen<'a> {
         }
     }
 
-    /// Settles it unsent, as Octavo refused it for good, so it's never sent again.
+    /// Settles it unsent, so it's never sent again.
     pub async fn give_up(self) -> Result<(), QueueError> {
-        self.settle().await
+        self.0.queued().settle(&self.0.orgs, ShareState::Opening, ShareState::Closed).await
     }
 
     /// Removes it if it was queued at least `after` ago, returning how many organizations that
     /// was, so the thread's next message queues it afresh.
     pub async fn expire(self, after: Duration) -> Result<u64, QueueError> {
         self.0.queued().expire_opens(after).await
-    }
-
-    async fn settle(&self) -> Result<(), QueueError> {
-        self.0.queued().settle(&self.0.orgs, ShareState::Opening, ShareState::Open).await
     }
 }
 
@@ -409,7 +597,14 @@ impl SentOpen<'_> {
 
     /// Settles it, so the thread is never queued to be opened to them again.
     pub async fn settle(self) -> Result<(), QueueError> {
-        self.open.settle().await
+        // Octavo opened the thread to none of the skipped, so those close rather than read as open.
+        let (skipped, opened): (Vec<OrgSlug>, Vec<OrgSlug>) =
+            self.open.0.orgs.iter().cloned().partition(|org| {
+                self.skipped.iter().any(|slug| slug.eq_ignore_ascii_case(org.as_ref()))
+            });
+        let queued = self.open.0.queued();
+        queued.settle(&opened, ShareState::Opening, ShareState::Open).await?;
+        queued.settle(&skipped, ShareState::Opening, ShareState::Closed).await
     }
 }
 
@@ -459,6 +654,140 @@ impl SentClose<'_> {
     }
 }
 
+/// A private thread whose shares are queued to be deleted, which revokes its links.
+#[derive(Debug)]
+pub struct PendingRevoke<'a> {
+    queue: &'a UploadQueue,
+    login: &'a HubLogin,
+    thread: pb::HarnessSession,
+    /// How often the user had asked when it was read, so [`SentRevoke::settle`] leaves a later
+    /// ask queued.
+    requests: i64,
+    /// The page of the user's threads the search for it reads next, if it began in an earlier
+    /// pass.
+    page_token: Option<String>,
+}
+
+impl<'a> PendingRevoke<'a> {
+    /// How many pages of the user's threads one pass reads in search of it.
+    const LOOKUP_PAGES: usize = 5;
+
+    #[must_use]
+    pub const fn thread(&self) -> &pb::HarnessSession {
+        &self.thread
+    }
+
+    /// Search on for the thread among the user's, for `LOOKUP_PAGES` pages, and delete its
+    /// shares once found. Where the search got to is saved after each page, so a failure loses
+    /// none of it.
+    pub async fn send(self) -> Result<Revoke<'a>, RevokeError> {
+        let mut page_token = self.page_token.clone().unwrap_or_default();
+        for _ in 0..Self::LOOKUP_PAGES {
+            let from_token = !page_token.is_empty();
+            match self.login.find_thread_in_page(&self.thread, page_token).await {
+                Ok(ThreadLookup::Found(thread)) => {
+                    self.login.delete_thread_shares(&thread).await?;
+                    return Ok(Revoke::Sent(SentRevoke(self)));
+                }
+                Ok(ThreadLookup::NotStored) => {
+                    return Ok(if self.settle_unless_moved().await? {
+                        Revoke::NotStored
+                    } else {
+                        Revoke::Searching
+                    });
+                }
+                Ok(ThreadLookup::NotFoundYet(next)) => {
+                    self.save_page_token(Some(&next)).await?;
+                    page_token = next;
+                }
+                // A page token lasts a day.
+                Err(HubCallError::Hub(status))
+                    if from_token && status.code() == Code::InvalidArgument =>
+                {
+                    self.save_page_token(None).await?;
+                    return Ok(Revoke::Searching);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(Revoke::Searching)
+    }
+
+    /// Settle it as a thread Octavo doesn't store, which has no share, unless its messages were
+    /// uploaded during the search: the thread then moved to where the search had been, so the
+    /// search begins again. Whether it settled.
+    async fn settle_unless_moved(&self) -> Result<bool, QueueError> {
+        // One statement, so an upload can't mark it between the check and the settling.
+        let settled: Option<i64> = db::query_scalar(
+            "UPDATE private_threads SET links_revoked = 1 - lookup_moved, lookup_page_token = \
+             NULL, lookup_moved = 0 WHERE user_id = ?1 AND harness = ?2 AND session_id = ?3 AND \
+             requests = ?4 RETURNING links_revoked",
+        )
+        .bind(self.login.user_id().as_str())
+        .bind(&self.thread.harness)
+        .bind(&self.thread.session_id)
+        .bind(self.requests)
+        .fetch_optional(self.queue.db.pool())
+        .await?;
+        Ok(settled == Some(1))
+    }
+
+    async fn save_page_token(&self, page_token: Option<&str>) -> Result<(), QueueError> {
+        db::query(
+            "UPDATE private_threads SET lookup_page_token = ?4 WHERE user_id = ?1 AND harness = \
+             ?2 AND session_id = ?3",
+        )
+        .bind(self.login.user_id().as_str())
+        .bind(&self.thread.harness)
+        .bind(&self.thread.session_id)
+        .bind(page_token)
+        .execute(self.queue.db.pool())
+        .await?;
+        Ok(())
+    }
+}
+
+/// How far a pass got with a [`PendingRevoke`].
+#[derive(Debug)]
+pub enum Revoke<'a> {
+    /// Octavo deleted the thread's shares.
+    Sent(SentRevoke<'a>),
+    /// Octavo stores no such thread, so it has no share: settled.
+    NotStored,
+    /// The thread isn't found yet; a later pass searches on.
+    Searching,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RevokeError {
+    #[error(transparent)]
+    Hub(#[from] HubCallError),
+    #[error(transparent)]
+    Queue(#[from] QueueError),
+}
+
+/// A private thread with no share left on Octavo.
+#[derive(Debug)]
+pub struct SentRevoke<'a>(PendingRevoke<'a>);
+
+impl SentRevoke<'_> {
+    /// Settle it, so the deletion is not sent again.
+    pub async fn settle(self) -> Result<(), QueueError> {
+        let revoke = &self.0;
+        db::query(
+            "UPDATE private_threads SET links_revoked = 1, lookup_page_token = NULL, lookup_moved \
+             = 0 WHERE user_id = ?1 AND harness = ?2 AND session_id = ?3 AND requests = ?4",
+        )
+        .bind(revoke.login.user_id().as_str())
+        .bind(&revoke.thread.harness)
+        .bind(&revoke.thread.session_id)
+        .bind(revoke.requests)
+        .execute(revoke.queue.db.pool())
+        .await?;
+        Ok(())
+    }
+}
+
 /// An open or close Octavo didn't take, and why.
 #[derive(Debug)]
 pub struct NotSent<T> {
@@ -502,7 +831,7 @@ mod tests {
 
     /// Each thread queued to be opened, by its session id, with its orgs.
     async fn opens(queue: &UploadQueue, login: &HubLogin) -> Vec<(String, Vec<String>)> {
-        let opens = queue.pending_opens(login).await.expect("read");
+        let opens = queue.pending_opens(login, &HashSet::new()).await.expect("read");
         opens.iter().map(|open| (open.thread().session_id.clone(), named(open.orgs()))).collect()
     }
 
@@ -521,7 +850,7 @@ mod tests {
 
     /// Settles each queued open, as Octavo's answer to it would.
     async fn open_all(queue: &UploadQueue, login: &HubLogin) {
-        for open in queue.pending_opens(login).await.expect("read") {
+        for open in queue.pending_opens(login, &HashSet::new()).await.expect("read") {
             let sent = SentOpen {
                 open,
                 skipped: Vec::new(),
@@ -563,6 +892,31 @@ mod tests {
         assert_eq!(queue.opening_threads(alice.user_id()).await.expect("read").len(), 2);
     }
 
+    /// Opens that wait fill no page, so a page of them doesn't hold back those queued after.
+    #[rstest]
+    #[tokio::test]
+    async fn waiting_opens_fill_no_page(#[future(awt)] queue: TempQueue) {
+        let login = HubLogin::offline("alice");
+        let queue = queue.queue;
+        let many: Vec<String> = (0..=PAGE_SIZE.get()).map(|n| format!("org-{n}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        for (session, orgs) in [("held", &many[..]), ("next", &["acme"][..])] {
+            let thread = thread(session);
+            let queued = queue.thread(login.user_id(), &thread);
+            queued.push_shares(&slugs(orgs)).await.expect("push");
+        }
+
+        let all = queue.pending_opens(&login, &HashSet::new()).await.expect("read");
+        assert!(all.iter().all(|open| open.thread().session_id == "held"));
+        let waiting = HashSet::from([thread("held")]);
+        let past = queue.pending_opens(&login, &waiting).await.expect("read");
+        let past: Vec<_> = past
+            .iter()
+            .map(|open| (open.thread().session_id.clone(), named(open.orgs())))
+            .collect();
+        assert_eq!(past, [pair("next", &["acme"])]);
+    }
+
     /// A settled row is what keeps a thread the user unshared from being shared by its next
     /// message, however the slug is cased, while an organization added to the config still goes.
     #[rstest]
@@ -599,7 +953,12 @@ mod tests {
         open_all(&queue, &login).await;
         queued.push_shares(&slugs(&["globex"])).await.expect("push");
 
-        let open = queue.pending_opens(&login).await.expect("read").pop().expect("an open");
+        let open = queue
+            .pending_opens(&login, &HashSet::new())
+            .await
+            .expect("read")
+            .pop()
+            .expect("an open");
 
         assert_eq!(open.expire(after).await.expect("expire"), expired);
         // The opened row stays, so only the expired one can be queued afresh.

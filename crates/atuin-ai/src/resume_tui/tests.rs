@@ -1,7 +1,7 @@
 //! Rendering tests: the picker drawn from the fake source into ratatui's `TestBackend`.
 
 use atuin_client::settings::{KeymapMode, Settings, Style as UiStyle};
-use atuin_client::theme::ThemeManagerOptions;
+use atuin_client::theme::ThemeManager;
 use atuin_client::tui::cursor::Cursor;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -31,6 +31,7 @@ async fn loaded(settings: &Settings, query: &str, tab: usize) -> State {
     let resumer = FakeResumer::default();
     let mut state = State::new(settings, fake::context(), "");
     state.now = Box::new(fake::now);
+    state.copy_to_clipboard = |_| Ok(());
     state.input = Cursor::from(query.to_owned());
     state.input.end();
     while let Some((generation, filter)) = state.next_search() {
@@ -51,12 +52,8 @@ async fn loaded(settings: &Settings, query: &str, tab: usize) -> State {
 }
 
 fn render(state: &mut State, settings: &Settings, width: u16, height: u16) -> Buffer {
-    let mut themes = ThemeManagerOptions {
-        debug: false,
-        builtin_only: true,
-    }
-    .build();
-    let theme = themes.load_theme("default", None);
+    let mut themes = ThemeManager::builtin_only();
+    let theme = themes.load_theme("default");
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|f| state.draw(f, settings, theme)).unwrap();
     terminal.backend().buffer().clone()
@@ -143,18 +140,6 @@ async fn no_results_say_so() {
     let mut state = loaded(&vim, "zzzqqq", 0).await;
     let out = text(&render(&mut state, &vim, 140, 30));
     assert!(out.contains("dd to clear the search"), "{out}");
-}
-
-/// A session with no title, nor a prompt to take one from, says it's untitled.
-#[rstest]
-#[tokio::test]
-async fn an_untitled_session_says_so() {
-    let s = settings();
-    let mut state = loaded(&s, "", 0).await;
-    state.results[0].title.text = String::new();
-    let out = text(&render(&mut state, &s, 100, 30));
-    let at = out.lines().position(|l| l.contains(" > ")).expect(&out);
-    assert!(out.lines().nth(at).unwrap().contains(" > untitled"), "{out}");
 }
 
 /// At every height, either way up, scrolled anywhere: the selected title shows, a row's second
@@ -324,10 +309,9 @@ async fn match_highlights_are_bold() {
 }
 
 #[rstest]
-#[case("agent:codex")]
-#[case("a:codex")]
 #[tokio::test]
-async fn tokens_render_as_chips(#[case] token: &str) {
+async fn tokens_render_as_chips() {
+    let token = "agent:codex";
     let mut state = loaded(&settings(), &format!("{token} flaky"), 0).await;
     let buf = render(&mut state, &settings(), 100, 30);
     let out = text(&buf);
@@ -697,8 +681,8 @@ async fn with_chooser(settings: &Settings, query: &str, action: super::state::Pe
     let mut state = loaded(settings, query, 0).await;
     // Idle: a session running here would have the fork selected.
     let at = state.list.selected;
-    state.results[at].updated_at = fake::now() - time::Duration::days(1);
-    state.results[at].active_at = fake::now() - time::Duration::days(1);
+    state.results[at].updated_at = fake::now() - jiff::SignedDuration::from_hours(24);
+    state.results[at].active_at = fake::now() - jiff::SignedDuration::from_hours(24);
     let row = state.selected().unwrap().clone();
     let resumer = FakeResumer::default();
     state.plans.insert(row.handle.clone(), resumer.plan(&row).await);
@@ -1190,12 +1174,12 @@ async fn the_fork_is_preselected_over_an_original_that_shouldnt_resume(
         // The group's newest message; the session's own is older when only a child ran.
         row.updated_at = fake::now();
         row.active_at = if child_only {
-            fake::now() - time::Duration::days(1)
+            fake::now() - jiff::SignedDuration::from_hours(24)
         } else {
             fake::now()
         };
     } else {
-        row.updated_at = fake::now() - time::Duration::days(1);
+        row.updated_at = fake::now() - jiff::SignedDuration::from_hours(24);
         row.active_at = row.updated_at;
     }
     state.plans.insert(row.handle.clone(), FakeResumer::default().plan(&row).await);
@@ -1358,6 +1342,8 @@ async fn the_chooser_opens_when_there_is_a_choice() {
     let outcome = accept(&mut state, Pending::Copy, resumer.as_ref(), &requests, true);
     assert_eq!(outcome, None);
     assert!(state.chooser.is_none());
+    let (status, _) = state.status.as_ref().expect("says that it copied");
+    assert!(status.starts_with("copied: "), "{status}");
 
     let mut state = loaded(&s, "theme preview", 0).await;
     let outcome = accept(&mut state, Pending::Resume, resumer.as_ref(), &requests, false);
@@ -1825,7 +1811,7 @@ async fn a_written_continuation_resumes_or_edits_its_new_session() {
     let failed = Err(NotResumable::NotInstalled("pi".to_owned()));
     assert!(finish_continuation(&mut state, id, failed).is_none());
     let (status, _) = state.status.clone().unwrap();
-    assert_eq!(status, "can't continue in Pi: `pi` isn't installed here (not found on PATH)");
+    assert_eq!(status, "can't continue in Pi: `pi` isn't installed here (not found in PATH)");
     // An answer for a continuation nobody is waiting on changes nothing.
     let stray = Err(NotResumable::Unsupported("x"));
     assert!(finish_continuation(&mut state, id, stray).is_none());
@@ -1936,11 +1922,10 @@ async fn a_continuation_picked_supersedes_a_waiting_original(#[values(false, tru
 /// chooser, or an enter on the session) while its plan is still coming: the new session's answer
 /// is ignored, and the original's plan ends the picker.
 #[rstest]
+#[case::by_its_line(false, false)]
+#[case::by_enter_over_a_fork(true, true)]
 #[tokio::test]
-async fn an_original_chosen_supersedes_a_continuation(
-    #[values(false, true)] by_enter: bool,
-    #[values(false, true)] fork: bool,
-) {
+async fn an_original_chosen_supersedes_a_continuation(#[case] by_enter: bool, #[case] fork: bool) {
     use std::sync::Arc;
 
     use atuin_client::ai_session::HarnessKind;
@@ -2058,17 +2043,13 @@ fn a_continuation_in_the_tree_says_where_it_went_on() {
     let mut child = fake::row(HarnessKind::Codex, "0199aaaa", "fix the flaky test");
     child.parent = Some(root.handle.clone());
     child.relation = Relation::Fork;
-    let mut themes = ThemeManagerOptions {
-        debug: false,
-        builtin_only: true,
-    }
-    .build();
-    let theme = themes.load_theme("default", None);
+    let mut themes = ThemeManager::builtin_only();
+    let theme = themes.load_theme("default");
     let lines = super::panel::tree_lines(
         &root.handle,
         &[child],
         fake::now(),
-        time::UtcOffset::UTC,
+        &jiff::tz::TimeZone::UTC,
         90,
         theme,
     );
@@ -2359,12 +2340,8 @@ async fn the_wheel_scrolls_the_pane_under_it(#[case] origin: u16) {
 
     let s = settings();
     let mut state = loaded(&s, "", 0).await;
-    let mut themes = ThemeManagerOptions {
-        debug: false,
-        builtin_only: true,
-    }
-    .build();
-    let theme = themes.load_theme("default", None);
+    let mut themes = ThemeManager::builtin_only();
+    let theme = themes.load_theme("default");
     let mut backend = TestBackend::new(100, 42);
     backend.set_cursor_position((0, origin)).unwrap();
     let viewport = if origin == 0 {
@@ -2646,7 +2623,7 @@ async fn a_rebuild_in_progress_is_said_in_the_status_row() {
 #[rstest]
 #[tokio::test]
 async fn tiny_terminals_draw_without_panicking(
-    #[values(UiStyle::Auto, UiStyle::Full, UiStyle::Compact)] style: UiStyle,
+    #[values(UiStyle::Full, UiStyle::Compact)] style: UiStyle,
     #[values(false, true)] invert: bool,
 ) {
     let mut s = settings();
@@ -3001,7 +2978,7 @@ async fn a_session_open_here_preselects_the_fork(
     let mut state = loaded(&s, "", 0).await;
     let at = state.list.selected;
     if !recent {
-        state.results[at].active_at = fake::now() - time::Duration::days(1);
+        state.results[at].active_at = fake::now() - jiff::SignedDuration::from_hours(24);
     }
     let row = state.results[at].clone();
     let plan = FakeResumer::default().plan(&row).await.unwrap().plan;

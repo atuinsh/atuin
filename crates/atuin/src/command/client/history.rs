@@ -13,9 +13,10 @@ use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::FilterMode::{Directory, Global, Session};
 use atuin_client::settings::Settings;
 use atuin_common::encryption::paseto_v4;
+use atuin_common::json::{JsonFramer, JsonFraming};
 use atuin_common::logs::LogConfig;
 use atuin_common::string::{EscapeNonPrintablePosixExt as _, NonNulStr};
-use atuin_common::time::{DurationExt, OffsetDateTimeExt, UtcOffsetSpec};
+use atuin_common::time::{DateTimeExt, DurationExt, TimeZoneSpec, TimestampExt};
 use atuin_common::utils::normalize_optional_string;
 use atuin_common::{userio, utils};
 #[cfg(feature = "daemon")]
@@ -23,20 +24,15 @@ use atuin_daemon::grpc::history::pb::{
     TailHistoryReply, tail_history_reply::Event as TailEventProto,
 };
 use atuin_domain::record::CmdOrigin;
-#[cfg(feature = "octavo")]
-use atuin_octavo::hub::{HubCallError, HubClient};
-#[cfg(feature = "octavo")]
-use atuin_octavo::pb;
-#[cfg(feature = "octavo")]
-use atuin_octavo::queue::UploadQueue;
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 #[cfg(feature = "daemon")]
 use colored::Colorize;
 use eyre::{Context, Result, bail};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use runtime_format::{FormatKey, FormatKeyError, ParseSegment, ParsedFmt};
 #[cfg(feature = "daemon")]
 use serde::Serialize;
-use time::OffsetDateTime;
 use tracing::{debug, instrument, warn};
 
 #[cfg(feature = "daemon")]
@@ -116,7 +112,7 @@ pub enum Cmd {
             help = fl!("arg-history-timezone"),
             long_help = fl!("arg-history-timezone", "long")
         )]
-        timezone: Option<UtcOffsetSpec>,
+        timezone: Option<TimeZoneSpec>,
 
         #[arg(
             long,
@@ -125,6 +121,15 @@ pub enum Cmd {
             long_help = fl!("arg-history-list-format", "long")
         )]
         format: Option<String>,
+
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with_all = ["human", "cmd_only", "format", "print0"],
+            help = fl!("arg-history-style"),
+            long_help = fl!("arg-history-style", "long")
+        )]
+        style: Option<JsonStyle>,
     },
 
     #[command(about = fl!("cmd-history-last"))]
@@ -141,7 +146,7 @@ pub enum Cmd {
             help = fl!("arg-history-timezone"),
             long_help = fl!("arg-history-timezone", "long")
         )]
-        timezone: Option<UtcOffsetSpec>,
+        timezone: Option<TimeZoneSpec>,
 
         #[arg(
             long,
@@ -150,6 +155,15 @@ pub enum Cmd {
             long_help = fl!("arg-history-last-format", "long")
         )]
         format: Option<String>,
+
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with_all = ["human", "cmd_only", "format"],
+            help = fl!("arg-history-style"),
+            long_help = fl!("arg-history-style", "long")
+        )]
+        style: Option<JsonStyle>,
     },
 
     InitStore,
@@ -173,21 +187,40 @@ pub enum Cmd {
     },
 }
 
+/// The JSON layouts `--style` offers.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum JsonStyle {
+    #[value(help = fl!("value-history-style-json"))]
+    Json,
+    #[value(help = fl!("value-history-style-ndjson"))]
+    Ndjson,
+}
+
+impl From<JsonStyle> for JsonFraming {
+    fn from(style: JsonStyle) -> Self {
+        match style {
+            JsonStyle::Json => Self::Array,
+            JsonStyle::Ndjson => Self::Lines,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum ListMode {
     Human,
     CmdOnly,
     Regular,
+    /// Each entry as its serialized [`History`].
+    Json(JsonFraming),
 }
 
 impl ListMode {
-    pub const fn from_flags(human: bool, cmd_only: bool) -> Self {
-        if human {
-            ListMode::Human
-        } else if cmd_only {
-            ListMode::CmdOnly
-        } else {
-            ListMode::Regular
+    pub fn from_flags(human: bool, cmd_only: bool, style: Option<JsonStyle>) -> Self {
+        match style {
+            Some(style) => Self::Json(style.into()),
+            None if human => Self::Human,
+            None if cmd_only => Self::CmdOnly,
+            None => Self::Regular,
         }
     }
 }
@@ -199,28 +232,37 @@ pub fn print_list(
     format: Option<&str>,
     print0: bool,
     reverse: bool,
-    tz: UtcOffsetSpec,
+    tz: &TimeZoneSpec,
 ) {
-    let w = std::io::stdout();
-    let mut w = w.lock();
-
-    let fmt_str = match list_mode {
-        ListMode::Human => format.unwrap_or("{time} · {duration}\t{command}").replace("\\t", "\t"),
-        ListMode::Regular => format.unwrap_or("{time}\t{command}\t{duration}").replace("\\t", "\t"),
-        // not used
-        ListMode::CmdOnly => String::new(),
-    };
-
-    let parsed_fmt = match list_mode {
-        ListMode::Human | ListMode::Regular => parse_fmt(&fmt_str),
-        ListMode::CmdOnly => std::iter::once(ParseSegment::Key("command")).collect(),
-    };
-
-    let iterator = if reverse {
+    let mut iterator = if reverse {
         Box::new(h.iter().rev()) as Box<dyn Iterator<Item = &History>>
     } else {
         Box::new(h.iter()) as Box<dyn Iterator<Item = &History>>
     };
+
+    let template = match list_mode {
+        ListMode::Json(framing) => {
+            let written = JsonFramer::new(io::stdout().lock(), framing).and_then(|mut framer| {
+                iterator.try_for_each(|history| framer.write(history))?;
+                framer.finish()
+            });
+            return check_for_write_errors(written);
+        }
+        ListMode::Human => {
+            Some(format.unwrap_or("{time} · {duration}\t{command}").replace("\\t", "\t"))
+        }
+        ListMode::Regular => {
+            Some(format.unwrap_or("{time}\t{command}\t{duration}").replace("\\t", "\t"))
+        }
+        ListMode::CmdOnly => None,
+    };
+
+    let parsed_fmt = template
+        .as_deref()
+        .map_or_else(|| std::iter::once(ParseSegment::Key("command")).collect(), parse_fmt);
+
+    let w = std::io::stdout();
+    let mut w = w.lock();
 
     let entry_terminator = if print0 {
         "\0"
@@ -229,6 +271,7 @@ pub fn print_list(
     };
     let flush_each_line = print0;
 
+    let tz = tz.time_zone();
     for history in iterator {
         let fh = FmtHistory {
             history,
@@ -289,7 +332,7 @@ fn check_for_write_errors(write: Result<(), io::Error>) {
 struct FmtHistory<'a> {
     history: &'a History,
     cmd_format: CmdFormat,
-    tz: &'a UtcOffsetSpec,
+    tz: &'a TimeZone,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -324,10 +367,10 @@ impl FormatKey for FmtHistory<'_> {
                 write!(f, "{}", dur.display().largest_unit())?;
             }
             "time" => {
-                self.history.timestamp.to_offset(self.tz.0).display().ymd_hms().fmt(f)?;
+                self.tz.to_datetime(self.history.timestamp).display().ymd_hms().fmt(f)?;
             }
             "relativetime" => {
-                let d = OffsetDateTime::now_utc().saturating_duration_since(self.history.timestamp);
+                let d = Timestamp::now().saturating_duration_since(self.history.timestamp);
                 write!(f, "{}", d.display().largest_unit())?;
             }
             "host" => f.write_str(self.history.cmd_origin.host().into_inner())?,
@@ -361,41 +404,23 @@ fn parse_fmt(format: &str) -> ParsedFmt<'_> {
     }
 }
 
-fn normalize_command_for_storage<'a>(command: &'a str, settings: &Settings) -> &'a str {
-    if !settings.strip_trailing_whitespace {
-        return command;
-    }
-
-    let trimmed = command.trim_end_matches([' ', '\t']);
-    if trimmed.len() == command.len() {
-        return command;
-    }
-
-    let trailing_backslashes =
-        trimmed.as_bytes().iter().rev().take_while(|&&byte| byte == b'\\').count();
-
-    if trailing_backslashes % 2 == 1 {
-        command
-    } else {
-        trimmed
-    }
-}
-
+/// Build a candidate [`History`] entry for a command about to run, dropping only commands that can
+/// never be saved regardless of settings (empty, leading space, or containing a NUL byte) so the
+/// daemon path avoids IPC for them without running settings-dependent filters on the client.
+///
 /// `cwd` is where the command runs when that isn't atuin's own directory: an agent whose hooks run
 /// elsewhere says it in its event.
-fn make_starting_history(
-    settings: &Settings,
+fn build_starting_history(
     command: &str,
     author: Option<&str>,
     author_kind: Option<AuthorKind>,
     intent: Option<&str>,
     cwd: Option<&Path>,
-    at: Option<OffsetDateTime>,
+    at: Option<Timestamp>,
 ) -> Option<History> {
-    // It's better for atuin to silently fail here and attempt to
-    // store whatever is ran, than to throw an error to the terminal
-    let cwd = cwd.map_or_else(utils::get_current_dir, Path::to_path_buf);
-    let command = normalize_command_for_storage(command, settings);
+    if command.is_empty() || command.starts_with(' ') {
+        return None;
+    }
 
     // A command containing a NUL byte could never have been executed by a shell
     // (argv entries are C strings), so it can only come from a broken caller such
@@ -405,6 +430,10 @@ fn make_starting_history(
         return None;
     }
 
+    // It's better for atuin to silently fail here and attempt to
+    // store whatever is ran, than to throw an error to the terminal
+    let cwd = cwd.map_or_else(utils::get_current_dir, Path::to_path_buf);
+
     // When the flags didn't state an identity, fall back to the one the invoking integration
     // exported to the environment. The env kind only qualifies a stated author: a stray
     // ATUIN_HISTORY_AUTHOR_KIND inherited by a nested interactive shell must not stamp the
@@ -413,18 +442,18 @@ fn make_starting_history(
     let author_kind =
         author_kind.or_else(|| author.is_some().then(AuthorKind::probe_current).flatten());
 
-    let h: History = History::capture()
-        .timestamp(at.unwrap_or_else(OffsetDateTime::now_utc))
-        .command(command)
-        .cwd(cwd.to_string_lossy().into_owned())
-        .author_opt(author)
-        .author_kind_opt(author_kind)
-        .intent_opt(intent.map(String::from))
-        .shell_opt(atuin_common::env::var("ATUIN_SHELL").ok())
-        .build()
-        .into();
-
-    h.should_save(settings).then_some(h)
+    Some(
+        History::capture()
+            .timestamp(at.unwrap_or_else(Timestamp::now))
+            .command(command)
+            .cwd(cwd.to_string_lossy().into_owned())
+            .author_opt(author)
+            .author_kind_opt(author_kind)
+            .intent_opt(intent.map(String::from))
+            .shell_opt(atuin_common::env::var("ATUIN_SHELL").ok())
+            .build()
+            .into(),
+    )
 }
 
 #[instrument(level = "trace", skip_all)]
@@ -438,12 +467,12 @@ async fn handle_start(db: &Sqlite, h: &History) {
 
 #[cfg(feature = "daemon")]
 #[instrument(level = "trace", skip_all, err)]
-async fn handle_daemon_start(settings: &Settings, h: History) -> Result<HistoryId> {
+async fn handle_daemon_start(settings: &Settings, h: History) -> Result<Option<HistoryId>> {
     daemon::start_history(settings, h).await
 }
 
 #[allow(unused_variables)]
-#[instrument(level = "trace", skip_all, fields(id = %id, exit, duration = ?duration), err)]
+#[instrument(level = "trace", skip_all, fields(id = %id, exit, duration = ?duration), err(level = "debug"))]
 async fn handle_end(
     db: &Sqlite,
     store: SqliteStore,
@@ -465,7 +494,7 @@ async fn handle_end(
         return Ok(());
     }
 
-    if !settings.store_failed && exit > 0 {
+    if !settings.store_failed && exit != 0 {
         debug!("history has non-zero exit code, and store_failed is false");
 
         // the history has already been inserted half complete. remove it
@@ -477,7 +506,7 @@ async fn handle_end(
     h.exit = exit;
     h.duration = match duration {
         Some(value) => i64::try_from(value).context("command took over 292 years")?,
-        None => i64::try_from((OffsetDateTime::now_utc() - h.timestamp).whole_nanoseconds())
+        None => i64::try_from((Timestamp::now() - h.timestamp).as_nanos())
             .context("command took over 292 years")?,
     };
 
@@ -499,7 +528,9 @@ async fn handle_end(
             let (_, downloaded) = session.keyed(&history_store.encryption_key).sync().await?;
             settings.save_sync_time().await?;
 
-            crate::sync::build(settings, &store, db, Some(&downloaded)).await?;
+            if !downloaded.is_empty() || settings.sync.mode.downloads() {
+                crate::sync::build(settings, &store, db, Some(&downloaded)).await?;
+            }
         }
         #[cfg(not(feature = "sync"))]
         debug!("not compiled with sync support");
@@ -518,7 +549,7 @@ async fn handle_daemon_end(
     exit: i64,
     duration: Option<u64>,
 ) -> Result<()> {
-    if !settings.store_failed && exit > 0 {
+    if !settings.store_failed && exit != 0 {
         debug!("history has non-zero exit code, and store_failed is false");
         daemon::cancel_history(settings, id).await?;
     } else {
@@ -529,7 +560,7 @@ async fn handle_daemon_end(
     Ok(())
 }
 
-#[instrument(level = "trace", skip_all, err)]
+#[instrument(level = "trace", skip_all, err(level = "debug"))]
 pub(super) async fn start_history_entry(
     settings: &Settings,
     command: &str,
@@ -537,19 +568,26 @@ pub(super) async fn start_history_entry(
     author_kind: Option<AuthorKind>,
     intent: Option<&str>,
     cwd: Option<&Path>,
-    at: Option<OffsetDateTime>,
+    at: Option<Timestamp>,
 ) -> Result<Option<HistoryId>> {
-    let Some(h) = make_starting_history(settings, command, author, author_kind, intent, cwd, at)
-    else {
+    let Some(mut h) = build_starting_history(command, author, author_kind, intent, cwd, at) else {
         return Ok(None);
     };
+
+    // Apply the invoking shell's normalization and filters locally before IPC: secret matching is
+    // literal-prefiltered so normal commands compile zero regexes, secrets never cross the socket,
+    // and per-shell env overrides (e.g. `ATUIN_SECRETS_FILTER`) are preserved even when the daemon
+    // was started with a different environment.
+    if !h.prepare_for_storage(settings) {
+        return Ok(None);
+    }
 
     // If the daemon can't take the command (e.g. it isn't running and couldn't be started), save it
     // locally rather than dropping it; `history end` falls back to the local database to match.
     #[cfg(feature = "daemon")]
     if settings.daemon.enabled {
         match handle_daemon_start(settings, h.clone()).await {
-            Ok(id) => return Ok(Some(id)),
+            Ok(id) => return Ok(id),
             Err(e) => {
                 userio::log::warn!("history-start-daemon-failed", error = format!("{e:#}"));
             }
@@ -563,7 +601,7 @@ pub(super) async fn start_history_entry(
     Ok(Some(h.id))
 }
 
-#[instrument(level = "trace", skip_all, fields(id = %id, exit, duration = ?duration), err)]
+#[instrument(level = "trace", skip_all, fields(id = %id, exit, duration = ?duration), err(level = "debug"))]
 pub(super) async fn end_history_entry(
     settings: &Arc<Settings>,
     id: HistoryId,
@@ -599,7 +637,7 @@ pub(super) async fn end_history_entry(
 /// Drop the entry [`start_history_entry`] opened, for a command whose end will never be known. Like
 /// an entry [`end_history_entry`] drops for failing when `store_failed` is off, it was never
 /// stored, so there is nothing to sync.
-#[instrument(level = "trace", skip_all, fields(id = %id), err)]
+#[instrument(level = "trace", skip_all, fields(id = %id), err(level = "debug"))]
 pub(super) async fn cancel_history_entry(settings: &Settings, id: HistoryId) -> Result<()> {
     // `history start` may have saved it locally, when the daemon couldn't take it.
     #[cfg(feature = "daemon")]
@@ -640,50 +678,9 @@ pub(super) async fn delete_history_entries(
         return Ok(());
     }
 
-    let entries: Vec<History> = entries.into_iter().collect();
-    #[cfg(feature = "octavo")]
-    let history_ids: Vec<HistoryId> = entries.iter().map(|h| h.id).collect();
-
     let ids = history_store.delete_entries(entries).await?;
     history_store.build_all(db, &ids).await?;
-
-    #[cfg(feature = "octavo")]
-    queue_octavo_deletions(settings, history_ids).await;
     Ok(())
-}
-
-/// Queues the deletion of `ids` from Octavo, for the daemon to send once it runs, if Octavo was
-/// ever on here.
-#[cfg(feature = "octavo")]
-async fn queue_octavo_deletions(settings: &Settings, ids: Vec<HistoryId>) {
-    let path = settings.octavo_queue_path();
-    if !path.exists() {
-        return;
-    }
-
-    let login = async { HubClient::new(settings)?.login(settings).await };
-    let login = match login.await {
-        Ok(login) => login,
-        Err(HubCallError::NotLoggedIn) => return,
-        Err(err) => {
-            userio::log::warn!(
-                "history-octavo-login-failed",
-                error = format!("{:#}", eyre::Report::new(err))
-            );
-            return;
-        }
-    };
-
-    // Octavo never stored an entry whose id isn't a UUIDv7.
-    let stored = ids.into_iter().filter(|&id| pb::UuidV7::try_from(id).is_ok());
-    let queued =
-        async { UploadQueue::open(path).await?.push_deletions(login.user_id(), stored).await };
-    if let Err(err) = queued.await {
-        userio::log::warn!(
-            "history-octavo-queue-failed",
-            error = format!("{:#}", eyre::Report::new(err))
-        );
-    }
 }
 
 #[cfg(feature = "daemon")]
@@ -747,7 +744,7 @@ impl TailEvent {
             }
             None => bail!("daemon sent an unspecified history tail event"),
         };
-        let timestamp = OffsetDateTime::from_unix_nanos_i64(history.timestamp);
+        let timestamp = Timestamp::from_unix_nanos_i64(history.timestamp);
         let author_kind = history.author_kind();
 
         Ok(Self {
@@ -774,7 +771,7 @@ impl TailEvent {
         })
     }
 
-    fn render(&self, tty: bool, tz: UtcOffsetSpec) -> Result<String> {
+    fn render(&self, tty: bool, tz: &TimeZoneSpec) -> Result<String> {
         if tty {
             Ok(self.render_pretty(tz))
         } else {
@@ -784,13 +781,14 @@ impl TailEvent {
         }
     }
 
-    fn render_json(&self, tz: UtcOffsetSpec) -> Result<String> {
+    fn render_json(&self, tz: &TimeZoneSpec) -> Result<String> {
+        let tz = tz.time_zone();
         let payload = TailJsonEvent {
             event: self.kind.as_str(),
             history: TailJsonHistory {
                 id: self.history.id,
-                timestamp: self.history.timestamp.to_offset(tz.0).display().ymd_hms().to_string(),
-                timestamp_unix_ns: u64::try_from(self.history.timestamp.unix_timestamp_nanos())
+                timestamp: tz.to_datetime(self.history.timestamp).display().ymd_hms().to_string(),
+                timestamp_unix_ns: u64::try_from(self.history.timestamp.as_nanosecond())
                     .context("history timestamp predates unix epoch")?,
                 command: &self.history.command,
                 cwd: &self.history.cwd,
@@ -808,14 +806,15 @@ impl TailEvent {
                 success: self.success_value(),
                 finished_at: self
                     .finished_at()
-                    .map(|time| time.to_offset(tz.0).display().ymd_hms().to_string()),
+                    .map(|time| tz.to_datetime(time).display().ymd_hms().to_string()),
             },
         };
 
         Ok(serde_json::to_string(&payload)?)
     }
 
-    fn render_pretty(&self, tz: UtcOffsetSpec) -> String {
+    fn render_pretty(&self, tz: &TimeZoneSpec) -> String {
+        let tz = tz.time_zone();
         let mut out = String::new();
         let border = match self.kind {
             TailKind::Started => "-".repeat(72).bright_blue().to_string(),
@@ -847,7 +846,7 @@ impl TailEvent {
         push_pretty_field(
             &mut out,
             "start",
-            &self.history.timestamp.to_offset(tz.0).display().ymd_hms().to_string(),
+            &tz.to_datetime(self.history.timestamp).display().ymd_hms().to_string(),
         );
         push_pretty_field(&mut out, "history", &self.history.id.to_string());
         push_pretty_field(&mut out, "session", &self.history.session);
@@ -867,7 +866,7 @@ impl TailEvent {
         }
 
         if let Some(finished) = self.finished_at() {
-            let finished = finished.to_offset(tz.0).display().ymd_hms().to_string();
+            let finished = tz.to_datetime(finished).display().ymd_hms().to_string();
             push_pretty_field(&mut out, "finished", &finished);
         }
 
@@ -896,11 +895,11 @@ impl TailEvent {
         matches!(self.kind, TailKind::Ended).then_some(self.history.exit == 0)
     }
 
-    fn finished_at(&self) -> Option<OffsetDateTime> {
+    fn finished_at(&self) -> Option<Timestamp> {
         self.duration_value()
             .filter(|duration| *duration >= 0)
-            .map(time::Duration::nanoseconds)
-            .and_then(|duration| self.history.timestamp.checked_add(duration))
+            .map(jiff::SignedDuration::from_nanos)
+            .and_then(|duration| self.history.timestamp.checked_add(duration).ok())
     }
 
     fn exit_display(&self) -> String {
@@ -966,7 +965,7 @@ fn push_pretty_field(out: &mut String, label: &str, value: &str) {
 
 impl Cmd {
     #[cfg(feature = "daemon")]
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     async fn handle_tail(settings: &Settings) -> Result<()> {
         let tty = std::io::stdout().is_terminal();
         let mut client = daemon::ready_client(settings).await?;
@@ -980,7 +979,7 @@ impl Cmd {
             }
 
             let event = TailEvent::from_proto(reply)?;
-            let rendered = event.render(tty, settings.timezone)?;
+            let rendered = event.render(tty, &settings.timezone)?;
             let mut out = stdout.lock();
 
             match out.write_all(rendered.as_bytes()) {
@@ -996,7 +995,7 @@ impl Cmd {
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::fn_params_excessive_bools)]
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     async fn handle_list(
         db: &Sqlite,
         settings: &Settings,
@@ -1008,7 +1007,7 @@ impl Cmd {
         include_deleted: bool,
         print0: bool,
         reverse: bool,
-        tz: UtcOffsetSpec,
+        tz: &TimeZoneSpec,
     ) -> Result<()> {
         let filters = match (session, cwd) {
             (true, true) => [Session, Directory],
@@ -1034,7 +1033,7 @@ impl Cmd {
         Ok(())
     }
 
-    #[instrument(level = "trace", skip_all, fields(dry_run), err)]
+    #[instrument(level = "trace", skip_all, fields(dry_run), err(level = "debug"))]
     async fn handle_prune(
         db: &Sqlite,
         settings: &Settings,
@@ -1064,7 +1063,7 @@ impl Cmd {
                 Some(settings.history_format.as_str()),
                 false,
                 false,
-                settings.timezone,
+                &settings.timezone,
             );
         } else {
             let encryption_key = paseto_v4::Key::try_load_or_generate(&settings.key_path)
@@ -1081,7 +1080,7 @@ impl Cmd {
         Ok(())
     }
 
-    #[instrument(level = "trace", skip_all, fields(dry_run, dupkeep), err)]
+    #[instrument(level = "trace", skip_all, fields(dry_run, dupkeep), err(level = "debug"))]
     async fn handle_dedup(
         db: &Sqlite,
         settings: &Settings,
@@ -1110,7 +1109,7 @@ impl Cmd {
                 Some(settings.history_format.as_str()),
                 false,
                 false,
-                settings.timezone,
+                &settings.timezone,
             );
         } else {
             let encryption_key = paseto_v4::Key::try_load_or_generate(&settings.key_path)
@@ -1128,7 +1127,7 @@ impl Cmd {
     }
 
     #[allow(clippy::too_many_lines)]
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(self, settings: &Arc<Settings>) -> Result<()> {
         match self {
             Self::Start {
@@ -1137,8 +1136,17 @@ impl Cmd {
                 author_kind,
                 intent,
                 command,
-                ..
+                hook,
             } => {
+                // The shell marks this command's output once it has the entry's ID, so a reader
+                // must follow the terminal by then.
+                #[cfg(all(unix, feature = "pty-proxy"))]
+                if hook {
+                    atuin_pty_proxy::revive_reader();
+                }
+                #[cfg(not(all(unix, feature = "pty-proxy")))]
+                let _ = hook;
+
                 let command = if cmd_env {
                     atuin_common::env::var("ATUIN_COMMAND_LINE").unwrap_or_default()
                 } else {
@@ -1196,13 +1204,14 @@ impl Cmd {
                         reverse,
                         timezone,
                         format,
+                        style,
                     } => {
                         let context = current_context(settings).await?;
-                        let mode = ListMode::from_flags(human, cmd_only);
-                        let tz = timezone.unwrap_or(settings.timezone);
+                        let mode = ListMode::from_flags(human, cmd_only, style);
+                        let tz = timezone.unwrap_or_else(|| settings.timezone.clone());
                         Self::handle_list(
                             &db, settings, context, session, cwd, mode, format, false, print0,
-                            reverse, tz,
+                            reverse, &tz,
                         )
                         .await
                     }
@@ -1212,20 +1221,21 @@ impl Cmd {
                         cmd_only,
                         timezone,
                         format,
+                        style,
                     } => {
                         let last = db.last().await?;
                         let last = last.as_slice();
-                        let tz = timezone.unwrap_or(settings.timezone);
+                        let tz = timezone.unwrap_or_else(|| settings.timezone.clone());
                         print_list(
                             last,
-                            ListMode::from_flags(human, cmd_only),
+                            ListMode::from_flags(human, cmd_only, style),
                             match format {
                                 None => Some(settings.history_format.as_str()),
                                 _ => format.as_deref(),
                             },
                             false,
                             true,
-                            tz,
+                            &tz,
                         );
 
                         Ok(())
@@ -1243,13 +1253,13 @@ impl Cmd {
                         before,
                         dupkeep,
                     } => {
+                        let now = Timestamp::now().to_zoned_datetime(settings.timezone.time_zone());
                         let before = i64::try_from(
-                            interim::parse_date_string(
-                                before.as_str(),
-                                OffsetDateTime::now_utc().to_offset(settings.timezone.0),
-                                settings.dialect.into(),
-                            )?
-                            .unix_timestamp_nanos(),
+                            settings
+                                .dialect
+                                .parse_date(before.as_str(), &now)?
+                                .timestamp()
+                                .as_nanosecond(),
                         )?;
                         Self::handle_dedup(&db, settings, store, before, dupkeep, dry_run).await
                     }
@@ -1274,11 +1284,23 @@ impl Cmd {
 
 #[cfg(test)]
 mod tests {
+    use atuin_client::history::normalize_command_for_storage;
     use rstest::{fixture, rstest};
-    #[cfg(feature = "daemon")]
-    use time::macros::datetime;
 
     use super::*;
+
+    fn make_starting_history(
+        settings: &Settings,
+        command: &str,
+        author: Option<&str>,
+        author_kind: Option<AuthorKind>,
+        intent: Option<&str>,
+        cwd: Option<&Path>,
+        at: Option<Timestamp>,
+    ) -> Option<History> {
+        let mut h = build_starting_history(command, author, author_kind, intent, cwd, at)?;
+        h.prepare_for_storage(settings).then_some(h)
+    }
 
     #[fixture]
     async fn db() -> Sqlite {
@@ -1288,11 +1310,6 @@ mod tests {
     #[fixture]
     fn settings() -> Settings {
         Settings::utc()
-    }
-
-    #[rstest]
-    fn utc_settings_strip_trailing_whitespace_by_default() {
-        assert!(Settings::utc().strip_trailing_whitespace);
     }
 
     #[rstest]
@@ -1322,12 +1339,45 @@ mod tests {
         handle_start(&db, &h).await;
 
         let history = db
-            .before(OffsetDateTime::now_utc() + time::Duration::SECOND, 1)
+            .before(Timestamp::now() + jiff::SignedDuration::from_secs(1), 1)
             .await
             .unwrap()
             .pop()
             .unwrap();
         assert_eq!(history.command, expected);
+    }
+
+    #[rstest]
+    #[case::drops_failure(false, 1, false)]
+    #[case::drops_signal_kill(false, -1, false)]
+    #[case::keeps_success(false, 0, true)]
+    #[case::keeps_failure_when_enabled(true, 1, true)]
+    #[tokio::test]
+    async fn handle_end_honours_store_failed(
+        #[future] db: Sqlite,
+        #[case] store_failed: bool,
+        #[case] exit: i64,
+        #[case] kept: bool,
+    ) {
+        use atuin_common::utils::uuid_v7;
+        use atuin_domain::record::HostId;
+
+        let db = db.await;
+        let settings = Arc::new(Settings {
+            store_failed,
+            auto_sync: false,
+            ..Settings::utc()
+        });
+        let store = SqliteStore::in_memory(Duration::from_secs(2)).await.unwrap();
+        let history_store =
+            HistoryStore::new(store.clone(), HostId(uuid_v7()), paseto_v4::Key::generate());
+        let h = make_starting_history(&settings, "false", None, None, None, None, None).unwrap();
+        handle_start(&db, &h).await;
+
+        handle_end(&db, store, history_store, &settings, h.id, exit, Some(1_000)).await.unwrap();
+
+        let saved = db.load(h.id).await.unwrap();
+        assert_eq!(saved.map(|h| h.exit), kept.then_some(exit));
     }
 
     #[rstest]
@@ -1356,7 +1406,7 @@ mod tests {
             kind,
             history: History {
                 id: "018f011c-9a0a-7000-8000-000000000001".parse().unwrap(),
-                timestamp: datetime!(2026-04-09 17:18:19 UTC),
+                timestamp: "2026-04-09T17:18:19Z".parse::<Timestamp>().unwrap(),
                 duration: 12_345_678,
                 exit: 0,
                 command: "git status".to_owned(),
@@ -1375,7 +1425,7 @@ mod tests {
     #[cfg(feature = "daemon")]
     #[rstest]
     fn test_tail_json_output_contains_history_fields(tail_event: TailEvent) {
-        let json = tail_event.render(false, UtcOffsetSpec(time::UtcOffset::UTC)).unwrap();
+        let json = tail_event.render(false, &TimeZoneSpec::default()).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
 
         assert_eq!(value["event"], "ended");
@@ -1390,7 +1440,7 @@ mod tests {
     fn test_tail_pretty_output_shows_pending_fields_for_started_events(
         #[with(TailKind::Started)] tail_event: TailEvent,
     ) {
-        let rendered = tail_event.render(true, UtcOffsetSpec(time::UtcOffset::UTC)).unwrap();
+        let rendered = tail_event.render(true, &TimeZoneSpec::default()).unwrap();
         let plain = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap().replace_all(&rendered, "");
 
         assert!(plain.contains("STARTED git status"));
@@ -1427,11 +1477,14 @@ mod tests {
         settings.daemon.enabled = daemon_enabled;
         settings.daemon.autostart = false;
         settings.daemon.socket_path = AbsPathBuf::new(tmp.path().join("no-daemon-here.sock")).ok();
+        // Set the pidfile path; otherwise we could connect to the user's own daemon.
+        settings.daemon.pidfile_path =
+            AbsPathBuf::new(tmp.path().join("no-daemon-here.pid")).unwrap();
         let entries: Vec<History> = ["echo one", "echo two"]
             .into_iter()
             .map(|cmd| {
                 History::capture()
-                    .timestamp(time::OffsetDateTime::now_utc())
+                    .timestamp(jiff::Timestamp::now())
                     .command(cmd)
                     .cwd("/")
                     .build()

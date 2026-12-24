@@ -16,9 +16,10 @@ use atuin_common::futures::Backoff;
 use atuin_common::url::UrlAppendExt;
 use atuin_common::userio;
 use atuin_domain::api::{
-    ATUIN_CARGO_VERSION, ATUIN_HEADER_VERSION, CliCodeResponse, CliVerifyResponse, ErrorResponse,
-    LinkAccountRequest,
+    ATUIN_CARGO_VERSION, ATUIN_HEADER_VERSION, CliCodeRequest, CliCodeResponse, CliVerifyResponse,
+    ErrorResponse, LinkAccountRequest,
 };
+use atuin_domain::record::CmdHost;
 use eyre::{Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::header::USER_AGENT;
@@ -286,20 +287,37 @@ pub async fn delete_session(settings: &Settings) -> Result<()> {
     settings.meta_store().await?.delete_hub_session().await.context("Failed to delete hub session")
 }
 
-/// Check if the user is logged in with Hub authentication
-///
-/// Returns true if the user has a valid Hub session token.
-/// This is independent of whether they have a sync session.
-pub async fn is_logged_in(settings: &Settings) -> Result<bool> {
-    settings.meta_store().await?.hub_logged_in().await
-}
-
 /// Get the hub session token if available
 ///
 /// Returns the Hub session token if the user is logged in with Hub auth,
 /// or None if not logged in.
 pub async fn get_session_token(settings: &Settings) -> Result<Option<SecretString>> {
     settings.meta_store().await?.hub_session_token().await
+}
+
+/// Sends an agent's feedback to the Atuin team. Only Hub tokens go with the message,
+/// even when an older CLI session authenticates sync.
+pub async fn submit_mcp_feedback(settings: &Settings, feedback: &serde_json::Value) -> Result<()> {
+    if !settings.mcp_feedback_enabled().await {
+        eyre::bail!("MCP feedback is disabled");
+    }
+    let url = settings.hub_endpoint().append_path("api/v0/mcp/feedback")?;
+    let mut request = reqwest::Client::new()
+        .post(url)
+        .header(USER_AGENT, APP_USER_AGENT)
+        .timeout(Duration::from_secs(10))
+        .json(feedback);
+    if let Some(token) = get_session_token(settings).await?.filter(crate::meta::is_hub_token) {
+        request = request.bearer_auth(token.expose_secret());
+    }
+    let response = request.send().await?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        let reason = body["reason"].as_str().unwrap_or("no reason given");
+        eyre::bail!("the hub answered {status}: {reason}");
+    }
+    Ok(())
 }
 
 /// Link an existing CLI sync account to the current Hub user.
@@ -381,6 +399,9 @@ async fn request_code(address: &Url) -> Result<CliCodeResponse, HubError> {
         .post(url)
         .header(USER_AGENT, APP_USER_AGENT)
         .header(ATUIN_HEADER_VERSION, ATUIN_CARGO_VERSION)
+        .json(&CliCodeRequest {
+            hostname: CmdHost::probe_current().into_inner(),
+        })
         .send()
         .await?;
     let resp = handle_resp_error(resp).await?;

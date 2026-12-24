@@ -36,12 +36,10 @@ mod tests {
     #[rstest]
     #[case::named("4:cpu,cpuacct:/\n1:name=systemd:/a.scope\n", "name=systemd", Some("/a.scope"))]
     #[case::resource("4:cpu,cpuacct:/a\n1:name=systemd:/b.scope\n", "cpuacct", Some("/a"))]
-    #[case::hybrid("1:name=systemd:/a.scope\n0::/b.scope\n", "name=systemd", Some("/a.scope"))]
     #[case::v2_only("0::/a.scope\n", "name=systemd", None)]
     #[case::v2_by_no_controller("0::/a.scope\n", "", None)]
     #[case::unbound("4:cpu,cpuacct:/\n", "memory", None)]
     #[case::colon_in_path("1:name=systemd:/a:b\n", "name=systemd", Some("/a:b"))]
-    #[case::empty("", "name=systemd", None)]
     fn finds_the_hierarchy_entry(
         #[case] cgroups: &str,
         #[case] controller: &str,

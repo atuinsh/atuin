@@ -18,14 +18,20 @@ mod agents;
 #[allow(dead_code, reason = "shared with the PTY tests")]
 #[path = "common/ai.rs"]
 mod ai;
+#[allow(dead_code, reason = "shared with the other e2e test binaries")]
+#[path = "common/pty.rs"]
+mod pty;
+#[allow(dead_code, reason = "shared with the other e2e test binaries")]
+#[path = "common/shell.rs"]
+mod shell;
 
 use std::path::Path;
 use std::process::Stdio;
 
-use agents::{Agent, Transcript, Turn, said, whole, word};
+use agents::{Agent, GrokHostSession, Transcript, Turn, said, whole, word};
 use ai::{Machine, SyncServer, shared_dir, succeeded};
-use atuin_common::harnesstools::resume::quote;
 use atuin_common::path::PathBufExt as _;
+use atuin_common::quote;
 use atuin_common::secrets::REDACTED;
 use regex::Regex;
 use rstest::{fixture, rstest};
@@ -78,7 +84,7 @@ fn capture_keeps_the_conversation_and_tool_calls(
     agent: Agent,
     #[values(true, false)] capture_tools: bool,
 ) {
-    let threads = format!("capture = true\ncapture_tools = {capture_tools}\n");
+    let threads = format!("enabled = true\ncapture_tools = {capture_tools}\n");
     let mut machine = Machine::with_config("", &threads);
     machine.start_daemon();
     let secret = format!("ghp_{}{}", &word()[1..], "abcd");
@@ -134,7 +140,7 @@ fn capture_keeps_the_conversation_and_tool_calls(
 fn capture_applies_the_history_and_output_filters_to_agent_commands(project: TempDir) {
     let top =
         "history_filter = [\"^echo dropped-\"]\n[output]\ncommand_filter = [\"^echo quiet-\"]\n";
-    let mut machine = Machine::with_config(top, "capture = true\n");
+    let mut machine = Machine::with_config(top, "enabled = true\n");
     machine.start_daemon();
     let mut turns = vec![Turn::new(), Turn::new(), Turn::new()];
     turns[0].command = format!("echo dropped-{}", word());
@@ -292,6 +298,24 @@ fn a_renamed_session_is_listed_under_its_new_title(
     assert!(finds(&machine, last_word(&title), &transcript.id), "the new title didn't find it");
 }
 
+/// The listener starts after migration. A transcript written in the meantime is new.
+#[rstest]
+fn capture_includes_sessions_written_during_migration(project: TempDir) {
+    let machine = Machine::new();
+    let db = rusqlite::Connection::open(machine.data_dir().joined("threads.db")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;").unwrap();
+    let daemon = common::Process::spawn(machine.atuin(&["daemon", "start"]));
+    ai::wait("daemon socket", || machine.env.socket().exists());
+    assert!(machine.run(&["daemon", "status"]).contains("migrating database"));
+
+    let turns = [Turn::new()];
+    let transcript = Transcript::create(machine.home(), Agent::Claude, project.path(), &turns);
+    db.execute_batch("COMMIT;").unwrap();
+    machine.wait_until_said(&transcript.id, &said(&turns));
+    machine.run(&["daemon", "stop"]);
+    daemon.wait();
+}
+
 /// Turning capture on in the config takes effect in the running daemon, which captures the
 /// sessions the agents work in from then on. One they wrote while it was off is history, left
 /// alone until the agent goes on with it, and then captured whole; or until `atuin threads
@@ -301,7 +325,7 @@ fn capture_starts_when_the_config_turns_it_on(
     project: TempDir,
     #[values(Agent::Claude, Agent::Hermes, Agent::Kiro)] agent: Agent,
 ) {
-    let mut machine = Machine::with_config("", "capture = false\n");
+    let mut machine = Machine::with_config("", "enabled = false\n");
     machine.start_daemon();
     let old: Vec<Turn> = (0..2).map(|_| Turn::new()).collect();
     let resumed = Transcript::create(machine.home(), agent, project.path(), &old[..1]);
@@ -312,7 +336,7 @@ fn capture_starts_when_the_config_turns_it_on(
     assert_eq!(machine.sessions(), Vec::<serde_json::Value>::new(), "captured while off");
 
     let config = machine.env.config_file();
-    let on = std::fs::read_to_string(&config).unwrap().replace("capture = false", "capture = true");
+    let on = std::fs::read_to_string(&config).unwrap().replace("enabled = false", "enabled = true");
     std::fs::write(&config, on).unwrap();
     // Longer than the daemon takes to see the config change.
     std::thread::sleep(std::time::Duration::from_secs(3));
@@ -326,6 +350,167 @@ fn capture_starts_when_the_config_turns_it_on(
 
     machine.run(&["threads", "import"]);
     machine.wait_until_said(&untouched.id, &said(&idle));
+}
+
+/// The second Antigravity app may start for the first time while the daemon is already
+/// capturing the first one's sessions.
+#[rstest]
+#[case::cli_first("antigravity-cli", "antigravity")]
+#[case::desktop_first("antigravity", "antigravity-cli")]
+fn antigravity_imports_and_watches_both_apps(#[case] first: &str, #[case] second: &str) {
+    let mut machine = Machine::new();
+    std::os::unix::fs::symlink("/usr/bin/false", machine.home().join("bin").joined("agy")).unwrap();
+    let gemini = machine.home().join(".gemini");
+    let write = |app: &str, id: &str, text: &str| {
+        let logs = gemini.join(app).joined("brain").joined(id).joined(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.joined("transcript_full.jsonl");
+        let line = serde_json::json!({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+            "created_at": "2026-11-20T04:35:43Z", "content": text,
+        });
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        path
+    };
+    let old = write(first, "older", "past conversation");
+    std::fs::File::open(old).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    machine.start_daemon();
+    assert!(machine.sessions().is_empty());
+    machine.run(&["threads", "import", "--harness", "antigravity"]);
+    assert_eq!(machine.said("older"), ["past conversation"]);
+
+    for app in [first, second] {
+        let id = atuin_common::utils::uuid_v7().to_string();
+        let text = word();
+        write(app, &id, &text);
+        machine.wait_until_said(&id, std::slice::from_ref(&text));
+        assert_eq!(machine.session(&id).unwrap()["harness"], "antigravity");
+        assert!(finds(&machine, &text, &id));
+
+        let (stdout, stderr) = succeeded(&machine.resume(&[&id, "--print"], machine.home()));
+        let agy = if app == "antigravity" {
+            "agy --app_data_dir=antigravity"
+        } else {
+            "agy"
+        };
+        assert!(
+            stdout.trim().ends_with(&format!("{agy} --conversation {id}")),
+            "{stdout} {stderr}"
+        );
+    }
+
+    let repeat = machine.run(&["threads", "import", "--harness", "agy", "--style", "json"]);
+    let repeat: serde_json::Value = serde_json::from_str(&repeat).unwrap();
+    assert_eq!(repeat["summary"]["sessions"], 3);
+    assert_eq!(repeat["summary"]["imported"], 0);
+    assert_eq!(repeat["summary"]["failed"], 0);
+}
+
+/// Grok Build 2.0 ("unified") keeps each session in its agent host's store, whose directory may
+/// appear only once the daemon runs: captured as its turns land, each call with what it was given
+/// and returned and its reasoning kept only as a marker, and resumed as itself where it ran.
+#[rstest]
+fn a_grok_build_2_session_is_captured_and_resumes(machine: Machine, project: TempDir) {
+    let turns = [Turn::new()];
+    let mut session = GrokHostSession::create(machine.home(), project.path(), &turns);
+    machine.wait_until_said(&session.id, &said(&turns));
+    let show = machine.show(&session.id);
+    assert_eq!(machine.session(&session.id).unwrap()["harness"], "grok");
+    let calls = ai::calls_in(&show);
+    assert_eq!(calls.len(), 1, "{calls:#?}");
+    assert_eq!(calls[0].name, "Shell");
+    assert!(calls[0].input.contains(&turns[0].command), "{calls:#?}");
+    assert!(calls[0].output.contains(&turns[0].output), "{calls:#?}");
+    assert!(!show.to_string().contains(&turns[0].thinking), "reasoning was captured: {show}");
+
+    let more = [Turn::new()];
+    session.append(&more);
+    machine.wait_until_said(&session.id, &said(&[turns, more].concat()));
+
+    let (stdout, stderr) = succeeded(&machine.resume(&[&session.id, "--print"], machine.home()));
+    let want = format!(
+        "cd -- {} && grok --resume {}",
+        quote::sh(project.path().to_str().unwrap()),
+        session.id
+    );
+    assert_eq!(stdout.trim(), want, "{stderr}");
+}
+
+/// A Grok Build 2.0 session restored on another machine and gone on with there catches up on the
+/// machine it came from: the rows are written into its agent host's store, which reads them back
+/// as the rows they are.
+#[rstest]
+fn a_grok_build_2_session_gone_on_with_elsewhere_catches_up_where_it_came_from(project: TempDir) {
+    let server = SyncServer::start();
+    let (there, here) = Machine::pair_syncing(&server, 1, "enabled = true\n");
+    let mut turns = vec![Turn::new()];
+    let original = GrokHostSession::create(there.home(), project.path(), &turns);
+    here.wait_until_said(&original.id, &said(&turns));
+    succeeded(&here.resume(&[&original.id, "--print"], here.home()));
+    let restored = Transcript::find(here.home(), Agent::Grok, &original.id).unwrap();
+
+    turns.push(Turn::new());
+    restored.append(project.path(), &turns[1..]);
+    there.wait_until_said(&original.id, &said(&turns));
+    // Refused while Grok Build holds the session's writer lock, as it does while it runs it.
+    let writers = there.home().join(".grok/agent-host/session-writers");
+    std::fs::create_dir_all(&writers).unwrap();
+    let lock = std::fs::File::create(writers.joined(format!("{}.lock", original.id))).unwrap();
+    lock.lock().unwrap();
+    let stderr = ai::failed(&there.resume(&[&original.id, "--print"], there.home()));
+    assert!(stderr.contains("running this session"), "{stderr}");
+    assert!(!ai::holds_in_order(&original.read(), &said(&turns)), "caught up while held");
+    drop(lock);
+    let (stdout, stderr) = succeeded(&there.resume(&[&original.id, "--print"], there.home()));
+    let caught_up =
+        Regex::new(&format!(r"^atuin: caught up: \d+ messages? from {}\n$", here.short_host()));
+    assert!(caught_up.unwrap().is_match(&stderr), "{stderr}");
+    assert!(stdout.contains(&format!("grok --resume {}", original.id)), "{stdout}");
+    assert!(ai::holds_in_order(&original.read(), &said(&turns)), "not caught up");
+
+    let (_, stderr) = succeeded(&there.resume(&[&original.id, "--print"], there.home()));
+    assert_eq!(stderr, "", "caught up twice");
+    let messages = there.show(&original.id)["messages"].to_string();
+    assert_eq!(messages.matches(turns[1].reply.as_str()).count(), 1, "read back twice");
+}
+
+/// A Grok Build 2.0 session that went another way than its copy on another machine switches to
+/// the copy's branch when asked: its store is cut back to where they parted and the branch
+/// written after it, the store as it was kept whole as a backup.
+#[rstest]
+fn a_diverged_grok_build_2_session_switches_to_the_other_branch(project: TempDir) {
+    let server = SyncServer::start();
+    let (there, here) = Machine::pair_syncing(&server, 1, "enabled = true\n");
+    let turns = vec![Turn::new()];
+    let mut original = GrokHostSession::create(there.home(), project.path(), &turns);
+    here.wait_until_said(&original.id, &said(&turns));
+    succeeded(&here.resume(&[&original.id, "--print"], here.home()));
+    let restored = Transcript::find(here.home(), Agent::Grok, &original.id).unwrap();
+
+    let (ours, theirs) = (Turn::new(), Turn::new());
+    original.append(std::slice::from_ref(&ours));
+    restored.append(project.path(), std::slice::from_ref(&theirs));
+    ai::wait("both branches", || {
+        let show = there.show(&original.id).to_string();
+        show.contains(&theirs.reply) && show.contains(&ours.reply)
+    });
+
+    let (_, stderr) =
+        succeeded(&there.resume(&[&original.id, "--switch", "--print"], there.home()));
+    assert!(
+        stderr.starts_with(&format!("atuin: switched to {}'s branch: ", here.short_host())),
+        "{stderr}"
+    );
+    let backup = stderr
+        .split("(your copy is at ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .unwrap_or_else(|| panic!("no backup named: {stderr}"));
+    assert!(std::fs::read(backup).unwrap().starts_with(b"SQLite format 3\0"), "{backup}");
+    let text = original.read();
+    let switched = [said(&turns), said(std::slice::from_ref(&theirs))].concat();
+    assert!(ai::holds_in_order(&text, &switched), "not switched:\n{text}");
+    assert!(!text.contains(&ours.reply), "our branch is still in it:\n{text}");
 }
 
 /// The command `atuin threads resume --print` prints to resume `transcript` in its own agent, from
@@ -345,10 +530,10 @@ fn resume_line(transcript: &Transcript, cwd: &Path) -> String {
         Agent::Pi => vec!["--session", transcript.path.to_str().unwrap()],
     };
     let mut line =
-        format!("cd -- {} && {}", quote(cwd.to_str().unwrap()), transcript.agent.program());
+        format!("cd -- {} && {}", quote::sh(cwd.to_str().unwrap()), transcript.agent.program());
     for arg in args {
         line.push(' ');
-        line.push_str(&quote(arg));
+        line.push_str(&quote::sh(arg));
     }
     line
 }
@@ -574,7 +759,7 @@ fn a_session_from_another_machine_restores_as_the_same_session(
 #[rstest]
 fn a_session_synced_by_hand_is_listed_at_once(project: TempDir) {
     let server = SyncServer::start();
-    let (there, here) = Machine::pair_syncing(&server, 0, "capture = true\n");
+    let (there, here) = Machine::pair_syncing(&server, 0, "enabled = true\n");
     let turns = [Turn::new()];
     let original = Transcript::create(there.home(), Agent::Claude, project.path(), &turns);
     there.wait_until_said(&original.id, &said(&turns));
@@ -591,6 +776,103 @@ fn a_session_synced_by_hand_is_listed_at_once(project: TempDir) {
     assert_eq!(there.session(&original.id).unwrap()["host"], host, "not its own machine's");
     let listed = here.session(&original.id).expect("not listed once synced");
     assert_eq!(listed["host"], host, "not the other machine's");
+}
+
+#[rstest]
+fn thread_deletion_syncs_and_survives_recapture_and_rebuild(project: TempDir) {
+    let server = SyncServer::start();
+    let mut first = Machine::registered(&server);
+    let key = first.run(&["key", "--base64"]);
+    let second = Machine::logged_in(&server, &first, key.trim());
+    let turns = [Turn::new(), Turn::new()];
+    let thread = Transcript::create(first.home(), Agent::Claude, project.path(), &turns);
+    let one = Transcript::create(first.home(), Agent::Pi, project.path(), &turns);
+    let two = Transcript::create(first.home(), Agent::Pi, project.path(), &turns);
+    for id in [&thread.id, &one.id, &two.id] {
+        first.wait_until_said(id, &said(&turns));
+    }
+    first.run(&["sync"]);
+    second.run(&["sync"]);
+    let id = &thread.id;
+    second.wait_until_said(id, &said(&turns));
+    let show = second.show(id);
+    let message = show["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user" && m.to_string().contains(&turns[0].prompt))
+        .unwrap();
+    let full = message["id"].as_str().unwrap();
+    let suffix = &full[full.len() - 8..];
+    assert!(second.run(&["threads", "show", id]).contains(suffix));
+    second.run(&["threads", "delete", id, "--message", full, "--dry-run"]);
+    assert_eq!(second.show(id), show);
+    second.run(&["threads", "delete", id, "--message", suffix, "--yes"]);
+    let preview = second.run(&[
+        "threads",
+        "delete",
+        "--workspace",
+        project.path().to_str().unwrap(),
+        "--harness",
+        "pi",
+        "--dry-run",
+    ]);
+    assert!(preview.contains("Would delete 2 threads"), "{preview}");
+    assert_eq!(second.sessions().len(), 3);
+    second.run(&["threads", "delete", &one.id, &two.id, &one.id, "--yes"]);
+    let verify = |machine: &Machine| {
+        assert_eq!(machine.sessions().len(), 1);
+        assert_eq!(machine.said(id), &said(&turns)[1..]);
+        assert!(!finds(machine, last_word(&turns[0].prompt), id));
+        assert!(finds(machine, last_word(&turns[1].prompt), id));
+    };
+    verify(&second);
+    second.run(&["sync"]);
+    first.run(&["sync"]);
+    verify(&first);
+    first.stop_daemon();
+    one.append(project.path(), &[Turn::new()]);
+    first.start_daemon();
+    first.run(&["threads", "import"]);
+    verify(&first);
+    first.run(&["store", "rebuild", "threads"]);
+    verify(&first);
+    let fresh = Machine::logged_in(&server, &first, key.trim());
+    fresh.run(&["sync"]);
+    verify(&fresh);
+}
+
+#[rstest]
+fn thread_deletion_checks_the_entire_selection_before_writing(machine: Machine, project: TempDir) {
+    let turns = [Turn::new()];
+    let thread = Transcript::create(machine.home(), Agent::Claude, project.path(), &turns);
+    machine.wait_until_said(&thread.id, &said(&turns));
+    for args in [
+        vec!["--yes"],
+        vec!["latest"],
+        vec!["latest", "missing", "--yes"],
+        vec!["latest", "--harness", "pi", "--yes"],
+        vec!["--all", "--harness", "pi", "--yes"],
+        vec!["--all", "--message", "00000000", "--yes"],
+        vec!["--all", "--dry-run", "--yes"],
+        vec!["latest", "--message", "bad", "--yes"],
+        vec!["latest", "--message", "00000000000000000000000000000000", "--yes"],
+        vec!["latest", &thread.id, "--message", "00000000", "--yes"],
+    ] {
+        let mut command = vec!["threads", "delete"];
+        command.extend(args);
+        ai::failed(&machine.atuin(&command).output().unwrap());
+        assert_eq!(machine.said(&thread.id), said(&turns));
+    }
+    let preview = machine.run(&["threads", "delete", "--all", "--dry-run"]);
+    assert!(preview.contains("Would delete thread"), "{preview}");
+    let empty = machine.run(&["threads", "delete", "--before", "1970-01-01T00:00:00Z", "--yes"]);
+    assert!(empty.contains("No matching threads"), "{empty}");
+    assert_eq!(machine.said(&thread.id), said(&turns));
+    machine.run(&["threads", "delete", "latest", "--yes"]);
+    assert!(machine.sessions().is_empty());
+    machine.run(&["threads", "import"]);
+    assert!(machine.sessions().is_empty());
 }
 
 /// A copy behind the session's other machine catches up with it as it resumes, saying so, and
@@ -636,7 +918,7 @@ fn a_session_gone_on_with_elsewhere_catches_up_where_it_came_from(
 ) {
     let server = SyncServer::start();
     let (there, here) =
-        Machine::pair_syncing(&server, 1, "capture = true\ncapture_tools = false\n");
+        Machine::pair_syncing(&server, 1, "enabled = true\ncapture_tools = false\n");
     let mut turns = vec![Turn::new()];
     let original = Transcript::create(there.home(), agent, project.path(), &turns);
     here.wait_until_said(&original.id, &said(&turns));
@@ -790,7 +1072,7 @@ fn a_restored_fork_stays_a_fork(
 #[rstest]
 fn an_imported_restored_fork_stays_a_fork(project: TempDir) {
     let server = SyncServer::start();
-    let (there, here) = Machine::pair_as(&server, 1, ["capture = true\n", "capture = false\n"]);
+    let (there, here) = Machine::pair_as(&server, 1, ["enabled = true\n", "enabled = false\n"]);
     let turns = vec![Turn::new()];
     let original = Transcript::create(there.home(), Agent::Claude, project.path(), &turns);
     there.wait_until_said(&original.id, &said(&turns));
@@ -983,29 +1265,23 @@ fn forking_a_session_leaves_it_and_links_the_fork(
 /// carries the conversation on, each shell command now that agent's own shell tool with what it
 /// printed, and only the reasoning left out. With nothing turned into notes, the status line just
 /// says where it continues. It is linked to the original as its continuation, and resumed.
+///
+/// Each agent is a source and a target at least once, except that opencode is only a source: its
+/// stand-in can't import a session. The unit tests of `atuin_common`'s `continuation` cover every
+/// pair.
 #[rstest]
 #[case::claude_to_codex(Agent::Claude, Agent::Codex)]
-#[case::claude_to_pi(Agent::Claude, Agent::Pi)]
 #[case::claude_to_copilot(Agent::Claude, Agent::Copilot)]
 #[case::claude_to_kiro(Agent::Claude, Agent::Kiro)]
 #[case::codex_to_claude(Agent::Codex, Agent::Claude)]
-#[case::codex_to_kiro(Agent::Codex, Agent::Kiro)]
-#[case::copilot_to_claude(Agent::Copilot, Agent::Claude)]
 #[case::copilot_to_pi(Agent::Copilot, Agent::Pi)]
 #[case::claude_to_grok(Agent::Claude, Agent::Grok)]
-#[case::grok_to_claude(Agent::Grok, Agent::Claude)]
 #[case::grok_to_codex(Agent::Grok, Agent::Codex)]
-#[case::codex_to_grok(Agent::Codex, Agent::Grok)]
-#[case::codex_to_pi(Agent::Codex, Agent::Pi)]
 #[case::hermes_to_claude(Agent::Hermes, Agent::Claude)]
-#[case::hermes_to_codex(Agent::Hermes, Agent::Codex)]
 #[case::claude_to_hermes(Agent::Claude, Agent::Hermes)]
-#[case::codex_to_hermes(Agent::Codex, Agent::Hermes)]
 #[case::kiro_to_claude(Agent::Kiro, Agent::Claude)]
-#[case::opencode_to_claude(Agent::Opencode, Agent::Claude)]
 #[case::opencode_to_codex(Agent::Opencode, Agent::Codex)]
 #[case::pi_to_claude(Agent::Pi, Agent::Claude)]
-#[case::pi_to_codex(Agent::Pi, Agent::Codex)]
 fn continuing_in_another_agent_carries_the_conversation(
     machine: Machine,
     project: TempDir,
@@ -1076,4 +1352,469 @@ fn a_huge_message_reads_back(machine: Machine, project: TempDir) {
     turns[0].prompt = format!("{} {}", "x".repeat(9 << 19), turns[0].prompt);
     let transcript = Transcript::create(machine.home(), Agent::Claude, project.path(), &turns);
     machine.wait_until_said(&transcript.id, &said(&turns));
+}
+
+#[rstest]
+#[case::none(&["threads", "setup"], "No supported agents")]
+#[case::unknown(&["threads", "setup", "unknown-agent"], "unknown-agent")]
+#[case::missing(&["threads", "setup", "claude-code"], "Claude Code")]
+fn threads_setup_rejects_an_unavailable_agent(#[case] args: &[&str], #[case] expected: &str) {
+    let env = common::FreshEnv::new();
+    let result = env.atuin(args).env("PATH", env.home().join("bin")).output().unwrap();
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(error.contains(expected), "{error}");
+    assert!(!env.config_file().exists());
+    assert!(!env.socket().exists());
+}
+
+struct SetupHome(common::FreshEnv);
+
+impl SetupHome {
+    fn existing(&self, agent: Agent) -> Transcript {
+        let home = self.0.home();
+        let transcript = Transcript::create(home, agent, home, &[Turn::new()]);
+        // Live capture allows two seconds of clock skew when checking modification times.
+        std::fs::File::options()
+            .write(true)
+            .open(&transcript.path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        transcript
+    }
+}
+
+impl Drop for SetupHome {
+    fn drop(&mut self) {
+        if self.0.socket().exists() {
+            let _ = self.0.atuin(&["daemon", "stop"]).output();
+        }
+    }
+}
+
+#[fixture]
+fn setup_home() -> SetupHome {
+    SetupHome(common::FreshEnv::new())
+}
+
+#[rstest]
+#[case::selected(&["threads", "setup", "--yes", "claude-code"], false)]
+#[case::all(&["threads", "setup", "--yes"], true)]
+fn threads_setup_imports_and_connects(
+    setup_home: SetupHome,
+    #[case] args: &[&str],
+    #[case] both: bool,
+) {
+    use std::fs;
+    let env = &setup_home.0;
+    let home = env.home();
+    let claude = setup_home.existing(Agent::Claude);
+    let codex = setup_home.existing(Agent::Codex);
+    let config = "auto_sync = false\nsearch_mode = 'prefix'\nbind_ctrl_r = \
+                  false\n[threads]\ncapture_tools = false\n";
+    env.write_config(config);
+    let init = home.join(".zshrc");
+    fs::write(&init, "eval \"$(atuin init zsh --disable-ctrl-r)\"").unwrap();
+    let hooks = home.join(".claude/settings.json");
+    fs::write(&hooks, r#"{"hooks":{"Stop":[]}}"#).unwrap();
+    let mcp = home.join(".claude.json");
+    fs::write(&mcp, r#"{"mcpServers":{"other":{"command":"keep"}}}"#).unwrap();
+    for run in 0..2 {
+        let mut cmd = env.atuin(args);
+        cmd.env("PATH", home.join("bin"));
+        let out = common::output(cmd);
+        assert!(out.contains("Restart") && out.contains('?'), "{out}");
+        assert!(!out.contains("[Y/n]") && !out.contains("[y/N]"), "{out}");
+        assert!(!out.contains("record"), "{out}");
+        if run == 0 {
+            assert!(out.contains("Claude Code 1"), "{out}");
+            assert_eq!(out.contains("Codex 1"), both, "{out}");
+            assert!(
+                out.contains(if both {
+                    "Imported 2 conversations"
+                } else {
+                    "Imported 1 conversation"
+                }),
+                "{out}"
+            );
+        } else {
+            assert!(out.contains("No new local conversations"), "{out}");
+        }
+        assert!(env.socket().exists());
+        let sessions = env.run(&["threads", "list", "--style", "json"]);
+        assert!(sessions.contains(&claude.id), "{sessions}");
+        assert_eq!(sessions.contains(&codex.id), both, "{sessions}");
+        let servers: serde_json::Value = serde_json::from_slice(&fs::read(&mcp).unwrap()).unwrap();
+        assert_eq!(servers["mcpServers"]["other"]["command"], "keep");
+        assert_eq!(servers["mcpServers"]["atuin"]["args"][0], "mcp");
+        assert_eq!(home.join(".codex/config.toml").exists(), both);
+        assert_eq!(fs::read_to_string(&hooks).unwrap(), r#"{"hooks":{"Stop":[]}}"#);
+        assert_eq!(
+            fs::read_to_string(&init).unwrap(),
+            "eval \"$(atuin init zsh --disable-ctrl-r)\""
+        );
+        let saved = fs::read_to_string(env.config_file()).unwrap();
+        assert!(saved.starts_with(config), "{saved}");
+        assert_eq!(saved.matches("enabled = true").count(), 2, "{saved}");
+        assert!(!env.atuin_home().joined("atuin.lua").exists());
+    }
+
+    let live = Transcript::create(home, Agent::Codex, home, &[Turn::new()]);
+    ai::wait_for("ongoing Codex capture", || {
+        let sessions = env.run(&["threads", "list", "--style", "json"]);
+        assert_eq!(sessions.contains(&codex.id), both, "{sessions}");
+        if sessions.contains(&live.id) {
+            Ok(())
+        } else {
+            Err(sessions)
+        }
+    });
+}
+
+#[rstest]
+#[case::selected(&["threads", "setup", "claude-code"], false)]
+#[case::all(&["threads", "setup"], true)]
+fn threads_setup_reports_an_unavailable_managed_daemon(#[case] args: &[&str], #[case] both: bool) {
+    let env = common::FreshEnv::new();
+    Agent::Claude.install(env.home());
+    Agent::Codex.install(env.home());
+    env.write_config("search_mode = 'prefix'\n[daemon]\nenabled = true\nautostart = false\n");
+    let result = env.atuin(args).env("PATH", env.home().join("bin")).output().unwrap();
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(error.contains("daemon"), "{error}");
+    let out = String::from_utf8_lossy(&result.stdout);
+    for scope in ["all supported agents", "MCP", "shell history", "output", "sync", "Claude Code"] {
+        assert!(out.contains(scope), "{out}");
+    }
+    assert_eq!(out.contains("Hub"), cfg!(feature = "octavo"), "{out}");
+    assert_eq!(out.contains("Codex"), both, "{out}");
+    assert!(!out.contains("Restart"));
+    assert!(env.home().join(".claude.json").is_file());
+    assert_eq!(env.home().join(".codex/config.toml").is_file(), both);
+    let saved = std::fs::read_to_string(env.config_file()).unwrap();
+    assert!(saved.contains("[threads]\nenabled = true"), "{saved}");
+    assert!(
+        saved.contains("autostart = false") && saved.contains("search_mode = 'prefix'"),
+        "{saved}"
+    );
+}
+
+#[rstest]
+#[case::syntax("invalid = [")]
+#[case::shape("mcp_servers = 3")]
+#[case::invalid_server("mcp_servers.atuin = 2")]
+fn threads_setup_validates_every_mcp_config_before_writing(#[case] config: &str) {
+    let env = common::FreshEnv::new();
+    Agent::Claude.install(env.home());
+    Agent::Codex.install(env.home());
+    let path = env.home().join(".codex/config.toml");
+    std::fs::write(&path, config).unwrap();
+    let result =
+        env.atuin(&["threads", "setup"]).env("PATH", env.home().join("bin")).output().unwrap();
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(error.contains("Codex") && error.contains("config.toml"), "{error}");
+    assert!(!env.config_file().exists());
+    assert!(!env.home().join(".claude.json").exists());
+    assert!(!env.socket().exists());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), config);
+}
+
+#[rstest]
+#[case("amp", ".config/amp/settings.json", "{}")]
+#[case("agy", ".gemini/config/mcp_config.json", "{}")]
+#[case("claude", ".claude.json", r#"{"mcpServers":{"other":{"command":"keep"}}}"#)]
+#[case("codex", ".codex/config.toml", "# keep\n")]
+#[case("copilot", ".copilot/mcp-config.json", "{}")]
+#[case("grok", ".grok/config.toml", "# keep\n")]
+#[case("hermes", ".hermes/config.yaml", "# keep\nmcp_servers:\n  other: {}\n")]
+#[case("kiro-cli", ".kiro/settings/mcp.json", "{}")]
+#[case("opencode", ".config/opencode/opencode.json", "{ // keep\n}")]
+#[case("pi", ".pi/agent/mcp.json", "{}")]
+#[case("omp", ".omp/agent/mcp.json", "{}")]
+#[case("vibe", ".vibe/config.toml", "# keep\n")]
+#[case("vibe", ".vibe/config.toml", "mcp_servers = [] # keep\n")]
+#[case("hermes", ".hermes/config.yaml", "mcp_servers: {} # keep\n")]
+#[case("codex", ".codex/config.toml", "mcp_servers = { other = { command = 'keep' } }\n")]
+fn threads_setup_writes_local_mcp_once(
+    #[case] program: &str,
+    #[case] path: &str,
+    #[case] original: &str,
+) {
+    use std::fs;
+    let env = common::FreshEnv::new();
+    env.write_config("[daemon]\nenabled = true\nautostart = false\n");
+    let bin = env.home().join("bin");
+    std::os::unix::fs::symlink("/usr/bin/false", bin.join(program)).unwrap();
+    let config = env.home().join(path);
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, original).unwrap();
+    let run = |expected: &str| {
+        let result = env.atuin(&["threads", "setup"]).env("PATH", &bin).output().unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("daemon"), "{error}");
+        let out = String::from_utf8_lossy(&result.stdout);
+        assert!(out.contains(expected), "{out}");
+        if program == "amp" {
+            assert!(out.contains("no local transcripts") && out.contains("plugin"), "{out}");
+        }
+        let saved = fs::read_to_string(&config).unwrap();
+        assert!(saved.contains("atuin") && saved.contains("mcp"), "{saved}");
+        if original.contains("keep") {
+            assert!(saved.contains("keep"), "{saved}");
+        }
+        saved
+    };
+    assert_eq!(run("Registered MCP"), run("Kept existing MCP"));
+}
+
+#[rstest]
+fn threads_setup_registers_a_shared_pi_config_once() {
+    use std::fs;
+    let env = common::FreshEnv::new();
+    env.write_config("[daemon]\nenabled = true\nautostart = false\n");
+    let bin = env.home().join("bin");
+    for program in ["pi", "omp"] {
+        std::os::unix::fs::symlink("/usr/bin/false", bin.join(program)).unwrap();
+    }
+    let shared = env.home().join("shared");
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(shared.join("mcp.json"), "{}").unwrap();
+    let result = env
+        .atuin(&["threads", "setup"])
+        .env("PATH", &bin)
+        .env("PI_CODING_AGENT_DIR", &shared)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("daemon") && !error.contains("Cannot save"), "{error}");
+    let out = String::from_utf8_lossy(&result.stdout);
+    assert!(out.contains("Registered MCP for") && out.contains(" and "), "{out}");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(shared.join("mcp.json")).unwrap()).unwrap();
+    assert_eq!(saved["mcpServers"]["atuin"]["args"][0], "mcp");
+}
+
+#[rstest]
+fn threads_setup_rejects_disabled_capture(
+    #[values("ATUIN_THREADS__ENABLED", "ATUIN_DAEMON__ENABLED")] variable: &str,
+) {
+    let env = common::FreshEnv::new();
+    Agent::Claude.install(env.home());
+    let result =
+        env.atuin(&["threads", "setup", "claude-code"]).env(variable, "false").output().unwrap();
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(error.contains(variable), "{error}");
+    assert!(!env.config_file().exists());
+    assert!(!env.home().join(".claude.json").exists());
+}
+
+#[rstest]
+fn threads_setup_redirected(setup_home: SetupHome) {
+    let env = &setup_home.0;
+    let transcript = setup_home.existing(Agent::Claude);
+    let mut cmd = env.atuin(&["threads", "setup"]);
+    cmd.env("PATH", env.home().join("bin"));
+    let out = common::output(cmd);
+    assert!(out.contains("Claude Code 1") && out.contains("estimate"), "{out}");
+    assert!(!out.contains("[Y/n]") && !out.contains("[y/N]"), "{out}");
+    assert!(!env.run(&["threads", "list", "--style", "json"]).contains(&transcript.id));
+    assert!(env.home().join(".claude.json").exists());
+}
+
+#[rstest]
+#[case("n", "y", false, true)]
+#[case("", "", true, false)]
+fn threads_setup_terminal(
+    setup_home: SetupHome,
+    #[case] import: &str,
+    #[case] sync: &str,
+    #[case] imported: bool,
+    #[case] handoff: bool,
+) {
+    let env = &setup_home.0;
+    let transcript = setup_home.existing(Agent::Claude);
+    let spawn = || {
+        pty::PtyShell::spawn(
+            Path::new(env!("CARGO_BIN_EXE_atuin")),
+            &["threads".into(), "setup".into()],
+            env,
+            &std::collections::BTreeMap::from([
+                ("PATH".into(), env.home().join("bin").display().to_string()),
+                ("ATUIN_AUTO_SYNC".into(), "true".into()),
+            ]),
+        )
+    };
+    let mut term = spawn();
+    let screen = term.wait_for("Import existing conversations? [Y/n]");
+    assert!(screen.contains("Claude Code 1") && screen.contains("sync"), "{screen}");
+    term.send_str(import);
+    term.send_enter();
+    let screen = term.wait_for("Sync your threads across machines? [y/N]");
+    assert!(screen.contains("shell history") && screen.contains("encrypted"), "{screen}");
+    term.send_str(sync);
+    term.send_enter();
+    assert!(term.wait_for_exit().success());
+    assert_eq!(term.screen().contains("atuin login"), handoff);
+    assert!(env.home().join(".claude.json").exists());
+    assert!(!env.atuin_home().joined("atuin.lua").exists());
+    assert_eq!(env.run(&["threads", "list", "--style", "json"]).contains(&transcript.id), imported);
+    if imported {
+        let mut again = spawn();
+        assert!(again.wait_for_exit().success());
+        assert!(!again.screen().contains("[y/N]") && !again.screen().contains("[Y/n]"));
+    } else {
+        let live = Transcript::create(env.home(), Agent::Claude, env.home(), &[Turn::new()]);
+        ai::wait_for("capture after declining import", || {
+            let sessions = env.run(&["threads", "list", "--style", "json"]);
+            assert!(!sessions.contains(&transcript.id), "{sessions}");
+            sessions.contains(&live.id).then_some(()).ok_or(sessions)
+        });
+    }
+}
+
+#[rstest]
+fn threads_setup_detects_config_and_preserves_custom_sync() {
+    let env = common::FreshEnv::new();
+    let config = "sync_address = 'https://example.invalid'\n[sync]\nmode = \
+                  'download'\n[daemon]\nenabled = true\nautostart = false\n";
+    env.write_config(config);
+    std::fs::write(env.home().join(".claude.json"), "{}").unwrap();
+    let result =
+        env.atuin(&["threads", "setup"]).env("PATH", env.home().join("bin")).output().unwrap();
+    let out = String::from_utf8_lossy(&result.stdout);
+    assert!(out.contains("Claude Code") && out.contains("download"), "{out}");
+    assert!(std::fs::read_to_string(env.home().join(".claude.json")).unwrap().contains("atuin"));
+    assert!(std::fs::read_to_string(env.config_file()).unwrap().starts_with(config));
+}
+
+#[cfg(feature = "octavo")]
+#[rstest]
+fn threads_setup_discloses_existing_hub_uploads() {
+    let env = common::FreshEnv::new();
+    env.write_config("[daemon]\nenabled = true\nautostart = false\n");
+    let policy = "-- atuin:version=1\natuin.config = { upload = { threads = true } }\n";
+    let path = env.atuin_home().joined("atuin.lua");
+    std::fs::write(&path, policy).unwrap();
+    Agent::Claude.install(env.home());
+    let result = env
+        .atuin(&["threads", "setup", "--yes"])
+        .env("PATH", env.home().join("bin"))
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        out.contains("Hub can automatically upload imported and new")
+            && out.contains("MCP queries"),
+        "{out}"
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), policy);
+}
+
+#[rstest]
+#[case::all(&["threads", "setup"], true)]
+#[case::yes(&["threads", "setup", "--yes"], true)]
+#[case::pi(&["threads", "setup", "pi", "--yes"], false)]
+fn threads_setup_mods(#[case] args: &[&str], #[case] all: bool) {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = common::FreshEnv::new();
+    let home = env.home();
+    let bin = home.join("bin");
+    for name in ["claude", "codex", "opencode", "pi", "omp", "node"] {
+        let program = bin.join(name);
+        fs::write(&program, r#"#!/bin/sh
+echo "$0 $*" >> calls
+case "$0 $1 $2" in
+    *"pi install "*) printf '{"packages":["%s"]}' "$2" > .pi/agent/settings.json ;;
+    *"codex plugin add") printf '\n[plugins."atuin@atuin-local"]\nenabled = true\n' >> .codex/config.toml ;;
+    *"opencode --version "*) echo 2.0.0 ;;
+esac
+"#).unwrap();
+        fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    env.write_config(
+        "[daemon]\nenabled = true\nautostart = false\n[threads]\ncapture_tools = false\n",
+    );
+    fs::create_dir_all(home.join(".pi/agent")).unwrap();
+    let hooks = home.join(".claude/settings.json");
+    fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+    let original = r#"{"hooks":{"PreToolUse":[{"matcher":"keep"}]}}"#;
+    fs::write(&hooks, original).unwrap();
+    let config = home.join(".config/opencode/opencode.json");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, r#"{"plugins":["keep"]}"#).unwrap();
+    let run = || {
+        let result = env.atuin(args).env("PATH", &bin).output().unwrap();
+        assert!(String::from_utf8_lossy(&result.stderr).contains("daemon"));
+        let out = String::from_utf8(result.stdout).unwrap();
+        let mods = cfg!(feature = "ai-harness");
+        assert_eq!(home.join(".pi/agent/modkit/atuin/settings.json").exists(), mods, "{out}");
+        assert_eq!(home.join(".codex/modkit/atuin/settings.json").exists(), mods && all, "{out}");
+        assert_eq!(home.join(".claude.json").exists(), all);
+        assert_eq!(fs::read_to_string(&hooks).unwrap(), original);
+        assert!(!home.join(".codex/hooks.json").exists());
+        assert!(!home.join(".pi/agent/extensions/atuin.ts").exists());
+        assert!(!home.join(".config/opencode/plugins/atuin.ts").exists());
+        assert!(!home.join(".zshrc").exists());
+        let saved = fs::read_to_string(env.config_file()).unwrap();
+        assert!(saved.contains("capture_tools = false") && !saved.contains("[shell]"), "{saved}");
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        assert_eq!(json["plugins"][0], "keep");
+        assert_eq!(
+            json["plugins"].as_array().unwrap().len(),
+            1 + usize::from(all && mods),
+            "{out}"
+        );
+        if mods && all {
+            assert!(out.contains("omp") && out.contains("unsupported"), "{out}");
+            assert!(json["mcp"]["atuin"].is_object());
+        }
+        json
+    };
+    assert_eq!(run(), run());
+    let calls = fs::read_to_string(home.join("calls")).unwrap_or_default();
+    assert_eq!(
+        calls.contains("claude plugin install atuin@atuin-local"),
+        all && cfg!(feature = "ai-harness"),
+        "{calls}"
+    );
+    assert_eq!(
+        calls.matches("/pi install ").count(),
+        usize::from(cfg!(feature = "ai-harness")),
+        "{calls}"
+    );
+    assert_eq!(
+        calls.matches("/codex plugin add ").count(),
+        usize::from(all && cfg!(feature = "ai-harness")),
+        "{calls}"
+    );
+    assert!(!calls.contains("omp ") && !calls.contains("history"), "{calls}");
+}
+
+#[cfg(feature = "ai-harness")]
+#[rstest]
+fn threads_setup_skips_disabled_or_unavailable_mods() {
+    use std::fs;
+    let env = common::FreshEnv::new();
+    env.write_config("[daemon]\nenabled = true\nautostart = false\n");
+    let bin = env.home().join("bin");
+    for name in ["claude", "codex", "opencode"] {
+        std::os::unix::fs::symlink("/usr/bin/false", bin.join(name)).unwrap();
+    }
+    let settings = env.home().join(".claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let disabled = r#"{"enabledPlugins":{"atuin@atuin-local":false}}"#;
+    fs::write(&settings, disabled).unwrap();
+    let result = env.atuin(&["threads", "setup", "--yes"]).env("PATH", bin).output().unwrap();
+    let out = String::from_utf8(result.stdout).unwrap();
+    assert!(out.contains("Node") && out.contains("Codex"), "{out}");
+    assert!(out.contains("couldn't install") && out.contains("opencode"), "{out}");
+    assert_eq!(fs::read_to_string(settings).unwrap(), disabled);
+    assert!(!env.atuin_home().joined("integrations/ai-harness").exists());
+    assert!(env.home().join(".codex/config.toml").exists());
 }

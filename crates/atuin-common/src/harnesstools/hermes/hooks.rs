@@ -9,49 +9,60 @@
 //! enable` writes; that also loads it into a running gateway. Each profile is a home of its own,
 //! with its own `plugins/` and `config.yaml`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::super::InstallHookError;
+use super::super::{InstallHookError, plugin_with_executable};
 use super::cli::{HermesCli, HermesCommand};
 use super::home::InstallHome;
 use crate::path::PathBufExt as _;
+use crate::string::StringExt as _;
 
-const MANIFEST: &str = include_str!("../../../res/harnesstools/hermes/plugin.yaml");
-const PLUGIN: &str = include_str!("../../../res/harnesstools/hermes/__init__.py");
+const MANIFEST: &str = super::super::plugin_text!("hermes/plugin.yaml");
+const PLUGIN: &str = super::super::plugin_text!("hermes/__init__.py");
 
 /// The line of [`PLUGIN`] that install replaces with atuin's own path.
 const ATUIN_LINE: &str = r#"ATUIN = "atuin""#;
+
+/// The line of [`PLUGIN`] that install replaces with the variables atuin runs with.
+const ENV_LINE: &str = "ATUIN_ENV = {}";
 
 /// The plugin's name, which is also its directory's and what `hermes plugins enable` takes.
 const NAME: &str = "atuin";
 
 /// Write the plugin to `<home>/plugins/atuin/`, running `executable`, enable it, and return the
-/// plugin's directory. [`InstallHookError::AlreadyInstalled`] when the files already say exactly
-/// this.
+/// plugin's directory.
 ///
 /// `executable` is atuin by absolute path, since the gateway that runs hooks doesn't have the
-/// shell's `PATH`: the one `mcp::launch_path` gives, which
-/// outlasts a package manager's upgrade.
-pub async fn install(home: &InstallHome, executable: &Path) -> Result<PathBuf, InstallHookError> {
-    install_with(home.path(), executable, &HermesCommand::new(home)).await
+/// shell's `PATH`: the one [`launch_path`](crate::atuin_exe::launch_path) gives, which
+/// outlasts a package manager's upgrade. Nor does it have the shell's `ATUIN_` settings, so the
+/// plugin runs atuin with `env` ([`location_env`](crate::atuin_exe::location_env)) on top of
+/// the gateway's own.
+pub async fn install(
+    home: &InstallHome,
+    executable: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<PathBuf, InstallHookError> {
+    install_with(home.path(), executable, env, &HermesCommand::new(home)).await
 }
 
 /// [`install`], enabling the plugin with `hermes`.
 ///
 /// The plugin is enabled even when it was already written, so a rerun after a failed enable
-/// (Hermes not on `PATH` yet) finishes the job. A failed enable is not an error: the plugin is
+/// (Hermes not in `PATH` yet) finishes the job. A failed enable is not an error: the plugin is
 /// in place, so the user is told the command to run.
 async fn install_with(
     home: &Path,
     executable: &Path,
+    env: &BTreeMap<String, String>,
     hermes: &impl HermesCli,
 ) -> Result<PathBuf, InstallHookError> {
     let dir = home.join("plugins").joined(NAME);
     tokio::fs::create_dir_all(&dir).await?;
 
     // The manifest last: Hermes finds a plugin by it.
-    let files = [("__init__.py", plugin_source(executable)?), ("plugin.yaml", MANIFEST.to_owned())];
-    let mut changed = false;
+    let files =
+        [("__init__.py", plugin_source(executable, env)?), ("plugin.yaml", MANIFEST.to_owned())];
     for (name, contents) in files {
         let path = dir.join(name);
         match tokio::fs::read_to_string(&path).await {
@@ -61,7 +72,6 @@ async fn install_with(
             Err(err) => return Err(err.into()),
         }
         tokio::fs::write(&path, contents).await?;
-        changed = true;
     }
 
     let enable = ["plugins", "enable", NAME];
@@ -73,20 +83,57 @@ async fn install_with(
         );
     }
 
-    if changed {
-        Ok(dir)
-    } else {
-        Err(InstallHookError::AlreadyInstalled)
-    }
+    Ok(dir)
 }
 
-/// [`PLUGIN`] with `executable` in place of the bare `atuin`, as a Python string literal: a JSON
-/// string is one, escapes and all.
-fn plugin_source(executable: &Path) -> Result<String, InstallHookError> {
-    let path = executable
-        .to_str()
-        .ok_or_else(|| InstallHookError::NonUtf8Executable(executable.to_owned()))?;
-    Ok(PLUGIN.replacen(ATUIN_LINE, &format!("ATUIN = {}", serde_json::Value::from(path)), 1))
+/// Whether the plugin is in `<home>/plugins/atuin/`.
+pub async fn has(home: &Path) -> Result<bool, InstallHookError> {
+    let manifest = home.join("plugins").joined(NAME).joined("plugin.yaml");
+    Ok(tokio::fs::try_exists(manifest).await?)
+}
+
+/// Remove the plugin: `<home>/plugins/atuin/`, and its entries in `config.yaml`. `false` when it
+/// wasn't there.
+pub async fn uninstall(home: &InstallHome) -> Result<bool, InstallHookError> {
+    uninstall_with(home.path(), &HermesCommand::new(home)).await
+}
+
+/// [`uninstall`], with `hermes plugins remove`, which deletes the directory and takes the plugin
+/// out of `plugins.enabled` and `plugins.disabled` (`cmd_remove` in
+/// `hermes_cli/plugins_cmd_remove.py`). As with enabling it, a failed remove is no error: the
+/// directory goes anyway, so Hermes has nothing of it to load.
+async fn uninstall_with(home: &Path, hermes: &impl HermesCli) -> Result<bool, InstallHookError> {
+    let dir = home.join("plugins").joined(NAME);
+    if !tokio::fs::try_exists(&dir).await? {
+        return Ok(false);
+    }
+    let remove = ["plugins", "remove", NAME];
+    if let Err(err) = hermes.run(&remove).await {
+        crate::userio::log::warn!(
+            "hermes-plugin-remove-failed",
+            error = err.to_string(),
+            command = hermes.command_line(&remove)
+        );
+    }
+    // Gone already when Hermes removed it.
+    match tokio::fs::remove_dir_all(&dir).await {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+        _ => {}
+    }
+    Ok(true)
+}
+
+/// [`PLUGIN`] with `executable` in place of the bare `atuin` and `env` in place of the empty
+/// mapping, as Python literals: a JSON string is one, escapes and all, and so is a JSON object of
+/// strings.
+fn plugin_source(
+    executable: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<String, InstallHookError> {
+    let env = serde_json::to_string(env).expect("a map of strings is JSON");
+    let mut source = plugin_with_executable(PLUGIN, ATUIN_LINE, executable)?;
+    source.replace_within(ENV_LINE, "{}", &env).expect("the plugin has the env line");
+    Ok(source)
 }
 
 #[cfg(test)]
@@ -101,8 +148,12 @@ mod tests {
     }
 
     #[rstest]
-    fn the_plugin_names_atuin_once() {
-        assert_eq!(PLUGIN.matches(ATUIN_LINE).count(), 1);
+    fn the_plugin_registers_the_prompt_hook_with_the_feature() {
+        assert_eq!(
+            PLUGIN.contains(r#"ctx.register_hook("pre_llm_call", _on_pre_llm_call)"#),
+            cfg!(feature = "prompt-hook"),
+            "{PLUGIN}"
+        );
     }
 
     #[rstest]
@@ -112,7 +163,9 @@ mod tests {
         let hermes = FakeHermes::default();
 
         let dir =
-            install_with(home.path(), Path::new("/opt/atuin/bin/atuin"), &hermes).await.unwrap();
+            install_with(home.path(), Path::new("/opt/atuin/bin/atuin"), &BTreeMap::new(), &hermes)
+                .await
+                .unwrap();
 
         assert_eq!(dir, home.path().join("plugins").joined("atuin"));
         assert_eq!(read(&dir.join("plugin.yaml")), MANIFEST);
@@ -122,6 +175,36 @@ mod tests {
         assert_eq!(hermes.ran(), ["plugins enable atuin"]);
     }
 
+    /// Taken out, the plugin goes through Hermes, and its directory with it; again, there's
+    /// nothing to do.
+    #[rstest]
+    #[tokio::test]
+    async fn uninstall_removes_the_plugin_through_hermes() {
+        let home = tempfile::tempdir().unwrap();
+        let hermes = FakeHermes::default();
+        let atuin = Path::new("/opt/atuin/bin/atuin");
+        install_with(home.path(), atuin, &BTreeMap::new(), &hermes).await.unwrap();
+        assert!(has(home.path()).await.unwrap());
+
+        assert!(uninstall_with(home.path(), &hermes).await.unwrap());
+        assert!(!has(home.path()).await.unwrap());
+        assert!(!home.path().join("plugins").joined("atuin").exists());
+        assert_eq!(hermes.ran(), ["plugins enable atuin", "plugins remove atuin"]);
+        assert!(!uninstall_with(home.path(), &hermes).await.unwrap());
+    }
+
+    /// Without `hermes`, the directory goes all the same.
+    #[rstest]
+    #[tokio::test]
+    async fn uninstall_without_hermes_removes_the_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let atuin = Path::new("/opt/atuin/bin/atuin");
+        install_with(home.path(), atuin, &BTreeMap::new(), &FakeHermes::default()).await.unwrap();
+
+        assert!(uninstall_with(home.path(), &FakeHermes::missing()).await.unwrap());
+        assert!(!has(home.path()).await.unwrap());
+    }
+
     /// The same files again change nothing, but the plugin is enabled again, in case it wasn't.
     #[rstest]
     #[tokio::test]
@@ -129,13 +212,10 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let hermes = FakeHermes::default();
         let atuin = Path::new("/opt/atuin/bin/atuin");
-        let dir = install_with(home.path(), atuin, &hermes).await.unwrap();
+        let dir = install_with(home.path(), atuin, &BTreeMap::new(), &hermes).await.unwrap();
         let written = read(&dir.join("__init__.py"));
 
-        assert!(matches!(
-            install_with(home.path(), atuin, &hermes).await,
-            Err(InstallHookError::AlreadyInstalled)
-        ));
+        install_with(home.path(), atuin, &BTreeMap::new(), &hermes).await.unwrap();
         assert_eq!(read(&dir.join("__init__.py")), written);
         assert_eq!(hermes.ran(), ["plugins enable atuin", "plugins enable atuin"]);
     }
@@ -145,9 +225,13 @@ mod tests {
     async fn a_moved_binary_is_written_over() {
         let home = tempfile::tempdir().unwrap();
         let hermes = FakeHermes::default();
-        install_with(home.path(), Path::new("/old/atuin"), &hermes).await.unwrap();
+        install_with(home.path(), Path::new("/old/atuin"), &BTreeMap::new(), &hermes)
+            .await
+            .unwrap();
 
-        let dir = install_with(home.path(), Path::new("/new/atuin"), &hermes).await.unwrap();
+        let dir = install_with(home.path(), Path::new("/new/atuin"), &BTreeMap::new(), &hermes)
+            .await
+            .unwrap();
 
         let source = read(&dir.join("__init__.py"));
         assert!(source.lines().any(|line| line == r#"ATUIN = "/new/atuin""#), "{source}");
@@ -162,7 +246,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let hermes = FakeHermes::missing();
 
-        let dir = install_with(home.path(), Path::new("/opt/atuin"), &hermes).await.unwrap();
+        let dir = install_with(home.path(), Path::new("/opt/atuin"), &BTreeMap::new(), &hermes)
+            .await
+            .unwrap();
 
         assert!(dir.join("__init__.py").is_file());
         assert!(dir.join("plugin.yaml").is_file());
@@ -170,9 +256,14 @@ mod tests {
     }
 
     #[rstest]
-    fn the_path_is_a_python_string() {
-        let source = plugin_source(Path::new(r#"/opt/Atuin's "bin"\atuin"#)).unwrap();
-        assert!(source.contains(r#"ATUIN = "/opt/Atuin's \"bin\"\\atuin""#), "{source}");
+    fn the_env_is_a_python_dict() {
+        let env =
+            BTreeMap::from([("ATUIN_HOME".to_owned(), r#"/srv/Atuin's "home"\x"#.to_owned())]);
+        let source = plugin_source(Path::new("/opt/atuin"), &env).unwrap();
+        assert!(
+            source.contains(r#"ATUIN_ENV = {"ATUIN_HOME":"/srv/Atuin's \"home\"\\x"}"#),
+            "{source}"
+        );
     }
 
     #[cfg(unix)]
@@ -180,7 +271,10 @@ mod tests {
     fn a_path_that_is_not_utf8_is_refused() {
         use std::os::unix::ffi::OsStrExt as _;
         let path = Path::new(std::ffi::OsStr::from_bytes(b"/opt/\xffatuin"));
-        assert!(matches!(plugin_source(path), Err(InstallHookError::NonUtf8Executable(_))));
+        assert!(matches!(
+            plugin_source(path, &BTreeMap::new()),
+            Err(InstallHookError::NonUtf8Executable(_))
+        ));
     }
 
     /// Whether `python3` is here to run the plugin.
@@ -226,7 +320,11 @@ class Context:
     def register_hook(self, name, callback):
         hooks.setdefault(name, []).append(callback)
 plugin.register(Context())
-assert sorted(hooks) == ["post_tool_call", "pre_tool_call"], hooks
+with open(sys.argv[1] + "/plugin.yaml") as manifest:
+    lines = manifest.read().splitlines()
+provided = lines[lines.index("provides_hooks:") + 1:]
+provided = [line[len("  - "):] for line in provided if line.startswith("  - ")]
+assert sorted(hooks) == sorted(provided), (hooks, provided)
 
 slowest = 0.0
 def fire(name, **kwargs):
@@ -350,7 +448,9 @@ print(code)
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let plugin =
-            install_with(&home, Path::new("/opt/atuin"), &FakeHermes::default()).await.unwrap();
+            install_with(&home, Path::new("/opt/atuin"), &BTreeMap::new(), &FakeHermes::default())
+                .await
+                .unwrap();
         std::fs::write(dir.path().join("driver.py"), IMPORT_DRIVER).unwrap();
 
         let ran = std::process::Command::new("python3")
@@ -405,8 +505,8 @@ print(code)
         std::fs::write(
             &stub,
             format!(
-                "#!/bin/sh\n[ -e {slept} ] || {{ touch {slept}; sleep 1; }}\n{{ printf '%s\\t' \
-                 \"$*\"; cat; echo; }} >> {log}\n",
+                "#!/bin/sh\n[ -e {slept} ] || {{ touch {slept}; sleep 1; }}\n{{ printf \
+                 '%s\\t%s\\t' \"$*\" \"$ATUIN_HOME\"; cat; echo; }} >> {log}\n",
                 slept = quote(&slept),
                 log = quote(&log),
             ),
@@ -414,7 +514,9 @@ print(code)
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let home = dir.path().join("home");
-        let plugin = install_with(&home, &stub, &FakeHermes::default()).await.unwrap();
+        // What the installing shell set, which the gateway's environment doesn't have.
+        let env = BTreeMap::from([("ATUIN_HOME".to_owned(), "/srv/atuin's home".to_owned())]);
+        let plugin = install_with(&home, &stub, &env, &FakeHermes::default()).await.unwrap();
         std::fs::write(dir.path().join("driver.py"), DRIVER).unwrap();
 
         let ran = std::process::Command::new("python3")
@@ -427,8 +529,11 @@ print(code)
         let sent: Vec<serde_json::Value> = read(&log)
             .lines()
             .map(|line| {
-                let (args, payload) = line.split_once('\t').unwrap();
+                let mut fields = line.splitn(3, '\t');
+                let (args, home, payload) =
+                    (fields.next().unwrap(), fields.next().unwrap(), fields.next().unwrap());
                 assert_eq!(args, "hook hermes");
+                assert_eq!(home, "/srv/atuin's home");
                 serde_json::from_str(payload).unwrap()
             })
             .collect();

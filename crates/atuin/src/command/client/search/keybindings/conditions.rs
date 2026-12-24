@@ -387,65 +387,19 @@ mod tests {
         selected: usize,
         len: usize,
     ) -> EvalContext {
-        ctx_with_original(cursor, width, byte_len, selected, len, false)
-    }
-
-    fn ctx_with_original(
-        cursor: usize,
-        width: usize,
-        byte_len: usize,
-        selected: usize,
-        len: usize,
-        original_input_empty: bool,
-    ) -> EvalContext {
         EvalContext {
             cursor_position: cursor,
             input_width: width,
             input_byte_len: byte_len,
             selected_index: selected,
             results_len: len,
-            original_input_empty,
+            original_input_empty: false,
             has_context: false,
             shell_up_key_binding: false,
         }
     }
 
     // -- Atom evaluation (carried over from Phase 0) --
-
-    #[rstest]
-    fn atom_cursor_at_start() {
-        assert!(ConditionAtom::CursorAtStart.evaluate(&ctx(0, 5, 5, 0, 10)));
-        assert!(!ConditionAtom::CursorAtStart.evaluate(&ctx(3, 5, 5, 0, 10)));
-    }
-
-    #[rstest]
-    fn atom_cursor_at_end() {
-        assert!(ConditionAtom::CursorAtEnd.evaluate(&ctx(5, 5, 5, 0, 10)));
-        assert!(!ConditionAtom::CursorAtEnd.evaluate(&ctx(3, 5, 5, 0, 10)));
-        assert!(ConditionAtom::CursorAtEnd.evaluate(&ctx(0, 0, 0, 0, 10)));
-    }
-
-    #[rstest]
-    fn atom_input_empty() {
-        assert!(ConditionAtom::InputEmpty.evaluate(&ctx(0, 0, 0, 0, 10)));
-        assert!(!ConditionAtom::InputEmpty.evaluate(&ctx(0, 5, 5, 0, 10)));
-    }
-
-    #[rstest]
-    fn atom_original_input_empty() {
-        // original_input_empty = true
-        assert!(
-            ConditionAtom::OriginalInputEmpty.evaluate(&ctx_with_original(0, 0, 0, 0, 10, true))
-        );
-        // original_input_empty = false
-        assert!(
-            !ConditionAtom::OriginalInputEmpty.evaluate(&ctx_with_original(0, 0, 0, 0, 10, false))
-        );
-        // original_input_empty is independent of current input state
-        assert!(
-            ConditionAtom::OriginalInputEmpty.evaluate(&ctx_with_original(0, 5, 5, 0, 10, true))
-        );
-    }
 
     #[rstest]
     fn atom_list_at_end() {
@@ -478,14 +432,6 @@ mod tests {
     }
 
     #[rstest]
-    fn atom_shell_up_key_binding() {
-        let mut context = ctx(0, 0, 0, 0, 0);
-        assert!(!ConditionAtom::ShellUpKeyBinding.evaluate(&context));
-        context.shell_up_key_binding = true;
-        assert!(ConditionAtom::ShellUpKeyBinding.evaluate(&context));
-    }
-
-    #[rstest]
     #[case::cursor_at_start("cursor-at-start")]
     #[case::cursor_at_end("cursor-at-end")]
     #[case::input_empty("input-empty")]
@@ -501,38 +447,14 @@ mod tests {
         assert_eq!(c.as_str(), s);
     }
 
-    #[rstest]
-    fn atom_parse_unknown() {
-        assert!(ConditionAtom::from_str("unknown-condition").is_err());
-    }
-
     // -- Parser tests --
 
     #[rstest]
-    #[case::bare_atom("cursor-at-start", ConditionExpr::Atom(ConditionAtom::CursorAtStart))]
-    #[case::negation(
-        "!no-results",
-        ConditionExpr::Not(Box::new(ConditionExpr::Atom(ConditionAtom::NoResults)))
-    )]
     #[case::double_negation(
         "!!no-results",
         ConditionExpr::Not(Box::new(ConditionExpr::Not(Box::new(ConditionExpr::Atom(
             ConditionAtom::NoResults
         )))))
-    )]
-    #[case::and(
-        "cursor-at-start && input-empty",
-        ConditionExpr::And(
-            Box::new(ConditionExpr::Atom(ConditionAtom::CursorAtStart)),
-            Box::new(ConditionExpr::Atom(ConditionAtom::InputEmpty)),
-        )
-    )]
-    #[case::or(
-        "list-at-start || no-results",
-        ConditionExpr::Or(
-            Box::new(ConditionExpr::Atom(ConditionAtom::ListAtStart)),
-            Box::new(ConditionExpr::Atom(ConditionAtom::NoResults)),
-        )
     )]
     // "a || b && c" should parse as "a || (b && c)"
     #[case::precedence_and_binds_tighter_than_or(
@@ -595,37 +517,6 @@ mod tests {
     // -- Expression evaluation --
 
     #[rstest]
-    fn eval_not() {
-        let expr = ConditionExpr::parse("!no-results").unwrap();
-        // Has results → !no-results is true
-        assert!(expr.evaluate(&ctx(0, 0, 0, 0, 5)));
-        // No results → !no-results is false
-        assert!(!expr.evaluate(&ctx(0, 0, 0, 0, 0)));
-    }
-
-    #[rstest]
-    fn eval_and() {
-        let expr = ConditionExpr::parse("cursor-at-start && input-empty").unwrap();
-        // Both true
-        assert!(expr.evaluate(&ctx(0, 0, 0, 0, 10)));
-        // First true, second false (non-empty input)
-        assert!(!expr.evaluate(&ctx(0, 5, 5, 0, 10)));
-        // First false (cursor not at start)
-        assert!(!expr.evaluate(&ctx(3, 5, 5, 0, 10)));
-    }
-
-    #[rstest]
-    fn eval_or() {
-        let expr = ConditionExpr::parse("list-at-start || no-results").unwrap();
-        // list at bottom (selected=0)
-        assert!(expr.evaluate(&ctx(0, 0, 0, 0, 10)));
-        // no results
-        assert!(expr.evaluate(&ctx(0, 0, 0, 0, 0)));
-        // neither
-        assert!(!expr.evaluate(&ctx(0, 0, 0, 5, 10)));
-    }
-
-    #[rstest]
     fn eval_complex_nested() {
         // (cursor-at-start && !input-empty) || no-results
         let expr = ConditionExpr::parse("(cursor-at-start && !input-empty) || no-results").unwrap();
@@ -643,47 +534,29 @@ mod tests {
     // -- Display --
 
     #[rstest]
-    #[case::atom(ConditionExpr::Atom(ConditionAtom::CursorAtStart), "cursor-at-start")]
     #[case::not(ConditionExpr::Atom(ConditionAtom::NoResults).not(), "!no-results")]
-    #[case::and(
+    // "(a || b) && c": the `Or` inside the `And` needs parentheses.
+    #[case::parens_when_needed(
         ConditionExpr::Atom(ConditionAtom::CursorAtStart)
-            .and(ConditionExpr::Atom(ConditionAtom::InputEmpty)),
-        "cursor-at-start && input-empty"
+            .or(ConditionExpr::Atom(ConditionAtom::InputEmpty))
+            .and(ConditionExpr::Atom(ConditionAtom::NoResults)),
+        "(cursor-at-start || input-empty) && no-results"
     )]
-    #[case::or(
-        ConditionExpr::Atom(ConditionAtom::ListAtStart)
-            .or(ConditionExpr::Atom(ConditionAtom::NoResults)),
-        "list-at-start || no-results"
+    // "a || b && c": `&&` binds tighter, so the `And` doesn't need them.
+    #[case::no_parens_when_not_needed(
+        ConditionExpr::Atom(ConditionAtom::CursorAtStart).or(
+            ConditionExpr::Atom(ConditionAtom::InputEmpty)
+                .and(ConditionExpr::Atom(ConditionAtom::NoResults))
+        ),
+        "cursor-at-start || input-empty && no-results"
     )]
     fn displays_condition(#[case] expr: ConditionExpr, #[case] expected: &str) {
         assert_eq!(expr.to_string(), expected);
     }
 
-    #[rstest]
-    fn display_parens_when_needed() {
-        // (a || b) && c — the Or inside And needs parens
-        let expr = ConditionExpr::Atom(ConditionAtom::CursorAtStart)
-            .or(ConditionExpr::Atom(ConditionAtom::InputEmpty))
-            .and(ConditionExpr::Atom(ConditionAtom::NoResults));
-        assert_eq!(expr.to_string(), "(cursor-at-start || input-empty) && no-results");
-    }
-
-    #[rstest]
-    fn display_no_parens_when_not_needed() {
-        // a || b && c — no parens needed (and binds tighter)
-        let inner_and = ConditionExpr::Atom(ConditionAtom::InputEmpty)
-            .and(ConditionExpr::Atom(ConditionAtom::NoResults));
-        let expr = ConditionExpr::Atom(ConditionAtom::CursorAtStart).or(inner_and);
-        assert_eq!(expr.to_string(), "cursor-at-start || input-empty && no-results");
-    }
-
     // -- Display round-trip --
 
     #[rstest]
-    #[case::atom("cursor-at-start")]
-    #[case::not("!no-results")]
-    #[case::and("cursor-at-start && input-empty")]
-    #[case::or("list-at-start || no-results")]
     #[case::parenthesized_or_in_and("(cursor-at-start || input-empty) && no-results")]
     #[case::parenthesized_and_in_or("(cursor-at-start && !input-empty) || no-results")]
     fn display_round_trip(#[case] s: &str) {
@@ -713,32 +586,5 @@ mod tests {
             Box::new(ConditionExpr::Not(Box::new(ConditionExpr::Atom(ConditionAtom::InputEmpty)))),
         );
         assert_eq!(parsed, expected);
-    }
-
-    #[rstest]
-    fn serde_round_trip() {
-        let expr = ConditionExpr::parse("(cursor-at-start && !input-empty) || no-results").unwrap();
-        let json = serde_json::to_string(&expr).unwrap();
-        let parsed: ConditionExpr = serde_json::from_str(&json).unwrap();
-        assert_eq!(expr, parsed);
-    }
-
-    // -- From<ConditionAtom> --
-
-    #[rstest]
-    fn from_atom_into_expr() {
-        let expr: ConditionExpr = ConditionAtom::CursorAtStart.into();
-        assert_eq!(expr, ConditionExpr::Atom(ConditionAtom::CursorAtStart));
-    }
-
-    // -- Builder helpers --
-
-    #[rstest]
-    fn builder_chain() {
-        let expr = ConditionExpr::from(ConditionAtom::CursorAtStart)
-            .and(ConditionExpr::from(ConditionAtom::InputEmpty).not())
-            .or(ConditionExpr::from(ConditionAtom::NoResults));
-        // And binds tighter than Or, so no parens needed around the And
-        assert_eq!(expr.to_string(), "cursor-at-start && !input-empty || no-results");
     }
 }

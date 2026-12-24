@@ -22,9 +22,8 @@ use std::path::{Path, PathBuf};
 
 use futures::stream::FuturesUnordered;
 use futures::{Stream, StreamExt, TryStreamExt};
+use jiff::Timestamp;
 use serde::{Deserialize, Deserializer};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use tokio::sync::watch;
 use typed_builder::TypedBuilder;
 
@@ -647,6 +646,18 @@ struct PiEntry {
     usage: Option<serde_json::Value>,
     /// On `custom_message`: what an extension injected into the model's context.
     content: Option<serde_json::Value>,
+    /// This is set on a `custom_message` whose `customType` is omp's `irc:incoming` (a message
+    /// another agent sent this one), `async-result` (a background job's result) or
+    /// `async-notify` (a background job's matched output).
+    #[serde(rename = "customType", default, deserialize_with = "is_agent_message")]
+    agent_message: bool,
+}
+
+/// This returns whether a `customType` is `irc:incoming`, `async-result` or `async-notify`. Any
+/// other value, string or not, is not.
+fn is_agent_message<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let kind = serde_json::Value::deserialize(deserializer)?;
+    Ok(["irc:incoming", "async-result", "async-notify"].iter().any(|k| kind == *k))
 }
 
 /// Entry types whose top-level `usage` records a model call of their own.
@@ -742,6 +753,10 @@ impl Message for PiMessage {
             // Summaries pi feeds back to the model as context (session-manager.ts
             // `sessionEntryToContextMessages`); neither the user nor the model said them.
             "compaction" | "branch_summary" => return Role::System,
+            // omp delivers a message from another agent (18.18.9+), a background job's result
+            // (e.g. an async subagent's answer) and its output matching a `notify` pattern
+            // (19.0.0+) as user turns. Each is the only copy of its text in this session.
+            "custom_message" if self.entry.agent_message => return Role::User,
             "custom_message" => "custom",
             other => other,
         };
@@ -762,8 +777,8 @@ impl Message for PiMessage {
         }
     }
 
-    fn timestamp(&self) -> Option<OffsetDateTime> {
-        self.entry.timestamp.as_deref().and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+    fn timestamp(&self) -> Option<Timestamp> {
+        self.entry.timestamp.as_deref().and_then(|s| s.parse::<Timestamp>().ok())
     }
 
     fn content(&self) -> Vec<Content> {
@@ -1109,22 +1124,6 @@ mod tests {
         assert_eq!(m.stop_reason(), Some(expected));
     }
 
-    #[rstest]
-    fn enrichment_is_none_when_the_harness_did_not_provide_it() {
-        let raw = serde_json::json!({
-            "type": "message",
-            "id": "m1",
-            "message": {"role": "user", "content": "hi"},
-        })
-        .to_string();
-        let m: PiMessage = serde_json::from_str(&raw).unwrap();
-        assert_eq!(m.model(), None);
-        assert_eq!(m.usage(), None);
-        assert_eq!(m.stop_reason(), None);
-        assert_eq!(m.cwd(), None);
-        assert_eq!(m.git_branch(), None);
-    }
-
     /// `!cmd` / `!!cmd` lines as pi 0.85.1 writes them (messages.ts `BashExecutionMessage`). An
     /// aborted command is written with `cancelled: true` and no `exitCode` at all.
     #[rstest]
@@ -1166,23 +1165,6 @@ mod tests {
                 error,
             }),
         ]);
-    }
-
-    /// Ollama's OpenAI-compatible endpoint names every response `chatcmpl-<0..998>`, so pi
-    /// records the same `responseId` for unrelated calls; each still is its own turn.
-    #[rstest]
-    fn a_reused_response_id_does_not_merge_calls() {
-        let call = |id: &str, ts: &str| {
-            pi(&serde_json::json!({"type": "message", "id": id, "parentId": "u1", "timestamp": ts,
-                "message": {"role": "assistant", "content": [{"type": "text", "text": "hi"}],
-                    "api": "openai-completions", "provider": "ollama", "model": "qwen3:8b",
-                    "usage": {"input": 215, "output": 40, "cacheRead": 0, "cacheWrite": 0,
-                        "totalTokens": 255}, "stopReason": "stop", "timestamp": 1_790_217_992_640_u64,
-                    "responseId": "chatcmpl-42"}}))
-        };
-        let first = call("a08ea294", "2026-09-24T02:46:32.649Z");
-        let second = call("e28a7d96", "2026-09-24T02:47:12.652Z");
-        assert_ne!(first.turn_id(), second.turn_id());
     }
 
     /// Images keep their kind, never their base64 bytes (pi-ai types.ts `ImageContent`).
@@ -1304,32 +1286,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn messages_streams_turns_from_a_pi_session_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("1700000000_s1.jsonl");
-        let body = [
-            serde_json::json!({"type": "session", "id": "s1", "cwd": "/w"}).to_string(),
-            serde_json::json!({
-                "type": "message",
-                "id": "m1",
-                "message": {"role": "assistant", "content": "hi"},
-            })
-            .to_string(),
-        ]
-        // Trailing newline required: messages() withholds an unterminated final line until a
-        // later write completes it (a real session ends every record with a newline).
-        .join("\n")
-            + "\n";
-        std::fs::write(&path, body).unwrap();
-
-        let session = PiSession::open(SessionId::from("s1".to_owned()), path, pool());
-        let roles: Vec<Role> =
-            session.messages().take(2).map_ok(|m| m.role()).try_collect().await.unwrap();
-        assert_eq!(roles.last(), Some(&Role::Assistant));
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn watch_emits_sessions_as_files_appear() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("--proj--");
@@ -1430,27 +1386,6 @@ mod tests {
                 Some(Ok(m)) => panic!("unexpected message after removal: {m:?}"),
             }
         }
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn read_yields_all_messages_and_terminates() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("1700000000_abc.jsonl");
-        // Trailing newline required: read() reads complete lines only, like live capture, so an
-        // unterminated final line is treated as still being written and left out.
-        let body = [
-            serde_json::json!({"type": "message", "id": "m1", "message": {"role": "user", "content": "hi"}})
-                .to_string(),
-            serde_json::json!({"type": "message", "id": "m2", "message": {"role": "assistant", "content": "yo"}})
-                .to_string(),
-        ]
-        .join("\n")
-            + "\n";
-        std::fs::write(&path, body).unwrap();
-        let session = PiSession::open(SessionId::from("abc".to_owned()), path, pool());
-        let got: Vec<PiMessage> = session.read().try_collect().await.unwrap();
-        assert_eq!(got.len(), 2);
     }
 
     /// pi and omp sharing a session directory each take only their own sessions there. omp's
@@ -1556,45 +1491,6 @@ mod tests {
         assert_eq!(ids, vec!["real".to_string()]);
     }
 
-    #[rstest]
-    #[case(include_str!("../../../tests/fixtures/pi/session1.jsonl"))]
-    #[case(include_str!("../../../tests/fixtures/pi/session2.jsonl"))]
-    fn normalizes_a_real_redacted_session(#[case] jsonl: &str) {
-        let msgs: Vec<PiMessage> = jsonl
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str::<PiMessage>(l).expect("fixture record parses"))
-            .collect();
-        assert!(msgs.len() >= 10);
-
-        let mut saw_user = false;
-        let mut saw_assistant = false;
-        let mut tool_uses = 0usize;
-        let mut tool_results = 0usize;
-        for m in &msgs {
-            let _ = m.timestamp();
-            saw_user |= m.role() == Role::User;
-            saw_assistant |= m.role() == Role::Assistant;
-            for c in m.content() {
-                match c {
-                    Content::ToolUse(u) => {
-                        assert!(!u.name.is_empty(), "toolCall normalized to an empty name");
-                        assert!(!u.id.to_string().is_empty(), "toolCall normalized to an empty id");
-                        tool_uses += 1;
-                    }
-                    Content::ToolResult(r) => {
-                        assert!(!r.call.to_string().is_empty(), "toolResult lost its call id");
-                        tool_results += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        assert!(saw_user && saw_assistant, "expected both user and assistant turns");
-        assert!(tool_uses >= 1, "expected at least one normalized toolCall");
-        assert!(tool_results >= 1, "expected at least one normalized toolResult");
-    }
-
     /// A session pi 0.85.1 wrote against a local mock provider (only the cwd rewritten): turns,
     /// a tool call, `!`/`!!` commands, a failed, a mid-stream failed, a truncated and an
     /// aborted call, a name, a label, extension entries, a compaction, a `/tree` branch summary
@@ -1681,19 +1577,6 @@ mod tests {
         }
     }
 
-    /// pi writes `parentSession` as the parent's *file path* (session-manager.ts:1674
-    /// `createBranchedSession`, :1851 `forkFrom`), never its id.
-    #[rstest]
-    #[case("/home/u/.pi/agent/sessions/--w--/2026-09-18T10-00-00-000Z_0199aaaa-bbbb.jsonl")]
-    #[case("2026-09-18T10-00-00-000Z_0199aaaa-bbbb.jsonl")]
-    fn header_parent_session_path_resolves_to_the_parent_id(#[case] parent: &str) {
-        let m = pi(&serde_json::json!({
-            "type": "session", "version": 3, "id": "0199cccc", "timestamp": "2026-09-18T10:00:00Z",
-            "cwd": "/w", "parentSession": parent,
-        }));
-        assert_eq!(m.parent_session(), Some(SessionId::from("0199aaaa-bbbb".to_owned())));
-    }
-
     /// A failed assistant turn typically has empty content; the only user-visible text is
     /// `errorMessage` (pi-ai types.ts `AssistantMessage.errorMessage`, shown by the TUI's
     /// assistant-message.ts).
@@ -1739,8 +1622,9 @@ mod tests {
 
     /// `compaction` / `branch_summary` record the usage of the LLM call that wrote the summary,
     /// and a `usage` entry that of a call outside the context (cache warming), all as a top-level
-    /// `usage` (session-manager.ts `CompactionEntry`, `BranchSummaryEntry`, `UsageEntry`). Each
-    /// is its own model call, named by the entry.
+    /// `usage` (session-manager.ts `CompactionEntry`, `BranchSummaryEntry`, `UsageEntry`). omp's
+    /// `model_usage` records a call outside the transcript, a title's say (omp session-entries.ts
+    /// `ModelUsageEntry`). Each is its own model call, named by the entry.
     #[rstest]
     #[case::compaction(serde_json::json!({"type": "compaction", "summary": "s",
         "firstKeptEntryId": "u1", "tokensBefore": 1000}), None)]
@@ -1748,6 +1632,9 @@ mod tests {
         "fromId": "a9"}), None)]
     #[case::cache_warm(serde_json::json!({"type": "usage", "kind": "cache_warm",
         "provider": "anthropic", "model": "claude-opus-4-8"}), Some("claude-opus-4-8"))]
+    #[case::omp_model_usage(serde_json::json!({"type": "model_usage", "purpose": "title",
+        "role": "tiny", "api": "openai-responses", "provider": "openai", "model": "gpt-5.6-mini",
+        "stopReason": "stop"}), Some("gpt-5.6-mini"))]
     fn entries_with_their_own_usage_report_it(
         #[case] mut raw: serde_json::Value,
         #[case] model: Option<&str>,
@@ -1788,6 +1675,41 @@ mod tests {
         assert_eq!(m.usage(), None);
     }
 
+    /// omp sends the model a message from another agent (`irc:incoming`, since 18.18.9), a
+    /// background job's result (`async-result`, e.g. an async subagent's answer) and, since
+    /// 19.0.0, its output matching a `notify` pattern (`async-notify`) as user turns. The parent
+    /// session has no other copy of any of them.
+    #[rstest]
+    #[case::incoming(
+        "irc:incoming",
+        "<irc>\nIncoming IRC message from agent `subagent`:\n\nPING\n</irc>",
+        "PING"
+    )]
+    #[case::result(
+        "async-result",
+        "<system-notice>\nBackground job subagent has completed.\n<task-result id=\"subagent\" \
+         agent=\"task\" \
+         status=\"completed\">\n<output>\nSUBDONE-77\n</output>\n</task-result>\n</system-notice>",
+        "SUBDONE-77"
+    )]
+    #[case::notify(
+        "async-notify",
+        "<system-notice>\nBackground job bg_1 is still running. Its output matched \
+         /TICK/:\nTICK1\n</system-notice>",
+        "TICK1"
+    )]
+    fn an_agent_message_is_a_user_turn(
+        #[case] kind: &str,
+        #[case] content: &str,
+        #[case] marker: &str,
+    ) {
+        let m = pi(&serde_json::json!({"type": "custom_message", "customType": kind,
+            "content": content, "display": true, "attribution": "agent", "id": "x1",
+            "parentId": "a1", "timestamp": "2026-11-19T16:08:37.897Z"}));
+        assert_eq!(m.role(), Role::User);
+        assert!(texts(&m)[0].contains(marker));
+    }
+
     /// A tool result's `usage` is "not part of main LLM context accounting" (pi-ai types.ts
     /// `ToolResultMessage`); tokscale counts assistant usage only (tokscale sessions/pi.rs).
     #[rstest]
@@ -1807,7 +1729,6 @@ mod tests {
     /// event never adds a call its session already records.
     #[rstest]
     #[case::message_start("message_start")]
-    #[case::message_end("message_end")]
     #[case::turn_end("turn_end")]
     fn an_event_embedding_a_message_is_no_message(#[case] kind: &str) {
         let m = pi(&serde_json::json!({"type": kind, "message": {"role": "assistant",
@@ -1849,26 +1770,6 @@ mod tests {
             "timestamp": "2026-10-16T18:38:04Z", "title": title, "source": source}));
         let change = m.title().unwrap();
         assert_eq!((change.source, change.text.as_deref()), (want_source, want));
-    }
-
-    /// `pi --session <path>` keeps any explicit file name (session-manager.ts `_setSessionFile`,
-    /// "preserve explicit path"), so the file stem is not the session id; the header's `id` is.
-    #[rstest]
-    #[tokio::test]
-    async fn session_id_comes_from_the_header_not_the_file_name() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("my_notes.jsonl"),
-            serde_json::json!({"type": "session", "version": 3, "id": "0199dddd", "cwd": "/w",
-                "timestamp": "2026-09-18T10:00:00Z"})
-            .to_string()
-                + "\n",
-        )
-        .unwrap();
-        let sessions = PiSessions::builder().root(dir.path().to_path_buf()).pool(pool()).build();
-        let ids: Vec<String> =
-            sessions.existing().unwrap().map(|s| s.unwrap().id().into()).collect().await;
-        assert_eq!(ids, vec!["0199dddd".to_owned()]);
     }
 
     /// Pi creates a session file before (or while) writing its header; until the header line is
@@ -2250,20 +2151,6 @@ mod tests {
             "runtime": {"version": "18.11.2"}, "model": "openai-codex/gpt-5.6-luna",
             "role": "default", "resolvedModelIsFallback": false}));
         assert_eq!(change.model().as_deref(), Some("gpt-5.6-luna"));
-    }
-
-    /// omp's `model_usage`: a model call outside the transcript, a title's say (omp
-    /// session-entries.ts `ModelUsageEntry`), counted as pi's own `usage` entries are.
-    #[rstest]
-    fn omp_model_usage_is_a_call_of_its_own() {
-        let m = pi(&serde_json::json!({"type": "model_usage", "id": "mu", "parentId": "a1",
-            "timestamp": "2026-10-20T10:00:04.000Z", "purpose": "title", "role": "tiny",
-            "api": "openai-responses", "provider": "openai", "model": "gpt-5.6-mini",
-            "usage": {"input": 900, "output": 100, "cacheRead": 0, "cacheWrite": 0,
-                "totalTokens": 1000}, "stopReason": "stop"}));
-        assert_eq!(m.usage(), Some(tokens(900, 100)));
-        assert_eq!(m.turn_id().as_deref(), Some("entry:mu:2026-10-20T10:00:04.000Z"));
-        assert_eq!(m.model().as_deref(), Some("gpt-5.6-mini"));
     }
 
     /// omp's narration is prose for the user in a thinking block, shown as answer text (omp

@@ -1,19 +1,23 @@
-//! `[threads]`: capturing coding agents' threads, and the `atuin threads resume` picker.
+//! The `[threads]` settings control thread capture, live messaging and the resume picker.
 //!
 //! Before `[threads]`, these were `ai.capture_sessions`, `ai.capture_tools` and `[ai.sessions]`,
-//! which are still read for any it doesn't set (see `Settings::with_legacy_threads`).
+//! which are still read for any it doesn't set (see `Settings::with_legacy_keys`).
 //!
 //! Only the picker-specific knobs live here. The look and feel (`style`, `invert`, `show_preview`,
 //! `max_preview_height`, `enter_accept`, `keymap_mode`, `theme`) is read from the top-level
 //! settings, so the picker matches the history search without configuring it twice.
 
 use clap::ValueEnum;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "ai")]
 use crate::ai_session::HarnessKind;
 
 /// Which threads the picker shows, cycled with ctrl-r in this order (see [`Self::CYCLE`]).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize, ValueEnum)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize, ValueEnum, JsonSchema,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum AiSessionFilterMode {
     /// Every thread, from every host.
@@ -63,25 +67,38 @@ impl AiSessionFilterMode {
 /// would split and expand it.
 ///
 /// For example: `claude = "claude --resume {id} --permission-mode plan"`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(default)]
 pub struct AiSessionResume {
+    /// The command that resumes a Claude Code thread.
     #[serde(alias = "claude-code", alias = "claude_code")]
     pub claude: Option<String>,
+    /// The command that resumes a Codex thread.
     pub codex: Option<String>,
+    /// The command that resumes a Grok thread.
     #[serde(alias = "grok-build", alias = "grok_build")]
     pub grok: Option<String>,
+    /// The command that resumes an opencode thread.
     pub opencode: Option<String>,
+    /// The command that resumes a pi thread.
     pub pi: Option<String>,
+    /// The command that resumes an omp thread.
     pub omp: Option<String>,
+    /// The command that resumes a GitHub Copilot thread.
     pub copilot: Option<String>,
+    /// The command that resumes an Amp thread.
     pub amp: Option<String>,
+    /// The command that resumes a Kiro thread.
     pub kiro: Option<String>,
+    /// The command that resumes a Hermes thread.
     pub hermes: Option<String>,
+    pub vibe: Option<String>,
+    pub antigravity: Option<String>,
 }
 
 impl AiSessionResume {
     /// The configured template for `harness`, if any.
+    #[cfg(feature = "ai")]
     #[must_use]
     pub fn template(&self, harness: HarnessKind) -> Option<&str> {
         match harness {
@@ -95,26 +112,33 @@ impl AiSessionResume {
             HarnessKind::Amp => self.amp.as_deref(),
             HarnessKind::Kiro => self.kiro.as_deref(),
             HarnessKind::Hermes => self.hermes.as_deref(),
+            HarnessKind::Vibe => self.vibe.as_deref(),
+            HarnessKind::Antigravity => self.antigravity.as_deref(),
             HarnessKind::Unknown => None,
         }
     }
 }
 
 /// `[threads]`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(default)]
 pub struct Threads {
     /// Whether the daemon captures live coding-agent threads (Claude Code, Codex, ...) into the
     /// synced record store. Off by default: capture copies the conversation (what was said, and
     /// the tools called, see [`Self::capture_tools`]) into the encrypted store used by sync, so
-    /// it is strictly opt-in.
-    pub capture: bool,
+    /// it is strictly opt-in. `atuin setup --only --threads --daemon` turns it on, with the
+    /// daemon it needs.
+    pub enabled: bool,
 
-    /// With [`Self::capture`], also capture what each tool call was given and what it returned
+    /// With [`Self::enabled`], also capture what each tool call was given and what it returned
     /// (commands and their output, files read and written), so a resumed thread has them too. On
     /// by default, with secrets redacted and each payload held to 64 KiB; off keeps only each
     /// tool's name.
     pub capture_tools: bool,
+
+    /// Let active Claude Code and Codex threads on this daemon exchange messages through MCP.
+    /// Agents can see each other's working directory and a short preview of the current prompt.
+    pub messaging: bool,
 
     /// The filter the picker opens in. Unset: `global`. A mode that can't apply here opens in
     /// `workspace` inside a git repository (`branch` on a detached `HEAD`), else in `global`; and
@@ -142,8 +166,9 @@ pub struct Threads {
 impl Default for Threads {
     fn default() -> Self {
         Self {
-            capture: false,
+            enabled: false,
             capture_tools: true,
+            messaging: false,
             filter_mode: None,
             inline_height: None,
             resume_chooser: true,
@@ -160,17 +185,12 @@ mod tests {
     use super::*;
 
     #[rstest]
-    fn empty_table_uses_defaults() {
-        let parsed: Threads = toml::from_str("").unwrap();
-        assert_eq!(parsed, Threads::default());
-    }
-
-    #[rstest]
     fn parses_every_field() {
         let parsed: Threads = toml::from_str(
             r#"
-            capture = true
+            enabled = true
             capture_tools = false
+            messaging = true
             filter_mode = "global"
             inline_height = 20
             resume_chooser = false
@@ -182,17 +202,21 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert!(parsed.capture);
+        assert!(parsed.enabled);
         assert!(!parsed.capture_tools);
+        assert!(parsed.messaging);
         assert_eq!(parsed.filter_mode, Some(AiSessionFilterMode::Global));
         assert_eq!(parsed.inline_height, Some(20));
         assert!(!parsed.resume_chooser);
         assert_eq!(parsed.mouse, Some(false));
-        assert_eq!(
-            parsed.resume.template(HarnessKind::ClaudeCode),
-            Some("claude --resume {id} --permission-mode plan")
-        );
-        assert_eq!(parsed.resume.template(HarnessKind::Codex), None);
-        assert_eq!(parsed.resume.template(HarnessKind::Pi), Some("pi --session {id}"));
+        #[cfg(feature = "ai")]
+        {
+            assert_eq!(
+                parsed.resume.template(HarnessKind::ClaudeCode),
+                Some("claude --resume {id} --permission-mode plan")
+            );
+            assert_eq!(parsed.resume.template(HarnessKind::Codex), None);
+            assert_eq!(parsed.resume.template(HarnessKind::Pi), Some("pi --session {id}"));
+        }
     }
 }

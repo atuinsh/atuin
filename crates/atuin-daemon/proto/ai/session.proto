@@ -31,6 +31,9 @@ message SessionFilter {
   // Only sessions with a message from one of these roles (any, when empty); in
   // a search, only such messages match.
   repeated MessageRole roles = 10;
+  // With host_id, also sessions with no recorded host, captured before hosts
+  // were tracked: set it when host_id is this host.
+  bool or_unrecorded = 11;
 }
 
 // Who a message is from: tool output is TOOL whatever its envelope role, and
@@ -46,10 +49,26 @@ enum MessageRole {
 
 message ListSessionsRequest {
   SessionFilter filter = 1;
+  // Alternative to filter. Return candidates for one id or just the latest thread.
+  // Clients still check for ambiguity, including when an older daemon returns the full list.
+  optional string selector = 2;
 }
 
 message GetSessionRequest {
   ai.agent.HarnessSession session = 1;
+}
+
+message DeleteSessionsRequest {
+  // The client resolves filters and selectors once before it asks for confirmation.
+  repeated ai.agent.HarnessSession sessions = 1;
+  // A displayed message id or its suffix limits deletion to one line of one session.
+  optional string message_id = 2;
+  bool dry_run = 3;
+}
+
+message DeleteSessionsReply {
+  // During confirmation the CLI pins a short id to the exact message it previewed.
+  optional string resolved_message_id = 1;
 }
 
 // Streamed by GetSession: the first event carries the session, and every event
@@ -185,6 +204,9 @@ service AiSession {
   // message in order. Streamed so a large session never has to fit in one
   // response.
   rpc GetSession(GetSessionRequest) returns (stream GetSessionEvent);
+
+  // Delete the selection from personal Threads and queue it for encrypted sync.
+  rpc DeleteSessions(DeleteSessionsRequest) returns (DeleteSessionsReply);
 
   // Full-text search sessions (every term as a whole word, or any term as a
   // prefix with any_term), streamed most-relevant-first (bm25 blended with
