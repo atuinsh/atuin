@@ -106,7 +106,8 @@ auto_sync = true/false
 Default: `true`
 
 Configures whether to automatically check for updates. When enabled, Atuin
-checks `https://api.atuin.sh` for the latest release at most once per hour,
+checks `https://api.atuin.sh` for the latest release at most once per
+[`update_check_frequency`](#update_check_frequency),
 and prints a notice if you're out of date.
 
 Set to `false` to disable. With the update check turned off and sync not set
@@ -114,6 +115,18 @@ up, Atuin makes no network requests of its own.
 
 ```toml
 update_check = true/false
+```
+
+### `update_check_frequency`
+
+Default: `1h`
+
+How long to wait between update checks. Takes a duration such as `30m` or `1d`,
+or a number of seconds. `0` checks every time search opens. This has no effect
+when `update_check = false`.
+
+```toml
+update_check_frequency = "1d"
 ```
 
 ### `show_whats_new`
