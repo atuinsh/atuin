@@ -1,8 +1,10 @@
 # init
 
-## `atuin init <shell>`
+## `atuin init [shell]`
 
-Prints the shell plugin for the given shell. Evaluating its output is what
+With no shell argument, or with `auto`, Atuin detects the parent shell. Pass a shell name to select it explicitly.
+
+Prints the shell plugin for the selected shell. Evaluating its output is what
 installs Atuin's hooks and key bindings into your session, so this command
 belongs in your shell's startup file rather than being run by hand.
 
