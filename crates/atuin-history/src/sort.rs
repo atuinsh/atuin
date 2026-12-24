@@ -2,7 +2,7 @@ use atuin_client::history::History;
 
 type ScoredHistory = (f64, History);
 
-// Fuzzy search already comes sorted by minspan
+// Fuzzy search already ranks commands by their match spans.
 // This sorting should be applicable to all search modes, and solve the more "obvious" issues
 // first.
 // Later on, we can pass in context and do some boosts there too.

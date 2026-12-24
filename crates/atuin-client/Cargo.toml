@@ -53,7 +53,6 @@ itertools = { workspace = true }
 jiff = { workspace = true }
 libsqlite3-sys = { workspace = true }
 memchr = { workspace = true }
-minspan = { workspace = true }
 mlua = { workspace = true, optional = true }
 notify = { workspace = true }
 prost = { workspace = true, optional = true }
@@ -111,6 +110,7 @@ zstd = { workspace = true }
 [dev-dependencies]
 # This crate's tests require the `test-utils` feature in atuin-common.
 atuin-common = { workspace = true, features = ["test-utils"] }
+minspan = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 rmp-serde = { workspace = true }
