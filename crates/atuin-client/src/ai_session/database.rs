@@ -2508,10 +2508,11 @@ fn is_cjk(c: char) -> bool {
         )
 }
 
-/// Whether `token` is a single CJK character. A loose search matches such a token exactly.
+/// Whether `token` holds one CJK character and only kana marks after it. A loose search
+/// matches such a token exactly.
 fn is_cjk_unigram(token: &str) -> bool {
     let mut chars = token.chars();
-    chars.next().is_some_and(is_cjk) && chars.next().is_none()
+    chars.next().is_some_and(is_cjk) && chars.all(is_kana_mark)
 }
 
 /// The Hangul Jamo that NFC composes into one syllable: the leading consonant, the vowel and
@@ -2539,47 +2540,50 @@ fn hangul_lv_syllable(c: char) -> bool {
     matches!(c, '\u{AC00}'..='\u{D7A3}') && (u32::from(c) - 0xAC00).is_multiple_of(28)
 }
 
-/// The byte ranges of the tokens in folded text. Every CJK character is a token of its own,
-/// every run of other alphanumerics is one token, and kept kana marks stay with their token.
-fn folded_token_ranges(folded: &str) -> Vec<std::ops::Range<usize>> {
+/// The byte ranges of the tokens in folded text, yielded lazily in order. Every CJK character
+/// is a token of its own, every run of other alphanumerics is one token, and kept kana marks
+/// stay with their token.
+fn folded_token_ranges(folded: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
     use unicode_normalization::char::is_combining_mark;
-    let mut ranges = Vec::new();
+    let mut chars = folded.char_indices().chain(std::iter::once((folded.len(), ' ')));
     let mut start = None;
     let mut in_alnum = false;
-    for (i, c) in folded.char_indices().chain(std::iter::once((folded.len(), ' '))) {
-        if is_combining_mark(c) && start.is_some() {
-            continue;
-        }
-        if is_cjk(c) {
-            if let Some(from) = start.take() {
-                ranges.push(from..i);
+    std::iter::from_fn(move || {
+        for (i, c) in chars.by_ref() {
+            if is_combining_mark(c) && start.is_some() {
+                continue;
             }
-            start = Some(i);
-            in_alnum = false;
-            continue;
-        }
-        if c.is_alphanumeric() && !is_combining_mark(c) {
-            if start.is_none() || !in_alnum {
-                if let Some(from) = start.take() {
-                    ranges.push(from..i);
+            if is_cjk(c) {
+                let previous = start.replace(i);
+                in_alnum = false;
+                if let Some(from) = previous {
+                    return Some(from..i);
                 }
-                start = Some(i);
-                in_alnum = true;
+                continue;
             }
-            continue;
+            if c.is_alphanumeric() && !is_combining_mark(c) {
+                if start.is_none() || !in_alnum {
+                    let previous = start.replace(i);
+                    in_alnum = true;
+                    if let Some(from) = previous {
+                        return Some(from..i);
+                    }
+                }
+                continue;
+            }
+            if let Some(from) = start.take() {
+                in_alnum = false;
+                return Some(from..i);
+            }
         }
-        if let Some(from) = start.take() {
-            ranges.push(from..i);
-            in_alnum = false;
-        }
-    }
-    ranges
+        None
+    })
 }
 
 /// The folded tokens in the text. Cap individual tokens at a character boundary so Tantivy
 /// never discards an oversized term from a pasted blob.
 fn folded_tokens(folded: &str) -> impl Iterator<Item = &str> {
-    folded_token_ranges(folded).into_iter().map(move |range| {
+    folded_token_ranges(folded).map(move |range| {
         let token = &folded[range];
         &token[..token.floor_char_boundary(tantivy::tokenizer::MAX_TOKEN_LEN)]
     })
@@ -2643,6 +2647,15 @@ fn fts_token_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
     for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
         let class = raw_char_class(c);
         if class == RawChar::Mark && token.is_some() {
+            if is_kana_mark(c) {
+                token = token.map(|(from, kind)| {
+                    let kind = match kind {
+                        TokenKind::HangulLeading | TokenKind::HangulLv => TokenKind::Cjk,
+                        kind => kind,
+                    };
+                    (from, kind)
+                });
+            }
             continue;
         }
         if class == RawChar::Alnum && token.is_some_and(|(_, kind)| kind == TokenKind::Alnum) {
@@ -4377,10 +4390,25 @@ mod tests {
     #[case::mixed("修复login问题", &["修", "复", "login", "问", "题"])]
     #[case::kana_marks("デバッグ", &["デ", "バ", "ッ", "グ"])]
     #[case::hangul("가나다", &["가", "나", "다"])]
+    #[case::hangul_kana_mark("\u{AC00}\u{3099}\u{11A8}", &["가\u{3099}", "\u{11A8}"])]
+    #[case::uncomposed_kana("あ\u{3099}", &["あ\u{3099}"])]
     #[case::punctuation("修复，登录。", &["修", "复", "登", "录"])]
     fn cjk_text_is_tokenized_by_character(#[case] text: &str, #[case] expected: &[&str]) {
         let tokens: Vec<String> = fts_tokens(text).collect();
         assert_eq!(tokens, expected);
+    }
+
+    /// The token ranges are computed lazily, so the token iterator does not collect a token
+    /// count up front.
+    #[rstest]
+    #[case::ascii("alpha beta gamma", "alpha", 3)]
+    #[case::cjk("我们正在修复登录问题", "我", 10)]
+    fn folded_tokens_yield_lazily(#[case] folded: &str, #[case] first: &str, #[case] count: usize) {
+        let mut tokens = folded_tokens(folded);
+        assert_eq!(tokens.size_hint(), (0, None));
+        assert_eq!(tokens.next(), Some(first));
+        assert_eq!(tokens.size_hint(), (0, None));
+        assert_eq!(tokens.count() + 1, count);
     }
 
     /// The spans that highlighting marks and the tokens that the index holds agree on every
@@ -4393,6 +4421,9 @@ mod tests {
     #[case::hangul_nfd_trailing("\u{1100}\u{1161}\u{11A8}")]
     #[case::hangul_mixed("\u{AC00}\u{11A8}")]
     #[case::hangul_nfc("가나")]
+    #[case::hangul_lv_kana_mark("\u{AC00}\u{3099}\u{11A8}")]
+    #[case::hangul_leading_kana_mark("\u{1100}\u{3099}\u{1161}\u{11A8}")]
+    #[case::uncomposed_kana("あ\u{3099}")]
     #[case::diacritics("Café\u{301}s 北京")]
     fn token_spans_agree_with_folded_tokens(#[case] text: &str) {
         let spans: Vec<String> =
@@ -4476,12 +4507,20 @@ mod tests {
     }
 
     /// A loose search expands the last token of each term as a prefix. A CJK unigram is
-    /// already a whole token, so the loose search keeps it exact.
+    /// already a whole token, so the loose search keeps it exact, including when kana marks
+    /// follow the character.
     #[rstest]
-    fn loose_cjk_unigrams_are_not_prefix_expanded() {
-        let terms = QueryTerms::parse(&SearchTerms::Any(words("登录 foo")));
+    #[case::cjk("登录 foo", [false, true])]
+    #[case::composed_kana("か\u{3099} foo", [false, true])]
+    #[case::uncomposed_kana("あ\u{3099} foo", [false, true])]
+    #[case::hangul_kana_mark("가\u{3099} foo", [false, true])]
+    fn loose_cjk_unigrams_are_not_prefix_expanded(
+        #[case] query: &str,
+        #[case] expected: [bool; 2],
+    ) {
+        let terms = QueryTerms::parse(&SearchTerms::Any(words(query)));
         let prefixes: Vec<bool> = terms.phrases.iter().map(|(_, prefix)| *prefix).collect();
-        assert_eq!(prefixes, [false, true]);
+        assert_eq!(prefixes, expected);
     }
 
     #[rstest]
