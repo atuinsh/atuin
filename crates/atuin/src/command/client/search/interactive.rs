@@ -9,8 +9,9 @@ use atuin_client::history::store::HistoryStore;
 use atuin_client::history::{History, HistoryId};
 use atuin_client::settings::{
     CursorStyle, ExitMode, FilterMode, KeymapMode, PreviewStrategy, RequestedSearchMode,
-    SearchMode, Settings, UiColumn,
+    SearchMode, Settings, Shells, UiColumn,
 };
+use atuin_common::filter::Items;
 use atuin_common::shell::Shell;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
 use atuin_common::userio::log::{Held, Message, Severity};
@@ -109,6 +110,7 @@ pub enum InputAction {
     ReturnQuery,
     Continue,
     Redraw,
+    RefreshSearch,
     SwitchContext(Option<usize>),
 }
 
@@ -908,6 +910,18 @@ impl State {
                 self.search.rotate_filter_mode(settings, 1);
                 InputAction::Continue
             }
+            Action::ToggleShells => {
+                self.search.shells = if self.search.shells == Shells::all() {
+                    if settings.search.shells == Shells::all() {
+                        Shells::Auto
+                    } else {
+                        settings.search.shells.clone()
+                    }
+                } else {
+                    Shells::all()
+                };
+                InputAction::RefreshSearch
+            }
             Action::CycleSearchMode => {
                 self.switched_search_mode = true;
                 self.search_mode_state.advance_to_next_mode(settings);
@@ -1248,7 +1262,21 @@ impl State {
                 .style(Style::default())
                 .highlight_style(Style::from_crossterm(theme.as_style(Meaning::Important)));
 
-            f.render_widget(tabs, tabs_chunk);
+            if self.tab_index == 0 {
+                let status = self.shell_filter_status();
+                let status_width = u16::try_from(status.width()).unwrap_or(u16::MAX);
+                let [tabs_chunk, status_chunk] =
+                    Layout::horizontal([Constraint::Min(17), Constraint::Length(status_width)])
+                        .areas(tabs_chunk);
+                f.render_widget(tabs, tabs_chunk);
+                f.render_widget(
+                    Paragraph::new(status)
+                        .style(Style::from_crossterm(theme.as_style(Meaning::Annotation))),
+                    status_chunk,
+                );
+            } else {
+                f.render_widget(tabs, tabs_chunk);
+            }
         }
 
         let style = StyleState {
@@ -1268,7 +1296,7 @@ impl State {
         let title = self.build_title(settings, theme);
         f.render_widget(title, header_chunks[0]);
 
-        let help = self.build_help(settings, theme);
+        let help = self.build_help(settings, theme, !show_tabs);
         f.render_widget(help, header_chunks[1]);
 
         let stats_tab = self.build_stats(theme);
@@ -1444,35 +1472,76 @@ impl State {
         }
     }
 
-    #[allow(clippy::unused_self)]
-    fn build_help(&self, settings: &Settings, theme: &Theme) -> Paragraph<'_> {
-        match self.tab_index {
-            // search
-            0 => Paragraph::new(Text::from(Line::from(vec![
-                Span::styled("<esc>", Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(": exit"),
-                Span::raw(", "),
-                Span::styled("<tab>", Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(": edit"),
-                Span::raw(", "),
-                Span::styled("<enter>", Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(if settings.enter_accept {
-                    ": run"
-                } else {
-                    ": edit"
-                }),
-                Span::raw(", "),
-                Span::styled("<ctrl-o>", Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(": inspect"),
-            ]))),
-
-            // The inspector has its own contextual guide at the bottom.
-            1 => Paragraph::default(),
-
-            _ => unreachable!("invalid tab index"),
+    fn shell_filter_label(&self) -> String {
+        let filter = self.search.shells.to_filter();
+        match filter.as_filter().items() {
+            Items::All => "all".to_owned(),
+            Items::Some(shells) => shells
+                .iter()
+                .filter(|shell| !shell.is_empty() || self.search.shells != Shells::Auto)
+                .map(|shell| {
+                    if shell.is_empty() {
+                        "untagged"
+                    } else {
+                        shell.as_str()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+                .escape_non_printable()
+                .into_owned(),
         }
-        .style(Style::from_crossterm(theme.as_style(Meaning::Annotation)))
-        .alignment(Alignment::Center)
+    }
+
+    fn shell_filter_status(&self) -> Line<'static> {
+        Line::from(vec![
+            Span::raw(format!("shell: {} ", self.shell_filter_label())),
+            Span::styled("<ctrl-t>", Style::default().add_modifier(Modifier::BOLD)),
+        ])
+    }
+
+    fn build_help(
+        &self,
+        settings: &Settings,
+        theme: &Theme,
+        show_shell_filter: bool,
+    ) -> Paragraph<'_> {
+        let line = match self.tab_index {
+            0 => {
+                let mut spans = vec![
+                    Span::styled("<esc>", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(": exit, "),
+                ];
+                if show_shell_filter {
+                    spans.extend(self.shell_filter_status().spans);
+                    spans.push(Span::raw(", "));
+                }
+                spans.extend([
+                    Span::styled("<tab>", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(": edit, "),
+                    Span::styled("<enter>", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(if settings.enter_accept {
+                        ": run"
+                    } else {
+                        ": edit"
+                    }),
+                    Span::raw(", "),
+                    Span::styled("<ctrl-o>", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(": inspect"),
+                ]);
+                Line::from(spans)
+            }
+            // The inspector has its own contextual guide at the bottom.
+            1 => Line::default(),
+            _ => unreachable!("invalid tab index"),
+        };
+        Paragraph::new(line)
+            .style(Style::from_crossterm(theme.as_style(Meaning::Annotation)))
+            .alignment(if show_shell_filter {
+                Alignment::Left
+            } else {
+                Alignment::Center
+            })
     }
 
     fn build_warnings(&self, settings: &Settings, theme: &Theme) -> Text<'static> {
@@ -2245,6 +2314,7 @@ pub async fn history(
         let initial_filter_mode = app.search.filter_mode;
         let initial_search_mode = app.search_mode();
         let initial_custom_context = app.search.custom_context;
+        let mut refresh_search = false;
 
         let waiting = pending.is_some()
             && input.queued.as_ref().is_some_and(|e| app.needs_more_results(settings, e));
@@ -2263,6 +2333,11 @@ pub async fn history(
                         had_input |= whats_new::dismisses(&event);
                         match app.handle_input(settings, &event) {
                             InputAction::Continue => {},
+                            InputAction::RefreshSearch => {
+                                // Apply the new shell filter before a queued key can accept old results.
+                                refresh_search = true;
+                                break;
+                            },
                             InputAction::DeleteInspecting => {
                                 if let Some(id) = app.inspecting_state.current {
                                     if let Some(entry) = db.load(id).await? {
@@ -2396,7 +2471,8 @@ pub async fn history(
             }
         }
 
-        if initial_input != app.search.input.as_str()
+        if refresh_search
+            || initial_input != app.search.input.as_str()
             || initial_filter_mode != app.search.filter_mode
             || initial_search_mode != app.search_mode()
             || initial_custom_context != app.search.custom_context
@@ -2522,6 +2598,7 @@ pub async fn history(
         }
         InputAction::Continue
         | InputAction::Redraw
+        | InputAction::RefreshSearch
         | InputAction::Delete(_)
         | InputAction::DeleteInspecting
         | InputAction::DeleteAllMatching(_)
@@ -2850,6 +2927,110 @@ mod tests {
         assert_eq!(rows[0].id, newest.id);
         assert_eq!(rows[1].id, entries[201].id);
         assert_eq!(rows[199].id, entries[2].id);
+    }
+
+    #[rstest]
+    #[case(KeymapMode::Emacs)]
+    #[case(KeymapMode::VimNormal)]
+    #[case(KeymapMode::VimInsert)]
+    #[tokio::test]
+    async fn shell_filter_toggle_refreshes_results(mut state: State, #[case] mode: KeymapMode) {
+        use std::time::Duration;
+
+        use atuin_client::database::Sqlite;
+        use atuin_common::filter::OrFilter;
+
+        let mut settings = Settings::utc();
+        let configured = Shells::Fixed(OrFilter::from_list(vec!["bash".to_owned()]).unwrap());
+        settings.search.shells = configured.clone();
+        let settings = Arc::new(settings);
+        state.keymaps = KeymapSet::defaults(&settings);
+        state.keymap_mode = mode;
+        state.search.shells = configured.clone();
+        state.search.input = "shell-filter-fixture".to_owned().into();
+        let mut db = Sqlite::in_memory(Duration::from_secs(2)).await.unwrap();
+        for (i, shell) in [(0, "bash"), (1, "zsh")] {
+            let mut entry: History = History::import()
+                .timestamp(Timestamp::UNIX_EPOCH + Duration::from_secs(i))
+                .command(format!("shell-filter-fixture {shell}"))
+                .build()
+                .into();
+            entry.shell = Some(shell.to_owned());
+            db.save(&entry).await.unwrap();
+        }
+        let results = state.query_results(&mut db, &settings).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].shell.as_deref(), Some("bash"));
+
+        let toggle = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(state.handle_key_input(&settings, &toggle), InputAction::RefreshSearch);
+        assert_eq!(state.search.shells, Shells::all());
+        let results = state.query_results(&mut db, &settings).await.unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(state.results_state.selected(), 0);
+
+        assert_eq!(state.handle_key_input(&settings, &toggle), InputAction::RefreshSearch);
+        assert_eq!(state.search.shells, configured);
+        let results = state.query_results(&mut db, &settings).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].shell.as_deref(), Some("bash"));
+    }
+
+    #[rstest]
+    fn shell_filter_toggle_from_all(mut state: State) {
+        let mut settings = Settings::utc();
+        settings.search.shells = Shells::all();
+        let settings = Arc::new(settings);
+        state.search.shells = Shells::all();
+        let toggle = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(state.handle_key_input(&settings, &toggle), InputAction::RefreshSearch);
+        assert_eq!(state.search.shells, Shells::Auto);
+        assert_eq!(state.handle_key_input(&settings, &toggle), InputAction::RefreshSearch);
+        assert_eq!(state.search.shells, Shells::all());
+    }
+
+    #[rstest]
+    fn shell_filter_toggle_from_auto(mut state: State) {
+        let settings = Arc::new(Settings::utc());
+        state.search.shells = Shells::Auto;
+        let toggle = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(state.handle_key_input(&settings, &toggle), InputAction::RefreshSearch);
+        assert_eq!(state.search.shells, Shells::all());
+        assert_eq!(state.handle_key_input(&settings, &toggle), InputAction::RefreshSearch);
+        assert_eq!(state.search.shells, Shells::Auto);
+    }
+
+    #[rstest]
+    #[case::filtered(vec!["powershell".to_owned()], "shell: powershell")]
+    #[case::all(Vec::new(), "shell: all")]
+    #[case::untagged(vec![String::new()], "shell: untagged")]
+    fn shell_filter_is_visible_in_search(
+        mut state: State,
+        #[case] shells: Vec<String>,
+        #[case] expected: &str,
+        #[values(true, false)] show_tabs: bool,
+    ) {
+        use atuin_common::filter::OrFilter;
+
+        state.search.shells = Shells::Fixed(OrFilter::from_list(shells).unwrap_or_default());
+        let settings = Settings {
+            style: Style::Full,
+            show_help: true,
+            show_tabs,
+            ..Settings::utc()
+        };
+        let mut themes = ThemeManager::builtin_only();
+        let theme = themes.load_theme("default");
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| state.draw(f, &[], None, None, &settings, theme, false)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen = (0..buffer.area.height)
+            .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        eprintln!("{screen}");
+        assert!(screen.contains(expected), "{screen}");
+        assert!(screen.contains("<ctrl-t>"), "{screen}");
     }
 
     #[rstest]
