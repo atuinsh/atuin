@@ -29,8 +29,7 @@ will need to download themes or make your own.
 
 ### Theme structure
 
-Themes are maps from *Meanings*, describing the developer's intentions,
-to (at present) colors. In future, this may be expanded to allow richer style support.
+Themes map *Meanings*, describing the developer's intentions, to colors or styles. A color string sets the foreground. A style table can set `foreground`, `background`, or both.
 
 *Meanings* are from an enum with the following values:
 
@@ -49,6 +48,7 @@ to (at present) colors. In future, this may be expanded to allow richer style su
 * `SyntaxVariable`: `$VAR`, `${VAR}` or a `FOO=bar` assignment
 * `SyntaxOperator`: operators such as `|`, `&&`, `;`, `>`
 * `SyntaxComment`: a `# comment`
+* `Selection`: the selected history row. Its optional background spans the row while preserving the normal foreground and syntax colors.
 
 These may expand over time as they're added to Atuin's codebase. Atuin should
 have fallbacks for any new *Meanings*, so themes keep working sensibly whether
@@ -62,7 +62,7 @@ PRs, extend the Meanings enum if needed (along with a fallback Meaning!).
 
 When a theme name is read but not yet loaded, Atuin will look for it in the folder
 `~/.atuin/themes/`. It will attempt to open a file of name `THEMENAME.toml` and
-read it as a map from *Meanings* to foreground colors.
+read it as a map from *Meanings* to foreground colors or style tables.
 
 Note that, at present, it's not possible to specify the default terminal color explicitly
 in a theme file. However, the default theme Base color will always be unset and therefore
@@ -104,12 +104,11 @@ parent = "autumn"
 [colors]
 AlertInfo = "green"
 Guidance = "#888844"
+SyntaxString = { foreground = "#e5c07b", background = "#202020" }
 
 ```
 
-where not all of the *Meanings* need to be explicitly defined. If they're absent,
-then the color will be chosen from the parent theme, if one is defined, or if that
-key is missing in the `theme` block, from the `default` theme.
+Not all *Meanings* need to be defined. Missing meanings and missing foreground or background fields inherit from the parent theme. If the `parent` key is absent, they inherit from the `default` theme. A legacy color string changes only the foreground, so it keeps an inherited background. An invalid color is logged and clears that component without losing the other component.
 
 If the named theme is missing entirely, that's an error. The theme then drops
 to `(none)` and leaves Atuin unstyled, rather than falling back to the default
@@ -124,3 +123,29 @@ name = "my-theme"
 ```
 
 When you next run Atuin, your theme should be applied.
+
+### Selected history rows
+
+Set `Selection.background` in a theme file to highlight the selected history row in every keymap. The background covers the full row, including the selection marker and empty space after short commands. Normal foreground colors, syntax colors and bold search matches remain visible. The selection style's foreground is not applied to history rows.
+
+For example, save this as `~/.atuin/themes/selected-row.toml`:
+
+```toml
+[theme]
+name = "selected-row"
+parent = "default"
+
+[colors]
+Selection = { background = "#363a4f" }
+```
+
+Then select the theme in `~/.atuin/config.toml`:
+
+```toml
+[theme]
+name = "selected-row"
+```
+
+The background accepts the same color formats as foreground colors. Child themes inherit it and can override it. Use `Selection = { background = "@reset" }` to replace an inherited background with the terminal's default background while retaining the normal text colors.
+
+If the theme has no selection background, the existing highlighting is retained: the command uses the alert color in normal search, and Vim Normal mode uses reverse video. Existing theme files need no changes.
