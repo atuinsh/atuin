@@ -290,3 +290,54 @@ async fn session_git_branch_is_preserved_in_sidecar() {
     let read = written(app.path(), &session).await;
     assert_eq!(read[0].git_branch().as_deref(), Some("feat/branch-meta"));
 }
+
+/// Failed tool results are written with `pb::ERROR` status in the database.
+#[rstest]
+#[tokio::test]
+async fn failed_tool_result_preserves_error_status() {
+    let app = tempfile::tempdir().unwrap();
+    let err_answer = |id: &str, output: &str| {
+        Content::ToolResult(ToolResult {
+            call: ToolCallId::from(id.to_owned()),
+            output: json!(output),
+            error: true,
+        })
+    };
+    let rows = vec![
+        row("u1", Role::User, vec![Content::Text("run commands".into())], 1),
+        row("a1", Role::Assistant, vec![call("c1"), call("c2")], 2),
+        row("t1", Role::Tool, vec![err_answer("c1", "Command exited with code 7.")], 3),
+        row("t2", Role::Tool, vec![answer("c2", "Command exited with code 0.")], 4),
+        row("a2", Role::Assistant, vec![Content::Text("waiting".into())], 5),
+        row("t3", Role::Tool, vec![err_answer("c2", "background failure")], 6),
+    ];
+    rehydrate(app.path(), &session(rows)).await.unwrap();
+
+    let (_, steps) = steps_of(app.path(), ID).await;
+    assert_eq!(steps[2].status, pb::ERROR);
+    assert_eq!(steps[3].status, pb::DONE);
+    assert_eq!(steps[5].status, pb::ERROR);
+
+    let db = app.path().join("conversations").joined(format!("{ID}.db"));
+    let opts = SqliteConnectOptions::new().filename(&db).read_only(true);
+    let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+    let statuses: Vec<(i32,)> = crate::db::query_as("SELECT status FROM steps ORDER BY idx")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    let (mode,): (String,) =
+        crate::db::query_as("PRAGMA journal_mode").fetch_one(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+
+    assert_eq!(statuses.into_iter().map(|(s,)| s).collect::<Vec<_>>(), [
+        pb::DONE,
+        pb::DONE,
+        pb::ERROR,
+        pb::DONE,
+        pb::DONE,
+        pb::ERROR
+    ]);
+    assert_eq!(mode, "delete");
+    assert!(!app.path().join("conversations").joined(format!("{ID}.db-wal")).exists());
+    assert!(!app.path().join("conversations").joined(format!("{ID}.db-shm")).exists());
+}

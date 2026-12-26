@@ -373,7 +373,7 @@ async fn write_db(
     let opts = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal);
+        .journal_mode(SqliteJournalMode::Delete);
     let mut conn = SqliteConnection::connect_with(&opts).await.map_err(other)?;
     let trajectory = uuid::Uuid::new_v4().to_string();
     let workspace = url::Url::from_file_path(&session.cwd)
@@ -462,8 +462,11 @@ fn step(kind: i32, source: i32, at: Timestamp) -> pb::Step {
 }
 
 /// A tool's result, answering `call`.
-fn result(call: &pb::ToolCall, output: String, at: Timestamp) -> pb::Step {
+fn result(call: &pb::ToolCall, output: String, error: bool, at: Timestamp) -> pb::Step {
     let mut result = step(pb::GENERIC, pb::MODEL, at);
+    if error {
+        result.status = pb::ERROR;
+    }
     if let Some(metadata) = result.metadata.as_mut() {
         metadata.tool_call = Some(call.clone());
     }
@@ -498,7 +501,8 @@ fn steps(rows: &[RehydrateMessage]) -> Vec<(String, pb::Step)> {
         let at = at.and_then(|t| Timestamp::new(t.seconds, t.nanos).ok());
         for call in open.drain(..) {
             seen.insert(call.id.clone());
-            let answer = result(&call, NO_RESULT.to_owned(), at.unwrap_or(Timestamp::UNIX_EPOCH));
+            let answer =
+                result(&call, NO_RESULT.to_owned(), false, at.unwrap_or(Timestamp::UNIX_EPOCH));
             out.push((caller.to_owned(), answer));
         }
     };
@@ -528,11 +532,17 @@ fn steps(rows: &[RehydrateMessage]) -> Vec<(String, pb::Step)> {
                     if let Some(at) = open.iter().position(|c| c.id == answer.call.as_ref()) {
                         let call = open.remove(at);
                         seen.insert(call.id.clone());
-                        out.push((row.source_id.clone(), result(&call, output, row.timestamp)));
+                        out.push((
+                            row.source_id.clone(),
+                            result(&call, output, answer.error, row.timestamp),
+                        ));
                     } else if seen.contains(answer.call.as_ref()) {
                         // A background task completion arriving after an intermediate turn goes
                         // back in as a system message, as agy itself records it.
                         let mut message = step(pb::SYSTEM_MESSAGE, pb::SYSTEM, row.timestamp);
+                        if answer.error {
+                            message.status = pb::ERROR;
+                        }
                         message.system_message = Some(pb::SystemMessage { message: output });
                         out.push((row.source_id.clone(), message));
                     }
