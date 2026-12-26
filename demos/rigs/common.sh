@@ -29,7 +29,7 @@ JSON
 # The laptop in HOME $1 (theme $2) with a checkout at ~/src/atuin, and
 # Claude Code, which calls atuin's MCP tools without asking. atuin mcp
 # install is left to the caller, as it must run before any daemon starts.
-#   CLAUDE_BIN  (default: claude on PATH)
+#   CLAUDE_BIN  (default: claude in PATH)
 setup_claude_with_mcp() {
   local home=$1 claude_bin
   : "${ANTHROPIC_API_KEY:?this demo runs claude, which needs it}"

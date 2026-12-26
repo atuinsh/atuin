@@ -3,6 +3,8 @@
 //! Provides fuzzy search over command history using the Nucleo search library
 //! with frecency-based ranking and dynamic filtering.
 
+use std::num::NonZeroU32;
+use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +12,7 @@ use std::time::Duration;
 use atuin_client::history::HistoryId;
 use atuin_client::settings::Settings;
 use atuin_common::filter::OrFilter;
+use atuin_common::futures::Backoff;
 use atuin_common::path::DisplayRichExt;
 use atuin_common::shell::Shell;
 use eyre::Result;
@@ -34,6 +37,12 @@ const RESULTS_LIMIT: usize = 200;
 const FRECENCY_REFRESH_INTERVAL_SECS: u64 = 60;
 /// How long daemon startup waits for [`startup_shell`] before falling back to an "all" filter.
 const STARTUP_SHELL_TIMEOUT: Duration = Duration::from_millis(500);
+/// The delays between retries of a failed search index load.
+const LOAD_RETRY_BACKOFF: Backoff = Backoff::Exponential {
+    initial: Duration::from_secs(1),
+    max: Duration::from_mins(5),
+    factor: NonZeroU32::new(2).unwrap(),
+};
 
 /// Search component - provides fuzzy search over command history.
 ///
@@ -131,6 +140,27 @@ impl SearchComponent {
         info!("History load complete; {} unique commands indexed", index.read().command_count());
         Ok(())
     }
+
+    /// Reload the search index in the background until a load succeeds. Use this after
+    /// [`Self::populate_index`] failed.
+    ///
+    /// Searches keep using the history that loaded so far. See
+    /// [`SharedSearchIndex::reload_if_incomplete`].
+    async fn retry_load(handle: &DaemonHandle, index: &SharedSearchIndex) {
+        LOAD_RETRY_BACKOFF
+            .retry_forever(async || match index.reload_if_incomplete(handle.history_db()).await {
+                Ok(()) => ControlFlow::Break(()),
+                Err(e) => {
+                    error!("Failed to load history into the search index; retrying: {e}");
+                    ControlFlow::Continue(())
+                }
+            })
+            .await;
+        info!(
+            "Search index load complete; {} unique commands indexed",
+            index.read().command_count()
+        );
+    }
 }
 
 /// The best guess at the shell that `search.shells = "auto"` refers to when the daemon starts.
@@ -179,9 +209,9 @@ impl Component for SearchComponent {
         let handle_for_loader = handle.clone();
 
         self.loader_handle = Some(tokio::spawn(async move {
-            let _ = Self::populate_index(&handle_for_loader, &index).await.inspect_err(|err| {
-                error!(?err, "failed to rebuild the index.");
-            });
+            if Self::populate_index(&handle_for_loader, &index).await.is_err() {
+                Self::retry_load(&handle_for_loader, &index).await;
+            }
         }));
 
         // Spawn background task to periodically refresh frecency

@@ -29,11 +29,18 @@ use crate::grpc::history::pb::{
 use crate::history_journal::HistoryJournal;
 use crate::{DaemonEvent, DaemonHandle};
 
+pub(crate) const THREADS_STARTING: &str = "atuin-threads-starting";
+
+#[cfg(feature = "ai")]
+type Sessions = crate::grpc::AiSessionService;
+
 /// The History gRPC service.
 ///
 /// Clients request operations on history via this service.
 #[derive(Clone)]
 pub struct Service {
+    #[cfg(feature = "ai")]
+    sessions: Option<Sessions>,
     journal: Arc<HistoryJournal>,
     /// TODO(markovejnovic): Revisit whether we need to hold this handle. It exists only to service
     /// the [`GrpcService::shutdown`] and [`GrpcService::logged_in`] requests.
@@ -60,9 +67,17 @@ impl Service {
     #[must_use]
     pub fn new(journal: Arc<HistoryJournal>, daemon_handle: DaemonHandle) -> Self {
         Self {
+            #[cfg(feature = "ai")]
+            sessions: None,
             journal,
             daemon_handle,
         }
+    }
+
+    #[cfg(feature = "ai")]
+    pub(crate) fn with_threads(mut self, sessions: Sessions) -> Self {
+        self.sessions = Some(sessions);
+        self
     }
 
     /// Import `shell`'s history with the CLI at `exe`, then have search and sync see it.
@@ -113,7 +128,20 @@ impl GrpcService for Service {
         &self,
         request: Request<StartHistoryRequest>,
     ) -> Result<Response<StartHistoryReply>, Status> {
-        let history: History = request.into_inner().try_into()?;
+        let req = request.into_inner();
+        let secrets_filter = req.secrets_filter;
+        let strip_trailing_whitespace = req.strip_trailing_whitespace;
+        let mut history: History = req.try_into()?;
+
+        let settings = self.daemon_handle.settings().await;
+        if !history.prepare_for_storage_with(
+            &settings,
+            secrets_filter.unwrap_or(settings.secrets_filter),
+            strip_trailing_whitespace.unwrap_or(settings.strip_trailing_whitespace),
+        ) {
+            return Ok(Response::new(StartHistoryReply { id: None }));
+        }
+        drop(settings);
 
         let id = self.journal.start_cmd(history);
 
@@ -286,11 +314,21 @@ impl GrpcService for Service {
         &self,
         _request: Request<StatusRequest>,
     ) -> Result<Response<StatusReply>, Status> {
-        Ok(Response::new(StatusReply {
+        let response = Response::new(StatusReply {
             healthy: true,
             version: crate::VERSION.to_string(),
             pid: std::process::id(),
-        }))
+        });
+        // StatusReply is fixed across builds. Older clients ignore the extra header.
+        #[cfg(feature = "ai")]
+        if self.sessions.as_ref().is_some_and(Sessions::is_starting) {
+            let mut response = response;
+            response
+                .metadata_mut()
+                .insert(THREADS_STARTING, tonic::metadata::MetadataValue::from_static("true"));
+            return Ok(response);
+        }
+        Ok(response)
     }
 
     /// Requests the daemon shut down. Has nothing to do with history.

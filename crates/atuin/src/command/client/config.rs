@@ -16,6 +16,14 @@ use path::TomlPath;
 mod comment;
 use comment::enable_example;
 
+mod unquoted;
+use unquoted::Unquoted;
+
+#[cfg(all(feature = "ai", feature = "daemon"))]
+mod smolqlite;
+#[cfg(feature = "octavo")]
+mod types;
+
 #[derive(Subcommand, Debug)]
 #[command(infer_subcommands = true)]
 pub enum Cmd {
@@ -33,30 +41,49 @@ pub enum Cmd {
 
     #[cfg(feature = "octavo")]
     #[command(about = fl!("cmd-config-types"), long_about = fl!("cmd-config-types", "long"))]
-    Types,
+    Types(types::TypesCmd),
 
-    /// What `atuin config enable` and `disable` did before setup did it, kept so that the scripts
-    /// still running them say what to run instead.
-    #[command(hide = true)]
+    #[command(
+        about = fl!("cmd-config-enable"),
+        hide = !cfg!(all(feature = "ai", feature = "daemon"))
+    )]
     Enable {
         feature: Feature,
     },
+    /// What `atuin config disable` did before setup did it, kept so that the scripts still running
+    /// it say what to run instead.
     #[command(hide = true)]
     Disable {
-        feature: Feature,
+        feature: Moved,
     },
 }
 
-/// What `atuin config enable` and `disable` turned on and off.
+/// What `atuin config enable` turns on.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feature {
+    /// Compress threads together, so that they take less space. It stays on once it is on.
+    #[cfg(all(feature = "ai", feature = "daemon"))]
+    Smolqlite,
+    // Setup turns the rest on. They are kept so that the scripts that still name them say what to
+    // run instead.
+    #[value(hide = true)]
+    Daemon,
+    #[value(hide = true)]
+    OutputCapture,
+    #[value(hide = true, alias = "ai-sessions")]
+    Threads,
+}
+
+/// What `atuin config enable` and `disable` turned on and off before setup did it.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moved {
     Daemon,
     OutputCapture,
     #[value(alias = "ai-sessions")]
     Threads,
 }
 
-impl Feature {
+impl Moved {
     /// The flags of `atuin setup` that turn it on, or off.
     const fn flags(self, on: bool) -> &'static str {
         match (self, on) {
@@ -70,7 +97,41 @@ impl Feature {
     }
 }
 
+impl Feature {
+    /// What setup turns on in place of this, if setup does.
+    const fn moved(self) -> Option<Moved> {
+        match self {
+            #[cfg(all(feature = "ai", feature = "daemon"))]
+            Self::Smolqlite => None,
+            Self::Daemon => Some(Moved::Daemon),
+            Self::OutputCapture => Some(Moved::OutputCapture),
+            Self::Threads => Some(Moved::Threads),
+        }
+    }
+
+    async fn enable(self, settings: &Settings) -> Result<()> {
+        if let Some(moved) = self.moved() {
+            return Err(super::setup::moved_here("atuin config enable", moved.flags(true)));
+        }
+        #[cfg(all(feature = "ai", feature = "daemon"))]
+        smolqlite::Smolqlite::new(settings).enable().await?;
+        let _ = settings;
+        Ok(())
+    }
+}
+
 impl Cmd {
+    /// Whether this turns smolqlite on.
+    pub const fn turns_smolqlite(&self) -> bool {
+        match self {
+            #[cfg(all(feature = "ai", feature = "daemon"))]
+            Self::Enable {
+                feature: Feature::Smolqlite,
+            } => true,
+            _ => false,
+        }
+    }
+
     #[instrument(level = "trace", skip_all)]
     pub async fn run(self, settings: &Arc<Settings>) -> Result<()> {
         if !matches!(self, Self::Check) {
@@ -83,13 +144,8 @@ impl Cmd {
             Self::Print(print) => print.run(settings).await,
             Self::Check => check(),
             #[cfg(feature = "octavo")]
-            Self::Types => {
-                print!("{}", atuin_client::lua_config::TYPES);
-                Ok(())
-            }
-            Self::Enable { feature } => {
-                Err(super::setup::moved_here("atuin config enable", feature.flags(true)))
-            }
+            Self::Types(types) => types.run(),
+            Self::Enable { feature } => feature.enable(settings).await,
             Self::Disable { feature } => {
                 Err(super::setup::moved_here("atuin config disable", feature.flags(false)))
             }
@@ -186,9 +242,7 @@ impl GetCmd {
                 dump_table(table, prefix, &mut vec![key.to_string()])?;
             }
             Some(item) => {
-                let val = item.to_string();
-                let val = val.trim().trim_matches('"');
-                println!("{prefix}{val}");
+                println!("{prefix}{}", Unquoted(item));
             }
             None => {
                 println!("{prefix}(not set in config file)");
@@ -343,6 +397,18 @@ pub(super) async fn update_config_file(changes: Vec<(&str, Value)>) -> Result<()
     Ok(())
 }
 
+/// The value of `desktop_capture.apps` that selects every application.
+#[cfg(feature = "desktop-capture")]
+pub(super) fn every_app_value() -> Value {
+    Value::from(atuin_client::settings::desktop_capture::ALL)
+}
+
+/// The value of `desktop_capture.apps` that lists `names`.
+#[cfg(feature = "desktop-capture")]
+pub(super) fn listed_apps_value<'a>(names: impl IntoIterator<Item = &'a str>) -> Value {
+    Value::Array(names.into_iter().collect())
+}
+
 #[derive(Args, Debug)]
 pub struct PrintCmd {
     #[arg(help = fl!("arg-config-print-key"))]
@@ -367,7 +433,7 @@ impl PrintCmd {
                         &mut vec![key.clone()],
                     )?;
                 } else {
-                    println!("{}", current.to_string().trim().trim_matches('"'));
+                    println!("{}", Unquoted(current));
                 }
             } else {
                 println!("key not found");
@@ -569,11 +635,46 @@ mod tests {
     /// What `atuin config enable` and `disable` say to run instead is a setup that parses.
     #[rstest]
     fn the_moved_features_name_flags_setup_takes(
-        #[values(Feature::Daemon, Feature::OutputCapture, Feature::Threads)] feature: Feature,
+        #[values(Moved::Daemon, Moved::OutputCapture, Moved::Threads)] feature: Moved,
         #[values(true, false)] on: bool,
     ) {
         let args = ["setup", "--only"].into_iter().chain(feature.flags(on).split(' '));
         super::super::setup::Cmd::try_parse_from(args).unwrap();
+    }
+
+    #[derive(clap::Parser)]
+    struct Config {
+        #[command(subcommand)]
+        cmd: Cmd,
+    }
+
+    #[cfg(all(feature = "ai", feature = "daemon"))]
+    #[rstest]
+    #[case::enable(&["x", "enable", "smolqlite"], true)]
+    #[case::a_moved_feature(&["x", "enable", "daemon"], false)]
+    #[case::an_old_name(&["x", "disable", "ai-sessions"], false)]
+    fn enable_and_disable_parse(#[case] args: &[&str], #[case] smolqlite: bool) {
+        let parsed = Config::try_parse_from(args).unwrap();
+
+        assert_eq!(parsed.cmd.turns_smolqlite(), smolqlite);
+    }
+
+    #[cfg(all(feature = "ai", feature = "daemon"))]
+    #[rstest]
+    fn smolqlite_stays_on() {
+        assert!(Config::try_parse_from(["x", "disable", "smolqlite"]).is_err());
+    }
+
+    /// `--help` lists only what `atuin config enable` turns on itself.
+    #[cfg(all(feature = "ai", feature = "daemon"))]
+    #[rstest]
+    fn enable_lists_only_its_own_features() {
+        let help = Config::try_parse_from(["x", "enable", "--help"]).err().unwrap().to_string();
+
+        assert!(help.contains("- smolqlite:"), "{help}");
+        for moved in ["daemon", "output-capture", "threads"] {
+            assert!(!help.contains(&format!("- {moved}")), "{help}");
+        }
     }
 
     /// Call [`update_config`] with a single key.
@@ -582,12 +683,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::comment_above_the_key(
-        "[sync]\n# how often to sync\nfrequency = \"5m\"\nrecords = true\n",
-        "sync.frequency",
-        Value::from("10m"),
-        "[sync]\n# how often to sync\nfrequency = \"10m\"\nrecords = true\n"
-    )]
     #[case::multiline_comment_and_blank_lines_above_the_key(
         "# top of file\n\n[sync]\n\n# line one\n# line two\nfrequency = \"5m\"\nrecords = true\n",
         "sync.frequency",
@@ -760,15 +855,6 @@ mod tests {
         assert_eq!(updated, expected);
     }
 
-    /// A new table goes after every comment in the file, which all document existing tables.
-    #[rstest]
-    fn set_a_key_in_a_new_table_in_the_default_config() {
-        let config = Settings::example_config();
-        // toml_edit always writes LF line endings.
-        let expected = format!("{config}\n[a]\nb = 1\n").replace("\r\n", "\n");
-        assert_eq!(set(config, "a.b", Value::from(1)), expected);
-    }
-
     #[rstest]
     fn new_tables_from_one_update_all_go_after_the_comments() {
         let updated = update_config("[ui]\n## more\n# y = 2\n", [
@@ -778,17 +864,6 @@ mod tests {
         .expect("the update should succeed");
 
         assert_eq!(updated, "[ui]\n## more\n# y = 2\n\n[a]\nx = 1\n\n[b]\ny = 2\n");
-    }
-
-    #[rstest]
-    fn setting_the_same_key_twice_keeps_its_comment() {
-        let once = set(
-            "[sync]\n# how often to sync\nfrequency = \"5m\" # unit is flexible\n",
-            "sync.frequency",
-            Value::from("10m"),
-        );
-        let twice = set(&once, "sync.frequency", Value::from("30m"));
-        assert_eq!(twice, "[sync]\n# how often to sync\nfrequency = \"30m\" # unit is flexible\n");
     }
 
     /// Helper for building a [`SetCmd`].

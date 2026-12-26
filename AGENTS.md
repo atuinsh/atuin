@@ -68,6 +68,13 @@ atuin-server-sqlite    SQLite implementation (sqlx)
 - Migrations live alongside each crate. Never modify existing migrations, only add new ones.
   - Exception: the AI session sidecar's migrations (`atuin-client/src/ai_session/migrations`) were squashed into one `0001_init.sql` before release, and the sidecar file was renamed (`ai_harness_sessions.db` → `ai_session_sidecar.db`) so no old sidecar meets the new history. It is now `threads.db`; the daemon renames `ai_session_sidecar.db` on start. Don't add back compatibility with the old migrations; from here on, add new ones as usual.
 
+## UI changes
+
+A pull request that changes what a user sees must include screenshots in its description. This
+applies to the TUI and to anything a command prints. Show the screen before the change and after
+it. GitHub has no API to add an image to a description, so an agent that can't attach the
+screenshots gives the files to the person to drag in.
+
 ## Hot paths
 
 `history start`, `history end`, and `init` skip database initialization for latency. Don't add DB calls to these without good reason.
@@ -94,9 +101,14 @@ atuin-server-sqlite    SQLite implementation (sqlx)
 - Serialization: MessagePack for encrypted payloads, JSON for API, TOML for config.
 - Storage traits: `Database` (client), `Store` (record store), `Database` (server) -- all `async_trait`.
 - History builders: `HistoryImported`, `HistoryCaptured`, `HistoryFromDb` with compile-time field validation.
-- Feature flags: `client`, `sync`, `daemon`, `clipboard`, `check-update`.
+- Feature flags: `client`, `sync`, `daemon`, `check-update`, `desktop-capture` (builds the
+  `atuin-desktop-capture` helper as a second binary of `atuin`).
 - Use `#[cfg()]` only for code that actually needs conditional compilation; prefer `if cfg!()` otherwise.
 - Use `let _ = ...` rather than `_ = ...` except where an expression, rather than a statement, is needed.
+- Actions lockfile: `.github/workflows/actions.lock` pins the commit of every action that the
+  workflows use. After you change a `uses:` line, run `gh actions-lock --no-narrow` and commit
+  the lockfile with the change. Without `--no-narrow`, the extension rewrites a new ref such as
+  `@v7` to a full version tag. dist generates `release.yml`, so `dist plan` fails on that edit.
 
 ## Writing style (comments, commit messages, prose)
 

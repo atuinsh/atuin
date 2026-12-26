@@ -1,5 +1,6 @@
 unrecognized-subcommand =
     unrecognized subcommand '{ $subcommand }' and no executable named '{ $bin }' found in your PATH
+desktop-capture-not-built = this atuin was built without desktop capture
 cmd-contributors = List the people who have contributed to Atuin
 arg-gen-completions-shell = Set the shell for generating completions
 arg-gen-completions-out-dir = Set the output directory
@@ -22,14 +23,19 @@ account-run-logout = Run 'atuin logout' to log out.
 account-not-migrated-note = Note: Your account has not been fully migrated to Atuin Hub.
 account-not-logged-in = You are not logged in
 account-provide-password = please provide a password
+account-passwords-differ = the passwords do not match
 prompt-username = Please enter username
 prompt-email = Please enter email
 prompt-password = Please enter password
+prompt-repeat-password = Please repeat the password
 prompt-current-password = Please enter the current password
 prompt-new-password = Please enter the new password
+prompt-repeat-new-password = Please repeat the new password
 prompt-two-factor-code = Please enter two-factor code
 prompt-key-or-existing = Please enter encryption key [blank to use existing key file]
+prompt-key-or-generate = Please enter encryption key [blank to generate a new key]
 prompt-key-or-logout = Please enter encryption key [blank to log out and cancel]
+prompt-reset-confirm = Type `delete { $username }` to delete all of your synced data and start over [blank to log out and cancel]
 account-hub-authenticated = You are already authenticated with Atuin Hub.
 login-legacy-logged-in = You are logged in to your sync server.
 login-upgrading-legacy = You have a legacy sync session. Continuing login to upgrade to full Hub authentication.
@@ -48,7 +54,8 @@ login-key-find = You can find your key by running 'atuin key' on the other machi
 login-key-secret = Do not share this key with anyone.
 login-key-read-more = Read more here: { $url }
 login-no-key-provided = No encryption key provided
-login-no-key-found = No key provided and no existing key file found. Please use 'atuin key' on your other machine, or recover your key from a backup
+login-key-generated = No existing key file was found, so a new key has been generated for this machine.
+login-key-generated-unreadable-local = No existing key file was found, and this machine contains existing encrypted records, so you have been logged out. To start over with a new key, run `atuin store purge`, then `atuin login` again.
 login-key-file-invalid = The key in existing key file at '{ $path }' is invalid
 login-key-try-again = { $error }. Please try again.
 login-reencrypting = Re-encrypting local store with new key
@@ -62,6 +69,29 @@ login-wrong-key-body =
     The encryption key on this machine does not match the data on the server. You have been logged out.
 
     To fix this, find your existing key by running `atuin key` on a machine that already syncs successfully, then run `atuin login` again here with that key.
+
+    If you've completely lost your key, run `atuin login --reset-store` to delete all of your account's data and start over with this machine's key.
+login-reset-summary = The server holds { $records ->
+        [one] 1 record
+       *[other] { $records } records
+    } from { $machines ->
+        [one] 1 machine
+       *[other] { $machines } machines
+    }, and at least one of them was encrypted with a different key than this machine's.
+login-reset-offer = If you've completely lost your key, you can delete all of your account's synced data and start over with this machine's key. This operation cannot be undone.
+login-reset-needs-terminal = This command must be run from a terminal because it requires you to type a confirmation message.
+login-reset-declined =
+    Your account has been left as is. Nothing was deleted, and you are now logged out.
+
+    To set up sync on this machine, find your existing key by running `atuin key` on a machine that already syncs successfully, then run `atuin login` again here with that key.
+login-reset-cannot-upload = Refusing to delete your synced data because this machine doesn't upload. Set `sync.mode` to `full` or `upload` and try again.
+login-reset-unreadable-local = Refusing to delete your synced data because this machine contains local undecryptable records. Run `atuin daemon restart` to ensure it's using this machine's key, then run `atuin store purge` to delete those records, and try again.
+login-reset-deleting = Deleting your synced data
+login-reset-uploading = Uploading this machine's data with your new key
+login-reset-overwritten = Another machine uploaded data with your old key after your synced data was deleted. This machine's key can't read it, so you have been logged out. Run `atuin logout` on every machine still syncing with your old key, then run `atuin login --reset-store` here again.
+login-reset-upload-failed = Couldn't upload this machine's data yet: { $error }. The next sync will try again.
+login-reset-done = This machine's key is now your account's key. Run `atuin key` and store the key somewhere safe, like a password manager.
+login-reset-other-machines = Machines that are logged in with your old key will fail to sync. On those machines, run `atuin logout` followed by `atuin login` with your new key.
 register-legacy-already = You are already logged in.
 register-has-legacy-session = You already have a sync session. Run 'atuin login' to upgrade to full Hub authentication.
 register-logout-first = Run 'atuin logout' first if you want to register a new account.
@@ -90,6 +120,7 @@ sync-complete = Sync complete! { $count } items in history database, force: { $f
 sync-status-not-logged-in = You are not logged in to a sync server - cannot show sync status
 sync-status-version = Atuin v{ $version } - Build rev { $sha }
 sync-status-local = [Local]
+sync-status-mode = Sync mode: { $mode }
 sync-status-frequency = Sync frequency: { $frequency }
 sync-status-last-sync = Last sync: { $time }
 sync-status-remote = [Remote]
@@ -115,8 +146,9 @@ cmd-doctor = Run the doctor to check for common issues
 cmd-update = Update atuin to the latest version on your release channel
 cmd-hook = Record the commands an AI agent runs, from its hooks
 cmd-mcp = Start an MCP server exposing history search to AI tools (stdio)
-cmd-wrapped = Show a fun, year-in-review recap of your shell history
+cmd-wrapped = Watch a fun, year-in-review film of your commands and agent threads, or pipe it for a text card
 arg-wrapped-year = Year to recap (defaults to last year, or this year in December)
+arg-wrapped-mode = Which version of the film to play
 cmd-trick-or-treat = Dig a forgotten command, or a ghost, out of your history
 cmd-default-config = Print the default atuin configuration (config.toml)
 cmd-info = Information about Atuin data locations and ENV vars
@@ -126,6 +158,7 @@ cmd-account-delete = Delete your account, and all synced data
 cmd-account-change-password = Change your password
 cmd-account-link = Link your CLI sync account to your Hub account
 arg-account-login-key = The encryption key for your account. Falls back to `ATUIN_ENCRYPTION_KEY`, then a prompt
+arg-account-login-reset-store = Delete all of your synced data and start over with this machine's key. Use this only if you've completely lost your key and can't recover it from any machine
 arg-totp-code = The two-factor authentication code for your account, if any
 cmd-config-get = Get a configuration value from your config.toml file or after defaults and overrides are applied
 cmd-config-set = Set a configuration value in your config.toml file
@@ -140,24 +173,35 @@ cmd-config-check = Check your configuration for settings that Atuin does not rec
 
         Atuin ignores settings it doesn't recognize. This command checks if your config
         contains any unrecognized settings, and prints them and exits with an error if so.
+cmd-config-enable = Turn on a feature that Atuin is still trying out
 cmd-config-types = Print the Luau types of atuin.lua and .atuin.lua config files, for your editor
     .long =
         Print the Luau types of atuin.lua and .atuin.lua config files, for your editor. The types
         are for files that start with `-- atuin:version=1`.
 
-        Save the output, say as ~/.atuin/atuin.d.luau, and list it in luau-lsp's
-        `luau-lsp.types.definitionFiles` setting. The table a config file assigns to
-        `atuin.config` then checks and completes as you write it.
+        Given a directory, write the types there instead, with those of the modules a config file
+        may require, such as `@atuinsh/git`. Then print the luau-lsp settings that read them, so
+        that a config file checks and completes as you write it.
+arg-config-types-dir = The directory to write the types to, which is created if it's missing
+config-types-written = Wrote the types to { $dir }: { $files }.
+config-types-settings = For luau-lsp, add the definitions to your editor's settings:
+config-types-luaurc = Then add this alias to a .luaurc at or above your config files, such as one in your home directory, so that `require("@atuinsh/git")` resolves:
 cmd-workspace = Set up the .atuin.lua config file of a project
 cmd-workspace-init = Create a .atuin.lua workspace config file in the current directory
     .long =
         Create a .atuin.lua config file in the current directory.
 
-        Pass --org to name organizations that own this workspace without being asked. It won't
+        Pass --org to name the organization that owns this workspace without being asked. It won't
         replace an atuin.lua or .atuin.lua that's already there.
-arg-workspace-init-org = An organization to share the threads with, by slug. Repeat it to name more than one. Without it, you're asked.
-prompt-workspace-org = An organization that owns this project, by slug:
+arg-workspace-init-org = The organization to share the threads with, by slug. Without it, you're asked, and an empty answer shares them with none.
+prompt-workspace-org = The organization that owns this project, by slug, or nothing for none:
 workspace-init-created = Created { $path }
+cmd-workspace-org = Show which organization the threads in a directory are shared with, and the config file that decides it
+arg-workspace-org-dir = The directory to look up, the current one by default
+arg-workspace-org-style = How the answer is printed
+workspace-org-none = No config file shares the threads in { $dir }.
+workspace-org-nobody = { $path } keeps the threads in { $dir } to you.
+workspace-org-shared = { $path } shares the threads in { $dir } with { $org }.
 arg-config-get-key = The configuration key to get
 arg-config-get-resolved = Print the value after defaults and overrides are applied
 arg-config-get-verbose = Print both the config file value and the resolved value
@@ -239,6 +283,13 @@ arg-history-last-format = Available variables: {"{"}command{"}"}, {"{"}directory
         Available variables: {"{"}command{"}"}, {"{"}directory{"}"}, {"{"}duration{"}"}, {"{"}user{"}"}, {"{"}host{"}"}, {"{"}author{"}"}, {"{"}intent{"}"}, {"{"}time{"}"}, {"{"}session{"}"}, {"{"}uuid{"}"} and {"{"}relativetime{"}"}.
 
         Example: --format "{"{"}time{"}"} - [{"{"}duration{"}"}] - {"{"}directory{"}"}$\t{"{"}command{"}"}"
+arg-history-style = Print each entry as JSON, with all of its fields
+    .long = 
+        Print each entry as JSON, with all of its fields.
+
+        An entry has id, timestamp, duration_ns, exit, command, cwd, session, hostname, author, intent, deleted_at, shell and author_kind. Timestamps are RFC 3339 in UTC. While a command is still running, its exit and duration_ns are -1.
+value-history-style-json = A single JSON array of history entries
+value-history-style-ndjson = Newline-delimited JSON: one history entry per line
 cmd-history-prune = Delete history entries matching the configured exclusion filters
 arg-history-dry-run = List matching history lines without performing the actual deletion
 cmd-history-dedup = Delete duplicate history entries (that have the same command, cwd and hostname)
@@ -251,9 +302,8 @@ cmd-import-zsh-hist-db = Import history from the zsh-histdb database
 cmd-import-nu-hist-db = Import history from the nu history database
 cmd-import-xonsh = Import history from xonsh json files
 cmd-import-xonsh-sqlite = Import history from xonsh sqlite db
-arg-init-disable-ctrl-r = Disable the binding of CTRL-R to atuin
-arg-init-disable-up-arrow = Disable the binding of the Up Arrow key to atuin
-arg-init-bind-ai-resume = Bind CTRL-T to atuin threads resume (zsh, bash and fish; off by default: it replaces the shell's own binding)
+cmd-import-mcfly = Import history from the McFly database
+arg-import-mcfly-file = Path to the McFly database. Defaults to the one that McFly uses
 value-init-shell-zsh = Zsh setup
 value-init-shell-bash = Bash setup
 value-init-shell-fish = Fish setup
@@ -427,6 +477,20 @@ daemon-replacing-unresponsive = Daemon isn't answering, replacing it...
 daemon-restarted = Daemon restarted
 config-unknown-keys = { $file } contains unrecognized settings: { $keys }
 config-check-ok = { $file } has no unrecognized settings.
+smolqlite-packing = Packing the threads database...
+smolqlite-already-on = smolqlite is already enabled
+smolqlite-not-adopted = the daemon didn't switch to the packed database. Retry with `atuin config enable smolqlite`
+smolqlite-daemon-not-restarted = Could not restart the daemon ({ $error })
+smolqlite-replacing = the threads index needs to be rebuilt. Run `atuin daemon restart` and try again
+smolqlite-cancelled = packing cancelled. Nothing changed
+smolqlite-already-running = another process is packing the threads database
+smolqlite-no-database = no threads database found. Run `atuin setup --only --threads --daemon` and retry after Atuin captures a thread
+smolqlite-no-space = packing requires { $needed } of disk space. Only { $available } is free
+smolqlite-other-schema = the threads database needs an upgrade. Run `atuin daemon restart` and try again
+smolqlite-unreadable = could not read the threads database. Nothing changed
+smolqlite-failed = could not pack the threads database. Nothing changed
+smolqlite-state-unreadable = could not check whether smolqlite is enabled
+smolqlite-log = See the latest `{ $name }.*` file in `{ $dir }`
 config-managed-daemon-restart-failed = could not restart the Atuin daemon: { $error }
 import-banner =
             Atuin         
@@ -535,9 +599,8 @@ init-pty-proxy-unsupported-shell = pty_proxy.enabled is set, but atuin pty-proxy
 init-pty-proxy-not-built = pty_proxy.enabled is set, but this build of atuin does not include pty-proxy support
 init-paths-broken = settings paths are broken, so atuin shell hooks are disabled; run `atuin doctor` to diagnose
 wrapped-history-empty =
-    Your history for { $year } is empty!
+    Atuin didn't find any history from { $year }.
     Maybe 'atuin import' could help you import your previous history 🪄
-wrapped-no-commands = No commands found in your { $year } history. Run a command or check your config for commands ignored by stats.ignored_commands.
 stats-witching-hour =
     { $count ->
         [one] 🕒 Witching hour: 1 command between 3 and 4am
@@ -563,3 +626,211 @@ setup-no-changes = No settings changed
 search-keymap-invalid-key = invalid key in keymap config: { $key }: { $error }
 search-keymap-invalid-binding = invalid binding for { $key } in keymap config: { $error }
 client-internal-decoy = this command is not meant to be accessed directly
+desktop-capture-session-no-executable = could not find the path of this `atuin` executable
+desktop-capture-session-path-not-utf8 = the path of this `atuin` executable, { $path }, is not valid UTF-8, so a login file cannot name it
+desktop-capture-session-multiline-atuin = the path of this `atuin` executable contains a line break, so a login file cannot name it
+desktop-capture-session-multiline-env = `{ $name }` contains a line break, so a login file cannot name it
+desktop-capture-session-no-home = could not find your home directory
+desktop-capture-session-read-failed = could not read { $path }
+desktop-capture-session-write-failed = could not write { $path }
+desktop-capture-session-changed = { $path } changed after setup read it, so setup left it as it is
+desktop-capture-logins-started =
+    changed { $count ->
+        [one] 1 file
+       *[other] { $count } files
+    } so that capture starts at each login
+desktop-capture-logins-stopped =
+    took the start of capture out of { $count ->
+        [one] 1 file
+       *[other] { $count } files
+    } that sessions read at login
+desktop-capture-logins-start-failed = could not start capture at login: { $error }
+desktop-capture-logins-stop-failed = could not stop capture at login: { $error }
+desktop-capture-logins-unknown-shell = setup doesn't know your login shell. If your login shell doesn't read any of the files that setup changed, add these two lines to its login file: `{ $marker }` and `{ $line }`
+desktop-capture-logins-zdotdir-unknown = Zsh didn't say where its `ZDOTDIR` is, so setup wrote { $path }. If your `.zshenv` sets `ZDOTDIR`, move the block that setup added to the `.zprofile` in that directory
+desktop-capture-logins-block-after-exec = setup couldn't tell where the `exec` statement of { $path } starts, so setup added its block at the end of the file. Sessions that the `exec` starts don't run the block. To capture in those sessions, move the line `{ $marker }` and the line after it above the `exec` statement
+desktop-capture-logins-foreign-autostart = setup didn't write { $path }, so setup left the file alone and didn't install its autostart entry. Capture may start late in desktop sessions, or not at all in a session that doesn't read your login files. To install the entry, move the file away and run `atuin setup` again
+desktop-capture-logins-config-home = this session sets `XDG_CONFIG_HOME` to { $path }, so setup wrote { $files } there. Your login files don't seem to set `XDG_CONFIG_HOME`, and a login that doesn't set it looks in `~/.config` instead. If your logins set it elsewhere, you can ignore this note
+desktop-capture-toolkit-turned-on = turned the toolkit-accessibility setting on
+desktop-capture-toolkit-turned-off = turned the toolkit-accessibility setting back off
+desktop-capture-toolkit-left-alone = left the toolkit-accessibility setting alone, because GSettings doesn't have a dconf backend that would keep the setting
+desktop-capture-toolkit-run-failed = could not run gsettings
+desktop-capture-toolkit-set-failed = gsettings failed: { $error }
+desktop-capture-toolkit-record-failed = could not record the old value of toolkit-accessibility in { $path }
+desktop-capture-toolkit-no-home = could not find Atuin's home directory, where setup records the old value of toolkit-accessibility
+desktop-capture-hiding-session = this session sets { $assignment }, which keeps applications from exposing their content
+desktop-capture-hiding-file = { $path } sets { $assignment }, which keeps applications from exposing their content in the sessions that read the file
+desktop-capture-hiding-session-overridden = this session sets { $assignment }. From the next login on, the files that start capture override it
+desktop-capture-hiding-file-overridden = { $path } sets { $assignment }, and the files that start capture override it
+desktop-capture-signing-copy-failed = could not sign a copy of the desktop capture helper
+desktop-capture-status-unsigned = Desktop capture doesn't start without a certificate of its own. Run `atuin setup` to create one.
+desktop-capture-other-daemon = The daemon was started by { $program } (Atuin { $build }), { $capture ->
+        [yes] another build with desktop capture.
+       *[no] which doesn't have desktop capture.
+    }
+desktop-capture-other-daemon-unnamed = The daemon is running Atuin { $build }, { $capture ->
+        [yes] another build with desktop capture.
+       *[no] which doesn't have desktop capture.
+    }
+desktop-capture-path-runs-daemon = That `atuin` comes first on PATH, so it will replace the daemon again after your next command.
+desktop-capture-path-runs-other = Desktop capture will stop after your next command, because PATH runs { $path }, another `atuin`, which replaces the daemon.
+desktop-capture-path-runs-this = PATH runs this `atuin`, so something other than your PATH ran { $program }. For example, a terminal that was open before PATH changed still runs it. If desktop capture stops again, close the terminals that are older than that change.
+desktop-capture-path-fix = To keep desktop capture running, rename { $path }, or put { $dir } first on PATH. Then open a new terminal, because a terminal that is already open keeps its old PATH.
+desktop-capture-path-fix-brew = To keep desktop capture running, run `brew unlink { $formula }`, or put { $dir } first on PATH. Then open a new terminal, because a terminal that is already open keeps its old PATH. `brew unlink` removes only the link { $path }, and Homebrew keeps the package installed.
+desktop-capture-path-fix-this-dir = the directory of this `atuin`
+desktop-capture-brew-service = A `brew services` job runs Homebrew's `atuin` as the daemon. launchd starts the job at each login and again whenever the job's daemon exits. As a result, Homebrew's daemon takes over once the daemon of this `atuin` stops, and desktop capture will stop. To use desktop capture, stop the job with `brew services stop { $formula }`. The Homebrew package will stay installed.
+desktop-capture-replacing-daemon = Replacing the daemon with this `atuin`, { $program }.
+doctor-desktop-capture-conflict = [Desktop capture] { $explanation }
+desktop-capture-conflict = { $explanation }
+cmd-desktop-capture = Control desktop capture and read what it stored
+cmd-desktop-capture-status = Show whether desktop capture is running, and how much it stored
+cmd-desktop-capture-stop = Stop desktop capture until `atuin desktop-capture start`
+cmd-desktop-capture-start = Resume desktop capture after `atuin desktop-capture stop`
+cmd-desktop-capture-log = List the most recent segments, with their ids
+arg-desktop-capture-log-limit = The maximum number of segments to list
+arg-desktop-capture-log-kind = Only the segments of these kinds, separated by commas
+arg-desktop-capture-list-style = How to print the listing
+value-desktop-capture-list-style-table = A table with a header, for reading
+value-desktop-capture-list-style-json = A JSON array of the entries, with their exact times
+value-desktop-capture-list-style-ndjson = One JSON object per entry, on a line of its own
+cmd-desktop-capture-search = Search the text, applications, and titles of captured windows and notifications
+arg-desktop-capture-search-query = Words that every hit must contain, ignoring case
+arg-desktop-capture-search-app = Only the windows and notifications of this application, ignoring case
+arg-desktop-capture-search-kind = Only the segments of these kinds, separated by commas
+arg-desktop-capture-search-after = Only windows that were open after this time and notifications that arrived after this time: an RFC 3339 time, a duration back from now, or a day. For example, "2h", "1d 12h", "today", "yesterday", or "3 days ago". A day means the start of that day
+arg-desktop-capture-search-before = Only windows that were open before this time and notifications that arrived before this time, in the same forms as `--after`. A day means the start of that day, so "today" excludes today
+arg-desktop-capture-search-limit = The maximum number of windows and notifications to list, up to 100
+arg-desktop-capture-search-style = How to print the hits
+value-desktop-capture-search-style-json = A JSON array of the hits
+value-desktop-capture-search-style-ndjson = One JSON object per hit, on a line of its own
+desktop-capture-search-empty-query = the search needs at least one word
+desktop-capture-search-no-hits = No captured window, dialog, or notification matches.
+desktop-capture-search-ago = { $age } ago
+cmd-desktop-capture-delete = Delete the captured windows and notifications of an application, of a time range, with one id, or all of them
+arg-desktop-capture-delete-app = Delete only the windows and notifications of this application, ignoring case
+arg-desktop-capture-delete-after = Delete only the windows that were open after this time, and the notifications that arrived after it: an RFC 3339 time, a duration back from now, or a day. For example, "2h", "1d 12h", "today", "yesterday", or "3 days ago". A day means the start of that day
+arg-desktop-capture-delete-before = Delete only the windows that were open before this time, and the notifications that arrived before it, in the forms of `--after`. A day means the start of that day, so "today" leaves out today
+arg-desktop-capture-delete-all = Delete everything that desktop capture stored
+arg-desktop-capture-delete-id = Delete the segment with this id, as `log` lists it, or the whole segment containing a snapshot id from `search` or `snapshots`
+arg-desktop-capture-delete-yes = Delete without asking
+desktop-capture-delete-nothing = No captured window or notification matches, so there is nothing to delete.
+desktop-capture-delete-preview =
+    Found { $segments ->
+        [one] 1 window segment
+       *[other] { $segments } window segments
+    } and { $notifications ->
+        [one] 1 notification
+       *[other] { $notifications } notifications
+    }, from { $from } to { $to }.
+desktop-capture-delete-preview-damaged =
+    Found { $damaged ->
+        [one] 1 damaged segment or record
+       *[other] { $damaged } damaged segments or records
+    }, which the deletion also removes.
+desktop-capture-delete-preview-segment = Found the { $kind } segment { $id } of { $app }, titled "{ $title }", from { $from } to { $to }.
+desktop-capture-delete-preview-open-segment = Found the { $kind } segment { $id } of { $app }, titled "{ $title }", open since { $from }.
+desktop-capture-delete-open-windows = If desktop capture is running, it will read open windows again after the deletion. Close any window that still shows what you want to delete, or run `atuin desktop-capture stop` first.
+desktop-capture-delete-confirm = Delete them?
+desktop-capture-delete-confirm-one = Delete it?
+desktop-capture-delete-needs-terminal = the deletion needs confirmation, but there isn't a terminal to ask. Pass `--yes` to delete without asking
+desktop-capture-delete-declined = Deleted nothing.
+desktop-capture-delete-done =
+    Deleted { $segments ->
+        [one] 1 segment
+       *[other] { $segments } segments
+    }.
+desktop-capture-delete-done-orphans =
+    Deleted { $orphans ->
+        [one] 1 damaged record
+       *[other] { $orphans } damaged records
+    } that no segment listed.
+desktop-capture-delete-undecided =
+    Warning: { $undecided ->
+        [one] 1 damaged segment or record stayed
+       *[other] { $undecided } damaged segments or records stayed
+    } in the store, because the damage hides whether they belong to the application. `atuin desktop-capture delete --all` removes them.
+desktop-capture-delete-notes =
+    The files of the desktop capture store and of its search index no longer hold the deleted content.
+    If desktop capture is running, a window that still shows deleted content will be captured again.
+    Copies outside desktop capture stay where they are. For example, recorded terminal output and agent threads keep what they recorded.
+cmd-desktop-capture-show = Print the text of a snapshot, of a segment's latest snapshot, or of a notification
+arg-desktop-capture-show-id = The id of a snapshot, as `search` and `snapshots` list it, or of a segment, as `log` lists it
+arg-desktop-capture-show-segment = The id of a segment, as `log` lists it, or of one of its snapshots, as `search` lists it
+arg-desktop-capture-show-first = Print the segment's first snapshot instead
+arg-desktop-capture-show-snapshot = Print this snapshot of the segment instead
+desktop-capture-show-snapshot = Snapshot { $record }
+cmd-desktop-capture-snapshots = List every snapshot of a segment, with the ids that `show` takes
+cmd-desktop-capture-stats = Show the store's totals, and each application's segments of the last 24 hours
+cmd-desktop-capture-apps = List the running applications that expose readable content, and add them to the apps setting
+arg-desktop-capture-apps-write = Add the applications to the configuration's list without asking. This flag refuses to replace `apps = "all"`
+desktop-capture-apps-write-refuses-all = `--write` only adds to a list, and `desktop_capture.apps` is "all", which captures every application already. Run `atuin desktop-capture apps` in a terminal to replace "all" with this list
+arg-desktop-capture-apps-no-write = Print the apps setting without writing it into the configuration
+desktop-capture-apps-pipe-failed = could not open a pipe for the desktop capture helper
+desktop-capture-apps-wait-failed = could not wait for the desktop capture helper
+desktop-capture-apps-read-failed = could not read the applications that the desktop capture helper found
+desktop-capture-apps-nothing-new = The configuration selects or excludes each of these applications already.
+desktop-capture-apps-adds = This list adds { $names } to `desktop_capture.apps`:
+desktop-capture-apps-narrows = `desktop_capture.apps` is "all". This list captures only the applications in it:
+desktop-capture-apps-confirm-add = Write the list into the configuration?
+desktop-capture-apps-confirm-narrow = Capture only these applications instead of every application?
+desktop-capture-apps-written = Wrote the list into the configuration. A running daemon will apply the list by itself.
+desktop-capture-apps-declined = The configuration stays as it is.
+desktop-capture-apps-unwritten = To capture these applications, put this line into the [desktop_capture] section of the Atuin configuration, or run `atuin desktop-capture apps --write`.
+desktop-capture-apps-unwritten-narrow = To capture only these applications, put this line into the [desktop_capture] section of the Atuin configuration, or run `atuin desktop-capture apps` in a terminal.
+cmd-desktop-capture-doctor = List the running applications and what each one exposes
+arg-desktop-capture-doctor-outline = Print the role tree of this application's windows instead, without any text
+desktop-capture-bad-time = could not read { $flag } "{ $time }": { $error }
+desktop-capture-future-start = { $flag } "{ $time }" is later than now
+desktop-capture-empty-range = `--before` must be later than `--after`
+desktop-capture-empty-from-default-start = `--before` must be later than { $start }, which is where the range starts if `--after` isn't given
+desktop-capture-daemon-failed = the daemon could not answer the desktop capture request
+desktop-capture-certificate-missing = the desktop capture helper runs only as a copy that a certificate of its own signs, and that certificate is missing: run `atuin setup` to create it
+desktop-capture-helper-missing = the desktop capture helper is missing: there is no file at { $path }. Build Atuin with `--features desktop-capture`, or set `helper_path` in the [desktop_capture] section of the config to the helper's path
+desktop-capture-access-check-failed = the desktop capture helper could not check the Accessibility permission: { $status }
+desktop-capture-access-request-wait = could not wait for the desktop capture helper
+desktop-capture-access-request-failed = the request for the Accessibility permission ended without a grant: { $status }
+desktop-capture-helper-failed = could not run the desktop capture helper at { $path }
+desktop-capture-stop-unreached = could not reach the daemon, so desktop capture will stop when the daemon next starts
+desktop-capture-start-disabled = Desktop capture can't start: it is off, because `enabled` in the [desktop_capture] section of the config isn't `true`. Set `enabled = true` there, or run `atuin setup --desktop-capture`.
+desktop-capture-start-no-apps = Desktop capture can't start because the `apps` setting in `[desktop_capture]` doesn't select any application. Set `apps = "all"` in `[desktop_capture]`, or run `atuin setup` to choose the applications.
+desktop-capture-stopped = Desktop capture stopped. It will stay stopped across daemon restarts until `atuin desktop-capture start`.
+desktop-capture-state-unknown = Desktop capture: in a state that this client does not know
+desktop-capture-state-disabled = Desktop capture: off. Run `atuin setup --desktop-capture` to turn it on.
+desktop-capture-state-no-apps = Desktop capture: on, but no application is selected. Set `apps = "all"` in [desktop_capture], or run `atuin desktop-capture apps` to add the applications that expose their content.
+desktop-capture-state-stopped = Desktop capture: stopped. Run `atuin desktop-capture start` to resume.
+desktop-capture-state-starting = Desktop capture: starting
+desktop-capture-state-running = Desktop capture: running
+desktop-capture-state-needs-permission = Desktop capture: waiting for permission to read the desktop. Run `atuin setup` to grant it.
+desktop-capture-state-no-desktop = Desktop capture: waiting for a desktop session to start
+desktop-capture-state-screen-locked = Desktop capture: paused while the screen is locked
+desktop-capture-state-failed = Desktop capture: failed: { $error }
+desktop-capture-status-stopped = Stopped: capture stays off until you run `atuin desktop-capture start`.
+desktop-capture-status-segments = Segments:     { $count }
+desktop-capture-status-records = Records:      about { $count }
+desktop-capture-kind-unknown = unknown
+desktop-capture-kind-active = active
+desktop-capture-kind-dialog = dialog
+desktop-capture-kind-background = background
+desktop-capture-kind-notification = notification
+desktop-capture-column-id = id
+desktop-capture-column-secs = secs
+desktop-capture-column-kind = kind
+desktop-capture-column-app = app
+desktop-capture-column-snapshots = snaps
+desktop-capture-column-snapshots-long = snapshots
+desktop-capture-column-segments = segments
+desktop-capture-column-title = title
+desktop-capture-column-secs-in = secs in
+desktop-capture-column-trigger = trigger
+desktop-capture-column-nodes = nodes
+desktop-capture-column-content = content
+desktop-capture-content-changed = changed
+desktop-capture-content-same = same
+desktop-capture-stats-segments = segments:      { $count }
+desktop-capture-stats-segments-unknown = segments:      unknown
+desktop-capture-stats-records = records:       about { $count }
+desktop-capture-stats-records-unknown = records:       unknown
+desktop-capture-stats-recent = last 24 hours:
+desktop-capture-stats-recent-segments = segments:      { $count }
+desktop-capture-stats-recent-notifications = notifications: { $count }
+desktop-capture-stats-by-app = last 24 hours, by application:

@@ -34,48 +34,39 @@ const PARTS: [&str; 2] = const_format::str_split!(VENDORED, ANCHOR);
 /// The patched version of bash-preexec.
 pub const PATCHED: &str = const_format::concatcp!(PARTS[0], ANCHOR, PATCH, PARTS[1]);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use rstest::rstest;
 
-    use super::{ANCHOR, PATCH, PATCHED};
-
-    #[rstest]
-    fn patch_follows_anchor() {
-        assert_eq!(PATCHED.matches(&format!("{ANCHOR}{PATCH}")).count(), 1);
-    }
+    use super::PATCH;
 
     /// Runs [`PATCH`] as it would run in bash-preexec's bash >= 5.3 branch. The test doesn't
-    /// include the [`ANCHOR`] itself, since it opens that branch and the host bash may be < 5.3.
-    #[cfg(unix)]
+    /// include the [`super::ANCHOR`] itself, since it opens that branch and the host bash may be
+    /// < 5.3.
     #[rstest]
-    #[case::unset(None, false)]
-    #[case::empty(Some(""), false)]
-    #[case::garbage(Some("a[$(echo pwned >&2)]"), false)]
-    #[case::before_termprops(Some("7600"), false)]
-    #[case::first_broken(Some("7790"), true)]
-    #[case::broken_0_80(Some("8005"), true)]
-    #[case::last_broken_0_82(Some("8203"), true)]
-    #[case::fixed_0_82(Some("8204"), false)]
-    #[case::dev_0_83(Some("8391"), true)]
-    #[case::broken_0_84(Some("8400"), true)]
-    #[case::fixed_0_84(Some("8401"), false)]
-    #[case::newer(Some("8600"), false)]
+    #[case::unset(Some("xterm-256color"), None, "ps0")]
+    #[case::empty(Some("xterm-256color"), Some(""), "ps0")]
+    #[case::garbage(Some("xterm-256color"), Some("a[$(echo pwned >&2)]"), "ps0")]
+    #[case::before_termprops(Some("xterm-256color"), Some("7600"), "ps0")]
+    #[case::first_broken(Some("xterm-256color"), Some("7790"), "debug")]
+    #[case::broken_0_80(Some("xterm-256color"), Some("8005"), "debug")]
+    #[case::last_broken_0_82(Some("xterm-256color"), Some("8203"), "debug")]
+    #[case::fixed_0_82(Some("xterm-256color"), Some("8204"), "ps0")]
+    #[case::dev_0_83(Some("xterm-256color"), Some("8391"), "debug")]
+    #[case::broken_0_84(Some("xterm-256color"), Some("8400"), "debug")]
+    #[case::fixed_0_84(Some("xterm-256color"), Some("8401"), "ps0")]
+    #[case::newer(Some("xterm-256color"), Some("8600"), "ps0")]
+    #[case::vte_term(Some("vte-256color"), Some("8400"), "debug")]
+    #[case::gnome_term(Some("gnome"), Some("8400"), "debug")]
+    #[case::tmux_term(Some("tmux-256color"), Some("8400"), "ps0")]
+    #[case::screen_term(Some("screen"), Some("8400"), "ps0")]
+    #[case::empty_term(Some(""), Some("8400"), "ps0")]
+    #[case::unset_term(None, Some("8400"), "ps0")]
     fn old_vte_uses_debug_trap(
+        #[case] term: Option<&str>,
         #[case] vte_version: Option<&str>,
-        #[case] old_vte: bool,
-        #[values(
-            (Some("xterm-256color"), true),
-            (Some("vte-256color"), true),
-            (Some("gnome"), true),
-            (Some("tmux-256color"), false),
-            (Some("screen"), false),
-            (Some(""), false),
-            (None, false)
-        )]
-        term: (Option<&str>, bool),
+        #[case] expected: &str,
     ) {
-        let (term, vte_term) = term;
         let script = format!(
             "__bp_hook_preexec_proc=__bp_hook_preexec_into_ps0\n{PATCH}echo \
              \"$__bp_hook_preexec_proc\""
@@ -90,11 +81,6 @@ mod tests {
         }
         let out = cmd.output().expect("failed to run bash");
         assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
-        let expected = if old_vte && vte_term {
-            "debug"
-        } else {
-            "ps0"
-        };
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
             format!("__bp_hook_preexec_into_{expected}\n")

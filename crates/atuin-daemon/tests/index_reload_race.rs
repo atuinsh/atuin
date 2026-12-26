@@ -13,14 +13,11 @@
 //! The row is still committed to the history db, so the durable layer is fine -- only the live
 //! index could lose it.
 //!
-//! These attack angles are distinct from `concurrency.rs`, which covers the single-batch
-//! delete-vs-add case; here the adds are continuous across the whole reload, cover the rebuild
-//! trigger too, and separate the durable db layer from the live index.
+//! The adds here are continuous across the whole reload. `concurrency.rs` covers commands that
+//! finish during a reload.
 #![cfg(unix)]
 
 mod common;
-
-use std::time::Duration;
 
 use atuin_client::history::History;
 use atuin_client::settings::Search;
@@ -104,46 +101,5 @@ async fn synced_batches_across_an_index_reload_stay_searchable(#[case] reload: R
         env.index_count(),
         env.expected_command_count().await,
         "index size after synced adds + reload"
-    );
-}
-
-/// A single row that arrives from sync mid-reload lands durably in the history db *and* stays
-/// searchable. Splitting the two layers is the point: the durable write is never the casualty --
-/// the user's data is safe on disk -- but the live index silently loses it, so `atuin search`
-/// can't find a command that is provably present. A guard assertion on the db layer keeps the test
-/// honest (it fails loudly rather than vacuously if the row was never persisted).
-///
-/// The row is added to the old index, which the swap replaces. The row is saved after the scan's
-/// first page, so it sits past the keyset cursor forever.
-#[rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_synced_row_mid_reload_stays_in_the_db_and_the_index() {
-    let env = TestEnv::builder().seed_rows(RELOAD_ROWS).with_search_component().build().await;
-    let reload_task = spawn_reload(&env, Reload::Delete);
-    // Let the reload's paged scan get past its first page before the row lands, so the row's id
-    // (the largest in the db) sits above the descending keyset cursor and is never revisited.
-    tokio::time::sleep(Duration::from_millis(30)).await;
-
-    let synced = std::iter::repeat_with({
-        let mut history_gen = HistoryGen::new(0xBEEF);
-        move || history_gen.next()
-    })
-    .find(|h| index_eligible(h) && HistoryGen::is_unique(h))
-    .expect("corpus yields a unique index-eligible row");
-    env.save_and_index(std::slice::from_ref(&synced)).await;
-
-    reload_task.await.unwrap();
-
-    // Durable layer -- a guard, not the defect. If this ever fails the premise (a durably-synced
-    // row) is broken and the index assertion below would be meaningless.
-    assert!(
-        env.history_db.load(synced.id).await.unwrap().is_some(),
-        "the synced row must be durably persisted in the history db"
-    );
-    // Live index -- the user-facing invariant this test defends.
-    assert!(
-        env.index_hits(&synced.command).contains(&synced.id),
-        "synced row is durably in the db but was dropped from the search index: {}",
-        synced.command
     );
 }

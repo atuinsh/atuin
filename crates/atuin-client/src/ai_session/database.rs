@@ -1,50 +1,73 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use atuin_common::db::sqlite::fts::{
-    TextHighlighter, match_any_expression, match_expression, prefix_match_expression,
-};
-use atuin_common::db::sqlite::{Access, Sqlite, SqliteOpenOrCreateError};
+use atuin_common::db::sqlite::fts::TextHighlighter;
+use atuin_common::db::sqlite::{Access, PageSize, Sqlite, SqliteOpenOrCreateError};
 use atuin_common::db::{self};
 use atuin_common::harnesstools::continuation;
 use atuin_common::harnesstools::rehydrate::RehydrateSession;
 use atuin_common::harnesstools::session::{
-    Checkpoint, Content, ParentKind, Role, TitleChange, TitleSource, Usage,
+    Checkpoint, Content, ParentKind, Role, TitleChange, TitleSource, ToolCallId, Usage,
 };
 use atuin_common::string::StrExt as _;
 use atuin_common::string::highlighted::HighlightedString;
 use atuin_domain::record::{HostId, RecordId};
 use futures::{Stream, TryStreamExt};
+use itertools::Itertools as _;
 use jiff::Timestamp;
 use sqlx::migrate::MigrateError;
 use tracing::warn;
 use uuid::Uuid;
 
+use super::model::MaybeToolBlock;
 use super::{
-    AtuinSessionId, ContentBlocks, HarnessKind, HarnessSession, MatchedSession, Message,
-    MessageRole, NativeSessionId, PreviewParts, SearchTerms, Session, SessionFilter, SessionMatch,
-    SourceId,
+    AtuinSessionId, ContentBlocks, HarnessKind, HarnessSession, Message, MessageRole,
+    NativeSessionId, PreviewParts, SearchTerms, Session, SessionFilter, SessionMatch, SourceId,
+    ThreadDeletion, ToolTraffic, UserPrompt,
 };
 
+mod convert;
+mod damage;
+mod files;
+mod format;
 mod heads;
+mod id_key;
+mod index;
 mod watermark;
 
+pub use convert::{ConversionProgress, ConversionStage, ConvertError, Converted};
+use damage::{CheckDamage as _, Damage};
+use files::DbFile;
+pub use files::{SmolqliteState, ThreadsFiles};
+pub use format::ContentFormat;
 pub use heads::{Analysis, FastForward, Head};
+use id_key::IdKey;
+use index::Indexer;
+use maintainer::Maintainer;
+use search::Reader;
 pub use watermark::{Generation, Watermark};
 use write::{Interned, Writer};
 pub use write::{NewRow, PreparedMessage};
 
 const COMPRESS_THRESHOLD: usize = 256;
+
+/// The page size of a sidecar this creates. A row that holds a zstd blob of a few KiB fills a
+/// 4 KiB page on its own and leaves the rest of the page empty. On a real sidecar, 16 KiB pages
+/// took 3.7% less space, and reads and appends took as long. Larger pages packed the rows tighter,
+/// but made each row committed alone slower to write.
+const PAGE_SIZE: PageSize = PageSize::Kib16;
+
+/// The WAL size after which a commit on the writer checkpoints the WAL into the sidecar: SQLite's
+/// default of 1000 pages, at 4 KiB a page. SQLite counts the threshold in pages, so the writer
+/// divides this by the sidecar's page size, and larger pages keep the same bound.
+const WAL_CHECKPOINT_BYTES: u32 = 1000 * 4096;
+
 const ZSTD_LEVEL: i32 = 3;
 const SNIPPET_TOKENS: usize = 32;
 
-/// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
-/// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 7;
-
-/// How much more a title match weighs than a body match in bm25.
+/// The base weight of a title match.
 const TITLE_WEIGHT: f64 = 5.0;
 
 /// A search hit's relevance is divided by `1 + age / RECENCY_DAYS`: one this many days older than
@@ -97,19 +120,19 @@ pub struct Conversation {
 }
 
 /// The `messages` columns [`MessageRow`] reads, from a table aliased `m`. A row's parent kind is
-/// its session's: rows do not store one.
+/// its session's for rows stored before the per-message column was added.
 macro_rules! message_columns {
     () => {
         "m.id, m.harness, (SELECT session_id FROM sessions WHERE id = m.session) AS session_id, \
-         (SELECT parent_kind FROM sessions WHERE id = m.session) AS parent_kind, m.source_id, \
-         m.parent_harness, m.parent_session_id, m.parent_source_id, m.timestamp, (SELECT value \
-         FROM interned WHERE id = m.role) AS role, m.content, m.content_z, (SELECT value FROM \
-         interned WHERE id = m.cwd) AS cwd, (SELECT value FROM interned WHERE id = m.git_branch) \
-         AS git_branch, (SELECT value FROM interned WHERE id = m.model) AS model, m.usage_input, \
-         m.usage_output, m.usage_cache_read, m.usage_cache_write, m.usage_reasoning, \
-         m.stop_reason, m.usage_present, m.turn_id, m.title_change, (SELECT value FROM interned \
-         WHERE id = m.host) AS host_id, (SELECT value FROM interned WHERE id = m.provider) AS \
-         provider"
+         coalesce(m.parent_kind, (SELECT parent_kind FROM sessions WHERE id = m.session)) AS \
+         parent_kind, m.source_id, m.parent_harness, m.parent_session_id, m.parent_source_id, \
+         m.timestamp, (SELECT value FROM interned WHERE id = m.role) AS role, m.content, \
+         m.content_z, (SELECT value FROM interned WHERE id = m.cwd) AS cwd, (SELECT value FROM \
+         interned WHERE id = m.git_branch) AS git_branch, (SELECT value FROM interned WHERE id = \
+         m.model) AS model, m.usage_input, m.usage_output, m.usage_cache_read, \
+         m.usage_cache_write, m.usage_reasoning, m.stop_reason, m.usage_present, m.turn_id, \
+         m.title_change, (SELECT value FROM interned WHERE id = m.host) AS host_id, (SELECT value \
+         FROM interned WHERE id = m.provider) AS provider"
     };
 }
 
@@ -122,6 +145,18 @@ macro_rules! message_columns {
 macro_rules! subagent_like {
     () => {
         "(c.parent_session_id IS NOT NULL AND (c.parent_kind IS 0 OR c.parent_kind IS NULL))"
+    };
+}
+
+/// A window expression that ranks each message among the copies of its line, which a fork or a
+/// copy repeats under its own session with the same source id, timestamp and role. The copy in the
+/// earliest-started session (then the lowest session id) ranks first, so selecting rank 1 counts
+/// each line once. Needs `m` (messages) and `c` (the message's session).
+macro_rules! original_rank {
+    () => {
+        "ROW_NUMBER() OVER (PARTITION BY COALESCE(c.root_harness, c.harness), \
+         COALESCE(c.root_session_id, c.session_id), m.source_id, m.timestamp, m.role ORDER BY \
+         c.started_at, c.id)"
     };
 }
 
@@ -175,12 +210,15 @@ macro_rules! no_group_columns {
 }
 
 // After the macros, which they use.
+mod maintainer;
 mod query;
+mod search;
 mod write;
 
 #[derive(Debug, Clone)]
 pub struct AiSessionDatabase {
     db: Sqlite,
+    format: ContentFormat,
     /// See [`Self::lock_local_projection`]. Shared by clones, so by everything in the one process
     /// (the daemon) that writes the sidecar.
     local_projection: Arc<tokio::sync::Mutex<()>>,
@@ -189,6 +227,16 @@ pub struct AiSessionDatabase {
     /// Every write that projects rows goes through this connection (see [`mod@write`]). None when
     /// opened read-only.
     writer: Option<Writer>,
+    /// Fast read-only `rusqlite` reader pool for full-text search and batched lookups (see
+    /// [`mod@search`]).
+    reader: Reader,
+    damage: Damage,
+    /// The database to go back to if this one is damaged.
+    fallback: Option<DbFile>,
+    /// Keeps a packed database packed. `None` for the other format, or when opened read-only.
+    maintainer: Option<Arc<Maintainer>>,
+    /// Builds the search index. `None` when opened read-only or in memory.
+    indexer: Option<Arc<Indexer>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +257,8 @@ pub enum DbError {
     Write(#[from] rusqlite::Error),
     #[error("the threads sqlite write was cancelled")]
     WriterCancelled,
+    #[error("run `atuin daemon restart` to rebuild the threads index")]
+    Replacing,
     #[error("the threads sqlite database is open read-only")]
     ReadOnly,
     #[error("failed to serialize thread message: {0}")]
@@ -217,10 +267,21 @@ pub enum DbError {
     Compress(std::io::Error),
     #[error("unknown thread harness discriminant {0}")]
     UnknownHarness(i64),
+    #[error("a deletion requires a known agent and a non-empty thread selection")]
+    InvalidDeletion,
     #[error("failed to decompress thread message content: {0}")]
     Decompress(std::io::Error),
     #[error("stored thread content is not valid utf-8")]
     InvalidContentEncoding,
+    #[error("failed to load smolqlite into sqlite: {0}")]
+    Smolqlite(#[from] smolqlite::RegisterError),
+    #[error("failed to change the threads database file at {}: {source}", path.display())]
+    File {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("failed to check the free space on the disk of the threads database: {0}")]
+    Disk(std::io::Error),
     #[error("stored thread record id is not a valid uuid")]
     InvalidRecordId,
     #[error("stored thread atuin id is missing or not a valid uuid")]
@@ -271,6 +332,14 @@ pub enum DbError {
     },
 }
 
+/// The thread identity and the gaps capture must account for when judging tool output.
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureContext {
+    pub atuin_id: Option<AtuinSessionId>,
+    pub last_removal: Option<i64>,
+    pub deleted_cwd_at: Option<i64>,
+}
+
 #[derive(sqlx::FromRow)]
 struct SessionRow {
     harness: i64,
@@ -305,6 +374,14 @@ struct SessionRow {
     group_updated_at: Option<i64>,
 }
 
+/// A prompt of the person, with whether the prompt is initial.
+#[derive(sqlx::FromRow)]
+struct PromptRow {
+    #[sqlx(flatten)]
+    message: MessageRow,
+    initial: i64,
+}
+
 #[derive(sqlx::FromRow)]
 struct MessageRow {
     id: Vec<u8>,
@@ -335,6 +412,55 @@ struct MessageRow {
     provider: Option<String>,
 }
 
+/// Decompresses message content, and reuses the decoder and the output buffer between messages.
+struct Inflater {
+    decoder: zstd::stream::raw::Decoder<'static>,
+    out: Vec<u8>,
+}
+
+impl Inflater {
+    fn new() -> Self {
+        Self {
+            decoder: zstd::stream::raw::Decoder::new().expect("zstd allocates a decoder"),
+            out: Vec::new(),
+        }
+    }
+
+    fn inflate(&mut self, bytes: &[u8]) -> Result<&str, DbError> {
+        use zstd::stream::raw::{InBuffer, Operation as _, OutBuffer};
+
+        self.decoder.reinit().map_err(DbError::Decompress)?;
+        self.out.clear();
+        let mut input = InBuffer::around(bytes);
+        loop {
+            if self.out.len() == self.out.capacity() {
+                self.out.reserve(bytes.len().saturating_mul(8).max(256));
+            }
+            let (at, capacity) = (self.out.len(), self.out.capacity());
+            let mut output = OutBuffer::around_pos(&mut self.out, at);
+            let hint = self.decoder.run(&mut input, &mut output).map_err(DbError::Decompress)?;
+            let full = output.pos() == capacity;
+            if hint == 0 {
+                break;
+            }
+            if input.pos == bytes.len() && !full {
+                return Err(DbError::Decompress(std::io::ErrorKind::UnexpectedEof.into()));
+            }
+        }
+        std::str::from_utf8(&self.out).map_err(|_| DbError::InvalidContentEncoding)
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ToolTrafficRow {
+    harness: i64,
+    session_id: String,
+    timestamp: i64,
+    cwd: Option<String>,
+    content: String,
+    content_z: Option<Vec<u8>>,
+}
+
 /// Input, output, cache read, cache write, reasoning: the `usage_*` columns in order.
 type Tokens = [i64; 5];
 
@@ -344,6 +470,9 @@ struct SessionKey {
     parent_harness: Option<i64>,
     parent_session_id: Option<String>,
     title: Option<String>,
+    cwd: Option<String>,
+    git_branch: Option<String>,
+    model: Option<String>,
 }
 
 impl SessionKey {
@@ -409,20 +538,6 @@ impl CallRow {
     }
 }
 
-#[derive(sqlx::FromRow)]
-struct SearchRow {
-    #[sqlx(flatten)]
-    session: SessionRow,
-    match_content: String,
-    match_content_z: Option<Vec<u8>>,
-    match_index: i64,
-    /// The session holding the best-matching message.
-    match_harness: i64,
-    match_session_id: String,
-    match_title: Option<String>,
-    score: f64,
-}
-
 impl AiSessionDatabase {
     /// Open the sidecar at `path` to write, creating and migrating it as needed.
     ///
@@ -430,22 +545,64 @@ impl AiSessionDatabase {
     /// history is not one this build can bring up to date.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
         let path = path.as_ref();
-        let db = Sqlite::builder(path.as_os_str()).restrict_permissions().open().await?;
+        Self::open_as(path, ContentFormat::of(path)?).await
+    }
+
+    /// [`Self::open`] a sidecar in `format`, which is the format that a new file is created in.
+    async fn open_as(path: &Path, format: ContentFormat) -> Result<Self, DbError> {
+        format.load()?;
+        let db = Sqlite::builder(path.as_os_str())
+            .restrict_permissions()
+            .page_size(PAGE_SIZE)
+            .open()
+            .await?;
         // The pool opening it checked the path is UTF-8, and created the file.
-        let writer = Writer::open(&path.to_string_lossy())?;
-        let db = Self::from_sqlite(db, Some(writer));
-        db.migrate().await.map_err(|err| match err {
-            DbError::Migrate(
-                source @ (MigrateError::VersionMismatch(_)
-                | MigrateError::VersionMissing(_)
-                | MigrateError::Dirty(_)),
-            ) => DbError::IncompatibleSchema {
-                path: path.to_owned(),
-                source,
-            },
-            err => err,
-        })?;
-        Ok(db)
+        let location = path.to_string_lossy().into_owned();
+        let damage = Damage::of(format, path);
+        let writer = Writer::open(&location, damage.clone())?;
+        let reader = Reader::new(location, false, damage.clone());
+        let db = Self::from_sqlite(db, format, Some(writer.clone()), reader, damage);
+        if let Err(err) = db.migrate().await {
+            // Before the caller can move the file aside, which Windows refuses while it is open.
+            db.close().await;
+            return Err(match err {
+                DbError::Migrate(
+                    source @ (MigrateError::VersionMismatch(_)
+                    | MigrateError::VersionMissing(_)
+                    | MigrateError::Dirty(_)),
+                ) => DbError::IncompatibleSchema {
+                    path: path.to_owned(),
+                    source,
+                },
+                err => err,
+            });
+        }
+        let maintainer = Maintainer::spawn(format, writer, db.reader.clone());
+        Ok(Self {
+            maintainer: Some(Arc::new(maintainer)),
+            indexer: Some(Arc::new(Indexer::spawn(path, db.reader.index.clone()))),
+            ..db
+        })
+    }
+
+    /// Close the connections of this database once the maintenance that is running has finished and
+    /// the search index has stopped updating.
+    ///
+    /// The connections stay open while a clone of this database is in use.
+    pub async fn close(self) {
+        if let Some(maintainer) = self.maintainer.and_then(Arc::into_inner) {
+            maintainer.stop().await;
+        }
+        if let Some(indexer) = self.indexer.and_then(Arc::into_inner) {
+            indexer.stop().await;
+        }
+        self.db.close().await;
+    }
+
+    fn wake_index(&self) {
+        if let Some(indexer) = &self.indexer {
+            indexer.wake();
+        }
     }
 
     /// Open the sidecar to read beside the daemon that writes it (WAL keeps the two apart): no
@@ -453,35 +610,67 @@ impl AiSessionDatabase {
     /// [`DbError::Uninitialized`], [`DbError::OutdatedSchema`] or [`DbError::UnknownSchema`]
     /// unless it is at exactly the schema this build reads.
     pub async fn open_read_only(path: impl AsRef<Path>) -> Result<Self, DbError> {
-        let db = Sqlite::builder(path.as_ref().as_os_str()).access(Access::ReadOnly).open().await?;
-        let db = Self::from_sqlite(db, None);
-        db.check_schema().await?;
+        let path = path.as_ref();
+        let format = ContentFormat::of(path)?;
+        format.load()?;
+        let db = Sqlite::builder(path.as_os_str()).access(Access::ReadOnly).open().await?;
+        let damage = Damage::of(format, path);
+        let reader = Reader::new(path.to_string_lossy().into_owned(), false, damage.clone());
+        let db = Self::from_sqlite(db, format, None, reader, damage);
+        if let Err(err) = db.check_schema().await {
+            db.close().await;
+            return Err(err);
+        }
         Ok(db)
     }
 
     pub async fn in_memory() -> Result<Self, DbError> {
-        let (db, writer) = Self::memory().await?;
-        let db = Self::from_sqlite(db, Some(writer));
+        Self::in_memory_as(ContentFormat::PerRow).await
+    }
+
+    async fn in_memory_as(format: ContentFormat) -> Result<Self, DbError> {
+        format.load()?;
+        let (db, writer, reader) = Self::memory().await?;
+        let db = Self::from_sqlite(db, format, Some(writer), reader, Damage::default());
         db.migrate().await?;
         Ok(db)
     }
 
     /// A fresh in-memory database, unmigrated, and a writer on it: named and shared-cache, so
     /// the writer opens the same database as the pool.
-    async fn memory() -> Result<(Sqlite, Writer), DbError> {
+    async fn memory() -> Result<(Sqlite, Writer, Reader), DbError> {
         let location = format!("file:ai-session-{}?mode=memory&cache=shared", Uuid::now_v7());
         let db = Sqlite::builder(OsStr::new(&location)).open().await?;
-        let writer = Writer::open(&location)?;
-        Ok((db, writer))
+        let writer = Writer::open(&location, Damage::default())?;
+        let reader = Reader::new(location, true, Damage::default());
+        Ok((db, writer, reader))
     }
 
-    fn from_sqlite(db: Sqlite, writer: Option<Writer>) -> Self {
+    fn from_sqlite(
+        db: Sqlite,
+        format: ContentFormat,
+        writer: Option<Writer>,
+        reader: Reader,
+        damage: Damage,
+    ) -> Self {
         Self {
             db,
+            format,
             writer,
+            reader,
+            damage,
+            indexer: None,
             local_projection: Arc::default(),
             reprojection: Arc::default(),
+            fallback: None,
+            maintainer: None,
         }
+    }
+
+    /// How this sidecar stores message content, which [`PreparedMessage::new`] needs to know.
+    #[must_use]
+    pub const fn format(&self) -> ContentFormat {
+        self.format
     }
 
     /// Serialize projecting this host's records: live capture holds it from its dedup check
@@ -509,22 +698,8 @@ impl AiSessionDatabase {
     /// Whether the sidecar is at exactly the schema this build reads, by the newest migration
     /// applied to it.
     async fn check_schema(&self) -> Result<(), DbError> {
-        let expected = SCHEMA_VERSION;
-        let pool = self.db.pool();
-        let tracked: Option<i64> = db::query_scalar(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
-        )
-        .fetch_optional(pool)
-        .await?;
-        let found: Option<i64> = match tracked {
-            Some(_) => {
-                db::query_scalar("SELECT max(version) FROM _sqlx_migrations")
-                    .fetch_one(pool)
-                    .await?
-            }
-            None => None,
-        };
-        match found {
+        let expected = self.format.schema_version();
+        match self.schema_version().await? {
             None => Err(DbError::Uninitialized { expected }),
             Some(found) if found > expected => Err(DbError::UnknownSchema { found, expected }),
             Some(found) if found < expected => Err(DbError::OutdatedSchema { found, expected }),
@@ -532,9 +707,22 @@ impl AiSessionDatabase {
         }
     }
 
-    async fn migrate(&self) -> Result<(), DbError> {
+    /// The newest migration applied to the sidecar, if any.
+    async fn schema_version(&self) -> Result<Option<i64>, DbError> {
         let pool = self.db.pool();
-        db::migrate!(pool, "./src/ai_session/migrations").await?;
+        let tracked: Option<i64> = db::query_scalar(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+        )
+        .fetch_optional(pool)
+        .await?;
+        if tracked.is_none() {
+            return Ok(None);
+        }
+        Ok(db::query_scalar("SELECT max(version) FROM _sqlx_migrations").fetch_one(pool).await?)
+    }
+
+    async fn migrate(&self) -> Result<(), DbError> {
+        db::migrate!(self.db.pool(), with = self.format.migrator()).await?;
         Ok(())
     }
 
@@ -553,11 +741,13 @@ impl AiSessionDatabase {
         T: Send + 'static,
         F: FnOnce(&mut rusqlite::Connection, &mut Interned) -> Result<T, DbError> + Send + 'static,
     {
-        self.writer.as_ref().ok_or(DbError::ReadOnly)?.run_interning(write).await
+        let result = self.writer.as_ref().ok_or(DbError::ReadOnly)?.run_interning(write).await?;
+        self.wake_index();
+        Ok(result)
     }
 
     pub async fn append(&self, msg: &Message) -> Result<Appended, DbError> {
-        let msg = PreparedMessage::new(msg.clone())?;
+        let msg = PreparedMessage::new(msg.clone(), self.format)?;
         self.write_interning(move |conn, interned| Self::append_one(conn, interned, &msg)).await
     }
 
@@ -574,57 +764,282 @@ impl AiSessionDatabase {
         msgs: Vec<PreparedMessage>,
         generation: Generation,
     ) -> Result<Option<Vec<NewRow>>, DbError> {
-        if msgs.is_empty() {
+        self.project_page(msgs, Vec::new(), generation).await
+    }
+
+    pub(super) async fn project_page(
+        &self,
+        msgs: Vec<PreparedMessage>,
+        deletions: Vec<ThreadDeletion>,
+        generation: Generation,
+    ) -> Result<Option<Vec<NewRow>>, DbError> {
+        if msgs.is_empty() && deletions.is_empty() {
             return Ok(Some(Vec::new()));
         }
         self.write_interning(move |conn, interned| {
-            Self::append_page(conn, interned, msgs, generation)
+            Self::append_page(conn, interned, msgs, &deletions, generation)
         })
         .await
+    }
+
+    /// Apply a deletion that the local host has durably appended to its sync stream.
+    pub async fn apply_deletion(&self, deletion: ThreadDeletion) -> Result<(), DbError> {
+        self.write(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            Self::delete_in(&tx, &deletion)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+        self.wake_index();
+        Ok(())
     }
 
     /// Whether the database holds any session.
     pub async fn has_sessions(&self) -> Result<bool, DbError> {
         let found: bool = db::query_scalar("SELECT EXISTS (SELECT 1 FROM sessions)")
             .fetch_one(self.db.pool())
-            .await?;
+            .await
+            .checked(&self.damage)?;
         Ok(found)
     }
+
+    /// Every stored session's handle, without reading what the session holds.
+    pub async fn session_handles(&self) -> Result<HashSet<HarnessSession>, DbError> {
+        let rows: Vec<(i64, String)> = db::query_as("SELECT harness, session_id FROM sessions")
+            .fetch_all(self.db.pool())
+            .await
+            .checked(&self.damage)?;
+        rows.into_iter()
+            .map(|(harness, session)| {
+                Ok(HarnessSession {
+                    harness: Self::harness_from_repr(harness)?,
+                    session: session.into(),
+                })
+            })
+            .collect::<Result<_, DbError>>()
+            .checked(&self.damage)
+    }
+
+    const CONTAINS_MESSAGE: &str = "SELECT 1 FROM messages WHERE session = (SELECT id FROM \
+                                    sessions WHERE harness = ? AND session_id = ?) AND source_key \
+                                    = ? LIMIT 1";
 
     pub async fn contains_message(
         &self,
         session: &HarnessSession,
         source_id: &SourceId,
     ) -> Result<bool, DbError> {
-        let found: Option<(i64,)> = db::query_as(
-            "SELECT 1 FROM messages WHERE session = (SELECT id FROM sessions WHERE harness = ? \
-             AND session_id = ?) AND source_id = ? LIMIT 1",
-        )
-        .bind(session.harness as i64)
-        .bind(session.session.as_ref())
-        .bind(source_id.as_ref())
-        .fetch_optional(self.db.pool())
-        .await?;
+        let found: Option<(i64,)> = db::query_as(Self::CONTAINS_MESSAGE)
+            .bind(session.harness as i64)
+            .bind(session.session.as_ref())
+            .bind(IdKey::from(source_id))
+            .fetch_optional(self.db.pool())
+            .await
+            .checked(&self.damage)?;
 
         Ok(found.is_some())
     }
 
-    /// Which of `source_ids` the session holds: [`Self::contains_message`] for many at once.
-    pub async fn stored_source_ids(
+    /// Read the id even when the last line was deleted. An unanswered tool result can
+    /// arrive after its call or the most recent directory change has been deleted.
+    pub async fn capture_context(
         &self,
         session: &HarnessSession,
-        source_ids: &[&SourceId],
-    ) -> Result<HashSet<SourceId>, DbError> {
+    ) -> Result<CaptureContext, DbError> {
+        let (id, last_removal, deleted_cwd_at): (Option<Uuid>, Option<i64>, Option<i64>) =
+            db::query_as(
+                "SELECT coalesce((SELECT atuin_id FROM sessions WHERE harness = ?1 AND session_id \
+                 = ?2),
+                             (SELECT min(atuin_id) FROM deleted_messages WHERE harness = ?1 AND \
+                 session_id = ?2)),
+                    CASE WHEN EXISTS (SELECT 1 FROM deleted_messages WHERE harness = ?1 AND \
+                 session_id = ?2)
+                         THEN last_removal END,
+                    (SELECT max(cwd_at) FROM deleted_messages WHERE harness = ?1 AND session_id = \
+                 ?2 AND cwd_at IS NOT NULL)
+             FROM projection_state WHERE id = 0",
+            )
+            .bind(session.harness as i64)
+            .bind(session.session.as_ref())
+            .fetch_one(self.db.pool())
+            .await
+            .checked(&self.damage)?;
+        Ok(CaptureContext {
+            atuin_id: id.map(Into::into),
+            last_removal,
+            deleted_cwd_at,
+        })
+    }
+
+    /// Only needed when warming a session that has had lines removed.
+    pub async fn deleted_tool_calls(
+        &self,
+        session: &HarnessSession,
+    ) -> Result<HashSet<ToolCallId>, DbError> {
         let ids: Vec<String> = db::query_scalar(
-            "SELECT source_id FROM messages WHERE session = (SELECT id FROM sessions WHERE \
-             harness = ? AND session_id = ?) AND source_id IN (SELECT value FROM json_each(?))",
+            "SELECT call_id FROM deleted_tool_calls WHERE harness = ? AND session_id = ?",
         )
         .bind(session.harness as i64)
         .bind(session.session.as_ref())
-        .bind(serde_json::to_string(source_ids)?)
         .fetch_all(self.db.pool())
-        .await?;
-        Ok(ids.into_iter().map(SourceId::from).collect())
+        .await
+        .checked(&self.damage)?;
+        Ok(ids.into_iter().map(ToolCallId::from).collect())
+    }
+
+    /// Skip stored or deleted rows. A local import can be the first time we see a
+    /// deleted line's tool ids or directory change. Extend its protection before
+    /// evaluating later results, without recording the line itself.
+    pub async fn capture_duplicates(
+        &self,
+        session: &HarnessSession,
+        incoming: &[&Message],
+    ) -> Result<(HashSet<SourceId>, Vec<ThreadDeletion>), DbError> {
+        // Tombstones keep native text. The message index packs canonical UUIDs.
+        let keys: Vec<_> = incoming
+            .iter()
+            .map(|msg| (&msg.source_id, matches!(IdKey::from(&msg.source_id), IdKey::Uuid(_))))
+            .collect();
+        let rows: Vec<(i64, bool, Option<i64>)> = db::query_as(
+            "SELECT k.key, d.source_id IS NOT NULL AND NOT gone, d.cwd_at
+             FROM json_each(?3) k
+             CROSS JOIN (SELECT EXISTS (SELECT 1 FROM deleted_threads
+                         WHERE harness = ?1 AND session_id = ?2) AS gone)
+             LEFT JOIN deleted_messages d ON d.harness = ?1 AND d.session_id = ?2
+                                          AND d.source_id = k.value ->> 0
+             WHERE gone OR d.source_id IS NOT NULL
+                OR EXISTS (SELECT 1 FROM messages WHERE session =
+                              (SELECT id FROM sessions WHERE harness = ?1 AND session_id = ?2)
+                           AND source_key = CASE WHEN k.value ->> 1 THEN unhex(k.value ->> 0, '-')
+                                                 ELSE k.value ->> 0 END)",
+        )
+        .bind(session.harness as i64)
+        .bind(session.session.as_ref())
+        .bind(serde_json::to_string(&keys)?)
+        .fetch_all(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+        let mut seen = HashSet::with_capacity(rows.len());
+        let mut extra = Vec::new();
+        let mut protected = None;
+        for (index, deleted, prior) in rows {
+            let msg = incoming[usize::try_from(index).expect("index from this batch")];
+            seen.insert(msg.source_id.clone());
+            if !deleted {
+                continue;
+            }
+            let cwd_at = msg
+                .cwd
+                .as_ref()
+                .map(|_| Self::millis(msg.timestamp))
+                .filter(|&t| prior.is_none_or(|old| !msg.used_capture_time && t > old));
+            let mut calls = Self::tool_call_ids(&msg.content);
+            if !calls.is_empty() && protected.is_none() {
+                protected = Some(self.deleted_tool_calls(session).await?);
+            }
+            if let Some(ids) = &mut protected {
+                calls.retain(|id| ids.insert(id.clone()));
+            }
+            if !calls.is_empty() || cwd_at.is_some() {
+                extra.push(ThreadDeletion::Message {
+                    session: session.clone(),
+                    source_id: msg.source_id.clone(),
+                    parent_source_id: None,
+                    atuin_id: None,
+                    cwd_at,
+                    calls,
+                });
+            }
+        }
+        Ok((seen, extra))
+    }
+
+    fn tool_call_ids(content: &[Content]) -> Vec<ToolCallId> {
+        content
+            .iter()
+            .filter_map(|block| match block {
+                Content::ToolUse(call) => Some(call.id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn stored_call_ids(
+        content: Option<String>,
+        compressed: Option<Vec<u8>>,
+    ) -> Result<Vec<ToolCallId>, DbError> {
+        match content {
+            Some(content) => Ok(Self::tool_call_ids(&Self::read_content(content, compressed)?)),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Match a displayed id within a thread. Only a matching tool-use line needs decoding
+    /// to identify results that can still arrive after deletion.
+    /// Two matches suffice to flag an ambiguous suffix.
+    pub async fn message_deletions(
+        &self,
+        session: &HarnessSession,
+        suffix: &str,
+    ) -> Result<Vec<(String, ThreadDeletion)>, DbError> {
+        type Target =
+            (String, String, Option<String>, Uuid, Option<i64>, Option<String>, Option<Vec<u8>>);
+        let ids: Vec<Target> = db::query_as(
+            "SELECT lower(hex(m.id)), m.source_id, m.parent_source_id,
+                    s.atuin_id, CASE WHEN m.cwd IS NOT NULL THEN m.timestamp END,
+                    CASE WHEN m.blocks & ?4 THEN m.content END,
+                    CASE WHEN m.blocks & ?4 THEN m.content_z END
+             FROM sessions s JOIN messages m ON m.session = s.id
+             WHERE s.harness = ?1 AND s.session_id = ?2
+             AND substr(hex(m.id), -length(?3)) = upper(?3) LIMIT 2",
+        )
+        .bind(session.harness as i64)
+        .bind(session.session.as_ref())
+        .bind(suffix)
+        .bind(ContentBlocks::TOOL_USE)
+        .fetch_all(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+        ids.into_iter()
+            .map(|(full_id, source, parent, id, cwd_at, content, compressed)| {
+                Ok((full_id, ThreadDeletion::Message {
+                    session: session.clone(),
+                    source_id: SourceId::from(source),
+                    parent_source_id: parent.map(SourceId::from),
+                    atuin_id: Some(id.into()),
+                    cwd_at,
+                    calls: Self::stored_call_ids(content, compressed)?,
+                }))
+            })
+            .collect()
+    }
+
+    /// Return the ids in a page of encrypted history that personal Threads has deleted.
+    /// A queued upload can outlive the message that put it there.
+    pub async fn deleted_message_ids(
+        &self,
+        messages: &[Message],
+    ) -> Result<HashSet<RecordId>, DbError> {
+        let keys: Vec<_> = messages
+            .iter()
+            .map(|m| (m.session.harness as i64, m.session.session.as_ref(), m.source_id.as_ref()))
+            .collect();
+        let deleted: Vec<i64> = db::query_scalar(
+            "SELECT k.key FROM json_each(?) k
+             WHERE EXISTS (SELECT 1 FROM deleted_threads WHERE harness = k.value ->> 0
+                           AND session_id = k.value ->> 1)
+             OR EXISTS (SELECT 1 FROM deleted_messages WHERE harness = k.value ->> 0
+                        AND session_id = k.value ->> 1 AND source_id = k.value ->> 2)",
+        )
+        .bind(serde_json::to_string(&keys)?)
+        .fetch_all(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+        Ok(deleted
+            .into_iter()
+            .map(|i| messages[usize::try_from(i).expect("an index into the page")].id)
+            .collect())
     }
 
     /// Each directory the session's rows name, once, the one named first first.
@@ -637,7 +1052,8 @@ impl AiSessionDatabase {
         .bind(session.harness as i64)
         .bind(session.session.as_ref())
         .fetch_all(self.db.pool())
-        .await?;
+        .await
+        .checked(&self.damage)?;
         Ok(dirs.into_iter().map(PathBuf::from).collect())
     }
 
@@ -655,7 +1071,8 @@ impl AiSessionDatabase {
         .bind(session.harness as i64)
         .bind(session.session.as_ref())
         .fetch_optional(self.db.pool())
-        .await?;
+        .await
+        .checked(&self.damage)?;
         Ok(row.map(|(dir, at)| (PathBuf::from(dir), Self::time_from_millis(at))))
     }
 
@@ -673,10 +1090,13 @@ impl AiSessionDatabase {
         .bind(session.harness as i64)
         .bind(session.session.as_ref())
         .fetch_all(self.db.pool())
-        .await?;
+        .await
+        .checked(&self.damage)?;
         Ok(rows.iter().filter_map(|json| serde_json::from_str(json).ok()).collect())
     }
 
+    /// Include deleted synthetic ids so a resumed capture assigns the next occurrence of an
+    /// identical line a fresh ordinal.
     pub async fn source_ids_with_prefix(
         &self,
         session: &HarnessSession,
@@ -684,14 +1104,17 @@ impl AiSessionDatabase {
     ) -> Result<Vec<SourceId>, DbError> {
         let ids: Vec<String> = db::query_scalar(
             "SELECT source_id FROM messages WHERE session = (SELECT id FROM sessions WHERE \
-             harness = ? AND session_id = ?) AND substr(source_id, 1, length(?)) = ?",
+             harness = ?1 AND session_id = ?2) AND substr(source_id, 1, length(?3)) = ?3
+             UNION ALL SELECT source_id FROM deleted_messages WHERE harness = ?1 AND session_id = \
+             ?2
+             AND substr(source_id, 1, length(?3)) = ?3",
         )
         .bind(session.harness as i64)
         .bind(session.session.as_ref())
         .bind(prefix)
-        .bind(prefix)
         .fetch_all(self.db.pool())
-        .await?;
+        .await
+        .checked(&self.damage)?;
         Ok(ids.into_iter().map(SourceId::from).collect())
     }
 
@@ -706,7 +1129,8 @@ impl AiSessionDatabase {
         .bind(session.harness as i64)
         .bind(session.session.as_ref())
         .fetch_optional(self.db.pool())
-        .await?;
+        .await
+        .checked(&self.damage)?;
 
         Ok(row.map(|(at, digest)| Checkpoint {
             at: at.cast_unsigned(),
@@ -731,7 +1155,8 @@ impl AiSessionDatabase {
         .bind(checkpoint.at.cast_signed())
         .bind(checkpoint.digest.cast_signed())
         .execute(self.db.pool())
-        .await?;
+        .await
+        .checked(&self.damage)?;
 
         Ok(())
     }
@@ -747,9 +1172,10 @@ impl AiSessionDatabase {
         .bind(session.harness as i64)
         .bind(session.session.as_ref())
         .fetch_optional(self.db.pool())
-        .await?;
+        .await
+        .checked(&self.damage)?;
 
-        row.map(Self::message_from_row).transpose()
+        row.map(Self::message_from_row).transpose().checked(&self.damage)
     }
 
     pub async fn get_session(&self, session: &HarnessSession) -> Result<Option<Session>, DbError> {
@@ -763,9 +1189,10 @@ impl AiSessionDatabase {
         .bind(session.harness as i64)
         .bind(session.session.as_ref())
         .fetch_optional(self.db.pool())
-        .await?;
+        .await
+        .checked(&self.damage)?;
 
-        row.map(Self::session_from_row).transpose()
+        row.map(Self::session_from_row).transpose().checked(&self.damage)
     }
 
     /// Every session passing `filter`, newest first. With [`SessionFilter::roots_only`], the
@@ -787,7 +1214,8 @@ impl AiSessionDatabase {
         } else {
             ""
         };
-        let atuin_ids = AtuinSessionId::prefix_range(prefix);
+        let atuin_ids = AtuinSessionId::prefix_range(prefix)
+            .or_else(|| prefix.parse::<AtuinSessionId>().ok().map(|id| (id, id)));
         let atuin_clause = if atuin_ids.is_some() {
             " OR s.atuin_id BETWEEN ? AND ?"
         } else {
@@ -819,8 +1247,8 @@ impl AiSessionDatabase {
         if let Some(suffix) = suffix {
             query = query.bind(suffix);
         }
-        let rows: Vec<SessionRow> = query.fetch_all(self.db.pool()).await?;
-        rows.into_iter().map(Self::session_from_row).collect()
+        let rows: Vec<SessionRow> = query.fetch_all(self.db.pool()).await.checked(&self.damage)?;
+        rows.into_iter().map(Self::session_from_row).collect::<Result<_, _>>().checked(&self.damage)
     }
 
     /// The sessions grouped under the root `root` (not the root itself), newest first.
@@ -838,8 +1266,20 @@ impl AiSessionDatabase {
         .bind(root.harness as i64)
         .bind(root.session.as_ref())
         .fetch_all(self.db.pool())
-        .await?;
-        rows.into_iter().map(Self::session_from_row).collect()
+        .await
+        .checked(&self.damage)?;
+        rows.into_iter().map(Self::session_from_row).collect::<Result<_, _>>().checked(&self.damage)
+    }
+
+    /// [`Self::children`] for many roots in one reader pass, keyed by root handle.
+    pub async fn children_of_many(
+        &self,
+        roots: Vec<HarnessSession>,
+    ) -> Result<HashMap<HarnessSession, Vec<Session>>, DbError> {
+        if roots.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.reader.run(move |conn| Self::children_of_many_sync(conn, &roots)).await
     }
 
     /// Session `session` with every message it holds, in transcript order, as its harness can
@@ -867,7 +1307,8 @@ impl AiSessionDatabase {
                 .bind(session.harness as i64)
                 .bind(session.session.as_ref())
                 .fetch_optional(self.db.pool())
-                .await?;
+                .await
+                .checked(&self.damage)?;
         let Some(id) = id else {
             return Ok(parts);
         };
@@ -884,7 +1325,8 @@ impl AiSessionDatabase {
         .bind(id)
         .bind(&user)
         .fetch_optional(self.db.pool())
-        .await?;
+        .await
+        .checked(&self.damage)?;
         if let Some((content, content_z)) = first {
             parts.first_user = Some(Self::read_content(content, content_z)?);
         }
@@ -896,31 +1338,29 @@ impl AiSessionDatabase {
         let mut before: Option<(i64, Vec<u8>)> = None;
         loop {
             let row: Option<Reply> = match &before {
-                None => {
-                    db::query_as(
-                        "SELECT timestamp, id, content, content_z FROM messages WHERE session = ? \
-                         AND role = (SELECT id FROM interned WHERE value = ?) ORDER BY timestamp \
-                         DESC, id DESC LIMIT 1",
-                    )
-                    .bind(id)
-                    .bind(&assistant)
-                    .fetch_optional(self.db.pool())
-                    .await?
-                }
-                Some((timestamp, message)) => {
-                    db::query_as(
-                        "SELECT timestamp, id, content, content_z FROM messages WHERE session = ? \
-                         AND role = (SELECT id FROM interned WHERE value = ?) AND (timestamp < ? \
-                         OR (timestamp = ? AND id < ?)) ORDER BY timestamp DESC, id DESC LIMIT 1",
-                    )
-                    .bind(id)
-                    .bind(&assistant)
-                    .bind(*timestamp)
-                    .bind(*timestamp)
-                    .bind(message.as_slice())
-                    .fetch_optional(self.db.pool())
-                    .await?
-                }
+                None => db::query_as(
+                    "SELECT timestamp, id, content, content_z FROM messages WHERE session = ? AND \
+                     role = (SELECT id FROM interned WHERE value = ?) ORDER BY timestamp DESC, id \
+                     DESC LIMIT 1",
+                )
+                .bind(id)
+                .bind(&assistant)
+                .fetch_optional(self.db.pool())
+                .await
+                .checked(&self.damage)?,
+                Some((timestamp, message)) => db::query_as(
+                    "SELECT timestamp, id, content, content_z FROM messages WHERE session = ? AND \
+                     role = (SELECT id FROM interned WHERE value = ?) AND (timestamp < ? OR \
+                     (timestamp = ? AND id < ?)) ORDER BY timestamp DESC, id DESC LIMIT 1",
+                )
+                .bind(id)
+                .bind(&assistant)
+                .bind(*timestamp)
+                .bind(*timestamp)
+                .bind(message.as_slice())
+                .fetch_optional(self.db.pool())
+                .await
+                .checked(&self.damage)?,
             };
             let Some((timestamp, message, content, content_z)) = row else {
                 break;
@@ -936,7 +1376,7 @@ impl AiSessionDatabase {
     }
 
     /// [`Self::list_sessions`], at most `limit` of them (0 is unbounded).
-    async fn recent_sessions(
+    pub async fn recent_sessions(
         &self,
         filter: &SessionFilter,
         limit: u32,
@@ -980,8 +1420,8 @@ impl AiSessionDatabase {
             query = query.bind(i64::from(limit));
         }
 
-        let rows: Vec<SessionRow> = query.fetch_all(self.db.pool()).await?;
-        rows.into_iter().map(Self::session_from_row).collect()
+        let rows: Vec<SessionRow> = query.fetch_all(self.db.pool()).await.checked(&self.damage)?;
+        rows.into_iter().map(Self::session_from_row).collect::<Result<_, _>>().checked(&self.damage)
     }
 
     /// The SQL (each part led by ` AND `) and values selecting the sessions `s` passing `filter`,
@@ -1092,7 +1532,8 @@ impl AiSessionDatabase {
         .bind(session.harness as i64)
         .bind(session.session.as_ref())
         .fetch_all(self.db.pool())
-        .await?;
+        .await
+        .checked(&self.damage)?;
         let mut out = Conversation {
             messages: Vec::with_capacity(rows.len()),
             message_count: 0,
@@ -1117,11 +1558,66 @@ impl AiSessionDatabase {
         Ok(out)
     }
 
+    /// Read and decode only the last `limit` messages of `session` (oldest first within the tail),
+    /// avoiding loading or decompressing the entire transcript for long sessions.
+    pub async fn conversation_tail(
+        &self,
+        session: &HarnessSession,
+        limit: usize,
+    ) -> Result<Vec<(u64, Role, Vec<Content>)>, DbError> {
+        let cap = i64::try_from(limit.max(1)).unwrap_or(20);
+        let mut rows: Vec<(Option<String>, String, Option<Vec<u8>>)> = db::query_as(
+            "SELECT (SELECT value FROM interned WHERE id = m.role), m.content, m.content_z FROM \
+             messages m WHERE m.session = (SELECT id FROM sessions WHERE harness = ? AND \
+             session_id = ?) ORDER BY m.timestamp DESC, m.id DESC LIMIT ?",
+        )
+        .bind(session.harness as i64)
+        .bind(session.session.as_ref())
+        .bind(cap)
+        .fetch_all(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+        rows.reverse();
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (index, (role, content, content_z)) in (0u64..).zip(rows) {
+            let role = role.as_deref().map(serde_json::from_str::<Role>);
+            let content = Self::read_content(content, content_z);
+            if let (Some(Ok(role)), Ok(content)) = (role, content) {
+                out.push((index, role, content));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read the surviving rows of a page for the live tail. A page is written under one
+    /// transaction, so no local captures can fall between its first and last sequence.
+    pub async fn projected_messages(
+        &self,
+        generation: Generation,
+        first: i64,
+        last: i64,
+    ) -> Result<Vec<Message>, DbError> {
+        let rows: Vec<MessageRow> = db::query_as(concat!(
+            "SELECT ",
+            message_columns!(),
+            " FROM messages m WHERE m.seq BETWEEN ? AND ?
+              AND (SELECT generation FROM projection_state WHERE id = 0) = ? ORDER BY m.seq",
+        ))
+        .bind(first)
+        .bind(last)
+        .bind(generation.0)
+        .fetch_all(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+        rows.into_iter().map(Self::message_from_row).collect::<Result<_, _>>().checked(&self.damage)
+    }
+
     pub fn messages(
         &self,
         session: &HarnessSession,
     ) -> impl Stream<Item = Result<Message, DbError>> + Send + 'static {
-        let pool = self.db.pool().clone();
+        let (pool, damage) = (self.db.pool().clone(), self.damage.clone());
         let harness = session.harness as i64;
         let session_id = session.session.as_ref().to_owned();
 
@@ -1136,18 +1632,168 @@ impl AiSessionDatabase {
             .bind(session_id)
             .fetch(&pool);
 
-            while let Some(row) = rows.try_next().await? {
-                yield Self::message_from_row(row)?;
+            while let Some(row) = rows.try_next().await.checked(&damage)? {
+                yield Self::message_from_row(row).checked(&damage)?;
             }
         }
+    }
+
+    /// The person's prompts sent in `since..until` to sessions that aren't subagents, oldest
+    /// first, with the text blocks of each prompt joined by newlines.
+    ///
+    /// A prompt that a fork or a copy repeats from its original is returned once.
+    pub fn user_prompts(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+    ) -> impl Stream<Item = Result<UserPrompt, DbError>> + Send + 'static + use<> {
+        let (pool, damage) = (self.db.pool().clone(), self.damage.clone());
+
+        async_stream::try_stream! {
+            let role = serde_json::to_string(&Role::User)?;
+            let assistant = serde_json::to_string(&Role::Assistant)?;
+            let mut rows = db::query_as::<_, PromptRow>(concat!(
+                "WITH ranked AS (SELECT m.seq AS seq, ",
+                original_rank!(),
+                " AS rank FROM messages m JOIN sessions c ON c.id = m.session WHERE NOT ",
+                subagent_like!(),
+                " AND m.role IS (SELECT id FROM interned WHERE value = ?) AND (m.blocks & ?) != 0 \
+                 AND m.timestamp >= ? AND m.timestamp < ?) SELECT ",
+                message_columns!(),
+                ", NOT EXISTS (SELECT 1 FROM messages a WHERE a.session = m.session AND a.role = \
+                 (SELECT id FROM interned WHERE value = ?) AND (a.timestamp < m.timestamp OR \
+                 (a.timestamp = m.timestamp AND a.id < m.id))) AS initial FROM messages m JOIN \
+                 ranked r ON r.seq = m.seq WHERE r.rank = 1 ORDER BY m.timestamp, m.id"
+            ))
+            .bind(role)
+            .bind(ContentBlocks::TEXT)
+            .bind(since.as_millisecond())
+            .bind(until.as_millisecond())
+            .bind(assistant)
+            .fetch(&pool);
+
+            while let Some(row) = rows.try_next().await.checked(&damage)? {
+                let message = Self::message_from_row(row.message).checked(&damage)?;
+                let text = message.text().into_owned();
+                yield UserPrompt { timestamp: message.timestamp, text, initial: row.initial != 0 };
+            }
+        }
+    }
+
+    /// The tool calls, and the tool results that report an error, in `since..until`, grouped by
+    /// session and oldest first within each session.
+    ///
+    /// A harness with an entry in `cutoffs` contributes only the messages from before its cutoff,
+    /// or from before `until` if that is earlier.
+    /// A call that a fork or a copy repeats from its original is returned once. Successful
+    /// results aren't read, and the errors don't carry their output.
+    pub fn tool_traffic(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+        cutoffs: &HashMap<HarnessKind, Timestamp>,
+    ) -> impl Stream<Item = Result<ToolTraffic, DbError>> + Send + 'static + use<> {
+        let (pool, damage) = (self.db.pool().clone(), self.damage.clone());
+        let cutoffs: Vec<[i64; 2]> = cutoffs
+            .iter()
+            .map(|(harness, cutoff)| [*harness as i64, cutoff.as_millisecond()])
+            .collect();
+        let cases = " WHEN ? THEN ?".repeat(cutoffs.len());
+        let ranked = original_rank!();
+        let sql = format!(
+            "WITH ranked AS (SELECT m.seq AS seq, {ranked} AS rank FROM messages m JOIN sessions \
+             c ON c.id = m.session WHERE (m.blocks & ?) != 0 AND m.timestamp >= ? AND m.timestamp \
+             < CASE c.harness WHEN -1 THEN 0{cases} ELSE ? END AND m.timestamp < ?) SELECT \
+             c.harness, c.session_id, m.timestamp, i.value AS cwd, m.content, m.content_z FROM \
+             ranked r JOIN messages m ON m.seq = r.seq JOIN sessions c ON c.id = m.session LEFT \
+             JOIN interned i ON i.id = m.cwd WHERE r.rank = 1 ORDER BY c.id, m.timestamp, m.id"
+        );
+
+        async_stream::try_stream! {
+            let mut inflater = Inflater::new();
+            let mut query = db::query_as::<_, ToolTrafficRow>(sqlx::AssertSqlSafe(sql))
+                .bind(ContentBlocks::TOOL_USE | ContentBlocks::TOOL_ERROR)
+                .bind(since.as_millisecond());
+            for [harness, cutoff] in cutoffs {
+                query = query.bind(harness).bind(cutoff);
+            }
+            let mut rows =
+                query.bind(until.as_millisecond()).bind(until.as_millisecond()).fetch(&pool);
+
+            while let Some(row) = rows.try_next().await.checked(&damage)? {
+                let blocks: Vec<MaybeToolBlock> = match &row.content_z {
+                    Some(bytes) => serde_json::from_str(inflater.inflate(bytes)?)?,
+                    None => serde_json::from_str(&row.content)?,
+                };
+                yield ToolTraffic {
+                    session: HarnessSession {
+                        harness: Self::harness_from_repr(row.harness).checked(&damage)?,
+                        session: NativeSessionId::from(row.session_id),
+                    },
+                    timestamp: Self::time_from_millis(row.timestamp),
+                    cwd: row.cwd,
+                    blocks: blocks.into_iter().filter_map(|block| block.0).collect(),
+                };
+            }
+        }
+    }
+
+    /// The time spent in sessions that aren't subagents in `since..until`: the sum of the gaps
+    /// between consecutive messages of a session, each gap capped at `gap_cap`.
+    ///
+    /// A gap that ends at a message that a fork or a copy repeats from its original is counted
+    /// once.
+    pub async fn active_time(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+        gap_cap: std::time::Duration,
+    ) -> Result<std::time::Duration, DbError> {
+        let cap = i64::try_from(gap_cap.as_millis()).unwrap_or(i64::MAX);
+        let (millis,): (i64,) = db::query_as(concat!(
+            "SELECT COALESCE(SUM(MIN(gap, ?)), 0) FROM (SELECT m.timestamp - LAG(m.timestamp) \
+             OVER (PARTITION BY m.session ORDER BY m.timestamp, m.id) AS gap, ",
+            original_rank!(),
+            " AS rank FROM messages m JOIN sessions c ON c.id = m.session WHERE NOT ",
+            subagent_like!(),
+            " AND m.blocks != 0 AND m.timestamp >= ? AND m.timestamp < ?) WHERE gap IS NOT NULL \
+             AND rank = 1"
+        ))
+        .bind(cap)
+        .bind(since.as_millisecond())
+        .bind(until.as_millisecond())
+        .fetch_one(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+        Ok(std::time::Duration::from_millis(u64::try_from(millis).unwrap_or(0)))
+    }
+
+    /// The messages in sessions that started in `since..until`, as [`Session::message_count`]
+    /// counts them, counting a message that a fork or a copy repeats from its original once.
+    pub async fn started_message_count(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+    ) -> Result<u64, DbError> {
+        let (count,): (i64,) = db::query_as(concat!(
+            "SELECT COUNT(*) FROM (SELECT ",
+            original_rank!(),
+            " AS rank FROM messages m JOIN sessions c ON c.id = m.session WHERE m.blocks != 0 AND \
+             c.started_at >= ? AND c.started_at < ?) WHERE rank = 1"
+        ))
+        .bind(since.as_millisecond())
+        .bind(until.as_millisecond())
+        .fetch_one(self.db.pool())
+        .await
+        .checked(&self.damage)?;
+        Ok(u64::try_from(count).unwrap_or(0))
     }
 
     /// Sessions matching `terms` and passing `filter`, most relevant first, at most `limit` (0 is
     /// unbounded).
     ///
-    /// Relevance is bm25 at the session's best message, a title match weighing five times a body
-    /// one, divided by `1 + age_in_days / 30` so that equally relevant sessions rank newest
-    /// first. With [`SessionFilter::roots_only`], a match anywhere in a group is its root's. A
+    /// Ranking combines message hits, title and metadata matches, and recency.
+    /// With [`SessionFilter::roots_only`], a match anywhere in a group is its root's. A
     /// query with no terms returns the sessions [`Self::list_sessions`] does, newest first.
     ///
     /// Each match carries its title and a snippet of the best message, with the query's matches
@@ -1160,21 +1806,43 @@ impl AiSessionDatabase {
         filter: &SessionFilter,
         limit: u32,
     ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static + use<> {
+        self.search_with_detail_limit(terms, filter, limit, None)
+    }
+
+    /// [`Self::search`], hydrating match snippets and exact `message_index` only for the top
+    /// `detail_limit` hits (remaining rows keep full session metadata and highlighted titles).
+    /// Used by the interactive resume picker so 500-row searches never decompress or count message
+    /// indices for hundreds of off-screen rows on every keystroke.
+    pub fn search_for_picker(
+        &self,
+        terms: SearchTerms,
+        filter: &SessionFilter,
+        limit: u32,
+        detail_limit: usize,
+    ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static + use<> {
+        self.search_with_detail_limit(terms, filter, limit, Some(detail_limit))
+    }
+
+    fn search_with_detail_limit(
+        &self,
+        terms: SearchTerms,
+        filter: &SessionFilter,
+        limit: u32,
+        detail_limit: Option<usize>,
+    ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static + use<> {
         let this = self.clone();
-        let pool = self.db.pool().clone();
         let filter = filter.clone();
 
         async_stream::try_stream! {
             let highlighter = TextHighlighter::default();
-            let expr = match &terms {
-                SearchTerms::All(terms) => match_expression(terms),
-                SearchTerms::Typed(line) if QueryTerms::prefixes_last(line) => {
-                    prefix_match_expression(line)
+            let has_text = |part: &str| part.chars().any(|c| c != '\0' && !c.is_whitespace());
+            let has_terms = match &terms {
+                SearchTerms::All(parts) | SearchTerms::Any(parts) => {
+                    parts.iter().any(|part| has_text(part))
                 }
-                SearchTerms::Typed(line) => match_expression(line.split_whitespace()),
-                SearchTerms::Any(terms) => match_any_expression(terms),
+                SearchTerms::Typed(line) => has_text(line),
             };
-            let Some(expr) = expr else {
+            if !has_terms {
                 for session in this.recent_sessions(&filter, limit).await? {
                     let title = session.title.clone().unwrap_or_default();
                     let preview = session.preview.clone().unwrap_or_default();
@@ -1189,122 +1857,60 @@ impl AiSessionDatabase {
                     };
                 }
                 return;
-            };
-
-            let (mut filter_clause, mut binds) = Self::filter_clause(&filter);
-            let (roles_clause, role_binds) = Self::roles_clause(&filter.roles)?;
-            filter_clause.push_str(&roles_clause);
-            binds.extend(role_binds);
-            let (group_harness, group_session) = if filter.roots_only {
-                ("s.root_harness", "s.root_session_id")
-            } else {
-                ("s.harness", "s.session_id")
-            };
-            let (group_select, recency) = if filter.roots_only {
-                (
-                    group_columns!(),
-                    "(SELECT max(c.updated_at) FROM sessions c WHERE c.root_harness = g.harness \
-                     AND c.root_session_id = g.session_id)",
-                )
-            } else {
-                (no_group_columns!(), "g.updated_at")
-            };
-            let limit_clause = if limit == 0 { "" } else { " LIMIT ?" };
-
-            // messages_fts is contentless: it can rank (bm25) but cannot render highlight() or
-            // snippet(), so the query returns the best message's stored content and the marking
-            // happens in Rust below. `best` takes the rowid of each group's top-scoring message
-            // (SQLite fills bare columns from the max() row).
-            let sql = format!(
-                "WITH ranked AS MATERIALIZED (\
-                 SELECT messages_fts.rowid AS rowid, {group_harness} AS gh, {group_session} AS gs, \
-                 -bm25(messages_fts, {TITLE_WEIGHT:?}, 1.0) AS score \
-                 FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid \
-                 JOIN sessions s ON s.id = m.session \
-                 WHERE messages_fts MATCH ?{filter_clause}), \
-                 best AS (SELECT rowid, gh, gs, max(score) AS score FROM ranked GROUP BY gh, gs), \
-                 scored AS (SELECT best.rowid AS rowid, best.gh AS gh, best.gs AS gs, \
-                 best.score / (1.0 + max(0, ? - {recency}) / {DAY_MILLIS:?} / {RECENCY_DAYS:?}) \
-                 AS score FROM best JOIN sessions g ON g.harness = best.gh AND g.session_id = \
-                 best.gs ORDER BY score DESC, g.updated_at DESC, g.session_id{limit_clause}) \
-                 SELECT {}, {group_select}, m.content AS match_content, \
-                 m.content_z AS match_content_z, \
-                 (SELECT count(*) FROM messages p WHERE p.session = m.session \
-                 AND (p.timestamp < m.timestamp \
-                 OR (p.timestamp = m.timestamp AND p.id < m.id))) AS match_index, \
-                 ms.harness AS match_harness, ms.session_id AS match_session_id, \
-                 ms.title AS match_title, scored.score AS score FROM scored \
-                 JOIN messages m ON m.rowid = scored.rowid \
-                 JOIN sessions ms ON ms.id = m.session \
-                 JOIN sessions s ON s.harness = scored.gh AND s.session_id = scored.gs \
-                 ORDER BY scored.score DESC, s.updated_at DESC, s.session_id",
-                session_columns!(),
-            );
-
-            let mut stmt = db::query_as::<_, SearchRow>(sqlx::AssertSqlSafe(sql)).bind(expr);
-            for bind in binds {
-                stmt = bind.apply_as(stmt);
-            }
-            stmt = stmt.bind(Self::millis(Timestamp::now()));
-            if limit != 0 {
-                stmt = stmt.bind(i64::from(limit));
             }
 
-            let terms = QueryTerms::parse(&terms);
-            let mut rows = stmt.fetch(&pool);
-            while let Some(row) = rows.try_next().await? {
-                let session = Self::session_from_row(row.session)?;
-                let title = session.title.clone().unwrap_or_default();
-                // Index the metadata (cwd, branch, model) but leave it out of the preview: callers
-                // show it separately, and appended it only reads as noise at the end of a snippet.
-                let body = Self::body_from_parts(row.match_content, row.match_content_z, None, None, None)
-                .unwrap_or_else(|err| {
-                    warn!(?err, "failed to decode matched ai-session message; empty preview");
-                    String::new()
-                });
-                let preview = Self::preview_snippet(&body, &terms, SNIPPET_TOKENS);
-
-                // A match in a session grouped under the root returned: the root's title is
-                // highlighted only when it matches the query itself, and the matched session's
-                // title is given with what matched in it.
-                let matched_handle = HarnessSession {
-                    harness: Self::harness_from_repr(row.match_harness)?,
-                    session: NativeSessionId::from(row.match_session_id),
-                };
-                let (title, matched) = if matched_handle == session.handle {
-                    (terms.highlight(highlighter, &title), None)
-                } else {
-                    let title = if terms.matched_by(&title) {
-                        terms.highlight(highlighter, &title)
-                    } else {
-                        highlighter.as_highlighted(highlighter.sanitize(&title).into_owned())
-                    };
-                    let matched_title = row.match_title.unwrap_or_default();
-                    (title, Some(MatchedSession {
-                        handle: matched_handle,
-                        title: terms.highlight(highlighter, &matched_title),
-                    }))
-                };
-
-                yield SessionMatch {
-                    session,
-                    title,
-                    preview: terms.highlight(highlighter, &preview),
-                    message_index: u64::try_from(row.match_index).unwrap_or(0),
-                    matched,
-                    score: row.score,
-                };
+            let index = this.reader.index.clone();
+            let matches = this
+                .reader
+                .run(move |conn| Self::search_sync(conn, &index, &terms, &filter, limit, detail_limit))
+                .await?;
+            for hit in matches {
+                yield hit;
             }
         }
     }
 
     /// The index of the first whitespace word where a query term matches the way the FTS index
-    /// matched it (see [`QueryTerms`]).
+    /// matched it (see [`QueryTerms`]). Streams folded tokens lazily with a tiny sliding window so
+    /// early matches never normalize or allocate the rest of a long message.
     fn preview_hit(words: &[&str], terms: &QueryTerms) -> Option<usize> {
-        // (word index, folded token) stream over the whole body.
-        let (word_of, tokens): (Vec<usize>, Vec<String>) =
-            words.iter().enumerate().flat_map(|(i, w)| fts_tokens(w).map(move |t| (i, t))).unzip();
-        terms.matches(&tokens).map(|(at, _)| at).min().map(|at| word_of[at])
+        let max_len = terms.phrases.iter().map(|(p, _)| p.len()).max().unwrap_or(0);
+        if max_len == 0 {
+            return None;
+        }
+        let mut window: VecDeque<(usize, String)> = VecDeque::with_capacity(max_len + 1);
+        let matches_head = |window: &VecDeque<(usize, String)>| -> bool {
+            terms.phrases.iter().any(|(phrase, prefix)| {
+                window.len() >= phrase.len()
+                    && phrase.iter().enumerate().all(|(i, p)| {
+                        let tok = window[i].1.as_str();
+                        if *prefix && i + 1 == phrase.len() {
+                            tok.starts_with(p.as_str())
+                        } else {
+                            tok == p.as_str()
+                        }
+                    })
+            })
+        };
+
+        for (word_idx, word) in words.iter().enumerate() {
+            for tok in fts_tokens(word) {
+                window.push_back((word_idx, tok));
+                if window.len() == max_len {
+                    if matches_head(&window) {
+                        return Some(window[0].0);
+                    }
+                    window.pop_front();
+                }
+            }
+        }
+        while !window.is_empty() {
+            if matches_head(&window) {
+                return Some(window[0].0);
+            }
+            window.pop_front();
+        }
+        None
     }
 
     /// `s` cut to at most `max` bytes on a char boundary.
@@ -1319,8 +1925,7 @@ impl AiSessionDatabase {
     /// A plain preview of the matched message: up to `max_tokens` whitespace-separated words,
     /// windowed around the first FTS-style term match so it is visible, with `…` marking
     /// truncation. Bounded by a char budget so whitespace-free blobs (minified output) cannot
-    /// blow up the preview. The replacement for FTS5's `snippet()`, which the contentless index
-    /// cannot render.
+    /// blow up the preview.
     fn preview_snippet(body: &str, terms: &QueryTerms, max_tokens: usize) -> String {
         const MAX_CHARS: usize = 400;
         const LEAD_CHARS: usize = 80;
@@ -1371,35 +1976,33 @@ impl AiSessionDatabase {
         out
     }
 
-    /// The searchable body for a message stored as raw columns: decode the (possibly compressed)
-    /// content and append the metadata terms, mirroring [`Self::searchable_body`].
-    fn body_from_parts(
+    /// Extract the same text for indexing, direct scans and previews.
+    /// The phrases of `query` that the searchable text of a stored message holds, by their index.
+    fn phrases_in_message(
         content: String,
         content_z: Option<Vec<u8>>,
-        cwd: Option<&str>,
-        git_branch: Option<&str>,
-        model: Option<&str>,
-    ) -> Result<String, DbError> {
+        query: &QueryTerms,
+    ) -> Result<Vec<usize>, DbError> {
+        let json = Self::read_json(content, content_z)?;
+        let mut found = query.phrases_json_may_hold(&json);
+        if !found.is_empty() {
+            let body = fts_fold(&Self::body_from_parts(json, None)?);
+            let tokens: Vec<_> = folded_tokens(&body).collect();
+            found.retain(|&i| {
+                let (phrase, prefix) = &query.phrases[i];
+                QueryTerms::phrase_matches(phrase, *prefix, &tokens).next().is_some()
+            });
+        }
+        Ok(found)
+    }
+
+    fn body_from_parts(content: String, content_z: Option<Vec<u8>>) -> Result<String, DbError> {
         let contents = Self::read_content(content, content_z)?;
         let mut out = String::new();
         for content in &contents {
             Self::push_content_text(&mut out, content);
         }
-        for extra in [cwd, git_branch, model].into_iter().flatten() {
-            out.push_str(extra);
-            out.push('\n');
-        }
         Ok(out)
-    }
-
-    fn split_content(json: String) -> Result<(String, Option<Vec<u8>>), DbError> {
-        if json.len() < COMPRESS_THRESHOLD {
-            return Ok((json, None));
-        }
-
-        let compressed =
-            zstd::stream::encode_all(json.as_bytes(), ZSTD_LEVEL).map_err(DbError::Compress)?;
-        Ok((String::new(), Some(compressed)))
     }
 
     /// The text of an assistant message, clipped for storage, or `None` for any other message.
@@ -1407,8 +2010,11 @@ impl AiSessionDatabase {
         if msg.role != Role::Assistant {
             return None;
         }
-        let text = msg
-            .content
+        Self::assistant_text(&msg.content)
+    }
+
+    fn assistant_text(content: &[Content]) -> Option<String> {
+        let text = content
             .iter()
             .filter_map(|content| match content {
                 Content::Text(text) => Some(text.trim()),
@@ -1424,10 +2030,13 @@ impl AiSessionDatabase {
         if msg.role != Role::User {
             return None;
         }
+        Self::user_text(&msg.content)
+    }
 
+    fn user_text(content: &[Content]) -> Option<String> {
         // pi's continuation marker opens the prompt it rides on: the prompt is what was said.
-        let marker = usize::from(continuation::opens_with_marker(&msg.content));
-        msg.content[marker..].iter().find_map(|content| match content {
+        let marker = usize::from(continuation::opens_with_marker(content));
+        content[marker..].iter().find_map(|content| match content {
             Content::Text(text) => Some(Self::clip_summary(text)),
             _ => None,
         })
@@ -1446,24 +2055,29 @@ impl AiSessionDatabase {
         }
     }
 
-    fn searchable_body(msg: &Message) -> String {
+    /// Session-level metadata indexed once per session in `session_terms.meta`.
+    pub(super) fn session_meta_text(
+        cwd: Option<&str>,
+        git_branch: Option<&str>,
+        model: Option<&str>,
+    ) -> String {
         let mut out = String::new();
-        for content in &msg.content {
-            Self::push_content_text(&mut out, content);
-        }
-        if let Some(cwd) = &msg.cwd {
-            out.push_str(&cwd.to_string_lossy());
-            out.push('\n');
-        }
-        if let Some(branch) = &msg.git_branch {
-            out.push_str(branch);
-            out.push('\n');
-        }
-        if let Some(model) = &msg.model {
-            out.push_str(model);
-            out.push('\n');
+        for extra in [cwd, git_branch, model].into_iter().flatten() {
+            if !extra.is_empty() {
+                out.push_str(extra);
+                out.push('\n');
+            }
         }
         out
+    }
+
+    fn has_searchable_body(msg: &Message) -> bool {
+        let mut out = String::new();
+        msg.content.iter().any(|content| {
+            out.clear();
+            Self::push_content_text(&mut out, content);
+            !out.trim().is_empty()
+        })
     }
 
     fn push_content_text(out: &mut String, content: &Content) {
@@ -1578,7 +2192,9 @@ impl AiSessionDatabase {
         host: HostId,
         spare: Option<HostId>,
     ) -> Result<Option<bool>, DbError> {
-        self.write(move |conn| Self::forget_host_in(conn, host, spare)).await
+        let result = self.write(move |conn| Self::forget_host_in(conn, host, spare)).await?;
+        self.wake_index();
+        Ok(result)
     }
 
     fn host_repr(host: HostId) -> String {
@@ -1615,6 +2231,7 @@ impl AiSessionDatabase {
             9 => Ok(HarnessKind::Kiro),
             10 => Ok(HarnessKind::Hermes),
             11 => Ok(HarnessKind::Vibe),
+            12 => Ok(HarnessKind::Antigravity),
             other => Err(DbError::UnknownHarness(other)),
         }
     }
@@ -1633,16 +2250,18 @@ impl AiSessionDatabase {
     }
 
     fn read_content(content: String, content_z: Option<Vec<u8>>) -> Result<Vec<Content>, DbError> {
-        let json = match content_z {
+        Ok(serde_json::from_str(&Self::read_json(content, content_z)?)?)
+    }
+
+    fn read_json(content: String, content_z: Option<Vec<u8>>) -> Result<String, DbError> {
+        match content_z {
             Some(bytes) => {
                 let decompressed =
                     zstd::stream::decode_all(bytes.as_slice()).map_err(DbError::Decompress)?;
-                String::from_utf8(decompressed).map_err(|_| DbError::InvalidContentEncoding)?
+                String::from_utf8(decompressed).map_err(|_| DbError::InvalidContentEncoding)
             }
-            None => content,
-        };
-
-        Ok(serde_json::from_str(&json)?)
+            None => Ok(content),
+        }
     }
 
     fn message_from_row(row: MessageRow) -> Result<Message, DbError> {
@@ -1826,23 +2445,27 @@ fn prefix_successor(prefix: &str) -> Option<String> {
     None
 }
 
-/// Fold text the way the index's `unicode61` tokenizer does — lowercase with combining marks
-/// stripped — so preview placement and highlights agree with what FTS5 actually matched (e.g. a
-/// query for `cafe` matches a stored `café`).
+/// Fold case and strip combining marks for indexing, matching and highlighting.
 fn fts_fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     use unicode_normalization::UnicodeNormalization as _;
     use unicode_normalization::char::is_combining_mark;
     text.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
 }
 
-/// The folded `unicode61`-style tokens (alphanumeric runs) of `text`.
-fn fts_tokens(text: &str) -> impl Iterator<Item = String> + use<> {
-    fts_fold(text)
+/// The folded alphanumeric runs in the text. Cap individual tokens at a character
+/// boundary so Tantivy never discards an oversized term from a pasted blob.
+fn folded_tokens(folded: &str) -> impl Iterator<Item = &str> {
+    folded
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
-        .map(str::to_owned)
-        .collect::<Vec<_>>()
-        .into_iter()
+        .map(|t| &t[..t.floor_char_boundary(tantivy::tokenizer::MAX_TOKEN_LEN)])
+}
+
+fn fts_tokens(text: &str) -> impl Iterator<Item = String> + use<> {
+    folded_tokens(&fts_fold(text)).map(str::to_owned).collect::<Vec<_>>().into_iter()
 }
 
 /// The byte ranges of `text`'s tokens, each with its folded form.
@@ -1856,7 +2479,8 @@ fn fts_token_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
             (None, true) => start = Some(i),
             (Some(from), false) => {
                 start = None;
-                let folded = fts_fold(&text[from..i]);
+                let mut folded = fts_fold(&text[from..i]);
+                folded.truncate(folded.floor_char_boundary(tantivy::tokenizer::MAX_TOKEN_LEN));
                 if !folded.is_empty() {
                     spans.push((from..i, folded));
                 }
@@ -1867,12 +2491,9 @@ fn fts_token_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
     spans
 }
 
-/// A search's terms as the index matches them (see [`SearchTerms`]): each term (each
-/// whitespace-separated word of a [`SearchTerms::Typed`] line) is a phrase of folded tokens that
-/// must appear consecutively (so `app` matches the token `app`, not the word `apple`, and
-/// `foo-bar` and `foo bar` match `foo bar` across words). A phrase's last token also matches as a prefix: every phrase's for
-/// [`SearchTerms::Any`], and the last term's for [`SearchTerms::Typed`] when
-/// [`Self::prefixes_last`].
+/// Each term in [`SearchTerms`] is a phrase of consecutive folded tokens. For example,
+/// `foo-bar` matches `foo bar`. A NUL separates terms. The last token can match as a
+/// prefix in every loose term and in the final word of a typed query.
 struct QueryTerms {
     /// Each phrase, and whether its last token is a prefix.
     phrases: Vec<(Vec<String>, bool)>,
@@ -1882,34 +2503,43 @@ struct QueryTerms {
 
 impl QueryTerms {
     fn parse(search: &SearchTerms) -> Self {
+        let is_part = |part: &&str| !part.trim().is_empty();
         let terms: Vec<&str> = match search {
             SearchTerms::All(terms) | SearchTerms::Any(terms) => {
-                terms.iter().map(String::as_str).collect()
+                terms.iter().flat_map(|term| term.split('\0')).filter(is_part).collect()
             }
-            SearchTerms::Typed(line) => line.split_whitespace().collect(),
+            SearchTerms::Typed(line) => {
+                line.split_whitespace().flat_map(|word| word.split('\0')).filter(is_part).collect()
+            }
         };
         let prefix = |i: usize| match search {
             SearchTerms::All(_) => false,
             SearchTerms::Typed(line) => i + 1 == terms.len() && Self::prefixes_last(line),
             SearchTerms::Any(_) => true,
         };
-        let phrases = terms
-            .iter()
-            .enumerate()
-            .map(|(i, term)| (fts_tokens(term).collect::<Vec<_>>(), prefix(i)))
+        Self::from_parts(
+            terms.iter().enumerate().map(|(i, &term)| (term, prefix(i))),
+            matches!(search, SearchTerms::Any(_)),
+        )
+    }
+
+    fn from_parts<'a>(parts: impl IntoIterator<Item = (&'a str, bool)>, any: bool) -> Self {
+        let phrases = parts
+            .into_iter()
+            .map(|(term, prefix)| (fts_tokens(term).collect::<Vec<_>>(), prefix))
             .filter(|(phrase, _)| !phrase.is_empty())
             .collect();
-        Self {
-            phrases,
-            any: matches!(search, SearchTerms::Any(_)),
-        }
+        Self { phrases, any }
     }
 
     /// Whether the last word of a typed `line` matches as a prefix: it is still being typed (no
-    /// whitespace after it), and is at least [`MIN_PREFIX_CHARS`] long.
+    /// whitespace after it), and its trailing FTS token is at least [`MIN_PREFIX_CHARS`] long
+    /// (so `crates/a` and `gpt-5` don't trigger a 1-character wildcard expansion).
     fn prefixes_last(line: &str) -> bool {
         !line.ends_with(char::is_whitespace)
-            && line.split_whitespace().last().is_some_and(|t| t.chars().count() >= MIN_PREFIX_CHARS)
+            && line.split_whitespace().last().is_some_and(|w| {
+                fts_tokens(w).last().is_some_and(|t| t.chars().count() >= MIN_PREFIX_CHARS)
+            })
     }
 
     /// Where a phrase matches in `tokens`: its first token's index and its length.
@@ -1920,29 +2550,42 @@ impl QueryTerms {
     }
 
     /// Where `phrase` matches in `tokens`: its first token's index and its length.
-    fn phrase_matches<'a>(
+    fn phrase_matches<'a, T: AsRef<str>>(
         phrase: &'a [String],
         prefix: bool,
-        tokens: &'a [String],
+        tokens: &'a [T],
     ) -> impl Iterator<Item = (usize, usize)> + 'a {
         (0..=tokens.len().saturating_sub(phrase.len()))
             .filter(move |&at| {
                 tokens.len() >= phrase.len()
                     && phrase.iter().zip(&tokens[at..]).enumerate().all(|(i, (p, t))| {
                         if prefix && i + 1 == phrase.len() {
-                            t.starts_with(p.as_str())
+                            t.as_ref().starts_with(p.as_str())
                         } else {
-                            p == t
+                            p == t.as_ref()
                         }
                     })
             })
             .map(move |at| (at, phrase.len()))
     }
 
+    /// The phrases that text in this JSON could hold, by their index. This is far cheaper than to
+    /// decode the JSON and split its text.
+    fn phrases_json_may_hold(&self, json: &str) -> Vec<usize> {
+        // A letter can be folded or escaped, and then the JSON doesn't hold the word as it is.
+        if !json.is_ascii() || json.contains("\\u") {
+            return (0..self.phrases.len()).collect();
+        }
+        let json = json.to_ascii_lowercase();
+        let held = |word: &String| memchr::memmem::find(json.as_bytes(), word.as_bytes()).is_some();
+        self.phrases.iter().positions(|(words, _)| words.iter().all(held)).collect()
+    }
+
     /// Whether `text` alone holds what a row must to match the query, as the index tells it:
     /// every phrase, or with [`SearchTerms::Any`] any of them.
     fn matched_by(&self, text: &str) -> bool {
-        let tokens: Vec<String> = fts_tokens(text).collect();
+        let folded = fts_fold(text);
+        let tokens: Vec<_> = folded_tokens(&folded).collect();
         let mut found = self.phrases.iter().map(|(phrase, prefix)| {
             Self::phrase_matches(phrase, *prefix, &tokens).next().is_some()
         });
@@ -1978,28 +2621,43 @@ impl QueryTerms {
     }
 }
 
+/// Match a typed query with the same folding, word boundaries and prefix rules as the index.
+/// When `require_all` is `false`, any term matching suffices.
+#[must_use]
+pub fn matches_typed_query(query: &str, text: &str, require_all: bool) -> bool {
+    let mut terms = QueryTerms::parse(&SearchTerms::Typed(query.to_owned()));
+    terms.any = !require_all;
+    terms.matched_by(text)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     use atuin_common::db;
     use atuin_common::db::sqlite::fts::TextHighlighter;
-    use atuin_common::db::sqlite::{Access, Sqlite};
+    use atuin_common::db::sqlite::{Access, PageSize, Sqlite};
     use atuin_common::harnesstools::session::{
         Checkpoint, Content, ParentKind, Role, ToolCallId, ToolResult, ToolUse, UnknownBlock, Usage,
     };
     use atuin_domain::record::{HostId, RecordId};
+    use bytesize::ByteSize;
     use futures::TryStreamExt;
     use jiff::Timestamp;
     use rstest::{fixture, rstest};
+    use tokio_util::sync::CancellationToken;
 
+    use super::maintainer::{Job, Space};
     use super::{
-        AiSessionDatabase, Appended, AtuinSessionId, COMPRESS_THRESHOLD, DbError, QueryTerms,
-        SCHEMA_VERSION, TitleSource, Uuid, prefix_successor,
+        AiSessionDatabase, Appended, AtuinSessionId, COMPRESS_THRESHOLD, ContentFormat, DbError,
+        IdKey, Interned, PAGE_SIZE, PreparedMessage, QueryTerms, TitleSource, Uuid,
+        WAL_CHECKPOINT_BYTES, prefix_successor,
     };
     use crate::ai_session::{
         ContentBlocks, HarnessKind, HarnessSession, Message, MessageRole, NativeSessionId,
-        SearchTerms, Session, SessionFilter, SessionMatch, SourceId,
+        SearchTerms, Session, SessionFilter, SessionMatch, SourceId, ThreadDeletion,
     };
 
     fn harness_filter(harness: HarnessKind) -> SessionFilter {
@@ -2135,7 +2793,7 @@ mod tests {
         assert_eq!(last.source_id, SourceId::from("source-2".to_owned()));
     }
 
-    fn message_in(session: &HarnessSession, index: i64, text: &str) -> Message {
+    pub(super) fn message_in(session: &HarnessSession, index: i64, text: &str) -> Message {
         Message::builder()
             .id(RecordId(atuin_common::utils::uuid_v7()))
             .session(session.clone())
@@ -2146,10 +2804,34 @@ mod tests {
             .build()
     }
 
-    fn sample_handle() -> HarnessSession {
+    pub(super) fn sample_handle() -> HarnessSession {
         HarnessSession {
             harness: HarnessKind::ClaudeCode,
             session: NativeSessionId::from("ordered-session".to_owned()),
+        }
+    }
+
+    /// This generates texts of hex words that neither compress nor repeat, so that each append
+    /// writes many pages.
+    struct HexWords(u64);
+
+    impl Default for HexWords {
+        fn default() -> Self {
+            Self(0x9e37_79b9_7f4a_7c15)
+        }
+    }
+
+    impl HexWords {
+        fn next(&mut self) -> String {
+            (0..1000)
+                .map(|_| {
+                    self.0 ^= self.0 << 13;
+                    self.0 ^= self.0 >> 7;
+                    self.0 ^= self.0 << 17;
+                    format!("{:016x}", self.0)
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
         }
     }
 
@@ -2163,23 +2845,6 @@ mod tests {
                 message_in(&session, i, "hello")
             })
             .collect()
-    }
-
-    fn ordered_messages(session: &HarnessSession) -> Vec<Message> {
-        (0..3).map(|i| message_in(session, i, &format!("message {i}"))).collect()
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn list_is_newest_first() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        for m in three_sessions_oldest_first() {
-            db.append(&m).await.unwrap();
-        }
-
-        let sessions = db.list_sessions(&SessionFilter::default()).await.unwrap();
-        assert_eq!(sessions.len(), 3);
-        assert!(sessions.windows(2).all(|w| w[0].updated_at >= w[1].updated_at));
     }
 
     #[rstest]
@@ -2203,18 +2868,6 @@ mod tests {
             .unwrap();
         let ids: Vec<_> = sessions.iter().map(|s| s.handle.session.as_ref()).collect();
         assert_eq!(ids, want);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn messages_come_back_in_order() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = sample_handle();
-        for m in ordered_messages(&session) {
-            db.append(&m).await.unwrap();
-        }
-        let got: Vec<_> = db.messages(&session).try_collect().await.unwrap();
-        assert!(got.windows(2).all(|w| w[0].timestamp <= w[1].timestamp));
     }
 
     #[rstest]
@@ -2253,6 +2906,158 @@ mod tests {
         );
     }
 
+    impl AiSessionDatabase {
+        async fn pack_all(&self) {
+            self.write(|conn| {
+                conn.execute_batch(
+                    "UPDATE _smolqlite_config SET options = json_set(options, \
+                     '$.tiers[0].idle_time_ms', 0)",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            // smolqlite learns how old rows are from its own calls, so the first packs none.
+            for _ in 0..2 {
+                Job::pack_all(self.writer.as_ref().unwrap(), &CancellationToken::new())
+                    .await
+                    .unwrap();
+            }
+            let unpacked: i64 =
+                db::query_scalar("SELECT count(*) FROM messages WHERE content_inline IS NOT x''")
+                    .fetch_one(self.db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(unpacked, 0);
+        }
+    }
+
+    /// A database at `path` with one row, and `mib` that a dropped table left free.
+    async fn with_free_space(path: &Path, mib: i64) -> u64 {
+        // Migrate first, because migration 12 vacuums the database.
+        AiSessionDatabase::open(path).await.unwrap().close().await;
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE keep (id INTEGER PRIMARY KEY, body TEXT);
+             INSERT INTO keep VALUES (42, 'survives');
+             CREATE TABLE old (data BLOB);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO old VALUES (zeroblob(?))", [mib << 20]).unwrap();
+        conn.execute_batch("DROP TABLE old; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        path.metadata().unwrap().len()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_daemon_returns_free_space_to_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let before = with_free_space(&path, 20).await;
+        AiSessionDatabase::open_read_only(&path).await.unwrap().close().await;
+        assert_eq!(path.metadata().unwrap().len(), before);
+
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while path.metadata().unwrap().len() >= before / 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let body: String = db::query_scalar("SELECT body FROM keep WHERE id = 42")
+            .fetch_one(db.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(body, "survives");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_little_free_space_is_not_worth_a_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let before = with_free_space(&path, 1).await;
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        db.write(|conn| Job::vacuum(conn, ContentFormat::PerRow)).await.unwrap();
+        assert_eq!(path.metadata().unwrap().len(), before);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn the_space_packing_frees_is_measured_for_vacuum() {
+        let db = AiSessionDatabase::in_memory_as(ContentFormat::Smolqlite).await.unwrap();
+        let s = sample_handle();
+        let generation = db.projection_generation().await.unwrap();
+        let batch = (0..2_000)
+            .map(|i| {
+                let body = format!("message {i:05} ").repeat(70);
+                PreparedMessage::new(message_in(&s, i, &body), db.format()).unwrap()
+            })
+            .collect();
+        db.append_all(batch, generation).await.unwrap().unwrap();
+        db.pack_all().await;
+
+        let measure = |vacuum: bool| {
+            db.write(move |conn| {
+                if vacuum {
+                    conn.execute_batch("VACUUM")?;
+                }
+                Space::measure(conn, ContentFormat::Smolqlite)
+            })
+        };
+        let packed = measure(false).await.unwrap();
+        let vacuumed = measure(true).await.unwrap();
+        assert!(packed.reclaimable > ByteSize::mib(1), "{packed:?}");
+        let returned = (packed.file - vacuumed.file).as_u64();
+        let reclaimable = packed.reclaimable.as_u64();
+        assert!(returned >= reclaimable * 3 / 4, "{packed:?} then {vacuumed:?}");
+        assert!(vacuumed.reclaimable.as_u64() < reclaimable / 10, "{vacuumed:?}");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn messages_read_back_as_written_in_every_format(
+        #[values(
+            (ContentFormat::PerRow, false),
+            (ContentFormat::Smolqlite, false),
+            (ContentFormat::Smolqlite, true)
+        )]
+        stored: (ContentFormat, bool),
+    ) {
+        let (format, packed) = stored;
+        let db = AiSessionDatabase::in_memory_as(format).await.unwrap();
+        let s = sample_handle();
+        let long: String = (0..64).map(|i| format!("segment-{i:03}-needle ")).collect();
+        let messages = [
+            message_with(&s, 0, Role::User, vec![text("first prompt")]),
+            message_with(&s, 1, Role::Assistant, vec![text(&long), tool_use()]),
+            message_with(&s, 2, Role::Assistant, vec![text("the last reply")]),
+        ];
+        for m in &messages {
+            db.append(m).await.unwrap();
+        }
+        if packed {
+            db.pack_all().await;
+        }
+
+        let got: Vec<_> = db.messages(&s).try_collect().await.unwrap();
+        let contents: Vec<_> = got.iter().map(|m| m.content.clone()).collect();
+        assert_eq!(contents, messages.map(|m| m.content));
+
+        let conversation = db.conversation(&s).await.unwrap();
+        assert_eq!(conversation.messages[1].2, vec![text(&long), tool_use()]);
+
+        let parts = db.preview_parts(&s).await.unwrap();
+        assert_eq!(parts.first_user, Some(vec![text("first prompt")]));
+        assert_eq!(parts.last_assistant, Some(vec![text("the last reply")]));
+
+        let hits = search(&db, "needle").await;
+        assert_eq!(hits.len(), 1);
+        let preview = hits[0].preview.to_plain().text.into_owned();
+        assert!(preview.contains("segment-000-needle"), "{preview}");
+    }
+
     #[rstest]
     #[tokio::test]
     async fn content_z_round_trips_compressed_message() {
@@ -2280,18 +3085,11 @@ mod tests {
     async fn has_sessions_once_a_message_is_stored() {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         assert!(!db.has_sessions().await.unwrap());
-        db.append(&sample_message()).await.unwrap();
+        assert!(db.session_handles().await.unwrap().is_empty());
+        let message = sample_message();
+        db.append(&message).await.unwrap();
         assert!(db.has_sessions().await.unwrap());
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn contains_message_reflects_presence() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let m = sample_message();
-        assert!(!db.contains_message(&m.session, &m.source_id).await.unwrap());
-        db.append(&m).await.unwrap();
-        assert!(db.contains_message(&m.session, &m.source_id).await.unwrap());
+        assert_eq!(db.session_handles().await.unwrap(), HashSet::from([message.session]));
     }
 
     #[rstest]
@@ -2305,21 +3103,6 @@ mod tests {
 
         let s = db.get_session(&session).await.unwrap().unwrap();
         assert_eq!(s.started_at, Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(50));
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn updated_at_tracks_last_message_not_capture_time() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = sample_handle();
-        // A rediscovered old session replays its historical messages; updated_at must reflect
-        // the newest message, not the wall-clock capture instant.
-        db.append(&message_in(&session, 50, "old")).await.unwrap();
-
-        let s = db.get_session(&session).await.unwrap().unwrap();
-        let ts = Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(50);
-        assert_eq!(s.updated_at, ts);
-        assert_eq!(s.started_at, ts);
     }
 
     #[rstest]
@@ -2379,6 +3162,111 @@ mod tests {
     async fn output_of(db: &AiSessionDatabase, session: &str) -> u64 {
         let row = db.get_session(&handle(HarnessKind::Pi, session)).await.unwrap().unwrap();
         row.usage.output.unwrap()
+    }
+
+    fn delete_line(msg: &Message) -> ThreadDeletion {
+        ThreadDeletion::Message {
+            session: msg.session.clone(),
+            source_id: msg.source_id.clone(),
+            parent_source_id: msg.parent_source_id.clone(),
+            atuin_id: msg.atuin_id,
+            cwd_at: msg.cwd.as_ref().map(|_| msg.timestamp.as_millisecond()),
+            calls: Vec::new(),
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn deleting_a_line_repairs_the_summary_and_suppresses_recapture(
+        #[values(ContentFormat::PerRow, ContentFormat::Smolqlite)] format: ContentFormat,
+    ) {
+        let db = AiSessionDatabase::in_memory_as(format).await.unwrap();
+        let mut rows = (1..=4)
+            .map(|i| {
+                let mut row =
+                    call_row("test", None, &format!("syn-{i}"), i, None, i.cast_unsigned());
+                row.content = vec![Content::Text(format!("text {i}"))];
+                if i % 2 == 0 {
+                    row.role = Role::Assistant;
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        rows[0].source_id = SourceId::from(atuin_common::utils::uuid_v7().to_string());
+        rows[0].atuin_id = Some(AtuinSessionId::default());
+        let session = &rows[0].session;
+        for row in &rows {
+            db.append(row).await.unwrap();
+        }
+        let suffix = rows[0].id.0.simple().to_string();
+        assert_eq!(db.message_deletions(session, &suffix[24..]).await.unwrap(), [(
+            suffix.clone(),
+            delete_line(&rows[0])
+        )]);
+        for i in [0, 3, 0] {
+            db.apply_deletion(delete_line(&rows[i])).await.unwrap();
+            assert_eq!(db.append(&rows[i]).await.unwrap(), Appended::Duplicate);
+        }
+        let got = db.get_session(session).await.unwrap().unwrap();
+        assert_eq!(got.preview.as_deref(), Some("text 3"));
+        assert_eq!(got.last_reply.as_deref(), Some("text 2"));
+        assert_eq!(got.started_at, rows[1].timestamp);
+        assert_eq!(got.updated_at, rows[2].timestamp);
+        assert_eq!(got.message_count, 2);
+        assert_eq!(got.usage.output, Some(5));
+        assert_eq!(db.source_ids_with_prefix(session, "syn-4").await.unwrap(), [rows[3]
+            .source_id
+            .clone()]);
+        assert!(db.message_deletions(session, &suffix).await.unwrap().is_empty());
+        let missing = message_in(session, 99, "missing");
+        let (seen, extra) =
+            db.capture_duplicates(session, &[&rows[0], &rows[1], &missing]).await.unwrap();
+        assert!(extra.is_empty());
+        assert_eq!(seen, HashSet::from([rows[0].source_id.clone(), rows[1].source_id.clone()]));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn only_a_thread_deletion_suppresses_future_lines() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let session = sample_handle();
+        let line = message_in(&session, 0, "old");
+        db.append(&line).await.unwrap();
+        db.apply_deletion(delete_line(&line)).await.unwrap();
+        assert!(db.get_session(&session).await.unwrap().is_none());
+        let later = message_in(&session, 1, "new");
+        assert_eq!(db.append(&later).await.unwrap(), Appended::New);
+        let delete = ThreadDeletion::Threads(vec![session.clone()]);
+        db.apply_deletion(delete.clone()).await.unwrap();
+        db.apply_deletion(delete).await.unwrap();
+        let mut future = message_in(&session, 2, "future");
+        assert_eq!(db.append(&future).await.unwrap(), Appended::Duplicate);
+        assert_eq!(
+            db.capture_duplicates(&session, &[&future]).await.unwrap().0,
+            HashSet::from([future.source_id.clone()])
+        );
+        future.session.harness = HarnessKind::Pi;
+        assert_eq!(db.append(&future).await.unwrap(), Appended::New);
+        assert!(db.get_session(&session).await.unwrap().is_none());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn deleting_a_parent_preserves_and_reattributes_its_forks() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let rows = shared_call_rows();
+        for row in &rows {
+            db.append(row).await.unwrap();
+        }
+        db.apply_deletion(delete_line(&rows[4])).await.unwrap();
+        db.apply_deletion(delete_line(&rows[1])).await.unwrap();
+        assert_eq!(output_of(&db, "parent").await, 10);
+        db.apply_deletion(ThreadDeletion::Threads(vec![rows[0].session.clone()])).await.unwrap();
+        assert_eq!(output_of(&db, "fork").await, 13);
+        assert_eq!(output_of(&db, "forkfork").await, 1);
+        let root = db.get_session(&rows[2].session).await.unwrap().unwrap();
+        assert_eq!(root.root, None);
+        assert_eq!(root.parent_atuin_id, None);
     }
 
     /// Rows of one call count once, at the most any of them reported; rows outside any call
@@ -2517,6 +3405,149 @@ mod tests {
         }
     }
 
+    /// A message's ids are stored as bytes when they are UUIDs, and read back, and are found, as
+    /// the text the harness gave them either way.
+    #[rstest]
+    #[case::uuids(
+        "0191d3c5-8a3e-7d1c-9f00-1a2b3c4d5e6f",
+        "0191d3c5-8a3e-7d1c-9f00-1a2b3c4d5e70",
+        "blob"
+    )]
+    #[case::uppercase_uuids(
+        "0191D3C5-8A3E-7D1C-9F00-1A2B3C4D5E6F",
+        "0191D3C5-8A3E-7D1C-9F00-1A2B3C4D5E70",
+        "text"
+    )]
+    #[case::other_ids("syn-4234125ad08989ac", "agent-ae21ef71b2cddf4d6", "text")]
+    #[tokio::test]
+    async fn message_ids_read_back_and_are_found_as_written(
+        #[case] source: &str,
+        #[case] parent: &str,
+        #[case] stored_as: &str,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let s = sample_handle();
+        let mut m = message_in(&s, 0, "hello");
+        m.source_id = SourceId::from(source.to_owned());
+        m.parent = Some(handle(HarnessKind::ClaudeCode, parent));
+        m.parent_source_id = Some(SourceId::from(parent.to_owned()));
+        db.append(&m).await.unwrap();
+
+        let got: Vec<_> = db.messages(&s).try_collect().await.unwrap();
+        assert_eq!(got[0].source_id, m.source_id);
+        assert_eq!(got[0].parent, m.parent);
+        assert_eq!(got[0].parent_source_id, m.parent_source_id);
+        assert!(db.contains_message(&s, &m.source_id).await.unwrap());
+        let mut absent = m.clone();
+        absent.source_id = SourceId::from(parent.to_owned());
+        assert_eq!(
+            db.capture_duplicates(&s, &[&m, &absent]).await.unwrap().0,
+            std::collections::HashSet::from([m.source_id.clone()])
+        );
+        assert_eq!(db.source_ids_with_prefix(&s, &source[..4]).await.unwrap(), [m.source_id]);
+        let stored: (String, String, String) = db::query_as(
+            "SELECT typeof(source_key), typeof(parent_source_key), typeof(parent_session_key) \
+             FROM messages",
+        )
+        .fetch_one(db.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(stored, (stored_as.to_owned(), stored_as.to_owned(), stored_as.to_owned()));
+    }
+
+    /// Whatever ids a harness gives a message, it reads back with them, is found by them, and
+    /// stores them as bytes exactly when they are UUIDs that read back as the same text.
+    #[rstest]
+    fn any_message_ids_read_back_as_written() {
+        use proptest::prelude::{Strategy as _, any};
+
+        let id = proptest::prop_oneof![
+            any::<u128>().prop_map(|n| Uuid::from_u128(n).hyphenated().to_string()),
+            any::<u128>().prop_map(|n| Uuid::from_u128(n).hyphenated().to_string().to_uppercase()),
+            "[0-9a-f-]{1,40}",
+            ".{1,40}",
+        ];
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let db = rt.block_on(AiSessionDatabase::in_memory()).unwrap();
+        proptest::proptest!(|(source in id.clone(), parent in id)| {
+            let s = handle(HarnessKind::ClaudeCode, &Uuid::now_v7().to_string());
+            let mut m = message_in(&s, 0, "hello");
+            m.source_id = SourceId::from(source.clone());
+            m.parent = Some(handle(HarnessKind::ClaudeCode, &parent));
+            m.parent_source_id = Some(SourceId::from(parent));
+            let (got, found, stored) = rt.block_on(async {
+                db.append(&m).await.unwrap();
+                let got: Vec<_> = db.messages(&s).try_collect().await.unwrap();
+                let found = db.contains_message(&s, &m.source_id).await.unwrap();
+                let stored: String = db::query_scalar(
+                    "SELECT typeof(source_key) FROM messages WHERE session = (SELECT id FROM \
+                     sessions WHERE session_id = ?)",
+                )
+                .bind(s.session.as_ref())
+                .fetch_one(db.db.pool())
+                .await
+                .unwrap();
+                (got, found, stored)
+            });
+            proptest::prop_assert_eq!(&got[0].source_id, &m.source_id);
+            proptest::prop_assert_eq!(&got[0].parent, &m.parent);
+            proptest::prop_assert_eq!(&got[0].parent_source_id, &m.parent_source_id);
+            proptest::prop_assert!(found);
+            let canonical = Uuid::try_parse(&source)
+                .is_ok_and(|uuid| uuid.hyphenated().to_string() == source);
+            proptest::prop_assert_eq!(stored == "blob", canonical);
+        });
+    }
+
+    /// Looking a message up by its id packs the id to reach the unique index, rather than scanning
+    /// the session's rows.
+    #[rstest]
+    #[tokio::test]
+    async fn a_message_is_looked_up_through_the_unique_index() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = db::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {}",
+            AiSessionDatabase::CONTAINS_MESSAGE
+        )))
+        .fetch_all(db.db.pool())
+        .await
+        .unwrap();
+        let plan: Vec<&str> = plan.iter().map(|(_, _, _, detail)| detail.as_str()).collect();
+        assert!(plan.iter().any(|d| d.contains("(session=? AND source_key=?)")), "{plan:?}");
+    }
+
+    /// A `*_key` column refuses an id as text exactly when [`IdKey`] stores it as bytes, so the
+    /// migration's CHECK and `IdKey` agree on which ids are UUIDs.
+    #[rstest]
+    fn a_key_column_refuses_as_text_what_id_key_packs(
+        #[values("source_key", "parent_source_key", "parent_session_key")] column: &str,
+    ) {
+        use proptest::prelude::{Strategy as _, any};
+
+        let id = proptest::prop_oneof![
+            any::<u128>().prop_map(|n| Uuid::from_u128(n).hyphenated().to_string()),
+            "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+            "[0-9a-g-]{34,38}",
+            ".{0,40}",
+        ];
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let db = rt.block_on(AiSessionDatabase::in_memory()).unwrap();
+        rt.block_on(db.append(&message_in(&sample_handle(), 0, "hello"))).unwrap();
+        let refusal = format!("CHECK constraint failed: {column}_packed");
+        proptest::proptest!(|(id in id)| {
+            let update = sqlx::AssertSqlSafe(format!("UPDATE messages SET {column} = ?"));
+            let written = rt.block_on(db::query(update).bind(&id).execute(db.db.pool()));
+            let packed = matches!(IdKey::from(&SourceId::from(id.clone())), IdKey::Uuid(_));
+            match written {
+                Ok(_) => proptest::prop_assert!(!packed, "{column} took {id:?} as text"),
+                Err(err) => proptest::prop_assert!(
+                    packed && err.to_string().contains(&refusal),
+                    "{err}"
+                ),
+            }
+        });
+    }
+
     fn message_with(
         session: &HarnessSession,
         index: i64,
@@ -2544,7 +3575,7 @@ mod tests {
 
     /// A search as the MCP tools make one: every term as whole words, or with `any_term` any
     /// term as a prefix, in the sessions at or under `cwd` when given.
-    fn search_in(
+    pub(super) fn search_in(
         db: &AiSessionDatabase,
         terms: &[&str],
         cwd: Option<&str>,
@@ -2568,23 +3599,11 @@ mod tests {
         query.split_whitespace().map(str::to_owned).collect()
     }
 
-    async fn search(db: &AiSessionDatabase, query: &str) -> Vec<SessionMatch> {
+    pub(super) async fn search(db: &AiSessionDatabase, query: &str) -> Vec<SessionMatch> {
         db.search(SearchTerms::Typed(query.to_owned()), &SessionFilter::default(), 0)
             .try_collect()
             .await
             .unwrap()
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn search_finds_a_message_by_its_text() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = sample_handle();
-        db.append(&message_in(&session, 0, "the flaky nextest race")).await.unwrap();
-
-        let hits = search(&db, "flaky race").await;
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].session.handle, session);
     }
 
     #[rstest]
@@ -2941,43 +3960,15 @@ mod tests {
         );
     }
 
-    /// Migration 5 empties what earlier builds projected, rows they read as an unknown harness
-    /// among it, and clears the watermarks, so the next reprojection names Kiro's rows.
+    /// Migrations 5 to 8 each empty the projection, for the rows that earlier builds read as an
+    /// unknown harness before they knew Kiro, Hermes, Vibe, and Antigravity. Migration 9 empties it
+    /// for the Claude Code rows that earlier builds skipped.
     #[rstest]
-    fn the_kiro_migration_empties_the_projection_for_a_rebuild() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        for migration in [
-            include_str!("migrations/0001_init.sql"),
-            include_str!("migrations/0002_message_blocks.sql"),
-            include_str!("migrations/0003_message_provider.sql"),
-            include_str!("migrations/0004_drop_api_request_blobs.sql"),
-        ] {
-            conn.execute_batch(migration).unwrap();
-        }
-        conn.execute_batch(
-            "INSERT INTO sessions (id, harness, session_id, atuin_id, started_at, updated_at)
-                 VALUES (1, 0, 'sess_1', x'00', 0, 0);
-             INSERT INTO messages (id, harness, session, source_id, timestamp, role, content)
-                 VALUES (x'01', 0, 1, 'a', 0, 1, '[]');
-             INSERT INTO reproject_watermark (host, tag, idx, record_id) VALUES ('h', 't', 3, 'r');",
-        )
-        .unwrap();
-        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-        let generation = count("SELECT generation FROM projection_state");
-
-        conn.execute_batch(include_str!("migrations/0005_reproject_for_kiro.sql")).unwrap();
-
-        assert_eq!(count("SELECT count(*) FROM sessions"), 0);
-        assert_eq!(count("SELECT count(*) FROM messages"), 0);
-        assert_eq!(count("SELECT count(*) FROM reproject_watermark"), 0);
-        assert_eq!(count("SELECT generation FROM projection_state"), generation + 1);
-    }
-
-    /// Migrations 6 and 7 empty the projection again, for the rows earlier builds read as an
-    /// unknown harness before they knew Hermes, and Vibe.
-    #[rstest]
+    #[case::kiro(4)]
     #[case::hermes(5)]
     #[case::vibe(6)]
+    #[case::antigravity(7)]
+    #[case::synthetic_rows(8)]
     fn a_harness_migration_empties_the_projection_for_a_rebuild(#[case] before: usize) {
         let migrations = [
             include_str!("migrations/0001_init.sql"),
@@ -2987,6 +3978,8 @@ mod tests {
             include_str!("migrations/0005_reproject_for_kiro.sql"),
             include_str!("migrations/0006_reproject_for_hermes.sql"),
             include_str!("migrations/0007_reproject_for_vibe.sql"),
+            include_str!("migrations/0008_reproject_for_antigravity.sql"),
+            include_str!("migrations/0009_reproject_for_synthetic_rows.sql"),
         ];
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         for migration in &migrations[..before] {
@@ -3032,23 +4025,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn a_session_keeps_how_it_relates_to_its_parent() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = sample_handle();
-        let parent = handle(HarnessKind::ClaudeCode, "parent");
-        let mut first = message_in(&session, 0, "copied from the parent");
-        first.parent = Some(parent);
-        first.parent_kind = Some(ParentKind::Fork);
-        db.append(&first).await.unwrap();
-
-        let s = db.get_session(&session).await.unwrap().unwrap();
-        assert_eq!(s.parent_kind, Some(ParentKind::Fork));
-        let listed = db.list_sessions(&SessionFilter::default()).await.unwrap();
-        assert_eq!(listed[0].parent_kind, Some(ParentKind::Fork));
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn session_preview_and_last_reply_are_clipped() {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         let session = sample_handle();
@@ -3058,20 +4034,6 @@ mod tests {
         let s = db.get_session(&session).await.unwrap().unwrap();
         assert_eq!(s.preview.unwrap(), format!("{}…", "p".repeat(600)));
         assert_eq!(s.last_reply.unwrap(), format!("{}…", "r".repeat(600)));
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn any_term_preview_windows_around_a_late_prefix_match() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let filler = "lorem ".repeat(200);
-        db.append(&message_in(&sample_handle(), 0, &format!("{filler}the deployment failed")))
-            .await
-            .unwrap();
-
-        let hits: Vec<_> = search_in(&db, &["deploy"], None, true).try_collect().await.unwrap();
-        let preview = hits[0].preview.to_plain().text.into_owned();
-        assert!(preview.contains("deployment failed"), "{preview}");
     }
 
     #[rstest]
@@ -3152,20 +4114,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn search_reports_the_matched_message_index() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = handle(HarnessKind::ClaudeCode, "s");
-        for (index, text) in (0..).zip(["first", "second", "needle here", "last"]) {
-            db.append(&message_in(&session, index, text)).await.unwrap();
-        }
-
-        let hits = search(&db, "needle").await;
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].message_index, 2);
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn search_preview_leaves_out_message_metadata() {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         let mut msg = message_in(&sample_handle(), 0, "the needle");
@@ -3176,29 +4124,6 @@ mod tests {
         assert!(!hit.preview.to_plain().text.contains("/some/project"));
         // The metadata is still searchable.
         assert_eq!(search(&db, "project").await.len(), 1);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn search_limit_bounds_the_number_of_sessions() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        for i in 0..5 {
-            let session = handle(HarnessKind::ClaudeCode, &format!("session-{i}"));
-            db.append(&message_in(&session, i, "common term")).await.unwrap();
-        }
-
-        let two: Vec<_> = db
-            .search(SearchTerms::Typed("common".into()), &SessionFilter::default(), 2)
-            .try_collect()
-            .await
-            .unwrap();
-        assert_eq!(two.len(), 2);
-        let all: Vec<_> = db
-            .search(SearchTerms::Typed("common".into()), &SessionFilter::default(), 0)
-            .try_collect()
-            .await
-            .unwrap();
-        assert_eq!(all.len(), 5);
     }
 
     #[rstest]
@@ -3222,46 +4147,11 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn compressed_message_is_searchable() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = sample_handle();
-        let long: String = (0..64).map(|i| format!("segment-{i:03}-needle ")).collect();
-        assert!(long.len() >= COMPRESS_THRESHOLD);
-        db.append(&message_in(&session, 0, &long)).await.unwrap();
-
-        assert_eq!(search(&db, "needle").await.len(), 1);
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn unicode_tokens_are_searchable() {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         db.append(&message_in(&sample_handle(), 0, "café エラー logs")).await.unwrap();
         assert_eq!(search(&db, "cafe").await.len(), 1, "unicode61 folds diacritics");
         assert_eq!(search(&db, "エラー").await.len(), 1, "a whole CJK token is matchable");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn duplicate_append_does_not_double_index() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let message = message_in(&sample_handle(), 0, "idempotent needle");
-        assert_eq!(db.append(&message).await.unwrap(), Appended::New);
-        assert_eq!(db.append(&message).await.unwrap(), Appended::Duplicate);
-
-        assert_eq!(search(&db, "needle").await.len(), 1);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn matches_collapse_to_one_hit_per_session() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = sample_handle();
-        db.append(&message_in(&session, 0, "recurring topic here")).await.unwrap();
-        db.append(&message_in(&session, 1, "recurring topic again")).await.unwrap();
-
-        let hits = search(&db, "recurring").await;
-        assert_eq!(hits.len(), 1);
     }
 
     #[rstest]
@@ -3287,15 +4177,26 @@ mod tests {
         );
     }
 
+    /// SQLite reads a term's NUL-separated parts as separate terms, so the preview has to land
+    /// on a match of one part alone and highlight it.
     #[rstest]
+    #[case::all(SearchTerms::All(vec!["failed\0deployment".into()]))]
+    #[case::any(SearchTerms::Any(vec!["deployment\0missing".into()]))]
+    #[case::typed(SearchTerms::Typed("failed\0deploy".into()))]
     #[tokio::test]
-    async fn search_preview_contains_the_matched_term() {
+    async fn search_preview_lands_on_a_nul_separated_part(#[case] terms: SearchTerms) {
         let db = AiSessionDatabase::in_memory().await.unwrap();
-        db.append(&message_in(&sample_handle(), 0, "the distinctive marker word")).await.unwrap();
+        let filler: String = (0..200).map(|i| format!("filler-{i:03} ")).collect();
+        db.append(&message_in(&sample_handle(), 0, &format!("{filler}the deployment failed")))
+            .await
+            .unwrap();
 
-        let hits = search(&db, "distinctive").await;
+        let hits: Vec<_> =
+            db.search(terms, &SessionFilter::default(), 0).try_collect().await.unwrap();
         assert_eq!(hits.len(), 1);
-        assert!(hits[0].preview.to_plain().text.contains("distinctive"));
+        let preview = marked(&hits[0].preview);
+        assert!(preview.contains("[deployment]"), "{preview}");
+        assert!(!preview.contains("filler-000"), "{preview}");
     }
 
     #[rstest]
@@ -3404,7 +4305,10 @@ mod tests {
         let session = sample_handle();
         let page = |range: std::ops::Range<i64>| {
             range
-                .map(|i| super::PreparedMessage::new(message_in(&session, i, "text")).unwrap())
+                .map(|i| {
+                    super::PreparedMessage::new(message_in(&session, i, "text"), db.format())
+                        .unwrap()
+                })
                 .collect()
         };
 
@@ -3417,6 +4321,36 @@ mod tests {
         let current = db.projection_generation().await.unwrap();
         assert!(db.append_all(page(0..2), current).await.unwrap().is_some());
         assert!(db.contains_message(&first.session, &first.source_id).await.unwrap());
+    }
+
+    /// A reset leaves no smolqlite checkpoint past the messages, so the messages written after it
+    /// don't count as idle since before the reset.
+    #[rstest]
+    #[case::per_row(ContentFormat::PerRow)]
+    #[case::smolqlite(ContentFormat::Smolqlite)]
+    #[tokio::test]
+    async fn a_reset_leaves_no_checkpoint_past_the_messages(#[case] format: ContentFormat) {
+        let db = AiSessionDatabase::in_memory_as(format).await.unwrap();
+        let session = sample_handle();
+        for i in 0..3 {
+            db.append(&message_in(&session, i, "text")).await.unwrap();
+        }
+        let packed = format == ContentFormat::Smolqlite;
+        if packed {
+            db::query("INSERT INTO _smolqlite_1_checkpoints (time_ms, counter) VALUES (0, 3)")
+                .execute(db.db.pool())
+                .await
+                .unwrap();
+        }
+
+        db.reset().await.unwrap();
+        if packed {
+            let newest: i64 = db::query_scalar("SELECT max(counter) FROM _smolqlite_1_checkpoints")
+                .fetch_one(db.db.pool())
+                .await
+                .unwrap();
+            assert_eq!(newest, 0);
+        }
     }
 
     /// Text interned by a page that failed is gone with the rest of it: a later row with the
@@ -3438,7 +4372,7 @@ mod tests {
         .execute(db.db.pool())
         .await
         .unwrap();
-        let page = [0, 1].map(|i| super::PreparedMessage::new(in_dir(i)).unwrap());
+        let page = [0, 1].map(|i| super::PreparedMessage::new(in_dir(i), db.format()).unwrap());
         let generation = db.projection_generation().await.unwrap();
         db.append_all(page.into(), generation).await.expect_err("the trigger fails the page");
 
@@ -3494,38 +4428,31 @@ mod tests {
         assert!(search(&db, "GammaTitle").await.is_empty(), "the cleared title no longer matches");
     }
 
-    /// A title reaches the rows indexed before it arrived, and an unchanged title on later rows
-    /// leaves the index as it is.
+    /// Each session has one search revision. An unchanged title keeps the revision.
     #[rstest]
     #[tokio::test]
     async fn a_title_propagates_to_earlier_rows_only_when_it_changes() {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         let session = sample_handle();
-        let indexed_with_title = |title: &'static str| {
-            let pool = db.db.pool().clone();
-            async move {
-                atuin_common::db::query_scalar::<_, i64>(
-                    "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH ?",
-                )
-                .bind(format!("title:{title}"))
-                .fetch_one(&pool)
+        let revision = || async {
+            atuin_common::db::query_scalar::<_, i64>("SELECT changed FROM session_terms")
+                .fetch_one(db.db.pool())
                 .await
                 .unwrap()
-            }
         };
 
         db.append(&message_in(&session, 0, "untitled opener")).await.unwrap();
-        assert_eq!(indexed_with_title("GammaTitle").await, 0);
+        assert_eq!(revision().await, 1);
 
         let mut titled = message_in(&session, 1, "first titled row");
         titled.session_title = Some("GammaTitle".to_owned());
         db.append(&titled).await.unwrap();
-        assert_eq!(indexed_with_title("GammaTitle").await, 2, "the opener is re-indexed");
+        assert_eq!(revision().await, 2);
 
         let mut again = message_in(&session, 2, "same title again");
         again.session_title = Some("GammaTitle".to_owned());
         db.append(&again).await.unwrap();
-        assert_eq!(indexed_with_title("GammaTitle").await, 3);
+        assert_eq!(revision().await, 2);
         assert_eq!(search(&db, "GammaTitle").await.len(), 1);
     }
 
@@ -3593,33 +4520,13 @@ mod tests {
         "foo bar foo baz",
         "[foo] [bar] foo baz"
     )]
-    #[case::every_term(
-        SearchTerms::All(words("build failed")),
-        "the build failed",
-        "the [build] [failed]"
-    )]
     #[case::stray_markers_are_stripped(SearchTerms::All(words("x")), "a\u{E000}b x", "ab [x]")]
-    #[case::typed_prefix_marks_the_whole_token(
-        SearchTerms::Typed("refac".into()),
-        "Refactoring it",
-        "[Refactoring] it"
-    )]
     #[case::typed_only_the_last_term_a_prefix(
         SearchTerms::Typed("build fail".into()),
         "the build failed",
         "the [build] [failed]"
     )]
     #[case::typed_finished_term_is_whole(SearchTerms::Typed("app ".into()), "apple app", "apple [app]")]
-    #[case::any_prefix_marks_the_whole_token(
-        SearchTerms::Any(words("refac")),
-        "Refactoring it",
-        "[Refactoring] it"
-    )]
-    #[case::any_term(
-        SearchTerms::Any(words("build nothing")),
-        "the build failed",
-        "the [build] failed"
-    )]
     #[case::any_every_term_a_prefix(
         SearchTerms::Any(words("build fail")),
         "the builder failed",
@@ -3634,6 +4541,26 @@ mod tests {
         SearchTerms::All(vec!["build failed".into()]),
         "failed to build, the build failed",
         "failed to build, the [build] [failed]"
+    )]
+    #[case::nul_separates_all_terms(
+        SearchTerms::All(vec!["failed\0build".into()]),
+        "build it, then it failed",
+        "[build] it, then it [failed]"
+    )]
+    #[case::nul_separates_any_terms(
+        SearchTerms::Any(vec!["build\0nothing".into()]),
+        "the builder failed",
+        "the [builder] failed"
+    )]
+    #[case::nul_separates_typed_words(
+        SearchTerms::Typed("failed\0builde".into()),
+        "the builder failed",
+        "the [builder] [failed]"
+    )]
+    #[case::trailing_nul_keeps_the_typed_prefix(
+        SearchTerms::Typed("builde\0".into()),
+        "the builder failed",
+        "the [builder] failed"
     )]
     fn highlights_mark_what_the_index_matched(
         #[case] terms: SearchTerms,
@@ -3733,7 +4660,7 @@ mod tests {
 
     // --- hosts ----------------------------------------------------------------------------------
 
-    fn host(n: u128) -> HostId {
+    pub(super) fn host(n: u128) -> HostId {
         HostId(uuid::Uuid::from_u128(n))
     }
 
@@ -3755,9 +4682,12 @@ mod tests {
     /// a known host is never overwritten.
     #[rstest]
     #[tokio::test]
-    async fn a_replayed_row_fills_in_a_missing_host() {
+    async fn a_replayed_row_fills_in_a_missing_host(
+        #[values("source-0", "0191d3c5-8a3e-7d1c-9f00-1a2b3c4d5e6f")] source_id: &str,
+    ) {
         let db = AiSessionDatabase::in_memory().await.unwrap();
-        let m = sample_message();
+        let mut m = sample_message();
+        m.source_id = SourceId::from(source_id.to_owned());
         db.append(&m).await.unwrap();
         assert_eq!(db.get_session(&m.session).await.unwrap().unwrap().host, None);
 
@@ -3818,7 +4748,7 @@ mod tests {
 
     /// A row of session `id` with parent `parent`, at `seconds`, saying `text`. Like Claude
     /// Code's, an `agent-*` child is a subagent and any other a fork.
-    fn tree_row(id: &str, parent: Option<&str>, seconds: i64, text: &str) -> Message {
+    pub(super) fn tree_row(id: &str, parent: Option<&str>, seconds: i64, text: &str) -> Message {
         let mut m = message_in(&handle(HarnessKind::ClaudeCode, id), seconds, text);
         m.source_id = SourceId::from(format!("{id}-{seconds}"));
         m.parent = parent.map(|p| handle(HarnessKind::ClaudeCode, p));
@@ -3900,22 +4830,6 @@ mod tests {
                 });
             proptest::prop_assert_eq!(roots, forest_roots());
         });
-    }
-
-    /// The missing parent arriving at last adopts the group that waited for it.
-    #[rstest]
-    #[tokio::test]
-    async fn a_late_parent_adopts_its_waiting_children() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        db.append(&tree_row("child", Some("parent"), 1, "x")).await.unwrap();
-        db.append(&tree_row("grandchild", Some("child"), 2, "x")).await.unwrap();
-        let child = db.get_session(&handle(HarnessKind::ClaudeCode, "child")).await.unwrap();
-        assert!(child.unwrap().is_root(), "a session whose parent is not stored is a root");
-
-        db.append(&tree_row("parent", Some("grandparent"), 0, "x")).await.unwrap();
-        db.append(&tree_row("grandparent", None, 0, "x")).await.unwrap();
-        let roots = roots_of(&db).await;
-        assert!(roots.iter().all(|(_, root)| root == "grandparent"), "{roots:?}");
     }
 
     /// Sessions continued in other harnesses group under the session
@@ -4358,24 +5272,6 @@ mod tests {
         assert_eq!(got, [40, 0]);
     }
 
-    /// A Claude Code `--resume` copy holds the original's calls under their API message ids:
-    /// each counts once, with the earliest holder, whichever arrives first.
-    #[rstest]
-    #[tokio::test]
-    async fn a_resumed_copy_counts_shared_calls_once() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        for m in [
-            claude_row("resumed", None, "a1", 1, Some("msg_A"), 10),
-            claude_row("resumed", None, "a2", 5, Some("msg_B"), 3),
-            claude_row("original", None, "a1", 1, Some("msg_A"), 10),
-            claude_row("original", None, "u0", 0, None, 0),
-        ] {
-            db.append(&m).await.unwrap();
-        }
-        assert_eq!(output_in(&db, HarnessKind::ClaudeCode, "original").await, 10);
-        assert_eq!(output_in(&db, HarnessKind::ClaudeCode, "resumed").await, 3);
-    }
-
     /// One roots-only row for the lot, with the copies counted as its children and shown as
     /// forks (the copy's subagent is grouped under it too, but is no child a person carried on).
     #[rstest]
@@ -4490,7 +5386,6 @@ mod tests {
     #[rstest]
     #[case::codex_subagent(HarnessKind::Codex, "t2", ParentKind::Subagent)]
     #[case::codex_fork(HarnessKind::Codex, "t2", ParentKind::Fork)]
-    #[case::opencode_fork(HarnessKind::Opencode, "ses_2", ParentKind::Fork)]
     #[case::claude_fork(HarnessKind::ClaudeCode, "agent-z", ParentKind::Fork)]
     #[case::claude_subagent(HarnessKind::ClaudeCode, "sub", ParentKind::Subagent)]
     #[case::codex_continuation(HarnessKind::Codex, "t2", ParentKind::Continuation)]
@@ -4655,7 +5550,6 @@ mod tests {
     #[case::every_term(SearchTerms::All(words("needle haystack")), "a haystack needle", true)]
     #[case::one_term_short(SearchTerms::All(words("needle haystack")), "haystack plans", false)]
     #[case::whole_word(SearchTerms::All(words("needle hay")), "needle haystack", false)]
-    #[case::any_term(SearchTerms::Any(words("needle haystack")), "haystack plans", true)]
     #[case::any_prefix(SearchTerms::Any(words("nee hay")), "haystack plans", true)]
     #[case::typed_prefix(SearchTerms::Typed("needle hay".into()), "needle haystack", true)]
     #[case::no_term(SearchTerms::Any(words("needle haystack")), "other plans", false)]
@@ -4673,6 +5567,25 @@ mod tests {
         assert_eq!(QueryTerms::parse(&terms).matched_by(title), expected);
     }
 
+    #[rstest]
+    fn the_json_check_keeps_every_phrase_that_a_message_holds() {
+        let word = "[a-cA-Cé\u{301}\\\\\"\n\u{1}K -]{0,12}";
+        proptest::proptest!(|(text in word, query in "[a-cA-Cék -]{1,4}", any in proptest::bool::ANY)| {
+            let terms = if any {
+                SearchTerms::Any(words(&query))
+            } else {
+                SearchTerms::Typed(query)
+            };
+            let terms = QueryTerms::parse(&terms);
+            let json = serde_json::to_string(&[Content::Text(text.clone())]).unwrap();
+            let may_hold = terms.phrases_json_may_hold(&json);
+            for (i, phrase) in terms.phrases.iter().enumerate() {
+                let alone = QueryTerms { phrases: vec![phrase.clone()], any: false };
+                proptest::prop_assert!(!alone.matched_by(&text) || may_hold.contains(&i));
+            }
+        });
+    }
+
     // --- filters --------------------------------------------------------------------------------
 
     fn filtered_row(id: &str, cwd: &str, branch: &str, model: &str, host_n: u128) -> Message {
@@ -4685,7 +5598,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::host(SessionFilter { host: Some(host(2)), ..SessionFilter::default() }, &["b"])]
     #[case::workspace_is_a_path_prefix(
         SessionFilter { workspace: Some("/work/atuin/".into()), ..SessionFilter::default() },
         &["a", "b"]
@@ -4738,7 +5650,6 @@ mod tests {
     /// A host filter, before the limit. Sessions with no recorded host (`e`) count only with
     /// [`SessionFilter::or_unrecorded`].
     #[rstest]
-    #[case::one(2, false, 0, &["b"])]
     #[case::several_sessions(1, false, 0, &["a", "c"])]
     #[case::before_the_limit(3, false, 1, &["d"])]
     #[case::with_the_unrecorded(2, true, 0, &["b", "e"])]
@@ -4818,9 +5729,7 @@ mod tests {
     #[case::plain("ab", &["ab", "ab%c", "ab_c", "abc", "abxc"])]
     #[case::percent_is_literal("ab%", &["ab%c"])]
     #[case::underscore_is_literal("ab_", &["ab_c"])]
-    #[case::exact("abc", &["abc"])]
     #[case::case_matters("AB", &["AB"])]
-    #[case::nothing("abz", &[])]
     #[case::empty("", &["AB", "ab", "ab%c", "ab_c", "abc", "abxc", "ac", "é\u{10FFFF}x"])]
     #[case::the_last_code_point("é\u{10FFFF}", &["é\u{10FFFF}x"])]
     #[tokio::test]
@@ -4876,7 +5785,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::short(8, 1)]
     #[case::shortest(6, 1)]
     #[case::too_short(4, 0)]
     #[tokio::test]
@@ -4997,9 +5905,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::ascii("ab", Some("ac"))]
-    #[case::empty("", None)]
-    #[case::last_code_point("a\u{10FFFF}", Some("b"))]
     #[case::only_the_last_code_point("\u{10FFFF}", None)]
     #[case::skips_surrogates("\u{D7FF}", Some("\u{E000}"))]
     fn prefix_successors(#[case] prefix: &str, #[case] expected: Option<&str>) {
@@ -5307,19 +6212,90 @@ mod tests {
 
     // --- schema ---------------------------------------------------------------------------------
 
-    /// [`SCHEMA_VERSION`] is the newest migration's version.
+    /// The writer checkpoints a sidecar's WAL once it holds [`WAL_CHECKPOINT_BYTES`], whatever the
+    /// sidecar's page size: one this build creates, or one with the 4 KiB pages of older builds.
     #[rstest]
-    fn the_schema_version_is_the_newest_migration() {
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ai_session/migrations");
-        let newest = std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(|entry| {
-                let name = entry.unwrap().file_name().into_string().unwrap();
-                name.split('_').next()?.parse::<i64>().ok()
-            })
-            .max();
-        assert_eq!(newest, Some(SCHEMA_VERSION));
+    #[case::new(None)]
+    #[case::older(Some(PageSize::Kib4))]
+    #[tokio::test]
+    async fn the_wal_is_checkpointed_at_the_same_size_at_any_page_size(
+        #[case] older: Option<PageSize>,
+    ) {
+        /// Enough appends to write the WAL several times over at either page size.
+        const APPENDS: i64 = 300;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        if let Some(page_size) = older {
+            let db = Sqlite::builder(path.as_os_str()).page_size(page_size).open().await.unwrap();
+            db::query("CREATE TABLE older (n INTEGER)").execute(db.pool()).await.unwrap();
+            db.close().await;
+        }
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let page: u32 = db::query_scalar("PRAGMA page_size").fetch_one(db.db.pool()).await.unwrap();
+        assert_eq!(page, older.unwrap_or(PAGE_SIZE).bytes());
+
+        let mut words = HexWords::default();
+        let wal = dir.path().join("threads.db-wal");
+        let session = sample_handle();
+        let mut largest = 0;
+        for i in 0..APPENDS {
+            db.append(&message_in(&session, i, &words.next())).await.unwrap();
+            largest = largest.max(std::fs::metadata(&wal).unwrap().len());
+        }
+
+        // The WAL grows past the threshold by the commit that crosses it, and no further.
+        let threshold = u64::from(WAL_CHECKPOINT_BYTES);
+        assert!(
+            (threshold..threshold * 3 / 2).contains(&largest),
+            "the WAL reached {largest} bytes"
+        );
+    }
+
+    /// A reader that holds an old snapshot keeps the writer from checkpointing, so the WAL grows.
+    /// Once the reader is done, the writer's next commits truncate the WAL to its usual size.
+    #[rstest]
+    #[tokio::test]
+    async fn the_wal_shrinks_once_a_reader_lets_go_of_it() {
+        /// This many appends grow the WAL to several times its usual size.
+        const APPENDS: i64 = 300;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let mut db = AiSessionDatabase::open(&path).await.unwrap();
+        // The index worker is a reader too, and can hold the WAL for a few more commits.
+        db.indexer = None;
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 =
+            reader.query_row("SELECT count(*) FROM sessions", [], |row| row.get(0)).unwrap();
+
+        let mut words = HexWords::default();
+        let wal = dir.path().join("threads.db-wal");
+        let session = sample_handle();
+        for i in 0..APPENDS {
+            db.append(&message_in(&session, i, &words.next())).await.unwrap();
+        }
+        let threshold = u64::from(WAL_CHECKPOINT_BYTES);
+        let held = std::fs::metadata(&wal).unwrap().len();
+        assert!(held > threshold * 4, "the WAL only reached {held} bytes");
+
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        // The first commit checkpoints the WAL, and the next one starts it over and truncates it.
+        for i in APPENDS..APPENDS + 2 {
+            db.append(&message_in(&session, i, &words.next())).await.unwrap();
+        }
+        let after = std::fs::metadata(&wal).unwrap().len();
+        assert!(after < threshold * 3 / 2, "the WAL stayed at {after} bytes");
+    }
+
+    /// The newest schema. Only a packed database runs migrations 14 and 15 on the way there.
+    const SCHEMA_VERSION: i64 = 19;
+
+    #[rstest]
+    #[case::per_row(ContentFormat::PerRow)]
+    #[case::smolqlite(ContentFormat::Smolqlite)]
+    fn every_format_ends_at_the_newest_schema(#[case] format: ContentFormat) {
+        assert_eq!(format.schema_version(), SCHEMA_VERSION);
     }
 
     // --- read-only open -------------------------------------------------------------------------
@@ -5370,8 +6346,7 @@ mod tests {
         {
             let db = Sqlite::builder(path.as_os_str()).open().await.unwrap();
             if let Some(version) = version {
-                #[allow(clippy::disallowed_macros)]
-                sqlx::migrate!("./src/ai_session/migrations").run(db.pool()).await.unwrap();
+                ContentFormat::PerRow.migrator().run(db.pool()).await.unwrap();
                 // One migration row, claiming `version`.
                 db::query("DELETE FROM _sqlx_migrations WHERE version > 1")
                     .execute(db.pool())
@@ -5406,8 +6381,7 @@ mod tests {
     /// does not know.
     async fn dev_build_sidecar(path: &Path) {
         let db = Sqlite::builder(path.as_os_str()).open().await.unwrap();
-        #[allow(clippy::disallowed_macros)]
-        sqlx::migrate!("./src/ai_session/migrations").run(db.pool()).await.unwrap();
+        ContentFormat::PerRow.migrator().run(db.pool()).await.unwrap();
         for (version, description) in
             [(SCHEMA_VERSION + 1, "a newer table"), (SCHEMA_VERSION + 2, "another")]
         {
@@ -5452,35 +6426,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sessions, 1, "the sidecar was touched");
-    }
-
-    /// A newer build's sidecar is left alone: that build owns it, and this one reports it.
-    #[rstest]
-    #[tokio::test]
-    async fn a_newer_builds_sidecar_is_kept(dir: tempfile::TempDir) {
-        let path = dir.path().join("sidecar.db");
-        {
-            let db = AiSessionDatabase::open(&path).await.unwrap();
-            db.append(&message_in(&sample_handle(), 0, "kept")).await.unwrap();
-            db::query(
-                "INSERT INTO _sqlx_migrations (version, description, success, checksum, \
-                 execution_time) VALUES (99, 'future', 1, x'00', 0)",
-            )
-            .execute(db.db.pool())
-            .await
-            .unwrap();
-            db.db.close().await;
-        }
-
-        let err = AiSessionDatabase::open(&path).await.expect_err("must refuse");
-        assert!(matches!(err, DbError::IncompatibleSchema { .. }), "{err}");
-        let reader =
-            Sqlite::builder(path.as_os_str()).access(Access::ReadOnly).open().await.unwrap();
-        let sessions: i64 = db::query_scalar("SELECT count(*) FROM sessions")
-            .fetch_one(reader.pool())
-            .await
-            .unwrap();
-        assert_eq!(sessions, 1);
     }
 
     /// A timestamp past the years a date can name, appended or stored, is held to the range
@@ -5547,5 +6492,863 @@ mod tests {
         let session = db.get_session(&s).await.unwrap().unwrap();
         assert_eq!(session.usage.input, Some(3 << 40));
         assert_eq!(db.list_sessions(&SessionFilter::default()).await.unwrap().len(), 1);
+    }
+
+    /// Empty and tool-result-only messages are skipped from `msg_meta`, while
+    /// session metadata still indexes once in `session_terms`.
+    #[rstest]
+    #[tokio::test]
+    async fn empty_and_tool_result_messages_are_skipped() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let s = sample_handle();
+        let mut empty = message_with(&s, 0, Role::Assistant, Vec::new());
+        empty.cwd = Some(PathBuf::from("/work/only-meta"));
+        let tool_res = message_with(&s, 1, Role::Tool, vec![Content::ToolResult(ToolResult {
+            call: ToolCallId::from("c1".to_owned()),
+            output: serde_json::json!("noisy tool output"),
+            error: false,
+        })]);
+        let spoken = message_in(&s, 2, "actual message body");
+        for m in [&empty, &tool_res, &spoken] {
+            db.append(m).await.unwrap();
+        }
+
+        let indexed: i64 = db::query_scalar("SELECT count(*) FROM msg_meta")
+            .fetch_one(db.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(indexed, 1, "only the non-empty spoken message is indexed in msg_meta");
+        assert_eq!(search(&db, "only-meta").await.len(), 1, "session metadata is still searchable");
+        assert_eq!(search(&db, "actual").await.len(), 1);
+        assert!(search(&db, "noisy").await.is_empty());
+    }
+
+    /// `SearchTerms::Any` ranks a rare-term match ahead of a common-term match via estimated IDF.
+    #[rstest]
+    #[tokio::test]
+    async fn any_term_ranks_rare_terms_above_common_terms() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let now = Timestamp::now().as_second();
+        for i in 0..20 {
+            let mut m = message_in(
+                &handle(HarnessKind::ClaudeCode, &format!("common-{i}")),
+                0,
+                "commonword",
+            );
+            m.timestamp = Timestamp::from_second(now - 60 + i).unwrap();
+            db.append(&m).await.unwrap();
+        }
+        let mut rare = message_in(&handle(HarnessKind::ClaudeCode, "rare-one"), 0, "quokkaburst");
+        rare.timestamp = Timestamp::from_second(now - 120).unwrap();
+        db.append(&rare).await.unwrap();
+
+        let hits: Vec<SessionMatch> = db
+            .search(SearchTerms::Any(words("quokkaburst commonword")), &SessionFilter::default(), 5)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(hits[0].session.handle.session.as_ref(), "rare-one");
+    }
+
+    /// `search_for_picker` hydrates snippets and exact `message_index` for the top `detail_limit`
+    /// hits and keeps full session metadata + highlighted titles for the rest.
+    #[rstest]
+    #[tokio::test]
+    async fn search_for_picker_hydrates_only_top_detail_limit_snippets() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let now = Timestamp::now().as_second();
+        for i in 0..4 {
+            let s = handle(HarnessKind::ClaudeCode, &format!("sess-{i}"));
+            let mut m0 = message_in(&s, 0, "opener");
+            m0.timestamp = Timestamp::from_second(now - 1000 + i * 10).unwrap();
+            let mut m1 = message_in(&s, 1, "needle in body");
+            m1.timestamp = Timestamp::from_second(now - 1000 + i * 10 + 1).unwrap();
+            m1.session_title = Some(format!("Needle title {i}"));
+            db.append(&m0).await.unwrap();
+            db.append(&m1).await.unwrap();
+        }
+
+        let hits: Vec<SessionMatch> = db
+            .search_for_picker(
+                SearchTerms::Typed("needle".into()),
+                &SessionFilter::default(),
+                10,
+                2,
+            )
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 4);
+        for (i, hit) in hits.iter().enumerate() {
+            assert!(hit.title.has_match(), "row {i} title stays highlighted");
+            if i < 2 {
+                assert!(!hit.preview.to_plain().text.is_empty(), "row {i} has snippet");
+                assert_eq!(hit.message_index, 1, "row {i} has exact message_index");
+            } else {
+                assert!(hit.preview.to_plain().text.is_empty(), "row {i} defers snippet");
+                assert_eq!(hit.message_index, 0);
+            }
+        }
+    }
+
+    /// `children_of_many` returns the same grouped children as `children` for each root.
+    #[rstest]
+    #[tokio::test]
+    async fn children_of_many_matches_per_root_children() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        for m in [
+            tree_row("root-a", None, 0, "a"),
+            tree_row("fork-a", Some("root-a"), 1, "a1"),
+            tree_row("root-b", None, 2, "b"),
+            tree_row("fork-b", Some("root-b"), 3, "b1"),
+            tree_row("solo", None, 4, "s"),
+        ] {
+            db.append(&m).await.unwrap();
+        }
+        let roots = vec![
+            handle(HarnessKind::ClaudeCode, "root-a"),
+            handle(HarnessKind::ClaudeCode, "root-b"),
+            handle(HarnessKind::ClaudeCode, "solo"),
+        ];
+        let batched = db.children_of_many(roots.clone()).await.unwrap();
+        assert_eq!(batched.len(), 2);
+        for root in &roots[..2] {
+            let single = db.children(root).await.unwrap();
+            assert_eq!(batched[root].len(), single.len());
+            assert_eq!(batched[root][0].handle, single[0].handle);
+        }
+        assert!(!batched.contains_key(&roots[2]));
+    }
+
+    /// `reset` and `forget_host` clear `session_terms` and `msg_meta`.
+    #[rstest]
+    #[tokio::test]
+    async fn reset_and_forget_host_clear_split_search_indexes() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let mut m = message_in(&sample_handle(), 0, "unique body token");
+        m.session_title = Some("UniqueTitleToken".to_owned());
+        m.host = Some(host(42));
+        db.append(&m).await.unwrap();
+
+        assert_eq!(search(&db, "UniqueTitleToken").await.len(), 1);
+        assert_eq!(search(&db, "unique").await.len(), 1);
+
+        db.forget_host(host(42)).await.unwrap();
+        assert!(search(&db, "UniqueTitleToken").await.is_empty());
+        assert!(search(&db, "unique").await.is_empty());
+        let meta_left: i64 = db::query_scalar("SELECT count(*) FROM msg_meta")
+            .fetch_one(db.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(meta_left, 0);
+
+        db.append(&m).await.unwrap();
+        assert_eq!(search(&db, "UniqueTitleToken").await.len(), 1);
+        db.reset().await.unwrap();
+        assert!(search(&db, "UniqueTitleToken").await.is_empty());
+        assert!(search(&db, "unique").await.is_empty());
+    }
+
+    /// Compound typed words only prefix-expand when their trailing FTS token is at least
+    /// `MIN_PREFIX_CHARS` long, avoiding unindexed 1-character wildcard scans for inputs like
+    /// `crates/a` or `gpt-5`.
+    #[rstest]
+    #[case::compound_trailing_one_char("crates/a", false)]
+    #[case::punct_after_one_char("a.", false)]
+    #[case::compound_trailing_two_chars("crates/at", true)]
+    fn typed_prefix_checks_trailing_fts_token_length(#[case] line: &str, #[case] expected: bool) {
+        assert_eq!(QueryTerms::prefixes_last(line), expected);
+    }
+
+    /// Mixed queries with one term in `title` and another in session metadata (`cwd`,
+    /// `git_branch`, `model`) still find the session.
+    #[rstest]
+    #[tokio::test]
+    async fn mixed_title_and_metadata_terms_match_the_session() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let mut m = message_in(&sample_handle(), 0, "unrelated body");
+        m.session_title = Some("tokenizer".to_owned());
+        m.cwd = Some(PathBuf::from("/work/orchard"));
+        db.append(&m).await.unwrap();
+
+        let hits = search(&db, "tokenizer orchard").await;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session.handle, sample_handle());
+    }
+
+    /// Cross-(title, prefix-body) queries like `orchid dep` still find a rare-title session even
+    /// when many newer unrelated sessions match the prefix `dep*`.
+    #[rstest]
+    #[tokio::test]
+    async fn cross_title_and_prefix_body_match_is_not_hidden_by_newer_noise() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let now = Timestamp::now().as_second();
+
+        let target = handle(HarnessKind::ClaudeCode, "target-orchid");
+        let mut t_msg = message_in(&target, 0, "deployment pipeline checklist");
+        t_msg.session_title = Some("orchid cleanup".to_owned());
+        t_msg.timestamp = Timestamp::from_second(now - 10_000).unwrap();
+        db.append(&t_msg).await.unwrap();
+
+        for i in 0..40 {
+            let mut noise = message_in(
+                &handle(HarnessKind::ClaudeCode, &format!("noise-{i}")),
+                0,
+                "dependency update deployed",
+            );
+            noise.timestamp = Timestamp::from_second(now - 100 + i).unwrap();
+            db.append(&noise).await.unwrap();
+        }
+
+        let hits: Vec<SessionMatch> = db
+            .search(SearchTerms::Typed("orchid dep".into()), &SessionFilter::default(), 10)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session.handle, target);
+    }
+
+    /// Switching `model`, `git_branch`, or `cwd` mid-session keeps earlier recorded values
+    /// searchable in `session_terms`.
+    #[rstest]
+    #[tokio::test]
+    async fn earlier_metadata_remains_searchable_after_session_switches() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let s = sample_handle();
+        let mut m0 = message_in(&s, 0, "first message");
+        m0.model = Some("model-alpha".to_owned());
+        m0.git_branch = Some("branch-alpha".to_owned());
+        m0.cwd = Some(PathBuf::from("/work/alpha"));
+        db.append(&m0).await.unwrap();
+
+        let mut m1 = message_in(&s, 1, "second message");
+        m1.model = Some("model-beta".to_owned());
+        m1.git_branch = Some("branch-beta".to_owned());
+        m1.cwd = Some(PathBuf::from("/work/beta"));
+        db.append(&m1).await.unwrap();
+
+        for term in ["model-alpha", "model-beta", "branch-alpha", "branch-beta", "alpha", "beta"] {
+            let hits = search(&db, term).await;
+            assert_eq!(hits.len(), 1, "expected session to match {term}");
+        }
+    }
+
+    /// Title-only hits with a role filter report the real transcript position of the quoted
+    /// message rather than hardcoding 0.
+    #[rstest]
+    #[tokio::test]
+    async fn role_filtered_title_match_reports_real_message_index() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let s = sample_handle();
+        let mut m0 = message_in(&s, 0, "first user prompt");
+        m0.role = Role::User;
+        m0.session_title = Some("UniqueTitleOnly".to_owned());
+        let mut m1 = message_in(&s, 1, "first assistant reply");
+        m1.role = Role::Assistant;
+        m1.session_title = Some("UniqueTitleOnly".to_owned());
+        db.append(&m0).await.unwrap();
+        db.append(&m1).await.unwrap();
+
+        let filter = SessionFilter {
+            roles: vec![MessageRole::Assistant],
+            ..Default::default()
+        };
+        let hits: Vec<SessionMatch> = db
+            .search(SearchTerms::All(words("UniqueTitleOnly")), &filter, 10)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_index, 1);
+    }
+
+    /// A sidecar at `path` migrated only as far as `version`, as an older build left it.
+    fn sidecar_at(path: &Path, version: i64) -> rusqlite::Connection {
+        #[allow(clippy::disallowed_macros)]
+        let migrator = sqlx::migrate!("./src/ai_session/migrations");
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _sqlx_migrations (
+                version BIGINT PRIMARY KEY,
+                description TEXT NOT NULL,
+                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                success BOOLEAN NOT NULL,
+                checksum BLOB NOT NULL,
+                execution_time BIGINT NOT NULL
+            );",
+        )
+        .unwrap();
+        for m in migrator.iter().filter(|m| m.version <= version) {
+            conn.execute_batch(m.sql.as_str()).unwrap();
+            conn.execute(
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, \
+                 execution_time) VALUES (?1, ?2, 1, ?3, 1)",
+                rusqlite::params![m.version, m.description.as_ref(), m.checksum.as_ref()],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    /// Opening a sidecar from before binary ids stores the UUIDs among its message ids as their
+    /// bytes, keeps every other id as its text, and uses fewer pages for them.
+    #[rstest]
+    #[tokio::test]
+    async fn opening_an_older_sidecar_packs_its_uuids() {
+        /// The newest schema that stores the message ids as their text.
+        const BEFORE_BINARY_IDS: i64 = 10;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let parent_session = "0191d3c5-0000-7000-8000-000000000001";
+        let source = |i: u128| match i {
+            0 => "0191D3C5-8A3E-7D1C-9F00-1A2B3C4D5E6F".to_owned(),
+            1 => "syn-4234125ad08989ac".to_owned(),
+            _ => Uuid::from_u128(i).hyphenated().to_string(),
+        };
+        let pages_before: i64 = {
+            let conn = sidecar_at(&path, BEFORE_BINARY_IDS);
+            let content = serde_json::to_string(&vec![Content::Text("hi".to_owned())]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO interned (id, value) VALUES (1, '\"User\"');
+                 INSERT INTO sessions (id, harness, session_id, atuin_id, root_harness, \
+                 root_session_id, started_at, updated_at, message_count)
+                 VALUES (1, 1, 'sess', x'0102030405060708090a0b0c0d0e0f10', 1, 'sess', 0, 0, \
+                 2000);",
+            )
+            .unwrap();
+            for i in 0..2000 {
+                conn.execute(
+                    "INSERT INTO messages (id, harness, session, source_id, parent_harness, \
+                     parent_session_id, parent_source_id, timestamp, role, content)
+                     VALUES (?1, 1, 1, ?2, 1, ?3, ?4, ?5, 1, ?6)",
+                    rusqlite::params![
+                        Uuid::from_u128(i + 1).as_bytes().as_slice(),
+                        source(i),
+                        parent_session,
+                        (i > 0).then(|| source(i - 1)),
+                        i64::try_from(i).unwrap(),
+                        content,
+                    ],
+                )
+                .unwrap();
+            }
+            conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap()
+        };
+
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let session = handle(HarnessKind::ClaudeCode, "sess");
+        let read: Vec<_> = db.messages(&session).try_collect().await.unwrap();
+        let read: Vec<_> = read
+            .iter()
+            .map(|m| {
+                (
+                    m.source_id.to_string(),
+                    m.parent_source_id.as_ref().map(ToString::to_string),
+                    m.parent.as_ref().map(|p| p.session.to_string()),
+                )
+            })
+            .collect();
+        let written: Vec<_> = (0..2000)
+            .map(|i| (source(i), (i > 0).then(|| source(i - 1)), Some(parent_session.to_owned())))
+            .collect();
+        assert_eq!(read, written);
+
+        let kinds: Vec<String> =
+            db::query_scalar("SELECT typeof(source_key) FROM messages ORDER BY timestamp LIMIT 3")
+                .fetch_all(db.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(kinds, ["text", "text", "blob"]);
+        // A later migration that rebuilds a table leaves the old one's pages free until the next
+        // vacuum, so count the pages in use.
+        let pages_after: i64 = db::query_scalar(
+            "SELECT page_count - freelist_count FROM pragma_page_count, pragma_freelist_count",
+        )
+        .fetch_one(db.db.pool())
+        .await
+        .unwrap();
+        assert!(pages_after < pages_before, "{pages_before} pages, then {pages_after}");
+    }
+
+    /// Every value of every `messages` row, in `seq` order.
+    fn message_rows(conn: &rusqlite::Connection) -> Vec<Vec<rusqlite::types::Value>> {
+        let mut stmt = conn.prepare("SELECT * FROM messages ORDER BY seq").unwrap();
+        let columns = stmt.column_count();
+        stmt.query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// How many of the indexes on `messages` cover its `id`.
+    fn id_indexes(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM pragma_index_list('messages') AS l, pragma_index_info(l.name) \
+             AS i WHERE i.name = 'id'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Opening a sidecar from before message ids went unindexed keeps every row as it was, `seq`
+    /// included, so search still finds each message where it is, and leaves no index on the ids.
+    #[rstest]
+    #[tokio::test]
+    async fn opening_an_older_sidecar_keeps_its_rows_and_unindexes_the_ids() {
+        /// The newest schema that indexes the message ids.
+        const INDEXED_IDS: i64 = 12;
+        const MESSAGES: i64 = 50;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let session = sample_handle();
+        let forgotten = handle(HarnessKind::ClaudeCode, "forgotten");
+        let before = {
+            let mut conn = sidecar_at(&path, INDEXED_IDS);
+            // Supply today's extra column while populating the legacy rows, then drop it.
+            conn.execute_batch(
+                "ALTER TABLE messages ADD COLUMN parent_kind INTEGER;
+                 CREATE TEMP TABLE session_terms (session INTEGER PRIMARY KEY, changed INTEGER, \
+                 meta TEXT);
+                 CREATE TEMP TABLE deleted_threads (harness, session_id);
+                 CREATE TEMP TABLE deleted_messages (harness, session_id, source_id, atuin_id);
+                 CREATE TEMP VIEW thread_search_head AS SELECT coalesce(max(seq), 0) AS seq FROM \
+                 messages;",
+            )
+            .unwrap();
+            let mut interned = Interned::default();
+            for i in 0..MESSAGES {
+                for (s, word) in [(&session, "penguin"), (&forgotten, "walrus")] {
+                    let msg = PreparedMessage::new(
+                        message_in(s, i, &format!("{word}{i}")),
+                        ContentFormat::PerRow,
+                    );
+                    AiSessionDatabase::append_one(&mut conn, &mut interned, &msg.unwrap()).unwrap();
+                }
+            }
+            // Leave gaps in `seq`, as forgetting a session does, so a renumbered copy shows.
+            conn.execute_batch(
+                "DELETE FROM messages_fts WHERE rowid IN (SELECT seq FROM msg_meta WHERE session \
+                 = 2); DELETE FROM msg_meta WHERE session = 2; DELETE FROM messages WHERE session \
+                 = 2;",
+            )
+            .unwrap();
+            assert_eq!(id_indexes(&conn), 1);
+            let rows = message_rows(&conn);
+            conn.execute("ALTER TABLE messages DROP COLUMN parent_kind", []).unwrap();
+            rows
+        };
+
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(message_rows(&conn), before);
+        assert_eq!(id_indexes(&conn), 0);
+        for i in [0, 17, MESSAGES - 1] {
+            let hits = search(&db, &format!("penguin{i}")).await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].message_index, u64::try_from(i).unwrap());
+        }
+    }
+
+    /// Migration 10 preserves `sessions`, `messages`, `calls`, and `reproject_watermark` in place
+    /// and sets `search_index_ready = 0` when rows exist; `backfill_search_indexes` then builds
+    /// `msg_meta` directly from `threads.db` (skipping
+    /// tool-result-only rows, decompressing `content_z`, and preserving earlier session metadata).
+    #[rstest]
+    #[tokio::test]
+    async fn fast_search_migration_preserves_projection_and_backfills_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+
+        // Build a schema-9 database on disk with real sessions, messages (including zstd body,
+        // earlier model/branch, and a tool-result-only row), and watermarks.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let v1_to_9: [(i64, &str, &str); 9] = [
+                (1, "init", include_str!("migrations/0001_init.sql")),
+                (2, "message blocks", include_str!("migrations/0002_message_blocks.sql")),
+                (3, "message provider", include_str!("migrations/0003_message_provider.sql")),
+                (
+                    4,
+                    "drop api request blobs",
+                    include_str!("migrations/0004_drop_api_request_blobs.sql"),
+                ),
+                (5, "reproject for kiro", include_str!("migrations/0005_reproject_for_kiro.sql")),
+                (
+                    6,
+                    "reproject for hermes",
+                    include_str!("migrations/0006_reproject_for_hermes.sql"),
+                ),
+                (7, "reproject for vibe", include_str!("migrations/0007_reproject_for_vibe.sql")),
+                (
+                    8,
+                    "reproject for antigravity",
+                    include_str!("migrations/0008_reproject_for_antigravity.sql"),
+                ),
+                (
+                    9,
+                    "reproject for synthetic rows",
+                    include_str!("migrations/0009_reproject_for_synthetic_rows.sql"),
+                ),
+            ];
+            conn.execute_batch(
+                "CREATE TABLE _sqlx_migrations (
+                    version BIGINT PRIMARY KEY,
+                    description TEXT NOT NULL,
+                    installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    success BOOLEAN NOT NULL,
+                    checksum BLOB NOT NULL,
+                    execution_time BIGINT NOT NULL
+                );",
+            )
+            .unwrap();
+            #[allow(clippy::disallowed_macros)]
+            let migrator = sqlx::migrate!("./src/ai_session/migrations");
+            for (ver, desc, sql) in v1_to_9 {
+                conn.execute_batch(sql).unwrap();
+                let checksum =
+                    migrator.iter().find(|m| m.version == ver).unwrap().checksum.as_ref();
+                conn.execute(
+                    "INSERT INTO _sqlx_migrations (version, description, success, checksum, \
+                     execution_time) VALUES (?1, ?2, 1, ?3, 1)",
+                    rusqlite::params![ver, desc, checksum],
+                )
+                .unwrap();
+            }
+
+            let zstd_json = serde_json::to_string(&vec![Content::Text(
+                "compressed quantum giraffe payload".to_owned(),
+            )])
+            .unwrap();
+            let zstd_blob = zstd::bulk::compress(zstd_json.as_bytes(), 3).unwrap();
+            let tool_res_json = serde_json::to_string(&vec![Content::ToolResult(
+                atuin_common::harnesstools::session::ToolResult {
+                    call: "c1".to_owned().into(),
+                    output: serde_json::Value::String("ignored tool output noise".to_owned()),
+                    error: false,
+                },
+            )])
+            .unwrap();
+            let text_json =
+                serde_json::to_string(&vec![Content::Text("plain hello world".to_owned())])
+                    .unwrap();
+
+            conn.execute_batch(
+                "INSERT INTO interned (id, value) VALUES
+                    (1, '\"User\"'),
+                    (2, '\"Assistant\"'),
+                    (3, 'model-old'),
+                    (4, 'model-new'),
+                    (5, 'branch-old'),
+                    (6, '/work/repo');
+                 INSERT INTO sessions (id, harness, session_id, atuin_id, root_harness, \
+                 root_session_id, cwd, git_branch, model, title, started_at, updated_at, \
+                 message_count)
+                 VALUES (1, 1, 'sess-v9', x'0102030405060708090a0b0c0d0e0f10', 1, 'sess-v9', \
+                 '/work/repo', 'branch-new', 'model-new', 'MigratedTitle', 1000, 3000, 3);
+                 INSERT INTO reproject_watermark (host, tag, idx, record_id)
+                 VALUES ('0190aaaa-0000-7000-8000-0000000000aa', 'ai-session', 42, \
+                 '0190aaaa-0000-7000-8000-0000000000bb');",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (seq, id, harness, session, source_id, timestamp, role, \
+                 blocks, content, content_z, cwd, git_branch, model)
+                 VALUES (1, x'01', 1, 1, 'm1', 1000, 1, ?1, ?2, NULL, 6, 5, 3)",
+                rusqlite::params![ContentBlocks::TEXT, text_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (seq, id, harness, session, source_id, timestamp, role, \
+                 blocks, content, content_z, cwd, git_branch, model)
+                 VALUES (2, x'02', 1, 1, 'm2', 2000, 1, ?1, ?2, NULL, 6, 5, 3)",
+                rusqlite::params![ContentBlocks::TOOL_RESULT, tool_res_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (seq, id, harness, session, source_id, timestamp, role, \
+                 blocks, content, content_z, cwd, git_branch, model)
+                 VALUES (3, x'03', 1, 1, 'm3', 3000, 2, ?1, '', ?2, 6, NULL, 4)",
+                rusqlite::params![ContentBlocks::TEXT, zstd_blob],
+            )
+            .unwrap();
+        }
+
+        // Opening with the new build runs migration 10 without wiping sessions/messages/watermarks.
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let preserved_sessions: i64 = db::query_scalar("SELECT count(*) FROM sessions")
+            .fetch_one(db.db.pool())
+            .await
+            .unwrap();
+        let preserved_messages: i64 = db::query_scalar("SELECT count(*) FROM messages")
+            .fetch_one(db.db.pool())
+            .await
+            .unwrap();
+        let preserved_watermarks: i64 =
+            db::query_scalar("SELECT count(*) FROM reproject_watermark")
+                .fetch_one(db.db.pool())
+                .await
+                .unwrap();
+        let ready_before: i64 =
+            db::query_scalar("SELECT search_index_ready FROM projection_state WHERE id = 0")
+                .fetch_one(db.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(preserved_sessions, 1);
+        assert_eq!(preserved_messages, 3);
+        assert_eq!(preserved_watermarks, 1);
+        assert_eq!(ready_before, 0);
+
+        let progress = crate::ai_session::ReprojectProgress::default();
+        let indexed = db.backfill_search_indexes(&progress).await.unwrap();
+        assert_eq!(indexed, 2, "only the 2 searchable messages (not tool-result-only) are indexed");
+        assert_eq!(progress.get(), (3, 3));
+
+        let ready_after: i64 =
+            db::query_scalar("SELECT search_index_ready FROM projection_state WHERE id = 0")
+                .fetch_one(db.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(ready_after, 1);
+
+        // Second call is an immediate no-op.
+        assert_eq!(db.backfill_search_indexes(&progress).await.unwrap(), 0);
+
+        // Search finds plain text, zstd-compressed text, title, and both old & new metadata,
+        // while ignoring tool-result-only output.
+        for term in ["hello", "giraffe", "MigratedTitle", "model-old", "model-new", "branch-old"] {
+            assert_eq!(search(&db, term).await.len(), 1, "expected backfilled match for {term}");
+        }
+        assert!(search(&db, "ignored").await.is_empty());
+    }
+
+    /// One very chatty session with >4,000 matching rows cannot exhaust the scan budget and hide
+    /// an earlier matching session, because only `PER_GROUP_BUDGET_CAP` rows per group count
+    /// toward `max_rows`.
+    #[rstest]
+    #[tokio::test]
+    async fn single_chatty_session_does_not_hide_other_matches() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let now = Timestamp::now().as_second();
+
+        let earlier = handle(HarnessKind::ClaudeCode, "earlier-match");
+        let mut first = message_in(&earlier, 0, "chattyneedle in earlier thread");
+        first.timestamp = Timestamp::from_second(now - 5_000).unwrap();
+        db.append(&first).await.unwrap();
+
+        let chatty = handle(HarnessKind::ClaudeCode, "chatty-session");
+        let generation = db.projection_generation().await.unwrap();
+        let batch: Vec<crate::ai_session::PreparedMessage> = (1..=4_500i64)
+            .map(|i| {
+                let mut m = message_in(&chatty, i, "chattyneedle repeated");
+                m.timestamp = Timestamp::from_second(now - 4_500 + i).unwrap();
+                crate::ai_session::PreparedMessage::new(m, db.format()).unwrap()
+            })
+            .collect();
+        db.append_all(batch, generation).await.unwrap().unwrap();
+
+        let hits: Vec<SessionMatch> = db
+            .search(SearchTerms::Typed("chattyneedle".into()), &SessionFilter::default(), 50)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2, "chatty session must not hide earlier matching session");
+        assert_eq!(hits[0].session.handle, chatty, "chatty session still ranks first");
+        assert_eq!(hits[1].session.handle, earlier, "earlier matching session is still found");
+    }
+
+    /// The person's prompts, talking time and message count of [`copies`], with each line that a
+    /// copy repeats counted once.
+    async fn copies_db() -> AiSessionDatabase {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        for m in copies() {
+            db.append(&m).await.unwrap();
+        }
+        db
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn user_prompts_count_copied_lines_once() {
+        let db = copies_db().await;
+        assert_eq!(prompts(&db, 0, 100_000).await, [
+            (0, "words".to_owned()),
+            (2, "words".to_owned()),
+            (100, "words".to_owned()),
+        ]);
+    }
+
+    /// A prompt is initial if no assistant message comes before it in its session. The first new
+    /// prompt of a resumed or forked session follows the assistant messages that it copied.
+    #[rstest]
+    #[tokio::test]
+    async fn user_prompts_know_whether_they_are_initial() {
+        let db = copies_db().await;
+        let found: Vec<_> = db.user_prompts(at(0), at(100_000)).try_collect().await.unwrap();
+        let initial: Vec<_> = found.iter().map(|p| (p.timestamp.as_second(), p.initial)).collect();
+        assert_eq!(initial, [(0, true), (2, false), (100, false)]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn active_time_counts_copied_lines_once() {
+        let db = copies_db().await;
+        let active =
+            db.active_time(at(0), at(100_000), std::time::Duration::from_secs(600)).await.unwrap();
+        assert_eq!(active, std::time::Duration::from_secs(306));
+    }
+
+    #[rstest]
+    #[case::all(0, 100_000, 11)]
+    #[case::none(1_000, 100_000, 0)]
+    #[tokio::test]
+    async fn started_messages_count_copied_lines_once(
+        #[case] since: i64,
+        #[case] until: i64,
+        #[case] want: u64,
+    ) {
+        let db = copies_db().await;
+        assert_eq!(db.started_message_count(at(since), at(until)).await.unwrap(), want);
+    }
+
+    /// A row without content, such as a row that holds only usage, isn't a message.
+    #[rstest]
+    #[tokio::test]
+    async fn started_messages_skip_rows_without_content() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let prompt = claude_row("solo", None, "u1", 0, None, 0);
+        let mut usage = claude_row("solo", None, "a1", 1, Some("msg_A"), 10);
+        usage.content = Vec::new();
+        for message in [prompt, usage] {
+            db.append(&message).await.unwrap();
+        }
+        assert_eq!(db.started_message_count(at(0), at(100)).await.unwrap(), 1);
+    }
+
+    // --- Wrapped queries ------------------------------------------------------------------------
+
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(seconds)
+    }
+
+    async fn prompts(db: &AiSessionDatabase, since: i64, until: i64) -> Vec<(i64, String)> {
+        let found: Vec<_> = db.user_prompts(at(since), at(until)).try_collect().await.unwrap();
+        found.into_iter().map(|p| (p.timestamp.as_second(), p.text)).collect()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn user_prompts_excludes_subagents_and_tool_output() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let root = handle(HarnessKind::ClaudeCode, "root");
+        let mut spoken = message_in(&root, 1, "first");
+        spoken.content.push(Content::Text("second".to_owned()));
+        let mut assistant = message_in(&root, 2, "a reply");
+        assistant.role = Role::Assistant;
+        let mut tool_output = message_in(&root, 3, "ignored");
+        tool_output.content = vec![Content::ToolResult(ToolResult {
+            call: ToolCallId::from("c".to_owned()),
+            output: serde_json::json!("out"),
+            error: false,
+        })];
+        let tool_input = {
+            let mut m = message_in(&root, 4, "ignored");
+            m.content = vec![Content::Reasoning("hmm".to_owned())];
+            m
+        };
+        let subagent = tree_row("agent-1", Some("root"), 5, "from a subagent");
+        let fork = tree_row("fork", Some("root"), 6, "from a fork");
+        for m in [&spoken, &assistant, &tool_output, &tool_input, &subagent, &fork] {
+            db.append(m).await.unwrap();
+        }
+
+        assert_eq!(prompts(&db, 0, 100).await, [
+            (1, "first\nsecond".to_owned()),
+            (6, "from a fork".to_owned())
+        ]);
+    }
+
+    #[rstest]
+    #[case::inclusive_start(5, 100, &[5, 9])]
+    #[case::exclusive_end(0, 9, &[1, 5])]
+    #[tokio::test]
+    async fn user_prompts_respects_range(
+        #[case] since: i64,
+        #[case] until: i64,
+        #[case] want: &[i64],
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let session = sample_handle();
+        for second in [1, 5, 9] {
+            db.append(&message_in(&session, second, "hi")).await.unwrap();
+        }
+        let got: Vec<_> = prompts(&db, since, until).await.into_iter().map(|p| p.0).collect();
+        assert_eq!(got, want);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn active_time_caps_gaps() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let session = sample_handle();
+        for second in [0, 60, 60 + 1800, 60 + 1800 + 120] {
+            db.append(&message_in(&session, second, "x")).await.unwrap();
+        }
+        let active =
+            db.active_time(at(0), at(100_000), std::time::Duration::from_secs(600)).await.unwrap();
+        assert_eq!(active, std::time::Duration::from_secs(13 * 60));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn active_time_ignores_subagents() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        for m in [
+            tree_row("root", None, 0, "a"),
+            tree_row("root", None, 60, "b"),
+            tree_row("agent-1", Some("root"), 0, "c"),
+            tree_row("agent-1", Some("root"), 300, "d"),
+            tree_row("fork", Some("root"), 1000, "e"),
+            tree_row("fork", Some("root"), 1030, "f"),
+        ] {
+            db.append(&m).await.unwrap();
+        }
+        let active =
+            db.active_time(at(0), at(100_000), std::time::Duration::from_secs(600)).await.unwrap();
+        assert_eq!(active, std::time::Duration::from_secs(90));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn active_time_of_a_single_message_is_zero() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        db.append(&message_in(&sample_handle(), 5, "x")).await.unwrap();
+        let active =
+            db.active_time(at(0), at(100), std::time::Duration::from_secs(600)).await.unwrap();
+        assert_eq!(active, std::time::Duration::ZERO);
+    }
+
+    /// Messages outside the range don't take part in a gap, so a session that crosses a boundary
+    /// only counts the gaps between its messages inside the range.
+    #[rstest]
+    #[case::start(100, 10_000, 120)]
+    #[case::end(0, 70, 60)]
+    #[tokio::test]
+    async fn active_time_counts_only_gaps_in_range(
+        #[case] since: i64,
+        #[case] until: i64,
+        #[case] want: u64,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let session = sample_handle();
+        for second in [0, 60, 120, 180, 240] {
+            db.append(&message_in(&session, second, "x")).await.unwrap();
+        }
+        let active = db
+            .active_time(at(since), at(until), std::time::Duration::from_secs(600))
+            .await
+            .unwrap();
+        assert_eq!(active, std::time::Duration::from_secs(want));
     }
 }

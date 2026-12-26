@@ -9,11 +9,12 @@ use std::path::PathBuf;
 
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
-use super::{Harness, InstallHookError};
+use super::{Harness, HookChange, HookChanges, HookSet, InstallHookError};
 use crate::dirs::home_dir;
 use crate::env::var_nonempty;
 use crate::path::PathBufExt as _;
 
+pub mod hooks;
 pub mod rehydrate;
 pub mod session;
 
@@ -51,16 +52,27 @@ impl Harness for Vibe {
         &["mistral-vibe"]
     }
 
-    async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        Err(InstallHookError::Unsupported)
+    /// Vibe offers the prompt hook alone, in `$VIBE_HOME/hooks.toml` (see [`hooks`]).
+    fn offered_hooks(&self) -> HookSet {
+        HookSet::PROMPT
     }
 
-    async fn has_hooks(&self) -> Result<bool, InstallHookError> {
-        Ok(false)
+    async fn change_hooks(&self, changes: HookChanges) -> Result<HookSet, InstallHookError> {
+        match changes.prompt {
+            HookChange::Install => {
+                hooks::install_prompt_hook(&home(), crate::atuin_exe::launch_path().await?).await?;
+            }
+            HookChange::Remove => hooks::remove_prompt_hook(&home()).await?,
+            HookChange::Keep => {}
+        }
+        self.hooks().await
     }
 
-    async fn uninstall_hooks(&self) -> Result<bool, InstallHookError> {
-        Ok(false)
+    async fn hooks(&self) -> Result<HookSet, InstallHookError> {
+        Ok(HookSet {
+            history: false,
+            prompt: hooks::has_prompt_hook(&home()).await?,
+        })
     }
 
     /// Yes: the writer makes every row it's given part of one conversation, so a turn undone
@@ -115,9 +127,23 @@ mod tests {
         assert_eq!(plan.cwd.as_deref(), Some(dir.path()));
     }
 
+    /// Vibe offers only the prompt hook, so a change to the history hooks does nothing there.
     #[rstest]
     #[tokio::test]
-    async fn hooks_are_not_offered() {
-        assert!(matches!(Vibe.install_hooks().await, Err(InstallHookError::Unsupported)));
+    async fn only_the_prompt_hook_is_offered() {
+        let home = tempfile::tempdir().unwrap();
+        let env = crate::env::MockEnv::install();
+        env.set("VIBE_HOME", home.path());
+
+        assert_eq!(
+            Vibe.change_hooks(HookChanges::exactly(HookSet::ALL)).await.unwrap(),
+            HookSet::PROMPT
+        );
+        assert_eq!(Vibe.hooks().await.unwrap(), HookSet::PROMPT);
+        assert_eq!(
+            Vibe.change_hooks(HookChanges::exactly(HookSet::HISTORY)).await.unwrap(),
+            HookSet::NONE
+        );
+        assert_eq!(Vibe.hooks().await.unwrap(), HookSet::NONE);
     }
 }

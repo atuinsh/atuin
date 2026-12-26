@@ -40,6 +40,7 @@ use atuin_client::ai_session::{HarnessKind, HarnessSession};
 use atuin_client::settings::Settings;
 use atuin_client::theme::{Meaning, Theme};
 use atuin_common::path::PathBufExt as _;
+use atuin_common::quote;
 use eyre::Result;
 use ratatui::backend::CrosstermBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -637,7 +638,7 @@ fn start_fork(
 ) {
     if action == Pending::Copy {
         let id = row.atuin_id;
-        let pick = branch.map(|b| format!(" --branch {}", resumer::quote(&b.selector)));
+        let pick = branch.map(|b| format!(" --branch {}", quote::sh(&b.selector)));
         copy(state, &format!("atuin resume {id} --fork{}", pick.unwrap_or_default()));
         return;
     }
@@ -693,7 +694,7 @@ fn start_switch(
 ) {
     if action == Pending::Copy {
         let id = row.atuin_id;
-        let pick = resumer::quote(&branch.selector);
+        let pick = quote::sh(&branch.selector);
         copy(state, &format!("atuin resume {id} --switch --branch {pick}"));
         return;
     }
@@ -830,7 +831,7 @@ fn copy(state: &mut State, line: &str) {
     } else {
         ""
     };
-    state.status = Some(match set_clipboard(line) {
+    state.status = Some(match (state.copy_to_clipboard)(line) {
         Ok(()) => (format!("copied: {first}{more}"), Meaning::AlertInfo),
         Err(e) => (format!("copy failed: {e}"), Meaning::AlertError),
     });
@@ -1059,34 +1060,6 @@ impl Picker<'_> {
         // finished does.
         Ok((outcome, note.or_else(|| state.note.take())))
     }
-}
-
-#[cfg(all(
-    feature = "clipboard",
-    any(target_os = "windows", target_os = "macos", target_os = "linux")
-))]
-fn set_clipboard(s: &str) -> Result<()> {
-    // Over SSH the system clipboard is the remote machine's, if it has one: the terminal's is
-    // the one wanted.
-    if atuin_common::env::var_os("SSH_CONNECTION").is_some() {
-        return Ok(terminal::copy(s)?);
-    }
-    let system = || -> Result<()> {
-        let mut ctx = arboard::Clipboard::new()?;
-        ctx.set_text(s.to_owned())?;
-        // Read it back so the clipboard owner keeps it after we exit.
-        ctx.get_text()?;
-        Ok(())
-    };
-    system().or_else(|_| Ok(terminal::copy(s)?))
-}
-
-#[cfg(not(all(
-    feature = "clipboard",
-    any(target_os = "windows", target_os = "macos", target_os = "linux")
-)))]
-fn set_clipboard(s: &str) -> Result<()> {
-    Ok(terminal::copy(s)?)
 }
 
 #[cfg(test)]

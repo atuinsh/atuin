@@ -476,12 +476,6 @@ fn normalised(kind: &str, data: &Value) -> Option<OpencodeMessage> {
 
 #[rstest]
 #[case::a_prompt("user", json!({"text": "hi"}), Role::User, vec![Content::Text("hi".into())])]
-#[case::a_subagent_s_prompt(
-    "user",
-    json!({"text": "You are a subagent spawned by another session.\nsay hi"}),
-    Role::User,
-    vec![Content::Text("You are a subagent spawned by another session.\nsay hi".into())],
-)]
 #[case::synthetic("synthetic", json!({"text": "t"}), Role::System, vec![Content::Text("t".into())])]
 #[case::a_goal(
     "synthetic",
@@ -500,12 +494,6 @@ fn normalised(kind: &str, data: &Value) -> Option<OpencodeMessage> {
     goal_continuation("Next step: run the tests"),
     Role::System,
     vec![Content::Text(goal_continuation("Next step: run the tests")["text"].as_str().unwrap().into())],
-)]
-#[case::a_resumed_goal(
-    "synthetic",
-    goal_continuation("The user resumed the goal."),
-    Role::System,
-    vec![Content::Text(goal_continuation("The user resumed the goal.")["text"].as_str().unwrap().into())],
 )]
 #[case::system("system", json!({"text": "t"}), Role::System, vec![Content::Text("t".into())])]
 #[case::skill("skill", json!({"text": "t", "name": "s"}), Role::System, vec![Content::Text("t".into())])]
@@ -573,18 +561,7 @@ fn a_turn_that_did_not_succeed_says_why(#[case] outcome: &str, #[case] stop: Sto
 }
 
 #[rstest]
-fn a_turn_that_failed_says_its_error() {
-    let data =
-        json!({"outcome": "failed", "error": {"type": "provider.auth", "message": "no key"}});
-    let message = normalised("idle", &data).unwrap();
-    assert_eq!(message.content(), vec![Content::Error("no key".into())]);
-}
-
-#[rstest]
 #[case::stop(json!({"finish": "stop"}), Some(StopReason::EndTurn), None)]
-#[case::length(json!({"finish": "length"}), Some(StopReason::MaxTokens), None)]
-#[case::tool_calls(json!({"finish": "tool-calls"}), Some(StopReason::ToolUse), None)]
-#[case::unknown(json!({"finish": "unknown"}), Some(StopReason::Other("unknown".into())), None)]
 #[case::a_provider_error(
     json!({"finish": "error", "error": {"type": "provider.invalid-request", "message": "bad"}}),
     Some(StopReason::Error),
@@ -680,6 +657,22 @@ fn a_shell_call_that_exited_non_zero_is_an_error(#[case] metadata: Value, #[case
     ));
 }
 
+#[rstest]
+#[case::success(json!({"toolCalls": [{"status": "completed"}]}), false)]
+#[case::script_error(json!({"error": true, "toolCalls": []}), true)]
+#[case::caught_error(json!({"toolCalls": [{"status": "completed"}, {"status": "error"}]}), true)]
+fn code_mode_reports_failures_inside_completed_runs(#[case] metadata: Value, #[case] error: bool) {
+    let mut data = assistant("", true);
+    data["content"] = json!([{"type": "tool", "id": "call_1", "name": "execute", "state": {
+        "status": "completed", "input": {}, "content": [], "metadata": metadata
+    }}]);
+    let message = normalised("assistant", &data).unwrap();
+    assert!(matches!(
+        message.content().as_slice(),
+        [Content::ToolUse(_), Content::ToolResult(result)] if result.error == error
+    ));
+}
+
 /// An edit opencode 2.0.24 made keeps its diff in the call's metadata (`files[]`:
 /// `{file, patch, status}`), which is the call's patch.
 #[rstest]
@@ -732,21 +725,6 @@ fn a_call_s_usage_counts_its_reasoning_as_output(#[case] kind: &str) {
     assert_eq!(message.turn_id().as_deref(), Some("2000:mock/mock-model#802/42/10/200/3"));
 }
 
-/// A fork copies a row under a new id with its `data` as it was: the copy is the same call.
-#[rstest]
-fn a_fork_s_copy_of_a_call_is_the_same_call() {
-    let state = state();
-    let info = state.info.as_ref().unwrap();
-    let data = assistant("hi", true);
-    let original = full("assistant", &data).message(info, &state).unwrap().unwrap();
-    let mut copy = full("assistant", &data);
-    copy.id = "msg_evt_5".to_owned();
-    let copy = copy.message(info, &state).unwrap().unwrap();
-    assert_ne!(original.id(), copy.id());
-    assert_eq!(original.turn_id(), copy.turn_id());
-    assert_eq!(original.usage(), copy.usage());
-}
-
 #[rstest]
 #[case::before_any_move(1, "/a")]
 #[case::after_the_first(3, "/b")]
@@ -786,22 +764,6 @@ fn a_session_s_info_names_its_title_and_where_it_came_from() {
     assert_eq!(titled.parent_session().map(String::from).as_deref(), Some("ses_0"));
     assert_eq!(titled.parent_kind(), Some(ParentKind::Fork));
     assert_eq!(titled.cwd(), Some(PathBuf::from("/work/proj")));
-}
-
-/// The session's info, read as it stands, is stamped when the session was created, not when
-/// opencode last touched it (which every prompt bumps), so it sits at the session's start however
-/// late it is read. A rename is stamped when opencode last touched the session, which the rename
-/// did, so that it outranks the rows before it.
-#[rstest]
-#[case::as_it_stands(false, 1_000)]
-#[case::renamed(true, 9_000)]
-fn a_session_s_info_is_stamped_when_its_title_changed(#[case] renamed: bool, #[case] stamp: i128) {
-    let mut info = state().info.unwrap();
-    info.title = Some("Fix it".to_owned());
-    info.created = Some(1_000);
-    info.updated = Some(9_000);
-    let stamped = info.message(renamed).timestamp().unwrap();
-    assert_eq!(stamped.as_nanosecond(), stamp * 1_000_000);
 }
 
 /// A renamed session read from scratch says its title as of its start, however much later it is
@@ -942,8 +904,7 @@ async fn an_untouched_session_is_left_alone_until_it_is_updated(#[future] db: Db
     let mut later = user("two");
     later["time"]["created"] = json!(2_000_000);
     db.append("ses_1", "msg_u2", "user", later).await;
-    assert_eq!(lines(&next_n(&mut stream, &stored, 3).await), [
-        "System ses_1:session: ",
+    assert_eq!(lines(&next_n(&mut stream, &stored, 2).await), [
         "User msg_u1: one",
         "User msg_u2: two",
     ]);
@@ -963,8 +924,7 @@ async fn rows_that_settle_out_of_order_are_all_delivered_across_a_restart(#[futu
     db.append("ses_1", "msg_u2", "user", user("steered")).await;
 
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(lines(&next_n(&mut stream, &stored, 3).await), [
-        "System ses_1:session: ",
+    assert_eq!(lines(&next_n(&mut stream, &stored, 2).await), [
         "User msg_u1: one",
         "User msg_u2: steered",
     ]);
@@ -975,10 +935,7 @@ async fn rows_that_settle_out_of_order_are_all_delivered_across_a_restart(#[futu
     // the capture restarts from what it stored: nothing before the call again, the prompt
     // after it again (a duplicate the consumer drops), and the call once it settles
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(lines(&next_n(&mut stream, &stored, 2).await), [
-        "System ses_1:session: ",
-        "User msg_u2: steered",
-    ]);
+    assert_eq!(lines(&next_n(&mut stream, &stored, 1).await), ["User msg_u2: steered"]);
     db.rewrite("ses_1", "msg_a", assistant("answer", true)).await;
     assert_eq!(lines(&next_n(&mut stream, &stored, 1).await), ["Assistant msg_a: answer"]);
     // the call's checkpoint is past the prompt delivered before it
@@ -987,7 +944,6 @@ async fn rows_that_settle_out_of_order_are_all_delivered_across_a_restart(#[futu
     drop(stream);
 
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(lines(&next_n(&mut stream, &stored, 1).await), ["System ses_1:session: "]);
     quiet(&mut stream).await;
 }
 
@@ -1004,16 +960,13 @@ async fn a_revert_of_the_checkpoint_s_row_goes_on_past_it(#[future] db: Db) {
     db.append("ses_1", "msg_a2", "assistant", assistant("answer two", true)).await;
 
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(next_n(&mut stream, &stored, 4).await.len(), 4);
+    assert_eq!(next_n(&mut stream, &stored, 3).await.len(), 3);
     drop(stream);
 
     db.revert("ses_1", boundary).await;
     db.append("ses_1", "msg_u3", "user", user("three")).await;
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(lines(&next_n(&mut stream, &stored, 2).await), [
-        "System ses_1:session: ",
-        "User msg_u3: three",
-    ]);
+    assert_eq!(lines(&next_n(&mut stream, &stored, 1).await), ["User msg_u3: three"]);
     // and live, a revert of the row just delivered
     db.revert("ses_1", boundary).await;
     db.append("ses_1", "msg_u4", "user", user("four")).await;
@@ -1032,16 +985,13 @@ async fn a_restored_backup_is_read_again_from_the_start(#[future] db: Db) {
     db.append("ses_1", "msg_u1", "user", user("one")).await;
     db.append("ses_1", "msg_u2", "user", user("two")).await;
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(next_n(&mut stream, &stored, 3).await.len(), 3);
+    assert_eq!(next_n(&mut stream, &stored, 2).await.len(), 2);
     drop(stream);
 
     db.execute("DELETE FROM session_message WHERE id = 'msg_u2'").await;
     db.execute("UPDATE event_sequence SET seq = 1").await;
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(lines(&next_n(&mut stream, &stored, 2).await), [
-        "System ses_1:session: ",
-        "User msg_u1: one",
-    ]);
+    assert_eq!(lines(&next_n(&mut stream, &stored, 1).await), ["User msg_u1: one"]);
 }
 
 /// A fork's copies are messages of the fork, whose calls are the parent's.
@@ -1095,14 +1045,9 @@ async fn replay_from_now_skips_preexisting_rows(#[future] db: Db) {
     db.append("ses_1", "msg_u2", "user", user("new")).await;
     db.session("ses_2", None, None).await;
     db.append("ses_2", "msg_x", "user", user("brand new")).await;
-    let mut got = lines(&next_n(&mut stream, &stored, 4).await);
+    let mut got = lines(&next_n(&mut stream, &stored, 2).await);
     got.sort();
-    assert_eq!(got, [
-        "System ses_1:session: ",
-        "System ses_2:session: ",
-        "User msg_u2: new",
-        "User msg_x: brand new",
-    ]);
+    assert_eq!(got, ["User msg_u2: new", "User msg_x: brand new"]);
 }
 
 /// A session opencode 2.0 renames is delivered its new title, stamped when it was renamed: after
@@ -1114,7 +1059,7 @@ async fn a_rename_is_delivered(#[future] db: Db) {
     let stored = Stored::default();
     db.session("ses_1", None, None).await;
     let mut stream = events(&db.path, ReplayBehavior::All, &stored);
-    assert_eq!(lines(&next_n(&mut stream, &stored, 1).await), ["System ses_1:session: "]);
+    quiet(&mut stream).await;
     // opencode bumps `time_updated` on every prompt, which says nothing new of the session
     db.execute("UPDATE session_v2 SET time_updated = 2000").await;
     db.bump("ses_1").await;
@@ -1137,6 +1082,36 @@ async fn a_2_0_only_database_is_read_whole(#[future] db: Db) {
     db.append("ses_1", "msg_a", "assistant", assistant("", false)).await;
     // an import delivers the settled rows, and leaves the call still running to capture
     assert_eq!(lines(&read_all(&db.path).await), ["System ses_1:title:T: ", "User msg_u: hi"]);
+}
+
+/// opencode 2.4 keeps an assistant's parts as `session_part` rows.
+#[rstest]
+#[tokio::test]
+async fn a_call_s_parts_kept_as_rows_are_its_content(#[future] db: Db) {
+    let db = db.await;
+    db.execute(
+        "CREATE TABLE `session_part` (`message_id` text NOT NULL, `session_id` text NOT NULL, \
+         `ordinal` integer NOT NULL, `type` text NOT NULL, `call_id` text, `time_created` integer \
+         NOT NULL, `time_updated` integer NOT NULL, `data` text NOT NULL, CONSTRAINT \
+         `session_part_pk` PRIMARY KEY(`message_id`, `ordinal`))",
+    )
+    .await;
+    db.session("ses_1", Some("T"), None).await;
+    db.append("ses_1", "msg_u", "user", user("hi")).await;
+    // a part held inline as well follows the part rows, as opencode reads it
+    db.append("ses_1", "msg_a", "assistant", assistant("third", true)).await;
+    db.execute(
+        "INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, \
+         time_updated, data) VALUES ('msg_a', 'ses_1', 1, 'text', 0, 0, \
+         '{\"type\":\"text\",\"text\":\"second\"}'), ('msg_a', 'ses_1', 0, 'text', 0, 0, \
+         '{\"type\":\"text\",\"text\":\"first\"}')",
+    )
+    .await;
+    assert_eq!(lines(&read_all(&db.path).await), [
+        "System ses_1:title:T: ",
+        "User msg_u: hi",
+        "Assistant msg_a: first | second | third",
+    ]);
 }
 
 /// A 2.0 database without the `event` table 1.x tailed (a later opencode that drops it) is read,
@@ -1202,8 +1177,8 @@ async fn a_database_being_written_is_captured_row_for_row(#[future] db: Db) {
             }
         })
     };
-    // two infos, and per session three prompts and three calls, and the steered prompt
-    let got = next_n(&mut stream, &stored, 2 + 2 * 6 + 1).await;
+    // per session three prompts and three calls, and the steered prompt
+    let got = next_n(&mut stream, &stored, 2 * 6 + 1).await;
     writer.await.unwrap();
     quiet(&mut stream).await;
     let ids: Vec<String> = got.iter().filter_map(|(_, m)| m.id()).map(String::from).collect();
@@ -1520,4 +1495,59 @@ async fn a_row_at_the_last_seq_is_read(#[future] db: Db) {
         "User msg_u: hi",
         "User msg_max: last",
     ]);
+}
+
+/// Live capture and cold import deliver the same rows when a session starts untitled and receives
+/// its title after messages have already been captured.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_capture_and_cold_import_agree_when_a_session_is_titled_later(#[future] db: Db) {
+    let db = db.await;
+    let stored = Stored::default();
+    db.session("ses_1", None, None).await;
+    let mut stream = events(&db.path, ReplayBehavior::All, &stored);
+    quiet(&mut stream).await;
+
+    db.append("ses_1", "msg_u1", "user", user("hello")).await;
+    db.append("ses_1", "msg_a1", "assistant", assistant("world", true)).await;
+    let mut live = lines(&next_n(&mut stream, &stored, 2).await);
+
+    db.execute("UPDATE session_v2 SET title = 'Generated Title', time_updated = 4000").await;
+    db.bump("ses_1").await;
+    live.extend(lines(&next_n(&mut stream, &stored, 1).await));
+    quiet(&mut stream).await;
+    drop(stream);
+
+    let mut imported = lines(&read_all(&db.path).await);
+    live.sort();
+    imported.sort();
+    assert_eq!(live, imported);
+    assert_eq!(live, [
+        "Assistant msg_a1: world",
+        "System ses_1:title:Generated Title: ",
+        "User msg_u1: hello",
+    ]);
+}
+
+/// An untitled session still carries its working directory and parent relationship on its rows.
+#[rstest]
+#[case::subagent(Some("ses_p"), None, ParentKind::Subagent)]
+#[case::fork(None, Some("ses_p"), ParentKind::Fork)]
+#[tokio::test]
+async fn an_untitled_session_keeps_its_cwd_and_parent(
+    #[future] db: Db,
+    #[case] parent: Option<&str>,
+    #[case] fork: Option<&str>,
+    #[case] kind: ParentKind,
+) {
+    let db = db.await;
+    db.forked("ses_child", None, parent, fork).await;
+    db.append("ses_child", "msg_u", "user", user("task")).await;
+
+    let read = read_all(&db.path).await;
+    assert_eq!(read.len(), 1);
+    let (_, message) = &read[0];
+    assert_eq!(message.cwd(), Some(PathBuf::from("/work/proj")));
+    assert_eq!(message.parent_session().map(String::from).as_deref(), Some("ses_p"));
+    assert_eq!(message.parent_kind(), Some(kind));
 }

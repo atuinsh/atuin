@@ -3,8 +3,8 @@ use std::sync::Arc;
 use atuin_client::database::Sqlite;
 use atuin_client::history::store::HistoryStore;
 use atuin_client::record::sqlite_store::SqliteStore;
-use atuin_client::record::sync::{ClientSource, SyncSession};
-use atuin_client::settings::Settings;
+use atuin_client::record::sync::{ClientSource, SyncError, SyncSession};
+use atuin_client::settings::{Settings, SyncMode};
 use atuin_common::encryption::paseto_v4;
 use atuin_common::userio;
 use atuin_domain::record::{RecordId, RecordTag};
@@ -57,7 +57,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(
         self,
         settings: &Arc<Settings>,
@@ -85,8 +85,12 @@ impl Cmd {
     }
 }
 
-#[instrument(level = "trace", skip_all, fields(force), err)]
+#[instrument(level = "trace", skip_all, fields(force), err(level = "debug"))]
 async fn run(settings: &Arc<Settings>, force: bool, db: &Sqlite, store: SqliteStore) -> Result<()> {
+    if settings.sync.mode == SyncMode::Off {
+        return Err(SyncError::Disabled.into());
+    }
+
     let encryption_key = paseto_v4::Key::try_load_from_path(&settings.key_path)
         .context("could not load encryption key")?;
 
@@ -107,14 +111,16 @@ async fn run(settings: &Arc<Settings>, force: bool, db: &Sqlite, store: SqliteSt
 
     let (uploaded, downloaded) = session.keyed(&encryption_key).sync().await?;
 
-    build(settings, &store, db, &downloaded).await?;
+    if !downloaded.is_empty() || settings.sync.mode.downloads() {
+        build(settings, &store, db, &downloaded).await?;
+    }
 
     userio::log::info!("sync-up-down", uploaded = uploaded, downloaded = downloaded.len());
 
     let history_length = db.history_count(true).await?;
     let store_history_length = store.len_tag(&RecordTag::History).await?;
 
-    if u64::conv(history_length) > store_history_length {
+    if settings.sync.mode.uploads() && u64::conv(history_length) > store_history_length {
         userio::log::info!(
             "sync-history-mismatch",
             index = history_length,
@@ -132,7 +138,9 @@ async fn run(settings: &Arc<Settings>, force: bool, db: &Sqlite, store: SqliteSt
         // session rather than reconnecting.
         let (uploaded, downloaded) = session.keyed(&encryption_key).sync().await?;
 
-        build(settings, &store, db, &downloaded).await?;
+        if !downloaded.is_empty() || settings.sync.mode.downloads() {
+            build(settings, &store, db, &downloaded).await?;
+        }
 
         userio::log::info!("sync-up-down", uploaded = uploaded, downloaded = downloaded.len());
     }

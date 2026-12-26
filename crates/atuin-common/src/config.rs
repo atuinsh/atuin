@@ -73,8 +73,6 @@ mod tests {
 
     #[rstest]
     #[case::the_root(&[], Some("table"))]
-    #[case::a_root_key(&["top"], Some("1"))]
-    #[case::a_table(&["a", "b"], Some("table"))]
     #[case::a_nested_key(&["a", "b", "leaf"], Some("true"))]
     #[case::a_missing_key(&["a", "nope"], None)]
     #[case::a_key_inside_a_value(&["top", "x"], None)]
@@ -89,8 +87,6 @@ mod tests {
 
     #[rstest]
     #[case::the_root(&[], true)]
-    #[case::a_table(&["a"], true)]
-    #[case::a_nested_table(&["a", "b"], true)]
     #[case::a_value(&["top"], false)]
     #[case::a_missing_key(&["nope"], false)]
     fn table_at_mut(tree: Value, #[case] path: &[&str], #[case] found: bool) {

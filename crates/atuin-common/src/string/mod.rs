@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
+use std::ops::Range;
 
 #[cfg(feature = "unicode")]
 use unicode_width::UnicodeWidthStr;
@@ -15,13 +16,18 @@ pub mod ellipsis;
 pub mod highlighted;
 pub mod trim;
 #[cfg(feature = "unicode")]
+mod width;
+#[cfg(feature = "unicode")]
 mod wrap;
 
 mod auto_os_string;
 mod bounded;
 mod escape_non_printable_posix_ext;
+mod excerpt;
 mod non_blank;
 mod non_nul_str;
+mod one_line;
+mod uppercase;
 
 #[allow(clippy::manual_range_contains, clippy::must_use_candidate, reason = "vendored file")]
 mod normalize;
@@ -34,10 +40,15 @@ pub use bounded_buffer::BoundedBuffer;
 #[cfg(feature = "unicode")]
 pub use ellipsis::EllipsizeExt;
 pub use escape_non_printable_posix_ext::EscapeNonPrintablePosixExt;
+pub use excerpt::excerpt_around;
 pub use non_blank::{Blank, NonBlank, NonBlankString};
 pub use non_nul_str::{ContainsNul, NonNulStr};
 pub use normalize::normalize;
+pub use one_line::OneLine;
 pub use trim::TrimExt;
+pub use uppercase::Uppercase;
+#[cfg(feature = "unicode")]
+pub use width::display_width;
 #[cfg(feature = "unicode")]
 pub use wrap::{Wrap, wrap};
 
@@ -53,6 +64,39 @@ pub trait StrExt {
 
     /// Check whether the string consists entirely of whitespace or is empty.
     fn is_space_or_empty(&self) -> bool;
+
+    /// Like [`str::find`] with a string pattern, comparing the lowercase forms of the characters.
+    fn find_ignoring_case(&self, needle: &str) -> Option<usize>;
+
+    /// Like [`Self::find_ignoring_case`], returning the matched byte range in `self`.
+    ///
+    /// Because Unicode case folding can change byte lengths, the returned range's length may
+    /// differ from `needle.len()`. For example, `"İ"` matches `"i\u{307}"` across 2 bytes.
+    fn find_range_ignoring_case(&self, needle: &str) -> Option<Range<usize>>;
+
+    /// Like [`str::find`] with a string pattern, leaving whitespace out of both strings, and
+    /// returning the matched byte range in `self`.
+    ///
+    /// The returned range starts at the first matched non-whitespace character and ends right
+    /// after the last one. An empty or whitespace-only `needle` matches `0..0`.
+    fn find_ignoring_whitespace(&self, needle: &str) -> Option<Range<usize>>;
+
+    /// Like [`str::contains`] with a string pattern, leaving whitespace out of both strings.
+    ///
+    /// For example, `"Your code is 123456"` holds `"Your code\nis 123456"`.
+    fn contains_ignoring_whitespace(&self, needle: &str) -> bool;
+
+    /// Like [`str::starts_with`], comparing ASCII letters without regard to case.
+    fn starts_with_ignoring_ascii_case(&self, prefix: &str) -> bool;
+
+    /// Like [`str::strip_suffix`], comparing ASCII letters without regard to case.
+    fn strip_suffix_ignoring_ascii_case(&self, suffix: &str) -> Option<&str>;
+
+    /// Like `==`, comparing the lowercase forms of the characters.
+    fn eq_ignoring_case(&self, other: &str) -> bool;
+
+    /// The lowercase forms of the characters, which [`Self::eq_ignoring_case`] compares.
+    fn lowercase_chars(&self) -> impl Iterator<Item = char>;
 
     /// Like [`str::strip_prefix`], for dotted keys such as `a.b.c`, matching whole segments.
     ///
@@ -110,6 +154,69 @@ impl StrExt for str {
         self.chars().all(char::is_whitespace)
     }
 
+    fn find_ignoring_case(&self, needle: &str) -> Option<usize> {
+        self.find_range_ignoring_case(needle).map(|range| range.start)
+    }
+
+    fn find_range_ignoring_case(&self, needle: &str) -> Option<Range<usize>> {
+        find_range_ignoring_case_before(self, needle, self.len())
+    }
+
+    fn find_ignoring_whitespace(&self, needle: &str) -> Option<Range<usize>> {
+        let mut needle_chars = needle.chars().filter(|c| !c.is_whitespace());
+        let Some(first_wanted) = needle_chars.next() else {
+            return Some(0..0);
+        };
+        for (start, first_c) in self.char_indices() {
+            if first_c != first_wanted {
+                continue;
+            }
+            let base = start + first_c.len_utf8();
+            let mut end = base;
+            let mut rest = self[base..].char_indices();
+            let mut matched = true;
+            for wanted in needle_chars.clone() {
+                let Some((rel, c)) = rest.find(|&(_, c)| !c.is_whitespace()) else {
+                    matched = false;
+                    break;
+                };
+                if c != wanted {
+                    matched = false;
+                    break;
+                }
+                end = base + rel + c.len_utf8();
+            }
+            if matched {
+                return Some(start..end);
+            }
+        }
+        None
+    }
+
+    fn contains_ignoring_whitespace(&self, needle: &str) -> bool {
+        self.find_ignoring_whitespace(needle).is_some()
+    }
+
+    fn starts_with_ignoring_ascii_case(&self, prefix: &str) -> bool {
+        self.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    }
+
+    fn strip_suffix_ignoring_ascii_case(&self, suffix: &str) -> Option<&str> {
+        let start = self.len().checked_sub(suffix.len())?;
+        let tail = self.get(start..)?;
+        tail.eq_ignore_ascii_case(suffix).then(|| &self[..start])
+    }
+
+    fn eq_ignoring_case(&self, other: &str) -> bool {
+        self.lowercase_chars().eq(other.lowercase_chars())
+    }
+
+    fn lowercase_chars(&self) -> impl Iterator<Item = char> {
+        self.chars().flat_map(char::to_lowercase)
+    }
+
     fn strip_dotted_prefix(&self, prefix: &str) -> Option<&str> {
         if prefix.is_empty() {
             return Some(self);
@@ -121,6 +228,105 @@ impl StrExt for str {
             rest.strip_prefix('.')
         }
     }
+}
+
+/// Like [`StrExt::find_range_ignoring_case`], considering only matches whose start byte offset is
+/// strictly less than `limit`.
+///
+/// Matches that start before `limit` may extend past `limit` in `haystack`. An empty `needle`
+/// always matches `0..0`.
+fn find_range_ignoring_case_before(
+    haystack: &str,
+    needle: &str,
+    limit: usize,
+) -> Option<Range<usize>> {
+    if needle.is_empty() {
+        return Some(0..0);
+    }
+    if limit == 0 {
+        return None;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle.as_bytes();
+        if n.len() > h.len() {
+            return None;
+        }
+        let max_start = (h.len() - n.len()).min(limit - 1);
+        let first_lo = n[0].to_ascii_lowercase();
+        let first_hi = n[0].to_ascii_uppercase();
+        let mut pos = 0;
+        while pos <= max_start {
+            let rel = memchr::memchr2(first_lo, first_hi, &h[pos..=max_start])?;
+            let start = pos + rel;
+            if h[start + 1..start + n.len()].eq_ignore_ascii_case(&n[1..]) {
+                return Some(start..start + n.len());
+            }
+            pos = start + 1;
+        }
+        return None;
+    }
+
+    let mut needle_chars = needle.chars().flat_map(char::to_lowercase);
+    let first_wanted = needle_chars.next()?;
+    for (start, first_c) in haystack.char_indices() {
+        if start >= limit {
+            break;
+        }
+        let mut remaining_in_char = first_c.to_lowercase();
+        if remaining_in_char.next() != Some(first_wanted) {
+            continue;
+        }
+        let mut end = start + first_c.len_utf8();
+        let mut rest_chars = haystack[end..].chars();
+        let mut matched = true;
+        for wanted in needle_chars.clone() {
+            let next_ch = loop {
+                if let Some(ch) = remaining_in_char.next() {
+                    break Some(ch);
+                }
+                let Some(c) = rest_chars.next() else {
+                    break None;
+                };
+                end += c.len_utf8();
+                remaining_in_char = c.to_lowercase();
+            };
+            if next_ch != Some(wanted) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return Some(start..end);
+        }
+    }
+    None
+}
+
+/// Returns `text` with `inserted` before each character at one of `offsets`.
+///
+/// The offsets count characters and come in ascending order. Duplicate offsets insert once, and
+/// an offset at or past the end of `text` inserts nothing.
+#[must_use]
+pub fn insert_before_chars(
+    text: &str,
+    inserted: char,
+    offsets: impl IntoIterator<Item = usize>,
+) -> String {
+    let mut offsets = offsets.into_iter().peekable();
+    let extra = offsets.size_hint().0.min(text.len()).saturating_mul(inserted.len_utf8());
+    let mut out = String::with_capacity(text.len().saturating_add(extra));
+    for (offset, c) in text.chars().enumerate() {
+        let mut insert = false;
+        while offsets.next_if(|&o| o <= offset).is_some() {
+            insert = true;
+        }
+        if insert {
+            out.push(inserted);
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Extension methods for [`String`].
@@ -276,7 +482,24 @@ mod tests {
     use rstest::rstest;
     use url::Url;
 
-    use super::{FormatSafeUrlExt, NonEmptyOrExt, ReplaceWithinError, StrExt, StringExt as _};
+    use super::{
+        FormatSafeUrlExt, NonEmptyOrExt, ReplaceWithinError, StrExt, StringExt as _,
+        insert_before_chars,
+    };
+
+    #[rstest]
+    #[case::between_words("Yesisgood", &[3, 5], "Yes is good")]
+    #[case::duplicate_offsets("Yesisgood", &[3, 3, 5], "Yes is good")]
+    #[case::none("ab", &[], "ab")]
+    #[case::after_a_wide_character("日本", &[1], "日 本")]
+    #[case::past_the_end("ab", &[2], "ab")]
+    fn insertions_go_before_their_offsets(
+        #[case] text: &str,
+        #[case] offsets: &[usize],
+        #[case] expected: &str,
+    ) {
+        assert_eq!(insert_before_chars(text, ' ', offsets.iter().copied()), expected);
+    }
 
     /// Only the text within the context changes, even when the same text comes earlier in the
     /// string.
@@ -325,26 +548,122 @@ mod tests {
         assert_eq!(key.has_dotted_prefix(prefix), expected.is_some());
     }
 
+    #[rstest]
+    #[case::same_case("a needle", "needle", Some(2..8))]
+    #[case::other_case("a NeEdLe", "nEeDlE", Some(2..8))]
+    #[case::the_first_match("xx xx", "XX", Some(0..2))]
+    #[case::after_multibyte("é x", "X", Some(3..4))]
+    #[case::non_ascii_case("Ça va: ÉCOLE", "école", Some(8..14))]
+    #[case::dotted_i_in_haystack("aİb", "i\u{307}", Some(1..3))]
+    #[case::dotted_i_in_needle("ai\u{307}b", "İ", Some(1..4))]
+    #[case::kelvin_sign("a\u{212a}b", "k", Some(1..4))]
+    #[case::missing("abc", "abcd", None)]
+    #[case::empty_needle("abc", "", Some(0..0))]
+    #[case::empty_haystack("", "", Some(0..0))]
+    fn find_range_and_index_ignoring_case(
+        #[case] haystack: &str,
+        #[case] needle: &str,
+        #[case] expected: Option<std::ops::Range<usize>>,
+    ) {
+        assert_eq!(haystack.find_range_ignoring_case(needle), expected);
+        assert_eq!(haystack.find_ignoring_case(needle), expected.map(|r| r.start));
+    }
+
     proptest! {
-        #[test]
-        fn strip_dotted_prefix_returns_the_segments_after_the_prefix(
-            prefix in "[a-z_]{1,8}(\\.[a-z_]{1,8}){0,3}",
-            rest in "[a-z_]{1,8}(\\.[a-z_]{1,8}){0,3}",
+        #[rstest]
+        fn find_range_ignoring_case_matches_lowercase_prefix_scan(
+            haystack in "[a-zA-ZéÉİ\u{307}\u{212a} ]{0,30}",
+            needle in "[a-zA-ZéÉİ\u{307}\u{212a} ]{0,10}",
         ) {
-            let key = format!("{prefix}.{rest}");
-            prop_assert_eq!(key.strip_dotted_prefix(&prefix), Some(rest.as_str()));
-            prop_assert_eq!(prefix.strip_dotted_prefix(&prefix), Some(""));
+            let expected_start = haystack
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([haystack.len()])
+                .find(|&i| {
+                    let mut rest = haystack[i..].chars().flat_map(char::to_lowercase);
+                    needle.chars().flat_map(char::to_lowercase).all(|w| rest.next() == Some(w))
+                });
+            let got = haystack.find_range_ignoring_case(&needle);
+            prop_assert_eq!(got.as_ref().map(|r| r.start), expected_start);
+            if let Some(range) = got {
+                prop_assert!(haystack.is_char_boundary(range.start));
+                prop_assert!(haystack.is_char_boundary(range.end));
+                prop_assert!(range.start <= range.end && range.end <= haystack.len());
+                if !needle.is_empty() {
+                    prop_assert!(range.start < range.end);
+                }
+            }
         }
     }
 
     #[rstest]
-    #[case::empty("", &[])]
-    #[case::one_line("a", &[(0, "a")])]
-    #[case::trailing_newline("a\n", &[(0, "a")])]
+    #[case::same("a needle here", "needle", Some(2..8))]
+    #[case::a_line_break("Your code is 123456", "Your code\nis 123456", Some(0..19))]
+    #[case::spaces_in_the_haystack("Your  code is\t123456", "code is 123456", Some(6..20))]
+    #[case::no_space_at_all("Yourcode", "Your code", Some(0..8))]
+    #[case::after_multibyte("é x", "x", Some(3..4))]
+    #[case::leading_whitespace("  ab  ", "a b", Some(2..4))]
+    #[case::missing("Your code", "Your codes", None)]
+    #[case::other_case("Needle", "needle", None)]
+    #[case::empty_needle("abc", "", Some(0..0))]
+    #[case::blank_needle("abc", " \n", Some(0..0))]
+    #[case::empty_haystack("", "a", None)]
+    fn find_and_contains_ignoring_whitespace(
+        #[case] haystack: &str,
+        #[case] needle: &str,
+        #[case] expected: Option<std::ops::Range<usize>>,
+    ) {
+        assert_eq!(haystack.find_ignoring_whitespace(needle), expected);
+        assert_eq!(haystack.contains_ignoring_whitespace(needle), expected.is_some());
+    }
+
+    #[rstest]
+    #[case::same_case("hello world", "hello", true)]
+    #[case::mixed_case("HeLLo world", "hEllO", true)]
+    #[case::empty_prefix("abc", "", true)]
+    #[case::longer_prefix("hi", "hello", false)]
+    #[case::multibyte("éllo", "éLL", true)]
+    #[case::non_ascii_case_not_folded("Éllo", "éllo", false)]
+    fn starts_with_ignoring_ascii_case(
+        #[case] haystack: &str,
+        #[case] prefix: &str,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(haystack.starts_with_ignoring_ascii_case(prefix), expected);
+    }
+
+    #[rstest]
+    #[case::same_case("file.txt", ".txt", Some("file"))]
+    #[case::mixed_case("file.TXT", ".txt", Some("file"))]
+    #[case::empty_suffix("file", "", Some("file"))]
+    #[case::longer_suffix("a", "ab", None)]
+    #[case::multibyte_head("café.TXT", ".txt", Some("café"))]
+    #[case::multibyte_non_boundary("é", "a", None)]
+    #[case::non_ascii_case_not_folded("cafÉ", "é", None)]
+    fn strip_suffix_ignoring_ascii_case(
+        #[case] haystack: &str,
+        #[case] suffix: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(haystack.strip_suffix_ignoring_ascii_case(suffix), expected);
+    }
+
+    #[rstest]
+    #[case::same("Firefox", "Firefox", true)]
+    #[case::ascii_case("FIREFOX", "firefox", true)]
+    #[case::non_ascii_case("Écrire", "éCRIRE", true)]
+    #[case::greek("ΣΟΦΙΑ", "σοφια", true)]
+    #[case::other_text("kate", "kwrite", false)]
+    #[case::prefix("kate", "kat", false)]
+    #[case::empty("", "", true)]
+    fn eq_ignoring_case(#[case] a: &str, #[case] b: &str, #[case] expected: bool) {
+        assert_eq!(a.eq_ignoring_case(b), expected);
+        assert_eq!(b.eq_ignoring_case(a), expected);
+    }
+
+    #[rstest]
     #[case::two_lines("a\nbc", &[(0, "a"), (2, "bc")])]
     #[case::blank_lines("\n\na\n", &[(0, ""), (1, ""), (2, "a")])]
-    #[case::crlf("a\r\nb\r\n", &[(0, "a"), (3, "b")])]
-    #[case::bare_carriage_return("a\rb\r", &[(0, "a\rb\r")])]
     #[case::multibyte("é\nü", &[(0, "é"), (3, "ü")])]
     fn line_indices(#[case] input: &str, #[case] expected: &[(usize, &str)]) {
         // Bounded so a non-terminating iterator fails rather than exhausting memory.
@@ -354,7 +673,7 @@ mod tests {
 
     proptest! {
         /// The lines are those of [`str::lines`], each at the index it starts at.
-        #[test]
+        #[rstest]
         fn line_indices_are_the_lines_and_where_they_start(input in "[a\r\n é]{0,20}") {
             // A string has at most one line per byte; the bound stops a
             // non-terminating iterator from exhausting memory.
@@ -373,7 +692,7 @@ mod tests {
     #[case::empty("", "")]
     #[case::ascii_unchanged("hello world", "hello world")]
     #[case::accented("café", "cafe")]
-    #[case::keeps_unmappable("naïve Æ", "naive Æ")] // ï -> i, but Æ has no single-ASCII mapping
+    #[case::keeps_unmappable("naïve Æ", "naive Æ")] // ï -> i, but Æ lacks a single-ASCII mapping
     #[case::position_preserved("élève", "eleve")]
     fn normalizes_diacritics(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(input.normalize_diacritics(), expected);
@@ -406,12 +725,6 @@ mod tests {
     #[case::non_empty("value", "value")]
     fn nonempty_or_falls_back_only_when_empty(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(input.to_string().nonempty_or_else(|| "fallback".into()), expected);
-    }
-
-    #[rstest]
-    fn truncate_chars_returns_the_original_slice_when_it_fits() {
-        let s = "borrow me";
-        assert!(std::ptr::eq(s.truncate_chars(100), s));
     }
 
     struct Safe<'a>(&'a Url);

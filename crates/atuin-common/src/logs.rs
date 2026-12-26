@@ -74,14 +74,6 @@ pub struct LogConfig {
 
 impl LogConfig {
     #[must_use]
-    pub fn file_only(file: FileConfig) -> Self {
-        Self {
-            file: Some(file),
-            stderr: None,
-        }
-    }
-
-    #[must_use]
     pub fn stderr_only() -> Self {
         Self {
             file: None,

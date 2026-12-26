@@ -1,12 +1,12 @@
 <p align="center">
  <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://github.com/atuinsh/atuin/assets/53315310/13216a1d-1ac0-4c99-b0eb-d88290fe0efd">
-  <img alt="Text changing depending on mode. Light: 'So light!' Dark: 'So dark!'" src="https://github.com/atuinsh/atuin/assets/53315310/08bc86d4-a781-4aaa-8d7e-478ae6bcd129" width="55%">
+  <img alt="The Atuin turtle logo next to the word 'Atuin'" src="https://github.com/atuinsh/atuin/assets/53315310/08bc86d4-a781-4aaa-8d7e-478ae6bcd129" width="55%">
 </picture>
 </p>
 
 <p align="center">
-<em>making your terminal magical</em>
+<em>Search your shell history and coding agent sessions across machines</em>
 </p>
 
 <hr/>
@@ -25,16 +25,15 @@
   <a href="https://twitter.com/atuinsh"><img src="https://img.shields.io/badge/follow%20%40atuinsh-000000?style=flat-square&logo=x&logoColor=white" /></a>
 </p>
 
-Atuin gives you, and your agents, a history of everything that happened in your terminal.
+**Shell history:** Press <kbd>Ctrl</kbd>+<kbd>R</kbd> to search past commands.
+Filter by directory, host or exit code, and see how long each command took.
 
-**Shell history** Atuin replaces your shell history with a SQLite database that records exit codes, working directories, hosts and durations. Hit <kbd>Ctrl</kbd><kbd>r</kbd> and find any command you've ever
-run, on any machine.
+**Atuin Threads:** You and your coding agents can search the same session
+history. Run `atuin resume` to pick up where you left off, or ask your agent
+to look up past work through Atuin’s MCP server.
 
-**Agent Threads** Atuin captures your Claude Code, Codex, OpenCode and other agent sessions. Start a thread on your laptop, then `atuin resume` it on a different machine, in a different harness.
-
-Your agents can, optionally, search everything that's ever happened through the built-in MCP server.
-
-Atuin can also sync both history and threads across all of your machines, end-to-end encrypted. Or it can work totally offline! 
+Atuin stores shell history and Threads locally in SQLite. Both work offline
+without an account. Sync is optional and end-to-end encrypted.
 
 # Quick Start
 
@@ -42,16 +41,19 @@ Atuin can also sync both history and threads across all of your machines, end-to
 curl --proto '=https' --tlsv1.2 -LsSf https://setup.atuin.sh | sh
 ```
 
-Then, **restart your shell**.
+The installer runs `atuin setup`. Choose what to record and whether to import
+existing history. If you enable shell history, **restart your shell**.
 
 ## History
 
-Atuin captures everything you do in the terminal, storing it into a SQLite
-database. Hitting <kbd>CTRL</kbd><kbd>r</kbd> opens a pretty pane with all
-your bash history. Atuin logs your _exit codes_, _working directories_,
-_hostnames_, _command duration_ and much much more. You can
-hit <kbd>Return</kbd> to execute a command, <kbd>Tab</kbd> to edit any
-highlighted command.
+Alongside each command, Atuin records the time it ran, how long it took, its
+exit code, working directory, hostname, username and terminal session ID.
+When available, it records the shell, who wrote the command (a person or an
+agent) and their stated reason for running it. You can also
+[save command output](https://docs.atuin.sh/latest/guide/output-capture/).
+
+Press <kbd>Ctrl</kbd>+<kbd>R</kbd> and type part of a command. Press
+<kbd>Tab</kbd> to edit the selected command or <kbd>Enter</kbd> to run it.
 
 <p align="center">
   <picture>
@@ -60,41 +62,33 @@ highlighted command.
   </picture>
 </p>
 
-
-Agents can search your history too:
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://atuin-demos.pages.dev/history-dark.webp">
-    <img src="https://atuin-demos.pages.dev/history-light.webp" alt="Claude Code finding a command from your shell history through Atuin's MCP server" width="100%" />
-  </picture>
-</p>
-
-As well as the search UI, `atuin` has a CLI interface for searching commands:
+To find successful `make` commands since 3 pm yesterday:
 
 ```bash
-# search for all successful `make` commands, recorded after 3pm yesterday
 atuin search --exit 0 --after "yesterday 3pm" make
 ```
 
+Atuin supports
+[<img src="assets/icons/zsh.svg" height="16" align="absmiddle" alt=""> Zsh](https://www.zsh.org/),
+[<img src="assets/icons/bash.svg" height="16" align="absmiddle" alt=""> Bash](https://www.gnu.org/software/bash/),
+[<img src="assets/icons/fish.svg" height="16" align="absmiddle" alt=""> fish](https://fishshell.com/),
+[<img src="assets/icons/nushell.svg" height="16" align="absmiddle" alt=""> Nushell](https://www.nushell.sh/),
+[<img src="assets/icons/xonsh.svg" height="16" align="absmiddle" alt=""> Xonsh](https://xon.sh/) and
+[<img src="assets/icons/powershell.svg" height="16" align="absmiddle" alt=""> PowerShell](https://learn.microsoft.com/en-us/powershell/).
+
 ## Threads
 
-Atuin captures what your agents do. Automatically move your
-context and thread history from one machine to another, or from one harness to
-another.
+Atuin Threads keeps a searchable history of prompts, replies and tool calls
+across Claude Code, Codex, OpenCode and other coding agents.
 
-With _Atuin Threads_, your agent has access to your full history, and the
-built-in Atuin MCP gives your agent context on everything you've ever done.
+Run `atuin resume` to find a conversation and reopen it. To switch agents,
+choose **Continue in**. You can [continue a Claude Code session in Codex](https://atuin.sh/resources/claude-code-to-codex/)
+without changing the original conversation.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://atuin-demos.pages.dev/mcp-dark.webp">
-    <img src="https://atuin-demos.pages.dev/mcp-light.webp" alt="Claude Code recalling a decision from last week's Codex thread through Atuin's MCP server" width="100%" />
-  </picture>
-</p>
-
-You can take a session you started on your personal computer in Claude Code,
-and `$ atuin resume` it in a remote machine inside Codex.
+Your agents can use that same history as memory across sessions. With
+[Atuin’s MCP server](https://docs.atuin.sh/latest/ai/mcp/) connected, you can
+ask Claude Code which tests passed in Codex last week. Claude can look up the
+recorded test results without you having to find and paste them into chat.
 
 <p align="center">
   <picture>
@@ -103,40 +97,33 @@ and `$ atuin resume` it in a remote machine inside Codex.
   </picture>
 </p>
 
-Similarly to the _history_ index, you can search through your _threads_:
+To search messages and tool calls for an error:
 
 ```bash
-atuin threads search 'c++'
+atuin threads search 'connection refused'
 ```
 
-## Sync
-
-Atuin syncs all your AI threads, your shell sessions across all your computers
-(even ephemeral VMs!). You can either use the official [Atuin
-Service](https://atuin.sh) or you can self-host the sync server. **Everything it
-syncs is end-to-end encrypted.**
-
-##
-
-Atuin supports
-[<img src="assets/icons/zsh.svg" height="16" align="absmiddle" alt=""> `zsh`](https://www.zsh.org/),
-[<img src="assets/icons/bash.svg" height="16" align="absmiddle" alt=""> `bash`](https://www.gnu.org/software/bash/),
-[<img src="assets/icons/fish.svg" height="16" align="absmiddle" alt=""> `fish`](https://fishshell.com/),
-[<img src="assets/icons/nushell.svg" height="16" align="absmiddle" alt=""> `nushell`](https://www.nushell.sh/),
-[<img src="assets/icons/xonsh.svg" height="16" align="absmiddle" alt=""> `xonsh`](https://xon.sh/) and
-[<img src="assets/icons/powershell.svg" height="16" align="absmiddle" alt=""> `PowerShell`](https://learn.microsoft.com/en-us/powershell/)
-as well as
-[<img src="assets/icons/claude-code.svg" height="16" align="absmiddle" alt=""> `Claude Code`](https://claude.com/product/claude-code),
-[<img src="assets/icons/codex.svg" height="16" align="absmiddle" alt=""> `Codex`](https://openai.com/codex/),
+Supported harnesses are
+[<img src="assets/icons/claude-code.svg" height="16" align="absmiddle" alt=""> Claude Code](https://claude.com/product/claude-code),
+[<img src="assets/icons/codex.svg" height="16" align="absmiddle" alt=""> Codex](https://openai.com/codex/),
 [<picture><source media="(prefers-color-scheme: dark)" srcset="assets/icons/opencode-dark.svg"><img src="assets/icons/opencode.svg" height="16" align="absmiddle" alt=""></picture> Opencode](https://opencode.ai/),
 [<picture><source media="(prefers-color-scheme: dark)" srcset="assets/icons/copilot-dark.svg"><img src="assets/icons/copilot.svg" height="16" align="absmiddle" alt=""></picture> Copilot](https://github.com/features/copilot),
 [<picture><source media="(prefers-color-scheme: dark)" srcset="assets/icons/grok-dark.svg"><img src="assets/icons/grok.svg" height="16" align="absmiddle" alt=""></picture> Grok](https://x.ai/build),
 [<picture><source media="(prefers-color-scheme: dark)" srcset="assets/icons/hermes-dark.svg"><img src="assets/icons/hermes.svg" height="16" align="absmiddle" alt=""></picture> Hermes](https://hermes-agent.nousresearch.com/),
 and many more.
 
-Atuin does so much more and we have [extensive
-documentation](https://docs.atuin.sh/)! If you ever need help, reach out to us
-through our [communities](#community).
+## Sync
+
+Sync shell history and Threads across machines with [Atuin Cloud](https://atuin.sh)
+or host your own sync server. In both cases, sync is end-to-end encrypted.
+
+## MCP
+
+Agents connected to Atuin over MCP can also search your shell history and
+saved command output.
+
+See the [documentation](https://docs.atuin.sh/) or ask for help in the
+[community](#community).
 
 ## Related projects
 
@@ -162,7 +149,7 @@ Please open a PR for any others!
 We are very grateful to all our contributors!
 
 <a href="https://github.com/atuinsh/atuin/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=atuinsh/atuin&max=300&columns=24" />
+  <img src="https://contrib.rocks/image?repo=atuinsh/atuin&max=300&columns=24" alt="A grid of the profile pictures of Atuin contributors" />
 </a>
 
-_Made with [contrib.rocks](https://contrib.rocks)._
+*Made with [contrib.rocks](https://contrib.rocks).*

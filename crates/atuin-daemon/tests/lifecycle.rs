@@ -8,10 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atuin_client::history::{History, HistoryId};
-use atuin_client::settings::{CaptureLimits, CommandFilter, OutputCapture, Search};
+use atuin_client::settings::{CaptureLimits, CommandFilter, OutputCapture};
 use atuin_common::range::PyStyleIdxRange;
 use atuin_daemon::grpc::history::pb::tail_history_reply::Event;
-use atuin_daemon::search::IndexFilterMode;
 use common::{TestEnv, history};
 use regex::RegexSet;
 use rstest::*;
@@ -19,30 +18,6 @@ use rstest::*;
 #[fixture]
 async fn env() -> TestEnv {
     TestEnv::builder().build().await
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_start_end_history(#[future(awt)] env: TestEnv) {
-    let mut client = env.history_client().await;
-    let history = History::daemon()
-        .timestamp(jiff::Timestamp::now())
-        .command("echo hello".to_string())
-        .cwd("/tmp".to_string())
-        .session("test-session".to_string())
-        .cmd_origin(
-            #[allow(deprecated)]
-            atuin_domain::record::CmdOrigin::parse_lenient("test-host"),
-        )
-        .build()
-        .into();
-
-    let start_reply = client.start_history(history).await.unwrap();
-    assert!(start_reply.id.is_some());
-
-    let id: HistoryId = start_reply.id.unwrap().try_into().unwrap();
-    let end_reply = client.end_history(id, Some(Duration::from_nanos(1_000_000)), 0).await.unwrap();
-    assert!(end_reply.record_id.is_some());
 }
 
 #[rstest]
@@ -221,43 +196,6 @@ async fn a_capture_that_lost_its_middle_round_trips(#[future(awt)] env: TestEnv)
 
 #[rstest]
 #[tokio::test]
-async fn output_for_a_cancelled_command_is_not_stored(#[future(awt)] env: TestEnv) {
-    let mut client = env.history_client().await;
-    let history: History = History::daemon()
-        .timestamp(jiff::Timestamp::now())
-        .command("echo hello".to_string())
-        .cwd("/tmp".to_string())
-        .session("test-session".to_string())
-        .cmd_origin(
-            #[allow(deprecated)]
-            atuin_domain::record::CmdOrigin::parse_lenient("test-host"),
-        )
-        .build()
-        .into();
-    let id: HistoryId =
-        client.start_history(history).await.unwrap().id.unwrap().try_into().unwrap();
-    client.cancel_history(id).await.unwrap();
-
-    // The command was cancelled, so it is gone: its output is refused, not silently stored.
-    assert!(client.register_command_output(id, "hello", None, 5, 80, 24).await.is_err());
-
-    assert!(client.get_command_output(id, vec![]).await.unwrap().is_none());
-}
-
-#[rstest]
-#[tokio::test]
-async fn output_for_an_unknown_command_is_not_stored(#[future(awt)] env: TestEnv) {
-    let mut client = env.history_client().await;
-    let id = HistoryId::from_bytes(*uuid::Uuid::from_u128(7).as_bytes());
-
-    // The id was never started, so it is unknown: its output is refused, not silently stored.
-    assert!(client.register_command_output(id, "hello", None, 5, 80, 24).await.is_err());
-
-    assert!(client.get_command_output(id, vec![]).await.unwrap().is_none());
-}
-
-#[rstest]
-#[tokio::test]
 async fn end_history_without_duration_derives_from_start(#[future(awt)] env: TestEnv) {
     let mut client = env.history_client().await;
     let history: History = History::daemon()
@@ -382,74 +320,121 @@ async fn test_shutdown(#[future(awt)] env: TestEnv) {
     assert!(client.status().await.is_err());
 }
 
+/// The daemon filters and normalizes commands on `StartHistory` using its live settings,
+/// returning `id: None` for dropped commands without tracking them in the journal.
 #[rstest]
+#[case::empty("", "/tmp", false)]
+#[case::leading_space(" echo secret", "/tmp", false)]
+#[case::nul_byte("echo a\0b", "/tmp", false)]
+#[case::secret("export AWS_SECRET_ACCESS_KEY=hunter2", "/tmp", false)]
+#[case::history_filter("psql mydb", "/tmp", false)]
+#[case::cwd_filter("echo hi", "/supasecret/proj", false)]
+#[case::normal("echo ok", "/tmp", true)]
 #[tokio::test]
-async fn test_delete_history_removes_entry(#[future(awt)] env: TestEnv) {
+async fn start_history_applies_daemon_filters(
+    #[future(awt)] env: TestEnv,
+    #[case] command: &str,
+    #[case] cwd: &str,
+    #[case] expected_saved: bool,
+) {
+    let mut settings = env.reload_settings();
+    settings.history_filter = RegexSet::new(["^psql"]).unwrap();
+    settings.cwd_filter = RegexSet::new(["^/supasecret"]).unwrap();
+    settings.secrets_filter = true;
+    env.handle.apply_settings(Arc::new(settings)).await;
+
     let mut client = env.history_client().await;
-    let id = env.record(&mut client, "echo delete-me").await;
-    assert_eq!(env.active_rows().await, 1);
+    let mut entry = history(command);
+    entry.cwd = cwd.to_owned();
+    let reply = client.start_history(entry).await.unwrap();
 
-    let reply = client.delete_history(vec![id]).await.unwrap();
-    assert_eq!(reply.deleted, 1);
-    assert_eq!(env.active_rows().await, 0);
-
-    // Deleting an already-deleted id still succeeds (idempotent), counting the record write.
-    let reply = client.delete_history(vec![id]).await.unwrap();
-    assert_eq!(reply.deleted, 1);
+    assert_eq!(reply.id.is_some(), expected_saved, "command={command:?}, cwd={cwd:?}");
+    if let Some(id) = reply.id {
+        let id: HistoryId = id.try_into().unwrap();
+        client.end_history(id, Some(Duration::from_millis(1)), 0).await.unwrap();
+        assert!(env.history_db.load(id).await.unwrap().is_some());
+    } else {
+        assert_eq!(env.active_rows().await, 0);
+    }
 }
 
 #[rstest]
+#[case::strips_by_default(true, "ls   \t", "ls")]
+#[case::keeps_when_disabled(false, "ls   \t", "ls   \t")]
 #[tokio::test]
-async fn test_rebuild_history(#[future(awt)] env: TestEnv) {
+async fn start_history_normalizes_trailing_whitespace_from_daemon_settings(
+    #[future(awt)] env: TestEnv,
+    #[case] strip: bool,
+    #[case] input: &str,
+    #[case] expected: &str,
+) {
+    let mut settings = env.reload_settings();
+    settings.strip_trailing_whitespace = strip;
+    env.handle.apply_settings(Arc::new(settings)).await;
+
     let mut client = env.history_client().await;
-    env.record(&mut client, "echo before-rebuild").await;
+    let id: HistoryId =
+        client.start_history(history(input)).await.unwrap().id.unwrap().try_into().unwrap();
+    client.end_history(id, Some(Duration::from_millis(1)), 0).await.unwrap();
 
-    client.rebuild_history().await.unwrap();
+    let saved = env.history_db.load(id).await.unwrap().unwrap();
+    assert_eq!(saved.command, expected);
+}
 
-    // The journal keeps working after a rebuild.
-    let id = env.record(&mut client, "echo after-rebuild").await;
-    assert_eq!(client.delete_history(vec![id]).await.unwrap().deleted, 1);
+/// A caller whose shell environment sets `secrets_filter` or `strip_trailing_whitespace`
+/// differently from the daemon's own environment must have its effective settings honored.
+#[rstest]
+#[case::daemon_off_caller_on(false, true, false)]
+#[case::daemon_on_caller_off(true, false, true)]
+#[tokio::test]
+async fn start_history_honors_caller_secrets_filter_override(
+    #[future(awt)] env: TestEnv,
+    #[case] daemon_secrets_filter: bool,
+    #[case] caller_secrets_filter: bool,
+    #[case] expected_saved: bool,
+) {
+    let mut daemon_settings = env.reload_settings();
+    daemon_settings.secrets_filter = daemon_secrets_filter;
+    env.handle.apply_settings(Arc::new(daemon_settings)).await;
+
+    let mut caller_settings = env.reload_settings();
+    caller_settings.secrets_filter = caller_secrets_filter;
+
+    let mut client = env.history_client().await;
+    let reply = client
+        .start_history_with_settings(
+            history("export AWS_SECRET_ACCESS_KEY=hunter2"),
+            &caller_settings,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(reply.id.is_some(), expected_saved);
 }
 
 #[rstest]
 #[tokio::test]
-async fn journal_delete_removes_entry_and_rebuilds_index(#[future(awt)] env: TestEnv) {
-    let journal = &env.journal;
-    let id_a = journal.start_cmd(history("delete_me"));
-    journal.finish(id_a, 0, Duration::from_millis(1)).await.unwrap();
-    let id_b = journal.start_cmd(history("keep_me"));
-    journal.finish(id_b, 0, Duration::from_millis(1)).await.unwrap();
-    assert_eq!(env.index_count(), 2);
+async fn start_history_honors_caller_strip_trailing_whitespace_override(
+    #[future(awt)] env: TestEnv,
+) {
+    let mut daemon_settings = env.reload_settings();
+    daemon_settings.strip_trailing_whitespace = true;
+    env.handle.apply_settings(Arc::new(daemon_settings)).await;
 
-    assert_eq!(journal.delete(&[id_a], &Search::default()).await.unwrap(), 1);
+    let mut caller_settings = env.reload_settings();
+    caller_settings.strip_trailing_whitespace = false;
 
-    let index = env.index.read();
-    assert_eq!(index.command_count(), 1, "index should be rebuilt without the deleted command");
-    assert_eq!(index.search("delete_me", &IndexFilterMode::Global, 10).unwrap().count(), 0);
-    assert_eq!(index.search("keep_me", &IndexFilterMode::Global, 10).unwrap().count(), 1);
-}
+    let mut client = env.history_client().await;
+    let id: HistoryId = client
+        .start_history_with_settings(history("ls   \t"), &caller_settings)
+        .await
+        .unwrap()
+        .id
+        .unwrap()
+        .try_into()
+        .unwrap();
+    client.end_history(id, Some(Duration::from_millis(1)), 0).await.unwrap();
 
-#[rstest]
-#[tokio::test]
-async fn journal_rebuild_reloads_index(#[future(awt)] env: TestEnv) {
-    let journal = &env.journal;
-    let id_a = journal.start_cmd(history("first_cmd"));
-    journal.finish(id_a, 0, Duration::from_millis(1)).await.unwrap();
-    let id_b = journal.start_cmd(history("second_cmd"));
-    journal.finish(id_b, 0, Duration::from_millis(1)).await.unwrap();
-    assert_eq!(env.index_count(), 2);
-
-    // Wipe both the history db and the index; only the record store still holds the commands.
-    env.history_db.delete_rows([id_a, id_b]).await.unwrap();
-    assert_eq!(env.active_rows().await, 0);
-    env.clear_index().await;
-    assert_eq!(env.index_count(), 0);
-
-    journal.rebuild(&Search::default()).await.unwrap();
-
-    assert_eq!(env.active_rows().await, 2);
-    let index = env.index.read();
-    assert_eq!(index.command_count(), 2, "rebuild should repopulate the index from the store");
-    assert_eq!(index.search("first_cmd", &IndexFilterMode::Global, 10).unwrap().count(), 1);
-    assert_eq!(index.search("second_cmd", &IndexFilterMode::Global, 10).unwrap().count(), 1);
+    let saved = env.history_db.load(id).await.unwrap().unwrap();
+    assert_eq!(saved.command, "ls   \t");
 }

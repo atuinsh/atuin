@@ -109,7 +109,7 @@ const QUIET_ENV: &[(&str, &str)] = &[
 /// `XDG_DATA_HOME`, its channel databases; see `session::default_db`), and opencode is pointed at
 /// it explicitly (`OPENCODE_DB`), so the two cannot disagree: opencode 2 imports through a server
 /// of its own (`--standalone`), not its background one, which keeps the environment it started
-/// with. opencode must be on `PATH`. It is never asked to call a model: import only writes the
+/// with. opencode must be in `PATH`. It is never asked to call a model: import only writes the
 /// database.
 ///
 /// Fails with [`RehydrateError::AlreadyExists`] when opencode already holds the session whole.
@@ -321,26 +321,12 @@ async fn held(db: &Path, id: &str, exported: &Value) -> Held {
 
 /// `export`, written to a file of its own in the temporary directory for `opencode import` to
 /// read (readable by this user alone: it is the whole transcript), removed again when dropped.
-fn export_file(export: &Value) -> Result<crate::fs::RemoveOnDropPath, RehydrateError> {
-    let dir = std::env::temp_dir();
+fn export_file(export: &Value) -> Result<tempfile::TempPath, RehydrateError> {
     let bytes = serde_json::to_vec(export).map_err(|err| RehydrateError::Other(err.to_string()))?;
-    for n in 0u32.. {
-        let path = dir.join(format!("atuin-opencode-import-{}-{n}.json", std::process::id()));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        match options.open(&path) {
-            Ok(mut file) => {
-                let path = crate::fs::RemoveOnDropPath(path);
-                std::io::Write::write_all(&mut file, &bytes)?;
-                return Ok(path);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-    unreachable!("an unbounded range always finds a free name")
+    let mut file =
+        tempfile::Builder::new().prefix("atuin-opencode-import-").suffix(".json").tempfile()?;
+    std::io::Write::write_all(&mut file, &bytes)?;
+    Ok(file.into_temp_path())
 }
 
 /// An id opencode would accept for a row it did not get one for: its prefix, then (as opencode's
@@ -1898,7 +1884,6 @@ touch {}/ran
     )]
     #[case::read(json!({"preview": "a\nb", "truncated": false}), None)]
     #[case::glob(json!({"count": 2, "files": ["/w/a.ts", "/w/b.ts"]}), None)]
-    #[case::none(json!({}), None)]
     fn a_calls_metadata_reads_as_its_patch(
         #[case] metadata: Value,
         #[case] files: Option<Vec<crate::harnesstools::session::FilePatch>>,

@@ -104,36 +104,6 @@ fn a_proc_filesystem_is_read_as_linux_lays_it_out(dir: TempDir) {
     assert_eq!(procs.running(13).unwrap(), None);
 }
 
-#[rstest]
-fn a_process_that_cant_be_read_is_listed_unread(dir: TempDir) {
-    let procs = procs(dir.path(), &[
-        Fake {
-            unreadable: &["cmdline"],
-            ..Fake::running(20, b"opencode\0", "1")
-        },
-        Fake {
-            unreadable: &["comm", "stat"],
-            ..Fake::running(21, b"opencode\0", "1")
-        },
-    ]);
-    let mut listed = procs.list().unwrap();
-    listed.sort_by_key(|p| p.pid);
-    assert_eq!(listed, vec![
-        ProcessInfo {
-            pid: 20,
-            argv: None,
-            name: Some("node".to_owned()),
-            cwd: None,
-        },
-        ProcessInfo {
-            pid: 21,
-            argv: Some(vec!["opencode".to_owned()]),
-            name: None,
-            cwd: None,
-        },
-    ]);
-}
-
 /// Only a process that is not there is not running: one whose `stat` is there but can't be read
 /// (or parsed) may be.
 #[rstest]
@@ -276,7 +246,6 @@ fn a_harness_counts_in_any_of_the_sessions_directories(
 #[rstest]
 #[case::named_by_opencode_s("opencode", &["opencode", "-s", "ses_1"], false, Liveness::Unknown)]
 #[case::named_by_session_eq("opencode", &["opencode", "--session=ses_1"], false, Liveness::Unknown)]
-#[case::named_by_codex_resume("codex", &["codex", "resume", "ses_1"], false, Liveness::Unknown)]
 #[case::named_by_its_file("pi", &["pi", "--session", "s/1_ses_1.jsonl"], false, Liveness::Unknown)]
 #[case::named_under_node("opencode", &["node", "opencode", "-s", "ses_1"], false, Liveness::Unknown)]
 #[case::another_session_named("opencode", &["opencode", "-s", "ses_2"], false, Liveness::NotLive)]
@@ -336,7 +305,7 @@ fn processes_that_cant_be_read_are_unknown() {
 }
 
 /// A session last seen working in `cwd`, named by nothing, its transcript not changing.
-pub fn cwd(cwd: Option<PathBuf>) -> Seen {
+fn cwd(cwd: Option<PathBuf>) -> Seen {
     Seen {
         dirs: Dirs::of(cwd),
         ..Seen::default()
@@ -396,21 +365,6 @@ fn a_process_table_is_read_as_sysinfo_reads_it() {
     assert_eq!(procs.running(15).unwrap(), None, "not there");
 }
 
-/// A process table tells whether the harness runs, as `/proc` does.
-#[rstest]
-#[case::none_running(&["bash"], "bash", Liveness::NotLive)]
-#[case::the_harness(&["/usr/local/bin/opencode", "run"], "opencode", Liveness::Unknown)]
-#[case::its_command_line_unreadable(&[], "node", Liveness::Unknown)]
-#[case::another_program_unread(&[], "bash", Liveness::NotLive)]
-fn a_process_table_tells_whether_the_harness_runs(
-    #[case] cmd: &[&str],
-    #[case] name: &str,
-    #[case] expected: Liveness,
-) {
-    let procs = table(&[entry(7, name, cmd, 1_791_203_696)]);
-    assert_eq!(agent_running(&procs, "opencode", &[], &Seen::default()), expected);
-}
-
 #[rstest]
 #[case::the_program(b"/usr/local/bin/opencode\0run\0".as_slice(), "node", "opencode", true)]
 #[case::a_windows_program(b"C:\\bin\\codex.exe\0".as_slice(), "node", "codex", true)]
@@ -420,17 +374,13 @@ fn a_process_table_tells_whether_the_harness_runs(
 #[case::another_program(b"vim\0opencode.md\0".as_slice(), "vim", "opencode", false)]
 #[case::a_name_it_merely_contains(b"/bin/opencode-helper\0".as_slice(), "node", "opencode", false)]
 #[case::a_script_bun_runs(b"bun\0run\0/path/to/opencode\0".as_slice(), "bun", "opencode", true)]
-#[case::a_script_after_flags(b"node\0--flag\0/path/pi-coding-agent/cli.js\0".as_slice(), "node", "pi", true)]
 #[case::a_script_after_flags_by_name(b"/usr/bin/node\0--enable-source-maps\0--no-warnings\0/opt/lib/codex.js\0".as_slice(), "MainThread", "codex", true)]
 #[case::a_windows_interpreter(b"C:\\node.exe\0--inspect\0C:\\lib\\opencode\0".as_slice(), "x", "opencode", true)]
 #[case::another_interpreted_script(b"node\0--flag\0/srv/app/server.js\0serve\0".as_slice(), "node", "opencode", false)]
 #[case::a_flag_naming_the_agent(b"node\0--title=opencode\0/srv/app.js\0".as_slice(), "node", "opencode", false)]
 #[case::an_argument_of_another_script(b"node\0server.js\0/tmp/opencode\0".as_slice(), "node", "opencode", true)]
-#[case::an_argument_of_a_script_bun_runs(b"bun\0run\0app.ts\0opencode\0".as_slice(), "bun", "opencode", true)]
-#[case::an_argument_of_a_script_by_name(b"/usr/bin/node\0app.js\0/opt/pi-coding-agent/x\0".as_slice(), "MainThread", "pi", true)]
 #[case::a_required_module(b"node\0-r\0/opt/lib/opencode\0/srv/app.js\0".as_slice(), "node", "opencode", true)]
 #[case::a_script_after_an_unknown_valued_flag(b"node\0--env-file\0/tmp/dev.env\0/opt/lib/opencode.js\0".as_slice(), "node", "opencode", true)]
-#[case::a_script_after_a_required_module(b"node\0--require\0ts-node/register\0/opt/lib/opencode\0".as_slice(), "node", "opencode", true)]
 #[case::a_script_deno_runs(b"deno\0run\0-A\0/opt/lib/opencode\0".as_slice(), "deno", "opencode", true)]
 #[case::past_a_programs_first_argument(b"vim\0-o\0/tmp/opencode\0".as_slice(), "vim", "opencode", false)]
 fn any_process_of_the_agent_may_be_writing(

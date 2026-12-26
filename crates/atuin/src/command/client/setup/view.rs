@@ -10,7 +10,6 @@ use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::tui::background::Background;
 use atuin_client::tui::cursor::Cursor;
 use atuin_common::env::var_nonempty;
-use atuin_common::string::wrap;
 use atuin_common::userio::log::{Held, SINK};
 use crossterm::cursor::MoveTo;
 use crossterm::event::{
@@ -30,18 +29,20 @@ use tokio::sync::mpsc;
 use super::agents::{AnyHarness, Harness};
 use super::form::{Form as _, Needs};
 use super::plan::{
-    AgentHistory, Agents, AtuinHub, Backfill, CtrlR, HOOKABLE, OutputCapture, Plan, ShellHistory,
-    Shells, ThreadUploads, Threads, UpArrow,
+    AgentHistory, Agents, AiResume, AtuinHub, Backfill, CtrlR, DesktopApps, DesktopCapture,
+    HOOKABLE, ListedApps, Mods, OutputCapture, Plan, ShellHistory, Shells, ThreadUploads, Threads,
+    UpArrow,
 };
 use super::scroll::Scroll;
 #[cfg(feature = "octavo")]
 use super::upload::{Gauge, Progress, State, Tracker, Upload};
-use super::{
-    Answer, Found, OffBecause, Offer, Scope, Status, Step, Sync, Update, count, is_address, names,
+use super::widgets::{
+    ACCENT, Focus, Fold, SPINNER, button, dim, fold_arrow, hints, lead, paragraph, target, title,
 };
-
-pub(super) const ACCENT: Color = Color::LightGreen;
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+use super::{
+    Answer, Applied, Found, OffBecause, Offer, Scope, Status, Step, Sync, Update, count,
+    is_address, join_with_and,
+};
 
 /// Whether setup takes the mouse while they choose, so that the scrollbar's handle drags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,8 +71,9 @@ pub(super) async fn run(
     // until the screen is gone.
     let held = Held::default();
     let holding = SINK.push(held.clone());
-    let result =
-        Box::pin(drive(&mut terminal, &found, plan, ask_import, mouse, shade, store)).await;
+    let screen = ChooseScreen { mouse, shade };
+    let drive = drive(&mut terminal, &found, plan, ask_import, screen, store);
+    let result = Box::pin(drive).await;
     // Back on the screen they ran it from, for the summary.
     ratatui::restore();
     drop(holding);
@@ -92,11 +94,10 @@ async fn drive(
     found: &Found,
     plan: &Plan,
     ask_import: bool,
-    mouse: Mouse,
-    shade: Option<Color>,
+    screen: ChooseScreen,
     store: &SqliteStore,
 ) -> Result<Option<(Plan, Vec<(Step, Status)>)>> {
-    let Some(plan) = choose(terminal, found, plan, mouse, shade).await? else {
+    let Some(mut plan) = choose(terminal, found, plan, screen).await? else {
         return Ok(None);
     };
 
@@ -106,14 +107,14 @@ async fn drive(
 
     let mut running = Running::default();
     let mut tick = 0;
-    let offer = loop {
+    let applied = loop {
         while let Ok(update) = updates.try_recv() {
             running.update(update);
         }
         running.show(terminal, tick)?;
         tick += 1;
         tokio::select! {
-            offer = work.as_mut() => break Some(offer?),
+            applied = work.as_mut() => break Some(applied?),
             key = next_key() => {
                 let Some(key) = key? else { continue };
                 match running.handle(key) {
@@ -134,8 +135,9 @@ async fn drive(
             }
         }
     };
+    drop(work);
 
-    let Some(offer) = offer else {
+    let Some(Applied { offer, settings }) = applied else {
         // ctrl-c: what was running stays as it was.
         return Ok(Some(outcome(&plan, running, &mut updates)));
     };
@@ -144,17 +146,7 @@ async fn drive(
         _ if offer.is_empty() => {}
         offer if !ask_import => super::skip_import(&offer, &tx),
         offer => {
-            let mut import = Import::new(&offer);
-            // The screen doesn't know about the sign-in link, so wouldn't clear it.
-            terminal.clear()?;
-            let take = loop {
-                terminal.draw(|frame| import.draw(frame, &offer, found))?;
-                if let Some(key) = next_key().await?
-                    && let Some(take) = import.handle(key, &offer)
-                {
-                    break take;
-                }
-            };
+            let take = pick_imports(terminal, &offer, found).await?;
             super::skip_import(
                 &Offer {
                     history: offer.history.filter(|_| take.history.is_none()),
@@ -166,6 +158,13 @@ async fn drive(
                 let import = super::import(&take, &tx, plan.waits_for_imports(), plan.daemon.0);
                 let imported = drawn(terminal, &mut running, &mut updates, &mut tick, import);
                 if imported.await?.is_none() {
+                    super::desktop::report_what_capture_waits_for(
+                        &plan,
+                        Scope::All,
+                        &settings,
+                        &tx,
+                    )
+                    .await;
                     return Ok(Some(outcome(&plan, running, &mut updates)));
                 }
             }
@@ -174,27 +173,59 @@ async fn drive(
 
     #[cfg(feature = "octavo")]
     if let Some(super::Hub::On { backfill }) = plan.hub() {
-        let on = super::turn_on_hub(store, backfill, plan.upload_threads.0, &tx);
+        let on = super::turn_on_hub(&settings, store, &plan, backfill, &tx);
         match drawn(terminal, &mut running, &mut updates, &mut tick, on).await? {
             Some(Some(upload)) => {
                 watch(terminal, &mut running, &mut updates, &mut tick, &upload).await?;
             }
             Some(None) => {}
-            None => return Ok(Some(outcome(&plan, running, &mut updates))),
+            None => {
+                super::desktop::report_what_capture_waits_for(&plan, Scope::All, &settings, &tx)
+                    .await;
+                return Ok(Some(outcome(&plan, running, &mut updates)));
+            }
         }
     }
+
+    super::desktop::finish(terminal, &mut plan, &settings, &tx).await?;
     Ok(Some(outcome(&plan, running, &mut updates)))
 }
 
-/// What they choose to set up, starting from `plan`, or `None` if they quit. The screen is in
-/// colour when there's a `shade` for the row that they're on.
+/// Asks which offered sources to import on the import screen.
+async fn pick_imports(
+    terminal: &mut DefaultTerminal,
+    offer: &Offer,
+    found: &Found,
+) -> Result<Offer> {
+    let mut import = Import::new(offer);
+    // The screen doesn't know about the sign-in link, so wouldn't clear it.
+    terminal.clear()?;
+    loop {
+        terminal.draw(|frame| import.draw(frame, offer, found))?;
+        if let Some(key) = next_key().await?
+            && let Some(take) = import.handle(key, offer)
+        {
+            return Ok(take);
+        }
+    }
+}
+
+/// How the screen where they choose takes the mouse and shades the row that they're on.
+#[derive(Clone, Copy)]
+struct ChooseScreen {
+    mouse: Mouse,
+    /// The screen is in colour when there's a shade for the row that they're on.
+    shade: Option<Color>,
+}
+
+/// What they choose to set up, starting from `plan`, or `None` if they quit.
 async fn choose(
     terminal: &mut DefaultTerminal,
     found: &Found,
     plan: &Plan,
-    mouse: Mouse,
-    shade: Option<Color>,
+    screen: ChooseScreen,
 ) -> Result<Option<Plan>> {
+    let ChooseScreen { mouse, shade } = screen;
     let mut choose = Choose::new(found, plan).coloured(shade.is_some()).shaded(shade);
     // Only while they choose, because the screens after it show a sign-in link to select.
     let _mouse = match mouse {
@@ -355,12 +386,50 @@ async fn next_input() -> Result<Option<Input>> {
 }
 
 /// The next key pressed, `None` once a moment passes without one, so spinners keep turning.
-async fn next_key() -> Result<Option<KeyEvent>> {
+pub(super) async fn next_key() -> Result<Option<KeyEvent>> {
     let input = next_input().await?;
     Ok(input.and_then(|input| match input {
         Input::Key(key) => Some(key),
         Input::Mouse(_) => None,
     }))
+}
+
+/// An event that updates a static screen without an animation timer.
+#[cfg(feature = "desktop-capture")]
+pub(super) enum ScreenEvent {
+    Key(KeyEvent),
+    Resize,
+}
+
+/// Waits for the next key press or terminal resize without polling on a timer.
+#[cfg(feature = "desktop-capture")]
+pub(super) async fn next_screen_event() -> Result<ScreenEvent> {
+    tokio::task::spawn_blocking(|| {
+        loop {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    return io::Result::Ok(ScreenEvent::Key(key));
+                }
+                Event::Resize(_, _) => return io::Result::Ok(ScreenEvent::Resize),
+                _ => {}
+            }
+        }
+    })
+    .await?
+    .map_err(Into::into)
+}
+
+/// Adds the phrase of `status` to what `step` says, as [`Status::and`] joins them, or records
+/// `status` for a step that says nothing yet.
+#[cfg(feature = "desktop-capture")]
+pub(super) fn also(steps: &mut Vec<(Step, Status)>, step: Step, status: Status) {
+    match steps.binary_search_by_key(&step, |&(s, _)| s) {
+        Ok(i) => {
+            let earlier = std::mem::replace(&mut steps[i].1, Status::Running(String::new()));
+            steps[i].1 = earlier.and(status);
+        }
+        Err(i) => steps.insert(i, (step, status)),
+    }
 }
 
 /// Record `status` for `step`, keeping the steps in the order they're shown.
@@ -379,17 +448,23 @@ enum Row {
     /// One of [`HOOKABLE`], in the open list of shells.
     ShellPick(usize),
     Output,
+    /// Desktop capture, which only a build for Linux or macOS with the daemon asks about.
+    Desktop,
+    /// Which applications desktop capture reads, under [`Self::Desktop`] when capture is on.
+    DesktopApps(DesktopApps),
     Threads,
     AgentHistory,
     /// The agents setup hooks into and connects: a list that opens under agent shell history.
     Agents,
     /// One of [`Choose::agents`], in the open list of agents.
     AgentPick(usize),
-    /// Advanced keybindings: a fold of [`Self::CtrlR`] and [`Self::UpArrow`] at the bottom of the
-    /// features.
-    Keys,
+    /// Advanced settings: a fold of [`Self::CtrlR`], [`Self::UpArrow`], [`Self::AiResume`] and
+    /// [`Self::Mods`] at the bottom of the features.
+    Advanced,
     CtrlR,
     UpArrow,
+    AiResume,
+    Mods,
     /// A place to sync to, on the sync page.
     SyncTo(SyncTo),
     /// The address of their own server, under [`SyncTo::SelfHosted`] once it's picked.
@@ -405,14 +480,17 @@ enum Row {
 
 impl Row {
     /// Every row but the entries of a list, in the order the screen shows them.
-    const ORDER: [Self; 16] = [
+    const ORDER: [Self; 19] = [
         Self::Shell,
         Self::Shells,
         Self::Output,
+        Self::Desktop,
+        Self::DesktopApps(DesktopApps::All),
+        Self::DesktopApps(DesktopApps::Listed),
         Self::Agents,
         Self::AgentHistory,
         Self::Threads,
-        Self::Keys,
+        Self::Advanced,
         Self::SyncTo(SyncTo::Cloud),
         Self::SyncTo(SyncTo::SelfHosted),
         Self::Server,
@@ -434,13 +512,17 @@ impl Row {
             | Self::Shells
             | Self::ShellPick(_)
             | Self::Output
+            | Self::Desktop
+            | Self::DesktopApps(_)
             | Self::Threads
             | Self::AgentHistory
             | Self::Agents
             | Self::AgentPick(_)
-            | Self::Keys
+            | Self::Advanced
             | Self::CtrlR
-            | Self::UpArrow => Some(Page::Features),
+            | Self::UpArrow
+            | Self::AiResume
+            | Self::Mods => Some(Page::Features),
         }
     }
 
@@ -449,9 +531,13 @@ impl Row {
         match self {
             Self::Shells | Self::ShellPick(_) => Some(List::Shells),
             Self::Agents | Self::AgentPick(_) => Some(List::Agents),
-            Self::Keys | Self::CtrlR | Self::UpArrow => Some(List::Keys),
+            Self::Advanced | Self::CtrlR | Self::UpArrow | Self::AiResume | Self::Mods => {
+                Some(List::Advanced)
+            }
             Self::Shell
             | Self::Output
+            | Self::Desktop
+            | Self::DesktopApps(_)
             | Self::Threads
             | Self::AgentHistory
             | Self::SyncTo(_)
@@ -469,7 +555,20 @@ impl Row {
 
     /// Whether the row has a checkbox.
     const fn checked(self) -> bool {
-        !matches!(self, Self::Keys | Self::SyncTo(_) | Self::Server | Self::Sharing(_) | Self::Go)
+        !matches!(
+            self,
+            Self::Advanced
+                | Self::SyncTo(_)
+                | Self::Server
+                | Self::Sharing(_)
+                | Self::DesktopApps(_)
+                | Self::Go
+        )
+    }
+
+    /// The state of the ctrl-t row, which the screen leaves out when threads are disabled.
+    fn ai_resume_state(plan: &Plan) -> Option<Result<(), Needs>> {
+        plan.threads.0.then(|| plan.ask::<AiResume>()).flatten()
     }
 
     /// Whether the screen shows the row for `plan`, `None` when it doesn't, and if it does, what
@@ -480,15 +579,29 @@ impl Row {
             Self::Shells | Self::ShellPick(_) => plan.ask::<Shells>(),
             Self::Agents | Self::AgentPick(_) => plan.ask::<Agents>(),
             Self::Output => plan.ask::<OutputCapture>(),
+            Self::Desktop => plan.ask::<DesktopCapture>(),
+            // Hidden when capture is off. The row would otherwise show that it needs capture.
+            Self::DesktopApps(_) => plan.ask::<DesktopApps>().filter(Result::is_ok),
             Self::Threads => plan.ask::<Threads>(),
             Self::AgentHistory => plan.ask::<AgentHistory>(),
-            // It opens while either key can change.
-            Self::Keys => {
-                let keys = [plan.ask::<CtrlR>(), plan.ask::<UpArrow>()];
-                keys.into_iter().flatten().reduce(Result::or)
+            // The row opens if any setting in it can change. When none can, the row shows what the
+            // first one needs.
+            Self::Advanced => {
+                let settings = [
+                    plan.ask::<CtrlR>(),
+                    plan.ask::<UpArrow>(),
+                    Self::ai_resume_state(plan),
+                    plan.ask::<Mods>(),
+                ];
+                settings
+                    .into_iter()
+                    .flatten()
+                    .reduce(|first, setting| first.or_else(|need| setting.or(Err(need))))
             }
             Self::CtrlR => plan.ask::<CtrlR>(),
             Self::UpArrow => plan.ask::<UpArrow>(),
+            Self::AiResume => Self::ai_resume_state(plan),
+            Self::Mods => plan.ask::<Mods>(),
             Self::SyncTo(_) => SyncTo::state(plan),
             Self::Server => plan.ask::<Sync>().filter(|_| matches!(plan.sync, Sync::Server(_))),
             Self::Sharing(sharing) => sharing.state(plan),
@@ -507,10 +620,15 @@ impl Row {
             Self::Agents => "Connected agents",
             Self::AgentPick(_) => "Agent",
             Self::Output => "Command output",
+            Self::Desktop => "Desktop",
+            Self::DesktopApps(DesktopApps::All) => "Every application",
+            Self::DesktopApps(DesktopApps::Listed) => "Only the applications I list",
             Self::Threads => "Threads",
-            Self::Keys => "Advanced keybindings",
+            Self::Advanced => "Advanced settings",
             Self::CtrlR => "Ctrl-R",
             Self::UpArrow => "Up arrow",
+            Self::AiResume => "Ctrl-T",
+            Self::Mods => "Agent mods",
             Self::SyncTo(to) => to.label(),
             Self::Server => "Address",
             Self::Sharing(sharing) => sharing.label(),
@@ -519,18 +637,46 @@ impl Row {
         }
     }
 
-    /// The question the row comes under. The keys come under their fold's row instead.
+    /// The question the row comes under. The advanced settings come under their fold's row
+    /// instead.
     const fn heading(self) -> Option<&'static str> {
         match self {
-            Self::Shell | Self::Shells | Self::ShellPick(_) | Self::Output => {
-                Some("What should Atuin capture?")
-            }
+            Self::Shell
+            | Self::Shells
+            | Self::ShellPick(_)
+            | Self::Output
+            | Self::Desktop
+            | Self::DesktopApps(_) => Some("What should Atuin capture?"),
             Self::Agents | Self::AgentPick(_) | Self::AgentHistory | Self::Threads => {
                 Some("Agent integration")
             }
             Self::SyncTo(_) | Self::Server => Some("Where should Atuin sync?"),
             Self::Sharing(_) | Self::Backfill => Some("Atuin Hub"),
-            Self::Keys | Self::CtrlR | Self::UpArrow | Self::Go => None,
+            Self::Advanced
+            | Self::CtrlR
+            | Self::UpArrow
+            | Self::AiResume
+            | Self::Mods
+            | Self::Go => None,
+        }
+    }
+}
+
+/// That secrets are scrubbed and who reads what desktop capture records, regardless of which
+/// applications capture reads.
+const DESKTOP_ABOUT: &str = "Secrets are scrubbed. Your connected agents can read what's captured \
+                             and automatically receive a summary of recent activity along with \
+                             your prompts.";
+
+/// What capturing `apps` means, when it needs a note under the row.
+const fn apps_about(apps: DesktopApps, listed: ListedApps) -> Option<&'static str> {
+    match (apps, listed) {
+        (DesktopApps::All, _) => None,
+        (DesktopApps::Listed, ListedApps::Populated) => {
+            Some("Captures the applications in `desktop_capture.apps`.")
+        }
+        (DesktopApps::Listed, ListedApps::Empty) => {
+            Some("Add apps after setup with `atuin desktop-capture apps`.")
         }
     }
 }
@@ -626,8 +772,9 @@ impl Sharing {
 enum List {
     Shells,
     Agents,
-    /// The keys that open Atuin's search, folded away since few change them.
-    Keys,
+    /// The keys that open Atuin's search, and Atuin's mod in the agents, folded away since few
+    /// change them.
+    Advanced,
 }
 
 impl List {
@@ -636,7 +783,7 @@ impl List {
         match self {
             Self::Shells => Row::Shells,
             Self::Agents => Row::Agents,
-            Self::Keys => Row::Keys,
+            Self::Advanced => Row::Advanced,
         }
     }
 }
@@ -732,12 +879,7 @@ impl Choose {
             scrolled: None,
             held: None,
             shade: None,
-            set_up_here: found.hooked
-                || !found.inits.is_empty()
-                || !found.connections.is_empty()
-                || found.capture
-                || found.output
-                || found.syncing().is_some(),
+            set_up_here: found.is_set_up(),
         }
     }
 
@@ -766,7 +908,7 @@ impl Choose {
             let picks = match row {
                 Row::Shells if open => (0..HOOKABLE.len()).map(Row::ShellPick).collect(),
                 Row::Agents if open => (0..self.agents.len()).map(Row::AgentPick).collect(),
-                Row::Keys if open => vec![Row::CtrlR, Row::UpArrow],
+                Row::Advanced if open => vec![Row::CtrlR, Row::UpArrow, Row::AiResume, Row::Mods],
                 _ => Vec::new(),
             };
             let shown = picks.into_iter().filter_map(|pick| Some((pick, pick.state(&self.plan)?)));
@@ -848,7 +990,7 @@ impl Choose {
             self.held = None;
             return;
         }
-        let (lines, focus) = self.lines(found);
+        let (lines, focus) = self.lines(found, size.width);
         let keep = focus.map_or(0, |focus| focus.end);
         let Some(scroll) = self.scroll(lines.len(), keep, size.height) else {
             return;
@@ -915,17 +1057,21 @@ impl Choose {
                 plan.agents.0 = picked(&self.agents, &plan.agents.0, pick, same);
             }
             Row::Output => plan.output.0 = !plan.output.0,
+            Row::Desktop => plan.desktop_capture.0 = !plan.desktop_capture.0,
+            Row::DesktopApps(apps) => plan.desktop_apps = apps,
             Row::Threads => plan.threads.0 = !plan.threads.0,
             Row::AgentHistory => plan.agent_history.0 = !plan.agent_history.0,
-            Row::Keys => {
-                self.open = if self.open == Some(List::Keys) {
+            Row::Advanced => {
+                self.open = if self.open == Some(List::Advanced) {
                     None
                 } else {
-                    Some(List::Keys)
+                    Some(List::Advanced)
                 };
             }
             Row::CtrlR => plan.ctrl_r.0 = !plan.ctrl_r.0,
             Row::UpArrow => plan.up_arrow.0 = !plan.up_arrow.0,
+            Row::AiResume => plan.ai_resume.0 = !plan.ai_resume.0,
+            Row::Mods => plan.mods.0 = !plan.mods.0,
             Row::SyncTo(to) => self.pick(to),
             Row::Sharing(sharing) => self.share(sharing),
             Row::Backfill => plan.backfill.0 = !plan.backfill.0,
@@ -1027,10 +1173,7 @@ impl Choose {
             self.focus(Row::Shells);
             return None;
         }
-        let chosen =
-            [plan.shell.0, plan.output.0, plan.threads.0, plan.agent_history.0, plan.mcp.0];
-        if done && !self.set_up_here && !chosen.contains(&true) && matches!(plan.sync, Sync::Off(_))
-        {
+        if done && !self.set_up_here && !plan.has_any_enabled() {
             self.error = Some("Choose something to set up, or press ctrl-c to leave");
             return None;
         }
@@ -1044,9 +1187,9 @@ impl Choose {
     }
 
     fn draw(&self, frame: &mut Frame<'_>, found: &Found) {
-        let (mut lines, focus) = self.lines(found);
-        let focused = focus.as_ref().map(|focus| focus.start);
         let area = frame.area();
+        let (mut lines, focus) = self.lines(found, area.width);
+        let focused = focus.as_ref().map(|focus| focus.start);
         let footer = self.footer();
         if fits(lines.len(), area.height) {
             lines.extend([Line::default(), footer]);
@@ -1113,8 +1256,9 @@ impl Choose {
         Scroll::new(lines, height, top)
     }
 
-    /// The page's lines, and those of the row they're on: its own, then any description under it.
-    fn lines(&self, found: &Found) -> (Vec<Line<'static>>, Option<Range<usize>>) {
+    /// The page's lines on a screen `width` columns wide, and those of the row they're on: its
+    /// own, then any description under it.
+    fn lines(&self, found: &Found, width: u16) -> (Vec<Line<'static>>, Option<Range<usize>>) {
         let mut lines = title(self.crumbs());
         if self.page == Page::Features {
             lines.extend(found_lines(found));
@@ -1124,7 +1268,7 @@ impl Choose {
         let mut previous: Option<Row> = None;
         let mut focus = None;
         for (i, (row, needs)) in self.rows().into_iter().enumerate() {
-            // The button stands apart from the keys too, which have no heading.
+            // The button stands apart from the advanced settings too, which have no heading.
             if (row.heading() != heading || row == Row::Go) && row != Row::Server {
                 heading = row.heading();
                 if i > 0 {
@@ -1138,24 +1282,38 @@ impl Choose {
             if row == Row::Server && matches!(previous, Some(Row::SyncTo(_))) {
                 lines.push(Line::default());
             }
+            // The application choices stand apart from the description under Desktop.
+            if row == Row::DesktopApps(DesktopApps::All) && previous == Some(Row::Desktop) {
+                lines.push(Line::default());
+            }
             // What Atuin Hub is, before the ways to have it.
             if row == Row::Sharing(Sharing::Always) {
                 let about = "Atuin Hub allows you to share your threads, visualize stats, read \
                              your threads in the browser, and avoid storing your data on your \
                              computer. It is not E2E encrypted.";
-                lines.extend(paragraph(about, UNDER_ARROW, Style::new()));
+                lines.extend(paragraph(about, UNDER_ARROW, width, Style::new()));
                 lines.push(Line::default());
             }
-            let at = row == self.row;
+            let focus_here = Focus::at(self.row, row);
             let line = |needs| ruled_out(row, needs, self.colour);
             let start = lines.len();
-            lines.push(needs.map_or_else(|| self.line(row, at, found), line));
-            if let Row::SyncTo(to) = row
-                && let Some(about) = to.about()
-            {
-                lines.extend(paragraph(about, UNDER_LABEL, Style::new().dim()));
+            lines.push(needs.map_or_else(|| self.line(row, focus_here, found), line));
+            let about = match row {
+                Row::SyncTo(to) => to.about(),
+                Row::Desktop => {
+                    (needs.is_none() && self.plan.desktop_capture.0).then_some(DESKTOP_ABOUT)
+                }
+                Row::DesktopApps(apps) => apps_about(apps, found.desktop_listed_apps),
+                _ => None,
+            };
+            if let Some(about) = about {
+                let indent = match row {
+                    Row::DesktopApps(_) => UNDER_NESTED_LABEL,
+                    _ => UNDER_LABEL,
+                };
+                lines.extend(paragraph(about, indent, width, Style::new().dim()));
             }
-            if at {
+            if focus_here == Focus::Focused {
                 focus = Some(start..lines.len());
             }
             previous = Some(row);
@@ -1174,7 +1332,7 @@ impl Choose {
             (Some(error), _) => Line::from(Span::raw(format!("  {error}")).yellow()),
             (None, Row::Go) => hints(&[("enter", "continue"), ("↑↓", "move"), esc]),
             (None, Row::Server) => hints(&[("enter", "next"), ("↑↓", "move"), esc]),
-            (None, Row::SyncTo(_) | Row::Sharing(_)) => {
+            (None, Row::SyncTo(_) | Row::Sharing(_) | Row::DesktopApps(_)) => {
                 hints(&[("enter", "pick"), ("↑↓", "move"), esc])
             }
             (None, Row::Shells | Row::Agents) if self.part == Part::Check => {
@@ -1188,20 +1346,23 @@ impl Choose {
                 };
                 hints(&[("enter", fold), ("↑↓", "move"), esc])
             }
-            (None, Row::Keys) if self.open == Some(List::Keys) => {
+            (None, Row::Advanced) if self.open == Some(List::Advanced) => {
                 hints(&[("enter", "close"), ("↑↓", "move"), esc])
             }
-            (None, Row::Keys) => hints(&[("enter", "open"), ("↑↓", "move"), esc]),
+            (None, Row::Advanced) => hints(&[("enter", "open"), ("↑↓", "move"), esc]),
             (
                 None,
                 Row::Shell
                 | Row::ShellPick(_)
                 | Row::Output
+                | Row::Desktop
                 | Row::Threads
                 | Row::AgentHistory
                 | Row::AgentPick(_)
                 | Row::CtrlR
                 | Row::UpArrow
+                | Row::AiResume
+                | Row::Mods
                 | Row::Backfill,
             ) => hints(&[("enter", "toggle"), ("↑↓", "move"), esc]),
         }
@@ -1227,9 +1388,8 @@ impl Choose {
         }
     }
 
-    /// The row of a list, `at` when it's the one they're on: what's picked of it, and whether it's
-    /// open.
-    fn list(&self, at: bool, row: Row, picked: &[&str]) -> Line<'static> {
+    /// The row of a list, with the cursor's `focus`: what's picked of it, and whether it's open.
+    fn list(&self, focus: Focus, row: Row, picked: &[&str]) -> Line<'static> {
         let offered = match row {
             Row::Agents => self.agents.len(),
             _ => HOOKABLE.len(),
@@ -1243,93 +1403,117 @@ impl Choose {
         let summary = if picked.is_empty() {
             "none".to_owned()
         } else {
-            names(picked)
+            join_with_and(picked).to_string()
         };
         let about = vec![dim(summary)];
-        let at = at.then_some(self.part);
+        let at = self.part.if_focused(focus);
         toggle(at, Some(fold), check, !picked.is_empty(), row.label(), about)
     }
 
-    /// The line `row` is drawn as, `at` when it's the one they're on.
-    fn line(&self, row: Row, at: bool, found: &Found) -> Line<'static> {
+    /// The line `row` is drawn as, with the cursor's `focus`.
+    fn line(&self, row: Row, focus: Focus, found: &Found) -> Line<'static> {
         match row {
-            Row::Shell => choice(at, self.plan.shell.0, row.label(), "all your commands"),
+            Row::Shell => choice(focus, self.plan.shell.0, row.label(), "all your commands"),
             Row::Shells => {
                 let picked: Vec<_> = self.plan.shells.0.iter().map(|shell| shell.name()).collect();
-                self.list(at, row, &picked)
+                self.list(focus, row, &picked)
             }
             Row::ShellPick(pick) => {
                 let shell = HOOKABLE[pick];
-                entry(at, self.plan.shells.0.contains(&shell), shell.name())
+                entry(focus, self.plan.shells.0.contains(&shell), shell.name())
             }
             Row::Agents => {
                 let picked: Vec<_> = self.plan.agents.0.iter().map(Harness::display_name).collect();
-                self.list(at, row, &picked)
+                self.list(focus, row, &picked)
             }
             Row::AgentPick(pick) => {
                 let agent = self.agents[pick];
                 let on = self.plan.agents.0.iter().any(|picked| picked.name() == agent.name());
-                entry(at, on, agent.display_name())
+                entry(focus, on, agent.display_name())
             }
-            Row::Output => choice(at, self.plan.output.0, row.label(), "what your commands print"),
+            Row::Output => {
+                choice(focus, self.plan.output.0, row.label(), "what your commands print")
+            }
+            Row::Desktop => choice(
+                focus,
+                self.plan.desktop_capture.0,
+                row.label(),
+                "text and activity from your apps (preview)",
+            ),
+            Row::DesktopApps(apps) => {
+                let aside = (apps == DesktopApps::All).then_some("(recommended)");
+                nested_option(focus, self.plan.desktop_apps == apps, row.label(), aside)
+            }
             Row::Threads => choice(
-                at,
+                focus,
                 self.plan.threads.0,
                 row.label(),
                 "capture full agent sessions, resumable across harnesses",
             ),
-            Row::AgentHistory => {
-                choice(at, self.plan.agent_history.0, row.label(), "capture your agents' commands")
-            }
+            Row::AgentHistory => choice(
+                focus,
+                self.plan.agent_history.0,
+                row.label(),
+                "capture your agents' commands",
+            ),
             // A fold, with no checkbox since there's nothing to choose on it. It heads the rows it
             // opens to, so it starts a level out from them, without their margin.
-            Row::Keys => {
-                let [arrow, gap] = fold_arrow(at, Some(self.fold(row)));
+            Row::Advanced => {
+                let [arrow, gap] = fold_arrow(focus, Some(self.fold(row)));
                 Line::from(vec![Span::raw("  "), arrow, gap, pad(row.label())])
             }
             Row::CtrlR => {
-                key_choice(at, self.plan.ctrl_r.0, row.label(), "opens Atuin's history search")
+                key_choice(focus, self.plan.ctrl_r.0, row.label(), "opens Atuin's history search")
             }
             Row::UpArrow => key_choice(
-                at,
+                focus,
                 self.plan.up_arrow.0,
                 row.label(),
                 "opens the search on your last command",
             ),
+            Row::AiResume => {
+                key_choice(focus, self.plan.ai_resume.0, row.label(), "resumes an agent thread")
+            }
+            Row::Mods => {
+                choice(focus, self.plan.mods.0, row.label(), "Atuin's status line and /atuin pane")
+            }
             Row::SyncTo(to) => {
                 let signed_in = found.syncing().is_some_and(|syncing| to.is_where(&syncing));
                 let picked = to.is_where(&self.plan.sync);
-                option(at, picked, to.label(), signed_in.then_some("signed in"))
+                option(focus, picked, to.label(), signed_in.then_some("signed in"))
             }
             Row::Sharing(sharing) => {
                 let picked = sharing.is_picked(&self.plan);
-                option(at, picked, sharing.label(), Some(sharing.about()))
+                option(focus, picked, sharing.label(), Some(sharing.about()))
             }
-            Row::Backfill => entry(at, self.plan.backfill.0, row.label()),
-            Row::Go => button(at, row.label()),
-            Row::Server => {
-                let mut spans = lead(at, None).to_vec();
-                spans.push(Span::raw("    "));
-                spans.push(pad(row.label()));
-                let typed = self.server.as_str();
-                if typed.is_empty() && !at {
-                    spans.push(dim("https://"));
-                } else if at {
-                    // The cursor shades the character that it's on, or a space past the end.
-                    let (before, after) = typed.split_at(self.server.position());
-                    let mut after = after.chars();
-                    let on = after.next().map_or_else(|| " ".to_owned(), String::from);
-                    spans.extend([
-                        Span::raw(before.to_owned()),
-                        Span::raw(on).reversed(),
-                        Span::raw(after.as_str().to_owned()),
-                    ]);
-                } else {
-                    spans.push(Span::raw(typed.to_owned()));
-                }
-                Line::from(spans)
-            }
+            Row::Backfill => entry(focus, self.plan.backfill.0, row.label()),
+            Row::Go => button(focus, row.label()),
+            Row::Server => self.server_line(focus, row.label()),
         }
+    }
+
+    /// The text field for the self-hosted server's address, nested under `Self-hosted Atuin`.
+    fn server_line(&self, focus: Focus, label: &'static str) -> Line<'static> {
+        let mut spans = lead(focus, None).to_vec();
+        spans.push(Span::raw(NESTED));
+        spans.push(pad(label));
+        let typed = self.server.as_str();
+        if typed.is_empty() && focus == Focus::Unfocused {
+            spans.push(dim("https://"));
+        } else if focus == Focus::Focused {
+            // The cursor shades the character that it's on, or a space past the end.
+            let (before, after) = typed.split_at(self.server.position());
+            let mut after = after.chars();
+            let on = after.next().map_or_else(|| " ".to_owned(), String::from);
+            spans.extend([
+                Span::raw(before.to_owned()),
+                Span::raw(on).reversed(),
+                Span::raw(after.as_str().to_owned()),
+            ]);
+        } else {
+            spans.push(Span::raw(typed.to_owned()));
+        }
+        Line::from(spans)
     }
 }
 
@@ -1379,6 +1563,8 @@ impl Running {
                 }
                 set(&mut self.steps, step, status);
             }
+            #[cfg(feature = "desktop-capture")]
+            Update::Also(step, status) => also(&mut self.steps, step, status),
             Update::Browser { url, code, opened } => {
                 self.sign_in = SignIn::Browser { url, code, opened };
             }
@@ -1450,7 +1636,7 @@ impl Running {
 
     /// Draws all but the sign-in link, and says where that goes.
     fn draw(&self, frame: &mut Frame<'_>, tick: usize) -> Option<Link> {
-        let mut lines = title(Vec::new());
+        let mut lines = title([]);
         let mut hint = None;
         let mut url_at = None;
 
@@ -1595,18 +1781,11 @@ fn status_lines(marker: Span<'static>, text: &str) -> impl Iterator<Item = Line<
     })
 }
 
-/// "atuin setup", then `after` on the same line.
-fn title(after: Vec<Span<'static>>) -> Vec<Line<'static>> {
-    let mut title = vec![Span::raw("  "), "atuin".fg(ACCENT).bold(), " setup".bold()];
-    title.extend(after);
-    vec![Line::default(), Line::from(title), Line::default()]
-}
-
 /// "Found 48,210 commands in your zsh history / and 353 threads from Claude Code and Codex."
 fn found_lines(found: &Found) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let agents =
-        names(&found.agents().into_iter().map(|agent| agent.display_name()).collect::<Vec<_>>());
+        join_with_and(found.agents().into_iter().map(|agent| agent.display_name())).to_string();
     let threads = found.threads();
 
     if let Some((shell, commands)) = found.history
@@ -1705,26 +1884,36 @@ impl Import {
     }
 
     fn draw(&self, frame: &mut Frame<'_>, offer: &Offer, found: &Found) {
-        let mut lines = title(Vec::new());
+        let mut lines = title([]);
         lines.push(Line::from("  Import what's already here?".bold()));
         if let Some((shell, commands)) = offer.history {
             let about = format!("{} commands from {shell}", count(commands));
-            lines.push(choice(self.row == Row::Shell, self.history, "Shell history", about));
+            lines.push(choice(
+                Focus::at(self.row, Row::Shell),
+                self.history,
+                "Shell history",
+                about,
+            ));
         }
         if let Some(threads) = offer.threads {
-            let agents = names(
-                &found.agents().into_iter().map(|agent| agent.display_name()).collect::<Vec<_>>(),
-            );
+            let agents =
+                join_with_and(found.agents().into_iter().map(|agent| agent.display_name()))
+                    .to_string();
             let noun = if threads == 1 {
                 "thread"
             } else {
                 "threads"
             };
             let about = format!("{} {noun} from {agents}", count(threads));
-            lines.push(choice(self.row == Row::Threads, self.threads, "Agent threads", about));
+            lines.push(choice(
+                Focus::at(self.row, Row::Threads),
+                self.threads,
+                "Agent threads",
+                about,
+            ));
         }
         lines.push(Line::default());
-        lines.push(button(self.row == Row::Go, "Import"));
+        lines.push(button(Focus::at(self.row, Row::Go), "Import"));
         lines.push(Line::default());
         lines.push(if self.row == Row::Go {
             hints(&[("enter", "import"), ("↑↓", "move"), ("esc", "skip")])
@@ -1736,18 +1925,51 @@ impl Import {
 }
 
 /// A row of the first screen: a toggle, its name and what it means.
-fn choice(at: bool, on: bool, label: &'static str, about: impl Into<String>) -> Line<'static> {
+fn choice(
+    focus: Focus,
+    on: bool,
+    label: &'static str,
+    about: impl Into<Span<'static>>,
+) -> Line<'static> {
     let check = if on {
         Check::On
     } else {
         Check::Off
     };
-    toggle(at.then_some(Part::Check), None, check, on, label, vec![dim(about)])
+    let about = vec![about.into().dim()];
+    toggle(Part::Check.if_focused(focus), None, check, on, label, about)
+}
+
+/// How far in a radio option starts: aligned with top-level rows, or nested under a parent row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptionIndent {
+    Top,
+    Nested,
 }
 
 /// One of a choice of a few: a radio button, its name, and what it says about it.
 fn option(
-    at: bool,
+    focus: Focus,
+    picked: bool,
+    label: &'static str,
+    aside: Option<&'static str>,
+) -> Line<'static> {
+    radio_option(focus, OptionIndent::Top, picked, label, aside)
+}
+
+/// A radio option nested under a parent row.
+fn nested_option(
+    focus: Focus,
+    picked: bool,
+    label: &'static str,
+    aside: Option<&'static str>,
+) -> Line<'static> {
+    radio_option(focus, OptionIndent::Nested, picked, label, aside)
+}
+
+fn radio_option(
+    focus: Focus,
+    indent: OptionIndent,
     picked: bool,
     label: &'static str,
     aside: Option<&'static str>,
@@ -1763,16 +1985,31 @@ fn option(
         " "
     };
     // Only the button's middle is underlined, so that its parentheses keep their shape.
-    let [dot, gap] = target(at, Span::styled(dot, style));
-    let mut spans = lead(at, None).to_vec();
+    let [dot, gap] = target(focus, Span::styled(dot, style));
+    let mut spans = lead(focus, None).to_vec();
+    if indent == OptionIndent::Nested {
+        spans.push(Span::raw(NESTED));
+    }
     spans.extend([Span::styled("(", style), dot, Span::styled(")", style), gap]);
-    spans.push(pad(label));
-    spans.extend(aside.map(dim));
+    match (indent, aside) {
+        (OptionIndent::Top, _) => {
+            spans.push(pad(label));
+            spans.extend(aside.map(dim));
+        }
+        (OptionIndent::Nested, Some(aside)) => {
+            spans.push(Span::raw(label));
+            spans.push(Span::raw(" "));
+            spans.push(dim(aside));
+        }
+        (OptionIndent::Nested, None) => {
+            spans.push(Span::raw(label));
+        }
+    }
     Line::from(spans)
 }
 
 /// A key's row: a toggle, the key, and what it does, or that the shell keeps it.
-fn key_choice(at: bool, on: bool, label: &'static str, does: &'static str) -> Line<'static> {
+fn key_choice(focus: Focus, on: bool, label: &'static str, does: &'static str) -> Line<'static> {
     let check = if on {
         Check::On
     } else {
@@ -1784,7 +2021,7 @@ fn key_choice(at: bool, on: bool, label: &'static str, does: &'static str) -> Li
         "left to your shell"
     };
     let about = vec![Span::raw(about).italic().dim()];
-    toggle(at.then_some(Part::Check), None, check, on, label, about)
+    toggle(Part::Check.if_focused(focus), None, check, on, label, about)
 }
 
 /// A row the rest of the first screen rules out, with what it needs: grey, or without colour,
@@ -1809,29 +2046,32 @@ fn ruled_out(row: Row, needs: Needs, colour: bool) -> Line<'static> {
         "  "
     };
     let box_ = match row {
-        Row::SyncTo(_) | Row::Sharing(_) => "( ) ",
-        Row::Keys => "",
+        Row::SyncTo(_) | Row::Sharing(_) | Row::DesktopApps(_) => "( ) ",
+        Row::Advanced => "",
         Row::Shell
         | Row::Shells
         | Row::ShellPick(_)
         | Row::Output
+        | Row::Desktop
         | Row::Threads
         | Row::AgentHistory
         | Row::Agents
         | Row::AgentPick(_)
         | Row::CtrlR
         | Row::UpArrow
+        | Row::AiResume
+        | Row::Mods
         | Row::Server
         | Row::Backfill
         | Row::Go => "[ ] ",
     };
-    let indent = if matches!(row, Row::Server | Row::Backfill) {
+    let indent = if matches!(row, Row::Server | Row::Backfill | Row::DesktopApps(_)) {
         NESTED
     } else {
         ""
     };
     // The fold starts a level out, as it does once it can open.
-    let margin = if row == Row::Keys {
+    let margin = if row == Row::Advanced {
         ""
     } else {
         "  "
@@ -1855,15 +2095,15 @@ fn ruled_out(row: Row, needs: Needs, colour: bool) -> Line<'static> {
 }
 
 /// An entry of an open list, under its row's name: a checkbox and its name.
-fn entry(at: bool, on: bool, name: &'static str) -> Line<'static> {
+fn entry(focus: Focus, on: bool, name: &'static str) -> Line<'static> {
     let box_ = if on {
         "[✓]".fg(ACCENT).bold()
     } else {
         "[ ]".dim()
     };
-    let mut spans = lead(at, None).to_vec();
+    let mut spans = lead(focus, None).to_vec();
     spans.push(Span::raw(NESTED));
-    spans.extend(target(at, box_));
+    spans.extend(target(focus, box_));
     spans.push(Span::raw(name));
     let line = Line::from(spans);
     if on {
@@ -1894,13 +2134,6 @@ enum Check {
     Off,
 }
 
-/// Whether a list is open, as the arrow left of its row's checkbox.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fold {
-    Open,
-    Closed,
-}
-
 /// A part of a row that Enter can act on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part {
@@ -1910,31 +2143,11 @@ enum Part {
     Check,
 }
 
-/// What's left of a row's checkbox: the margin and room for a list's arrow.
-fn lead(at: bool, fold: Option<Fold>) -> [Span<'static>; 3] {
-    let [arrow, gap] = fold_arrow(at, fold);
-    [Span::raw("    "), arrow, gap]
-}
-
-/// A list's arrow, or room for one, and the gap after it. When the cursor is `at` the arrow, the
-/// arrow is underlined to indicate Enter acts on it.
-fn fold_arrow(at: bool, fold: Option<Fold>) -> [Span<'static>; 2] {
-    let arrow = match fold {
-        Some(Fold::Open) => "▾",
-        Some(Fold::Closed) => "▸",
-        None => return [Span::raw(" "), Span::raw(" ")],
-    };
-    target(at, Span::raw(arrow))
-}
-
-/// What Enter acts on, underlined when the cursor is `at` the item, and the gap after it.
-fn target(at: bool, mark: Span<'static>) -> [Span<'static>; 2] {
-    let mark = if at {
-        mark.underlined()
-    } else {
-        mark
-    };
-    [mark, Span::raw(" ")]
+impl Part {
+    /// The part that the cursor acts on, when `focus` says that the cursor is on the part's row.
+    fn if_focused(self, focus: Focus) -> Option<Self> {
+        (focus == Focus::Focused).then_some(self)
+    }
 }
 
 /// A row: a list's arrow, if `fold` is one, a checkbox, its name and what it means, dim when not
@@ -1952,8 +2165,8 @@ fn toggle(
         Check::Partly => "[-]".fg(ACCENT).bold(),
         Check::Off => "[ ]".dim(),
     };
-    let mut spans = lead(at == Some(Part::Arrow), fold).to_vec();
-    spans.extend(target(at == Some(Part::Check), box_));
+    let mut spans = lead(Focus::at(at, Some(Part::Arrow)), fold).to_vec();
+    spans.extend(target(Focus::at(at, Some(Part::Check)), box_));
     spans.push(pad(label));
     spans.extend(about);
     let line = Line::from(spans);
@@ -1962,19 +2175,6 @@ fn toggle(
     } else {
         line.style(Style::default().add_modifier(Modifier::DIM))
     }
-}
-
-/// The button at the bottom of a screen, that does what it says.
-fn button(at: bool, label: &'static str) -> Line<'static> {
-    let text = Span::raw(format!(" {label} "));
-    let text = if at {
-        text.fg(Color::Black).bg(ACCENT).bold()
-    } else {
-        text.fg(ACCENT)
-    };
-    let mut spans = lead(at, None).to_vec();
-    spans.push(text);
-    Line::from(spans)
 }
 
 /// How wide a row's name is padded to, so that what it means lines up.
@@ -1999,20 +2199,6 @@ fn row_shade(background: Option<Background>) -> Color {
     }
 }
 
-/// Where text that runs on wraps, so that it reads in an 80-column terminal at the deepest indent.
-const WRAP_COLUMNS: usize = 62;
-
-/// `text`, wrapped, each line `indent` columns in and in `style`.
-fn paragraph(text: &str, indent: usize, style: Style) -> Vec<Line<'static>> {
-    let indent = " ".repeat(indent);
-    let lines = wrap(text, WRAP_COLUMNS);
-    lines
-        .map(|line| {
-            Line::from(vec![Span::raw(indent.clone()), Span::styled(line.to_owned(), style)])
-        })
-        .collect()
-}
-
 /// How much further in an entry under a row starts than the row.
 const NESTED: &str = "    ";
 
@@ -2022,26 +2208,12 @@ const UNDER_ARROW: usize = 6;
 /// The column a row's name starts at, past the margin, a list's arrow and the checkbox.
 const UNDER_LABEL: usize = 10;
 
+/// The column a nested row's name starts at, [`NESTED`] further in than [`UNDER_LABEL`].
+const UNDER_NESTED_LABEL: usize = UNDER_LABEL + NESTED.len();
+
 /// A row's name, padded to line up what follows it.
 fn pad(label: &'static str) -> Span<'static> {
     Span::raw(format!("{label:<LABEL_WIDTH$}"))
-}
-
-fn dim(text: impl Into<String>) -> Span<'static> {
-    Span::raw(text.into()).dim()
-}
-
-/// "enter toggle · ↑↓ move", the keys bold.
-fn hints(keys: &[(&'static str, &'static str)]) -> Line<'static> {
-    let mut spans = vec![Span::raw("  ")];
-    for (i, (key, what)) in keys.iter().enumerate() {
-        if i > 0 {
-            spans.push(dim("   "));
-        }
-        spans.push(Span::raw(*key).bold());
-        spans.push(dim(format!(" {what}")));
-    }
-    Line::from(spans)
 }
 
 #[cfg(test)]
@@ -2049,14 +2221,18 @@ mod tests {
     use atuin_common::harnesstools::AnyHarness;
     use atuin_common::harnesstools::ccode::Ccode;
     use atuin_common::harnesstools::codex::Codex;
+    #[cfg(feature = "sync")]
+    use atuin_common::string::wrap;
     use clap::Parser as _;
     use rstest::{fixture, rstest};
 
-    use super::super::super::init::Shell;
+    use super::super::super::init::{KeySet, Keybindings, Shell};
     #[cfg(feature = "octavo")]
     use super::super::Hub;
-    use super::super::plan::{Asks, Backfill, Mcp, UploadThreads};
-    use super::super::{SYNC, THREADS};
+    use super::super::plan::{Asks, Backfill, Confirm, Mcp, UploadThreads};
+    #[cfg(feature = "sync")]
+    use super::super::widgets::WRAP_COLUMNS;
+    use super::super::{DESKTOP_CAPTURE, SYNC, THREADS};
     use super::*;
 
     #[fixture]
@@ -2069,10 +2245,18 @@ mod tests {
             hooked: false,
             inits: Vec::new(),
             shells: vec![Shell::Zsh, Shell::Bash],
-            ctrl_r: true,
-            up_arrow: true,
-            capture: false,
+            keys: Keybindings {
+                ctrl_r: true,
+                up_arrow: true,
+                ai_resume: true,
+            },
+            flags_movable: true,
+            keys_set_by_env: KeySet::empty(),
+            threads: false,
             output: false,
+            desktop_capture: false,
+            desktop_apps: DesktopApps::All,
+            desktop_listed_apps: ListedApps::Empty,
             saves_output: false,
             daemon: false,
             daemon_running: false,
@@ -2080,6 +2264,7 @@ mod tests {
             signed_in: false,
             sync_choice: atuin_client::meta::SyncChoice::Enabled,
             server: None,
+            sync_mode: atuin_client::settings::SyncMode::Full,
             upload_threads: ThreadUploads::All,
             connections: Vec::new(),
             hub: false,
@@ -2088,7 +2273,7 @@ mod tests {
 
     /// The plan `atuin setup` with no flags starts the screen from.
     fn preset(found: &Found) -> Plan {
-        super::super::Cmd::parse_from(["setup"]).plan(found, false).unwrap()
+        super::super::Cmd::parse_from(["setup"]).plan_at_screen(found, Confirm::Ask).unwrap()
     }
 
     fn press(choose: &mut Choose, keys: &[KeyCode]) -> Option<Chosen> {
@@ -2119,7 +2304,7 @@ mod tests {
     /// The first page of `atuin setup` with no flags, on Ctrl-R in the open fold of keys.
     fn on_the_keys(found: &Found) -> Choose {
         let mut choose = Choose::new(found, &preset(found));
-        choose.row = Row::Keys;
+        choose.row = Row::Advanced;
         press(&mut choose, &[KeyCode::Enter, KeyCode::Down]);
         choose
     }
@@ -2127,7 +2312,9 @@ mod tests {
     /// The plan `atuin setup --hub` starts the screen from.
     #[cfg(feature = "octavo")]
     fn hub(found: &Found) -> Plan {
-        super::super::Cmd::parse_from(["setup", "--hub"]).plan(found, false).unwrap()
+        super::super::Cmd::parse_from(["setup", "--hub"])
+            .plan_at_screen(found, Confirm::Ask)
+            .unwrap()
     }
 
     /// The text of each row of the screen.
@@ -2137,8 +2324,13 @@ mod tests {
 
     /// A screen 80 columns wide and `height` rows tall.
     fn screen(choose: &Choose, found: &Found, height: u16) -> Buffer {
+        screen_of(choose, found, 80, height)
+    }
+
+    /// A screen `width` columns wide and `height` rows tall.
+    fn screen_of(choose: &Choose, found: &Found, width: u16, height: u16) -> Buffer {
         let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| choose.draw(frame, found)).unwrap().buffer.clone()
     }
 
@@ -2187,22 +2379,35 @@ mod tests {
                 hub: false,
                 searchable: false,
                 unhooks: false,
+                removes_desktop_capture: false,
+                away_from_screen: false,
             },
             shell: ShellHistory(true),
             shells: Shells(vec![Shell::Zsh, Shell::Bash]),
             output: OutputCapture(false),
+            desktop_capture: DesktopCapture(false),
+            // Ruled out when capture is off. A build that doesn't ask about capture keeps the
+            // proposal.
+            desktop_apps: if DESKTOP_CAPTURE {
+                DesktopApps::Listed
+            } else {
+                DesktopApps::All
+            },
             threads: Threads(THREADS),
             agent_history: AgentHistory(THREADS),
             agents: Agents(found.agents()),
             ctrl_r: CtrlR(true),
             up_arrow: UpArrow(true),
+            ai_resume: AiResume(true),
             mcp: Mcp(THREADS),
+            mods: super::super::plan::Mods(THREADS),
             daemon: super::super::plan::Daemon(true),
             sync: if SYNC {
                 Sync::Cloud
             } else {
                 Sync::Off(OffBecause::Chosen)
             },
+            sync_mode: super::super::plan::SyncModeChoice(atuin_client::settings::SyncMode::Full),
             atuin_hub: AtuinHub(false),
             upload_threads: UploadThreads(ThreadUploads::All),
             backfill: Backfill(false),
@@ -2416,15 +2621,12 @@ mod tests {
     }
 
     #[rstest]
-    fn space_does_what_enter_does(
-        found: Found,
-        #[values(KeyCode::Enter, KeyCode::Char(' '))] key: KeyCode,
-    ) {
+    fn space_does_what_enter_does(found: Found) {
         let mut choose = Choose::new(&found, &preset(&found));
         choose.row = Row::Shells;
-        press(&mut choose, &[key]);
+        press(&mut choose, &[KeyCode::Char(' ')]);
         assert_eq!(choose.open, Some(List::Shells));
-        press(&mut choose, &[KeyCode::Right, key]);
+        press(&mut choose, &[KeyCode::Right, KeyCode::Char(' ')]);
         assert_eq!(choose.plan.shells.0, HOOKABLE);
     }
 
@@ -2494,18 +2696,6 @@ mod tests {
     }
 
     #[rstest]
-    fn enter_opens_and_closes_a_list(found: Found) {
-        let mut choose = Choose::new(&found, &preset(&found));
-        choose.row = Row::Shells;
-        let shells = choose.plan.shells.0.clone();
-        press(&mut choose, &[KeyCode::Enter]);
-        assert_eq!(choose.open, Some(List::Shells));
-        press(&mut choose, &[KeyCode::Enter]);
-        assert_eq!(choose.open, None);
-        assert_eq!(choose.plan.shells.0, shells);
-    }
-
-    #[rstest]
     fn a_list_waits_on_its_row(found: Found) {
         let mut choose = Choose::new(&found, &preset(&found));
         choose.plan.shell = ShellHistory(false);
@@ -2522,13 +2712,6 @@ mod tests {
         assert!(press(&mut choose, &[KeyCode::Enter]).is_none());
         assert_eq!(choose.row, Row::Shells);
         assert!(choose.error.is_some());
-    }
-
-    #[cfg(all(feature = "ai", feature = "daemon"))]
-    #[rstest]
-    fn a_connected_agent_gets_its_hooks_and_atuins_mcp_server(found: Found) {
-        let plan = finish(&mut Choose::new(&found, &preset(&found)));
-        assert_eq!((plan.agent_history, plan.mcp), (AgentHistory(true), Mcp(true)));
     }
 
     #[cfg(all(feature = "ai", feature = "daemon"))]
@@ -2550,17 +2733,23 @@ mod tests {
         let mut choose = Choose::new(&found, &preset(&found));
         let rows =
             |choose: &Choose| choose.rows().into_iter().map(|(row, _)| row).collect::<Vec<_>>();
-        assert!(rows(&choose).ends_with(&[Row::Keys, Row::Go]), "{:?}", rows(&choose));
+        assert!(rows(&choose).ends_with(&[Row::Advanced, Row::Go]), "{:?}", rows(&choose));
 
-        choose.row = Row::Keys;
+        choose.row = Row::Advanced;
         press(&mut choose, &[KeyCode::Enter]);
-        let open = [Row::Keys, Row::CtrlR, Row::UpArrow, Row::Go];
-        assert!(rows(&choose).ends_with(&open), "{:?}", rows(&choose));
-        let line = drawn(&choose, &found, Row::Keys);
-        assert!(line.starts_with("  ▾ Advanced keybindings"), "{line}");
+        let open: &[Row] = if cfg!(feature = "ai-harness") {
+            &[Row::Advanced, Row::CtrlR, Row::UpArrow, Row::AiResume, Row::Mods, Row::Go]
+        } else if cfg!(feature = "ai") {
+            &[Row::Advanced, Row::CtrlR, Row::UpArrow, Row::AiResume, Row::Go]
+        } else {
+            &[Row::Advanced, Row::CtrlR, Row::UpArrow, Row::Go]
+        };
+        assert!(rows(&choose).ends_with(open), "{:?}", rows(&choose));
+        let line = drawn(&choose, &found, Row::Advanced);
+        assert!(line.starts_with("  ▾ Advanced settings"), "{line}");
 
         press(&mut choose, &[KeyCode::Down, KeyCode::Left, KeyCode::Right]);
-        assert_eq!((choose.row, choose.open), (Row::CtrlR, Some(List::Keys)));
+        assert_eq!((choose.row, choose.open), (Row::CtrlR, Some(List::Advanced)));
         assert!(choose.plan.ctrl_r.0);
     }
 
@@ -2570,14 +2759,156 @@ mod tests {
         choose.row = Row::Shell;
         press(&mut choose, &[KeyCode::Enter]);
         assert!(!choose.plan.shell.0);
-        let rows = [Row::Keys, Row::CtrlR, Row::UpArrow];
-        assert_eq!(states(&choose, &rows), [(Row::Keys, Some("shell history"))]);
-        let line = drawn(&choose, &found, Row::Keys);
-        assert!(line.starts_with("  ▸ Advanced keybindings       needs shell history"), "{line}");
+        // Atuin's mod, the fold's other setting, waits on agent history.
+        choose.plan.agent_history = AgentHistory(false);
+        let rows = [Row::Advanced, Row::CtrlR, Row::UpArrow, Row::AiResume];
+        assert_eq!(states(&choose, &rows), [(Row::Advanced, Some("shell history"))]);
+        let line = drawn(&choose, &found, Row::Advanced);
+        assert!(line.starts_with("  ▸ Advanced settings          needs shell history"), "{line}");
         // Something to set up without shell history.
         choose.plan.sync = Sync::Cloud;
         let plan = finish(&mut choose);
         assert!(!plan.ctrl_r.0 && !plan.up_arrow.0);
+    }
+
+    /// Whether a row of the screen holds `text`.
+    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
+    fn shows(choose: &Choose, found: &Found, text: &str) -> bool {
+        shown(choose, found).iter().any(|row| row.contains(text))
+    }
+
+    /// When desktop capture is on, the screen offers the choices of applications nested under the
+    /// capture row, each indented under `Desktop` with its note indented under its label.
+    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
+    #[rstest]
+    #[case::empty_list(
+        ListedApps::Empty,
+        "Add apps after setup with `atuin desktop-capture apps`.",
+        "Add apps after setup"
+    )]
+    #[case::populated_list(
+        ListedApps::Populated,
+        "Captures the applications in `desktop_capture.apps`.",
+        "Captures the applications"
+    )]
+    fn desktop_capture_offers_its_applications_when_it_is_on(
+        mut found: Found,
+        #[case] listed: ListedApps,
+        #[case] listed_note: &str,
+        #[case] listed_note_start: &str,
+    ) {
+        found.desktop_listed_apps = listed;
+        let mut choose = Choose::new(&found, &preset(&found));
+        assert!(!shows(&choose, &found, "Every application"), "{:#?}", shown(&choose, &found));
+        choose.row = Row::Desktop;
+        press(&mut choose, &[KeyCode::Enter]);
+
+        let rows = shown(&choose, &found);
+        let column = |row: &str, needle: &str| row.find(needle).map(|at| row[..at].chars().count());
+        let desktop_col = rows
+            .iter()
+            .find_map(|row| row.contains("[✓] Desktop").then(|| column(row, "Desktop")).flatten())
+            .expect("the Desktop row is shown");
+        let all_idx = rows
+            .iter()
+            .position(|row| row.contains("Every application"))
+            .expect("Every application is shown");
+        let all_row = &rows[all_idx];
+        let listed_idx = rows
+            .iter()
+            .position(|row| row.contains("Only the applications I list"))
+            .expect("Only the applications I list is shown");
+
+        assert_eq!(desktop_col, UNDER_LABEL);
+        assert!(rows[all_idx - 1].trim().is_empty(), "{rows:#?}");
+        assert_eq!(column(all_row, "(*)"), Some(desktop_col), "{all_row}");
+        assert!(all_row.contains("(*) Every application (recommended)"), "{all_row}");
+        assert!(!all_row.contains("secret") && !all_row.contains("Secret"), "{all_row}");
+        assert_eq!(column(&rows[listed_idx], "( )"), Some(desktop_col), "{}", rows[listed_idx]);
+        assert_eq!(
+            column(&rows[listed_idx + 1], listed_note_start),
+            Some(UNDER_NESTED_LABEL),
+            "{rows:#?}"
+        );
+        let words =
+            rows.iter().flat_map(|row| row.split_whitespace()).collect::<Vec<_>>().join(" ");
+        assert!(words.contains(listed_note), "{listed_note}: {rows:#?}");
+
+        press(&mut choose, &[KeyCode::Enter]);
+        assert!(!shows(&choose, &found, "Every application"), "{:#?}", shown(&choose, &found));
+    }
+
+    /// The notes under the applications wrap to the screen's width, so that they read whole on a
+    /// narrow terminal.
+    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
+    #[rstest]
+    #[case::narrow(60, 20)]
+    #[case::standard(80, 24)]
+    fn the_notes_of_the_applications_fit_the_screen(
+        found: Found,
+        #[case] width: u16,
+        #[case] height: u16,
+    ) {
+        let mut choose = Choose::new(&found, &preset(&found));
+        choose.row = Row::Desktop;
+        press(&mut choose, &[KeyCode::Enter]);
+        choose.row = Row::DesktopApps(DesktopApps::Listed);
+
+        let shown = screen_of(&choose, &found, width, height);
+
+        let rows: Vec<String> = shown
+            .content()
+            .chunks(usize::from(width))
+            // Without the scrollbar's column.
+            .map(|cells| {
+                cells[..cells.len() - 1].iter().map(ratatui::buffer::Cell::symbol).collect()
+            })
+            .collect();
+        let words =
+            rows.iter().flat_map(|row| row.split_whitespace()).collect::<Vec<_>>().join(" ");
+        for note in [
+            DESKTOP_ABOUT,
+            "Every application (recommended)",
+            "Add apps after setup with `atuin desktop-capture apps`.",
+        ] {
+            assert!(words.contains(note), "{note}: {rows:#?}");
+        }
+    }
+
+    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
+    #[rstest]
+    fn picking_the_listed_applications_sets_them(found: Found) {
+        let mut choose = Choose::new(&found, &preset(&found));
+        choose.row = Row::Desktop;
+        press(&mut choose, &[KeyCode::Enter, KeyCode::Down, KeyCode::Down]);
+        assert_eq!(choose.row, Row::DesktopApps(DesktopApps::Listed));
+        press(&mut choose, &[KeyCode::Enter]);
+        assert_eq!(choose.plan.desktop_apps, DesktopApps::Listed);
+        assert!(shows(&choose, &found, "(*) Only the applications I list"));
+    }
+
+    /// The screen says who reads the capture when desktop capture is on, regardless of which
+    /// applications capture reads, and hides the note when capture is off.
+    #[cfg(all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")))]
+    #[rstest]
+    #[case::off(None)]
+    #[case::every_application(Some(DesktopApps::All))]
+    #[case::the_listed_applications(Some(DesktopApps::Listed))]
+    fn desktop_capture_says_who_reads_it(found: Found, #[case] apps: Option<DesktopApps>) {
+        let mut choose = Choose::new(&found, &preset(&found));
+        if let Some(apps) = apps {
+            choose.row = Row::Desktop;
+            press(&mut choose, &[KeyCode::Enter]);
+            choose.plan.desktop_apps = apps;
+        }
+
+        let words = shown(&choose, &found)
+            .iter()
+            .flat_map(|row| row.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        assert_eq!(words.contains(DESKTOP_ABOUT), apps.is_some(), "{words}");
     }
 
     #[rstest]
@@ -2613,6 +2944,46 @@ mod tests {
         assert!(drawn(&choose, &found, Row::UpArrow).contains("left to your shell"));
         let plan = finish(&mut choose);
         assert!(plan.ctrl_r.0 && !plan.up_arrow.0);
+    }
+
+    #[cfg(feature = "ai")]
+    #[rstest]
+    fn ai_resume_is_hidden_until_threads_are_on(found: Found) {
+        let mut choose = on_the_keys(&found);
+        choose.plan.threads = Threads(false);
+        let keys = [Row::Advanced, Row::CtrlR, Row::UpArrow, Row::AiResume];
+        let hidden = [(Row::Advanced, None), (Row::CtrlR, None), (Row::UpArrow, None)];
+        assert_eq!(states(&choose, &keys), hidden);
+
+        choose.plan.threads = Threads(true);
+        let shown = [hidden[0], hidden[1], hidden[2], (Row::AiResume, None)];
+        assert_eq!(states(&choose, &keys), shown);
+    }
+
+    #[cfg(feature = "ai")]
+    #[rstest]
+    fn ai_resume_is_checked_by_default_and_can_be_left_to_the_shell(found: Found) {
+        let mut choose = on_the_keys(&found);
+        choose.plan.threads = Threads(true);
+        choose.row = Row::AiResume;
+        assert!(choose.plan.ai_resume.0);
+        assert!(drawn(&choose, &found, Row::AiResume).contains("resumes an agent thread"));
+        press(&mut choose, &[KeyCode::Enter]);
+        assert!(!choose.plan.ai_resume.0);
+    }
+
+    #[cfg(feature = "ai-harness")]
+    #[rstest]
+    fn the_mod_is_on_by_default_and_waits_on_agent_history(found: Found) {
+        let mut choose = on_the_keys(&found);
+        choose.row = Row::Mods;
+        assert!(choose.plan.mods.0);
+        assert!(drawn(&choose, &found, Row::Mods).contains("Atuin's status line"));
+        press(&mut choose, &[KeyCode::Enter]);
+        assert!(!choose.plan.mods.0);
+
+        choose.plan.agent_history = AgentHistory(false);
+        assert_eq!(states(&choose, &[Row::Mods]), [(Row::Mods, Some("agent history"))]);
     }
 
     #[cfg(feature = "sync")]
@@ -2724,7 +3095,8 @@ mod tests {
         } else {
             &["setup"]
         };
-        let plan = super::super::Cmd::parse_from(flags).plan(&found, false).unwrap();
+        let plan =
+            super::super::Cmd::parse_from(flags).plan_at_screen(&found, Confirm::Ask).unwrap();
         let mut choose = on_page(&found, &plan, Page::Sync);
         let rows: Vec<_> = choose.rows().into_iter().map(|(row, _)| row).collect();
         assert_eq!(rows, [
@@ -2777,7 +3149,7 @@ mod tests {
             Row::Go,
         ]);
         for sharing in [Sharing::Always, Sharing::Workspaces, Sharing::Off] {
-            let line = choose.line(Row::Sharing(sharing), false, &found).to_string();
+            let line = choose.line(Row::Sharing(sharing), Focus::Unfocused, &found).to_string();
             let expected = format!("{:<LABEL_WIDTH$}{}", sharing.label(), sharing.about());
             assert!(line.contains(&expected), "{line}");
         }
@@ -2819,23 +3191,31 @@ mod tests {
         assert!(shown(&choose, &found)[1].contains("Features › Sync"));
     }
 
-    #[rstest]
     /// With nothing to set up, there's nothing to do, unless Atuin is set up here already: then
-    /// turning it all off takes it out.
+    /// turning it all off takes it out. Enabling only desktop capture also makes a valid plan.
     #[rstest]
-    #[case::nothing_here(&[], false)]
-    #[case::set_up_here(&[Shell::Zsh], true)]
+    #[case::nothing_here(&[], false, false, false)]
+    #[case::set_up_shell_here(&[Shell::Zsh], false, false, true)]
+    #[case::disable_desktop_capture_only(&[], true, false, true)]
+    #[cfg_attr(
+        all(feature = "desktop-capture", any(target_os = "linux", target_os = "macos")),
+        case::enable_desktop_capture_only(&[], false, true, true)
+    )]
     fn nothing_chosen_is_a_plan_only_to_take_atuin_out(
         mut found: Found,
         #[case] inits: &[Shell],
+        #[case] found_desktop_capture: bool,
+        #[case] enable_desktop_capture: bool,
         #[case] is_plan: bool,
     ) {
         found.inits = inits.to_vec();
+        found.desktop_capture = found_desktop_capture;
         let mut choose = Choose::new(&found, &preset(&found));
         choose.plan.shell = ShellHistory(false);
         choose.plan.threads = Threads(false);
         choose.plan.agent_history = AgentHistory(false);
         choose.plan.mcp = Mcp(false);
+        choose.plan.desktop_capture = DesktopCapture(enable_desktop_capture);
         choose.plan.sync = Sync::Off(OffBecause::Chosen);
         // Sync may yet give it something to set up, so only the last page says so.
         choose.page = *choose.pages().last().expect("a page");

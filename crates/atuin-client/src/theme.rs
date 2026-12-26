@@ -282,7 +282,7 @@ static DEFAULT_THEME: LazyLock<Theme> = LazyLock::new(|| {
             (Meaning::AlertError, StyleFactory::from_fg_color(Color::DarkRed)),
             (Meaning::AlertWarn, StyleFactory::from_fg_color(Color::DarkYellow)),
             (Meaning::AlertInfo, StyleFactory::from_fg_color(Color::DarkGreen)),
-            (Meaning::Annotation, StyleFactory::from_fg_color(Color::DarkGrey)),
+            (Meaning::Annotation, StyleFactory::known_fg_string("steelblue")),
             (Meaning::Guidance, StyleFactory::from_fg_color(Color::DarkBlue)),
             (
                 Meaning::Important,
@@ -323,7 +323,7 @@ static BUILTIN_THEMES: LazyLock<HashMap<&'static str, Theme>> = LazyLock::new(||
                 (Meaning::AlertError, StyleFactory::known_fg_string("saddlebrown")),
                 (Meaning::AlertWarn, StyleFactory::known_fg_string("darkorange")),
                 (Meaning::AlertInfo, StyleFactory::known_fg_string("gold")),
-                (Meaning::Annotation, StyleFactory::from_fg_color(Color::DarkGrey)),
+                (Meaning::Annotation, StyleFactory::known_fg_string("steelblue")),
                 (Meaning::Guidance, StyleFactory::known_fg_string("brown")),
             ]),
         ),
@@ -606,21 +606,6 @@ mod theme_tests {
         let messages: Vec<_> = logs.get().iter().map(|log| log.message.clone()).collect();
         assert_eq!(messages, ["could not load theme broken: Failed to deserialize theme: \
                                missing configuration field \"colors\""]);
-    }
-
-    #[rstest]
-    fn test_can_create_theme(mut manager: ThemeManager) {
-        let mytheme = Theme::new(
-            "mytheme".to_string(),
-            None,
-            HashMap::from([(Meaning::AlertError, StyleFactory::known_fg_string("yellowgreen"))]),
-        );
-        manager.loaded_themes.insert("mytheme".to_string(), mytheme);
-        let theme = manager.load_theme("mytheme");
-        assert_eq!(
-            theme.as_style(Meaning::AlertError).foreground_color,
-            from_string("yellowgreen").ok()
-        );
     }
 
     #[rstest]

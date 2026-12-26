@@ -8,16 +8,21 @@ use atuin_common::os;
 
 #[derive(clap::Subcommand, Debug)]
 pub enum Cmd {
+    /// Tell the daemon to prepare the search index with a filter appropriate for the shell that
+    /// invoked this command.
     PrepareSearchIndex,
+
     /// Check whether the current terminal belongs to a live PTY proxy.
     ///
     /// Prints `0` or `1` to stdout. This command is used by shell hooks to determine whether the
     /// PTY proxy is in use.
     ///
     /// Prints `-1` if the answer can't be determined, or if there is some reason that a proxy
-    /// should not be spawned even if one isn't running (e.g., we're in a Linux virtual console,
-    /// where spawning a proxy would interfere with commands that need direct console access).
+    /// should not be spawned even if one isn't running. For example, in a Linux virtual console,
+    /// a proxy would interfere with commands that need direct console access. A proxy would also
+    /// drop the code that a parent `fish` received through `-c`, `-C`, or a script path.
     PtyProxyActive,
+
     /// Print the process ID, a NUL byte, and the path of the current running executable, without a
     /// trailing newline.
     ///
@@ -27,6 +32,15 @@ pub enum Cmd {
     ///
     /// [`launch_path`](atuin_common::atuin_exe::launch_path) uses this command.
     PrintExe,
+
+    /// Put the text from stdin on the clipboard, and keep it there until another app takes the
+    /// clipboard.
+    ///
+    /// Prints the line `ok` once the text is on the clipboard, or else the line `err` and an error
+    /// message.
+    ///
+    /// [`copy`](atuin_common::clipboard::copy) runs this command on Linux.
+    PersistClipboard,
 }
 
 impl Cmd {
@@ -53,15 +67,22 @@ impl Cmd {
                 print_exe()?;
                 Ok(None)
             }
+            Self::PersistClipboard => {
+                persist_clipboard()?;
+                Ok(None)
+            }
         }
     }
 
     pub fn log_config(&self) -> Option<LogConfig> {
         match self {
             // These commands are called from the shell hooks with no stderr; there's no point in
-            // initializing logging. Also, commands that are handled synchronously
-            // (pty-proxy-active, print-exe) are run before logging is even initialized.
-            Self::PrepareSearchIndex | Self::PtyProxyActive | Self::PrintExe => None,
+            // initializing logging. Also, commands that are handled synchronously are run before
+            // logging is even initialized.
+            Self::PrepareSearchIndex
+            | Self::PtyProxyActive
+            | Self::PrintExe
+            | Self::PersistClipboard => None,
         }
     }
 }
@@ -73,7 +94,9 @@ fn pty_proxy_answer() -> i8 {
 
     if atuin_pty_proxy::is_pty_proxy_child() {
         1
-    } else if TtyId::current().is_some_and(TtyId::is_virtual_console) {
+    } else if TtyId::current().is_some_and(TtyId::is_virtual_console)
+        || atuin_pty_proxy::current_shell_is_exempt()
+    {
         -1
     } else {
         0
@@ -103,4 +126,16 @@ fn print_exe() -> std::io::Result<()> {
     write!(stdout, "{}\0", std::process::id())?;
     stdout.write_all(bytes)?;
     stdout.flush()
+}
+
+/// Run the clipboard helper for [`Cmd::PersistClipboard`].
+#[cfg(target_os = "linux")]
+fn persist_clipboard() -> eyre::Result<()> {
+    Ok(atuin_common::clipboard::serve_from_stdio()?)
+}
+
+/// Report that [`Cmd::PersistClipboard`] is used only on Linux.
+#[cfg(not(target_os = "linux"))]
+fn persist_clipboard() -> eyre::Result<()> {
+    eyre::bail!("the clipboard helper is used only on Linux")
 }

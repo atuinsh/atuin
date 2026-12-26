@@ -30,6 +30,7 @@ pub async fn run(settings: &Arc<Settings>) -> Result<()> {
     println!("{}\n", fl!("sync-status-version", version = VERSION, sha = SHA));
 
     println!("{}", fl!("sync-status-local").green());
+    println!("{}", fl!("sync-status-mode", mode = settings.sync.mode.as_str()));
 
     if settings.auto_sync {
         println!(

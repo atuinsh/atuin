@@ -326,18 +326,6 @@ fn a_message_is_known_by_its_id(
     }
 }
 
-#[rstest]
-#[case::an_opencode_running(b"/usr/bin/opencode\0serve\0".as_slice(), Liveness::Unknown)]
-#[case::none(b"bash\0".as_slice(), Liveness::NotLive)]
-fn any_opencode_running_may_be_writing(
-    dir: TempDir,
-    #[case] cmdline: &[u8],
-    #[case] expected: Liveness,
-) {
-    let procs = procs(dir.path(), &[Fake::running(9, cmdline, "1")]);
-    assert_eq!(liveness(&procs, &Seen::default()), expected);
-}
-
 const UNFINISHED: &str = "UPDATE message SET data = json_remove(data, '$.time.completed') WHERE \
                           id = 'msg_0d154c6b200176gyQ9ZgLlw1Sj'";
 

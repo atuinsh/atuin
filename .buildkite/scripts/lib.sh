@@ -23,9 +23,21 @@ verify_sha256() { # <sha256> <file>
   fi
 }
 
+# What fetch_verified downloaded, by checksum. The `downloads` cache keeps it
+# between builds, so GitHub's rate limits only bite when a pinned version
+# changes, and then only until main has cached the new one.
+DOWNLOADS_DIR="$HOME/.cache/downloads"
+mkdir -p "$DOWNLOADS_DIR"
+
 fetch_verified() { # <url> <sha256> <file>
-  curl -fsSL --retry 3 --retry-all-errors -o "$3" "$1"
-  verify_sha256 "$2" "$3"
+  if [ -f "$DOWNLOADS_DIR/$2" ] && verify_sha256 "$2" "$DOWNLOADS_DIR/$2" >/dev/null 2>&1; then
+    cp "$DOWNLOADS_DIR/$2" "$3"
+    return
+  fi
+  # Explicit returns: `section` runs this on the left of &&, where set -e is off.
+  curl -fsSL --retry 5 --retry-all-errors -o "$3" "$1" || return
+  verify_sha256 "$2" "$3" || return
+  cp "$3" "$DOWNLOADS_DIR/$2"
 }
 
 # Downloaded .debs, kept by the `apt_debs` cache so later jobs can install
@@ -59,15 +71,21 @@ apt_install() {
     echo "Cached .debs lack$still_missing; installing with apt"
   fi
   # Download into APT_DEBS_DIR (not /var/cache/apt/archives, which images
-  # often clean after every install) so they can be cached. -f repairs
-  # anything a failed dpkg fast path left half-configured. The download runs
+  # often clean after every install) so they can be cached. The download runs
   # as root (Sandbox::User): APT_DEBS_DIR is under root's home, which the
   # _apt user can't write, and apt warns before falling back to root anyway.
+  local apt_get="$sudo env DEBIAN_FRONTEND=noninteractive apt-get -y -qq --no-install-recommends"
+  apt_get="$apt_get -o Dir::Cache::archives=$APT_DEBS_DIR -o APT::Keep-Downloaded-Packages=true"
+  apt_get="$apt_get -o APT::Sandbox::User=root"
   $sudo apt-get update -qq
+  # Repair what a failed dpkg fast path left half-configured. For example, a
+  # cached libssl-dev depends on exactly the libssl3t64 that was current when
+  # it was cached, and a newer image has a newer libssl3t64. apt refuses to
+  # install more packages until the half-configured ones are repaired, and it
+  # repairs them only when -f comes without a package list.
+  $apt_get install -f
   # shellcheck disable=SC2086 # word-split the package list
-  $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -f --no-install-recommends \
-    -o Dir::Cache::archives="$APT_DEBS_DIR" -o APT::Keep-Downloaded-Packages=true \
-    -o APT::Sandbox::User=root $missing
+  $apt_get install $missing
 }
 
 # bktec uploads test results to Test Engine, for splitting later builds'
@@ -97,7 +115,9 @@ VALE_MACOS_X86_64_SHA256=5d56b292f1612758f6d9e8d735dd739aec4e475830d0ba8c1e0ef7d
 VALE_MACOS_ARM64_SHA256=d3f613ff9226935ace08895fc8557206f309cdbd3a81881d86b6ab5b8b408757
 CODESPELL_VERSION=2.4.3
 NIX_INSTALLER_VERSION=3.22.5
-NIX_INSTALLER_SHA256=9432d40ec1d0d4ebb6284848cc389bdb1bbf7aeb5c1cea11e7efc9daf0a1ec82
+NIX_INSTALLER_LINUX_X86_64_SHA256=9432d40ec1d0d4ebb6284848cc389bdb1bbf7aeb5c1cea11e7efc9daf0a1ec82
+NIX_INSTALLER_LINUX_ARM64_SHA256=71cabad624d6cace0beecc44961494c0821bc8b874d63f3c27d816778df83e5c
+NIX_INSTALLER_MACOS_ARM64_SHA256=dcb012a7978902fd8d875bec72053f34b7c733ae317b26b27777b241d43c441e
 BETAMAX_VERSION=0.3.1
 BETAMAX_SHA256=3e8cd7639242b69c2a9c35273072a94a06039b8319fc34fc0649689a741da6b1
 
@@ -136,15 +156,36 @@ install_codespell() {
   codespell --version
 }
 
-# Upstream Nix (what cachix/install-nix-action installs), root-only with no
-# daemon (`--init none`), so it doesn't depend on the image running systemd.
+# Upstream Nix (what cachix/install-nix-action installs). On Linux it is
+# root-only with no daemon (`--init none`), so it doesn't depend on the image
+# running systemd. On macOS the installer always sets up a launchd daemon.
+# The agent's user is trusted there because `cachix watch-exec` pushes through
+# a post-build hook, which the daemon ignores from untrusted users.
 install_nix() {
-  local sudo=""
+  local sudo="" asset sha256 planner
   [ "$(id -u)" -eq 0 ] || sudo=sudo
-  fetch_verified "https://github.com/DeterminateSystems/nix-installer/releases/download/v${NIX_INSTALLER_VERSION}/nix-installer-x86_64-linux" \
-    "$NIX_INSTALLER_SHA256" /tmp/nix-installer
+  case "$(uname -s) $(uname -m)" in
+    "Linux x86_64")
+      asset=x86_64-linux sha256=$NIX_INSTALLER_LINUX_X86_64_SHA256
+      planner=(linux --init none)
+      ;;
+    "Linux aarch64")
+      asset=aarch64-linux sha256=$NIX_INSTALLER_LINUX_ARM64_SHA256
+      planner=(linux --init none)
+      ;;
+    "Darwin arm64")
+      asset=aarch64-darwin sha256=$NIX_INSTALLER_MACOS_ARM64_SHA256
+      planner=(macos --extra-conf "extra-trusted-users = $(id -un)")
+      ;;
+    *)
+      echo "Unsupported platform: $(uname -s) $(uname -m)"
+      return 1
+      ;;
+  esac
+  fetch_verified "https://github.com/DeterminateSystems/nix-installer/releases/download/v${NIX_INSTALLER_VERSION}/nix-installer-${asset}" \
+    "$sha256" /tmp/nix-installer
   chmod +x /tmp/nix-installer
-  $sudo /tmp/nix-installer install linux --no-confirm --init none --prefer-upstream-nix \
+  $sudo /tmp/nix-installer install "${planner[@]}" --no-confirm --prefer-upstream-nix \
     --extra-conf "extra-substituters = https://atuin.cachix.org" \
     --extra-conf "extra-trusted-public-keys = atuin.cachix.org-1:aNJ8IU+udXIYNtrF+LHH8yIzXqgmva4hVnuHq2REgK0="
   export PATH="/nix/var/nix/profiles/default/bin:$PATH"

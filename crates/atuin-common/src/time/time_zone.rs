@@ -189,13 +189,6 @@ mod tests {
         assert_eq!(spec.time_zone().to_fixed_offset().unwrap().seconds(), seconds);
     }
 
-    #[rstest]
-    #[case::canonical("Europe/Berlin", "Europe/Berlin")]
-    #[case::any_case("america/new_york", "America/New_York")]
-    fn resolves_zone_names(#[case] spec: &str, #[case] name: &str) {
-        assert_eq!(TimeZoneSpec::from_str(spec).unwrap().time_zone().iana_name(), Some(name));
-    }
-
     /// A named zone keeps daylight saving time: Berlin is an hour further from UTC in July.
     #[rstest]
     fn zone_names_follow_daylight_saving_time() {

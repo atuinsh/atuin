@@ -9,7 +9,10 @@ use std::path::PathBuf;
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
 use super::session::any::{AnySessions, ObservableExt};
-use super::{Harness, InstallHookError, TS_ATUIN_LINE, plugin_with_executable};
+use super::{
+    Harness, HookChange, HookChanges, HookSet, InstallHookError, TS_ATUIN_LINE,
+    plugin_with_executable,
+};
 use crate::atuin_exe::launch_path;
 use crate::dirs::home_dir;
 use crate::env::var_nonempty;
@@ -27,6 +30,11 @@ pub(crate) fn config_dir() -> PathBuf {
     var_nonempty("XDG_CONFIG_HOME")
         .map_or_else(|| home_dir().joined(".config"), PathBuf::from)
         .joined("amp")
+}
+
+/// Atuin's plugin, in the directory that Amp loads plugins from.
+fn plugin_path() -> PathBuf {
+    config_dir().joined("plugins").joined("atuin.ts")
 }
 
 impl Harness for Amp {
@@ -49,28 +57,31 @@ impl Harness for Amp {
     /// Amp loads every plugin in `plugins/` under its config directory, `$XDG_CONFIG_HOME/amp` or
     /// `~/.config/amp` ([Plugin API]).
     ///
+    /// The hooks are Atuin's plugin, which carries the prompt hook along with the history hooks.
+    ///
     /// [Plugin API]: https://ampcode.com/docs/plugin-api
-    async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        const PLUGIN_SOURCE: &str = include_str!("../../../res/harnesstools/amp/atuin.ts");
+    async fn change_hooks(&self, changes: HookChanges) -> Result<HookSet, InstallHookError> {
+        const PLUGIN_SOURCE: &str = super::plugin_text!("amp/atuin.ts");
 
-        let source = plugin_with_executable(PLUGIN_SOURCE, TS_ATUIN_LINE, launch_path().await?)?;
-        let plugins_dir = config_dir().joined("plugins");
-        let plugin_path = plugins_dir.clone().joined("atuin.ts");
-        let installed = tokio::fs::read_to_string(&plugin_path).await;
-        if installed.is_ok_and(|existing| existing == source) {
-            return Err(InstallHookError::AlreadyInstalled);
+        let path = plugin_path();
+        match changes.history {
+            HookChange::Install => {
+                let source =
+                    plugin_with_executable(PLUGIN_SOURCE, TS_ATUIN_LINE, launch_path().await?)?;
+                super::write_own_file(&path, &source).await?;
+            }
+            HookChange::Remove => super::remove_own_file(&path).await?,
+            HookChange::Keep => {}
         }
-        tokio::fs::create_dir_all(&plugins_dir).await?;
-        tokio::fs::write(&plugin_path, source).await?;
-        Ok(plugin_path)
+        self.hooks().await
     }
 
-    async fn has_hooks(&self) -> Result<bool, InstallHookError> {
-        super::own_file_exists(&config_dir().joined("plugins").joined("atuin.ts")).await
-    }
-
-    async fn uninstall_hooks(&self) -> Result<bool, InstallHookError> {
-        super::remove_own_file(&config_dir().joined("plugins").joined("atuin.ts")).await
+    async fn hooks(&self) -> Result<HookSet, InstallHookError> {
+        let history = super::own_file_exists(&plugin_path()).await?;
+        Ok(HookSet {
+            history,
+            prompt: false,
+        })
     }
 
     /// `amp threads continue <id>`: Amp fetches the thread from its servers, from anywhere, and
@@ -122,9 +133,12 @@ mod tests {
             env.set("XDG_CONFIG_HOME", home.path().join(xdg));
         }
 
-        let installed = Amp.install_hooks().await.unwrap();
+        assert_eq!(
+            Amp.change_hooks(HookChanges::exactly(HookSet::ALL)).await.unwrap(),
+            HookSet::HISTORY
+        );
 
-        assert_eq!(installed, home.path().join(relative));
+        let installed = home.path().join(relative);
         let atuin = serde_json::Value::from(launch_path().await.unwrap().to_str().unwrap());
         let plugin = std::fs::read_to_string(installed).unwrap();
         assert!(plugin.contains(&format!("const ATUIN = {atuin};")), "{plugin}");

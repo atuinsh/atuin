@@ -15,15 +15,21 @@ macOS, with Homebrew Bash on macOS.
 - `e2e_daemon`: startup, concurrent writers, persistence, and restart.
 - `e2e_sync`: `atuin sync` with a running daemon, between two machines on an
   in-process sync server: what it downloads is in the daemon's search at once.
+- `e2e_reset_store`: `atuin login --reset-store` on an in-process sync server: a
+  machine whose key can't read the synced data deletes that data and starts the
+  account over with its own key.
 - `e2e_workspace`: history and search filters for Jujutsu workspaces and Git worktrees.
 - `e2e_ai_sessions`: AI agent sessions captured from each agent's transcripts,
   synced between two machines through an in-process sync server, and resumed:
   restored, caught up, forked, switched, or continued in another agent.
 - `e2e_ai_resume_picker`: `atuin threads resume`'s picker and chooser on a PTY, and
   through each shell's widget.
+- `e2e_clipboard`: on Linux, the helper that keeps copied text on the clipboard after
+  `atuin` exits. It needs Xvfb and xclip. Without them, its cases skip, unless
+  `ATUIN_E2E_REQUIRE_SHELLS=1` is set.
 
 The AI session tests write transcripts the way Claude Code, Codex, opencode and
-Pi do (`common/agents.rs`), and put stand-ins for those agents on `PATH` that
+Pi do (`common/agents.rs`), and put stand-ins for those agents in `PATH` that
 print how they were run. Set `ATUIN_E2E_LOG` (an `ATUIN_LOG` filter) to have
 their daemons log more for a failure to show.
 
@@ -42,7 +48,7 @@ Atuin itself detects workspace roots from the filesystem. It doesn't run `jj`.
 Copy a file in [shells/](shells/). `rstest` runs every PTY test against each
 `shells/*.toml` file.
 
-- `shell`: executable on PATH; override with `ATUIN_E2E_<SHELL>`.
+- `shell`: executable in PATH; override with `ATUIN_E2E_<SHELL>`.
 - `args`: optional shell arguments.
 - `rc`: path relative to the temporary home.
 - `script`: `rc` contents. Set the prompt to `E2E_PROMPT> ` with no right prompt.

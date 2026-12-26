@@ -13,6 +13,25 @@ version.workspace = true
 
 exclude = ["vendor/bash-preexec/.github", "vendor/bash-preexec/test"]
 
+[[bin]]
+name = "atuin"
+path = "src/main.rs"
+
+# The helper that reads the desktop for the daemon. It is a binary of its own so that the macOS
+# Accessibility permission covers only code that reads the desktop.
+[[bin]]
+name = "atuin-desktop-capture"
+path = "src/bin/atuin-desktop-capture/main.rs"
+required-features = ["desktop-capture"]
+# The library `atuin-desktop-capture` has the same crate name, and its documentation would share
+# the helper's directory.
+doc = false
+
+# dist packages every binary of the package and ignores `required-features`, so it would expect the
+# `atuin-desktop-capture` helper in builds that don't make it.
+[package.metadata.dist]
+binaries = { "*" = ["atuin"] }
+
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.gz"
 bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
@@ -49,18 +68,42 @@ eula = false
 default = [
     "client",
     "sync",
-    "clipboard",
     "check-update",
     "daemon",
     "ai",
     "pty-proxy",
     "octavo",
+    "wrapped-gfx",
 ]
-client = ["atuin-client"]
+client = ["atuin-client", "dep:tokio-stream"]
 sync = ["atuin-client/sync"]
-daemon = ["dep:async-stream", "atuin-client/daemon", "atuin-daemon"]
-ai = ["atuin-ai", "atuin-client/ai", "atuin-common/ai", "atuin-daemon?/ai"]
+daemon = ["dep:async-stream", "atuin-client/daemon", "atuin-daemon", "dep:tokio-util"]
+ai = [
+    "atuin-ai",
+    "atuin-client/ai",
+    "atuin-common/ai",
+    "atuin-daemon?/ai",
+    "dep:rustrict",
+]
 pty-proxy = ["dep:atuin-pty-proxy"]
+# Desktop capture: the `atuin-desktop-capture` helper, the daemon that runs it, the
+# `desktop-capture` subcommand, its parts of `atuin setup` and `atuin doctor`, the prompt hook in
+# Atuin's agent plugins, and the `atuin_desktop_*` MCP tools.
+desktop-capture = [
+    "daemon",
+    "atuin-client?/desktop-capture",
+    "atuin-common/prompt-hook",
+    "atuin-common/rmp-frame",
+    "dep:atuin-desktop-capture",
+    "atuin-desktop-capture/platform",
+    "atuin-daemon/desktop-capture",
+    "atuin-ai?/desktop-capture",
+    "dep:tokio-util",
+    "dep:toml",
+]
+# `atuin wrapped` plays the shader film when the terminal and the GPU can, running atuin itself as
+# the side-car (`atuin wrapped-gfx`); without it, the cell film always plays.
+wrapped-gfx = ["client", "dep:atuin-wrapped-gfx"]
 # Compiled in, but nothing reaches Atuin Hub until the user's own atuin.lua sets
 # `upload.threads`, which `atuin setup --hub` writes.
 octavo = [
@@ -73,7 +116,6 @@ octavo = [
     "dep:atuin-octavo",
 ]
 hex = ["pty-proxy"]
-clipboard = ["dep:arboard", "atuin-ai?/clipboard"]
 check-update = ["atuin-client/check-update"]
 vendored-tls = ["atuin-client?/vendored-tls"]
 # `atuin update`: self-update via the cargo-dist install receipt. Not a
@@ -83,6 +125,14 @@ vendored-tls = ["atuin-client?/vendored-tls"]
 # axoasset's rustls/aws-lc-rs reqwest backend, which is only avoided by the
 # [patch.crates-io] axoasset fork when building from this repo.
 self-update = ["dep:axoupdater"]
+# Embeds atuin's agent mod (integrations/ai-harness), which `atuin setup`
+# installs in the agents that have its hooks, unless `--no-mods` or the
+# screen's advanced settings turn it off. Not a default feature: the build
+# runs pnpm, which needs Node, the network and this repo's integrations/
+# directory, and `cargo install` and distro builds lack those (dist enables it
+# in dist-workspace.toml). Set ATUIN_AI_HARNESS_DIST to a prebuilt `dist` of
+# the mod to embed that instead, without running pnpm.
+ai-harness = ["ai"]
 profiling-traced = [
     "dep:tracing-opentelemetry",
     "dep:opentelemetry",
@@ -95,9 +145,10 @@ atuin-ai = { workspace = true, optional = true }
 # TODO(taylordotfish): in Rust 1.99 we can change this to `workspace = true`
 # Keep inline tables on one line: i18n-embed-fl's `fl!` parses this manifest
 # with a TOML 1.0 parser (find-crate -> toml 0.5).
-atuin-client = { path = "../atuin-client", version = "18.25.1", optional = true, default-features = false }
-atuin-common = { workspace = true, features = ["cli-reference", "db", "os", "unicode"] }
+atuin-client = { path = "../atuin-client", version = "18.29.0", optional = true, default-features = false }
+atuin-common = { workspace = true, features = ["cli-reference", "clipboard", "db", "os", "unicode"] }
 atuin-daemon = { workspace = true, optional = true }
+atuin-desktop-capture = { workspace = true, optional = true, features = ["link"] }
 atuin-domain = { workspace = true }
 atuin-dotfiles = { workspace = true }
 atuin-history = { workspace = true }
@@ -106,11 +157,15 @@ atuin-kv = { workspace = true }
 atuin-octavo = { workspace = true, optional = true }
 atuin-pty-proxy = { workspace = true, optional = true }
 atuin-scripts = { workspace = true }
+# the parent side of the shader film: starts and talks to the side-car
+atuin-wrapped-film = { workspace = true, features = ["driver"] }
+atuin-wrapped-gfx = { workspace = true, optional = true }
 
 ansi-to-tui = { workspace = true }
 async-stream = { workspace = true, optional = true }
 async-trait = { workspace = true }
 axoupdater = { workspace = true, optional = true }
+base64 = { workspace = true }
 clap = { workspace = true }
 clap-couture = { workspace = true }
 clap_complete = { workspace = true }
@@ -121,10 +176,13 @@ crossterm = { workspace = true, features = ["use-dev-tty"] }
 derive_more = { workspace = true }
 easy-cast = { workspace = true }
 enum_dispatch = { workspace = true }
+enumset = { workspace = true }
 eyre = { workspace = true }
 frizbee = { workspace = true }
+fs-err = { workspace = true }
 futures-util = { workspace = true }
 i18n-embed = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
 indicatif = { workspace = true }
 itertools = { workspace = true }
 jiff = { workspace = true }
@@ -133,39 +191,43 @@ norm = { workspace = true }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
+parking_lot = { workspace = true }
 rand = { workspace = true }
 ratatui = { workspace = true }
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 regex = { workspace = true }
 rpassword = { workspace = true }
 runtime-format = { workspace = true }
 rust-embed = { workspace = true }
 rustix = { workspace = true }
+rustrict = { workspace = true, optional = true }
 secrecy = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 shlex = { workspace = true }
+strsim = { workspace = true }
 sysinfo = { workspace = true }
+tachyonfx = { version = "0.25", default-features = false, features = ["std", "std-duration"] }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tiny-bip39 = { workspace = true }
 tokio = { workspace = true }
+tokio-stream = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
 # settings editor with comment and relative ordering preservation
 toml_edit = { workspace = true }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true }
+unicode-normalization = { workspace = true }
+unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 xxhash-rust = { workspace = true }
-
-[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-arboard = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-arboard = { workspace = true, optional = true, features = ["wayland-data-control"] }
 
 # Enable tree-sitter shell parsing on platforms where tree-sitter's bundled C
 # compiles cleanly. tree-sitter 0.26's portable/endian.h fails on illumos,
@@ -174,16 +236,17 @@ arboard = { workspace = true, optional = true, features = ["wayland-data-control
 tree-sitter = { workspace = true }
 tree-sitter-bash = { workspace = true }
 tree-sitter-fish = { workspace = true }
-tree-sitter-powershell = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+# Only Windows highlights PowerShell: the grammar is ~1.1 MB of the binary.
+tree-sitter-powershell = { workspace = true }
 windows-sys = { workspace = true }
 
 [dev-dependencies]
 atuin-common = { workspace = true, features = ["test-utils"] }
+atuin-desktop-capture = { workspace = true, features = ["test-support"] }
 # An in-process sync server for the AI session e2e tests (tests/e2e_ai_sessions.rs).
 atuin-server = { workspace = true }
-parking_lot = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }
 # opencode keeps its sessions in SQLite: the e2e tests write one as it does.
@@ -191,12 +254,19 @@ rusqlite = { workspace = true }
 # Kiro buckets its sessions by a SHA-256 of the working directory: the e2e tests write one as it does.
 sha2 = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 toml_edit = { workspace = true, features = ["serde"] }
+# A fake daemon for the prompt hook's tests.
+tonic = { workspace = true }
 
 # for the PTY e2e tests (tests/e2e_pty.rs)
 [target.'cfg(unix)'.dev-dependencies]
-nix-pty = { package = "nix", version = "0.28", features = ["term"] }
+nix-pty = { package = "nix", version = "0.28", features = ["signal", "term"] }
 portable-pty = "0.9"
+
+[build-dependencies]
+# build.rs reads the feature names from this manifest for `atuin doctor`.
+toml_edit = { workspace = true }
 
 [lints]
 workspace = true

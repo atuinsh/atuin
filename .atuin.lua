@@ -1,6 +1,6 @@
 -- atuin:version=1
 
 atuin.config = {
-  -- Organizations that own this project.
-  orgs = { "atuin" },
+  -- The organization that owns this project, or false for none.
+  org = "atuin",
 }

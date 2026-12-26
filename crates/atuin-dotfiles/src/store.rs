@@ -6,7 +6,6 @@ use atuin_common::encryption::paseto_v4;
 // This will be noticeable similar to the kv store, though I expect the two shall diverge
 // While we will support a range of shell config, I'd rather have a larger number of small records
 // + stores, rather than one mega config store.
-use atuin_common::utils::unquote;
 use atuin_domain::record::{
     DecryptedData, Host, HostId, RecordSeriesKey, RecordTag, RecordVersion,
 };
@@ -16,7 +15,6 @@ use crate::shell::Alias;
 
 const CONFIG_SHELL_ALIAS_FIELD_MAX_LEN: usize = 20000; // 20kb max total len, way more than should be needed.
 
-mod alias;
 pub mod var;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,84 +131,6 @@ impl AliasStore {
         }
     }
 
-    pub async fn posix(&self) -> Result<String> {
-        let aliases = self.aliases().await?;
-        Ok(Self::format_posix(&aliases))
-    }
-
-    pub async fn xonsh(&self) -> Result<String> {
-        let aliases = self.aliases().await?;
-        Ok(Self::format_xonsh(&aliases))
-    }
-
-    pub async fn powershell(&self) -> Result<String> {
-        let aliases = self.aliases().await?;
-        Ok(Self::format_powershell(&aliases))
-    }
-
-    fn format_posix(aliases: &[Alias]) -> String {
-        let mut config = String::new();
-
-        for alias in aliases {
-            // If it's quoted, remove the quotes. If it's not quoted, do nothing.
-            let value = unquote(alias.value.as_str()).unwrap_or(alias.value.clone());
-
-            // we're about to quote it ourselves anyway!
-            config.push_str(&format!("alias {}='{}'\n", alias.name, value));
-        }
-
-        config
-    }
-
-    fn format_xonsh(aliases: &[Alias]) -> String {
-        let mut config = String::new();
-
-        for alias in aliases {
-            config.push_str(&format!("aliases['{}'] ='{}'\n", alias.name, alias.value));
-        }
-
-        config
-    }
-
-    fn format_powershell(aliases: &[Alias]) -> String {
-        let mut config = String::new();
-
-        for alias in aliases {
-            config.push_str(&crate::shell::powershell::format_alias(alias));
-        }
-
-        config
-    }
-
-    pub async fn build(&self) -> Result<()> {
-        let dir = atuin_common::dirs::dotfiles_cache_dir();
-        tokio::fs::create_dir_all(dir.clone()).await?;
-
-        let aliases = self.aliases().await?;
-
-        // Build for all supported shells
-        let posix = Self::format_posix(&aliases);
-        let xonsh = Self::format_xonsh(&aliases);
-        let powershell = Self::format_powershell(&aliases);
-
-        // All the same contents, maybe optimize in the future or perhaps there will be quirks
-        // per-shell
-        // I'd prefer separation atm
-        let zsh = dir.join("aliases.zsh");
-        let bash = dir.join("aliases.bash");
-        let fish = dir.join("aliases.fish");
-        let xsh = dir.join("aliases.xsh");
-        let ps1 = dir.join("aliases.ps1");
-
-        tokio::fs::write(zsh, &posix).await?;
-        tokio::fs::write(bash, &posix).await?;
-        tokio::fs::write(fish, &posix).await?;
-        tokio::fs::write(xsh, &xonsh).await?;
-        tokio::fs::write(ps1, &powershell).await?;
-
-        Ok(())
-    }
-
     pub async fn set(&self, name: &str, value: &str) -> Result<()> {
         if name.len() + value.len() > CONFIG_SHELL_ALIAS_FIELD_MAX_LEN {
             return Err(eyre!(
@@ -241,43 +161,6 @@ impl AliasStore {
             .build();
 
         self.store.push(&record.encrypt(&self.encryption_key)).await?;
-
-        // set mutates shell config, so build again
-        self.build().await?;
-
-        Ok(())
-    }
-
-    pub async fn delete(&self, name: &str) -> Result<()> {
-        if name.len() > CONFIG_SHELL_ALIAS_FIELD_MAX_LEN {
-            return Err(eyre!(
-                "alias record too large: max len {} bytes",
-                CONFIG_SHELL_ALIAS_FIELD_MAX_LEN
-            ));
-        }
-
-        let record = AliasRecord::Delete(name.to_string());
-
-        let bytes = record.serialize()?;
-
-        let idx = self
-            .store
-            .last(&RecordSeriesKey::new(self.host_id, RecordTag::ConfigShellAlias))
-            .await?
-            .map_or(0, |entry| entry.idx + 1);
-
-        let record = atuin_domain::record::Record::builder()
-            .host(Host::new(self.host_id))
-            .version(RecordVersion::V0)
-            .tag(RecordTag::ConfigShellAlias)
-            .idx(idx)
-            .data(bytes)
-            .build();
-
-        self.store.push(&record.encrypt(&self.encryption_key)).await?;
-
-        // delete mutates shell config, so build again
-        self.build().await?;
 
         Ok(())
     }
@@ -410,16 +293,6 @@ mod tests {
             name: String::from("kgap"),
             value: String::from("'kubectl get pods --all-namespaces'")
         });
-
-        let build = alias.posix().await.expect("failed to build aliases");
-
-        assert_eq!(
-            build,
-            "alias gp='git push'
-alias k='kubectl'
-alias kgap='kubectl get pods --all-namespaces'
-"
-        );
     }
 
     #[rstest]

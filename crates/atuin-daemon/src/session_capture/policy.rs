@@ -10,7 +10,7 @@ use atuin_client::settings::output::CommandFilter;
 use atuin_common::harnesstools::access::Access;
 use atuin_common::harnesstools::session::ToolUse;
 use atuin_common::secrets::files::SensitiveFiles;
-use atuin_common::secrets::{self, REDACT_BUDGET, Redactor};
+use atuin_common::secrets::{self, BuiltinSecrets, REDACT_BUDGET, Redactor};
 use regex::RegexSet;
 
 use super::tools;
@@ -53,7 +53,7 @@ impl Default for CapturePolicy {
             command_filter: CommandFilter::default(),
             files: SensitiveFiles::default(),
             redactor: Redactor::default(),
-            users: Redactor::new(Vec::new(), false),
+            users: Redactor::new(Vec::new(), BuiltinSecrets::Off),
         }
     }
 }
@@ -67,13 +67,13 @@ impl CapturePolicy {
             secrets_filter: settings.secrets_filter,
             command_filter: settings.output.command_filter().clone(),
             files: settings.security.sensitive_files(&settings.key_path),
-            redactor: settings.security.redactor(true),
-            users: settings.security.redactor(false),
+            redactor: settings.security.redactor(BuiltinSecrets::On),
+            users: settings.security.redactor(BuiltinSecrets::Off),
         }
     }
 
     /// Whether history ignores what runs in `cwd`: then none of a session's calls there are kept.
-    pub(super) fn ignores_dir(&self, cwd: &Path) -> bool {
+    pub(crate) fn ignores_dir(&self, cwd: &Path) -> bool {
         self.cwd_filter.is_match(&cwd.to_string_lossy())
     }
 
@@ -125,22 +125,22 @@ impl CapturePolicy {
     }
 
     /// Whether `path`, as a call made in `cwd` names it, is a file whose contents are credentials.
-    pub(super) fn protects(&self, path: &str, cwd: Option<&Path>) -> bool {
+    pub(crate) fn protects(&self, path: &str, cwd: Option<&Path>) -> bool {
         self.files.matches(path, cwd)
     }
 
     #[cfg(test)]
     pub(super) fn with_redact_patterns(patterns: Vec<regex::Regex>) -> Self {
         Self {
-            redactor: Redactor::new(patterns.clone(), true),
-            users: Redactor::new(patterns, false),
+            redactor: Redactor::new(patterns.clone(), BuiltinSecrets::On),
+            users: Redactor::new(patterns, BuiltinSecrets::Off),
             ..Self::default()
         }
     }
 
     /// `text` redacted, or `None` when that takes too long (see [`REDACT_BUDGET`]): then it is
     /// better not kept.
-    pub(super) fn redact<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
+    pub(crate) fn redact<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
         self.redactor.redact_within(text, REDACT_BUDGET)
     }
 
@@ -174,7 +174,7 @@ pub(super) mod tests {
                 Some(PathBuf::from("/home/me")),
             ),
             redactor: Redactor::default(),
-            users: Redactor::new(Vec::new(), false),
+            users: Redactor::new(Vec::new(), BuiltinSecrets::Off),
         }
     }
 

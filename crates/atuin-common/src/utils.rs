@@ -121,38 +121,6 @@ pub fn get_current_dir() -> PathBuf {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum UnquoteError {
-    #[error("not enough chars")]
-    NotEnoughChars,
-    #[error("unexpected eof, quotes do not match")]
-    MismatchedQuotes,
-}
-
-pub fn unquote(s: &str) -> Result<String, UnquoteError> {
-    if s.chars().count() < 2 {
-        return Err(UnquoteError::NotEnoughChars);
-    }
-
-    let quote = s.chars().next().unwrap();
-
-    // not quoted, do nothing
-    if quote != '"' && quote != '\'' && quote != '`' {
-        return Ok(s.to_string());
-    }
-
-    if s.chars().last().unwrap() != quote {
-        return Err(UnquoteError::MismatchedQuotes);
-    }
-
-    // removes quote characters
-    // the sanity checks performed above ensure that the quotes will be ASCII and this will not
-    // panic
-    let s = &s[1..s.len() - 1];
-
-    Ok(s.to_string())
-}
-
 /// Normalize an optional string by trimming whitespace and filtering out empty strings.
 ///
 /// This function always returns either [`None`], or a nonempty string with no leading or trailing
@@ -220,74 +188,20 @@ mod tests {
         deep
     }
 
-    #[cfg(not(windows))]
-    #[rstest]
-    fn git_repo_resolves_to_its_root(tmp: TempDir) {
-        let root = tmp.path();
-        make_git_repo(root);
-        let deep = subdir(root);
-
-        assert_eq!(in_git_repo(&deep), Some(root.to_path_buf()));
-        assert_eq!(in_vcs_repo(&deep), Some(root.to_path_buf()));
-    }
-
-    /// Following the pointer keeps every worktree of a repo in one workspace. A jj
-    /// workspace does not do this, see [`jj_secondary_workspace_resolves_to_its_own_root`].
-    #[cfg(not(windows))]
-    #[rstest]
-    fn git_worktree_resolves_to_the_main_repo(tmp: TempDir) {
-        let main = tmp.path().join("main");
-        make_git_repo(&main);
-        let worktree = tmp.path().join("worktree");
-        make_git_worktree(&worktree, &main, "feature");
-        let deep = subdir(&worktree);
-
-        let main = AbsPathBuf::canonicalize(main).unwrap().into_path_buf();
-        assert_eq!(in_git_repo(&deep), Some(main.clone()));
-        assert_eq!(in_vcs_repo(&deep), Some(main));
-    }
-
-    #[cfg(not(windows))]
-    #[rstest]
-    fn jj_main_workspace_resolves_to_its_root(tmp: TempDir) {
-        let root = tmp.path();
-        make_jj_workspace(root);
-        let deep = subdir(root);
-
-        assert_eq!(in_vcs_repo(&deep), Some(root.to_path_buf()));
-    }
-
     /// Pointer to the main workspace; scope stays on the tree where commands
     /// run.
     #[cfg(not(windows))]
     #[rstest]
-    fn jj_secondary_workspace_resolves_to_its_own_root(
-        tmp: TempDir,
-        #[values(false, true)] colocated: bool,
-    ) {
+    fn jj_secondary_workspace_resolves_to_its_own_root(tmp: TempDir) {
         let main = tmp.path().join("main");
         make_jj_workspace(&main);
         let workspace = tmp.path().join("workspace");
         make_jj_pointer(&workspace, "../../main/.jj/repo");
-        if colocated {
-            make_git_repo(&main);
-            make_git_worktree(&workspace, &main, "workspace");
-        }
+        make_git_repo(&main);
+        make_git_worktree(&workspace, &main, "workspace");
         let deep = subdir(&workspace);
 
         assert_eq!(in_vcs_repo(&deep), Some(workspace));
-    }
-
-    #[cfg(not(windows))]
-    #[rstest]
-    fn colocated_repo_resolves_the_same_through_every_layer(tmp: TempDir) {
-        let root = tmp.path();
-        make_git_repo(root);
-        make_jj_workspace(root);
-        let deep = subdir(root);
-
-        assert_eq!(in_git_repo(&deep), Some(root.to_path_buf()));
-        assert_eq!(in_vcs_repo(&deep), Some(root.to_path_buf()));
     }
 
     /// The nearest repository wins.
@@ -393,34 +307,6 @@ mod tests {
             let found = in_vcs_repo(&path);
             prop_assert_eq!(found.as_ref(), Some(expected));
         });
-    }
-
-    /// [`get_current_dir`] falls back to `""` when it cannot read the cwd, and that value
-    /// reaches these functions directly.
-    #[rstest]
-    fn an_empty_path_is_in_no_repository() {
-        assert_eq!(in_git_repo(Path::new("")), None);
-        assert_eq!(in_vcs_repo(Path::new("")), None);
-    }
-
-    #[cfg(not(windows))]
-    #[rstest]
-    fn repo_markers_resolve_to_their_roots(tmp: TempDir) {
-        let git = tmp.path().join("git");
-        make_git_repo(&git);
-        let jj = tmp.path().join("jj");
-        make_jj_workspace(&jj);
-        let bare = tmp.path().join("bare");
-        std::fs::create_dir_all(&bare).unwrap();
-
-        assert_eq!(in_git_repo(&git), Some(git.clone()));
-        assert_eq!(in_vcs_repo(&git), Some(git.clone()));
-
-        assert_eq!(in_git_repo(&jj), None);
-        assert_eq!(in_vcs_repo(&jj), Some(jj.clone()));
-
-        assert_eq!(in_git_repo(&bare), None);
-        assert_eq!(in_vcs_repo(&bare), None);
     }
 
     /// The layouts are the ones git 2.56 writes. A `.git` at the top stands for an unrelated

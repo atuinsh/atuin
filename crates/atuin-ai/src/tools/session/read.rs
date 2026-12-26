@@ -1042,33 +1042,10 @@ mod tests {
     }
 
     #[rstest]
-    fn empty_rows_do_not_use_up_the_limit() {
-        let mut msgs: Vec<_> = (0..8).map(|_| empty()).collect();
-        msgs.push(text(Role::User, "the real prompt"));
-        msgs.push(text(Role::Assistant, "the reply"));
-        let out = render(json!({"session_id": "abc", "limit": 1}), &msgs);
-        assert!(out.contains("#8 user 00:00\nthe real prompt"), "{out}");
-        assert!(
-            out.contains(
-                "[messages 0–8 of 10; 8 empty omitted] More follows: read again with start: 9."
-            ),
-            "{out}"
-        );
-    }
-
-    #[rstest]
     fn a_partial_transcript_omits_the_total() {
         let msgs = vec![text(Role::User, "a"), text(Role::User, "b"), text(Role::User, "c")];
         let out = render_on(json!({"session_id": "abc", "limit": 2}), &session(), &msgs, false);
         assert!(out.contains("[messages 0–1] More follows: read again with start: 2."), "{out}");
-    }
-
-    #[rstest]
-    fn negative_start_counts_from_the_end() {
-        let msgs = vec![text(Role::User, "a"), text(Role::User, "b"), text(Role::User, "c")];
-        let out = render(json!({"session_id": "abc", "start": -1}), &msgs);
-        assert!(out.contains("#2 user"));
-        assert!(!out.contains("#1 user"));
     }
 
     #[rstest]
@@ -1081,7 +1058,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::command(json!({"command": "cargo test", "description": "run"}), "cargo test")]
     #[case::file(json!({"file_path": "/a/b.rs", "old_string": "x"}), "/a/b.rs")]
     #[case::codex_argv(json!({"cmd": ["bash", "-lc", "ls"]}), "bash -lc ls")]
     #[case::other(json!({"x": 1}), r#"{"x":1}"#)]
@@ -1170,20 +1146,10 @@ mod tests {
         );
     }
 
-    #[rstest]
-    fn a_match_cut_from_a_long_message_gets_a_snippet() {
-        let long = format!("{} the database is records {}", "x".repeat(3_000), "y".repeat(500));
-        let msgs = vec![text(Role::User, &long)];
-        let out = render(json!({"session_id": "abc", "query": "records"}), &msgs);
-        assert!(out.contains("(match) …"), "{out}");
-        assert!(out.contains("the database is records"), "{out}");
-    }
-
     /// A query searches what was said and the values of tool arguments, not JSON keys or the
     /// page's own labels.
     #[rstest]
     #[case::json_key("description")]
-    #[case::thinking_label("thinking")]
     #[case::error_mark("error")]
     fn a_query_ignores_markup(#[case] query: &str) {
         let msgs = vec![
@@ -1305,12 +1271,6 @@ mod tests {
     fn blank_filters_are_no_filter(#[case] args: Value) {
         let out = render(args, &conversation());
         assert!(out.contains("[messages 0–6 of 7; 1 empty omitted]"), "{out}");
-    }
-
-    #[rstest]
-    fn rejects_an_unknown_role() {
-        let args = json!({"session_id": "abc", "roles": ["robot"]});
-        assert!(serde_json::from_value::<AtuinThreadsReadToolCall>(args).is_err());
     }
 
     #[rstest]

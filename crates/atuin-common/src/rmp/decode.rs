@@ -177,21 +177,6 @@ where
     read_array_impl(reader, rmp::decode::read_array_len, read)
 }
 
-/// Like [`read_array`], but reads into a fixed-size Rust array.
-///
-/// An error is returned if the actual array length does not equal `N`.
-pub fn read_fixed_array<'a, const N: usize, R, T, F, E>(
-    reader: &mut R,
-    read: F,
-) -> Result<[T; N], DecodeError<'a, R::Error>>
-where
-    R: RmpRead,
-    F: FnMut(&mut R) -> Result<T, E>,
-    E: Into<DecodeError<'a, R::Error>>,
-{
-    read_fixed_array_impl(reader, rmp::decode::read_array_len, read)
-}
-
 /// Read a MessagePack binary array as an iterator of bytes.
 pub fn read_binary_array<'a, R>(
     reader: &mut R,
@@ -241,7 +226,7 @@ where
     error.into_iter().map(|e| Err(e.into())).chain(items)
 }
 
-/// Helper function for sharing code between [`read_fixed_array`] and [`read_fixed_binary_array`].
+/// Helper function for reading a fixed-size MessagePack array.
 fn read_fixed_array_impl<'a, const N: usize, R, T, L, F, E>(
     reader: &mut R,
     read_len: L,

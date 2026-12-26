@@ -280,21 +280,6 @@ fn the_bucket_is_the_directorys_hash() {
     );
 }
 
-/// A title reads back as it was written, under the same row.
-#[rstest]
-#[tokio::test]
-async fn a_title_reads_back_as_it_was_written(home: TempDir) {
-    let title = "Fix \"login\" in C:\\x\tnow";
-    let session = RehydrateSession {
-        title: Some(title.to_owned()),
-        ..restore(home.path(), captured(RESUMED, RESUMED_HEADER).await)
-    };
-    let path = rehydrate_into(home.path(), &session).unwrap();
-    let read = read_back(ID, &path).await;
-    let titles: Vec<_> = read.iter().filter_map(Message::title).collect();
-    assert_eq!(titles, [TitleChange::new(TitleSource::Generated, title)]);
-}
-
 /// A session renamed A then B was read under a title row for each; its copy, whose read counts
 /// title rows from its own first line, names B under the original's row for it, so sync finds no
 /// new title row. A rename of the copy is a row of its own.

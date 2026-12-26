@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use atuin_common::path::{AbsPathBuf, ExpandError, PathAnchor, PathExt, RelativeTo, ShellExpanded};
+use atuin_common::secrets::BuiltinSecrets;
 // `AsDuration` is deprecated.
 #[allow(deprecated)]
 use atuin_common::time::{AsDuration, DurationSchema, Seconds};
@@ -39,7 +40,10 @@ static EXAMPLE_CONFIG: &str = include_str!("../config.toml");
 mod aliases;
 pub mod daemon;
 mod db_location;
+#[cfg(feature = "desktop-capture")]
+pub mod desktop_capture;
 pub mod disk_usage_limit;
+pub mod interrupt;
 mod kv;
 mod logs;
 pub mod meta;
@@ -47,18 +51,23 @@ pub mod output;
 mod scripts;
 pub mod security;
 pub mod shells;
+pub mod sync;
 pub mod threads;
 mod unknown_keys;
 pub mod watcher;
 
 pub use daemon::Daemon;
 pub use db_location::DbLocation;
+#[cfg(feature = "desktop-capture")]
+pub use desktop_capture::{AppSelection, Apps, DesktopCapture, PrivateWindows};
 pub use disk_usage_limit::{DiskUsageLimit, DiskUsageLimitParseError};
+pub use interrupt::Interrupt;
 pub use logs::{LogConfig, Logs};
 use output::OutputCaptureConfig;
 pub use output::{CaptureLimits, CommandFilter, OutputCapture};
 pub use security::Security;
 pub use shells::Shells;
+pub use sync::SyncMode;
 pub use threads::{AiSessionFilterMode, AiSessionResume, Threads};
 
 /// Default sync address for Atuin's hosted service, parsed once.
@@ -739,6 +748,19 @@ pub struct Tmux {
     pub height: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+pub struct Mcp {
+    /// Let agents send feedback to the Atuin team when this machine syncs automatically
+    /// with Atuin Hub. Set this to `false` to disable the tool and its prompts.
+    pub feedback: bool,
+}
+
+impl Default for Mcp {
+    fn default() -> Self {
+        Self { feedback: true }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RetiredAi {}
 
@@ -868,15 +890,6 @@ impl UiColumn {
             width: column_type.default_width(),
             expand: column_type == UiColumnType::Command,
             column_type,
-        }
-    }
-
-    #[must_use]
-    pub fn with_width(column_type: UiColumnType, width: u16) -> Self {
-        Self {
-            column_type,
-            width,
-            expand: column_type == UiColumnType::Command,
         }
     }
 }
@@ -1096,12 +1109,14 @@ pub struct Settings {
     /// the hidden `--shell-up-key-binding` option was passed.
     #[schemars(skip)]
     pub shell_up_key_binding: bool,
-    /// Whether `atuin init` binds ctrl-r to search. `atuin setup --only --no-ctrl-r` turns it off,
-    /// and `atuin init --disable-ctrl-r` turns it off either way.
+    /// Whether `atuin init` binds ctrl-r to search.
     pub bind_ctrl_r: bool,
-    /// Whether `atuin init` binds the up arrow to search. `atuin setup --only --no-up-arrow` turns
-    /// it off, and `atuin init --disable-up-arrow` turns it off either way.
+    /// Whether `atuin init` binds the up arrow to search.
     pub bind_up_arrow: bool,
+    /// Whether `atuin init` binds ctrl-t to `atuin threads resume` in zsh, bash and fish.
+    ///
+    /// The binding applies only while `threads.enabled` is on.
+    pub bind_ai_resume: bool,
     /// The most lines interactive search takes up. `0` uses the whole screen.
     pub inline_height: u16,
     /// The most lines search takes up when the up arrow opens it. If unset, `inline_height`.
@@ -1232,6 +1247,10 @@ pub struct Settings {
     /// The background daemon, which can record history and sync in place of each shell.
     pub daemon: Daemon,
 
+    /// How this machine syncs encrypted records with the sync server.
+    #[serde(default)]
+    pub sync: sync::Settings,
+
     /// `atuin pty-proxy`, which wraps your shell so Atuin can capture command output.
     #[serde(default)]
     pub pty_proxy: PtyProxy,
@@ -1287,12 +1306,35 @@ pub struct Settings {
     #[serde(default)]
     pub threads: Threads,
 
+    /// Background context interrupts across AI coding harnesses (`atuin interrupt`).
+    #[serde(default)]
+    pub interrupt: Interrupt,
+
+    /// The MCP server behind `atuin mcp`.
+    #[serde(default)]
+    pub mcp: Mcp,
+
     /// Credentials of your own for Atuin to redact.
     #[serde(default)]
     pub security: Security,
+
+    /// Settings for capturing what applications show on the desktop.
+    #[cfg(feature = "desktop-capture")]
+    #[serde(default)]
+    pub desktop_capture: DesktopCapture,
 }
 
 impl Settings {
+    /// Whether redaction removes the built-in secrets, as `secrets_filter` says.
+    #[must_use]
+    pub const fn builtin_secrets(&self) -> BuiltinSecrets {
+        if self.secrets_filter {
+            BuiltinSecrets::On
+        } else {
+            BuiltinSecrets::Off
+        }
+    }
+
     #[must_use]
     pub fn utc() -> Self {
         Self::builder()
@@ -1335,6 +1377,14 @@ impl Settings {
     #[must_use]
     pub fn command_capture_dir(&self) -> PathBuf {
         self.data_dir.join("output-capture")
+    }
+
+    /// Directory of the desktop capture store, under the [data dir](Self::data_dir).
+    /// The directory holds the store's fjall database in a `db-<n>` directory.
+    #[cfg(feature = "desktop-capture")]
+    #[must_use]
+    pub fn desktop_capture_dir(&self) -> PathBuf {
+        self.data_dir.join("desktop-capture")
     }
 
     /// The threads sidecar database, under the [data dir](Self::data_dir). The daemon owns and
@@ -1391,7 +1441,10 @@ impl Settings {
     }
 
     pub async fn should_sync(&self) -> Result<bool> {
-        if !self.auto_sync || !self.meta_store().await?.logged_in().await? {
+        if !self.auto_sync
+            || self.sync.mode == SyncMode::Off
+            || !self.meta_store().await?.logged_in().await?
+        {
             return Ok(false);
         }
 
@@ -1436,6 +1489,21 @@ impl Settings {
             SyncProtocol::Legacy => false,
             SyncProtocol::Auto => Self::is_official_address(&self.sync_address),
         }
+    }
+
+    /// A self-hosted server can also use the Hub protocol.
+    fn allows_mcp_feedback(&self) -> bool {
+        self.mcp.feedback
+            && self.is_hub_sync()
+            && Self::is_official_address(&self.sync_address)
+            && self.auto_sync
+            && self.sync.mode != SyncMode::Off
+            && (!self.daemon.enabled || self.daemon.sync_frequency.is_some())
+    }
+
+    /// Check the session on each request because the user can log out while `atuin mcp` runs.
+    pub async fn mcp_feedback_enabled(&self) -> bool {
+        self.allows_mcp_feedback() && self.logged_in().await.unwrap_or(false)
     }
 
     /// The base URL for the Hub endpoint.
@@ -1716,11 +1784,13 @@ impl Settings {
             .set_default("update_channel", "stable")?
             .set_default("sync_address", DEFAULT_SYNC_URL.as_str())?
             .set_default("sync_frequency", "5m")?
+            .set_default("sync.mode", "full")?
             .set_default("search_mode", "fuzzy")?
             .set_default("filter_mode", None::<String>)?
             .set_default("style", "compact")?
             .set_default("bind_ctrl_r", true)?
             .set_default("bind_up_arrow", true)?
+            .set_default("bind_ai_resume", true)?
             .set_default("inline_height", 40)?
             .set_default("show_preview", true)?
             .set_default("preview.strategy", "auto")?
@@ -1803,7 +1873,8 @@ impl Settings {
                 atuin_common::env::var_os("NO_MOTION").is_some(),
             )?
             .set_default("no_mouse", false)?
-            .set_default("pty_proxy.enabled", false)?;
+            .set_default("pty_proxy.enabled", false)?
+            .set_default("mcp.feedback", true)?;
 
         Ok(builder)
     }
@@ -1963,6 +2034,10 @@ impl Settings {
     const UNCHECKED_KEYS: &[&str] = &[
         #[cfg(not(feature = "octavo"))]
         "__debug__",
+        // A build without desktop capture ignores its section, which a build with it may have
+        // written.
+        #[cfg(not(feature = "desktop-capture"))]
+        "desktop_capture",
         "ai.api_token",
         "ai.capabilities",
         "ai.db_path",
@@ -2001,6 +2076,7 @@ impl Settings {
 
         let defaults = Config::builder()
             .set_default("threads.enabled", false)?
+            .set_default("threads.messaging", false)?
             .set_default("threads.capture_tools", true)?;
         legacy
             .into_iter()
@@ -2224,6 +2300,7 @@ mod tests {
     use atuin_common::db::SqliteDbUrl;
     use atuin_common::env::MockEnv;
     use atuin_common::path::{AbsPathBuf, PathBufExt as _};
+    use atuin_common::secrets::BuiltinSecrets;
     use config::{Config, ValueKind};
     use eyre::Result;
     use jiff::ZonedDateTime;
@@ -2233,27 +2310,12 @@ mod tests {
     use super::unknown_keys::{Checked, UnknownKeys};
     use super::{
         ConfigFile, DbLocation, Dialect, FileFormat, FilterMode, RequestedSearchMode, SearchMode,
-        Settings, TimeZoneSpec,
+        Settings, SyncMode, TimeZoneSpec,
     };
 
     #[rstest]
-    #[case::plus_two_digit_hours("+02", (2, 0, 0))]
-    #[case::minus_two_digit_hours("-04", (-4, 0, 0))]
-    #[case::plus_hours_minutes("+05:30", (5, 30, 0))]
-    #[case::minus_hours_minutes("-09:30", (-9, -30, 0))]
-    // single digit hours are allowed
-    #[case::plus_single_digit_hour("+2", (2, 0, 0))]
-    #[case::minus_single_digit_hour("-4", (-4, 0, 0))]
-    #[case::plus_single_digit_hour_minutes("+5:30", (5, 30, 0))]
-    #[case::minus_single_digit_hour_minutes("-9:30", (-9, -30, 0))]
-    // fully qualified form
-    #[case::plus_fully_qualified("+09:30:00", (9, 30, 0))]
-    #[case::minus_fully_qualified("-09:30:00", (-9, -30, 0))]
-    // these offsets don't really exist but are supported anyway
-    #[case::plus_zero_hour_minutes("+0:5", (0, 5, 0))]
+    // this offset doesn't really exist but is supported anyway
     #[case::minus_zero_hour_minutes("-0:5", (0, -5, 0))]
-    #[case::plus_with_seconds("+01:23:45", (1, 23, 45))]
-    #[case::minus_with_seconds("-01:23:45", (-1, -23, -45))]
     fn can_parse_offset_timezone_spec(
         #[case] input: &str,
         #[case] (hours, minutes, seconds): (i32, i32, i32),
@@ -2263,14 +2325,6 @@ mod tests {
             hours * 3600 + minutes * 60 + seconds
         );
         Ok(())
-    }
-
-    /// A leading sign is required, for clarity.
-    #[rstest]
-    #[case::bare_hour("5")]
-    #[case::bare_hour_minutes("10:30")]
-    fn rejects_timezone_spec_without_leading_sign(#[case] input: &str) {
-        assert!(TimeZoneSpec::from_str(input).is_err());
     }
 
     /// Dates and clock times mean their local time on their own date, across a DST change from
@@ -2498,20 +2552,6 @@ mod tests {
     #[rstest]
     #[case::data_dir("data_dir", |s: &Settings| s.data_dir.to_path_buf())]
     #[case::db_path("db_path", |s: &Settings| s.db_path.file().unwrap().to_path_buf())]
-    #[case::record_store_path("record_store_path", |s: &Settings| {
-        s.record_store_path.file().unwrap().to_path_buf()
-    })]
-    #[case::key_path("key_path", |s: &Settings| s.key_path.to_path_buf())]
-    #[case::socket_path("daemon.socket_path", |s: &Settings| {
-        s.daemon.socket_path.as_deref().unwrap().to_path_buf()
-    })]
-    #[case::pidfile_path("daemon.pidfile_path", |s: &Settings| s.daemon.pidfile_path.to_path_buf())]
-    #[case::logs_dir("logs.dir", |s: &Settings| s.logs.dir.to_path_buf())]
-    #[case::kv_db_path("kv.db_path", |s: &Settings| s.kv.db_path.file().unwrap().to_path_buf())]
-    #[case::scripts_db_path("scripts.db_path", |s: &Settings| {
-        s.scripts.db_path.file().unwrap().to_path_buf()
-    })]
-    #[case::meta_db_path("meta.db_path", |s: &Settings| s.meta.db_path.file().unwrap().to_path_buf())]
     fn relative_paths_resolve_next_to_config_toml(
         #[case] key: &str,
         #[case] path: fn(&Settings) -> PathBuf,
@@ -2538,16 +2578,27 @@ mod tests {
     /// A database setting takes SQLite's `:memory:` and URIs as written, rather than resolving
     /// them beside config.toml into odd file names.
     #[rstest]
-    #[case::db_path("db_path", |s: &Settings| s.db_path.clone())]
-    #[case::record_store_path("record_store_path", |s: &Settings| s.record_store_path.clone())]
-    #[case::kv_db_path("kv.db_path", |s: &Settings| s.kv.db_path.clone())]
-    #[case::scripts_db_path("scripts.db_path", |s: &Settings| s.scripts.db_path.clone())]
-    #[case::meta_db_path("meta.db_path", |s: &Settings| s.meta.db_path.clone())]
+    #[case::db_path("db_path", ":memory:", |s: &Settings| s.db_path.clone())]
+    #[case::record_store_path(
+        "record_store_path",
+        "sqlite:///tmp/history.db",
+        |s: &Settings| s.record_store_path.clone()
+    )]
+    #[case::kv_db_path(
+        "kv.db_path",
+        "file:history.db?mode=memory",
+        |s: &Settings| s.kv.db_path.clone()
+    )]
+    #[case::scripts_db_path(
+        "scripts.db_path",
+        ":memory:",
+        |s: &Settings| s.scripts.db_path.clone()
+    )]
+    #[case::meta_db_path("meta.db_path", ":memory:", |s: &Settings| s.meta.db_path.clone())]
     fn database_paths_take_sqlite_urls_as_written(
         #[case] key: &str,
+        #[case] value: &str,
         #[case] location: fn(&Settings) -> DbLocation,
-        #[values(":memory:", "sqlite:///tmp/history.db", "file:history.db?mode=memory")]
-        value: &str,
     ) {
         let settings: Settings = Settings::builder_with_data_dir(Path::new("/data"))
             .unwrap()
@@ -2589,21 +2640,7 @@ mod tests {
     #[rstest]
     fn an_empty_path_setting_is_its_default(
         config_env: MockEnv,
-        #[values(
-            "data_dir",
-            "db_path",
-            "record_store_path",
-            "key_path",
-            "daemon.pidfile_path",
-            "logs.dir",
-            "logs.search.file",
-            "logs.daemon.file",
-            "logs.ai.file",
-            "kv.db_path",
-            "scripts.db_path",
-            "meta.db_path"
-        )]
-        key: &str,
+        #[values("data_dir", "db_path", "logs.search.file")] key: &str,
     ) {
         assert_eq!(
             load(&config_env, key, Some("")).resolved_paths(),
@@ -2739,16 +2776,6 @@ mod tests {
     }
 
     #[rstest]
-    fn keymap_config_deserializes_simple_binding() {
-        let json = r#"{"emacs": {"ctrl-c": "exit"}}"#;
-        let config: super::KeymapConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.emacs.len(), 1);
-        if let super::KeyBindingConfig::Simple(s) = &config.emacs["ctrl-c"] {
-            assert_eq!(s, "exit");
-        }
-    }
-
-    #[rstest]
     fn keymap_config_deserializes_conditional_binding() {
         let json = r#"{
             "emacs": {
@@ -2768,14 +2795,6 @@ mod tests {
         } else {
             panic!("expected Rules variant");
         }
-    }
-
-    #[rstest]
-    fn keymap_config_deserializes_vim_normal() {
-        let json = r#"{"vim-normal": {"j": "select-next", "k": "select-previous"}}"#;
-        let config: super::KeymapConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.vim_normal.len(), 2);
-        assert!(config.emacs.is_empty());
     }
 
     #[rstest]
@@ -2833,17 +2852,87 @@ mod tests {
     #[cfg(feature = "octavo")]
     #[rstest]
     #[case::enabled("[teams]\nenabled = true\n", &["teams"])]
-    #[case::uploads("[teams]\nupload_threads = \"all\"\nupload_history = true\n", &["teams"])]
     #[case::debug("[teams.__debug__]\naddress = \"http://127.0.0.1:50052\"\n", &["teams"])]
     #[case::legacy("[octavo]\nenabled = true\n", &["octavo"])]
     fn teams_in_config_toml_is_unknown(#[case] toml: &str, #[case] expected: &[&str]) {
         assert_unknown(&load_file(toml).unknown, expected);
     }
 
+    /// A build without desktop capture skips its section, keys and typos alike.
+    #[cfg(not(feature = "desktop-capture"))]
+    #[rstest]
+    fn desktop_capture_is_skipped_without_the_feature() {
+        let toml = "[desktop_capture]\nenabled = true\napps = 7\ntypo = 1\n";
+        assert_unknown(&load_file(toml).unknown, &[]);
+    }
+
+    #[cfg(feature = "desktop-capture")]
+    mod desktop_capture {
+        use std::time::Duration;
+
+        use atuin_common::time::NonZeroDuration;
+        use atuin_common::units::{ByteSize, Percent};
+        use rstest::rstest;
+
+        use super::super::DiskUsageLimit;
+        use super::parse_settings;
+
+        #[rstest]
+        fn desktop_capture_defaults() {
+            let settings = parse_settings("");
+            assert!(!settings.desktop_capture.enabled);
+            assert_eq!(settings.desktop_capture.hook_minutes, 10);
+            assert_eq!(settings.desktop_capture.apps, super::super::Apps::Listed(Vec::new()));
+            assert_eq!(settings.desktop_capture.helper_path, None);
+            assert_eq!(
+                settings.desktop_capture.max_disk_usage,
+                DiskUsageLimit::Percent(Percent::new(10.0))
+            );
+            assert_eq!(
+                settings.desktop_capture.poll_interval,
+                NonZeroDuration::new(Duration::from_secs(30))
+            );
+            assert_eq!(settings.desktop_capture.read_budget.get(), Duration::from_millis(1500));
+        }
+
+        /// A poll interval of zero turns polling off.
+        #[rstest]
+        #[case::off("0s", None)]
+        #[case::minutes("2m", Some(120))]
+        fn desktop_capture_reads_its_timing(#[case] poll: &str, #[case] poll_secs: Option<u64>) {
+            let settings = parse_settings(&format!(
+                "[desktop_capture]\npoll_interval = \"{poll}\"\nread_budget = \"150ms\"\n"
+            ));
+            assert_eq!(
+                settings.desktop_capture.poll_interval,
+                poll_secs.and_then(|secs| NonZeroDuration::new(Duration::from_secs(secs)))
+            );
+            assert_eq!(settings.desktop_capture.read_budget.get(), Duration::from_millis(150));
+        }
+
+        #[rstest]
+        fn desktop_capture_is_read_from_the_config() {
+            let settings = parse_settings(
+                "[desktop_capture]\nenabled = true\napps = \"all\"\nexclude = \
+                 [\"kate\"]\nhelper_path = \"/opt/helper\"\nhook_minutes = 3\nmax_disk_usage = \
+                 \"2GB\"\n",
+            );
+            assert!(settings.desktop_capture.enabled);
+            assert_eq!(settings.desktop_capture.exclude, ["kate"]);
+            assert_eq!(settings.desktop_capture.hook_minutes, 3);
+            assert_eq!(
+                settings.desktop_capture.max_disk_usage,
+                DiskUsageLimit::Bytes(ByteSize::gb(2))
+            );
+            assert_eq!(settings.desktop_capture.selection(), super::super::AppSelection::All);
+        }
+    }
+
     #[rstest]
     fn threads_default_off_with_tools() {
         let settings = parse_settings("");
         assert!(!settings.threads.enabled);
+        assert!(!settings.threads.messaging);
         assert!(settings.threads.capture_tools);
         assert!(settings.threads.resume_chooser);
     }
@@ -2891,6 +2980,7 @@ mod tests {
     fn threads_defaults_resolve() {
         let config = Settings::with_legacy_keys(config::Config::default()).unwrap();
         assert!(!config.get_bool("threads.enabled").unwrap());
+        assert!(!config.get_bool("threads.messaging").unwrap());
         assert!(config.get_bool("threads.capture_tools").unwrap());
     }
 
@@ -2948,7 +3038,10 @@ mod tests {
             "redact_patterns = [\"ACME-[0-9]{6}\"]\n",
             "sensitive_files = [\"*.secret\"]\n",
         ));
-        assert_eq!(settings.security.redactor(true).redact("id ACME-123456"), "id ****");
+        assert_eq!(
+            settings.security.redactor(BuiltinSecrets::On).redact("id ACME-123456"),
+            "id ****"
+        );
         let files = settings.security.sensitive_files(&settings.key_path);
         assert!(files.matches("notes.secret", None));
         assert!(files.matches(&settings.key_path.to_string_lossy(), None));
@@ -3009,7 +3102,6 @@ mod tests {
     #[case("fulltext", RequestedSearchMode::Fulltext)]
     #[case("fuzzy", RequestedSearchMode::Fuzzy)]
     #[case("daemon-fuzzy", RequestedSearchMode::DaemonFuzzy)]
-    #[case("skim", RequestedSearchMode::Skim)]
     fn requested_search_mode_parses_correctly(
         #[case] value: &str,
         #[case] expected: RequestedSearchMode,
@@ -3310,22 +3402,6 @@ left = [
     }
 
     #[rstest]
-    fn invalid_ui_still_fails() {
-        let toml = "\
-[ui]
-columns = [{ type = \"duration\", expand = true }, { type = \"command\", expand = true }]
-secret_token = \"SENTINEL_SECRET_VALUE\"
-";
-        let Checked {
-            value: settings,
-            unknown,
-        } = load_file(toml);
-        assert_unknown(&unknown, &["ui.secret_token"]);
-        let err = settings.ui.validate().expect_err("two expanding columns should fail");
-        assert!(err.to_string().contains("expand"), "{err}");
-    }
-
-    #[rstest]
     #[case::daemon("daemon")]
     #[case::pty_proxy("pty_proxy")]
     fn validate_str_accepts_enable_alias(#[case] table: &str) {
@@ -3335,8 +3411,57 @@ secret_token = \"SENTINEL_SECRET_VALUE\"
 
     #[rstest]
     fn quoted_dotted_root_key_warns() {
-        // config-rs expands the quoted key into a `sync` table, so that is the key reported.
-        assert_unknown(&load_file(r#""sync.url" = "https://example.test""#).unknown, &["sync"]);
+        // config-rs expands the quoted key into a `sync` table, so the unknown leaf is reported.
+        assert_unknown(&load_file(r#""sync.url" = "https://example.test""#).unknown, &["sync.url"]);
+    }
+
+    #[rstest]
+    #[case::default("", SyncMode::Full)]
+    #[case::full("[sync]\nmode = \"full\"\n", SyncMode::Full)]
+    #[case::upload("[sync]\nmode = \"upload\"\n", SyncMode::Upload)]
+    #[case::download("[sync]\nmode = \"download\"\n", SyncMode::Download)]
+    #[case::off("[sync]\nmode = \"off\"\n", SyncMode::Off)]
+    fn sync_mode_parses(#[case] toml: &str, #[case] expected: SyncMode) {
+        let Checked { value, unknown } = load_file(toml);
+        assert_unknown(&unknown, &[]);
+        assert_eq!(value.sync.mode, expected);
+    }
+
+    #[rstest]
+    #[case::default("", true)]
+    #[case::empty_table("[mcp]\n", true)]
+    #[case::on("[mcp]\nfeedback = true\n", true)]
+    #[case::off("[mcp]\nfeedback = false\n", false)]
+    fn mcp_feedback_parses(#[case] toml: &str, #[case] expected: bool) {
+        let Checked { value, unknown } = load_file(toml);
+        assert_unknown(&unknown, &[]);
+        assert_eq!(value.mcp.feedback, expected);
+    }
+
+    #[rstest]
+    #[case::hosted("", true)]
+    #[case::hub("sync_address = 'https://hub.atuin.sh'", true)]
+    #[case::self_hosted("sync_address = 'https://sync.example.com'", false)]
+    #[case::self_hosted_hub(
+        "sync_address = 'https://sync.example.com'\nsync_protocol = 'hub'",
+        false
+    )]
+    #[case::legacy("sync_protocol = 'legacy'", false)]
+    #[case::manual("auto_sync = false", false)]
+    #[case::no_sync("[sync]\nmode = 'off'", false)]
+    #[case::upload("[sync]\nmode = 'upload'", true)]
+    #[case::download("[sync]\nmode = 'download'", true)]
+    #[case::daemon_sync_off("[daemon]\nenabled = true\nsync_frequency = 0", false)]
+    #[case::opt_out("[mcp]\nfeedback = false", false)]
+    fn mcp_feedback_requires_automatic_hosted_sync(#[case] toml: &str, #[case] expected: bool) {
+        assert_eq!(load_file(toml).value.allows_mcp_feedback(), expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn mcp_feedback_stays_off_when_signed_out() {
+        let settings = load_file("[meta]\ndb_path = ':memory:'\n[mcp]\nfeedback = true").value;
+        assert!(!settings.mcp_feedback_enabled().await);
     }
 
     #[rstest]

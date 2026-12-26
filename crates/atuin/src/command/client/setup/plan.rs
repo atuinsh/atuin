@@ -2,12 +2,25 @@
 //! each other.
 
 use atuin_client::meta::SyncChoice;
+use atuin_client::settings::SyncMode;
 use clap::{Arg, ArgAction, ArgMatches, Command, FromArgMatches};
 
 use super::super::init::Shell;
 use super::agents::{AnyHarness, Harness};
 use super::form::{Choice, Flag, Form, Needs, Visit, toggles};
-use super::{AGENTS, Found, HUB, Hub, OffBecause, SYNC, Sync, THREADS, parse_sync};
+use super::{
+    AGENTS, DESKTOP_CAPTURE, Found, HUB, Hub, MODS, OffBecause, SYNC, Sync, THREADS, parse_sync,
+};
+
+/// Whether setup asks the user to confirm the plan before setup sets the plan up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Confirm {
+    /// The first screen shows the plan, and the user confirms it there.
+    Ask,
+    /// Setup sets the plan up without asking, as with `--yes`, with `--only`, or when there isn't
+    /// a terminal to ask on.
+    Yes,
+}
 
 /// What setup asks about here, besides what this atuin was built with. What it doesn't ask
 /// about, it leaves as it is.
@@ -24,6 +37,15 @@ pub(super) struct Asks {
     pub(super) searchable: bool,
     /// Whether `--only --no-shell-history` takes shell history out, of the shells named beside it.
     pub(super) unhooks: bool,
+    /// Whether `--no-desktop-capture` removes what setup wrote for desktop capture. The flag
+    /// removes it even when capture is already off.
+    pub(super) removes_desktop_capture: bool,
+    /// Whether desktop capture is off and turning it on requires running setup at the console
+    /// screen.
+    ///
+    /// On platforms that tie capture permissions to a graphical console login, only the user at
+    /// the screen can grant the permission and start a daemon that runs again at each login.
+    pub(super) away_from_screen: bool,
 }
 
 /// What to set up, as chosen on the first screen and by the flags. Setup sets up its
@@ -34,14 +56,19 @@ pub(super) struct Plan {
     pub(super) shell: ShellHistory,
     pub(super) shells: Shells,
     pub(super) output: OutputCapture,
+    pub(super) desktop_capture: DesktopCapture,
+    pub(super) desktop_apps: DesktopApps,
     pub(super) threads: Threads,
     pub(super) agent_history: AgentHistory,
     pub(super) agents: Agents,
     pub(super) ctrl_r: CtrlR,
     pub(super) up_arrow: UpArrow,
+    pub(super) ai_resume: AiResume,
     pub(super) mcp: Mcp,
+    pub(super) mods: Mods,
     pub(super) daemon: Daemon,
     pub(super) sync: Sync,
+    pub(super) sync_mode: SyncModeChoice,
     pub(super) atuin_hub: AtuinHub,
     pub(super) upload_threads: UploadThreads,
     pub(super) backfill: Backfill,
@@ -57,6 +84,11 @@ toggles! {
     OutputCapture("output-capture", "Capture") {
         on: "Capture what your commands print",
         off: "Don't capture what your commands print",
+    }
+    /// Capturing what the desktop's windows show, through the daemon's desktop capture helper.
+    DesktopCapture("desktop-capture", "Capture"; hidden = !DESKTOP_CAPTURE) {
+        on: "Capture what your desktop's windows show",
+        off: "Don't capture your desktop",
     }
     /// Capturing the agents' threads.
     Threads("threads", "Capture") {
@@ -76,10 +108,20 @@ toggles! {
         on: "Search with the up arrow",
         off: "Leave the up arrow to your shell",
     }
+    /// Binding ctrl-t to `atuin resume`.
+    AiResume("ai-resume", "Search") {
+        on: "Resume agent threads with ctrl-t",
+        off: "Leave ctrl-t to your shell",
+    }
     /// Letting the agents search Atuin over MCP.
     Mcp("mcp", "Search") {
         on: "Let your agents search Atuin over MCP",
         off: "Don't let your agents search Atuin over MCP",
+    }
+    /// Atuin's mod in the agents with Atuin's hooks.
+    Mods("mods") {
+        on: "Install Atuin's mod in the agents that have Atuin's hooks",
+        off: "Take Atuin's mod out of your agents",
     }
     /// Running the daemon, which searches and captures in the background.
     Daemon("daemon") {
@@ -122,6 +164,39 @@ impl Flag for Sync {
             Self::Server(address) => format!("--sync {address}"),
             Self::Off(_) => "--sync off".to_owned(),
         }
+    }
+}
+
+/// How this machine syncs encrypted records, as set with `--sync-mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SyncModeChoice(pub(super) SyncMode);
+
+fn parse_sync_mode(value: &str) -> Result<SyncMode, String> {
+    SyncMode::EACH
+        .into_iter()
+        .find(|mode| mode.as_str() == value)
+        .ok_or_else(|| "expected full, upload, download or off".to_owned())
+}
+
+impl Flag for SyncModeChoice {
+    fn args(cmd: Command) -> Command {
+        cmd.arg(
+            Arg::new("sync-mode")
+                .long("sync-mode")
+                .value_name("full|upload|download|off")
+                .value_parser(parse_sync_mode)
+                .overrides_with("sync-mode")
+                .help("How to sync encrypted records: `full`, `upload`, `download`, or `off`")
+                .help_heading("Sync"),
+        )
+    }
+
+    fn from_args(matches: &ArgMatches) -> Option<Self> {
+        matches.get_one::<SyncMode>("sync-mode").copied().map(Self)
+    }
+
+    fn flag(&self) -> String {
+        format!("--sync-mode {}", self.0.as_str())
     }
 }
 
@@ -183,6 +258,94 @@ impl Flag for UploadThreads {
 
     fn flag(&self) -> String {
         format!("--upload-threads {}", self.0.as_str())
+    }
+}
+
+/// Whether `desktop_capture.apps` already lists at least one application.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ListedApps {
+    /// The config already lists at least one application.
+    #[cfg_attr(
+        not(feature = "desktop-capture"),
+        expect(dead_code, reason = "only desktop capture reads the config's list")
+    )]
+    Populated,
+    /// The config does not list specific applications.
+    #[default]
+    Empty,
+}
+
+/// Which applications desktop capture reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DesktopApps {
+    /// Every application, which setup proposes.
+    All,
+    /// Those that `desktop_capture.apps` lists, which may be none. When desktop capture is off,
+    /// setup leaves the list as it is.
+    #[default]
+    Listed,
+}
+
+impl DesktopApps {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Listed => "listed",
+        }
+    }
+}
+
+/// What the config says about desktop capture, as setup found it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FoundDesktop {
+    /// Whether capture is on.
+    pub(super) capture: bool,
+    /// Which applications the first screen offers.
+    pub(super) apps: DesktopApps,
+    pub(super) listed: ListedApps,
+}
+
+impl Default for FoundDesktop {
+    /// Capture is off and doesn't list any application, as in a config without its section.
+    fn default() -> Self {
+        Self {
+            capture: false,
+            apps: DesktopApps::All,
+            listed: ListedApps::Empty,
+        }
+    }
+}
+
+fn parse_desktop_apps(value: &str) -> Result<DesktopApps, String> {
+    [DesktopApps::All, DesktopApps::Listed]
+        .into_iter()
+        .find(|apps| apps.as_str() == value)
+        .ok_or_else(|| "expected all or listed".to_owned())
+}
+
+impl Flag for DesktopApps {
+    fn args(cmd: Command) -> Command {
+        cmd.arg(
+            Arg::new("desktop-apps")
+                .long("desktop-apps")
+                .value_name("all|listed")
+                .value_parser(parse_desktop_apps)
+                .overrides_with("desktop-apps")
+                .help(
+                    "Which applications desktop capture reads: all of them, or those that \
+                     `desktop_capture.apps` lists",
+                )
+                .help_heading("Capture")
+                .hide(!DESKTOP_CAPTURE),
+        )
+    }
+
+    fn from_args(matches: &ArgMatches) -> Option<Self> {
+        matches.get_one::<Self>("desktop-apps").copied()
+    }
+
+    fn flag(&self) -> String {
+        format!("--desktop-apps {}", self.as_str())
     }
 }
 
@@ -270,14 +433,19 @@ impl Form for Plan {
         visit.field(&mut self.shell);
         visit.field(&mut self.shells);
         visit.field(&mut self.output);
+        visit.field(&mut self.desktop_capture);
+        visit.field(&mut self.desktop_apps);
         visit.field(&mut self.threads);
         visit.field(&mut self.agent_history);
         visit.field(&mut self.agents);
         visit.field(&mut self.ctrl_r);
         visit.field(&mut self.up_arrow);
+        visit.field(&mut self.ai_resume);
         visit.field(&mut self.mcp);
+        visit.field(&mut self.mods);
         visit.field(&mut self.daemon);
         visit.field(&mut self.sync);
+        visit.field(&mut self.sync_mode);
         visit.field(&mut self.atuin_hub);
         visit.field(&mut self.upload_threads);
         visit.field(&mut self.backfill);
@@ -308,6 +476,11 @@ const SHELL_HISTORY: Needs = Needs {
     flags: "`--shell-history`",
 };
 
+const THREADS_ON: Needs = Needs {
+    what: "threads",
+    flags: "`--threads`",
+};
+
 const DAEMON: Needs = Needs {
     what: "the daemon",
     flags: "`--daemon`",
@@ -318,14 +491,37 @@ const SYNCING: Needs = Needs {
     flags: "`--sync cloud`, or your own server's address",
 };
 
+const AT_SCREEN: Needs = Needs {
+    what: "you to run setup at this computer's screen",
+    flags: "log in there, then run `atuin setup` in a terminal there",
+};
+
+const DESKTOP_CAPTURE_ON: Needs = Needs {
+    what: "desktop capture",
+    flags: "`--desktop-capture`",
+};
+
+const AGENT_HISTORY: Needs = Needs {
+    what: "agent history",
+    flags: "`--agent-history`",
+};
+
 const CONNECTED_AGENT: Needs = Needs {
     what: "a connected agent",
     flags: "`--agents`",
 };
 
 const SOMETHING_TO_SEARCH: Needs = Needs {
-    what: "history or threads to search",
-    flags: "`--shell-history`, `--agent-history` or `--threads`",
+    what: if DESKTOP_CAPTURE {
+        "history, threads, or desktop capture to search"
+    } else {
+        "history or threads to search"
+    },
+    flags: if DESKTOP_CAPTURE {
+        "`--shell-history`, `--agent-history`, `--threads`, or `--desktop-capture`"
+    } else {
+        "`--shell-history`, `--agent-history` or `--threads`"
+    },
 };
 
 const HUB_ON: Needs = Needs {
@@ -352,6 +548,33 @@ impl Choice<Plan> for OutputCapture {
     fn allowed(plan: &Plan) -> Result<(), Needs> {
         needs(plan.shell.0, SHELL_HISTORY)?;
         needs(plan.daemon.0, DAEMON)
+    }
+}
+
+/// Desktop capture needs the daemon, because the daemon stores what capture reads. Setup asks about
+/// desktop capture only where the desktop has an accessibility API that capture reads.
+impl Choice<Plan> for DesktopCapture {
+    fn asked(_: &Plan) -> Result<(), &'static str> {
+        if DESKTOP_CAPTURE {
+            Ok(())
+        } else {
+            Err("this atuin was built without desktop capture")
+        }
+    }
+
+    fn allowed(plan: &Plan) -> Result<(), Needs> {
+        needs(!plan.asks.away_from_screen, AT_SCREEN)?;
+        needs(plan.daemon.0, DAEMON)
+    }
+}
+
+impl Choice<Plan> for DesktopApps {
+    fn asked(plan: &Plan) -> Result<(), &'static str> {
+        DesktopCapture::asked(plan)
+    }
+
+    fn allowed(plan: &Plan) -> Result<(), Needs> {
+        needs(plan.desktop_capture.0, DESKTOP_CAPTURE_ON)
     }
 }
 
@@ -392,6 +615,23 @@ impl Choice<Plan> for UpArrow {
     }
 }
 
+/// Ctrl-T needs threads because it resumes captured threads, and shell history because
+/// `atuin init` binds it.
+impl Choice<Plan> for AiResume {
+    fn asked(_: &Plan) -> Result<(), &'static str> {
+        if cfg!(feature = "ai") {
+            Ok(())
+        } else {
+            Err("this atuin was built without agent support")
+        }
+    }
+
+    fn allowed(plan: &Plan) -> Result<(), Needs> {
+        needs(plan.threads.0, THREADS_ON)?;
+        needs(plan.shell.0, SHELL_HISTORY)
+    }
+}
+
 /// The connected agents search what Atuin holds or captures, so there has to be some.
 impl Choice<Plan> for Mcp {
     fn asked(plan: &Plan) -> Result<(), &'static str> {
@@ -400,8 +640,23 @@ impl Choice<Plan> for Mcp {
 
     fn allowed(plan: &Plan) -> Result<(), Needs> {
         needs(!plan.agents.0.is_empty(), CONNECTED_AGENT)?;
-        let captures = plan.shell.0 || plan.agent_history.0 || plan.threads.0;
+        let captures =
+            plan.shell.0 || plan.agent_history.0 || plan.threads.0 || plan.desktop_capture.0;
         needs(captures || plan.asks.searchable, SOMETHING_TO_SEARCH)
+    }
+}
+
+/// The mod goes in the agents with Atuin's hooks.
+impl Choice<Plan> for Mods {
+    fn asked(plan: &Plan) -> Result<(), &'static str> {
+        if !MODS {
+            return Err("this atuin was built without Atuin's mod");
+        }
+        agents(plan)
+    }
+
+    fn allowed(plan: &Plan) -> Result<(), Needs> {
+        needs(plan.agent_history.0, AGENT_HISTORY)
     }
 }
 
@@ -436,6 +691,12 @@ impl Choice<Plan> for Sync {
         } else {
             Err("this atuin was built without sync")
         }
+    }
+}
+
+impl Choice<Plan> for SyncModeChoice {
+    fn asked(plan: &Plan) -> Result<(), &'static str> {
+        Sync::asked(plan)
     }
 }
 
@@ -506,14 +767,19 @@ impl Plan {
             shell: ShellHistory(found.hooked || !found.inits.is_empty()),
             shells: Shells(shells),
             output: OutputCapture(found.output),
-            threads: Threads(found.capture),
+            desktop_capture: DesktopCapture(found.desktop_capture),
+            desktop_apps: found.desktop_apps,
+            threads: Threads(found.threads),
             agent_history: AgentHistory(!found.hooked_agents().is_empty()),
             agents: Agents(agents),
-            ctrl_r: CtrlR(found.ctrl_r),
-            up_arrow: UpArrow(found.up_arrow),
+            ctrl_r: CtrlR(found.keys.ctrl_r),
+            up_arrow: UpArrow(found.keys.up_arrow),
+            ai_resume: AiResume(found.keys.ai_resume),
             mcp: Mcp(!found.mcp_agents().is_empty()),
+            mods: Mods(found.mods()),
             daemon: Daemon(found.daemon),
             sync: found.syncing().unwrap_or_default(),
+            sync_mode: SyncModeChoice(found.sync_mode),
             atuin_hub: AtuinHub(found.hub),
             upload_threads: UploadThreads(found.upload_threads),
             backfill: Backfill::default(),
@@ -527,23 +793,24 @@ impl Plan {
     /// - Shell history is on.
     /// - The daemon is on, unless the user turned it off.
     /// - The MCP server is on whenever this machine has a coding agent.
-    /// - Agent history and thread capture are on when Atuin isn't in any agent yet. Once Atuin is
-    ///   in an agent, both stay as they are.
-    /// - Sync stays as it is when this machine is signed in. Otherwise, sync is off when `yes` is
-    ///   set, when the user turned it off in an earlier setup, or when this build lacks sync. In
-    ///   every other case, sync uses the configured server, or Atuin Cloud when there isn't one.
+    /// - Agent history, thread capture and Atuin's mod are on when Atuin isn't in any agent yet.
+    ///   Once Atuin is in an agent, all three stay as they are.
+    /// - Sync stays as it is when this machine is signed in. Otherwise, sync is off when `confirm`
+    ///   is [`Confirm::Yes`], when the user turned it off in an earlier setup, or when this build
+    ///   lacks sync. In every other case, sync uses the configured server, or Atuin Cloud when
+    ///   there isn't one.
     /// - Atuin for Teams is on when its flag is given.
     ///
-    /// Everything else stays as it is, including output capture and the key bindings. Pass `yes`
-    /// when nobody is there to sign in.
+    /// Everything else stays as it is, including output capture and the key bindings. Pass
+    /// [`Confirm::Yes`] when nobody is there to sign in.
     #[must_use]
-    pub(super) fn proposal(self, found: &Found, yes: bool) -> Self {
+    pub(super) fn proposal(self, found: &Found, confirm: Confirm) -> Self {
         let agents = agents(&self).is_ok();
-        let fresh = agents && found.connections.is_empty();
+        let fresh = agents && !found.any_connected();
         let sync = match found.syncing() {
             // Left as it is, rather than signing them out.
             Some(syncing) => syncing,
-            None if yes => Sync::Off(OffBecause::NobodyToSignIn),
+            None if confirm == Confirm::Yes => Sync::Off(OffBecause::NobodyToSignIn),
             None if !SYNC || found.sync_choice == SyncChoice::Disabled => {
                 Sync::Off(OffBecause::Chosen)
             }
@@ -560,6 +827,11 @@ impl Plan {
                 AgentHistory(true)
             } else {
                 self.agent_history
+            },
+            mods: if fresh {
+                Mods(true)
+            } else {
+                self.mods
             },
             mcp: Mcp(agents),
             daemon: Daemon(!found.daemon_off),
@@ -585,6 +857,19 @@ impl Plan {
     /// would stop one going in the background, and its upload takes in only what's imported.
     pub(super) fn waits_for_imports(&self) -> bool {
         matches!(self.hub(), Some(Hub::On { .. }))
+    }
+
+    /// Whether the plan turns on any capture, agent connection, or sync.
+    ///
+    /// The plan's other choices, such as the keys and Atuin's mod, each need one of these.
+    pub(super) const fn has_any_enabled(&self) -> bool {
+        self.shell.0
+            || self.output.0
+            || self.desktop_capture.0
+            || self.threads.0
+            || self.agent_history.0
+            || self.mcp.0
+            || !matches!(self.sync, Sync::Off(_))
     }
 }
 

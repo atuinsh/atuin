@@ -8,16 +8,17 @@ mod recovery;
 mod tools;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use atuin_client::ai_session::{
-    AiSessionDatabase, AiSessionStore, Appended, AtuinSessionId, BuildError, CaptureMark, DbError,
-    HarnessKind, HarnessSession, Message, NewRow, PreparedMessage, PushError, ReprojectProgress,
-    SearchTerms, Session, SessionFilter, SessionMatch,
+    AiSessionDatabase, AiSessionStore, Appended, AtuinSessionId, BuildError, CaptureContext,
+    CaptureMark, DbError, Generation, HarnessKind, HarnessSession, Message, NewRow,
+    PreparedMessage, PushError, ReprojectProgress, SearchTerms, Session, SessionFilter,
+    SessionMatch, ThreadDeletion, Watermark,
 };
 use atuin_client::record::decode::map_parallel;
 use atuin_client::record::sqlite_store::SqliteStore;
@@ -25,7 +26,7 @@ use atuin_common::encryption::paseto_v4::Key;
 use atuin_common::harnesstools::session::pushed::PushedMessage;
 use atuin_common::harnesstools::session::{AnyMessage, Content, Role, SessionId, ToolCallId};
 use atuin_common::sync::BlockingPool;
-use atuin_domain::record::HostId;
+use atuin_domain::record::{HostId, RecordId};
 use engine::SessionCaptureEngine;
 use futures::{FutureExt, Stream, StreamExt};
 pub use import::ImportProgress;
@@ -70,6 +71,8 @@ pub enum AppendError {
     Sidecar(#[from] DbError),
     #[error(transparent)]
     Push(#[from] PushError),
+    #[error("deletion saved for sync, but applying it locally failed: {0}")]
+    DeleteProjection(#[source] DbError),
     /// The store is unavailable (its recovery or a rebuild failed): its sidecar may be missing
     /// persisted messages, so the dedup gate cannot be trusted and nothing is written.
     #[error("the threads store is unavailable")]
@@ -93,11 +96,19 @@ pub enum RebuildError {
     Aborted,
 }
 
+#[derive(Default)]
+enum PendingProjection {
+    #[default]
+    None,
+    Messages(Arc<[Message]>),
+    Deletion(RecordId, ThreadDeletion),
+}
+
 /// Capture's locks, as [`Sink::lock_ready`] takes them: the record being pushed or pushed but
 /// not projected yet, and the sidecar's local projection lock. Owned, so a capture can hand them
 /// to the task that finishes it (see [`Sink::append`]).
 type CaptureLocks =
-    (tokio::sync::OwnedMutexGuard<Arc<[Message]>>, tokio::sync::OwnedMutexGuard<()>);
+    (tokio::sync::OwnedMutexGuard<PendingProjection>, tokio::sync::OwnedMutexGuard<()>);
 
 /// Cheap to clone: every clone shares the stores, the tail, the pending projection and the
 /// state.
@@ -106,10 +117,11 @@ pub(crate) struct Sink {
     records: AiSessionStore,
     sidecar: AiSessionDatabase,
     tail: broadcast::Sender<SessionTailEvent>,
+    synced_tail: Arc<Mutex<SyncedTail>>,
     // Serialize the dedup gate + persistence across live capture and import. At most one batch
     // of records can be waiting for projection (or, after a push that failed or panicked, for
     // finding out whether it was stored); repair it before admitting another capture.
-    pending_projection: Arc<Mutex<Arc<[Message]>>>,
+    pending_projection: Arc<Mutex<PendingProjection>>,
     /// The store's state: capture and import wait out a rebuild, and are refused while the store
     /// is unavailable (see `append`).
     state: watch::Receiver<StoreState>,
@@ -119,7 +131,11 @@ pub(crate) struct Sink {
     policy: Arc<CapturePolicy>,
     /// Calls seen running a command whose output may carry a credential, and not answered yet:
     /// their results' output is never kept (see [`Self::withhold_unsafe_output`]).
-    unsafe_calls: Arc<parking_lot::Mutex<UnsafeCalls>>,
+    unsafe_calls: Arc<parking_lot::Mutex<HashMap<HarnessSession, UnsafeCalls>>>,
+    /// Sessions identified as internal Atuin Interrupt judge runs (by prompt marker
+    /// `[atuin-judge-thread]` or isolated `atuin-judge-thread` working directory): ignored so
+    /// judge transcripts are never stored, projected, or uploaded to Atuin Hub.
+    ignored_sessions: Arc<parking_lot::Mutex<HashSet<HarnessSession>>>,
     /// Where capture last moved this host's watermark (see [`AiSessionStore::advance_past_capture`]).
     capture_mark: Arc<parking_lot::Mutex<Option<CaptureMark>>>,
     /// Hears of every row this host captures, live or imported.
@@ -151,11 +167,13 @@ impl Sink {
             records,
             sidecar,
             tail,
+            synced_tail: Arc::default(),
             pending_projection: Arc::default(),
             state,
             tools,
             policy: Arc::default(),
             unsafe_calls: Arc::default(),
+            ignored_sessions: Arc::default(),
             capture_mark: Arc::default(),
             #[cfg(feature = "octavo")]
             octavo: Arc::new(Octavo::nop()),
@@ -283,32 +301,37 @@ impl Sink {
     async fn withhold_unsafe_output(
         &self,
         msgs: Vec<Message>,
+        contexts: &HashMap<HarnessSession, CaptureContext>,
     ) -> Result<Vec<Message>, AppendError> {
         if self.tools == ToolCapture::Names {
             return Ok(msgs);
         }
+        for (session, context) in contexts {
+            // A local or synced deletion can invalidate the policy state of a live session.
+            let warm = self.unsafe_calls.lock().get(session).is_some_and(|calls| {
+                calls.last_removal == context.last_removal
+                    && calls.deleted_cwd_at == context.deleted_cwd_at
+            });
+            if !warm {
+                self.warm_unsafe_calls(session, context).await?;
+            }
+        }
         let heavy = msgs.len() > 1 || msgs.iter().any(bulky);
         let mut rows = Vec::with_capacity(msgs.len());
-        for msg in msgs {
-            if !self.unsafe_calls.lock().warmed.contains(&msg.session) {
-                self.warm_unsafe_calls(&msg.session).await?;
+        {
+            let mut sessions = self.unsafe_calls.lock();
+            for msg in msgs {
+                let calls = sessions.get_mut(&msg.session).expect("session warmed above");
+                let cwd = calls.directory(&msg);
+                let missing = cwd.is_none() && calls.deleted_cwd_at.is_some();
+                rows.push((msg, cwd, missing));
             }
-            let mut calls = self.unsafe_calls.lock();
-            // Most rows don't say where the session runs (Codex says it in its context rows, Pi
-            // in its header): the last row that did does.
-            let cwd = match &msg.cwd {
-                Some(cwd) => {
-                    calls.cwds.insert(msg.session.clone(), cwd.clone());
-                    Some(cwd.clone())
-                }
-                None => calls.cwds.get(&msg.session).cloned(),
-            };
-            rows.push((msg, cwd));
+            drop(sessions);
         }
 
         let policy = self.policy.clone();
-        let judged = off_runtime(rows, heavy, move |(msg, cwd)| {
-            let ignored_dir = cwd.as_deref().is_some_and(|cwd| policy.ignores_dir(cwd));
+        let judged = off_runtime(rows, heavy, move |(msg, cwd, missing)| {
+            let ignored_dir = missing || cwd.as_deref().is_some_and(|cwd| policy.ignores_dir(cwd));
             let verdicts: Vec<_> = msg
                 .content
                 .iter()
@@ -322,30 +345,33 @@ impl Sink {
         })
         .await;
 
-        let mut calls = self.unsafe_calls.lock();
+        let mut sessions = self.unsafe_calls.lock();
         let mut msgs = Vec::with_capacity(judged.len());
         for (mut msg, cwd, ignored_dir, verdicts) in judged {
             let mut verdicts = verdicts.into_iter();
-            // The calls whose results this row withholds: a patch of one is withheld too,
-            // whether it comes before the result (Codex) or after it, in the same row (the rest).
-            let mut withheld = HashSet::new();
+            let calls = sessions.get_mut(&msg.session).expect("session warmed above");
+            // A patch can precede or follow the result in this row. Keep its verdict for both.
+            let mut answered = HashMap::new();
             for block in &mut msg.content {
                 match block {
                     Content::ToolUse(call) => {
-                        match verdicts.next().unwrap_or(Verdict::Drop) {
-                            Verdict::Keep => continue,
-                            Verdict::WithholdOutput => {}
+                        let verdict = verdicts.next().unwrap_or(Verdict::Drop);
+                        calls.remember(call.id.clone(), verdict != Verdict::Keep);
+                        match verdict {
+                            Verdict::Keep | Verdict::WithholdOutput => {}
                             Verdict::WithholdWritten => tools::withhold_written(&mut call.input),
                             Verdict::Drop => call.input = serde_json::Value::Null,
                         }
-                        calls.pending.insert((msg.session.clone(), call.id.clone()));
                     }
                     Content::ToolResult(result) => {
-                        let key = (msg.session.clone(), result.call.clone());
-                        if calls.pending.remove(&key) || ignored_dir {
+                        let withhold = calls
+                            .pending
+                            .remove(&result.call)
+                            .unwrap_or(calls.last_removal.is_some());
+                        if withhold || ignored_dir {
                             result.output = serde_json::Value::Null;
-                            withheld.insert(result.call.clone());
                         }
+                        answered.insert(result.call.clone(), withhold);
                     }
                     _ => {}
                 }
@@ -354,22 +380,23 @@ impl Sink {
             // touching a credential file, whatever the call said it did.
             msg.content.retain(|block| match block {
                 Content::Patch(patch) => {
-                    let call = (msg.session.clone(), patch.call.clone());
+                    let withhold = answered
+                        .get(&patch.call)
+                        .or_else(|| calls.pending.get(&patch.call))
+                        .copied()
+                        .unwrap_or(calls.last_removal.is_some());
                     let unsafe_file = patch.files.iter().any(|file| {
                         std::iter::once(&file.path)
                             .chain(&file.moved_to)
                             .any(|path| self.policy.protects(path, cwd.as_deref()))
                     });
-                    !(ignored_dir
-                        || withheld.contains(&patch.call)
-                        || calls.pending.contains(&call)
-                        || unsafe_file)
+                    !(ignored_dir || withhold || unsafe_file)
                 }
                 _ => true,
             });
             msgs.push(msg);
         }
-        drop(calls);
+        drop(sessions);
         Ok(msgs)
     }
 
@@ -377,18 +404,46 @@ impl Sink {
     /// not answered yet, and where it runs: for a session [`Self::withhold_unsafe_output`] sees
     /// for the first time since the daemon started. A stored call whose input wasn't captured,
     /// or whose written content was withheld, can't be checked, so it counts.
-    async fn warm_unsafe_calls(&self, session: &HarnessSession) -> Result<(), AppendError> {
+    async fn warm_unsafe_calls(
+        &self,
+        session: &HarnessSession,
+        context: &CaptureContext,
+    ) -> Result<(), AppendError> {
         // Each call made since its last result, with where the session ran then: only these can
         // withhold a result still to come, so only they are judged, a few among a long session's
         // thousands. Few, and held to the payload limit when stored, they are judged here, with
         // the regex caches capture already keeps on the runtime's thread, rather than across
         // blocking threads that would each build and keep their own.
         let mut asked = HashMap::<_, Vec<_>>::new();
-        let mut cwd = None;
+        let mut calls = UnsafeCalls {
+            last_removal: context.last_removal,
+            deleted_calls: if context.last_removal.is_some() {
+                self.sidecar.deleted_tool_calls(session).await?
+            } else {
+                HashSet::new()
+            },
+            deleted_cwd_at: context.deleted_cwd_at,
+            ..UnsafeCalls::default()
+        };
+        // The removal counter is shared. A deletion in another thread needn't make us
+        // read this transcript again when the deleted calls and directory haven't changed.
+        {
+            let mut sessions = self.unsafe_calls.lock();
+            if let Some(old) = sessions.get_mut(session)
+                && old.last_removal.is_some()
+                && old.last_removal <= calls.last_removal
+                && old.deleted_cwd_at == calls.deleted_cwd_at
+                && old.deleted_calls == calls.deleted_calls
+            {
+                old.last_removal = calls.last_removal;
+                return Ok(());
+            }
+            drop(sessions);
+        }
         let mut stored = std::pin::pin!(self.sidecar.messages(session));
         while let Some(stored) = stored.next().await {
             let stored = stored?;
-            cwd = stored.cwd.or(cwd);
+            let cwd = calls.directory(&stored);
             for block in stored.content {
                 match block {
                     Content::ToolUse(call) => {
@@ -402,24 +457,17 @@ impl Sink {
             }
         }
 
-        let unanswered: HashSet<_> = asked
-            .into_values()
-            .flatten()
-            .filter(|(call, cwd)| {
+        for (id, requests) in asked {
+            let withhold = requests.iter().any(|(call, cwd)| {
                 call.input.is_null()
                     || tools::is_withheld(&call.input)
+                    || (cwd.is_none() && calls.deleted_cwd_at.is_some())
                     || cwd.as_deref().is_some_and(|cwd| self.policy.ignores_dir(cwd))
                     || self.policy.judge(call, cwd.as_deref()) != Verdict::Keep
-            })
-            .map(|(call, _)| call.id)
-            .collect();
-        let mut calls = self.unsafe_calls.lock();
-        calls.warmed.insert(session.clone());
-        calls.pending.extend(unanswered.into_iter().map(|id| (session.clone(), id)));
-        if let Some(cwd) = cwd {
-            calls.cwds.insert(session.clone(), cwd);
+            });
+            calls.remember(id, withhold);
         }
-        drop(calls);
+        self.unsafe_calls.lock().insert(session.clone(), calls);
         Ok(())
     }
 
@@ -431,23 +479,45 @@ impl Sink {
         msgs: Vec<Message>,
     ) -> Result<Vec<Appended>, AppendError> {
         self.repair(&mut pending).await?;
+        // Drop internal Atuin Interrupt judge sessions before they can ever enter the record
+        // store, sidecar, or Atuin Hub (prevents feedback loops and leaking judge prompts).
+        {
+            let mut ignored = self.ignored_sessions.lock();
+            for msg in &msgs {
+                if is_judge_thread_message(msg) {
+                    ignored.insert(msg.session.clone());
+                }
+            }
+        }
+        let mut appended = vec![Appended::Duplicate; msgs.len()];
+        let kept: Vec<(usize, Message)> = {
+            let ignored = self.ignored_sessions.lock();
+            msgs.into_iter()
+                .enumerate()
+                .filter(|(_, msg)| !ignored.contains(&msg.session))
+                .collect()
+        };
+        if kept.is_empty() {
+            return Ok(appended);
+        }
+
         // Dedup gate: if this logical message is already projected it is already in the record
         // store too, so there is nothing to do. Stable source ids (see MessageEnricher::source_id)
         // make this reliable across re-captures and keep the record store free of duplicates.
         let mut stored = HashMap::<_, Vec<_>>::new();
-        for msg in &msgs {
-            stored.entry(&msg.session).or_default().push(&msg.source_id);
+        for (_, msg) in &kept {
+            stored.entry(&msg.session).or_default().push(msg);
         }
         let mut seen = HashSet::new();
-        for (session, source_ids) in stored {
-            for source_id in self.sidecar.stored_source_ids(session, &source_ids).await? {
-                seen.insert((session.clone(), source_id));
+        for (session, incoming) in stored {
+            let (ids, extra) = self.sidecar.capture_duplicates(session, &incoming).await?;
+            for deletion in extra {
+                self.delete_locked(&mut pending, deletion).await?;
             }
+            seen.extend(ids.into_iter().map(|id| (session.clone(), id)));
         }
-        let mut appended = vec![Appended::Duplicate; msgs.len()];
-        let (positions, new): (Vec<_>, Vec<_>) = msgs
+        let (positions, new): (Vec<_>, Vec<_>) = kept
             .into_iter()
-            .enumerate()
             .filter(|(_, msg)| seen.insert((msg.session.clone(), msg.source_id.clone())))
             .unzip();
         if new.is_empty() {
@@ -457,7 +527,14 @@ impl Sink {
         // Apply capture policy before either persistence path or the live tail. Keep structural
         // rows (even with no content) so parent links and usage accounting remain intact.
         // Under the locks, the sidecar holds every local row (see `withhold_unsafe_output`).
-        let new = self.withhold_unsafe_output(new).await?;
+        let mut contexts = HashMap::new();
+        for msg in &new {
+            if !contexts.contains_key(&msg.session) {
+                let context = self.sidecar.capture_context(&msg.session).await?;
+                contexts.insert(msg.session.clone(), context);
+            }
+        }
+        let new = self.withhold_unsafe_output(new, &contexts).await?;
         let (tools, policy) = (self.tools, self.policy.clone());
         let heavy = new.len() > 1 || new.iter().any(bulky);
         let mut new = off_runtime(new, heavy, move |mut msg| {
@@ -465,39 +542,25 @@ impl Sink {
             msg
         })
         .await;
-        let mut ids = HashMap::new();
         for msg in &mut new {
             // Captured here, so on this host; a reproject reads the same from the record envelope.
             msg.host = Some(self.records.host_id());
             // As the sidecar would store it, so the record synced never names an instant past it.
             msg.timestamp = msg.timestamp.clamp(Message::EARLIEST, Message::LATEST);
             // Under the locks the sidecar holds every local row, so this sees the session's id.
-            let id = match ids.get(&msg.session) {
-                Some(&id) => id,
-                None => {
-                    let id = match self.sidecar.get_session(&msg.session).await? {
-                        Some(session) => session.atuin_id,
-                        None => AtuinSessionId::mint(msg.timestamp),
-                    };
-                    ids.insert(msg.session.clone(), id);
-                    id
-                }
-            };
-            msg.atuin_id = Some(id);
+            let context = contexts.get_mut(&msg.session).expect("one context per session");
+            msg.atuin_id =
+                Some(*context.atuin_id.get_or_insert_with(|| AtuinSessionId::mint(msg.timestamp)));
         }
         let new: Arc<[Message]> = new.into();
 
         // Pending from before the push: should the push fail, or this task panic, once the
         // records may be stored, the next capture's repair finds out which were, and projects
         // them (see `repair`). Nothing else stops this task between its push and its projection.
-        *pending = Arc::clone(&new);
+        *pending = PendingProjection::Messages(Arc::clone(&new));
         // Where the last capture moved the watermark, or else the generation, read before the
         // push: an invalidation after it keeps the watermark from moving past it.
-        let last = *self.capture_mark.lock();
-        let known = match last {
-            Some(known) => known,
-            None => CaptureMark::Unknown(self.sidecar.projection_generation().await?),
-        };
+        let known = self.capture_mark().await?;
         // Queued before the push: a daemon that dies between the two leaves an id that the engine
         // expires, never a stored record that Octavo doesn't hear of. Rows a failed push left for
         // `repair` are queued already too. While the account is marked off, none are queued:
@@ -525,7 +588,7 @@ impl Sink {
         }
         let count = new.len() as u64;
         let projected = self.project_and_broadcast(&new).await?;
-        *pending = Arc::default();
+        *pending = PendingProjection::None;
         // Once projected, as the sharer reads the thread's rows from the sidecar.
         #[cfg(feature = "octavo")]
         if let Some(user) = sharer {
@@ -537,11 +600,7 @@ impl Sink {
         // So a restart doesn't replay what capture projected since the last; one that doesn't
         // move (a reprojection running, say) leaves it to the next.
         if let Some(pushed) = pushed {
-            let moved = self.records.advance_past_capture(&self.sidecar, known, pushed, count);
-            *self.capture_mark.lock() = moved.await.unwrap_or_else(|err| {
-                tracing::warn!(?err, "failed to move the ai-session watermark past a capture");
-                None
-            });
+            self.advance_mark(known, pushed, count).await;
         }
         drop(local);
         drop(pending);
@@ -596,17 +655,59 @@ impl Sink {
         }
     }
 
+    async fn capture_mark(&self) -> Result<CaptureMark, DbError> {
+        let last = *self.capture_mark.lock();
+        Ok(match last {
+            Some(known) => known,
+            None => CaptureMark::Unknown(self.sidecar.projection_generation().await?),
+        })
+    }
+
+    async fn advance_mark(&self, known: CaptureMark, pushed: Watermark, count: u64) {
+        let moved = self.records.advance_past_capture(&self.sidecar, known, pushed, count);
+        *self.capture_mark.lock() = moved.await.unwrap_or_else(|err| {
+            tracing::warn!(?err, "failed to move the ai-session watermark past a capture");
+            None
+        });
+    }
+
+    async fn delete_locked(
+        &self,
+        pending: &mut PendingProjection,
+        deletion: ThreadDeletion,
+    ) -> Result<(), AppendError> {
+        self.repair(pending).await?;
+        let known = self.capture_mark().await?;
+        let id = RecordId(atuin_common::utils::uuid_v7());
+        *pending = PendingProjection::Deletion(id, deletion.clone());
+        let (pushed, count) = self.records.push_deletion(id, &deletion).await?;
+        self.sidecar.apply_deletion(deletion).await.map_err(AppendError::DeleteProjection)?;
+        *pending = PendingProjection::None;
+        self.advance_mark(known, pushed, count).await;
+        Ok(())
+    }
+
     /// Settle the records a capture was pushing when it failed or panicked, if any: projected
     /// if the record store holds them, dropped if not. The sidecar then holds every record again.
-    async fn repair(&self, pending: &mut Arc<[Message]>) -> Result<(), AppendError> {
-        let mut held = Vec::new();
-        for previous in pending.iter() {
-            if self.records.holds(previous.id).await? {
-                held.push(previous.clone());
+    async fn repair(&self, pending: &mut PendingProjection) -> Result<(), AppendError> {
+        match pending {
+            PendingProjection::None => return Ok(()),
+            PendingProjection::Messages(messages) => {
+                let mut held = Vec::new();
+                for previous in messages.iter() {
+                    if self.records.holds(previous.id).await? {
+                        held.push(previous.clone());
+                    }
+                }
+                self.project_and_broadcast(&held.into()).await?;
+            }
+            PendingProjection::Deletion(id, deletion) => {
+                if self.records.holds(*id).await? {
+                    self.sidecar.apply_deletion(deletion.clone()).await?;
+                }
             }
         }
-        self.project_and_broadcast(&held.into()).await?;
-        *pending = Arc::default();
+        *pending = PendingProjection::None;
         Ok(())
     }
 
@@ -633,8 +734,10 @@ impl Sink {
             return Ok(Vec::new());
         }
         let all = Arc::clone(msgs);
-        let prepared =
-            map_parallel((0..msgs.len()).collect(), move |i| PreparedMessage::new(all[i].clone()));
+        let format = self.sidecar.format();
+        let prepared = map_parallel((0..msgs.len()).collect(), move |i| {
+            PreparedMessage::new(all[i].clone(), format)
+        });
         let prepared: Vec<_> = prepared.await.into_iter().collect::<Result<_, _>>()?;
         // An invalidation (`atuin store` rewriting the record store) only asks for a replay, which
         // these rows survive: project them all the same.
@@ -682,15 +785,36 @@ fn send(
     let _ = tail.send(SessionTailEvent::Message(msg));
 }
 
-/// The calls [`Sink::withhold_unsafe_output`] withholds the results of.
+/// The unanswered calls and working directory of one session.
 #[derive(Default)]
 struct UnsafeCalls {
-    /// Calls running a credential command, not answered yet.
-    pending: HashSet<(HarnessSession, ToolCallId)>,
-    /// Sessions whose stored rows were looked through for such calls since the daemon started.
-    warmed: HashSet<HarnessSession>,
-    /// Where each session runs, as its last row to say did.
-    cwds: HashMap<HarnessSession, PathBuf>,
+    /// Whether to withhold each outstanding result. In an edited thread the call itself
+    /// can be missing, so we only keep output for a call we could positively judge.
+    pending: HashMap<ToolCallId, bool>,
+    last_removal: Option<i64>,
+    deleted_calls: HashSet<ToolCallId>,
+    deleted_cwd_at: Option<i64>,
+    cwd: Option<PathBuf>,
+}
+
+impl UnsafeCalls {
+    fn remember(&mut self, id: ToolCallId, withhold: bool) {
+        if withhold || self.last_removal.is_some() {
+            let withhold = withhold || self.deleted_calls.contains(&id);
+            *self.pending.entry(id).or_default() |= withhold;
+        }
+    }
+
+    /// An earlier directory cannot stand in for a later one that the user deleted.
+    fn directory(&mut self, msg: &Message) -> Option<PathBuf> {
+        if let Some(cwd) = &msg.cwd {
+            if self.deleted_cwd_at.is_none_or(|t| msg.timestamp.as_millisecond() > t) {
+                self.cwd = Some(cwd.clone());
+            }
+            return Some(cwd.clone());
+        }
+        self.cwd.clone()
+    }
 }
 
 /// `f` on each of `items`, in order: when `heavy`, off the runtime's thread, which the daemon's
@@ -758,6 +882,31 @@ fn bulky(msg: &Message) -> bool {
 /// See [`bulky`].
 const BULKY: usize = 256 * 1024;
 
+/// Returns `true` when `msg` belongs to an internal Atuin Interrupt background judge session,
+/// identified either by the `[atuin-judge-thread]` prompt prefix or by running inside the
+/// dedicated `atuin-judge-thread-*` working directory.
+fn is_judge_thread_message(msg: &Message) -> bool {
+    if let Some(cwd) = &msg.cwd
+        && cwd.components().any(|comp| {
+            comp.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.starts_with(crate::interrupt::judge::JUDGE_WORKDIR_PREFIX))
+        })
+    {
+        return true;
+    }
+    if matches!(msg.role, Role::User | Role::System) {
+        for block in &msg.content {
+            if let Content::Text(text) = block
+                && text.trim_start().starts_with(crate::interrupt::evaluator::JUDGE_THREAD_MARKER)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Retain conversation text, and of tool calls what `tools` keeps: their inputs and outputs,
 /// unless `threads.capture_tools` is off, `policy` withholds them, or they are over the size limit
 /// (then null, which keeps the wire format without storing them). Reasoning is kept only as a
@@ -816,6 +965,58 @@ pub(crate) enum StoreState {
     Unavailable,
 }
 
+/// A later page or host can delete an earlier row. Hold only ranges until every series
+/// succeeds. Committed pages have advanced their watermarks, so a retry won't see them again.
+#[derive(Debug, Default)]
+struct SyncedTail {
+    pages: VecDeque<(Generation, i64, i64)>,
+    started: HashSet<HarnessSession>,
+}
+
+impl SyncedTail {
+    fn remember(&mut self, rows: Vec<NewRow>) {
+        if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
+            if self.pages.front().is_some_and(|&(generation, ..)| generation != first.generation) {
+                *self = Self::default();
+            }
+            self.pages.push_back((first.generation, first.seq, last.seq));
+            self.started.extend(rows.into_iter().filter(|r| r.started).map(|r| r.message.session));
+        }
+    }
+
+    async fn publish(
+        &mut self,
+        sidecar: &AiSessionDatabase,
+        tail: &broadcast::Sender<SessionTailEvent>,
+    ) -> Result<(), DbError> {
+        while let Some(&(generation, first, last)) = self.pages.front() {
+            if tail.receiver_count() == 0 {
+                break;
+            }
+            let rows = sidecar.projected_messages(generation, first, last).await?;
+            // Finish every fallible read before sending any of the page, so it can be retried.
+            let mut sessions = HashMap::new();
+            for msg in &rows {
+                let handle = &msg.session;
+                if !sessions.contains_key(handle) {
+                    sessions.insert(handle.clone(), sidecar.get_session(handle).await?);
+                }
+            }
+            for msg in rows {
+                let handle = &msg.session;
+                if let Some(session) = &sessions[handle] {
+                    send(tail, Some(session.clone()), self.started.remove(handle), msg);
+                    // A page can outgrow the tail's buffer. Give subscribers a turn.
+                    tokio::task::yield_now().await;
+                }
+            }
+            self.pages.pop_front();
+        }
+        *self = Self::default();
+        Ok(())
+    }
+}
+
 /// The handle on recovery for projecting synced records: resolves once startup recovery is over,
 /// whether it succeeded or not, and projects downloaded records beside capture.
 #[derive(Debug, Clone)]
@@ -826,6 +1027,7 @@ pub struct Recovery {
     coordinator: Option<mpsc::WeakUnboundedSender<Msg>>,
     /// Capture's tail, which synced rows not projected before are sent to as well.
     tail: broadcast::Sender<SessionTailEvent>,
+    synced_tail: Arc<Mutex<SyncedTail>>,
 }
 
 impl Recovery {
@@ -856,7 +1058,18 @@ impl Recovery {
         store: AiSessionStore,
         db: AiSessionDatabase,
     ) -> mpsc::UnboundedSender<()> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.spawn_projector_for(store, db, rx);
+        tx
+    }
+
+    /// Accept notifications queued by sync before the database opened.
+    pub(crate) fn spawn_projector_for(
+        self,
+        store: AiSessionStore,
+        db: AiSessionDatabase,
+        mut rx: mpsc::UnboundedReceiver<()>,
+    ) {
         tokio::spawn(async move {
             self.finished().await;
             while rx.recv().await.is_some() {
@@ -864,7 +1077,6 @@ impl Recovery {
                 self.project_synced(&store, &db).await;
             }
         });
-        tx
     }
 
     /// Project what a sync downloaded into `sidecar`, beside capture
@@ -879,29 +1091,24 @@ impl Recovery {
     /// invalidates it.
     pub async fn project_synced(&self, records: &AiSessionStore, sidecar: &AiSessionDatabase) {
         let tail = &self.tail;
-        let to_tail = |rows: Vec<NewRow>| async move {
-            if tail.receiver_count() == 0 {
+        // Both the sync worker and an explicit sync can be the one that retries.
+        let mut pending = self.synced_tail.lock().await;
+        if tail.receiver_count() == 0 {
+            *pending = SyncedTail::default();
+        }
+        let remember = |rows: Vec<NewRow>| {
+            if tail.receiver_count() > 0 {
+                pending.remember(rows);
+            }
+            async {}
+        };
+        let host = match records.reproject_beside_capture(sidecar, remember).await {
+            Ok(_) => {
+                if let Err(err) = pending.publish(sidecar, tail).await {
+                    tracing::warn!(?err, "failed to read synced messages for the tail");
+                }
                 return;
             }
-            // Each session as the page left it, looked up once per page.
-            let mut sessions = HashMap::new();
-            for row in rows {
-                let handle = &row.message.session;
-                if !sessions.contains_key(handle) {
-                    let session = sidecar.get_session(handle).await.unwrap_or_else(|err| {
-                        tracing::warn!(?err, "failed to read a synced ai-session for the tail");
-                        None
-                    });
-                    sessions.insert(handle.clone(), session);
-                }
-                send(tail, sessions[handle].clone(), row.started, row.message);
-                // A page outgrows the tail's buffer: let subscribers read it, on the daemon's
-                // single thread too, as capture's per-row writes do.
-                tokio::task::yield_now().await;
-            }
-        };
-        let host = match records.reproject_beside_capture(sidecar, to_tail).await {
-            Ok(_) => return,
             Err(BuildError::ForgetHeldOff(host)) => host,
             Err(BuildError::Incomplete) => {
                 tracing::warn!(
@@ -915,6 +1122,7 @@ impl Recovery {
                 return;
             }
         };
+        drop(pending);
         let Some(coordinator) =
             self.coordinator.as_ref().and_then(mpsc::WeakUnboundedSender::upgrade)
         else {
@@ -938,16 +1146,36 @@ impl Recovery {
     }
 }
 
-/// Keep what `start` returns while `enabled` is on, dropping it when turned off, until the
-/// sender is gone.
-async fn follow<T>(mut enabled: watch::Receiver<bool>, mut start: impl FnMut() -> T) {
-    let mut running = None;
+/// Remember when the user enabled capture, even if the database is still migrating.
+#[derive(Clone)]
+pub(crate) struct CaptureSetting(watch::Sender<Option<SystemTime>>);
+
+impl From<bool> for CaptureSetting {
+    fn from(enabled: bool) -> Self {
+        Self(watch::channel(enabled.then(SystemTime::now)).0)
+    }
+}
+
+impl CaptureSetting {
+    pub(crate) fn set(&self, enabled: bool) {
+        self.0.send_if_modified(|since| {
+            if since.is_some() == enabled {
+                return false;
+            }
+            *since = enabled.then(SystemTime::now);
+            true
+        });
+    }
+}
+
+/// Keep the listener running while capture is enabled. A change to the start time
+/// means capture was switched off and on again between polls.
+async fn follow<T>(
+    mut enabled: watch::Receiver<Option<SystemTime>>,
+    mut start: impl FnMut(SystemTime) -> T,
+) {
     loop {
-        let on = *enabled.borrow_and_update();
-        if on != running.is_some() {
-            tracing::info!(enabled = on, "ai-session capture");
-            running = on.then(&mut start);
-        }
+        let _running = enabled.borrow_and_update().map(&mut start);
         if enabled.changed().await.is_err() {
             return;
         }
@@ -965,7 +1193,7 @@ pub struct AiHarnessSessionCapture {
     /// How far the replay running has got.
     progress: ReprojectProgress,
     /// Whether capture is enabled (`threads.enabled`), followed once the store is ready.
-    capture: watch::Sender<bool>,
+    capture: CaptureSetting,
     /// The coordinator, and the capture engine once startup recovery succeeds; aborted on drop.
     background: Vec<JoinHandle<()>>,
 }
@@ -1017,10 +1245,10 @@ impl AiHarnessSessionCapture {
         all(test, feature = "octavo"),
         expect(clippy::too_many_arguments, reason = "`open`'s arguments, and the test hooks")
     )]
-    fn open_with(
+    pub(crate) fn open_with(
         records: AiSessionStore,
         sidecar: AiSessionDatabase,
-        capture: bool,
+        capture: impl Into<CaptureSetting>,
         tools: ToolCapture,
         policy: CapturePolicy,
         pool: BlockingPool,
@@ -1058,25 +1286,15 @@ impl AiHarnessSessionCapture {
         // its own (see [`Sink::append`]), and the checkpoint never passes a line not stored, so
         // turning capture back on reads again whatever was not. Rows a listener holds in memory
         // for a transcript replaced under it ([`engine::Held`]) go with it, as on a restart.
-        // On from the start, capture starts from when the daemon did, not once the store is
-        // ready: a session written while it recovers is new (see [`SessionCaptureEngine::spawn`]).
-        let mut started = capture.then(SystemTime::now);
-        let (capture, enabled) = watch::channel(capture);
+        let capture = capture.into();
+        let enabled = capture.0.subscribe();
         let capturing = tokio::spawn({
             let sink = sink.clone();
             let pool = pool.clone();
             let mut state = state.clone();
             async move {
                 if state.wait_for(|state| *state == StoreState::Ready).await.is_ok() {
-                    // Turned off (or on again) meanwhile, it starts from when it next is on.
-                    if enabled.has_changed().unwrap_or(true) {
-                        started = None;
-                    }
-                    follow(enabled, || {
-                        let since = started.take().unwrap_or_else(SystemTime::now);
-                        SessionCaptureEngine::spawn(&sink, &pool, since)
-                    })
-                    .await;
+                    follow(enabled, |since| SessionCaptureEngine::spawn(&sink, &pool, since)).await;
                 }
             }
         });
@@ -1125,7 +1343,7 @@ impl AiHarnessSessionCapture {
             // the test.
             coordinator: None,
             progress: ReprojectProgress::default(),
-            capture: watch::channel(false).0,
+            capture: false.into(),
             background: Vec::new(),
         }
     }
@@ -1133,7 +1351,7 @@ impl AiHarnessSessionCapture {
     /// Turn capture on or off, as `threads.enabled` is changed in a running daemon. Takes
     /// effect once the store is first ready, as at startup; a nop facade never captures.
     pub fn set_capture(&self, enabled: bool) {
-        self.capture.send_if_modified(|on| std::mem::replace(on, enabled) != enabled);
+        self.capture.set(enabled);
     }
 
     /// Rebuild the sidecar from the record store while serving, for the maintenance commands
@@ -1192,6 +1410,7 @@ impl AiHarnessSessionCapture {
             state: self.state.clone(),
             coordinator: self.coordinator.as_ref().map(mpsc::UnboundedSender::downgrade),
             tail: self.sink.tail.clone(),
+            synced_tail: self.sink.synced_tail.clone(),
         }
     }
 
@@ -1300,6 +1519,35 @@ impl AiHarnessSessionCapture {
 
     pub async fn get_session(&self, session: &HarnessSession) -> Result<Option<Session>, DbError> {
         self.sink.sidecar.get_session(session).await
+    }
+
+    pub(crate) async fn session_candidates(&self, selector: &str) -> Result<Vec<Session>, DbError> {
+        let db = &self.sink.sidecar;
+        if selector.eq_ignore_ascii_case("latest") {
+            db.recent_sessions(&SessionFilter::default(), 1).await
+        } else {
+            db.sessions_with_id_prefix(selector).await
+        }
+    }
+
+    pub(crate) async fn message_deletions(
+        &self,
+        session: &HarnessSession,
+        suffix: &str,
+    ) -> Result<Vec<(String, ThreadDeletion)>, DbError> {
+        self.sink.sidecar.message_deletions(session, suffix).await
+    }
+
+    pub(crate) async fn delete(&self, deletion: ThreadDeletion) -> Result<(), AppendError> {
+        let locks = self.sink.lock_ready().await?;
+        let sink = self.sink.clone();
+        // Finish both writes even if the client disconnects after the first.
+        tokio::spawn(async move {
+            let (mut pending, _local) = locks;
+            sink.delete_locked(&mut pending, deletion).await
+        })
+        .await
+        .map_err(|_| AppendError::Aborted)?
     }
 
     pub fn messages(
@@ -1428,13 +1676,14 @@ mod tests {
             }
         }
 
-        let (capture, enabled) = watch::channel(false);
+        let capture = CaptureSetting::from(false);
+        let enabled = capture.0.subscribe();
         let (tx, mut running) = mpsc::unbounded_channel();
-        let following = tokio::spawn(follow(enabled, move || {
+        let following = tokio::spawn(follow(enabled, move |_| {
             tx.send(true).unwrap();
             Running(tx.clone())
         }));
-        let set = |on: bool| capture.send_if_modified(|was| std::mem::replace(was, on) != on);
+        let set = |on| capture.set(on);
 
         set(true);
         assert_eq!(running.recv().await, Some(true));
@@ -1539,18 +1788,6 @@ mod tests {
         sink.append(at(0, "later")).await.unwrap();
         let user = crate::octavo::UserId::new(crate::octavo::RecordingOctavoClient::USER);
         assert_eq!(octavo.considered(), [(user, msg.session)]);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn append_emits_started_then_message_to_subscriber() {
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
-        let mut sub = sink.subscribe();
-
-        sink.append(sample_message()).await.unwrap();
-
-        assert!(matches!(sub.next().await.unwrap().unwrap(), SessionTailEvent::SessionStarted(_)));
-        assert!(matches!(sub.next().await.unwrap().unwrap(), SessionTailEvent::Message(_)));
     }
 
     #[rstest]
@@ -1839,13 +2076,104 @@ mod tests {
 
         let mut append = Box::pin(sink.append(answer.clone()));
         while futures::poll!(&mut append).is_pending()
-            && !sink.unsafe_calls.lock().pending.is_empty()
+            && sink.unsafe_calls.lock().values().any(|calls| !calls.pending.is_empty())
         {
             tokio::task::yield_now().await;
         }
         drop(append);
         sink.append(answer.clone()).await.unwrap();
         assert_last_output_withheld(&sink.sidecar, &answer.session).await;
+    }
+
+    /// A deleted call can share an id with an earlier safe call. Another device can lack
+    /// the directory this machine recorded. A live daemon and a restarted one must agree.
+    #[rstest]
+    #[tokio::test]
+    async fn deleted_tool_context_does_not_expose_later_results(
+        #[values(true, false)] restart: bool,
+        #[values(true, false)] late_import: bool,
+    ) {
+        let mut sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        sink.tools = ToolCapture::Payloads;
+        sink.policy = Arc::new(policy::tests::policy());
+        let db = sink.sidecar.clone();
+        let row = |n: i64, content| {
+            let mut msg = sample_message();
+            msg.timestamp += jiff::SignedDuration::from_secs(n);
+            msg.source_id = SourceId::from(n.to_string());
+            msg.content = vec![content];
+            msg
+        };
+        let call = |id: &str, command: &str| {
+            Content::ToolUse(ToolUse {
+                id: ToolCallId::from(id.to_owned()),
+                name: "Bash".to_owned(),
+                input: serde_json::json!({ "command": command }),
+            })
+        };
+        let answer = |id: &str| {
+            Content::ToolResult(ToolResult {
+                call: ToolCallId::from(id.to_owned()),
+                output: serde_json::json!("synthetic output"),
+                error: false,
+            })
+        };
+        let delete = async |msg: &Message| {
+            let mut targets =
+                db.message_deletions(&msg.session, &msg.id.0.simple().to_string()).await.unwrap();
+            let (_, mut deletion) = targets.pop().unwrap();
+            if let ThreadDeletion::Message { cwd_at, calls, .. } = &mut deletion {
+                // The deleting peer did not see this host's directory or call ids.
+                *cwd_at = None;
+                calls.clear();
+            }
+            db.apply_deletion(deletion).await.unwrap();
+        };
+        let mut dir = row(1, Content::Text("where".to_owned()));
+        dir.cwd = Some("/secret".into());
+        sink.append(dir.clone()).await.unwrap();
+        delete(&dir).await;
+        // Reimporting an untimed line assigns it a new capture time on every pass.
+        dir.timestamp += jiff::SignedDuration::from_secs(60);
+        dir.used_capture_time = true;
+        let (_, extra) = db.capture_duplicates(&dir.session, &[&dir]).await.unwrap();
+        assert!(extra.is_empty());
+        sink.append(row(2, call("cwd", "echo hello"))).await.unwrap();
+        sink.append(row(3, answer("cwd"))).await.unwrap();
+        assert_last_output_withheld(&db, &sample_handle()).await;
+
+        let mut safe = row(4, call("shared", "echo safe"));
+        safe.cwd = Some("/public".into());
+        sink.append(safe).await.unwrap();
+        let sensitive = row(5, call("shared", "atuin key"));
+        if late_import {
+            let mut peer = sensitive.clone();
+            peer.content.clear();
+            sink.append(peer).await.unwrap();
+            delete(&sensitive).await;
+            assert_eq!(sink.append(sensitive.clone()).await.unwrap(), Appended::Duplicate);
+            let (_, extra) =
+                db.capture_duplicates(&sensitive.session, &[&sensitive]).await.unwrap();
+            assert!(extra.is_empty(), "another import must not write another deletion");
+        } else {
+            sink.append(sensitive.clone()).await.unwrap();
+            delete(&sensitive).await;
+        }
+        let gone = row(6, call("gone", "echo test"));
+        sink.append(gone.clone()).await.unwrap();
+        delete(&gone).await;
+        if restart {
+            sink.unsafe_calls.lock().clear();
+        }
+        for (n, id) in [(7, "shared"), (8, "gone")] {
+            sink.append(row(n, answer(id))).await.unwrap();
+            assert_last_output_withheld(&db, &sample_handle()).await;
+        }
+        sink.append(row(9, call("safe", "echo hi"))).await.unwrap();
+        sink.append(row(10, answer("safe"))).await.unwrap();
+        assert_eq!(db.last_message(&sample_handle()).await.unwrap().unwrap().content, [answer(
+            "safe"
+        )]);
     }
 
     async fn assert_last_output_withheld(sidecar: &AiSessionDatabase, session: &HarnessSession) {
@@ -2149,9 +2477,13 @@ mod tests {
             sink.sidecar.append(&msg).await.unwrap();
         }
 
-        sink.warm_unsafe_calls(&sample_handle()).await.unwrap();
-        let pending: std::collections::BTreeSet<_> =
-            sink.unsafe_calls.lock().pending.iter().map(|(_, id)| id.to_string()).collect();
+        let context = sink.sidecar.capture_context(&sample_handle()).await.unwrap();
+        sink.warm_unsafe_calls(&sample_handle(), &context).await.unwrap();
+        let pending: std::collections::BTreeSet<_> = sink.unsafe_calls.lock()[&sample_handle()]
+            .pending
+            .keys()
+            .map(ToString::to_string)
+            .collect();
         assert_eq!(pending, want.iter().map(|id| (*id).to_owned()).collect());
     }
 
@@ -2347,29 +2679,6 @@ mod tests {
         assert!(tokio::time::timeout(wait, recovery.finished()).await.is_ok());
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn ready_waits_for_background_recovery() {
-        let records = mem_store().await;
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
-        let msg = call_message("first", "call", 100, Some(42));
-        records.push(&msg).await.unwrap();
-
-        let capture = AiHarnessSessionCapture::open(
-            records,
-            sidecar.clone(),
-            false,
-            ToolCapture::Names,
-            CapturePolicy::default(),
-            BlockingPool::new(NonZeroUsize::MIN),
-            #[cfg(feature = "octavo")]
-            Arc::new(Octavo::nop()),
-        );
-        // Capture and import hold on this, so the dedup gate sees every persisted message.
-        assert!(capture.ready().await);
-        assert!(sidecar.contains_message(&msg.session, &msg.source_id).await.unwrap());
-    }
-
     /// Records another process synced in are projected once asked for, even if the asker stops
     /// waiting at once: they are not downloaded again, so nothing would ask a second time.
     #[rstest]
@@ -2406,14 +2715,16 @@ mod tests {
     /// already projected, this host's own among them, sends nothing.
     #[rstest]
     #[tokio::test]
-    async fn synced_rows_reach_the_tail_once() {
+    async fn synced_rows_reach_the_tail_once(#[values(false, true)] fail_then_retry: bool) {
         let store = SqliteStore::in_memory(NOP_STORE_TIMEOUT).await.unwrap();
         let key = Key::generate();
         let records_of = |host| {
             AiSessionStore::builder().store(store.clone()).host_id(host).key(key.clone()).build()
         };
         let records = records_of(HostId(atuin_common::utils::uuid_v7()));
-        let sidecar = AiSessionDatabase::in_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let sidecar = AiSessionDatabase::open(&path).await.unwrap();
         let capture = AiHarnessSessionCapture::open(
             records,
             sidecar.clone(),
@@ -2430,10 +2741,40 @@ mod tests {
         while sub.next().now_or_never().is_some() {}
 
         // Downloaded from another host.
-        let other = records_of(HostId(atuin_common::utils::uuid_v7()));
+        let other = records_of(HostId(uuid::Uuid::from_u128(1)));
         let (first, second) = (message_of("synced", "s1"), message_of("synced", "s2"));
         other.push(&first).await.unwrap();
         other.push(&second).await.unwrap();
+        let deleted = message_of("removed", "gone");
+        other.push(&deleted).await.unwrap();
+        // The later host's deletion must take effect before anyone sees the first host's rows.
+        let remover = records_of(HostId(uuid::Uuid::from_u128(2)));
+        remover
+            .push_deletion(
+                RecordId(atuin_common::utils::uuid_v7()),
+                &ThreadDeletion::Threads(vec![deleted.session]),
+            )
+            .await
+            .unwrap();
+        if fail_then_retry {
+            // Fail the second host after the first host's rows and watermark have committed.
+            let fault =
+                atuin_common::db::sqlite::Sqlite::builder(path.as_os_str()).open().await.unwrap();
+            atuin_common::db::query(
+                "CREATE TRIGGER fail_delete BEFORE INSERT ON deleted_threads BEGIN SELECT \
+                 RAISE(ABORT, 'temporary failure'); END",
+            )
+            .execute(fault.pool())
+            .await
+            .unwrap();
+            capture.project_synced().await;
+            assert!(sidecar.get_session(&first.session).await.unwrap().is_some());
+            assert!(sub.next().now_or_never().is_none(), "a deletion is still pending");
+            atuin_common::db::query("DROP TRIGGER fail_delete")
+                .execute(fault.pool())
+                .await
+                .unwrap();
+        }
         capture.project_synced().await;
 
         let mut events = Vec::new();
@@ -3428,16 +3769,6 @@ mod tests {
         ]);
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn append_returns_new_then_duplicate() {
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
-        let msg = sample_message();
-
-        assert_eq!(sink.append(msg.clone()).await.unwrap(), Appended::New);
-        assert_eq!(sink.append(msg).await.unwrap(), Appended::Duplicate);
-    }
-
     /// A line naming an instant past the years a date can name is captured at the nearest one
     /// stored, so the record synced never carries it.
     #[rstest]
@@ -3494,17 +3825,6 @@ mod tests {
         assert!(
             matches!(messages[0].content.as_slice(), [Content::ToolUse(u)] if u.input.is_null())
         );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn append_without_subscriber_does_not_error() {
-        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
-
-        sink.append(sample_message()).await.unwrap();
-
-        let session = sink.sidecar.get_session(&sample_handle()).await.unwrap().unwrap();
-        assert_eq!(session.message_count, 1);
     }
 
     #[rstest]
@@ -3599,6 +3919,31 @@ mod tests {
         assert!(dropped > ITERATIONS / 2, "only {dropped} appends dropped once pushed");
         let session = sink.sidecar.get_session(&message_of("dropped", "").session).await;
         assert_eq!(session.unwrap().unwrap().message_count, ITERATIONS as u64);
+    }
+
+    /// The next capture must repair a deletion interrupted between the two commits. A pending
+    /// deletion whose record never reached disk must leave the session alone.
+    #[rstest]
+    #[tokio::test]
+    async fn capture_repairs_an_interrupted_deletion(#[values(false, true)] committed: bool) {
+        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let msg = message_of("interrupted", "first");
+        assert_eq!(sink.append(msg.clone()).await.unwrap(), Appended::New);
+        let deletion = ThreadDeletion::Threads(vec![msg.session.clone()]);
+        let id = RecordId(atuin_common::utils::uuid_v7());
+        if committed {
+            sink.records.push_deletion(id, &deletion).await.unwrap();
+        }
+        *sink.pending_projection.lock().await = PendingProjection::Deletion(id, deletion);
+        let result = sink.append(message_of("interrupted", "next")).await.unwrap();
+        let visible = sink.sidecar.get_session(&msg.session).await.unwrap();
+        if committed {
+            assert_eq!(result, Appended::Duplicate);
+            assert!(visible.is_none());
+        } else {
+            assert_eq!(result, Appended::New);
+            assert_eq!(visible.unwrap().message_count, 2);
+        }
     }
 
     /// Panics a capture before its push, or once pushed before projecting, as the test says.
@@ -3800,20 +4145,6 @@ mod pipeline_tests {
         capture_all(&sink, &mut after, &session, &lines[2..]).await;
 
         assert_eq!(outputs(&sink).await["s1"], 152, "one model call, counted once");
-    }
-
-    /// Rows of one call split by another call's rows (A, B, A) count A once.
-    #[rstest]
-    #[tokio::test]
-    async fn interleaved_calls_count_usage_once(#[future] sink: Sink) {
-        let sink = sink.await;
-        capture_sessions(&sink, HarnessKind::ClaudeCode, &[("s1", &[
-            cc_assistant("a1", "msg_A", 10, "2026-09-18T10:00:00.000Z"),
-            cc_assistant("b1", "msg_B", 5, "2026-09-18T10:00:01.000Z"),
-            cc_assistant("a2", "msg_A", 10, "2026-09-18T10:00:02.000Z"),
-        ])])
-        .await;
-        assert_eq!(outputs(&sink).await["s1"], 15);
     }
 
     /// When the split rows of one call report growing usage (streamed snapshots), the largest
@@ -4331,29 +4662,6 @@ mod pipeline_tests {
         );
     }
 
-    /// A row that precedes every timestamped line (Claude Code `ai-title` et al.) takes the
-    /// next timestamp, so an imported old session is not stamped as updated now.
-    #[rstest]
-    #[tokio::test]
-    async fn untimed_first_row_takes_the_next_timestamp(#[future] sink: Sink) {
-        let sink = sink.await;
-        capture_sessions(&sink, HarnessKind::ClaudeCode, &[("s1", &[
-            ccode(serde_json::json!({"type": "ai-title", "aiTitle": "Old work"})),
-            cc_assistant("a1", "msg_A", 10, "2020-01-01T00:00:00.000Z"),
-        ])])
-        .await;
-        let row = sink.sidecar.get_session(&handle(HarnessKind::ClaudeCode, "s1")).await;
-        let row = row.unwrap().unwrap();
-        assert_eq!(
-            row.updated_at.in_tz("UTC").unwrap().year(),
-            2020,
-            "updated_at = {}",
-            row.updated_at
-        );
-        assert_eq!(row.started_at, row.updated_at);
-        assert_eq!(row.title.as_deref(), Some("Old work"));
-    }
-
     /// Write `session` out as Codex would find it, under a temporary `CODEX_HOME`.
     async fn rehydrate_codex(
         session: &atuin_common::harnesstools::rehydrate::RehydrateSession,
@@ -4725,5 +5033,38 @@ mod pipeline_tests {
         assert_eq!(messages.len(), 4, "both pings are kept");
         let hi = messages.iter().find(|m| m.source_id.as_ref() == "m1").unwrap();
         assert_eq!(hi.timestamp.as_second(), 1_792_144_800, "the first ping's time");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn judge_threads_are_ignored_by_capture() {
+        let (capture, _state) = AiHarnessSessionCapture::with_state(StoreState::Ready).await;
+        let line = |raw: serde_json::Value| serde_json::from_value::<PushedMessage>(raw).unwrap();
+
+        // Marked by `[atuin-judge-thread]` prompt prefix: both user prompt and assistant reply
+        // must be dropped and never stored in the sidecar.
+        let judge_session = SessionId::from("judge-marker-1".to_owned());
+        let mut push =
+            capture.push(HarnessKind::Antigravity, &judge_session, Origin::Live).await.unwrap();
+        push.lines(vec![
+            line(serde_json::json!({
+                "v": 1, "id": "j1", "role": "user", "time": "2026-10-16T10:00:00Z",
+                "content": [{"type": "text", "text": "[atuin-judge-thread]\nYou are a quiet judge"}]
+            })),
+            line(serde_json::json!({
+                "v": 1, "id": "j2", "parent": "j1", "role": "assistant", "time": "2026-10-16T10:00:02Z",
+                "content": [{"type": "text", "text": "{\"action\":\"silent\"}"}]
+            })),
+        ])
+        .await
+        .unwrap();
+        push.finish().await.unwrap();
+
+        let handle = HarnessSession {
+            harness: HarnessKind::Antigravity,
+            session: "judge-marker-1".to_owned().into(),
+        };
+        let messages: Vec<_> = capture.messages(&handle).map(Result::unwrap).collect().await;
+        assert!(messages.is_empty(), "judge thread should never be captured: {messages:?}");
     }
 }

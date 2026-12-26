@@ -5,7 +5,7 @@ use std::ops::Range;
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 
-use super::view::ACCENT;
+use super::widgets::ACCENT;
 
 /// How far down a page taller than the terminal is scrolled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,7 +120,7 @@ mod tests {
 
     proptest! {
         /// The handle stays on the bar, where it's dragged to.
-        #[test]
+        #[rstest]
         fn the_handle_is_where_it_is_dragged(
             height in 1..60usize,
             more in 1..200usize,
@@ -134,7 +134,7 @@ mod tests {
 
         /// Dragged as far as it goes, the handle shows the page's first line, or its last. On a
         /// terminal a row tall, the handle is all of the bar, so it has nowhere to go.
-        #[test]
+        #[rstest]
         fn the_handle_reaches_both_ends(
             height in 2..60usize,
             more in 1..200usize,

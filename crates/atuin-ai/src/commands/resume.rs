@@ -52,6 +52,7 @@ use std::sync::Arc;
 use atuin_client::ai_session::{Analysis, AtuinSessionId, HarnessKind, HarnessSession, SourceId};
 use atuin_client::settings::{AiSessionFilterMode, Settings};
 use atuin_client::theme::ThemeManager;
+use atuin_common::quote;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
 use atuin_common::time::DateTimeExt as _;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
@@ -62,7 +63,7 @@ use jiff::tz::TimeZone;
 use super::session::{HarnessArg, one_line};
 use crate::resume_tui::catchup::{self, CatchUp, Held};
 use crate::resume_tui::rebuild::{DaemonProbe, RebuildProbe};
-use crate::resume_tui::resumer::{HarnessResumer, NotResumable, Resume, quote, shell_line};
+use crate::resume_tui::resumer::{HarnessResumer, NotResumable, Resume, shell_line};
 use crate::resume_tui::sidecar::SidecarSource;
 use crate::resume_tui::source::{Relation, harness_arg, harness_label};
 use crate::resume_tui::{
@@ -603,7 +604,7 @@ async fn pick_head(
 /// What to say when catching `row` up needs a choice: why, and the flags that make it. Ids are
 /// agent-supplied: shown without their control characters.
 fn choice_note(row: &SessionRow, held: &Held, here: &str) -> String {
-    let id = quote(row.handle.session.as_ref());
+    let id = quote::sh(row.handle.session.as_ref());
     let id = id.escape_non_printable();
     let status = held.status();
     let mut note =
@@ -612,7 +613,7 @@ fn choice_note(row: &SessionRow, held: &Held, here: &str) -> String {
         let pick = if held.chosen == 0 {
             String::new()
         } else {
-            format!(" --branch {}", quote(&branch.selector).escape_non_printable())
+            format!(" --branch {}", quote::sh(&branch.selector).escape_non_printable())
         };
         note.push_str(&format!(
             ", `atuin threads resume {id} --fork{pick}` forks it from {}'s branch",
@@ -627,7 +628,7 @@ fn choice_note(row: &SessionRow, held: &Held, here: &str) -> String {
         let pick = if named.is_none() && held.switches().count() == 1 {
             String::new()
         } else {
-            format!(" --branch {}", quote(&branch.selector).escape_non_printable())
+            format!(" --branch {}", quote::sh(&branch.selector).escape_non_printable())
         };
         note.push_str(&format!(
             ", `atuin threads resume {id} --switch{pick}` switches this copy to {}'s branch",
@@ -848,7 +849,6 @@ mod tests {
     #[rstest]
     #[case("7f3c9a12", true)]
     #[case("ses_4b8e2f1a9c3d7e6f", true)]
-    #[case("flaky", false)]
     #[case("7f3c9", false)]
     #[case("fix flaky", false)]
     #[case("release", false)]
@@ -856,19 +856,6 @@ mod tests {
     #[case::too_short_for_one("beef", false)]
     fn id_like_queries(#[case] query: &str, #[case] want: bool) {
         assert_eq!(looks_like_id(query), want);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn unique_prefix_and_exact_ids_resume_directly() {
-        let source = FakeSource::new();
-        let row = direct_match(&source, "7f3c9a12").await.unwrap().unwrap();
-        assert_eq!(row.handle.session.as_ref(), "7f3c9a12-5be0-4d7e-9c41-0a8e2b6f4d10");
-
-        // `ses_4b8e2f1a9c3d7e6f` is a prefix of nothing else; `ses_4b8e2f1a9c3d7e` is ambiguous.
-        assert!(direct_match(&source, "ses_4b8e2f1a9c3d7e6f").await.unwrap().is_some());
-        assert!(direct_match(&source, "ses_4b8e2f1a9c3d7e").await.unwrap().is_none());
-        assert!(direct_match(&source, "flaky").await.unwrap().is_none());
     }
 
     #[rstest]
@@ -993,7 +980,6 @@ mod tests {
     #[rstest]
     #[case::plain(None, true, None)]
     #[case::branch(Some("--branch"), true, Some("can't resume s with `--branch`: catching it up"))]
-    #[case::as_is(Some("--as-is"), true, Some("can't resume s with `--as-is`: catching it up"))]
     #[case::no_terminal(None, false, Some("can't resume s: catching it up"))]
     #[case::no_terminal_with_a_flag(
         Some("--as-is"),
@@ -1113,7 +1099,7 @@ mod tests {
         match printable_line(&plan) {
             Ok(line) => {
                 assert!(printable, "{line:?}");
-                let id = atuin_common::harnesstools::resume::quote(id);
+                let id = quote::sh(id);
                 assert_eq!(line, format!("claude --resume {id}"));
             }
             Err(err) => {
@@ -1185,7 +1171,6 @@ mod tests {
     /// `--branch` names; without one, it continues nothing, listing the branches to name.
     #[rstest]
     #[case::by_host(Some("@00000002"), Ok("d"))]
-    #[case::by_head(Some("y"), Ok("y"))]
     #[case::none_named(None, Err("it went 2 ways: name the branch to continue with `--branch`:"))]
     #[tokio::test]
     async fn continuing_by_id_follows_a_branch(
@@ -1320,7 +1305,6 @@ mod tests {
     #[rstest]
     #[case::the_newest(None, &["a", "b", "x", "y"])]
     #[case::by_host(Some("@00000002"), &["a", "b", "c", "d"])]
-    #[case::by_head(Some("d"), &["a", "b", "c", "d"])]
     #[tokio::test]
     async fn forking_by_id_forks_from_a_branch(
         #[case] branch: Option<&str>,

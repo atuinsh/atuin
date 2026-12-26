@@ -26,7 +26,7 @@ use atuin_common::harnesstools::continuation::{self, Flattened};
 use atuin_common::harnesstools::rehydrate::{
     ForkOf, RehydrateError, RehydrateMessage, RehydrateSession, Rehydrated,
 };
-pub use atuin_common::harnesstools::resume::{ResumeError, ResumePlan, ResumeTarget, quote};
+pub use atuin_common::harnesstools::resume::{ResumeError, ResumePlan, ResumeTarget};
 use atuin_common::harnesstools::sync::{
     AppendOptions, AppendOutcome, Liveness, LocalTip, ReplaceOutcome, SessionSync as _, SyncError,
 };
@@ -43,7 +43,7 @@ pub enum NotResumable {
     #[error("atuin can't resume {0} sessions")]
     Unsupported(&'static str),
 
-    #[error("`{0}` isn't installed here (not found on PATH)")]
+    #[error("`{0}` isn't installed here (not found in PATH)")]
     NotInstalled(String),
 
     #[error("restoring it from sync failed: {0}")]
@@ -315,7 +315,7 @@ pub fn shell_line(plan: &ResumePlan) -> String {
 }
 
 /// What a [`HarnessResumer`] reads and writes on this machine: the harness's transcripts and
-/// the programs on `PATH`. Tests swap it for one that touches nothing.
+/// the programs in `PATH`. Tests swap it for one that touches nothing.
 #[async_trait]
 pub trait Machine: Send + Sync {
     /// Where `harness` keeps session `id` here ([`Harness::locate`]).

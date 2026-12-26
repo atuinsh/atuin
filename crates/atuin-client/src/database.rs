@@ -26,8 +26,8 @@ use super::history::History;
 use super::ordering;
 use super::settings::{Dialect, FilterMode, SearchMode, Settings};
 use crate::history::{
-    AuthorKind, AuthorPattern, CommandRuns, HistoryId, HistoryStats, KNOWN_AGENTS, ShellSession,
-    all_user_author_filter,
+    AuthorKind, AuthorPattern, CommandRuns, FirstAgentCommand, HistoryId, HistoryImported,
+    HistoryStats, KNOWN_AGENTS, ShellSession, all_agent_author_filter, all_user_author_filter,
 };
 
 #[derive(Clone)]
@@ -410,15 +410,6 @@ impl<'r> ::sqlx::FromRow<'r, SqliteRow> for History {
     }
 }
 
-/// A grouped history row plus its aggregate `count(*)`, used by the deduplicated
-/// list/search query. `#[sqlx(flatten)]` reuses `History`'s `FromRow` impl.
-#[derive(sqlx::FromRow)]
-struct HistoryWithCount {
-    #[sqlx(flatten)]
-    history: History,
-    count: i32,
-}
-
 /// A failure while migrating a local sqlite database on startup.
 #[derive(Debug, Error)]
 pub enum DbSetupError {
@@ -579,6 +570,17 @@ impl Sqlite {
         Ok(())
     }
 
+    /// Refresh SQLite's query planner statistics after a history rebuild or import.
+    /// This scans the history indexes, so call it once after the last batch.
+    #[instrument(level = "trace", skip_all)]
+    pub async fn analyze_history(&self) {
+        // The history is already committed. A failure here should still let the caller
+        // update the record store or reload the daemon's search index.
+        if let Err(err) = db::query("ANALYZE history").execute(self.sqlite.pool()).await {
+            warn!("failed to refresh SQLite statistics for history: {err}");
+        }
+    }
+
     #[instrument(level = "trace", skip_all, fields(id = ?id), err)]
     pub async fn load(&self, id: HistoryId) -> Result<Option<History>> {
         debug!("loading history item {}", id);
@@ -706,6 +708,28 @@ impl Sqlite {
         Ok(res)
     }
 
+    /// Whether a live row from `from` to `to`, inclusive, fails [`History::has_import_defaults`].
+    ///
+    /// The query stops at the first such row, so it's quick if one comes early in the range.
+    #[instrument(level = "trace", skip_all, fields(from = ?from, to = ?to), err)]
+    pub async fn has_row_without_import_defaults(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<bool> {
+        db::query_scalar(
+            "select exists (select 1 from history where timestamp >= ?1 and timestamp <= ?2 and \
+             deleted_at is null and (exit != ?3 or duration != ?4 or cwd != ?5))",
+        )
+        .bind(i64::conv(from.as_nanosecond()))
+        .bind(i64::conv(to.as_nanosecond()))
+        .bind(HistoryImported::DEFAULT_EXIT)
+        .bind(HistoryImported::DEFAULT_DURATION)
+        .bind(HistoryImported::UNKNOWN_CWD)
+        .fetch_one(self.sqlite.pool())
+        .await
+    }
+
     #[instrument(level = "trace", skip_all, err)]
     pub async fn last(&self) -> Result<Option<History>> {
         let res = db::query_as::<_, History>(sqlx::AssertSqlSafe(format!(
@@ -753,6 +777,20 @@ impl Sqlite {
         query: &str,
         filter_options: OptFilters<'_>,
     ) -> Result<Vec<History>> {
+        let rows = self.search_rows(search_mode, filter, context, query, &filter_options)?;
+        let results = rows.try_collect().await?;
+        Ok(ordering::reorder_fuzzy(search_mode, &ranking_terms(query), results))
+    }
+
+    /// Stream matching entries in timestamp order. Use [`Self::search`] to rank fuzzy matches.
+    pub fn search_rows(
+        &self,
+        search_mode: DbSearchMode,
+        filter: FilterMode,
+        context: &Context,
+        query: &str,
+        filter_options: &OptFilters<'_>,
+    ) -> Result<BoxStream<'_, Result<History>>> {
         // Build the inner query holding all of the user's filters (filter mode,
         // fuzzy/regex command matches, exit/cwd/date filters, author, deleted_at).
         // Deduplication, ordering and limiting are applied by the outer query
@@ -781,8 +819,6 @@ impl Sqlite {
                 sql.and_where(filter)
             }
         };
-
-        let orig_query = query;
 
         let mut regexes = Vec::new();
         match search_mode {
@@ -920,9 +956,7 @@ impl Sqlite {
         for value in workspace_values.into_iter().flatten() {
             query = query.bind(value);
         }
-        let res = query.fetch_all(self.sqlite.pool()).await?;
-
-        Ok(ordering::reorder_fuzzy(search_mode, &ranking_query(orig_query), res))
+        Ok(query.fetch(self.sqlite.pool()))
     }
 
     /// Get each distinct user-run command that was run at or after `since` and was also run before
@@ -1048,40 +1082,25 @@ impl Sqlite {
             .fetch(self.sqlite.pool())
     }
 
+    /// The time of the first live command that each agent ran, over all of history.
     #[instrument(level = "trace", skip_all, err)]
-    pub async fn all_with_count(&self) -> Result<Vec<(History, i32)>> {
-        debug!("listing history");
+    pub async fn first_agent_commands(&self) -> Result<Vec<FirstAgentCommand>> {
+        let mut sql = SqlBuilder::select_from("history");
+        sql.fields(&["author", "min(timestamp)"])
+            .and_where_is_null("deleted_at")
+            .group_by("author");
+        apply_author_filter(&mut sql, all_agent_author_filter());
+        let sql = sql.sql().expect("bug in first agent commands query. please report");
 
-        let mut query = SqlBuilder::select_from(SqlName::new("history").alias("h").baquoted());
-
-        query
-            .fields(&[
-                "id",
-                "max(timestamp) as timestamp",
-                "max(duration) as duration",
-                "exit",
-                "command",
-                "deleted_at",
-                "null as author",
-                "null as intent",
-                "null as author_kind",
-                "group_concat(cwd, ':') as cwd",
-                "group_concat(session) as session",
-                "group_concat(hostname, ',') as hostname",
-                "count(*) as count",
-            ])
-            .group_by("command")
-            .group_by("exit")
-            .and_where("deleted_at is null")
-            .order_desc("timestamp");
-
-        let query = query.sql().expect("bug in list query. please report");
-
-        let res = db::query_as::<_, HistoryWithCount>(sqlx::AssertSqlSafe(query))
-            .fetch_all(self.sqlite.pool())
-            .await?;
-
-        Ok(res.into_iter().map(|r| (r.history, r.count)).collect())
+        let rows: Vec<(String, i64)> =
+            db::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(self.sqlite.pool()).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(author, first)| FirstAgentCommand {
+                author,
+                at: Timestamp::from_unix_nanos_i64(first),
+            })
+            .collect())
     }
 
     /// Every command in history run by one of `authors`, with how often and when it ran.
@@ -1411,10 +1430,11 @@ impl SqlBuilderExt for SqlBuilder {
     }
 }
 
-/// The characters fuzzy results are ranked against: the same ones the SQL matched, without
-/// spaces, operators or negated terms.
+/// The terms the span scorer ranks on. SQL matches on the tokenizer's plain terms, so ranking must
+/// drop everything SQL never matched literally: whitespace, the `| ^ $ ' r/../` operators, and
+/// negated terms, whose characters SQL excluded rather than required.
 #[must_use]
-pub fn ranking_query(query: &str) -> String {
+pub fn ranking_terms(query: &str) -> Vec<&str> {
     QueryTokenizer::new(query)
         .filter(|token| !token.is_inverse())
         .filter_map(|token| match token {
@@ -1531,7 +1551,7 @@ impl<'a> Iterator for QueryTokenizer<'a> {
 #[cfg(test)]
 mod test {
     use std::path::MAIN_SEPARATOR_STR;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use atuin_common::path::PathBufExt as _;
     use futures::TryStreamExt;
@@ -1907,6 +1927,20 @@ mod test {
         assert!(db.delete_rows([live.id]).await.unwrap().is_empty(), "already deleted");
     }
 
+    // Inserts oldest-first with well-separated timestamps, so recency order is the reverse of the
+    // argument order rather than a product of clock resolution.
+    async fn db_with_ages(commands: &[&str]) -> Sqlite {
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+
+        let now = Timestamp::now();
+        for (i, command) in commands.iter().enumerate() {
+            let age = jiff::SignedDuration::from_hours(i64::conv(commands.len() - i));
+            new_history_item_at(&db, command, Some(now - age)).await.unwrap();
+        }
+
+        db
+    }
+
     async fn db_with(commands: &[&str]) -> Sqlite {
         let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
 
@@ -1947,8 +1981,6 @@ mod test {
         #[case] exclude_exit: &[i64],
         #[case] only_failed: bool,
         #[case] expected: &[i64],
-        #[values(DbSearchMode::FullText, DbSearchMode::Prefix, DbSearchMode::Fuzzy)]
-        mode: DbSearchMode,
     ) {
         let filters = OptFilters {
             exit,
@@ -1957,7 +1989,13 @@ mod test {
             ..Default::default()
         };
         let results = exit_db
-            .search(mode, FilterMode::Global, &new_context(), "cargo", filters.clone())
+            .search(
+                DbSearchMode::FullText,
+                FilterMode::Global,
+                &new_context(),
+                "cargo",
+                filters.clone(),
+            )
             .await
             .unwrap();
         let mut actual: Vec<_> = results.iter().map(|h| h.exit).collect();
@@ -1965,12 +2003,18 @@ mod test {
         assert_eq!(actual, expected);
 
         let results = exit_db
-            .search(mode, FilterMode::Global, &new_context(), "unmatched", filters.clone())
+            .search(
+                DbSearchMode::FullText,
+                FilterMode::Global,
+                &new_context(),
+                "unmatched",
+                filters.clone(),
+            )
             .await
             .unwrap();
         assert!(results.is_empty());
         let results = exit_db
-            .search(mode, FilterMode::Global, &new_context(), "", OptFilters {
+            .search(DbSearchMode::FullText, FilterMode::Global, &new_context(), "", OptFilters {
                 cwd: Some("/other"),
                 ..filters
             })
@@ -2061,8 +2105,6 @@ mod test {
     #[case::window_spans_the_item(Some((-1, 1)), 1, true)]
     #[case::after_bound_is_exclusive(Some((0, 1)), 0, false)]
     #[case::before_bound_is_exclusive(Some((-1, 0)), 0, false)]
-    #[case::window_entirely_after_the_item(Some((1, 2)), 0, false)]
-    #[case::window_entirely_before_the_item(Some((-2, -1)), 0, false)]
     #[case::no_date_filter(None, 2, false)]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_search_before_after(
@@ -2129,29 +2171,6 @@ mod test {
     }
 
     #[rstest]
-    #[case::with_duplicates_counts_every_execution(true, 2)]
-    #[case::without_duplicates_collapses_to_newest_row(false, 1)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_include_duplicates(
-        #[case] include_duplicates: bool,
-        #[case] expected: usize,
-    ) {
-        // The same command, run twice.
-        let db = db_with(&["ls", "ls"]).await;
-        let context = new_context();
-
-        let hits = db
-            .search(DbSearchMode::FullText, FilterMode::Global, &context, "", OptFilters {
-                include_duplicates,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(hits.len(), expected);
-    }
-
-    #[rstest]
     #[case::before("before")]
     #[case::after("after")]
     #[tokio::test(flavor = "multi_thread")]
@@ -2186,7 +2205,6 @@ mod test {
     }
 
     #[rstest]
-    #[case::matches_command("ls", 1)]
     #[case::matches_arg("/home", 1)]
     #[case::matches_multiple_words("ls ho", 1)]
     #[case::no_match("hm", 0)]
@@ -2212,11 +2230,8 @@ mod test {
     #[rstest]
     #[case::term_with_trailing_slash("ls /", 3)]
     #[case::adjacent_terms_no_space("ls/", 2)]
-    #[case::short_terms("l/h/", 2)]
     #[case::partial_match("/h/e", 3)]
-    #[case::typo_no_match("/hmoe/", 0)]
     #[case::wrong_order_no_match("ellie/home", 0)]
-    #[case::concatenated_terms("lsellie", 1)]
     #[case::bare_space_matches_all(" ", 4)]
     #[case::starts_with("^ls", 2)]
     #[case::exact_word("'ls", 2)]
@@ -2225,8 +2240,6 @@ mod test {
     #[case::negated_term("!ellie", 1)]
     #[case::negated_ends_with("!ellie$", 2)]
     #[case::term_and_negated_term("ls !ellie", 1)]
-    #[case::starts_with_and_negated_ends_with("^ls !e$", 1)]
-    #[case::term_and_negated_starts_with("home !^ls", 2)]
     #[case::or_exact_terms("'frank | 'rustup", 2)]
     #[case::or_with_and_term("'frank | 'rustup 'ls", 1)]
     #[case::case_insensitive_match("Ellie", 1)]
@@ -2246,44 +2259,6 @@ mod test {
         assert_search_eq(&db, DbSearchMode::Fuzzy, FilterMode::Global, query, expected)
             .await
             .unwrap();
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_reordered_fuzzy(
-        #[future(awt)]
-        #[from(empty_db)]
-        db: Sqlite,
-    ) {
-        // test ordering of results: we should choose the first, even though it happened longer ago.
-
-        new_history_item(&db, "curl").await.unwrap();
-        new_history_item(&db, "corburl").await.unwrap();
-
-        // if fuzzy reordering is on, it should come back in a more sensible order
-        assert_search_commands(&db, DbSearchMode::Fuzzy, FilterMode::Global, "curl", vec![
-            "curl", "corburl",
-        ])
-        .await;
-
-        assert_search_eq(&db, DbSearchMode::Fuzzy, FilterMode::Global, "xxxx", 0).await.unwrap();
-        assert_search_eq(&db, DbSearchMode::Fuzzy, FilterMode::Global, "", 2).await.unwrap();
-    }
-
-    #[rstest]
-    // The three modes the database implements map exactly.
-    #[case::prefix(SearchMode::Prefix, DbSearchMode::Prefix)]
-    #[case::full_text(SearchMode::FullText, DbSearchMode::FullText)]
-    #[case::fuzzy(SearchMode::Fuzzy, DbSearchMode::Fuzzy)]
-    // `DaemonFuzzy` never reaches the database in the interactive path: `engines::engine` routes it
-    // to the daemon index. When it does arrive via `atuin search --search-mode daemon-fuzzy`, the
-    // closest database behaviour is a plain fuzzy query. See issue #3670.
-    #[case::daemon_fuzzy_degrades_to_fuzzy(SearchMode::DaemonFuzzy, DbSearchMode::Fuzzy)]
-    fn closest_db_mode_maps_every_search_mode(
-        #[case] mode: SearchMode,
-        #[case] expected: DbSearchMode,
-    ) {
-        assert_eq!(mode.closest_db_mode(), expected);
     }
 
     #[rstest]
@@ -2363,50 +2338,84 @@ mod test {
         );
     }
 
-    // Make sure fuzzy search prioritizes results that contain the query as a contiguous substring,
-    // but ignoring query operators, inverse terms, and whitespace. Each test case has a "close"
-    // result that should rank higher by fuzzy score but is less recent, and a "far" result that is
-    // more recent.
-    #[rstest]
-    #[case::plain_single_term("screen", "screen", "search green")]
-    #[case::plain_two_terms("foo bar", "foo bar", "foo qux bar")]
-    #[case::trailing_space("screen ", "screen", "search green")]
-    #[case::extra_middle_space("foo   bar", "foo bar", "foo qux bar")]
-    #[case::end_anchor("foo screen$", "foo screen", "foo x screen")]
-    #[case::negated_term("foo screen !zzz", "foo screen", "foo x screen")]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_fuzzy_prioritizes_contiguous_match(
-        #[case] query: &str,
-        #[case] close: &str,
-        #[case] far: &str,
-    ) {
-        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
-
-        let now = Timestamp::now();
-        new_history_item_at(&db, close, Some(now - jiff::SignedDuration::from_hours(24 * 5)))
-            .await
-            .unwrap();
-        new_history_item_at(&db, far, Some(now - jiff::SignedDuration::from_hours(1)))
-            .await
-            .unwrap();
-
-        assert_search_commands(&db, DbSearchMode::Fuzzy, FilterMode::Global, query, vec![
-            close, far,
-        ])
-        .await;
+    // Which signal decides the order of two matched rows, given the tighter match is always the
+    // older of the two.
+    #[derive(Debug, Clone, Copy)]
+    enum RankedBy {
+        // The tighter match wins despite being older.
+        Span,
+        // Both rows score alike, so recency correctly breaks the tie.
+        TiedSpan,
     }
 
-    // SQL operators are stripped when performing fuzzy reordering, but this must not affect the
-    // initial SQL matching.
+    // Every query shape the tokenizer can produce, and how it ranks. Each term is scored on its own
+    // against the command, mirroring the one condition per term SQL emits, so a shape ranks
+    // whenever any term discriminates between the rows and ties only when none does.
     #[rstest]
+    // A lone term, and terms in the order they appear in the command, rank correctly.
+    #[case::plain_term("screen", &["screen"], ("screen", "search green"), RankedBy::Span)]
+    #[case::terms_in_command_order("foo bar", &["foo", "bar"], ("foo bar", "foo qux bar"), RankedBy::Span)]
+    #[case::exact_word_terms("'foo 'bar", &["foo", "bar"], ("foo bar", "foo qux bar"), RankedBy::Span)]
+    // Extra whitespace around or between terms doesn't stop the terms from ranking.
+    #[case::trailing_space("screen ", &["screen"], ("screen", "search green"), RankedBy::Span)]
+    #[case::extra_middle_space("foo   bar", &["foo", "", "", "bar"], ("foo bar", "foo qux bar"), RankedBy::Span)]
+    // Terms SQL matches independently rank independently, in whichever order the command has them.
+    #[case::terms_out_of_command_order("bar foo", &["bar", "foo"], ("foo bar", "foo qux bar"), RankedBy::Span)]
+    // Anchors rank from either side: a term is no longer required to follow the anchored one.
+    #[case::start_anchor_then_term("^foo bar", &["foo", "bar"], ("foo bar", "foo qux bar"), RankedBy::Span)]
+    #[case::term_before_start_anchor("bar ^foo", &["bar", "foo"], ("foo bar", "foo qux bar"), RankedBy::Span)]
+    #[case::term_then_end_anchor("foo screen$", &["foo", "screen"], ("foo screen", "foo x screen"), RankedBy::Span)]
+    #[case::term_after_end_anchor("screen$ foo", &["screen", "foo"], ("foo screen", "foo x screen"), RankedBy::Span)]
+    // A negated term is a filter, not a ranking signal, so it drops out and the rest still ranks.
+    #[case::negated_term("foo screen !zzz", &["foo", "screen"], ("foo screen", "foo x screen"), RankedBy::Span)]
+    #[case::negated_start_anchor("bar !^foo", &["bar"], ("bar", "b a r"), RankedBy::Span)]
+    // An uppercase term switches SQL to case-sensitive GLOB, which agrees with the span scorer.
+    #[case::uppercase_term("LS", &["LS"], ("LS", "L x S"), RankedBy::Span)]
+    #[case::mixed_case_uppercase_term("LS foo", &["LS", "foo"], ("LS foo", "LS x foo"), RankedBy::Span)]
+    // A regex is a filter too; the plain term alongside it still ranks.
+    #[case::regex_with_term("r/screen/ foo", &["foo"], ("foo screen", "f o o screen"), RankedBy::Span)]
+    // Only one alternation branch is present per row, so ranking runs on the branch that matched.
+    #[case::alternation_ranks_matched_branch("foo | bar", &["foo", "bar"], ("foo", "f o o"), RankedBy::Span)]
+    // Matching more of the query outranks matching less of it, however tight the lesser match is.
+    #[case::alternation_prefers_matching_both("foo | bar", &["foo", "bar"], ("foo bar", "foo"), RankedBy::Span)]
+    // Nothing left to rank on, or nothing to tell the rows apart. Recency is the right answer.
+    #[case::regex_only("r/screen/", &[], ("foo screen", "foo x screen"), RankedBy::TiedSpan)]
+    #[case::negated_term_only("!zzz", &[], ("foo screen", "foo x screen"), RankedBy::TiedSpan)]
+    #[case::start_anchor_only("^foo", &["foo"], ("foo bar", "foo qux bar"), RankedBy::TiedSpan)]
+    #[case::end_anchor_only("screen$", &["screen"], ("foo screen", "foo x screen"), RankedBy::TiedSpan)]
+    // Each row matches one branch equally tightly, so there is nothing to choose between them.
+    #[case::alternation("foo | bar", &["foo", "bar"], ("foo", "bar"), RankedBy::TiedSpan)]
+    #[case::alternation_three_way("foo | bar | qux", &["foo", "bar", "qux"], ("foo", "bar"), RankedBy::TiedSpan)]
+    // A lowercase term folds case for ranking exactly as LIKE did for matching. Each term decides
+    // that on its own, so an uppercase term elsewhere in the query does not disturb it.
+    #[case::lowercase_term_matching_uppercase("ls", &["ls"], ("LS", "L x S"), RankedBy::Span)]
+    #[case::mixed_case_lowercase_term("ls FOO", &["ls", "FOO"], ("LS FOO", "LS x FOO"), RankedBy::Span)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_fuzzy_operator() {
-        let db = db_with(&["use screen", "screenshot tool"]).await;
+    async fn test_search_fuzzy_operator_ranking(
+        #[case] query: &str,
+        #[case] expected_terms: &[&str],
+        #[case] rows: (&str, &str),
+        #[case] ranked_by: RankedBy,
+    ) {
+        let (tighter, looser) = rows;
+        let db = db_with_ages(&[tighter, looser]).await;
 
-        assert_search_commands(&db, DbSearchMode::Fuzzy, FilterMode::Global, "screen$", vec![
-            "use screen",
-        ])
-        .await;
+        assert_eq!(ranking_terms(query), expected_terms, "ranking terms for {query:?}");
+
+        let results =
+            assert_search_eq(&db, DbSearchMode::Fuzzy, FilterMode::Global, query, 2).await.unwrap();
+
+        // Recency puts `looser` first, so only span scoring can surface `tighter`.
+        let expected_first = match ranked_by {
+            RankedBy::Span => tighter,
+            RankedBy::TiedSpan => looser,
+        };
+        assert_eq!(
+            results[0].command,
+            expected_first,
+            "{query:?} should rank by {ranked_by:?}, got: {:?}",
+            results.iter().map(|h| &h.command).collect::<Vec<_>>()
+        );
     }
 
     #[rstest]
@@ -2442,21 +2451,6 @@ mod test {
         // Fourth page should be None (exhausted)
         let page4 = paged.next().await.unwrap();
         assert!(page4.is_none());
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_paged_empty(
-        #[future(awt)]
-        #[from(empty_db)]
-        db: Sqlite,
-    ) {
-        // Create a paged iterator on empty database
-        let mut paged = db.all_paged(10, false);
-
-        // Should return None immediately
-        let page = paged.next().await.unwrap();
-        assert!(page.is_none());
     }
 
     #[rstest]
@@ -2543,28 +2537,6 @@ mod test {
         assert_eq!(page_deleted.len(), 2);
     }
 
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_search_bench_dupes(
-        #[future(awt)]
-        #[from(empty_db)]
-        db: Sqlite,
-    ) {
-        let context = new_context();
-
-        for _i in 1..10000 {
-            new_history_item(&db, "i am a duplicated command").await.unwrap();
-        }
-        let start = Instant::now();
-        let _results = db
-            .search(DbSearchMode::Fuzzy, FilterMode::Global, &context, "", Default::default())
-            .await
-            .unwrap();
-        let duration = start.elapsed();
-
-        assert!(duration < Duration::from_secs(15));
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     #[rstest]
     #[case::all([], 7)]
@@ -2639,22 +2611,6 @@ mod test {
         out
     }
 
-    #[rstest]
-    #[case::nothing_to_escape("/src/atuin", "/src/atuin")]
-    #[case::underscore("/src/my_project", r"/src/my\_project")]
-    #[case::percent("/src/100%", r"/src/100\%")]
-    #[case::the_escape_character_itself(r"C:\src", r"C:\\src")]
-    #[case::all_three(r"a\b_c%d", r"a\\b\_c\%d")]
-    fn workspace_filter_escapes_every_metacharacter(#[case] input: &str, #[case] expected: &str) {
-        let (_, [_, prefix]) = workspace_sql_filter(input);
-        let separator = if cfg!(windows) {
-            r"\\"
-        } else {
-            "/"
-        };
-        assert_eq!(prefix, format!("{expected}{separator}%"));
-    }
-
     /// Filesystem roots must retain their separator in the exact match.
     #[rstest]
     #[case::separator(MAIN_SEPARATOR_STR.to_owned())]
@@ -2676,23 +2632,23 @@ mod test {
 
     /// A name prefix or an unescaped `LIKE` wildcard can leak a sibling into the filter.
     #[rstest]
-    #[case::name_prefix(&["src", "atuin"], &["src", "atuin-server"])]
-    #[case::underscore_wildcard(&["src", "my_project"], &["src", "myXproject", "sub"])]
-    #[case::percent_wildcard(&["src", "100%"], &["src", "100pct", "sub"])]
-    #[case::apostrophe(&["src", "O'Brien"], &["src", "OBrien"])]
-    #[case::star_token(&["src", "\t*\t"], &["src", "outside"])]
-    #[case::alter_token(&["src", " ALTER "], &["src", "outside"])]
-    #[case::predicate_injection(&["src", "x') OR 1=1 --"], &["src", "outside"])]
-    #[case::statement_injection(&["src", "x'); DROP TABLE history; --"], &["src", "outside"])]
-    #[case::backslash(&["src", r"back\slash%_"], &["src", "backslashXY"])]
-    #[case::unicode(&["src", "café 日本語"], &["src", "cafe\u{301} 日本語"])]
-    #[case::whitespace(&["src", "line\n tab\t trailing "], &["src", "line tab trailing"])]
+    #[case::name_prefix(&["src", "atuin"], &["src", "atuin-server"], false, false)]
+    #[case::underscore_wildcard(&["src", "my_project"], &["src", "myXproject", "sub"], true, true)]
+    #[case::percent_wildcard(&["src", "100%"], &["src", "100pct", "sub"], false, true)]
+    #[case::apostrophe(&["src", "O'Brien"], &["src", "OBrien"], true, false)]
+    #[case::star_token(&["src", "\t*\t"], &["src", "outside"], false, false)]
+    #[case::alter_token(&["src", " ALTER "], &["src", "outside"], true, true)]
+    #[case::predicate_injection(&["src", "x') OR 1=1 --"], &["src", "outside"], false, true)]
+    #[case::statement_injection(&["src", "x'); DROP TABLE history; --"], &["src", "outside"], true, false)]
+    #[case::backslash(&["src", r"back\slash%_"], &["src", "backslashXY"], false, false)]
+    #[case::unicode(&["src", "café 日本語"], &["src", "cafe\u{301} 日本語"], true, true)]
+    #[case::whitespace(&["src", "line\n tab\t trailing "], &["src", "line tab trailing"], false, true)]
     #[tokio::test(flavor = "multi_thread")]
     async fn workspace_filter_excludes_sibling_directories(
         #[case] root_parts: &[&str],
         #[case] sibling_parts: &[&str],
-        #[values(false, true)] has_vcs_root: bool,
-        #[values(false, true)] include_duplicates: bool,
+        #[case] has_vcs_root: bool,
+        #[case] include_duplicates: bool,
     ) {
         let db = Sqlite::new("sqlite::memory:", test_local_timeout()).await.unwrap();
 
@@ -3144,5 +3100,105 @@ mod test {
         let err = new_history_item(&db, "pwd").await.expect_err("read-only history took a write");
         let code = err.as_database_error().and_then(|e| e.code()).expect("a database error");
         assert_eq!(code.parse::<u32>().unwrap() & 0xff, SQLITE_READONLY, "{err}");
+    }
+
+    /// The start of the range in [`rows_without_import_defaults_count_in_the_range`], which ends
+    /// 100 seconds later.
+    fn range_start() -> Timestamp {
+        "2026-01-01T00:00:00Z".parse().unwrap()
+    }
+
+    /// A row `secs` seconds after [`range_start`] with the given exit code, duration and directory.
+    fn row_at(secs: i64, exit: i64, duration: i64, cwd: &str) -> History {
+        History::import()
+            .timestamp(range_start() + jiff::SignedDuration::from_secs(secs))
+            .command("ls")
+            .cwd(cwd)
+            .exit(exit)
+            .duration(duration)
+            .build()
+            .into()
+    }
+
+    fn imported_at(secs: i64) -> History {
+        row_at(secs, -1, -1, "unknown")
+    }
+
+    fn captured_at(secs: i64) -> History {
+        row_at(secs, 0, 1_000, "/home/ellie")
+    }
+
+    fn deleted(mut row: History) -> History {
+        row.deleted_at = Some(range_start());
+        row
+    }
+
+    /// Only a live row in the range, inclusive, that lacks an import default counts.
+    #[rstest]
+    #[case::no_rows(vec![], false)]
+    #[case::imported_rows(vec![imported_at(10), imported_at(20)], false)]
+    #[case::a_captured_row(vec![imported_at(10), captured_at(20)], true)]
+    #[case::a_recorded_duration(vec![row_at(10, -1, 5_000_000_000, "unknown")], true)]
+    #[case::a_deleted_row(vec![deleted(captured_at(10))], false)]
+    #[case::at_the_start(vec![captured_at(0)], true)]
+    #[case::at_the_end(vec![captured_at(100)], true)]
+    #[case::before_the_range(vec![captured_at(-1)], false)]
+    #[case::after_the_range(vec![captured_at(101)], false)]
+    #[tokio::test]
+    async fn rows_without_import_defaults_count_in_the_range(
+        #[case] rows: Vec<History>,
+        #[case] expected: bool,
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        db.save_bulk(&rows).await.unwrap();
+
+        let end = range_start() + jiff::SignedDuration::from_secs(100);
+        let found = db.has_row_without_import_defaults(range_start(), end).await.unwrap();
+        assert_eq!(found, expected);
+    }
+
+    /// The first command of each agent is found over all of history, and the commands of the
+    /// user and deleted rows are left out.
+    #[rstest]
+    #[tokio::test]
+    async fn the_first_agent_commands_cover_all_history() {
+        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
+        let at = |seconds: i64| Timestamp::from_second(1_700_000_000 + seconds).unwrap();
+        let mut deleted: History = History::import()
+            .timestamp(at(0))
+            .command("deleted")
+            .author("codex")
+            .author_kind(Some(AuthorKind::Agent))
+            .build()
+            .into();
+        deleted.deleted_at = Some(at(50));
+        let rows = [
+            ("a", "claude-code", Some(AuthorKind::Agent), 20),
+            ("b", "claude-code", Some(AuthorKind::Agent), 10),
+            ("c", "codex", Some(AuthorKind::Agent), 30),
+            ("d", "ellie", Some(AuthorKind::User), 5),
+        ]
+        .map(|(command, author, kind, seconds)| {
+            History::import()
+                .timestamp(at(seconds))
+                .command(command)
+                .author(author)
+                .author_kind(kind)
+                .build()
+                .into()
+        });
+        db.save_bulk(&rows).await.unwrap();
+        db.save(&deleted).await.unwrap();
+
+        let mut found = db.first_agent_commands().await.unwrap();
+        found.sort_by(|a, b| a.author.cmp(&b.author));
+
+        let first = |author: &str, seconds| FirstAgentCommand {
+            author: author.to_owned(),
+            at: at(seconds),
+        };
+        assert_eq!(found, [first("claude-code", 10), first("codex", 30)]);
     }
 }

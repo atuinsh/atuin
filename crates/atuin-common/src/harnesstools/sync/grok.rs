@@ -2,29 +2,35 @@
 //! `summary.json`, `updates.jsonl`, and `.atuin.json`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
+use futures::TryStreamExt as _;
 use serde_json::{Value, json};
 
-use super::liveness::{agent_running, changed_lately};
+use super::liveness::{agent_running, changed_lately, flock_holder};
 use super::{
     AppendOptions, AppendOutcome, Dirs, Links, Liveness, LocalTip, Processes, ReplaceOutcome, Seen,
-    SessionSync, Stamp, SyncError, append_jsonl, blocking, blocking_liveness, branch_point,
-    check_segment, continuing_from, jsonl_lines, kept_lines, modified, past, replace_jsonl,
-    require_idle, resumes_from, switched_to,
+    SessionSync, Stamp, SyncError, append_jsonl, backup_path, blocking, blocking_liveness,
+    branch_point, check_segment, continuing_from, jsonl_lines, kept_lines, modified, past,
+    replace_jsonl, require_idle, resumes_from, switched_to,
 };
-use crate::harnesstools::grok::Grok;
 use crate::harnesstools::grok::rehydrate::{self, Rendered, join_jsonl, timestamp};
 use crate::harnesstools::grok::session::{
-    AtuinSidecar, Chain, GrokMessage, GrokSummary, SIDECAR_FILE, SUMMARY_FILE, UPDATES_FILE,
-    compacted_beside, default_root, locate, meta_id, read_summary_beside, read_update_times_beside,
-    title_id,
+    AtuinSidecar, Chain, GrokMessage, GrokSession, GrokSummary, SIDECAR_FILE, SUMMARY_FILE,
+    UPDATES_FILE, compacted_beside, default_root, locate, meta_id, read_summary_beside,
+    read_update_times_beside, title_id,
 };
+use crate::harnesstools::grok::{Grok, host};
 use crate::harnesstools::rehydrate::RehydrateMessage;
-use crate::harnesstools::session::{Content, Message as _, Role};
+use crate::harnesstools::session::{Content, Message as _, Role, Session as _, SessionId};
+use crate::sync::BlockingPool;
 
 impl SessionSync for Grok {
     async fn local_tip(&self, id: &str) -> Result<Option<LocalTip>, SyncError> {
+        if let Some(store) = host::locate(&host::default_root(), id) {
+            return read_hosted(id, store).await.map(|hosted| Some(hosted.tip));
+        }
         let (root, id) = (default_root(), id.to_owned());
         blocking(move || match locate(&root, &id) {
             Some(path) => Ok(Some(Transcript::read(&path, &id)?.tip(&path))),
@@ -33,7 +39,12 @@ impl SessionSync for Grok {
         .await
     }
 
+    /// For a session the agent host keeps: whether a process holds the `flock` on its writer lock,
+    /// which the process that has the session open holds.
     async fn is_live(&self, id: &str, cwd: Option<&Path>) -> Liveness {
+        if host::locate(&host::default_root(), id).is_some() {
+            return hosted_liveness(id).await;
+        }
         let (root, id, cwd) = (default_root(), id.to_owned(), cwd.map(Path::to_path_buf));
         blocking_liveness(move || {
             let file = locate(&root, &id);
@@ -54,6 +65,10 @@ impl SessionSync for Grok {
         lines: &[RehydrateMessage],
         options: &AppendOptions<'_>,
     ) -> Result<AppendOutcome, SyncError> {
+        if let Some(store) = host::locate(&host::default_root(), id) {
+            let _writer = hold_writer(id)?;
+            return append_hosted(&store, base, lines, options.taken_ids).await;
+        }
         let seen = base.seen(options.cwd, vec![id.to_owned()]);
         require_idle(blocking_liveness(move || liveness(&Processes::here(), &seen)).await)?;
         let (id, base, lines) = (id.to_owned(), base.clone(), lines.to_vec());
@@ -69,6 +84,11 @@ impl SessionSync for Grok {
         options: &AppendOptions<'_>,
         backups: &Path,
     ) -> Result<ReplaceOutcome, SyncError> {
+        if let Some(store) = host::locate(&host::default_root(), id) {
+            let _writer = hold_writer(id)?;
+            let hosted = read_hosted(id, store).await?;
+            return replace_hosted(hosted, base, branch, options.taken_ids, backups).await;
+        }
         let seen = base.seen(options.cwd, vec![id.to_owned()]);
         require_idle(blocking_liveness(move || liveness(&Processes::here(), &seen)).await)?;
         let (id, base, branch, backups) =
@@ -76,6 +96,214 @@ impl SessionSync for Grok {
         let taken = options.taken_ids.cloned();
         blocking(move || replace_to(&id, &base, &branch, taken.as_ref(), &backups)).await
     }
+}
+
+/// Whether the session the agent host keeps as `id` is open: whether a process holds the `flock`
+/// on its writer lock, which the process that has it open holds.
+async fn hosted_liveness(id: &str) -> Liveness {
+    let lock = host::writer_lock(id);
+    blocking_liveness(move || flock_holder(&lock, &Processes::here())).await
+}
+
+/// Grok Build's writer lock on session `id`, held while atuin writes its store, so Grok Build can't
+/// open the session between the check that it isn't running and the write; refused while Grok
+/// Build holds it.
+fn hold_writer(id: &str) -> Result<std::fs::File, SyncError> {
+    let path = host::writer_lock(id);
+    let opened = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+        std::fs::File::options().create(true).write(true).truncate(false).open(&path)
+    });
+    let Ok(lock) = opened else {
+        return Err(SyncError::MaybeLive);
+    };
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => match flock_holder(&path, &Processes::here()) {
+            Liveness::Live { pid } => Err(SyncError::Live(pid)),
+            _ => Err(SyncError::MaybeLive),
+        },
+        Err(std::fs::TryLockError::Error(_)) => Err(SyncError::MaybeLive),
+    }
+}
+
+/// A session the agent host keeps, as sync reads it.
+struct Hosted {
+    tip: LocalTip,
+    /// Its root when it was read, which the stamp is of.
+    root: String,
+    /// The id capture gives each message of its store's list, in order.
+    list: Vec<String>,
+    /// The ids of the rows capture reads from it, in order, and whether each is a title.
+    rows: Vec<(String, bool)>,
+}
+
+impl From<host::write::WriteError> for SyncError {
+    fn from(e: host::write::WriteError) -> Self {
+        match e {
+            host::write::WriteError::Changed => Self::Changed,
+            other => Self::Other(format!("Grok Build's store: {other}")),
+        }
+    }
+}
+
+fn store_error(e: &host::store::StoreError) -> SyncError {
+    SyncError::Other(format!("Grok Build's store: {e}"))
+}
+
+/// The session the agent host keeps in `store`, as capture reads it. Grok Build goes on from its
+/// last message, and a write adds messages after it (see [`host::write`]).
+async fn read_hosted(id: &str, store: PathBuf) -> Result<Hosted, SyncError> {
+    let (root, list, merged) =
+        host::list(&store).await.map_err(|e| store_error(&e))?.ok_or(SyncError::NotFound)?;
+    let pool = BlockingPool::new(NonZeroUsize::MIN);
+    let session = GrokSession::open_hosted(
+        SessionId::from(id.to_owned()),
+        &default_root(),
+        &host::default_root(),
+        pool,
+    )
+    .ok_or(SyncError::NotFound)?;
+    let read: Vec<_> =
+        session.read().try_collect().await.map_err(|e| SyncError::Other(e.to_string()))?;
+    let (mut known, mut tip, mut cwd, mut rows) = (HashSet::new(), None, None, Vec::new());
+    for row in &read {
+        cwd = row.cwd().or(cwd);
+        let Some(row_id) = row.id() else {
+            continue;
+        };
+        known.insert(row_id.to_string());
+        rows.push((row_id.to_string(), row.title().is_some()));
+        if row.title().is_none() {
+            tip = Some(row_id.to_string());
+        }
+    }
+    known.extend(merged.keys().cloned());
+    Ok(Hosted {
+        tip: LocalTip {
+            modified: modified(&store.with_extension("sqlite-wal")).or_else(|| modified(&store)),
+            native_path: store,
+            known_source_ids: known,
+            merged,
+            tip_source_id: tip,
+            stamp: Stamp::of(root.as_bytes()),
+            cwd,
+            unswitchable: None,
+        },
+        root,
+        list,
+        rows,
+    })
+}
+
+/// [`SessionSync::append`] to the session the agent host keeps in `store`, once it is idle.
+async fn append_hosted(
+    store: &Path,
+    base: &LocalTip,
+    lines: &[RehydrateMessage],
+    taken: Option<&HashSet<String>>,
+) -> Result<AppendOutcome, SyncError> {
+    check_segment(lines, base, taken, Links::Linear)?;
+    let (root, ..) =
+        host::list(store).await.map_err(|e| store_error(&e))?.ok_or(SyncError::NotFound)?;
+    if Stamp::of(root.as_bytes()) != base.stamp {
+        return Err(SyncError::Changed);
+    }
+    let appended = host::write::write(store, &root, None, lines).await?;
+    Ok(AppendOutcome {
+        native_path: store.to_path_buf(),
+        tip_source_id: appended.last().cloned().or_else(|| base.tip_source_id.clone()),
+        appended,
+    })
+}
+
+/// [`SessionSync::replace`] of the session `hosted`, once it is idle. Refused where the branch
+/// leaves it in what Grok Build copied from its older transcript, which a write can't cut.
+async fn replace_hosted(
+    hosted: Hosted,
+    base: &LocalTip,
+    branch: &[RehydrateMessage],
+    taken: Option<&HashSet<String>>,
+    backups: &Path,
+) -> Result<ReplaceOutcome, SyncError> {
+    if branch.is_empty() {
+        return Err(SyncError::Unsupported("the branch has no rows"));
+    }
+    if hosted.tip.stamp != base.stamp {
+        return Err(SyncError::Changed);
+    }
+    let (shared, from) = branch_point(base, branch, Links::Linear)?;
+    let keep = hosted.list.iter().position(|id| *id == from).map(|at| at + 1).ok_or(
+        SyncError::Unsupported(
+            "the branch leaves the session in what Grok Build copied from its older transcript",
+        ),
+    )?;
+    let upto = hosted
+        .rows
+        .iter()
+        .position(|(id, _)| *id == from)
+        .ok_or_else(|| SyncError::Other(format!("the message {from} is not in the session")))?;
+    let known: HashSet<String> = hosted
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(at, (_, title))| *at <= upto || *title)
+        .map(|(_, (id, _))| id.clone())
+        .collect();
+    let merged: HashMap<String, String> = hosted
+        .tip
+        .merged
+        .iter()
+        .filter(|(_, into)| known.contains(*into))
+        .map(|(r, i)| (r.clone(), i.clone()))
+        .collect();
+    let kept = LocalTip {
+        known_source_ids: known.iter().chain(merged.keys()).cloned().collect(),
+        merged,
+        tip_source_id: Some(from.clone()),
+        ..hosted.tip.clone()
+    };
+    let continuing = continuing_from(kept, &from)?;
+    let rest = past(branch, shared, &continuing, Links::Linear);
+    check_segment(&rest, &continuing, taken, Links::Linear)?;
+    // Where Grok Build would go on from: the last message written, holding the rows it records
+    // as merged into it.
+    let written = host::write::messages(&rest);
+    let last = written.last().map_or_else(|| from.clone(), |(id, _)| id.clone());
+    let mut merged = continuing.merged.clone();
+    for (_, json) in &written {
+        if let Some(rows) = json["providerOptions"]["atuin"]["merged"].as_object() {
+            merged
+                .extend(rows.iter().filter_map(|(r, i)| Some((r.clone(), i.as_str()?.to_owned()))));
+        }
+    }
+    resumes_from(Some(&last), &merged, switched_to(&rest, &from))?;
+    let store = hosted.tip.native_path.clone();
+    let backup = keep_store_backup(&store, backups).await?;
+    let appended = host::write::write(&store, &hosted.root, Some(keep), &rest).await?;
+    Ok(ReplaceOutcome {
+        native_path: store,
+        tip_source_id: Some(appended.last().cloned().unwrap_or(from)),
+        appended,
+        backup,
+        warning: None,
+    })
+}
+
+/// Copy the store at `store` whole into a new file in `backups`; the path written.
+async fn keep_store_backup(store: &Path, backups: &Path) -> Result<PathBuf, SyncError> {
+    tokio::fs::create_dir_all(backups).await?;
+    let now = jiff::Timestamp::now();
+    let mut n = 0;
+    let backup = loop {
+        let backup = backup_path(store, backups, now, n)
+            .ok_or_else(|| SyncError::Other(format!("{} is not a file path", store.display())))?;
+        if !backup.exists() {
+            break backup;
+        }
+        n += 1;
+    };
+    host::write::backup(store, &backup).await.map_err(|e| store_error(&e))?;
+    Ok(backup)
 }
 
 pub(super) fn liveness(procs: &Processes, seen: &Seen) -> Liveness {
@@ -182,6 +410,7 @@ impl Transcript {
             sidecar: AtuinSidecar {
                 ids: active_ids,
                 merged: active_merged,
+                fork_of: sidecar.fork_of.clone(),
             },
             stored: sidecar,
             last_gk: chain.last().map(str::to_owned),

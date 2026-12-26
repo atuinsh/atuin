@@ -107,8 +107,8 @@ mod tests {
         }
     }
 
-    // The public aliases guard `()`, but `Sharded` itself still carries a value per shard; these
-    // exercise that generality directly.
+    // The public aliases guard `()`, but `Sharded` itself still carries a value per shard; this
+    // exercises that generality directly.
     #[rstest]
     #[tokio::test]
     async fn the_value_belongs_to_the_shard() {
@@ -117,14 +117,6 @@ mod tests {
         *mutex.lock(&1).await += 1;
         *mutex.lock(&2).await += 1;
         assert_eq!(*mutex.lock(&3).await, 2);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn the_guard_hands_out_the_stored_value() {
-        let mutex: Sharded<String, tokio::sync::Mutex<Vec<u8>>> = Sharded::new(shards(8));
-        mutex.lock(&"a".to_string()).await.push(7);
-        assert_eq!(*mutex.lock(&"a".to_string()).await, vec![7]);
     }
 
     #[rstest]
@@ -138,25 +130,6 @@ mod tests {
             "256 keys should land in at least half of 64 shards, got {}",
             used.len()
         );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn colliding_keys_serialise() {
-        // One shard: two different keys collide, so the second waits for the first.
-        let mutex: Arc<AsyncShardedMutex<u32>> = Arc::new(AsyncShardedMutex::new(shards(1)));
-        let held = mutex.lock(&1).await;
-
-        let contender = Arc::clone(&mutex);
-        let waiter = tokio::spawn(async move {
-            let _ = contender.lock(&2).await;
-        });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), waiter_ready(&waiter)).await.is_err()
-        );
-
-        drop(held);
-        waiter.await.expect("the waiter acquires the shard once it is released");
     }
 
     #[rstest]

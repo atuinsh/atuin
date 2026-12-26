@@ -30,6 +30,9 @@ message StartHistoryRequest {
   string intent = 7;
   string shell = 8;
   AuthorKind author_kind = 9;
+  // Caller's effective filter overrides; absent means use the daemon's own settings.
+  optional bool secrets_filter = 10;
+  optional bool strip_trailing_whitespace = 11;
 }
 
 message EndHistoryRequest {
@@ -46,6 +49,8 @@ message CancelHistoryRequest {
 }
 
 message StartHistoryReply {
+  // Absent when the daemon filtered the command out (empty, leading space, NUL byte,
+  // history_filter, cwd_filter, or secrets_filter).
   common.HistoryId id = 1;
 }
 

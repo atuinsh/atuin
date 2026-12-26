@@ -13,15 +13,17 @@ version.workspace = true
 
 [features]
 default = ["sync", "hub", "daemon"]
-sync = ["reqwest", "dep:reqwest-middleware"]
+sync = ["reqwest", "dep:reqwest-middleware", "dep:http"]
 hub = ["reqwest"]
 daemon = []
 check-update = []
-ai = ["atuin-common/ai"]
+ai = ["atuin-common/ai", "dep:bytesize", "dep:smolqlite", "dep:tantivy", "dep:xxhash-rust"]
 octavo = ["ai", "dep:mlua"]
 # Derive the protobuf enum traits on domain enums the daemon and atuin-octavo extern-path into
 # their codegen.
 proto = ["dep:prost"]
+# The `[desktop_capture]` settings. A build without it skips that section of the config.
+desktop-capture = []
 # Statically link (vendor) OpenSSL for native-tls instead of using the system
 # libssl. Used for portable release artifacts; a no-op on macOS/Windows.
 vendored-tls = ["reqwest?/native-tls-vendored"]
@@ -34,6 +36,7 @@ atuin-vt100 = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
+bytesize = { workspace = true, optional = true }
 clap = { workspace = true }
 config = { workspace = true }
 derive_more = { workspace = true }
@@ -43,13 +46,13 @@ enum_dispatch = { workspace = true }
 eyre = { workspace = true }
 fs-err = { workspace = true }
 futures = { workspace = true }
+humantime = { workspace = true }
 i18n-embed = { workspace = true }
 interim = { workspace = true }
 itertools = { workspace = true }
 jiff = { workspace = true }
 libsqlite3-sys = { workspace = true }
 memchr = { workspace = true }
-minspan = { workspace = true }
 mlua = { workspace = true, optional = true }
 notify = { workspace = true }
 prost = { workspace = true, optional = true }
@@ -65,13 +68,16 @@ serde_json = { workspace = true }
 serde_regex = { workspace = true }
 schemars = { workspace = true }
 serde_with = { workspace = true }
+smolqlite = { workspace = true, optional = true }
 sql-builder = { workspace = true }
 sqlx = { workspace = true, features = ["sqlite", "regexp"] }
 rusqlite = { workspace = true }
 parking_lot = { workspace = true }
+tantivy = { workspace = true, optional = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-futures = { workspace = true }
 unicode-normalization = { workspace = true }
@@ -84,6 +90,8 @@ rusty_paserk = { workspace = true }
 rusty_paseto = { workspace = true }
 
 # sync
+# `http` names the `Extensions` a reqwest middleware receives.
+http = { workspace = true, optional = true }
 indicatif = { workspace = true }
 reqwest = { workspace = true, optional = true }
 reqwest-middleware = { workspace = true, optional = true, features = ["json", "query"] }
@@ -96,11 +104,13 @@ strum_macros = { workspace = true }
 terminal-colorsaurus = { workspace = true }
 
 # packfiles, and ai-session record bodies
+xxhash-rust = { workspace = true, optional = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
 # This crate's tests require the `test-utils` feature in atuin-common.
 atuin-common = { workspace = true, features = ["test-utils"] }
+minspan = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 rmp-serde = { workspace = true }
@@ -108,6 +118,8 @@ rstest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
+# Collects the warnings atuin shows the user, to check them.
+tracing-subscriber = { workspace = true }
 wiremock = { workspace = true }
 
 [lints]

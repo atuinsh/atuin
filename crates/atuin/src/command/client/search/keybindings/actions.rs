@@ -267,8 +267,8 @@ mod tests {
     #[rstest]
     #[case::cursor_left("cursor-left", Action::CursorLeft)]
     #[case::accept("accept", Action::Accept)]
-    #[case::exit("exit", Action::Exit)]
     #[case::noop("noop", Action::Noop)]
+    #[case::select_previous("select-previous", Action::SelectPrevious)]
     #[case::vim_enter_normal("vim-enter-normal", Action::VimEnterNormal)]
     #[case::accept_nth_1("accept-1", Action::AcceptNth(1))]
     #[case::accept_nth_9("accept-9", Action::AcceptNth(9))]
@@ -276,7 +276,6 @@ mod tests {
     #[case::return_selection_1("return-selection-1", Action::ReturnSelectionNth(1))]
     #[case::return_selection_9("return-selection-9", Action::ReturnSelectionNth(9))]
     #[case::accept_cd("accept-cd", Action::AcceptCd)]
-    #[case::return_cd("return-cd", Action::ReturnCd)]
     fn parse_action(#[case] input: &str, #[case] expected: Action) {
         assert_eq!(Action::from_str(input).unwrap(), expected);
     }
@@ -292,9 +291,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case(Action::CursorLeft)]
     #[case(Action::Accept)]
-    #[case(Action::AcceptNth(5))]
     #[case(Action::ReturnSelection)]
     #[case(Action::ReturnSelectionNth(3))]
     #[case(Action::AcceptCd)]

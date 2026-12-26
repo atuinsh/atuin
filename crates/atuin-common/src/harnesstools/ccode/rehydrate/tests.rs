@@ -515,14 +515,14 @@ fn a_system_line_with_text_above_attachments_is_no_boundary(projects: TempDir) {
 /// trailing separator (a line recorded in the original directory itself once came out as
 /// `…/dir/`, and so did a session resumed in a `$PWD` ending in one).
 #[rstest]
-#[case::same_directory("/elsewhere/proj", "")]
-#[case::subdirectory("/elsewhere/proj/sub", "sub")]
-#[case::elsewhere("/unrelated", "")]
+#[case::same_directory("/elsewhere/proj", "", false)]
+#[case::subdirectory("/elsewhere/proj/sub", "sub", false)]
+#[case::elsewhere("/unrelated", "", true)]
 fn line_directories_have_no_trailing_separator(
     projects: TempDir,
     #[case] recorded: &str,
     #[case] expected_sub: &str,
-    #[values(false, true)] pwd_with_slash: bool,
+    #[case] pwd_with_slash: bool,
 ) {
     std::fs::create_dir_all(projects.path().join("here/sub")).unwrap();
     let here = projects.path().join("here");

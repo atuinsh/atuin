@@ -13,7 +13,7 @@ pub enum Negotiation {
 }
 
 /// The set of capabilities a server advertises. Build it with [`new`](Self::new) and
-/// [`add`](Self::add)/[`add_many`](Self::add_many), then thread it as an [`Arc`].
+/// [`add`](Self::add), then thread it as an [`Arc`].
 ///
 /// [`Arc`]: std::sync::Arc
 #[derive(Debug)]
@@ -46,21 +46,6 @@ impl CapServer {
     #[allow(clippy::should_implement_trait)]
     pub fn add<C: Capability>(mut self, cap: C) -> Result<Self, DuplicateCapability> {
         self.caps.add(cap)?;
-        self.bake();
-        Ok(self)
-    }
-
-    /// Advertise every capability the iterator yields, re-baking once for the whole batch.
-    ///
-    /// Errors with [`DuplicateCapability`] on the first name that is already advertised -- whether
-    /// from an earlier call or earlier in the same batch.
-    pub fn add_many(
-        mut self,
-        caps: impl IntoIterator<Item = Box<dyn Capability>>,
-    ) -> Result<Self, DuplicateCapability> {
-        for cap in caps {
-            self.caps.add_dyn(cap)?;
-        }
         self.bake();
         Ok(self)
     }
@@ -130,7 +115,7 @@ mod tests {
 
     use super::*;
     use crate::api::CapabilitiesResponse;
-    use crate::caps::{CapabilitiesCap, Capability};
+    use crate::caps::Capability;
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     struct TestCap {
@@ -150,41 +135,10 @@ mod tests {
         }
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    struct OtherCap {
-        m: u32,
-    }
-    impl Capability for OtherCap {
-        fn static_name() -> &'static str {
-            "test/other"
-        }
-
-        fn name(&self) -> &'static str {
-            Self::static_name()
-        }
-
-        fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
-            serde_json::to_value(self)
-        }
-    }
-
     /// An empty capability server -- advertises nothing, but still carries a stable token.
     #[fixture]
     fn empty() -> CapServer {
         CapServer::new()
-    }
-
-    #[rstest]
-    fn empty_server_advertises_nothing(empty: CapServer) {
-        assert!(empty.caps().get::<TestCap>().is_none());
-        assert!(empty.caps().get::<CapabilitiesCap>().is_none());
-    }
-
-    #[rstest]
-    fn token_is_16_char_lowercase_hex(empty: CapServer) {
-        let token = empty.token();
-        assert_eq!(token.len(), 16);
-        assert!(token.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
 
     #[rstest]
@@ -204,42 +158,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::zero(0)]
-    #[case::small(7)]
-    #[case::max(u32::MAX)]
-    fn body_with_a_capability_round_trips_into_the_client_response_shape(#[case] n: u32) {
-        let caps = CapServer::new().add(TestCap { n }).unwrap();
+    fn body_with_a_capability_round_trips_into_the_client_response_shape() {
+        let caps = CapServer::new().add(TestCap { n: 7 }).unwrap();
         let resp: CapabilitiesResponse = serde_json::from_str(caps.body()).unwrap();
         assert_eq!(resp.version, caps.token());
-        assert_eq!(resp.capabilities.get("test/cap"), Some(&serde_json::json!({ "n": n })));
-    }
-
-    #[rstest]
-    fn add_many_advertises_every_capability_and_matches_chained_adds() {
-        let batch: Vec<Box<dyn Capability>> =
-            vec![Box::new(TestCap { n: 1 }), Box::new(OtherCap { m: 2 })];
-        let many = CapServer::new().add_many(batch).unwrap();
-
-        // Every distinct capability in the batch is advertised.
-        assert_eq!(many.caps().get::<TestCap>().unwrap().n, 1);
-        assert_eq!(many.caps().get::<OtherCap>().unwrap().m, 2);
-
-        // A batch bakes to the same set -- and therefore the same token -- as chained `add`s.
-        let chained =
-            CapServer::new().add(TestCap { n: 1 }).unwrap().add(OtherCap { m: 2 }).unwrap();
-        assert_eq!(many.token(), chained.token());
-        assert_eq!(many.body(), chained.body());
-
-        // And it is not the empty token.
-        assert_ne!(many.token(), CapServer::new().token());
-    }
-
-    #[rstest]
-    fn add_many_rejects_a_repeated_name() {
-        let batch: Vec<Box<dyn Capability>> =
-            vec![Box::new(TestCap { n: 1 }), Box::new(TestCap { n: 9 })];
-        let err = CapServer::new().add_many(batch).unwrap_err();
-        assert_eq!(err.name, "test/cap");
+        assert_eq!(resp.capabilities.get("test/cap"), Some(&serde_json::json!({ "n": 7 })));
     }
 
     #[rstest]

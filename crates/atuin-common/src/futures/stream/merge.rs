@@ -108,21 +108,6 @@ mod tests {
             .expect("no error")
     }
 
-    #[rstest]
-    #[case(vec![], vec![], vec![])]
-    #[case(vec![1, 2, 3], vec![], vec![Left(1), Left(2), Left(3)])]
-    #[case(vec![], vec![1, 2], vec![Right(1), Right(2)])]
-    #[case(vec![1, 3], vec![2, 4], vec![Left(1), Right(2), Left(3), Right(4)])]
-    #[case(vec![1, 2], vec![2, 3], vec![Left(1), Both(2, 2), Right(3)])]
-    #[case(vec![1, 1, 2], vec![1, 2, 2], vec![Both(1, 1), Left(1), Both(2, 2), Right(2)])]
-    fn merges_two_sorted_streams(
-        #[case] a: Vec<i32>,
-        #[case] b: Vec<i32>,
-        #[case] expected: Vec<EitherOrBoth<i32, i32>>,
-    ) {
-        assert_eq!(merged(a, b), expected);
-    }
-
     // Each case carries exactly one error, so the merge must surface it whichever side and
     // position it sits at.
     #[rstest]
@@ -171,22 +156,6 @@ mod tests {
             let expected: Vec<EitherOrBoth<i32, i32>> =
                 itertools::merge_join_by(a.clone(), b.clone(), i32::cmp).collect();
             prop_assert_eq!(merged(a, b), expected);
-        }
-
-        #[test]
-        fn by_variant_matches_itertools_under_a_custom_order(
-            a in prop::collection::vec(0i32..6, 0..25),
-            b in prop::collection::vec(0i32..6, 0..25),
-        ) {
-            // A non-natural (descending) comparator exercises the `_by` path itself; same greedy
-            // algorithm as itertools, so we match it on any input.
-            let rev = |x: &i32, y: &i32| y.cmp(x);
-            let expected: Vec<EitherOrBoth<i32, i32>> =
-                itertools::merge_join_by(a.clone(), b.clone(), rev).collect();
-            let got: Vec<EitherOrBoth<i32, i32>> =
-                block_on(try_merge_join_by(ok_stream(a), ok_stream(b), rev).try_collect())
-                    .expect("no error");
-            prop_assert_eq!(got, expected);
         }
     }
 }

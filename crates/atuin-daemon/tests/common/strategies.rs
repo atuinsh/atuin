@@ -110,7 +110,19 @@ prop_compose! {
         shell in shell(),
         author_kind in prop_oneof![Just(0i32), Just(1), Just(2), any::<i32>()],
     ) -> StartHistoryRequest {
-        StartHistoryRequest { timestamp, command, cwd, session, hostname, author, intent, shell, author_kind }
+        StartHistoryRequest {
+            timestamp,
+            command,
+            cwd,
+            session,
+            hostname,
+            author,
+            intent,
+            shell,
+            author_kind,
+            secrets_filter: None,
+            strip_trailing_whitespace: None,
+        }
     }
 }
 

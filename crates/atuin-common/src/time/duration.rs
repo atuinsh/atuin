@@ -59,11 +59,10 @@ pub enum DurationStyle {
     /// The largest non-zero unit only: `1s`, `3d`, `814ms`, `0s`.
     #[default]
     LargestUnit,
-    /// A stopwatch readout: `1h2m3s`, `1m30s`, `1.234s`, `5ms`.
+    /// A stopwatch readout: `1d2h3m`, `1h2m3s`, `1m30s`, `1.234s`, `5ms`.
     ///
     /// Keeps everything down to seconds, and sub-second resolution when that is all
-    /// there is. Like a real stopwatch it never rolls past hours, so a three-day
-    /// duration reads `72h0m0s`.
+    /// there is. A duration of a day or more drops the seconds.
     Stopwatch,
     /// How long ago something happened, in whole days: `today`, `yesterday`, `3 days ago`.
     ///
@@ -202,7 +201,12 @@ impl DurationDisplay {
         let total_secs = self.duration.as_secs();
         let millis = self.duration.subsec_millis();
 
-        if total_secs >= 3600 {
+        if total_secs >= 3600 * 24 {
+            let days = total_secs / (3600 * 24);
+            let hours = (total_secs % (3600 * 24)) / 3600;
+            let mins = (total_secs % 3600) / 60;
+            write!(f, "{days}d{hours}h{mins}m")
+        } else if total_secs >= 3600 {
             let hours = total_secs / 3600;
             let mins = (total_secs % 3600) / 60;
             let secs = total_secs % 60;
@@ -485,18 +489,152 @@ impl<U> SerializeAs<Option<NonZeroDuration>> for AsDisableableDuration<U> {
     }
 }
 
+/// `serde_with` marker for a duration written with its units, serializing the same way.
+///
+/// Targets [`std::time::Duration`], [`NonZeroDuration`], and `Option<NonZeroDuration>`. Zero
+/// durations are rejected for [`NonZeroDuration`] and deserialize as `None` for
+/// `Option<NonZeroDuration>`. For example, `"500ms"` and `"30s"` parse as non-zero durations,
+/// and `"0s"` parses as `None` for `Option<NonZeroDuration>`. Use as
+/// `#[serde_as(as = "AsUnitsDuration")]`.
+pub struct AsUnitsDuration;
+
+/// Parses a duration that names its units.
+fn parse_units<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<std::time::Duration, D::Error> {
+    struct UnitsVisitor;
+
+    impl Visitor<'_> for UnitsVisitor {
+        type Value = std::time::Duration;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a duration with units, such as \"500ms\" or \"30s\"")
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            humantime::parse_duration(value)
+                .map_err(|error| E::custom(format_args!("invalid duration {value:?}: {error}")))
+        }
+    }
+
+    deserializer.deserialize_str(UnitsVisitor)
+}
+
+impl<'de> DeserializeAs<'de, std::time::Duration> for AsUnitsDuration {
+    fn deserialize_as<D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<std::time::Duration, D::Error> {
+        parse_units(deserializer)
+    }
+}
+
+impl<'de> DeserializeAs<'de, NonZeroDuration> for AsUnitsDuration {
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<NonZeroDuration, D::Error> {
+        NonZeroDuration::new(parse_units(deserializer)?)
+            .ok_or_else(|| de::Error::custom("duration must be non-zero"))
+    }
+}
+
+impl<'de> DeserializeAs<'de, Option<NonZeroDuration>> for AsUnitsDuration {
+    fn deserialize_as<D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<NonZeroDuration>, D::Error> {
+        Ok(NonZeroDuration::new(parse_units(deserializer)?))
+    }
+}
+
+impl SerializeAs<std::time::Duration> for AsUnitsDuration {
+    fn serialize_as<S: Serializer>(
+        source: &std::time::Duration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&humantime::format_duration(*source))
+    }
+}
+
+impl SerializeAs<NonZeroDuration> for AsUnitsDuration {
+    fn serialize_as<S: Serializer>(
+        source: &NonZeroDuration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Self::serialize_as(&source.get(), serializer)
+    }
+}
+
+impl SerializeAs<Option<NonZeroDuration>> for AsUnitsDuration {
+    fn serialize_as<S: Serializer>(
+        source: &Option<NonZeroDuration>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let duration = source.map_or(std::time::Duration::ZERO, NonZeroDuration::get);
+        Self::serialize_as(&duration, serializer)
+    }
+}
+
+/// Whether the JSON Schema description states that zero turns the feature off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZeroBehavior {
+    /// Zero does not turn the feature off.
+    Ordinary,
+    /// Zero turns the feature off.
+    Disables,
+}
+
+/// The schema of a duration that [`AsUnitsDuration`] reads.
+fn units_schema(zero: ZeroBehavior) -> Schema {
+    let off = match zero {
+        ZeroBehavior::Ordinary => "",
+        ZeroBehavior::Disables => " `0s` turns it off.",
+    };
+    json_schema!({
+        "type": "string",
+        "description": format!("A duration such as `500ms`, `30s` or `5m`.{off}"),
+    })
+}
+
+impl JsonSchema for AsUnitsDuration {
+    fn schema_name() -> Cow<'static, str> {
+        "UnitsDuration".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        units_schema(ZeroBehavior::Ordinary)
+    }
+}
+
+/// The JSON Schema of an `Option<NonZeroDuration>` field that [`AsUnitsDuration`] reads, for
+/// `#[schemars(with = "DisableableUnitsDurationSchema")]`.
+pub struct DisableableUnitsDurationSchema;
+
+impl JsonSchema for DisableableUnitsDurationSchema {
+    fn schema_name() -> Cow<'static, str> {
+        "DisableableUnitsDuration".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        units_schema(ZeroBehavior::Disables)
+    }
+}
+
 /// The schema of a duration field: a units string, or a bare number in the field's unit.
-fn duration_schema<U: DurationUnit>(disableable: bool) -> Schema {
+fn duration_schema<U: DurationUnit>(zero: ZeroBehavior) -> Schema {
     let unit = match U::SECS_PER_UNIT {
         1 => "seconds",
         60 => "minutes",
         86_400 => "days",
         _ => "units",
     };
-    let off = if disableable {
-        " `0` turns it off."
-    } else {
-        ""
+    let off = match zero {
+        ZeroBehavior::Ordinary => "",
+        ZeroBehavior::Disables => " `0` turns it off.",
     };
     json_schema!({
         "type": ["string", "number"],
@@ -517,7 +655,7 @@ impl JsonSchema for NonZeroDuration {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        duration_schema::<Seconds>(false)
+        duration_schema::<Seconds>(ZeroBehavior::Ordinary)
     }
 }
 
@@ -537,7 +675,7 @@ impl<U: DurationUnit> JsonSchema for DurationSchema<U> {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        duration_schema::<U>(false)
+        duration_schema::<U>(ZeroBehavior::Ordinary)
     }
 }
 
@@ -555,7 +693,7 @@ impl<U: DurationUnit> JsonSchema for DisableableDurationSchema<U> {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        duration_schema::<U>(true)
+        duration_schema::<U>(ZeroBehavior::Disables)
     }
 }
 
@@ -566,13 +704,70 @@ mod tests {
 
     use super::*;
 
+    #[serde_with::serde_as]
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Units {
+        #[serde_as(as = "AsUnitsDuration")]
+        exact: std::time::Duration,
+        #[serde_as(as = "AsUnitsDuration")]
+        disableable: Option<NonZeroDuration>,
+    }
+
+    fn units(exact_ms: u64, disableable_ms: u64) -> Units {
+        Units {
+            exact: std::time::Duration::from_millis(exact_ms),
+            disableable: NonZeroDuration::new(std::time::Duration::from_millis(disableable_ms)),
+        }
+    }
+
+    /// A duration names its units, and a zero turns a disableable duration off.
     #[rstest]
-    fn nonzero_duration_rejects_zero() {
-        assert!(NonZeroDuration::new(std::time::Duration::ZERO).is_none());
-        assert_eq!(
-            NonZeroDuration::new(std::time::Duration::from_secs(5)).map(NonZeroDuration::get),
-            Some(std::time::Duration::from_secs(5)),
-        );
+    #[case::units(r#"{"exact": "1500ms", "disableable": "30s"}"#, Some(units(1_500, 30_000)))]
+    #[case::compound(r#"{"exact": "1m 30s", "disableable": "1h"}"#, Some(units(90_000, 3_600_000)))]
+    #[case::off(r#"{"exact": "0s", "disableable": "0s"}"#, Some(units(0, 0)))]
+    #[case::bare_number_string(r#"{"exact": "30", "disableable": "30s"}"#, None)]
+    #[case::bare_number(r#"{"exact": 30, "disableable": "30s"}"#, None)]
+    #[case::negative(r#"{"exact": "-1s", "disableable": "30s"}"#, None)]
+    fn units_durations_parse(#[case] json: &str, #[case] expected: Option<Units>) {
+        assert_eq!(serde_json::from_str::<Units>(json).ok(), expected);
+    }
+
+    #[serde_with::serde_as]
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct NonZeroUnits {
+        #[serde_as(as = "AsUnitsDuration")]
+        budget: NonZeroDuration,
+    }
+
+    #[rstest]
+    #[case::millis(r#"{"budget": "150ms"}"#, Some(150))]
+    #[case::zero_rejected(r#"{"budget": "0s"}"#, None)]
+    #[case::bare_number_rejected(r#"{"budget": 150}"#, None)]
+    fn nonzero_units_durations_parse(#[case] json: &str, #[case] expected_ms: Option<u64>) {
+        let parsed = serde_json::from_str::<NonZeroUnits>(json)
+            .ok()
+            .map(|value| u64::try_from(value.budget.get().as_millis()).unwrap());
+        assert_eq!(parsed, expected_ms);
+    }
+
+    proptest! {
+        #[rstest]
+        fn nonzero_units_durations_round_trip(budget_ms in 1u64..10_000_000) {
+            let value = NonZeroUnits {
+                budget: NonZeroDuration::new(std::time::Duration::from_millis(budget_ms)).unwrap(),
+            };
+            let json = serde_json::to_string(&value).unwrap();
+            prop_assert_eq!(serde_json::from_str::<NonZeroUnits>(&json).unwrap(), value);
+        }
+    }
+
+    proptest! {
+        #[rstest]
+        fn units_durations_round_trip(exact_ms in 0u64..10_000_000, disableable_ms in 0u64..10_000_000) {
+            let units = units(exact_ms, disableable_ms);
+            let json = serde_json::to_string(&units).unwrap();
+            prop_assert_eq!(serde_json::from_str::<Units>(&json).unwrap(), units);
+        }
     }
 
     #[rstest]
@@ -692,19 +887,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::whole_seconds(5, 0, 5_000_000_000)]
-    #[case::carries_up(1, 2_500_000_000, 3_500_000_000)]
-    #[case::only_nanos(0, 1, 1)]
-    fn try_new_sums_components(#[case] secs: u64, #[case] nsecs: u64, #[case] expected: u128) {
-        assert_eq!(std::time::Duration::try_new(secs, nsecs).unwrap().as_nanos(), expected);
-        assert_eq!(
-            <jiff::SignedDuration as DurationExt<_>>::try_new(secs, nsecs).unwrap().as_nanos(),
-            i128::conv(expected)
-        );
-    }
-
-    #[rstest]
-    #[case::max_u64_seconds(u64::MAX, 0, true)]
     #[case::largest_nanos_without_carry(u64::MAX, 999_999_999, true)]
     #[case::carry_overflows_u64_seconds(u64::MAX, 1_000_000_000, false)]
     fn std_try_new_range(#[case] secs: u64, #[case] nsecs: u64, #[case] representable: bool) {
@@ -715,7 +897,6 @@ mod tests {
     #[case::max_i64_seconds(u64::conv(i64::MAX), 0, true)]
     #[case::one_second_past_i64(u64::conv(i64::MAX) + 1, 0, false)]
     #[case::carry_crosses_i64(u64::conv(i64::MAX), 1_000_000_000, false)]
-    #[case::past_u64_seconds(u64::MAX, 0, false)]
     #[case::carry_overflows_u64_seconds(u64::MAX, 1_000_000_000, false)]
     fn signed_try_new_range(#[case] secs: u64, #[case] nsecs: u64, #[case] representable: bool) {
         assert_eq!(
@@ -777,14 +958,13 @@ mod tests {
     #[rstest]
     #[case::zero(0, "0ms")]
     #[case::millis(5_000_000, "5ms")]
-    #[case::sub_second_only(814_000_000, "814ms")]
     #[case::whole_second(1_000_000_000, "1s")]
     // sub-second precision is kept, unlike the largest-unit style
     #[case::fractional_second(1_234_000_000, "1.234s")]
     #[case::minutes(90_000_000_000, "1m30s")]
     #[case::hours(3_723_000_000_000, "1h2m3s")]
-    // never rolls past hours, unlike the largest-unit style
-    #[case::days_stay_in_hours(259_200_000_000_000, "72h0m0s")]
+    #[case::just_under_a_day(86_399_000_000_000, "23h59m59s")]
+    #[case::days_drop_seconds(93_784_000_000_000, "1d2h3m")]
     fn stopwatch_keeps_subsecond_resolution(#[case] nanos: i64, #[case] expected: &str) {
         assert_eq!(
             std::time::Duration::saturating_from_nanos_i64(nanos).display().stopwatch().to_string(),

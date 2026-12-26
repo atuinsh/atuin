@@ -31,10 +31,13 @@
 ## possible values: prefix, fulltext, fuzzy, daemon-fuzzy
 # search_mode = "fuzzy"
 
-## whether `atuin init` binds ctrl-r and the up arrow to search
-## passing `--disable-ctrl-r` or `--disable-up-arrow` to `atuin init` turns them off either way
+## which keys `atuin init` binds to interactive search
 # bind_ctrl_r = true
 # bind_up_arrow = true
+
+## whether `atuin init` binds ctrl-t to `atuin resume`. only applies when
+## `threads.enabled` is true.
+# bind_ai_resume = true
 
 ## which search mode to use when atuin is invoked from a shell up-key binding
 ## the accepted values are identical to those of "search_mode"
@@ -260,6 +263,15 @@ enter_accept = true
 ## fixed: use max_preview_height as fixed height.
 # strategy = "auto"
 
+[sync]
+## How this machine syncs encrypted records with the sync server.
+## possible values: full, upload, download, off
+## full: upload this machine's records and download records from other machines
+## upload: upload this machine's records without downloading records from other machines
+## download: download records from other machines without uploading this machine's records
+## off: do not sync encrypted records
+# mode = "full"
+
 [daemon]
 ## Enables using the daemon to sync.
 # enabled = false
@@ -343,6 +355,11 @@ enter_accept = true
 ## files read and written), with secrets redacted. Off keeps only each tool's name.
 # capture_tools = true
 
+## Let active Claude Code and Codex threads on this machine exchange messages.
+## Each can see the other's working directory and a short redacted prompt preview.
+## Requires the daemon, MCP and agent history hooks. See the MCP guide for setup.
+# messaging = false
+
 ## The rest are settings for `atuin threads resume`, the picker over captured threads.
 ## It follows the history search's style, invert, show_preview, max_preview_height,
 ## enter_accept, keymap_mode and theme settings.
@@ -380,6 +397,46 @@ enter_accept = true
 # grok = "grok --resume {id}"
 # opencode = "opencode --session {id}"
 # pi = "pi --session {id}"
+
+[interrupt]
+## Non-blocking background interrupts powered by local Atuin Threads, Atuin Hub org
+## threads, and shell history across Claude Code, Codex, Antigravity, and OpenCode.
+## Disabled by default until you opt in.
+# enabled = false
+
+## Fast-model CLI judge backend: "auto", "claude", "agy", "codex", or "opencode".
+## "auto" prefers the active harness and falls back across other installed CLIs.
+# judge_backend = "auto"
+
+## Optional override for the judge model name. Unset uses the backend's fast default.
+# model = "haiku"
+
+## Minimum seconds between high-signal interrupt deliveries per session (default: 240s).
+# cooldown_secs = 240
+
+## Seconds between periodic background sweeps over active sessions (default: 30s).
+# poll_interval_secs = 30
+
+## Seconds of session inactivity before periodic sweeps pause (default: 600s).
+# idle_window_secs = 600
+
+## Minimum seconds between repeated turn-complete evaluations with unchanged context.
+# min_trigger_gap_secs = 10
+
+## Maximum seconds a background judge subprocess may run before being killed.
+# judge_timeout_secs = 30
+
+## Maximum concurrent background judge subprocesses across all sessions.
+# max_concurrent_judges = 2
+
+## Maximum queued deliveries buffered per session.
+# max_pending_deliveries = 8
+
+[mcp]
+## Let agents send feedback to the Atuin team with `atuin_submit_feedback`.
+## This only applies when you're signed in and sync automatically with Atuin Hub.
+## Set this to false to disable both the tool and the prompts in tool results.
+# feedback = true
 
 [tmux]
 ## Enable using atuin with tmux popup (requires tmux >= 3.2)

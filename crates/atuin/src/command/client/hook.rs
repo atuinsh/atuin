@@ -1,5 +1,5 @@
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -14,6 +14,10 @@ use tracing::instrument;
 use super::history;
 
 mod event;
+#[cfg(feature = "daemon")]
+mod interrupt;
+#[cfg(feature = "desktop-capture")]
+mod prompt_context;
 mod wire;
 
 use event::HookEvent;
@@ -91,22 +95,41 @@ fn resolve_hook_author_with(
     Some(harness_name)
 }
 
-#[instrument(level = "trace", skip_all, err)]
+#[instrument(level = "trace", skip_all, err(level = "debug"))]
 async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
     let harness = AnyHarness::from_name(agent_name)?;
 
     // Read whatever the hook is skipped for, so the agent's write of the event never fails.
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
+
+    // Never recurse or pollute history when invoked inside a background judge subprocess!
+    #[cfg(feature = "daemon")]
+    if interrupt::is_evaluator_subprocess() {
+        if interrupt::InterruptHarness::from_any(harness).is_some() {
+            print!("{{}}");
+        }
+        return Ok(());
+    }
+
     let Some(author) = resolve_hook_author(harness.name()) else {
         return Ok(());
     };
 
     if input.trim().is_empty() {
+        #[cfg(feature = "daemon")]
+        if interrupt::InterruptHarness::from_any(harness).is_some()
+            && interrupt::is_interrupt_opted_in(settings)
+        {
+            print!("{{}}");
+        }
         return Ok(());
     }
 
-    match HookEvent::from_json_str(&input, harness.name())? {
+    let event = HookEvent::from_json_str(&input, harness)?;
+    let asks = Asks::of(harness, event.as_ref(), &input);
+    let mut prompt_session = None;
+    match event {
         Some(HookEvent::Start {
             command,
             intent,
@@ -136,24 +159,157 @@ async fn handle(agent_name: &str, settings: &Arc<Settings>) -> Result<()> {
         }) => {
             let exit = exit
                 .or_else(|| {
-                    let transcript = transcript.filter(|_| harness.name() == "codex")?;
+                    let transcript =
+                        transcript.filter(|_| matches!(harness, AnyHarness::Codex(_)))?;
                     codex::session::command_exit_code(&transcript, &tool_use_id)
                 })
                 .unwrap_or(0);
-            if let Some(history_id) = take_history_id(&tool_use_id) {
-                let _ = history::end_history_entry(settings, history_id, exit, duration).await;
+            if let Some(history_id) = take_history_id(&tool_use_id)
+                && let Err(e) =
+                    history::end_history_entry(settings, history_id, exit, duration).await
+            {
+                tracing::error!(error = %e);
             }
         }
         Some(HookEvent::Cancel { tool_use_id }) => {
-            if let Some(history_id) = take_history_id(&tool_use_id) {
-                let _ = history::cancel_history_entry(settings, history_id).await;
+            if let Some(history_id) = take_history_id(&tool_use_id)
+                && let Err(e) = history::cancel_history_entry(settings, history_id).await
+            {
+                tracing::error!(error = %e);
             }
         }
-        None => {}
+        Some(HookEvent::SessionStart { session_id, cwd }) => {
+            session_started(settings, author, session_id, &cwd).await;
+        }
+        // Grok Build runs Claude Code's hooks too, and Grok Build's handling of prompt output is
+        // undocumented, so only the invoked harness itself receives prompt context.
+        Some(HookEvent::PromptSubmitted { session_id })
+            if author == harness.name() && asks != Asks::Interrupt =>
+        {
+            prompt_session = Some(session_id);
+        }
+        Some(HookEvent::PromptSubmitted { .. }) | None => {}
     }
 
+    #[cfg(feature = "daemon")]
+    let interrupt = if asks == Asks::DesktopContext {
+        None
+    } else {
+        interrupt::handle_hook(harness, author, &input, settings).await
+    };
+    #[cfg(not(feature = "daemon"))]
+    let interrupt = None;
+
+    write_answer(harness, settings, prompt_session.as_deref(), interrupt).await;
     Ok(())
 }
+
+/// Which of the hook's answers a call of `atuin hook` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asks {
+    Everything,
+    /// Only the recent desktop activity for a prompt.
+    DesktopContext,
+    /// Only Atuin Interrupt's answer.
+    Interrupt,
+}
+
+impl Asks {
+    /// What the hook's `input` from `harness`, which reads as `event`, asks for.
+    ///
+    /// opencode's plugin asks for desktop context and for Atuin Interrupt in separate calls,
+    /// because the plugin reads the context as plain text and Interrupt's answer as JSON. Only
+    /// the call for Interrupt carries the prompt. Every other harness asks for both in one call.
+    fn of(harness: AnyHarness, event: Option<&HookEvent>, input: &str) -> Self {
+        /// The part of a prompt event that tells opencode's two calls apart.
+        #[derive(serde::Deserialize)]
+        struct PromptEvent {
+            prompt: Option<serde::de::IgnoredAny>,
+        }
+
+        if !matches!(harness, AnyHarness::Opencode(_))
+            || !matches!(event, Some(HookEvent::PromptSubmitted { .. }))
+        {
+            return Self::Everything;
+        }
+        match serde_json::from_str::<PromptEvent>(input) {
+            Ok(PromptEvent { prompt: Some(_) }) => Self::Interrupt,
+            _ => Self::DesktopContext,
+        }
+    }
+}
+
+/// Prints the hook's answer: Atuin Interrupt's `interrupt` answer, together with the recent
+/// desktop activity for the prompt of `prompt_session` when the user submitted a prompt. A hook
+/// that fails shows the user an error, so a failed write adds nothing, quietly.
+#[cfg(feature = "desktop-capture")]
+async fn write_answer(
+    harness: AnyHarness,
+    settings: &Arc<Settings>,
+    prompt_session: Option<&str>,
+    interrupt: Option<serde_json::Value>,
+) {
+    use std::io::Write as _;
+
+    let context = match (prompt_session, prompt_context::context_output(harness)) {
+        (Some(session), Some(output)) => prompt_context::recent_activity(settings, session)
+            .await
+            .map(|summary| (output, summary)),
+        _ => None,
+    };
+    let mut out = std::io::stdout().lock();
+    let written = match (context, interrupt) {
+        (Some((output, summary)), None) => {
+            prompt_context::write_context(output, &summary, &mut out)
+        }
+        (Some((output, summary)), Some(mut answer)) => {
+            prompt_context::add_to_interrupt_answer(output, &summary, &mut answer);
+            write!(out, "{answer}")
+        }
+        (None, Some(answer)) => write!(out, "{answer}"),
+        (None, None) => Ok(()),
+    };
+    if let Err(err) = written {
+        tracing::debug!(%err, "could not write the hook's answer");
+    }
+}
+
+/// Prints Atuin Interrupt's `interrupt` answer, because this build doesn't include desktop
+/// capture.
+#[cfg(not(feature = "desktop-capture"))]
+#[expect(clippy::unused_async, reason = "matches the desktop capture build")]
+async fn write_answer(
+    _harness: AnyHarness,
+    _settings: &Arc<Settings>,
+    _prompt_session: Option<&str>,
+    interrupt: Option<serde_json::Value>,
+) {
+    if let Some(answer) = interrupt {
+        print!("{answer}");
+    }
+}
+
+/// Tell the daemon that `author`'s session `id` started in `dir`. A daemon that doesn't hear of it
+/// only learns of the session at its first message, so this never fails the agent's start.
+#[cfg(feature = "daemon")]
+async fn session_started(settings: &Settings, author: &str, id: String, dir: &Path) {
+    use atuin_client::ai_session::{HarnessKind, HarnessSession, NativeSessionId};
+
+    let Ok(harness) = AnyHarness::from_name(author) else {
+        return;
+    };
+    let thread = HarnessSession {
+        harness: HarnessKind::from(&harness),
+        session: NativeSessionId::from(id),
+    };
+    if let Err(err) = super::daemon::thread_started(settings, thread, dir).await {
+        tracing::warn!(?err, "the daemon didn't hear that a session started");
+    }
+}
+
+/// Without a daemon, nothing hears of a session until its first message.
+#[cfg(not(feature = "daemon"))]
+async fn session_started(_settings: &Settings, _author: &str, _id: String, _dir: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -162,8 +318,35 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::Atuin;
-    use crate::command::{AtuinCmd, client};
+
+    /// opencode's prompt event asks for Interrupt only when it carries the prompt, and for
+    /// desktop context otherwise. Every other event asks for everything.
+    #[rstest]
+    #[case::opencode_interrupt(
+        "opencode",
+        r#"{"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt": "hi"}"#,
+        Asks::Interrupt
+    )]
+    #[case::opencode_desktop_context(
+        "opencode",
+        r#"{"hook_event_name": "UserPromptSubmit", "session_id": "s", "cwd": "/w"}"#,
+        Asks::DesktopContext
+    )]
+    #[case::opencode_tool(
+        "opencode",
+        r#"{"hook_event_name": "PreToolUse", "session_id": "s", "cwd": "/w"}"#,
+        Asks::Everything
+    )]
+    #[case::claude_code_prompt(
+        "claude-code",
+        r#"{"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt": "hi"}"#,
+        Asks::Everything
+    )]
+    fn what_a_hook_call_asks_for(#[case] agent: &str, #[case] input: &str, #[case] asks: Asks) {
+        let harness = AnyHarness::from_name(agent).unwrap();
+        let event = HookEvent::from_json_str(input, harness).unwrap();
+        assert_eq!(Asks::of(harness, event.as_ref(), input), asks);
+    }
 
     /// An agent's hook parses, and so does the install setup took over, to say what to run.
     #[rstest]
@@ -208,16 +391,5 @@ mod tests {
             resolve_hook_author_with(harness_name, inside_grok, grok_hook_installed),
             expected
         );
-    }
-
-    #[rstest]
-    fn parse_top_level_hook_command() {
-        let cmd = Atuin::try_parse_from(["atuin", "hook", "codex"]).unwrap();
-
-        assert!(matches!(
-            cmd.atuin,
-            AtuinCmd::Client(client::Cmd::Hook(Cmd { moved: None, agent: Some(agent) }))
-                if agent == "codex"
-        ));
     }
 }

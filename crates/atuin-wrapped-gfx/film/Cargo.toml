@@ -1,0 +1,30 @@
+[package]
+name = "atuin-wrapped-film"
+edition = "2024"
+description = "The wire between atuin and its shader side-car, atuin wrapped-gfx"
+
+authors.workspace = true
+homepage.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[features]
+# the parent side: spawn, stream, backstops, signal forwarding, terminal repair
+driver = ["dep:tokio", "dep:rustix", "dep:base64", "dep:tracing"]
+
+[dependencies]
+base64 = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true, features = ["termios", "process", "stdio"] }
+
+[lints]
+workspace = true

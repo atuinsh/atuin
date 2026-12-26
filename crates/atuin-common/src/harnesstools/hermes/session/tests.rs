@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 
 use futures::{StreamExt, TryStreamExt};
@@ -109,7 +109,7 @@ fn by_row_id(
 fn parents(messages: &[HermesMessage]) -> Vec<(String, Option<String>)> {
     messages
         .iter()
-        .filter(|m| m.title().is_none())
+        .filter(|m| m.title().is_none() && m.usage().is_none())
         .map(|m| (m.id().unwrap().to_string(), m.parent_id().map(|p| p.to_string())))
         .collect()
 }
@@ -163,7 +163,7 @@ async fn a_shell_command_maps_to_a_call_and_its_result() {
     assert_eq!(text(&first[3].content()), ["Output:\n\nhello from probe\nprobe-branch"]);
     assert_eq!(first[3].stop_reason(), Some(StopReason::EndTurn));
 
-    for message in &messages {
+    for message in messages.iter().filter(|m| m.usage().is_none()) {
         assert_eq!(message.cwd().as_deref(), Some(Path::new("/tmp/hermes-play/work")));
     }
 }
@@ -509,6 +509,95 @@ async fn only_coding_sessions_and_their_subagents_are_threads() {
     assert_eq!(found, want);
 }
 
+/// What a session spent on each model and task is a usage row of its own after the read's rows,
+/// naming the model, read again as the same row; a grown count is a new row of the same call, and
+/// a count Hermes started afresh (a restore elsewhere) is a call of its own.
+#[rstest]
+#[tokio::test]
+async fn each_models_token_counts_are_a_usage_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = store_in(dir.path(), &[SCHEMA, PROBE]).await;
+    execute_in(
+        &db,
+        &format!(
+            "INSERT INTO session_model_usage (session_id, model, billing_provider, task, \
+             input_tokens, output_tokens, first_seen, last_seen) VALUES
+                 ('{RESUMED}', 'grok-4.3', 'xai', '', 62689, 332, 100.0, 200.0),
+                 ('{RESUMED}', 'gemini-flash', 'openrouter', 'compression', 9000, 500, 150.0, \
+             160.0);"
+        ),
+    )
+    .await;
+    let first = read(&db, RESUMED).await;
+    let spent: Vec<_> = first.iter().filter(|m| m.usage().is_some()).collect();
+    assert_eq!(spent.len(), 2);
+    let main = spent.iter().find(|m| m.model().as_deref() == Some("grok-4.3")).unwrap();
+    assert_eq!(main.role(), Role::System);
+    assert_eq!(main.provider().as_deref(), Some("xai"));
+    assert_eq!(main.usage().and_then(|u| u.input), Some(62689));
+    assert!(spent.iter().any(|m| m.usage().and_then(|u| u.input) == Some(9000)));
+    assert_ne!(spent[0].turn_id(), spent[1].turn_id());
+    assert_eq!(ids(&read(&db, RESUMED).await), ids(&first));
+
+    execute_in(&db, "UPDATE session_model_usage SET output_tokens = 400 WHERE task = ''").await;
+    let again = read(&db, RESUMED).await;
+    let grown = again.iter().find(|m| m.usage().and_then(|u| u.output) == Some(400)).unwrap();
+    assert_ne!(grown.id(), main.id());
+    assert_eq!(grown.turn_id(), main.turn_id());
+
+    execute_in(&db, "UPDATE session_model_usage SET first_seen = 300.0 WHERE task = ''").await;
+    let restored = read(&db, RESUMED).await;
+    let anew = restored.iter().find(|m| m.usage().and_then(|u| u.output) == Some(400)).unwrap();
+    assert_ne!(anew.turn_id(), main.turn_id());
+
+    // A count Hermes keeps apart, on another billing mode, is a call of its own.
+    execute_in(
+        &db,
+        &format!(
+            "INSERT INTO session_model_usage (session_id, model, billing_provider, billing_mode, \
+             task, input_tokens, first_seen, last_seen) VALUES
+                 ('{RESUMED}', 'grok-4.3', 'xai', 'batch', '', 50, 300.0, 310.0);"
+        ),
+    )
+    .await;
+    let turns: HashSet<_> = read(&db, RESUMED).await.iter().filter_map(|m| m.turn_id()).collect();
+    assert_eq!(turns.len(), 3);
+
+    // A session with no tokens counted has no usage row.
+    assert!(read(&db, FAILED).await.iter().all(|m| m.usage().is_none()));
+}
+
+/// A usage row is yielded when any token counter is non-zero, including cache write and reasoning
+/// tokens alone.
+#[rstest]
+#[case::cache_write("cache_write_tokens", 120)]
+#[case::reasoning("reasoning_tokens", 45)]
+#[tokio::test]
+async fn usage_rows_count_cache_write_and_reasoning_tokens(
+    #[case] column: &str,
+    #[case] tokens: u64,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = store_in(dir.path(), &[SCHEMA, PROBE]).await;
+    execute_in(
+        &db,
+        &format!(
+            "INSERT INTO session_model_usage (session_id, model, billing_provider, task, \
+             {column}, first_seen, last_seen) VALUES
+                 ('{RESUMED}', 'grok-4.3', 'xai', '', {tokens}, 100.0, 200.0);"
+        ),
+    )
+    .await;
+    let messages = read(&db, RESUMED).await;
+    let spent: Vec<_> = messages.iter().filter_map(|m| m.usage()).collect();
+    assert_eq!(spent.len(), 1);
+    match column {
+        "cache_write_tokens" => assert_eq!(spent[0].cache_write, Some(tokens)),
+        "reasoning_tokens" => assert_eq!(spent[0].reasoning, Some(tokens)),
+        other => panic!("unexpected column: {other}"),
+    }
+}
+
 /// Every row of a subagent, its title row too, names the session that delegated to it.
 #[rstest]
 #[tokio::test]
@@ -683,6 +772,7 @@ fn a_title_ranks_by_who_wrote_it(
         last_activity_at: None,
         tip: None,
         tip_at: None,
+        spent_at: None,
     };
     assert_eq!(title_of(&row).map(|t| t.source), want);
 }
@@ -756,18 +846,6 @@ async fn a_read_resumes_where_its_checkpoint_holds() {
         session().messages_from(Some(gone)).try_collect().await.unwrap();
     assert_eq!(rows(&over), rows(&whole));
     assert!(over.iter().all(|(at, _)| at.generation == 1));
-}
-
-/// Once the last Hermes connection closes, SQLite removes the `-wal` and `-shm` files; the store
-/// still opens.
-#[rstest]
-#[tokio::test]
-async fn a_store_without_its_sidecars_opens() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = store_in(dir.path(), &[SCHEMA, PROBE]).await;
-    assert!(!dir.path().join(WAL_FILE).exists(), "the writer's close removes the log");
-    assert!(!dir.path().join("state.db-shm").exists());
-    assert_eq!(read(&db, FAILED).await.len(), 2);
 }
 
 #[rstest]

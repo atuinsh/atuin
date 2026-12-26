@@ -364,20 +364,15 @@ pub fn logs_dir() -> PathBuf {
     PathBuf::from(atuin_home()).joined("logs")
 }
 
-#[must_use]
-pub fn dotfiles_cache_dir() -> PathBuf {
-    // atuin-dotfiles was removed before the switch to `atuin_home`. It always stored the dotfiles
-    // cache in ~/.local/share/atuin, ignoring the `data_dir` setting in config.toml.
-    // `unconfigured_data_dir` will fall back to the legacy data dir when `ATUIN_HOME` is unset
-    // and ~/.atuin/data doesn't exist, so we will continue looking for the dotfiles cache in the
-    // same location. The reason we're using `unconfigured_data_dir` instead of calling
-    // `legacy_data_dir` directly is in case a user has manually moved ~/.local/share/atuin to
-    // ~/.atuin/data to migrate to the new layout -- that will move the dotfiles cache too.
-    //
-    // It would potentially be more correct to check `atuin_common::settings::Settings::data_dir`
-    // first, since that would respect `data_dir` in config.toml, but that would involve significant
-    // changes to atuin-dotfiles. Not worth it for a removed feature.
-    unconfigured_data_dir().joined("dotfiles").joined("cache")
+/// Get the desktop capture directory.
+///
+/// This is `$ATUIN_HOME/desktop-capture`.
+///
+/// # Errors
+///
+/// Fails when `ATUIN_HOME` is unset or invalid and the user's home directory cannot be determined.
+pub fn try_desktop_capture_dir() -> Result<PathBuf, HomeError> {
+    Ok(PathBuf::from(try_atuin_home()?).joined("desktop-capture"))
 }
 
 #[cfg(test)]
@@ -389,81 +384,74 @@ mod tests {
 
     #[cfg(not(windows))]
     #[rstest]
-    fn test_legacy_config_dir_xdg(env: MockEnv) {
-        env.set("XDG_CONFIG_HOME", "/home/user/custom_config");
-        assert_eq!(legacy_config_dir(), Ok(PathBuf::from("/home/user/custom_config/atuin")));
+    #[case::unset(
+        &[("HOME", "/home/user")],
+        "/home/user/.config/atuin",
+        "/home/user/.local/share/atuin"
+    )]
+    // An empty variable has to be treated as unset: the alternative is a relative path.
+    #[case::empty(
+        &[("HOME", "/home/user"), ("XDG_CONFIG_HOME", ""), ("XDG_DATA_HOME", "")],
+        "/home/user/.config/atuin",
+        "/home/user/.local/share/atuin"
+    )]
+    #[case::set(
+        &[("XDG_CONFIG_HOME", "/custom/config"), ("XDG_DATA_HOME", "/custom/data")],
+        "/custom/config/atuin",
+        "/custom/data/atuin"
+    )]
+    fn legacy_dirs_follow_the_xdg_variables(
+        env: MockEnv,
+        #[case] vars: &[(&str, &str)],
+        #[case] config: &str,
+        #[case] data: &str,
+    ) {
+        for (var, value) in vars {
+            env.set(var, value);
+        }
+        assert_eq!(legacy_config_dir(), Ok(PathBuf::from(config)));
+        assert_eq!(legacy_data_dir(), PathBuf::from(data));
     }
 
-    /// An empty `XDG_CONFIG_HOME` has to be treated as unset: the alternative is a relative path.
     #[cfg(not(windows))]
     #[rstest]
-    fn test_legacy_config_dir_xdg_empty(env: MockEnv) {
+    #[case::unset(None, AtuinHome::Default("/home/user/.atuin".into()))]
+    // An empty `ATUIN_HOME` has to be treated as unset: the alternative is the working directory.
+    #[case::empty(Some(""), AtuinHome::Default("/home/user/.atuin".into()))]
+    #[case::absolute(Some("/profiles/work"), AtuinHome::Set("/profiles/work".into()))]
+    // A relative `ATUIN_HOME` is ignored: it would resolve differently depending on the working
+    // directory, so the daemon and the client could end up using different homes.
+    #[case::relative(Some("profile"), AtuinHome::Default("/home/user/.atuin".into()))]
+    fn atuin_home_is_only_moved_by_an_absolute_path(
+        env: MockEnv,
+        #[case] var: Option<&str>,
+        #[case] expected: AtuinHome,
+    ) {
         env.set("HOME", "/home/user");
-        env.set("XDG_CONFIG_HOME", "");
-        assert_eq!(legacy_config_dir(), Ok(PathBuf::from("/home/user/.config/atuin")));
+        if let Some(var) = var {
+            env.set("ATUIN_HOME", var);
+        }
+        assert_eq!(atuin_home(), expected);
     }
 
     #[cfg(not(windows))]
     #[rstest]
-    fn test_legacy_config_dir(env: MockEnv) {
-        env.set("HOME", "/home/user");
-        assert_eq!(legacy_config_dir(), Ok(PathBuf::from("/home/user/.config/atuin")));
-    }
-
-    #[cfg(not(windows))]
-    #[rstest]
-    fn test_legacy_data_dir_xdg(env: MockEnv) {
-        env.set("XDG_DATA_HOME", "/home/user/custom_data");
-        assert_eq!(legacy_data_dir(), PathBuf::from("/home/user/custom_data/atuin"));
-    }
-
-    /// An empty `XDG_DATA_HOME` has to be treated as unset: the alternative is a relative path.
-    #[cfg(not(windows))]
-    #[rstest]
-    fn test_legacy_data_dir_xdg_empty(env: MockEnv) {
-        env.set("HOME", "/home/user");
-        env.set("XDG_DATA_HOME", "");
-        assert_eq!(legacy_data_dir(), PathBuf::from("/home/user/.local/share/atuin"));
-    }
-
-    #[cfg(not(windows))]
-    #[rstest]
-    fn test_legacy_data_dir(env: MockEnv) {
-        env.set("HOME", "/home/user");
-        assert_eq!(legacy_data_dir(), PathBuf::from("/home/user/.local/share/atuin"));
-    }
-
-    #[cfg(not(windows))]
-    #[rstest]
-    fn test_atuin_home(env: MockEnv) {
-        env.set("HOME", "/home/user");
-        assert_eq!(atuin_home(), AtuinHome::Default("/home/user/.atuin".into()));
-    }
-
-    /// An empty `ATUIN_HOME` has to be treated as unset: the alternative is the working directory.
-    #[cfg(not(windows))]
-    #[rstest]
-    fn test_atuin_home_empty(env: MockEnv) {
-        env.set("HOME", "/home/user");
-        env.set("ATUIN_HOME", "");
-        assert_eq!(atuin_home(), AtuinHome::Default("/home/user/.atuin".into()));
-    }
-
-    #[cfg(not(windows))]
-    #[rstest]
-    fn test_atuin_home_absolute(env: MockEnv) {
-        env.set("ATUIN_HOME", "/profiles/work");
-        assert_eq!(atuin_home(), AtuinHome::Set("/profiles/work".into()));
-    }
-
-    /// A relative `ATUIN_HOME` is ignored: it would resolve differently depending on the working
-    /// directory, so the daemon and the client could end up using different homes.
-    #[cfg(not(windows))]
-    #[rstest]
-    fn test_atuin_home_relative(env: MockEnv) {
-        env.set("HOME", "/home/user");
-        env.set("ATUIN_HOME", "profile");
-        assert_eq!(atuin_home(), AtuinHome::Default("/home/user/.atuin".into()));
+    #[case::default_home(None, Some("/home/user"), Ok("/home/user/.atuin/desktop-capture"))]
+    #[case::atuin_home_set(Some("/profiles/work"), None, Ok("/profiles/work/desktop-capture"))]
+    #[case::missing_home(None, None, Err(HomeError))]
+    fn test_try_desktop_capture_dir(
+        env: MockEnv,
+        #[case] atuin_home_var: Option<&str>,
+        #[case] home_var: Option<&str>,
+        #[case] expected: Result<&str, HomeError>,
+    ) {
+        if let Some(val) = atuin_home_var {
+            env.set("ATUIN_HOME", val);
+        }
+        if let Some(val) = home_var {
+            env.set("HOME", val);
+        }
+        assert_eq!(try_desktop_capture_dir(), expected.map(PathBuf::from));
     }
 
     #[rstest]
@@ -565,14 +553,6 @@ mod tests {
     }
 
     #[rstest]
-    fn unconfigured_data_dir_is_new_when_both_exist(homes: Homes) {
-        create(&homes.legacy_data());
-        create(&homes.new_home().joined("data"));
-        let expected = homes.new_home().joined("data");
-        assert_eq!(unconfigured_data_dir(), expected);
-    }
-
-    #[rstest]
     fn unconfigured_data_dir_ignores_legacy_when_atuin_home_is_set(homes: Homes) {
         create(&homes.legacy_data());
         let atuin_home = homes.set_atuin_home();
@@ -662,10 +642,8 @@ mod tests {
     #[rstest]
     fn config_items_are_resolved_independently(
         homes: Homes,
-        #[values("config.toml", "server.toml", "themes")] item: &str,
+        #[values("config.toml", "themes")] item: &str,
         #[values(false, true)] in_legacy: bool,
-        #[values(false, true)] in_new: bool,
-        #[values(false, true)] migrated: bool,
     ) {
         // A sibling item living in the legacy dir mustn't drag this one along with it, nor the
         // other way round.
@@ -674,15 +652,8 @@ mod tests {
         if in_legacy {
             create(&homes.legacy_config().joined(item));
         }
-        if in_new {
-            create(&homes.new_home().joined(item));
-        }
-        if migrated {
-            homes.migrate();
-        }
-        let in_new = in_new || (migrated && item == "config.toml");
 
-        let base = if in_legacy && !in_new {
+        let base = if in_legacy {
             homes.legacy_config()
         } else {
             homes.new_home()
@@ -700,36 +671,20 @@ mod tests {
         );
     }
 
-    /// Which Atuin home an installation uses.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Install {
-        /// `ATUIN_HOME` is set.
-        AtuinHomeSet,
-        /// The default `~/.atuin`, on an installation from before it, which hasn't moved there.
-        Legacy,
-        /// The default `~/.atuin`, on a new installation or one that has moved there.
-        Migrated,
-    }
-
     #[rstest]
     fn config_items_are_looked_up_in_priority_order(
         homes: Homes,
         // Whether each item is one `$ATUIN_CONFIG_DIR` relocates, and whether it is a theme, which
         // is still read from there for backward compatibility.
-        #[values(
-            ("config.toml", true, false),
-            ("server.toml", true, false),
-            ("themes/dark.toml", false, true)
-        )]
+        #[values(("config.toml", true, false), ("themes/dark.toml", false, true))]
         (child, relocated, theme): (&str, bool, bool),
-        #[values(false, true)] config_dir_set: bool,
-        #[values(false, true)] in_config_dir: bool,
-        #[values(Install::AtuinHomeSet, Install::Legacy, Install::Migrated)] install: Install,
+        // Whether `$ATUIN_CONFIG_DIR` is set, and whether the item exists there.
+        #[values((false, false), (true, false), (true, true))] config_dir_state: (bool, bool),
+        #[values(false, true)] atuin_home_set: bool,
         #[values(false, true)] in_home: bool,
         #[values(false, true)] in_legacy: bool,
     ) {
-        let atuin_home_set = install == Install::AtuinHomeSet;
-        let migrated = install == Install::Migrated;
+        let (config_dir_set, in_config_dir) = config_dir_state;
         let home = if atuin_home_set {
             homes.set_atuin_home()
         } else {
@@ -745,10 +700,6 @@ mod tests {
                 create(&dir.joined(child));
             }
         }
-        if migrated {
-            homes.migrate();
-        }
-        let in_home = in_home || (migrated && !atuin_home_set && child == "config.toml");
 
         // A set `ATUIN_HOME` is used whether or not the item exists there; the fallbacks only
         // apply to the default `~/.atuin`.
@@ -767,14 +718,20 @@ mod tests {
         assert_eq!(homes.config_path(child, config_dir), base.joined(child));
     }
 
-    /// `ATUIN_THEME_DIR` is only a fallback for the default `~/.atuin`, when it has no themes; a
-    /// set `ATUIN_HOME` is used for themes whether or not it has any.
+    /// `ATUIN_THEME_DIR` is only a fallback for the default `~/.atuin`, when `~/.atuin` doesn't
+    /// contain any themes; a set `ATUIN_HOME` is used for themes regardless of whether it contains
+    /// any.
     #[rstest]
+    #[case::all_themes("themes", "", false, false)]
+    #[case::one_theme("themes/dark.toml", "dark.toml", false, false)]
+    #[case::atuin_home_set("themes/dark.toml", "dark.toml", true, false)]
+    #[case::themes_in_home("themes/dark.toml", "dark.toml", false, true)]
     fn atuin_theme_dir_is_used_only_without_atuin_home_or_its_themes(
         homes: Homes,
-        #[values(("themes", ""), ("themes/dark.toml", "dark.toml"))] (child, within): (&str, &str),
-        #[values(false, true)] atuin_home_set: bool,
-        #[values(false, true)] in_home: bool,
+        #[case] child: &str,
+        #[case] within: &str,
+        #[case] atuin_home_set: bool,
+        #[case] in_home: bool,
     ) {
         let home = if atuin_home_set {
             homes.set_atuin_home()

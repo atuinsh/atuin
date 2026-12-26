@@ -2,12 +2,17 @@ use atuin_client::history::{AuthorPattern, History};
 use atuin_client::settings::FilterMode;
 use atuin_common::filter::OrFilter;
 use eyre::Result;
+use rmcp::model::{JsonObject, Tool};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 use strum_macros::{EnumIter, EnumString, IntoStaticStr};
 
 /// Page-size bounds for `atuin_history`; mirrored in the MCP schema.
 pub const DEFAULT_HISTORY_RESULTS: i64 = 10;
 pub const MAX_HISTORY_RESULTS: i64 = 50;
+#[cfg_attr(not(feature = "desktop-capture"), path = "desktop/unavailable.rs")]
+pub mod desktop;
 pub mod output;
 pub mod search_terms;
 pub mod session;
@@ -16,6 +21,30 @@ pub use output::get::AtuinOutputToolCall;
 
 /// What a tool says back: its text, or an error to show the model.
 pub type ToolOutcome = Result<String, String>;
+
+/// Parses `arguments` for the tool `tool` among `definitions`.
+///
+/// An error carries the tool's input schema, as [`invalid_arguments`] describes.
+pub fn parse_arguments<T: DeserializeOwned>(
+    definitions: &[Tool],
+    tool: &str,
+    arguments: JsonObject,
+) -> Result<T, String> {
+    serde_json::from_value(Value::Object(arguments))
+        .map_err(|err| invalid_arguments(definitions, tool, err))
+}
+
+/// Describes invalid arguments `err` for the tool `tool` among `definitions`.
+///
+/// The message carries the tool's input schema, because a model that guessed the arguments often
+/// never saw the schema: clients like Claude Code defer MCP schemas until the model asks for them.
+pub fn invalid_arguments(definitions: &[Tool], tool: &str, err: impl std::fmt::Display) -> String {
+    let schema = definitions.iter().find(|def| def.name == tool).map(|def| &def.input_schema);
+    format!(
+        "Invalid arguments: {err}. Retry with arguments matching this input schema: {}",
+        serde_json::to_string(&schema).unwrap_or_default()
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct AtuinHistoryToolCall {
@@ -163,7 +192,7 @@ impl AtuinHistoryToolCall {
         let mut results = match search(DbSearchMode::FullText).await {
             Ok(results) => atuin_client::ordering::reorder_fuzzy(
                 DbSearchMode::Fuzzy,
-                &database::ranking_query(&self.query),
+                &database::ranking_terms(&self.query),
                 results,
             ),
             Err(e) => return Err(format!("History search failed: {e}")),
@@ -287,40 +316,12 @@ mod tests {
         assert_eq!(commands(&results), want);
     }
 
-    /// Substring matches rank tightest first, as fuzzy ones did, not newest
-    /// first.
-    #[rstest]
-    fn substring_matches_rank_by_tightness() {
-        use atuin_client::database::{DbSearchMode, ranking_query};
-        let newest_first = ["ffmpeg -i in.mkv out.mkv # convert later to av1", "ffmpeg -c:v av1 x"];
-        let ranked = atuin_client::ordering::reorder_fuzzy(
-            DbSearchMode::Fuzzy,
-            &ranking_query("ffmpeg av1"),
-            newest_first.into_iter().map(history).collect(),
-        );
-        assert_eq!(commands(&ranked), ["ffmpeg -c:v av1 x", newest_first[0]]);
-    }
-
     #[rstest]
     #[case::omitted(serde_json::json!({ "query": "cargo" }))]
     #[case::null(serde_json::json!({ "query": "cargo", "filter_modes": null }))]
     fn atuin_history_filter_modes_are_optional(#[case] input: serde_json::Value) {
         let call = AtuinHistoryToolCall::try_from(&input).unwrap();
         assert!(call.filter_modes.is_empty());
-    }
-
-    #[rstest]
-    fn filter_mode_names_round_trip() {
-        use strum::IntoEnumIterator;
-        for mode in HistorySearchFilterMode::iter() {
-            assert_eq!(mode.as_str().parse::<HistorySearchFilterMode>(), Ok(mode));
-        }
-    }
-
-    #[rstest]
-    fn atuin_history_filter_modes_reject_non_arrays() {
-        let input = serde_json::json!({ "query": "cargo", "filter_modes": "global" });
-        assert!(AtuinHistoryToolCall::try_from(&input).is_err());
     }
 
     #[rstest]

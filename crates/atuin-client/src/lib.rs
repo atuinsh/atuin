@@ -13,7 +13,6 @@ pub mod hub;
 #[cfg(feature = "ai")]
 pub mod ai_session;
 pub mod database;
-pub mod distro;
 pub mod history;
 mod i18n;
 pub mod import;
@@ -28,4 +27,5 @@ pub mod plugin;
 pub mod record;
 pub mod settings;
 pub mod theme;
+pub mod time_range;
 pub mod tui;

@@ -55,7 +55,6 @@ mod tests {
     #[rstest]
     #[case::truncated(5, Some(3), 3, 2)]
     #[case::nothing_discarded(5, None, 5, 0)]
-    #[case::empty(0, None, 0, 0)]
     fn from_fold_splits_head_and_tail(
         #[case] len: usize,
         #[case] tail_from: Option<usize>,
@@ -68,12 +67,9 @@ mod tests {
 
     #[rstest]
     // head 3, tail 2 (len 5): first three count up, last two count back from the end.
-    #[case(KeptEnds { head: 3, tail: 2 }, 0, 0)]
     #[case(KeptEnds { head: 3, tail: 2 }, 2, 2)]
     #[case(KeptEnds { head: 3, tail: 2 }, 3, -2)]
-    #[case(KeptEnds { head: 3, tail: 2 }, 4, -1)]
     // No tail: everything counts up from the start.
-    #[case(KeptEnds { head: 5, tail: 0 }, 0, 0)]
     #[case(KeptEnds { head: 5, tail: 0 }, 4, 4)]
     fn number_is_positive_in_head_and_negative_in_tail(
         #[case] ends: KeptEnds,

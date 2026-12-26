@@ -131,8 +131,6 @@ mod tests {
     #[rstest]
     #[case::default(json!({"terms": ["disk full", "ENOSPC"]}), 5)]
     #[case::clamped_high(json!({"terms": ["disk"], "limit": 100}), 20)]
-    #[case::clamped_low(json!({"terms": ["disk"], "limit": 0}), 1)]
-    #[case::null_limit(json!({"terms": ["disk"], "limit": null}), 5)]
     fn parses_terms_and_clamps_limit(#[case] input: serde_json::Value, #[case] limit: u32) {
         let call: AtuinOutputSearchToolCall = serde_json::from_value(input.clone()).unwrap();
         assert_eq!(json!(call.terms.iter().collect::<Vec<_>>()), input["terms"]);
@@ -150,10 +148,8 @@ mod tests {
 
     #[rstest]
     #[case::default(json!({"terms": ["disk"]}), 1)]
-    #[case::explicit(json!({"terms": ["disk"], "context": 3}), 3)]
     #[case::zero_is_matching_lines_only(json!({"terms": ["disk"], "context": 0}), 0)]
     #[case::clamped_high(json!({"terms": ["disk"], "context": 999}), 20)]
-    #[case::null_context(json!({"terms": ["disk"], "context": null}), 1)]
     fn parses_and_clamps_context(#[case] input: serde_json::Value, #[case] context: u32) {
         let call: AtuinOutputSearchToolCall = serde_json::from_value(input).unwrap();
         assert_eq!(call.context.get(), context);

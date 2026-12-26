@@ -19,12 +19,12 @@ COPY --from=planner /app/recipe.json recipe.json
 # The recipe references the [patch.crates-io] axoasset path dependency, but
 # cargo-chef does not skeleton patched crates, so the real sources are needed
 COPY vendor vendor
-RUN cargo chef cook --release --recipe-path recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json --bin atuin-server
 
 COPY . .
 RUN cargo build --release --bin atuin-server
 
-FROM debian:bookworm-20261020-slim AS runtime
+FROM debian:bookworm-20261123-slim AS runtime
 LABEL org.opencontainers.image.source="https://github.com/atuinsh/atuin" \
   org.opencontainers.image.url="https://atuin.sh" \
   org.opencontainers.image.licenses="MIT"

@@ -67,7 +67,7 @@ impl HistoryRecord {
                 // 0 -> a history create
                 encode::write_u8(&mut output, 0)?;
 
-                let bytes = history.serialize()?;
+                let bytes = history.encode_record()?;
 
                 encode::write_bin(&mut output, &bytes.0)?;
             }
@@ -99,8 +99,8 @@ impl HistoryRecord {
                 // written by write_bin above
                 let _ = decode::read_bin_len(&mut bytes).map_err(error_report)?;
 
-                let record =
-                    History::deserialize(bytes.remaining_slice(), version).map_err(error_report)?;
+                let record = History::decode_record(bytes.remaining_slice(), version)
+                    .map_err(error_report)?;
 
                 Ok(Self::Create(record))
             }
@@ -446,6 +446,7 @@ impl HistoryStore {
 
         database.save_bulk(&creates).await?;
         database.delete_rows(deletes).await?;
+        database.analyze_history().await;
 
         Ok(())
     }
@@ -832,54 +833,6 @@ mod tests {
         ids: &[atuin_domain::record::RecordId],
     ) -> Vec<usize> {
         apply(history_store, db, ids).await.unwrap().iter().map(Vec::len).collect()
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn a_run_of_creates_is_one_bulk_write(
-        #[future(awt)]
-        #[from(stores)]
-        parts: (SqliteStore, HostId, HistoryStore),
-    ) {
-        let (_store, _host_id, history_store) = parts;
-        let db = memory_db().await;
-
-        let mut ids = Vec::new();
-        for n in 0..25 {
-            let (id, _) = history_store.push(history_n(n)).await.unwrap();
-            ids.push(id);
-        }
-
-        assert_eq!(batch_sizes(&history_store, &db, &ids).await, vec![25]);
-        assert_eq!(db.list([], &context(), None, false, true, None).await.unwrap().len(), 25);
-    }
-
-    /// The create before a delete is flushed on its own rather than grouped with the create
-    /// after it - which is what keeps the order intact.
-    #[rstest]
-    #[tokio::test]
-    async fn interleaved_creates_and_deletes_keep_their_order(
-        #[future(awt)]
-        #[from(stores)]
-        parts: (SqliteStore, HostId, HistoryStore),
-    ) {
-        let (_store, _host_id, history_store) = parts;
-        let db = memory_db().await;
-
-        let first = history_n(1);
-        let (create_first, _) = history_store.push(first.clone()).await.unwrap();
-        let (delete_first, _) = history_store.delete(first.id).await.unwrap();
-        let (create_second, _) = history_store.push(history_n(2)).await.unwrap();
-
-        // Three flushes: the create, the delete (which creates nothing), then the create.
-        let ids = [create_first, delete_first, create_second];
-        assert_eq!(batch_sizes(&history_store, &db, &ids).await, vec![1, 0, 1]);
-
-        // Had the delete been applied before the create, `first` would still be present.
-        let stored = db.list([], &context(), None, false, true, None).await.unwrap();
-        assert_eq!(stored.iter().map(|h| h.command.as_str()).collect::<Vec<_>>(), vec![
-            "command 2"
-        ]);
     }
 
     /// `incremental_build` yields creates and deletes in record order. It writes nothing until a

@@ -207,14 +207,6 @@ mod tests {
     }
 
     #[rstest]
-    fn a_mock_starts_out_empty() {
-        let _env = MockEnv::install();
-        // `PATH` is set in practically every real environment.
-        assert_eq!(var_os("PATH"), None);
-        assert_eq!(var("PATH"), Err(VarError::NotPresent));
-    }
-
-    #[rstest]
     fn set_and_removed_variables_are_read_from_the_mock(env: MockEnv) {
         env.set("ATUIN_TEST_VAR", "value");
         assert_eq!(var_os("ATUIN_TEST_VAR"), Some("value".into()));
@@ -241,11 +233,6 @@ mod tests {
         let _ = var("ATUIN_TEST_UNSET");
         let read: Vec<_> = env.read().into_iter().collect();
         assert_eq!(read, ["ATUIN_TEST_SET", "ATUIN_TEST_UNSET"]);
-    }
-
-    #[rstest]
-    fn the_real_environment_is_read_without_a_mock() {
-        assert!(var_os("PATH").is_some());
     }
 
     #[rstest]

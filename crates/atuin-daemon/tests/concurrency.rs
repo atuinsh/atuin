@@ -16,7 +16,6 @@ use atuin_client::history::store::HistoryRecord;
 use atuin_client::settings::{CaptureLimits, OutputCapture, Search};
 use atuin_daemon::HistoryJournal;
 use atuin_daemon::grpc::history::pb::tail_history_reply::Event;
-use common::corpus::HistoryGen;
 use common::{TestEnv, capture, history};
 use futures::future::join_all;
 use rstest::*;
@@ -36,12 +35,11 @@ async fn seeded_env() -> TestEnv {
 /// record; `HistoryJournal::finish` now holds `record_write` across the push, serializing that
 /// read-modify-write so every record lands.
 #[rstest]
-#[case::eight_shells(8)]
-#[case::sixty_four_shells(64)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_shells_never_lose_records(#[case] shells: usize) {
+async fn concurrent_shells_never_lose_records() {
+    const SHELLS: usize = 64;
     let env = TestEnv::builder().build().await;
-    let tasks = (0..shells).map(|i| {
+    let tasks = (0..SHELLS).map(|i| {
         let journal = env.journal.clone();
         tokio::spawn(async move {
             let id = journal.start_cmd(history(&format!("shell {i} cmd")));
@@ -51,8 +49,8 @@ async fn concurrent_shells_never_lose_records(#[case] shells: usize) {
     });
     let ids: Vec<HistoryId> = join_all(tasks).await.into_iter().map(Result::unwrap).collect();
 
-    assert_eq!(env.active_ids().await.len(), shells, "history db");
-    assert_eq!(env.index_count(), shells, "search index");
+    assert_eq!(env.active_ids().await.len(), SHELLS, "history db");
+    assert_eq!(env.index_count(), SHELLS, "search index");
     let creates: Vec<HistoryId> = env
         .history_records()
         .await
@@ -65,13 +63,13 @@ async fn concurrent_shells_never_lose_records(#[case] shells: usize) {
     let missing: Vec<_> = ids.iter().filter(|id| !creates.contains(id)).collect();
     assert!(
         missing.is_empty(),
-        "record store lost {} of {shells} commands: {missing:?}",
+        "record store lost {} of {SHELLS} commands: {missing:?}",
         missing.len()
     );
-    assert_eq!(env.record_idxs().await, (0..u64::try_from(shells).unwrap()).collect::<Vec<_>>());
+    assert_eq!(env.record_idxs().await, (0..u64::try_from(SHELLS).unwrap()).collect::<Vec<_>>());
     assert_eq!(
         env.fresh_db_from_store().await.history_count(false).await.unwrap(),
-        i64::try_from(shells).unwrap()
+        i64::try_from(SHELLS).unwrap()
     );
 }
 
@@ -296,10 +294,15 @@ async fn concurrent_deletes_both_leave_the_index() {
     );
 }
 
-/// Several processes each deleting a disjoint set of commands, all at once. Shared setup for the
-/// durable-layer test below and its index-layer sibling; returns the settled env and the number of
-/// commands that were recorded (and therefore deleted).
-async fn env_after_disjoint_concurrent_deletes() -> (TestEnv, usize) {
+/// Several processes deleting disjoint sets at once: every row goes, every tombstone lands, the
+/// index ends up empty, and a replay of the store agrees.
+///
+/// This is the same record-store `idx` collision as `concurrent_shells_never_lose_records`, now on
+/// tombstones -- a dropped tombstone resurrects its row on replay. Serializing the record-store
+/// writes under `record_write` keeps every tombstone's `idx` distinct, so none is dropped.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disjoint_concurrent_deletes_all_reach_the_store() {
     let env = TestEnv::builder().build().await;
     let mut client = env.history_client().await;
     let mut groups: Vec<Vec<HistoryId>> = Vec::new();
@@ -319,20 +322,6 @@ async fn env_after_disjoint_concurrent_deletes() -> (TestEnv, usize) {
     let counts: Vec<usize> = join_all(tasks).await.into_iter().map(Result::unwrap).collect();
     assert_eq!(counts.iter().sum::<usize>(), total);
 
-    (env, total)
-}
-
-/// Several processes deleting disjoint sets at once: every row goes, every tombstone lands, and a
-/// replay of the store agrees.
-///
-/// This is the same record-store `idx` collision as `concurrent_shells_never_lose_records`, now on
-/// tombstones -- a dropped tombstone resurrects its row on replay. Serializing the record-store
-/// writes under `record_write` keeps every tombstone's `idx` distinct, so none is dropped.
-#[rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn disjoint_concurrent_deletes_all_reach_the_store() {
-    let (env, total) = env_after_disjoint_concurrent_deletes().await;
-
     // Compute every layer before asserting on any of them, so a violation in one layer never
     // hides the state of the others.
     let survivors: Vec<HistoryId> = env.active_ids().await.into_iter().collect();
@@ -342,6 +331,7 @@ async fn disjoint_concurrent_deletes_all_reach_the_store() {
         .iter()
         .filter(|r| matches!(r, HistoryRecord::Delete(_)))
         .count();
+    let index_count = env.index_count();
     let replay_count = env.fresh_db_from_store().await.history_count(false).await.unwrap();
 
     assert!(survivors.is_empty(), "rows survived concurrent deletes in the live db: {survivors:?}");
@@ -349,17 +339,8 @@ async fn disjoint_concurrent_deletes_all_reach_the_store() {
         tombstones, total,
         "tombstones in the record store: got {tombstones}, wanted {total}"
     );
-    assert_eq!(replay_count, 0, "replay on another machine left {replay_count} rows instead of 0");
-}
-
-/// Nothing the concurrent deletes removed is still searchable once they have all settled.
-#[rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn disjoint_concurrent_deletes_leave_the_index_empty() {
-    let (env, _total) = env_after_disjoint_concurrent_deletes().await;
-
-    let index_count = env.index_count();
     assert_eq!(index_count, 0, "index still holds {index_count} commands after concurrent deletes");
+    assert_eq!(replay_count, 0, "replay on another machine left {replay_count} rows instead of 0");
 }
 
 /// A shell hook must not stall behind an index reload. `EndHistory` stays fast even when the index
@@ -446,45 +427,6 @@ async fn end_history_is_not_starved_by_an_index_reload() {
          a reload of {racing_reload_time:?} ran (ratio {ratio:.3}, writer queued: \
          {writer_queued}): shell hook starved"
     );
-}
-
-/// History that arrives from sync while a delete is reloading the index is searchable afterwards.
-///
-/// The sync engine adds to the live index. The reload's swap then replaces that index. The rebuilt
-/// index must keep what was added in the meantime (#4052).
-#[rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn synced_history_during_a_reload_is_searchable() {
-    let env = TestEnv::builder().seed_rows(RELOAD_ROWS).with_search_component().build().await;
-    let victim = env.seeded.ids[0];
-    let journal = env.journal.clone();
-    let reload =
-        tokio::spawn(async move { journal.delete(&[victim], &Search::default()).await.unwrap() });
-    tokio::time::sleep(Duration::from_millis(30)).await;
-
-    let mut history_gen = HistoryGen::new(0xABCD);
-    let synced: Vec<_> =
-        (0..20).map(|_| history_gen.next()).filter(common::corpus::index_eligible).collect();
-    env.save_and_index(&synced).await;
-
-    reload.await.unwrap();
-
-    // A synced row may share its command with older rows (the "common" part of the corpus), so
-    // check the strong property on the count and the exact property on the unique commands.
-    assert_eq!(
-        env.index_count(),
-        env.expected_command_count().await,
-        "index size after sync + reload"
-    );
-    let unique: Vec<_> = synced.iter().filter(|h| HistoryGen::is_unique(h)).collect();
-    assert!(!unique.is_empty(), "corpus produced no unique synced commands");
-    for h in unique {
-        assert!(
-            env.index_hits(&h.command).contains(&h.id),
-            "synced command not searchable: {}",
-            h.command
-        );
-    }
 }
 
 /// `atuin history tail` is told when it fell behind, and loses nothing silently: dropped + received

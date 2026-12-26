@@ -27,7 +27,7 @@ atuin account register -u <USERNAME> -e <EMAIL> -p <PASSWORD>
 |------|-------------|
 | `--username`/`-u` | Your desired username. Must be unique, alphanumerics and hyphens only |
 | `--email`/`-e` | Used only for important notifications, such as security issues |
-| `--password`/`-p` | Omit this and Atuin asks for it instead, keeping it out of your shell history. Pass `-` to read it from `stdin` |
+| `--password`/`-p` | Omit this and Atuin asks for it twice instead, keeping it out of your shell history. Pass `-` to read it from `stdin` |
 
 Registering logs you in and generates your encryption key. Save the key — see
 [`atuin key`](sync.md#key).
@@ -46,6 +46,7 @@ atuin account login -u <USERNAME>
 | `--password`/`-p` | Omit and Atuin asks for it. Pass `-` to read it from `stdin` |
 | `--key`/`-k` | Your encryption key. Omit and Atuin asks for it |
 | `--totp-code`/`-t` | Your two-factor authentication code, if your account has 2FA |
+| `--reset-store` | Delete all of your synced data and start over with a new key. Use this only if you've completely lost your key and can't recover it from any machine |
 
 Omitting `--password` and `--key` is recommended: Atuin asks for both,
 so neither ends up in your shell history.
@@ -77,7 +78,7 @@ atuin account change-password
 | Flag | Description |
 |------|-------------|
 | `--current-password`/`-c` | Omit and Atuin asks for it |
-| `--new-password`/`-n` | Omit and Atuin asks for it |
+| `--new-password`/`-n` | Omit and Atuin asks for it twice |
 | `--totp-code`/`-t` | Your two-factor authentication code, if your account has 2FA |
 
 This changes your account password only. Your encryption key is unaffected, and
@@ -99,14 +100,3 @@ Deletes your account and all synchronized history from the server.
 !!! warning
     This doesn't prompt for confirmation, and it can't be undone. Your local
     history isn't affected — only the server copy.
-
-### `atuin account link`
-
-Link your CLI sync account to your [Atuin Hub](https://hub.atuin.sh/) account.
-
-```shell
-atuin account link
-```
-
-Opens a browser to authenticate with Hub, then associates the two accounts. If
-you're already signed in to Hub, the accounts are linked immediately.

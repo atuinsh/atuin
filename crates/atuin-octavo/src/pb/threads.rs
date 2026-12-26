@@ -161,6 +161,7 @@ impl TryFrom<Message> for CapturedThreadMessage {
             parent_kind,
             parent_source_id,
             timestamp,
+            used_capture_time: _,
             role,
             content,
             cwd,

@@ -33,7 +33,7 @@ use crate::title::TerminalTitle;
 ///
 /// * 1: Initial version. Expects OSC 133 escape sequences.
 /// * 2: Switched from OSC 133 to OSC 18188735.
-const PROTOCOL_VERSION: &str = "2";
+pub const PROTOCOL_VERSION: &str = "2";
 
 /// How often to update the socket's modification time so it doesn't get automatically deleted by
 /// temporary file cleaners.
@@ -198,7 +198,7 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
 
     let shell = options.shell.first().cloned();
     let mut cmd = CommandBuilder::from_argv(options.shell);
-    cmd.cwd(std::env::current_dir()?);
+    cmd.cwd(".");
     // Reflect the shell we actually spawn in `$SHELL` so the child — and
     // anything it execs via `$SHELL -c` (e.g. fzf's `become`) — sees the
     // shell the user asked for instead of a stale value inherited from the
@@ -394,7 +394,7 @@ impl Stdout {
 
 /// Spawn a task that periodically updates the socket's modification time so it doesn't get
 /// automatically deleted by temporary file cleaners.
-fn spawn_socket_updater(path: PathBuf) -> tokio::task::JoinHandle<()> {
+pub fn spawn_socket_updater(path: PathBuf) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(SOCKET_KEEPALIVE_INTERVAL).await;
@@ -455,7 +455,6 @@ mod tests {
 
     #[rstest]
     #[case::zero(0, 0)]
-    #[case::mid_range(127, 127)]
     #[case::max_i32(u32::conv(i32::MAX), i32::MAX)]
     #[case::overflow_defaults_to_one(u32::conv(i32::MAX) + 1, 1)]
     fn maps_exit_code(#[case] input: u32, #[case] expected: i32) {

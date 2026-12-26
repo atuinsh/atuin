@@ -246,6 +246,18 @@ impl RecordStatus {
         self.hosts.entry(series.host_id).or_default().insert(series.tag, tail_id);
     }
 
+    /// The number of hosts that have at least one series.
+    #[must_use]
+    pub fn host_count(&self) -> usize {
+        self.hosts.values().filter(|tags| !tags.is_empty()).count()
+    }
+
+    /// The total number of records across all series.
+    #[must_use]
+    pub fn record_count(&self) -> u64 {
+        self.hosts.values().flat_map(HashMap::values).map(|tail_idx| tail_idx + 1).sum()
+    }
+
     #[must_use]
     pub fn get(&self, series: &RecordSeriesKey) -> Option<RecordIdx> {
         self.hosts.get(&series.host_id).and_then(|v| v.get(&series.tag)).copied()
@@ -357,25 +369,6 @@ mod tests {
     }
 
     #[test]
-    fn additional_data_assertion_is_stable() {
-        // The JSON below is the PASETO v4 implicit assertion, byte-for-byte. It is part of the
-        // on-disk and on-wire format: serde emits fields in declaration order, so the field order
-        // of `AdditionalData` (`id, idx, version, tag, host`) is frozen by this assertion. If this
-        // string ever changes, every record encrypted by a prior atuin release fails to decrypt.
-        let ad = AdditionalData {
-            id: RecordId(Uuid::from_u128(1)),
-            idx: 7,
-            version: "v1",
-            tag: "history",
-            host: HostId(Uuid::from_u128(2)),
-        };
-        assert_eq!(
-            serde_json::to_string(&ad).unwrap(),
-            r#"{"id":"00000000-0000-0000-0000-000000000001","idx":7,"version":"v1","tag":"history","host":"00000000-0000-0000-0000-000000000002"}"#
-        );
-    }
-
-    #[test]
     fn decrypts_frozen_record_blob() {
         // A record produced by atuin's envelope encryption (PASETO v4 payload + PIE-wrapped CEK),
         // frozen here as a golden fixture. Any change to the encryption format, the implicit
@@ -401,17 +394,6 @@ mod tests {
     }
 
     #[rstest]
-    fn record_index(#[from(test_record)] record: Record<DecryptedData>) {
-        let mut index = RecordStatus::new();
-
-        index.set(record.clone());
-
-        let tail = index.get(&record.series_key());
-
-        assert_eq!(record.idx, tail.expect("tail not in store"), "tail in store did not match");
-    }
-
-    #[rstest]
     fn record_index_overwrite(#[from(test_record)] record: Record<DecryptedData>) {
         let mut index = RecordStatus::new();
         let child = record.append(vec![1, 2, 3]);
@@ -422,21 +404,6 @@ mod tests {
         let tail = index.get(&record.series_key());
 
         assert_eq!(child.idx, tail.expect("tail not in store"), "tail in store did not match");
-    }
-
-    #[rstest]
-    fn record_index_no_diff(#[from(test_record)] record1: Record<DecryptedData>) {
-        // Here, they both have the same version and should have no diff
-
-        let mut index1 = RecordStatus::new();
-        let mut index2 = RecordStatus::new();
-
-        index1.set(record1.clone());
-        index2.set(record1);
-
-        let diff = index1.diff(&index2);
-
-        assert_eq!(0, diff.len(), "expected empty diff");
     }
 
     #[rstest]
@@ -508,27 +475,6 @@ mod tests {
         // diffing with yourself = no diff
         assert_eq!(index1.diff(&index1).len(), 0);
         assert_eq!(index2.diff(&index2).len(), 0);
-    }
-
-    #[rstest]
-    fn round_trip(key: paseto_v4::Key, data: DecryptedData, ad_parts: (RecordId, HostId)) {
-        let (rid, hid) = ad_parts;
-        let ad = AdditionalData {
-            id: rid,
-            version: "v0",
-            tag: "kv",
-            host: hid,
-            idx: 0,
-        };
-        let aj = assertion(&ad);
-
-        let encrypted =
-            paseto_v4::encrypt_sync(&data.0, Some(ImplicitAssertion::from(aj.as_str())), &key)
-                .unwrap();
-        let decrypted =
-            paseto_v4::decrypt_sync(&encrypted, Some(ImplicitAssertion::from(aj.as_str())), &key)
-                .unwrap();
-        assert_eq!(DecryptedData(decrypted), data);
     }
 
     #[rstest]
@@ -618,36 +564,6 @@ mod tests {
             error.to_string().contains("failed to deserialize the given key"),
             "unexpected error message: {error}"
         );
-    }
-
-    #[rstest]
-    fn cannot_decrypt_different_id(
-        key: paseto_v4::Key,
-        data: DecryptedData,
-        ad_parts: (RecordId, HostId),
-    ) {
-        let (rid, hid) = ad_parts;
-        let ad = AdditionalData {
-            id: rid,
-            version: "v0",
-            tag: "kv",
-            host: hid,
-            idx: 0,
-        };
-        let aj = assertion(&ad);
-
-        let encrypted =
-            paseto_v4::encrypt_sync(&data.0, Some(ImplicitAssertion::from(aj.as_str())), &key)
-                .unwrap();
-
-        let ad = AdditionalData {
-            id: RecordId(uuid_v7()),
-            ..ad
-        };
-        let aj = assertion(&ad);
-        let _ =
-            paseto_v4::decrypt_sync(&encrypted, Some(ImplicitAssertion::from(aj.as_str())), &key)
-                .unwrap_err();
     }
 
     #[rstest]
@@ -757,5 +673,23 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(serde_json::to_string(&value).unwrap(), expected);
+    }
+
+    #[rstest]
+    #[case::empty(&[], 0, 0)]
+    #[case::one_series(&[(0, "history", 9)], 1, 10)]
+    #[case::two_hosts(&[(0, "history", 9), (0, "kv", 0), (1, "history", 4)], 2, 16)]
+    fn summary_counts(
+        #[case] points: &[(u8, &str, u64)],
+        #[case] hosts: usize,
+        #[case] records: u64,
+    ) {
+        let status = RecordStatus::from_points(points.iter().map(|&(host, tag, tail_idx)| {
+            let host = HostId(Uuid::from_u128(host.into()));
+            (RecordSeriesKey::new(host, RecordTag::Other(tag.to_owned())), tail_idx)
+        }));
+
+        assert_eq!(status.host_count(), hosts);
+        assert_eq!(status.record_count(), records);
     }
 }

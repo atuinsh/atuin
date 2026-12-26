@@ -50,11 +50,6 @@ use crate::history::History;
 use crate::import::Loader;
 
 #[derive(sqlx::FromRow, Debug)]
-pub struct HistDbEntryCount {
-    pub count: usize,
-}
-
-#[derive(sqlx::FromRow, Debug)]
 pub struct HistDbEntry {
     pub id: i64,
     /// Seconds since the Unix epoch.

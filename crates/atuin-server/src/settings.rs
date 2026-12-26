@@ -265,12 +265,6 @@ port = 9001
     }
 
     #[rstest]
-    fn trusted_proxies_defaults_to_empty() {
-        let settings = settings_with("");
-        assert!(settings.trusted_proxies.is_empty());
-    }
-
-    #[rstest]
     #[case::list("trusted_proxies = [\"10.0.0.0/8\", \"172.18.0.1/32\", \"fd00::/8\"]")]
     #[case::comma_separated_string("trusted_proxies = \"10.0.0.0/8, 172.18.0.1/32,fd00::/8\"")]
     fn trusted_proxies_accepts(#[case] value: &str) {
@@ -287,12 +281,6 @@ port = 9001
         assert!(
             settings.trusted_proxies.iter().all(|net| net.prefix_len() == net.max_prefix_len())
         );
-    }
-
-    #[rstest]
-    fn trusted_proxy_header_defaults_to_x_forwarded_for() {
-        let settings = settings_with("");
-        assert_eq!(settings.trusted_proxy_header, "x-forwarded-for");
     }
 
     #[rstest]

@@ -4,13 +4,15 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
+use super::json_hooks::{ConfigFile, HookConfig, HookStyle};
 use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
-use super::{Harness, InstallHookError, json_hooks};
+use super::{Harness, HookChange, HookChanges, HookSet, InstallHookError, json_hooks};
 use crate::dirs::home_dir;
 use crate::env::var_nonempty;
 use crate::path::PathBufExt as _;
 
+pub mod host;
 pub mod rehydrate;
 pub mod session;
 
@@ -19,10 +21,15 @@ pub(crate) fn home() -> PathBuf {
     var_nonempty("GROK_HOME").map_or_else(|| home_dir().joined(".grok"), PathBuf::from)
 }
 
+/// The file that holds Atuin's hooks: `$GROK_HOME/hooks/atuin.json`.
+fn config_path() -> PathBuf {
+    home().joined("hooks").joined("atuin.json")
+}
+
 /// Whether `atuin setup --agent-history` has registered hooks in `$GROK_HOME/hooks/atuin.json`.
 #[must_use]
 pub fn has_installed_hooks() -> bool {
-    json_hooks::has_installed(&home().joined("hooks").joined("atuin.json"), "grok")
+    json_hooks::has_installed(&config_path(), "grok")
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -56,21 +63,28 @@ impl Harness for Grok {
         &["grok-build"]
     }
 
-    /// Install Atuin's command hooks in `$GROK_HOME/hooks/atuin.json`.
-    async fn install_hooks(&self) -> Result<PathBuf, InstallHookError> {
-        let config_path = home().joined("hooks").joined("atuin.json");
-        json_hooks::install(&config_path, "^Bash$", self.name()).await?;
-        Ok(config_path)
+    /// The hooks go in `$GROK_HOME/hooks/atuin.json`, which goes with them unless something else
+    /// was put in it.
+    async fn change_hooks(&self, changes: HookChanges) -> Result<HookSet, InstallHookError> {
+        let path = config_path();
+        let config = HookConfig {
+            path: &path,
+            harness: self.name(),
+            style: HookStyle::Shell,
+            file: ConfigFile::Own {
+                skeleton: json!({}),
+            },
+        };
+        let history = json_hooks::tool_events("^Bash$");
+        let changes = HookChanges {
+            prompt: HookChange::Keep,
+            ..changes
+        };
+        json_hooks::change(&config, &history, changes).await
     }
 
-    async fn has_hooks(&self) -> Result<bool, InstallHookError> {
-        json_hooks::has(&home().joined("hooks").joined("atuin.json"), self.name()).await
-    }
-
-    /// The file goes with atuin's hooks, unless something else was put in it.
-    async fn uninstall_hooks(&self) -> Result<bool, InstallHookError> {
-        let config_path = home().joined("hooks").joined("atuin.json");
-        json_hooks::uninstall_own(&config_path, self.name(), &json!({})).await
+    async fn hooks(&self) -> Result<HookSet, InstallHookError> {
+        json_hooks::installed(&config_path(), self.name()).await
     }
 
     /// `grok --resume <id>`. Grok Build finds the session across directories, and works in the
@@ -82,7 +96,10 @@ impl Harness for Grok {
 
     async fn locate(&self, id: &str) -> Option<PathBuf> {
         let (root, id) = (session::default_root(), id.to_owned());
-        resume::blocking(move || session::locate(&root, &id)).await
+        resume::blocking(move || {
+            host::locate(&host::default_root(), &id).or_else(|| session::locate(&root, &id))
+        })
+        .await
     }
 
     async fn rehydrate(&self, session: &RehydrateSession) -> Result<Rehydrated, RehydrateError> {
@@ -109,23 +126,28 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn install_hooks_writes_atuin_json_and_is_idempotent() {
+    async fn setting_the_hooks_writes_atuin_json_once() {
         let dir = tempfile::tempdir().unwrap();
         let env = MockEnv::install();
         env.set("GROK_HOME", dir.path());
         assert!(!has_installed_hooks());
 
-        let path = Grok.install_hooks().await.unwrap();
-        assert_eq!(path, dir.path().join("hooks").joined("atuin.json"));
+        assert_eq!(
+            Grok.change_hooks(HookChanges::exactly(HookSet::ALL)).await.unwrap(),
+            HookSet::HISTORY
+        );
         assert!(has_installed_hooks());
 
-        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let path = dir.path().join("hooks").joined("atuin.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
         for stage in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
             assert_eq!(parsed["hooks"][stage][0]["matcher"], "^Bash$");
         }
+        assert!(parsed["hooks"]["UserPromptSubmit"].is_null());
 
-        let second = Grok.install_hooks().await.unwrap_err();
-        assert!(matches!(second, InstallHookError::AlreadyInstalled));
+        Grok.change_hooks(HookChanges::exactly(HookSet::HISTORY)).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
     #[rstest]

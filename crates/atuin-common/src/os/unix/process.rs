@@ -108,6 +108,17 @@ pub fn is_alive(pid: Pid) -> bool {
     !matches!(process::test_kill_process(pid), Err(Errno::SRCH))
 }
 
+/// Convenience function for [converting] a [`u32`] PID into a [`Pid`] and checking if it's [alive].
+///
+/// If the [`u32`] doesn't fit in a [`Pid`], this function returns false.
+///
+/// [converting]: pid_from_u32
+/// [alive]: is_alive
+#[must_use]
+pub fn is_alive_u32(pid: u32) -> bool {
+    pid_from_u32(pid).is_some_and(is_alive)
+}
+
 /// Get when the process was started in seconds.
 pub fn process_start_time(pid: Pid) -> Option<u64> {
     let pid = sysinfo::Pid::from_u32(pid.as_raw_nonzero().get().unsigned_abs());
@@ -147,6 +158,60 @@ pub fn name(pid: Pid) -> Option<OsString> {
         return None;
     }
     Some(system.process(pid)?.name().to_owned())
+}
+
+/// Get the path of the executable that a process is running.
+///
+/// On Linux, the ` (deleted)` suffix that `/proc/<pid>/exe` appends for a deleted or replaced
+/// executable is stripped.
+#[must_use]
+pub fn exe(pid: Pid) -> Option<PathBuf> {
+    let pid = u32::try_from(pid.as_raw_pid()).ok()?;
+
+    if cfg!(target_os = "linux") {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(strip_deleted_suffix)
+    } else {
+        exe_generic(pid)
+    }
+}
+
+/// Get the path of the executable that the parent of this process is running.
+#[must_use]
+pub fn parent_exe() -> Option<PathBuf> {
+    process::getppid().and_then(exe)
+}
+
+/// Strips the ` (deleted)` suffix that Linux's `/proc/<pid>/exe` appends when the executable was
+/// removed or replaced after the process started.
+fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+    const SUFFIX: &[u8] = b" (deleted)";
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.ends_with(SUFFIX) {
+        let mut bytes = path.into_os_string().into_vec();
+        bytes.truncate(bytes.len() - SUFFIX.len());
+        PathBuf::from(OsString::from_vec(bytes))
+    } else {
+        path
+    }
+}
+
+/// Implementation of [`exe`] that works on all Unix-like systems.
+///
+/// Linux has a specific, more efficient implementation.
+fn exe_generic(pid: u32) -> Option<PathBuf> {
+    let pid = sysinfo::Pid::from_u32(pid);
+    let mut system = sysinfo::System::new();
+    if system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[pid]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always),
+    ) == 0
+    {
+        return None;
+    }
+    system.process(pid)?.exe().map(Into::into)
 }
 
 /// Implementation of [`cwd`] that works on all Unix-like systems.
@@ -218,8 +283,8 @@ mod tests {
 
     #[rstest]
     fn the_generic_lookup_reads_the_working_directory_too() {
-        // Linux takes the /proc route, so without this the portable route would go untested
-        // until it reached a platform that has no choice but to use it.
+        // Linux takes the /proc route, so without this test the portable route would go untested
+        // until it reached a platform that must use it.
         let dir = tempfile::tempdir().unwrap();
         let expected = AbsPathBuf::canonicalize(dir.path()).unwrap();
         let (mut child, _) = sleeper(dir.path());
@@ -256,6 +321,29 @@ mod tests {
         assert_eq!(settles_on(expected, || name(pid)).as_deref(), Some(expected));
     }
 
+    /// Both routes find the executable of this process, which no other process can replace while
+    /// the test runs.
+    #[rstest]
+    fn reads_the_executable_of_a_process() {
+        let expected = AbsPathBuf::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let pid = std::process::id();
+
+        let found = exe(pid_from_u32(pid).unwrap()).unwrap();
+        assert_eq!(AbsPathBuf::canonicalize(found).unwrap(), expected);
+        let generic = exe_generic(pid).unwrap();
+        assert_eq!(AbsPathBuf::canonicalize(generic).unwrap(), expected);
+    }
+
+    #[rstest]
+    fn a_process_that_has_gone_has_no_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, pid) = sleeper(dir.path());
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert_eq!(exe(pid), None);
+    }
+
     #[rstest]
     fn a_process_that_has_gone_has_no_working_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -274,5 +362,20 @@ mod tests {
     #[case::minus_one_if_wrapped(u32::MAX, None)]
     fn test_pid_from_u32(#[case] pid: u32, #[case] expected: Option<i32>) {
         assert_eq!(pid_from_u32(pid).map(Pid::as_raw_pid), expected);
+    }
+
+    #[rstest]
+    #[case::deleted(b"/usr/bin/atuin (deleted)", b"/usr/bin/atuin")]
+    #[case::non_utf8_deleted(b"/opt/\xff/atuin (deleted)", b"/opt/\xff/atuin")]
+    #[case::deleted_in_middle(b"/tmp/dir (deleted)/atuin", b"/tmp/dir (deleted)/atuin")]
+    fn strip_deleted_suffix_removes_only_the_proc_suffix(
+        #[case] input: &[u8],
+        #[case] expected: &[u8],
+    ) {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(input));
+        let expected = PathBuf::from(std::ffi::OsStr::from_bytes(expected));
+        assert_eq!(strip_deleted_suffix(path), expected);
     }
 }

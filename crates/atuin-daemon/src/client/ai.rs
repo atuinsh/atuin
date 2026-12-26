@@ -10,10 +10,10 @@ use super::{DaemonChannel, FromSettingsError};
 use crate::grpc::ai::agent::pb::{HarnessSession as AgentHarnessSession, Session as AiSession};
 use crate::grpc::ai::session::pb::ai_session_client::AiSessionClient as AiSessionServiceClient;
 use crate::grpc::ai::session::pb::{
-    GetSessionEvent, GetSessionRequest, ImportSessionsEvent, ImportSessionsRequest,
-    ListSessionsRequest, ProjectSyncedRequest, PushMessagesReply, PushMessagesRequest,
-    RebuildSessionsRequest, SearchSessionsMatch, SearchSessionsRequest, TailSessionsEvent,
-    TailSessionsRequest,
+    DeleteSessionsRequest, GetSessionEvent, GetSessionRequest, ImportSessionsEvent,
+    ImportSessionsRequest, ListSessionsRequest, ProjectSyncedRequest, PushMessagesReply,
+    PushMessagesRequest, RebuildSessionsRequest, SearchSessionsMatch, SearchSessionsRequest,
+    TailSessionsEvent, TailSessionsRequest,
 };
 use crate::grpc::request::ClientInterceptor;
 use crate::service::ActiveService;
@@ -79,6 +79,7 @@ impl AiClient {
         };
         let probe = ListSessionsRequest {
             filter: Some((&filter).into()),
+            selector: None,
         };
         match self.client.list_sessions(probe).await {
             Ok(_) => Ok(None),
@@ -99,8 +100,40 @@ impl AiClient {
     ) -> Result<tonic::Streaming<AiSession>> {
         let request = ListSessionsRequest {
             filter: Some(filter.into()),
+            selector: None,
         };
         Ok(self.client.list_sessions(request).await?.into_inner())
+    }
+
+    /// Candidates for a single selector. Callers resolve exact matches and ambiguity.
+    pub async fn session_candidates(
+        &mut self,
+        selector: &str,
+    ) -> Result<tonic::Streaming<AiSession>> {
+        let request = ListSessionsRequest {
+            filter: None,
+            selector: Some(selector.to_owned()),
+        };
+        Ok(self.client.list_sessions(request).await?.into_inner())
+    }
+
+    /// [`Self::list_sessions`], or `None` if the daemon is rebuilding AI sessions.
+    ///
+    /// Use this function in place of [`Self::wait_for_sessions`] when the caller can't wait for a
+    /// rebuild to finish.
+    pub async fn list_sessions_unless_rebuilding(
+        &mut self,
+        filter: &SessionFilter,
+    ) -> Result<Option<tonic::Streaming<AiSession>>> {
+        let request = ListSessionsRequest {
+            filter: Some(filter.into()),
+            selector: None,
+        };
+        match self.client.list_sessions(request).await {
+            Ok(response) => Ok(Some(response.into_inner())),
+            Err(status) if crate::grpc::ai::session::is_rebuilding(&status) => Ok(None),
+            Err(status) => Err(status.into()),
+        }
     }
 
     /// Stream one session: the first event carries the [`AiSession`], each event after it a message.
@@ -112,6 +145,28 @@ impl AiClient {
             session: Some(session.into()),
         };
         Ok(self.client.get_session(request).await?.into_inner())
+    }
+
+    /// Delete specific personal threads or one message. A dry run only validates the selection.
+    pub async fn delete_sessions(
+        &mut self,
+        sessions: &[HarnessSession],
+        message_id: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Option<String>> {
+        let request = DeleteSessionsRequest {
+            sessions: sessions.iter().cloned().map(Into::into).collect(),
+            message_id: message_id.map(str::to_owned),
+            dry_run,
+        };
+        let response = self.client.delete_sessions(request).await.map_err(|status| {
+            if status.code() == tonic::Code::Unimplemented {
+                eyre::eyre!("restart the Atuin daemon with a version that supports thread deletion")
+            } else {
+                eyre::eyre!("{}", status.message())
+            }
+        })?;
+        Ok(response.into_inner().resolved_message_id)
     }
 
     /// Follow sessions and messages as they are recorded. `harness` filters to one harness when set.
@@ -211,12 +266,11 @@ impl AiClient {
 #[cfg(all(test, unix))]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use rstest::rstest;
     use tokio::net::UnixListener;
-    use tokio::sync::watch;
+    use tokio::sync::{mpsc, watch};
     use tokio_stream::wrappers::UnixListenerStream;
     use tonic::transport::Server;
 
@@ -270,19 +324,24 @@ mod tests {
     #[tokio::test]
     async fn waits_out_a_rebuild_over_the_wire() {
         let (mut client, state, _dir) = serve(StoreState::Recovering).await;
-        let notices = Arc::new(AtomicUsize::new(0));
-        let counter = notices.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let wait = tokio::spawn(async move {
             client
                 .wait_for_sessions(|progress| {
                     // The test's store replays nothing: the daemon reports that it has none to.
                     assert_eq!(progress, (0, 0));
-                    counter.fetch_add(1, Ordering::SeqCst);
+                    let _ = tx.send(());
                 })
                 .await
         });
 
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        // Probed at once, then after 250ms: each probe that finds it rebuilding reports.
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("each wait reports its progress")
+                .expect("each wait reports its progress");
+        }
         assert!(!wait.is_finished(), "returned while the daemon was rebuilding");
 
         state.send_replace(StoreState::Ready);
@@ -291,8 +350,6 @@ mod tests {
             .expect("returns once the rebuild ends")
             .unwrap()
             .unwrap();
-        // Probed at once, then after 250ms: each probe that finds it rebuilding reports.
-        assert!(notices.load(Ordering::SeqCst) >= 2, "each wait reports its progress");
     }
 
     #[rstest]
@@ -308,15 +365,27 @@ mod tests {
         assert!(!announced);
     }
 
-    /// The status a probe reads without waiting: rebuilding (with its progress) until the
-    /// rebuild ends, then not.
+    /// A listing that can't wait gets `None` during a rebuild, and gets the sessions once the
+    /// rebuild is over.
     #[rstest]
     #[tokio::test]
-    async fn reads_the_rebuild_status_without_waiting() {
+    async fn lists_sessions_unless_rebuilding() {
+        use atuin_client::ai_session::{HarnessKind, HarnessSession, SessionFilter};
+        use futures::TryStreamExt as _;
+
         let (mut client, state, _dir) = serve(StoreState::Recovering).await;
-        // The test's store replays nothing: the daemon reports that it has none to.
-        assert_eq!(client.rebuild_status().await.unwrap(), Some((0, 0)));
+        let filter = SessionFilter::default();
+        assert!(client.list_sessions_unless_rebuilding(&filter).await.unwrap().is_none());
+
         state.send_replace(StoreState::Ready);
-        assert_eq!(client.rebuild_status().await.unwrap(), None);
+        let handle = HarnessSession {
+            harness: HarnessKind::Amp,
+            session: "T-1".to_owned().into(),
+        };
+        let line = r#"{"v":1,"id":"m1","role":"user","content":[{"type":"text","text":"hi"}]}"#;
+        client.push_messages(handle, vec![vec![line.to_owned()]], Origin::Live).await.unwrap();
+        let sessions = client.list_sessions_unless_rebuilding(&filter).await.unwrap();
+        let sessions: Vec<_> = sessions.expect("ready").try_collect().await.unwrap();
+        assert_eq!(sessions.len(), 1);
     }
 }
