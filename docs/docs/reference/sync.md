@@ -84,3 +84,12 @@ the corresponding flag and Atuin asks for it through `stdin`.
 ```shell
 atuin logout
 ```
+
+## Who am I
+
+```shell
+atuin whoami
+```
+
+Prints the server you are logged in to and your username on it. If you are not logged in, the
+command fails and tells you to run `atuin login`.
