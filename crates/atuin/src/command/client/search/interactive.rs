@@ -1285,22 +1285,88 @@ impl State {
             inner_width: input_chunk.width.into(),
         };
 
-        let header_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints::<&[Constraint]>(
-                [Constraint::Ratio(1, 5), Constraint::Ratio(3, 5), Constraint::Ratio(1, 5)]
-                    .as_ref(),
-            )
-            .split(header_chunk);
-
         let title = self.build_title(settings, theme);
-        f.render_widget(title, header_chunks[0]);
+        let help = self.build_help(settings, true);
+        let stats_line = self.build_stats();
+        let show_shell_filter = !show_tabs && self.tab_index == 0;
+        let short_help = if show_shell_filter {
+            self.build_help(settings, false)
+        } else {
+            Line::default()
+        };
+        let shell_status = if show_shell_filter {
+            self.shell_filter_status()
+        } else {
+            Line::default()
+        };
+        let [title_chunk, help_chunk, status_chunk, stats_chunk] = if show_shell_filter {
+            // Reserve room for the original exit, edit and Enter hints before the shell
+            // status. The version and history count yield space on narrow terminals.
+            let width = header_chunk.width;
+            let line_width = |line: &Line<'_>| u16::try_from(line.width()).unwrap_or(u16::MAX);
+            let min_help_width = line_width(&short_help);
+            let status_width = line_width(&shell_status)
+                .saturating_add(1)
+                .min(width.saturating_sub(min_help_width));
+            let title_width = line_width(&title).saturating_add(1);
+            let title_width = if width.saturating_sub(min_help_width.saturating_add(status_width))
+                >= title_width
+            {
+                title_width
+            } else {
+                0
+            };
+            let stats_width = if stats_line.spans.is_empty() {
+                0
+            } else {
+                line_width(&stats_line).saturating_add(1)
+            };
+            let remaining = width.saturating_sub(title_width.saturating_add(status_width));
+            let stats_width = if remaining >= line_width(&help).saturating_add(stats_width) {
+                stats_width
+            } else {
+                0
+            };
+            Layout::horizontal([
+                Constraint::Length(title_width),
+                Constraint::Min(0),
+                Constraint::Length(status_width),
+                Constraint::Length(stats_width),
+            ])
+            .areas(header_chunk)
+        } else {
+            Layout::horizontal([
+                Constraint::Ratio(1, 5),
+                Constraint::Ratio(3, 5),
+                Constraint::Length(0),
+                Constraint::Ratio(1, 5),
+            ])
+            .areas(header_chunk)
+        };
 
-        let help = self.build_help(settings, theme, !show_tabs);
-        f.render_widget(help, header_chunks[1]);
-
-        let stats_tab = self.build_stats(theme);
-        f.render_widget(stats_tab, header_chunks[2]);
+        let annotation = Style::from_crossterm(theme.as_style(Meaning::Annotation));
+        f.render_widget(title, title_chunk);
+        let help = if show_shell_filter && help.width() > usize::from(help_chunk.width) {
+            short_help
+        } else {
+            help
+        };
+        f.render_widget(
+            Paragraph::new(help).style(annotation).alignment(if show_shell_filter {
+                Alignment::Left
+            } else {
+                Alignment::Center
+            }),
+            help_chunk,
+        );
+        f.render_widget(
+            Paragraph::new(shell_status).style(annotation).alignment(Alignment::Right),
+            status_chunk,
+        );
+        f.render_widget(
+            Paragraph::new(stats_line).style(annotation).alignment(Alignment::Right),
+            stats_chunk,
+        );
 
         if warning_height > 0 {
             f.render_widget(warnings, warning_chunk);
@@ -1500,23 +1566,12 @@ impl State {
         ])
     }
 
-    fn build_help(
-        &self,
-        settings: &Settings,
-        theme: &Theme,
-        show_shell_filter: bool,
-    ) -> Paragraph<'_> {
-        let line = match self.tab_index {
+    fn build_help(&self, settings: &Settings, include_inspect: bool) -> Line<'static> {
+        match self.tab_index {
             0 => {
                 let mut spans = vec![
                     Span::styled("<esc>", Style::default().add_modifier(Modifier::BOLD)),
                     Span::raw(": exit, "),
-                ];
-                if show_shell_filter {
-                    spans.extend(self.shell_filter_status().spans);
-                    spans.push(Span::raw(", "));
-                }
-                spans.extend([
                     Span::styled("<tab>", Style::default().add_modifier(Modifier::BOLD)),
                     Span::raw(": edit, "),
                     Span::styled("<enter>", Style::default().add_modifier(Modifier::BOLD)),
@@ -1525,23 +1580,20 @@ impl State {
                     } else {
                         ": edit"
                     }),
-                    Span::raw(", "),
-                    Span::styled("<ctrl-o>", Style::default().add_modifier(Modifier::BOLD)),
-                    Span::raw(": inspect"),
-                ]);
+                ];
+                if include_inspect {
+                    spans.extend([
+                        Span::raw(", "),
+                        Span::styled("<ctrl-o>", Style::default().add_modifier(Modifier::BOLD)),
+                        Span::raw(": inspect"),
+                    ]);
+                }
                 Line::from(spans)
             }
             // The inspector has its own contextual guide at the bottom.
             1 => Line::default(),
             _ => unreachable!("invalid tab index"),
-        };
-        Paragraph::new(line)
-            .style(Style::from_crossterm(theme.as_style(Meaning::Annotation)))
-            .alignment(if show_shell_filter {
-                Alignment::Left
-            } else {
-                Alignment::Center
-            })
+        }
     }
 
     fn build_warnings(&self, settings: &Settings, theme: &Theme) -> Text<'static> {
@@ -1599,12 +1651,9 @@ impl State {
         .left_aligned()
     }
 
-    fn build_stats(&self, theme: &Theme) -> Paragraph<'_> {
-        Paragraph::new(Text::from(Span::raw(
-            self.history_count.map_or_else(String::new, |count| format!("history count: {count}")),
-        )))
-        .style(Style::from_crossterm(theme.as_style(Meaning::Annotation)))
-        .alignment(Alignment::Right)
+    fn build_stats(&self) -> Line<'static> {
+        self.history_count
+            .map_or_else(Line::default, |count| Line::from(format!("history count: {count}")))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3001,7 +3050,9 @@ mod tests {
     }
 
     #[rstest]
+    #[case::bash(vec!["bash".to_owned()], "shell: bash")]
     #[case::filtered(vec!["powershell".to_owned()], "shell: powershell")]
+    #[case::multiple(vec!["bash".to_owned(), "zsh".to_owned()], "shell: bash,zsh")]
     #[case::all(Vec::new(), "shell: all")]
     #[case::untagged(vec![String::new()], "shell: untagged")]
     fn shell_filter_is_visible_in_search(
@@ -3009,6 +3060,8 @@ mod tests {
         #[case] shells: Vec<String>,
         #[case] expected: &str,
         #[values(true, false)] show_tabs: bool,
+        #[values(80, 100, 140)] width: u16,
+        #[values(true, false)] enter_accept: bool,
     ) {
         use atuin_common::filter::OrFilter;
 
@@ -3017,11 +3070,12 @@ mod tests {
             style: Style::Full,
             show_help: true,
             show_tabs,
+            enter_accept,
             ..Settings::utc()
         };
         let mut themes = ThemeManager::builtin_only();
         let theme = themes.load_theme("default");
-        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
         terminal.draw(|f| state.draw(f, &[], None, None, &settings, theme, false)).unwrap();
         let buffer = terminal.backend().buffer();
         let screen = (0..buffer.area.height)
@@ -3031,6 +3085,21 @@ mod tests {
         eprintln!("{screen}");
         assert!(screen.contains(expected), "{screen}");
         assert!(screen.contains("<ctrl-t>"), "{screen}");
+        let enter_hint = if enter_accept {
+            "<enter>: run"
+        } else {
+            "<enter>: edit"
+        };
+        assert!(screen.contains(enter_hint), "{screen}");
+        assert!(screen.contains("<tab>: edit"), "{screen}");
+        assert!(screen.contains("<esc>: exit"), "{screen}");
+        if !show_tabs && width == 80 {
+            assert!(!screen.contains("<ctrl-o"), "{screen}");
+        }
+        if width == 140 {
+            assert!(screen.contains("<ctrl-o>: inspect"), "{screen}");
+            assert!(screen.contains("history count:"), "{screen}");
+        }
     }
 
     #[rstest]
