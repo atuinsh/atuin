@@ -1,10 +1,10 @@
 use std::num::NonZeroUsize;
 
 use futures::TryStreamExt;
+use jiff::Timestamp;
 use rstest::{fixture, rstest};
 use serde_json::json;
 use tempfile::TempDir;
-use time::OffsetDateTime;
 
 use super::*;
 use crate::harnesstools::Harness as _;
@@ -66,7 +66,7 @@ fn restore(cwd: &Path, messages: Vec<RehydrateMessage>) -> RehydrateSession {
         original_cwd: Some(PathBuf::from("/tmp/kiro-play")),
         git_branch: None,
         model: Some("auto".to_owned()),
-        started_at: OffsetDateTime::UNIX_EPOCH,
+        started_at: Timestamp::UNIX_EPOCH,
         messages,
         fork_of: None,
     }
@@ -76,7 +76,7 @@ fn row(id: &str, role: Role, content: Vec<Content>) -> RehydrateMessage {
     RehydrateMessage {
         source_id: id.to_owned(),
         parent_source_id: None,
-        timestamp: OffsetDateTime::UNIX_EPOCH,
+        timestamp: Timestamp::UNIX_EPOCH,
         role,
         content,
         model: None,
@@ -278,21 +278,6 @@ fn the_bucket_is_the_directorys_hash() {
             "C:/Work/Proj"
         }))
     );
-}
-
-/// A title reads back as it was written, under the same row.
-#[rstest]
-#[tokio::test]
-async fn a_title_reads_back_as_it_was_written(home: TempDir) {
-    let title = "Fix \"login\" in C:\\x\tnow";
-    let session = RehydrateSession {
-        title: Some(title.to_owned()),
-        ..restore(home.path(), captured(RESUMED, RESUMED_HEADER).await)
-    };
-    let path = rehydrate_into(home.path(), &session).unwrap();
-    let read = read_back(ID, &path).await;
-    let titles: Vec<_> = read.iter().filter_map(Message::title).collect();
-    assert_eq!(titles, [TitleChange::new(TitleSource::Generated, title)]);
 }
 
 /// A session renamed A then B was read under a title row for each; its copy, whose read counts

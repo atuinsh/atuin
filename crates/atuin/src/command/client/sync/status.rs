@@ -30,6 +30,7 @@ pub async fn run(settings: &Arc<Settings>) -> Result<()> {
     println!("{}\n", fl!("sync-status-version", version = VERSION, sha = SHA));
 
     println!("{}", fl!("sync-status-local").green());
+    println!("{}", fl!("sync-status-mode", mode = settings.sync.mode.as_str()));
 
     if settings.auto_sync {
         println!(
@@ -43,7 +44,10 @@ pub async fn run(settings: &Arc<Settings>) -> Result<()> {
             "{}",
             fl!(
                 "sync-status-last-sync",
-                time = last_sync.to_offset(settings.timezone.0).to_string()
+                time = last_sync
+                    .to_zoned_datetime(settings.timezone.time_zone())
+                    .strftime("%Y-%m-%d %H:%M:%S%.f %:z")
+                    .to_string()
             )
         );
     }

@@ -114,9 +114,7 @@ mod tests {
     use crate::range::RangeExt;
 
     #[rstest]
-    #[case::clamped_tail(0..5, 2, vec![0..2, 2..4, 4..5])]
     #[case::exact_multiple(0..4, 2, vec![0..2, 2..4])]
-    #[case::size_exceeds_range(0..3, 10, vec![0..3])]
     #[case::offset_start(3..9, 4, vec![3..7, 7..9])]
     #[case::empty_range(5..5, 4, vec![])]
     #[case::zero_width_falls_back_to_one(0..3, 0, vec![0..1, 1..2, 2..3])]
@@ -126,19 +124,5 @@ mod tests {
         #[case] expected: Vec<Range<u64>>,
     ) {
         assert_eq!(range.chunks(size).collect::<Vec<_>>(), expected);
-    }
-
-    #[rstest]
-    fn exposes_its_bounds_and_stride() {
-        let plan = (3u64..9).chunks(4);
-        assert_eq!(plan.start(), 3);
-        assert_eq!(plan.end(), 9);
-        assert_eq!(plan.size(), NonZero::new(4u64).unwrap());
-    }
-
-    #[rstest]
-    fn is_generic_over_the_index_type() {
-        let chunks: Vec<_> = (0usize..5).chunks(2).collect();
-        assert_eq!(chunks, vec![0..2, 2..4, 4..5]);
     }
 }

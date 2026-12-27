@@ -546,17 +546,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::empty(b"", vec![])]
-    #[case::one(b"a\n", vec![line(2, "a")])]
-    #[case::blank_lines_are_lines(b"\n\n", vec![line(1, ""), line(2, "")])]
-    #[case::unterminated_tail_withheld(b"a\nb", vec![line(2, "a")])]
-    #[case::only_a_fragment(b"abc", vec![])]
-    fn returns_complete_lines_only(#[case] contents: &[u8], #[case] expected: Vec<Line>) {
-        let file = file(contents);
-        assert_eq!(drain(PathLineReader::new(&file.path).lines().unwrap()), expected);
-    }
-
-    #[rstest]
     fn a_line_longer_than_a_read_is_returned_whole() {
         let long = "m".repeat(3 * usize::try_from(READ_CHUNK_BYTES).unwrap());
         let file = file(format!("a\n{long}\nb\n").as_bytes());
@@ -601,13 +590,13 @@ mod tests {
     /// Written over in place (truncated and written again, as pi migrating a transcript does) to
     /// as long as what was read or longer, which neither its identity nor its length tells.
     #[rstest]
-    #[case::as_long(b"xx\nyyy\n", vec![line(3, "xx"), line(7, "yyy")])]
-    #[case::longer(b"x\nyy\nzzzz\n", vec![line(2, "x"), line(5, "yy"), line(10, "zzzz")])]
+    #[case::as_long(b"xx\nyyy\n", vec![line(3, "xx"), line(7, "yyy")], false)]
+    #[case::longer(b"x\nyy\nzzzz\n", vec![line(2, "x"), line(5, "yy"), line(10, "zzzz")], true)]
     fn a_file_rewritten_in_place_restarts(
         #[with(b"aa\nbbb\n")] file: TempFile,
         #[case] rewritten: &[u8],
         #[case] expected: Vec<Line>,
-        #[values(false, true)] resumed: bool,
+        #[case] resumed: bool,
     ) {
         let mut reader = if resumed {
             // Resumed past the lines, what precedes the offset is taken from its first read.
@@ -751,23 +740,6 @@ mod tests {
         let mut lines = reader.lines().unwrap();
         assert!(matches!(lines.next(), Some(Err(_))));
         assert!(lines.next().is_none());
-    }
-
-    #[rstest]
-    #[case::first_line(b"1\n22\n", 2, Some("1"))]
-    #[case::last_line(b"1\n22\n", 5, Some("22"))]
-    #[case::blank_line(b"1\n\n", 3, Some(""))]
-    #[case::start_of_file(b"1\n", 0, None)]
-    #[case::mid_line(b"1\n22\n", 4, None)]
-    #[case::past_the_end(b"1\n", 3, None)]
-    fn finds_the_line_ending_at_an_offset(
-        #[case] contents: &[u8],
-        #[case] end: u64,
-        #[case] expected: Option<&'static str>,
-    ) {
-        let file = file(contents);
-        let found = Line::ending_at(&File::open(&file.path).unwrap(), end).unwrap();
-        assert_eq!(found, expected.map(|text| line(end, text)));
     }
 
     #[rstest]

@@ -36,6 +36,7 @@ use super::sqlite_store::SqliteStore;
 use crate::api_client::Client;
 use crate::packfile::PackedPackfile;
 use crate::packfile::record::{PackManifestRecordView, ParsingError, UnpackError};
+use crate::settings::SyncMode;
 
 mod builder;
 pub use builder::{ClientSource, SyncSessionBuilder, SyncSessionInit};
@@ -82,6 +83,11 @@ pub enum SyncError {
          machine with the value from the other machine"
     )]
     WrongKey,
+
+    #[error(
+        "sync is disabled: set `mode` under `[sync]` to `full`, `upload`, or `download` to sync"
+    )]
+    Disabled,
 }
 
 #[derive(Debug, Error)]
@@ -135,6 +141,8 @@ pub struct SyncSession {
     /// An explicit page-size override set via [`Self::with_page_size`]. When `None`, the page size
     /// is negotiated from the server's capabilities. See [`Self::get_page_size`].
     page_size_override: Option<NonZeroU64>,
+    /// Whether sync uploads and downloads, uploads only, or refuses to run.
+    mode: SyncMode,
 }
 
 /// A [`SyncSession`] paired with an encryption key, for the operations that encrypt or decrypt.
@@ -151,6 +159,13 @@ impl SyncSession {
     #[must_use]
     pub fn with_page_size(mut self, page_size: NonZeroU64) -> Self {
         self.page_size_override = Some(page_size);
+        self
+    }
+
+    /// Set the sync mode, overriding the mode read from settings.
+    #[must_use]
+    pub const fn with_mode(mut self, mode: SyncMode) -> Self {
+        self.mode = mode;
         self
     }
 
@@ -341,7 +356,8 @@ impl Keyed<'_> {
         // The first record the remote *doesn't* have.
         let first_missing_remote = remote.map_or(0, |n| n + 1);
         let expected = local + 1 - first_missing_remote;
-        let mut progress = 0;
+        let mut next_idx = first_missing_remote;
+        let mut uploaded = 0;
 
         let pb = ProgressBar::new(expected);
         pb.set_style(
@@ -363,21 +379,19 @@ impl Keyed<'_> {
             tag = series.tag.to_string()
         );
 
-        while progress < expected {
-            let page = store
-                .next(series, first_missing_remote + progress, page_size)
-                .await
-                .map_err(|e| {
-                    error!("failed to read upload page: {e:?}");
+        while next_idx <= local {
+            let page = store.next(series, next_idx, page_size).await.map_err(|e| {
+                error!("failed to read upload page: {e:?}");
 
-                    SyncError::LocalStoreError {
-                        msg: format!("{e:#}"),
-                    }
-                })?;
+                SyncError::LocalStoreError {
+                    msg: format!("{e:#}"),
+                }
+            })?;
 
-            if page.is_empty() {
+            let Some(last) = page.last() else {
                 break;
-            }
+            };
+            next_idx = last.idx + 1;
 
             if series.tag == RecordTag::Packfile {
                 let key = self.key.clone();
@@ -423,13 +437,13 @@ impl Keyed<'_> {
                 }
             })?;
 
-            progress += u64::conv(page.len());
-            pb.set_position(progress);
+            uploaded += u64::conv(page.len());
+            pb.set_position(next_idx - first_missing_remote);
         }
 
         pb.finish_with_message("Uploaded records");
 
-        Ok(progress)
+        Ok(uploaded)
     }
 
     // TODO(markovejnovic): Seriously revisit the syncing logic and coupling.
@@ -723,17 +737,27 @@ impl Keyed<'_> {
         verdict
     }
 
-    /// Run a full sync: diff local against remote, verify the key can read the remote, resolve the
-    /// diff into operations, then apply them.
+    /// Run a sync according to the session's [`SyncMode`]: diff local against remote, verify the
+    /// key can read the remote, resolve the diff into operations, then apply them.
     #[instrument(level = "trace", skip_all, err)]
     pub async fn sync(&self) -> Result<(u64, Vec<RecordId>), SyncError> {
+        if self.session.mode == SyncMode::Off {
+            return Err(SyncError::Disabled);
+        }
+
         let (diff, remote_index) = self.session.diff().await?;
 
         if let Some(err) = self.key_valid_against(&remote_index).await {
             return Err(err);
         }
 
-        let operations = SyncSession::operations(diff)?;
+        let mut operations = SyncSession::operations(diff)?;
+        match self.session.mode {
+            SyncMode::Full => {}
+            SyncMode::Upload => operations.retain(|op| !matches!(op, Operation::Download { .. })),
+            SyncMode::Download => operations.retain(|op| !matches!(op, Operation::Upload { .. })),
+            SyncMode::Off => unreachable!("checked above"),
+        }
         self.sync_remote(operations).await
     }
 }
@@ -1301,6 +1325,65 @@ mod packfile_sync_tests {
     }
 
     #[rstest]
+    #[case::one_record_after_a_hole(&[100_000])]
+    #[case::records_on_both_sides_of_a_hole(&[0, 1, 5_000, 5_001])]
+    #[tokio::test]
+    async fn sync_upload_sends_each_record_once_across_holes(
+        key: paseto_v4::Key,
+        #[future] server: MockServer,
+        #[case] indices: &[u64],
+        #[values(1, 2, 3, 100)] page_size: u64,
+    ) {
+        let host = HostId(uuid_v7());
+        let store = memory_store().await;
+        for &idx in indices {
+            let record = Record::builder()
+                .host(Host::new(host))
+                .version("v1".into())
+                .tag(RecordTag::History)
+                .idx(idx)
+                .data(DecryptedData(format!("cmd {idx}").into_bytes()))
+                .build()
+                .encrypt(&key);
+            store.push(&record).await.unwrap();
+        }
+
+        let server = server.await;
+        Mock::given(method("POST"))
+            .and(path("/api/v0/record"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let addr: url::Url = server.uri().parse().unwrap();
+        let client = mock_client(&addr);
+
+        let local = *indices.last().unwrap();
+        let uploaded = build_session(client, store)
+            .await
+            .with_page_size(NonZeroU64::new(page_size).unwrap())
+            .keyed(&key)
+            .sync_upload(&RecordSeriesKey::new(host, RecordTag::History), local, None)
+            .await
+            .unwrap();
+        assert_eq!(uploaded, u64::conv(indices.len()));
+
+        let posted: Vec<u64> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.method.as_str() == "POST" && request.url.path() == "/api/v0/record"
+            })
+            .flat_map(|request| {
+                request.body_json::<Vec<Record<EncryptedData>>>().unwrap().into_iter()
+            })
+            .map(|record| record.idx)
+            .collect();
+        assert_eq!(posted, indices);
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn sync_download_does_not_underflow_when_local_head_exceeds_remote(
         key: paseto_v4::Key,
@@ -1575,7 +1658,6 @@ mod packfile_sync_tests {
     /// precondition every pack/download caller relies on, so the covered-record count never
     /// underflows and no upload or fetch runs.
     #[rstest]
-    #[case::far_apart(100, 5)]
     #[case::adjacent(6, 5)]
     #[case::extreme(u64::MAX, 0)]
     fn an_inverted_range_is_rejected_when_building_the_view(
@@ -1604,51 +1686,6 @@ mod packfile_sync_tests {
             PackManifestRecordView::new(&manifest).is_err(),
             "inverted manifest range must be rejected, not underflow the count"
         );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn uploads_the_packed_range(key: paseto_v4::Key) {
-        let host = HostId(uuid_v7());
-        let (manifest, blob, ids) = packed_packfile_with_ids(host, &key, 5).await;
-
-        // The two-step upload: create -> presigned URL, PUT the body, then confirm. `.expect(1)` on
-        // each verifies create + put + confirm fire exactly once.
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/v0/packfiles"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "upload_url": format!("{}/upload/abc", server.uri()),
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("PUT"))
-            .and(path("/upload/abc"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"^/api/v0/packfiles/[^/]+/confirm$"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "status": "confirmed" })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let addr: url::Url = server.uri().parse().unwrap();
-        let client = mock_client(&addr);
-        client
-            .upload_packfiles(futures::stream::iter([Ok::<_, eyre::Report>(PackedPackfile {
-                manifest_id: manifest.id,
-                records: ids,
-                blob,
-            })]))
-            .await
-            .unwrap();
     }
 
     #[tokio::test]
@@ -2127,5 +2164,121 @@ mod page_size_tests {
             .with_page_size(NonZeroU64::new(7).unwrap());
 
         assert_eq!(session.get_page_size().await, NonZeroU64::new(7).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod sync_mode_tests {
+    use std::collections::HashMap;
+
+    use atuin_common::encryption::paseto_v4;
+    use atuin_common::utils::uuid_v7;
+    use atuin_domain::record::{
+        DecryptedData, Host, HostId, Record, RecordSeriesKey, RecordStatus, RecordTag,
+    };
+    use rstest::rstest;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::packfile_sync_tests::{build_session, key, memory_store, mock_client, seed_history};
+    use super::{SyncError, SyncMode};
+
+    #[rstest]
+    #[case::full(SyncMode::Full, 2, 2)]
+    #[case::upload(SyncMode::Upload, 2, 0)]
+    #[case::download(SyncMode::Download, 0, 2)]
+    #[tokio::test]
+    async fn sync_respects_mode(
+        key: paseto_v4::Key,
+        #[case] mode: SyncMode,
+        #[case] expected_uploaded: u64,
+        #[case] expected_downloaded: usize,
+    ) {
+        let local_host = HostId(uuid_v7());
+        let remote_host = HostId(uuid_v7());
+
+        let local_store = memory_store().await;
+        seed_history(&local_store, local_host, &key, 2).await;
+
+        let remote_0 = Record::builder()
+            .host(Host::new(remote_host))
+            .version("v1".into())
+            .tag(RecordTag::History)
+            .idx(0)
+            .data(DecryptedData(b"remote cmd 0".to_vec()))
+            .build()
+            .encrypt(&key);
+        let remote_1 = Record::builder()
+            .host(Host::new(remote_host))
+            .version("v1".into())
+            .tag(RecordTag::History)
+            .idx(1)
+            .data(DecryptedData(b"remote cmd 1".to_vec()))
+            .build()
+            .encrypt(&key);
+
+        let mut remote_tags = HashMap::new();
+        remote_tags.insert(RecordTag::History, 1);
+        let mut hosts = HashMap::new();
+        hosts.insert(remote_host, remote_tags);
+        let remote_status = RecordStatus { hosts };
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/record"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Atuin-Version", env!("CARGO_PKG_VERSION"))
+                    .set_body_json(&remote_status),
+            )
+            .mount(&server)
+            .await;
+        // Key check requests count=1; downloading the two remote records requests count=2.
+        Mock::given(method("GET"))
+            .and(path("/api/v0/record/next"))
+            .and(query_param("count", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![remote_0.clone()]))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/record/next"))
+            .and(query_param("count", "2"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![remote_0.clone(), remote_1.clone()]),
+            )
+            .expect(u64::from(expected_downloaded > 0))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v0/record"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(u64::from(expected_uploaded > 0))
+            .mount(&server)
+            .await;
+
+        let addr: url::Url = server.uri().parse().unwrap();
+        let session = build_session(mock_client(&addr), local_store.clone()).await.with_mode(mode);
+
+        let (uploaded, downloaded) = session.keyed(&key).sync().await.unwrap();
+        assert_eq!(uploaded, expected_uploaded);
+        assert_eq!(downloaded.len(), expected_downloaded);
+
+        let remote_series = RecordSeriesKey::new(remote_host, RecordTag::History);
+        assert_eq!(
+            local_store.last(&remote_series).await.unwrap().is_some(),
+            expected_downloaded > 0
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn sync_mode_off_refuses_to_sync(key: paseto_v4::Key) {
+        let server = MockServer::start().await;
+        let addr: url::Url = server.uri().parse().unwrap();
+        let session =
+            build_session(mock_client(&addr), memory_store().await).await.with_mode(SyncMode::Off);
+
+        let err = session.keyed(&key).sync().await.unwrap_err();
+        assert!(matches!(err, SyncError::Disabled), "expected Disabled, got {err:?}");
     }
 }

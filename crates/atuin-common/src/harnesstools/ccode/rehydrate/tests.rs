@@ -2,10 +2,10 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
 use futures::TryStreamExt;
+use jiff::Timestamp;
 use rstest::{fixture, rstest};
 use serde_json::json;
 use tempfile::TempDir;
-use time::OffsetDateTime;
 
 use super::*;
 use crate::harnesstools::ccode::session::{CcodeMessage, CcodeSession};
@@ -29,7 +29,7 @@ fn captured(jsonl: &str) -> Vec<RehydrateMessage> {
             Some(RehydrateMessage {
                 source_id: m.id()?.to_string(),
                 parent_source_id: m.parent_id().map(|p| p.to_string()),
-                timestamp: m.timestamp().unwrap_or(OffsetDateTime::UNIX_EPOCH),
+                timestamp: m.timestamp().unwrap_or(Timestamp::UNIX_EPOCH),
                 role: m.role(),
                 content: m.content(),
                 model: m.model(),
@@ -52,7 +52,7 @@ fn session(id: &str, cwd: &Path, messages: Vec<RehydrateMessage>) -> RehydrateSe
         original_cwd: Some(PathBuf::from("/elsewhere/proj")),
         git_branch: Some("main".to_owned()),
         model: None,
-        started_at: OffsetDateTime::UNIX_EPOCH,
+        started_at: Timestamp::UNIX_EPOCH,
         messages,
         fork_of: None,
     }
@@ -316,7 +316,7 @@ fn message(id: &str, parent: Option<&str>, role: Role, content: Vec<Content>) ->
     RehydrateMessage {
         source_id: id.to_owned(),
         parent_source_id: parent.map(str::to_owned),
-        timestamp: OffsetDateTime::UNIX_EPOCH,
+        timestamp: Timestamp::UNIX_EPOCH,
         role,
         content,
         model: None,
@@ -515,14 +515,14 @@ fn a_system_line_with_text_above_attachments_is_no_boundary(projects: TempDir) {
 /// trailing separator (a line recorded in the original directory itself once came out as
 /// `…/dir/`, and so did a session resumed in a `$PWD` ending in one).
 #[rstest]
-#[case::same_directory("/elsewhere/proj", "")]
-#[case::subdirectory("/elsewhere/proj/sub", "sub")]
-#[case::elsewhere("/unrelated", "")]
+#[case::same_directory("/elsewhere/proj", "", false)]
+#[case::subdirectory("/elsewhere/proj/sub", "sub", false)]
+#[case::elsewhere("/unrelated", "", true)]
 fn line_directories_have_no_trailing_separator(
     projects: TempDir,
     #[case] recorded: &str,
     #[case] expected_sub: &str,
-    #[values(false, true)] pwd_with_slash: bool,
+    #[case] pwd_with_slash: bool,
 ) {
     std::fs::create_dir_all(projects.path().join("here/sub")).unwrap();
     let here = projects.path().join("here");

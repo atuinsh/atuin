@@ -1,15 +1,14 @@
 use std::num::{NonZeroU8, NonZeroU64};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_full::{DebounceEventResult, NoCache, new_debouncer_opt};
+use notify::RecursiveMode;
 
 use super::poller::TreeWatcherPoller;
 use super::stat::StatPoller;
 use super::tracker::FileTracker;
 use super::walk::WalkPoller;
-use super::{TreeWatcher, TreeWatcherError};
+use super::{TreeWatcher, TreeWatcherError, backend};
 use crate::path::AbsPathBuf;
 use crate::sync::BlockingPool;
 use crate::time::NonZeroDuration;
@@ -127,42 +126,48 @@ where
     }
 
     /// Start watching `root`, yielding each regular file the [`filter`](Self::filter) accepts.
+    ///
+    /// If filesystem notifications are unavailable, full scans run at the shorter of the
+    /// [scan interval](Self::scan_interval) and the [content poll interval](Self::content_poll_interval).
     pub fn watch(self, root: impl AsRef<Path>) -> Result<TreeWatcher, TreeWatcherError> {
         let root = AbsPathBuf::canonicalize(root)?.into_path_buf();
         if !root.is_dir() {
             return Err(TreeWatcherError::NotADirectory(root));
         }
 
-        let (tx, rx) = flume::unbounded();
         let mode = if self.recursive {
             RecursiveMode::Recursive
         } else {
             RecursiveMode::NonRecursive
         };
 
-        let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, _>(
-            self.debounce_timeout.get(),
-            None,
-            move |result: DebounceEventResult| {
-                let _ = tx.send(result);
-            },
-            NoCache,
-            notify::Config::default(),
-        )?;
-        debouncer.watch(&root, mode)?;
+        let notifications = backend::watch(&root, mode, self.debounce_timeout.get());
+        Ok(self.start(root, notifications))
+    }
 
+    pub(super) fn start(
+        self,
+        root: PathBuf,
+        notifications: notify::Result<backend::Notifications>,
+    ) -> TreeWatcher {
+        let (debouncer, events) = notifications
+            .inspect_err(|error| {
+                tracing::warn!(?root, %error, "could not start filesystem notifications, polling the tree");
+            })
+            .ok()
+            .unzip();
         let (found, files) = flume::unbounded();
         let tracker = FileTracker::new(self.filter, found);
         let pool = BlockingPool::new(self.max_workers.into());
         let walk = WalkPoller::new(pool.clone(), root, self.recursive);
         let stat = StatPoller::new(pool, self.hot_window);
         let poller = TreeWatcherPoller::new(walk, stat, tracker);
-        let task = tokio::spawn(poller.run(rx, self.scan_interval, self.content_poll_interval));
+        let task = tokio::spawn(poller.run(events, self.scan_interval, self.content_poll_interval));
 
-        Ok(TreeWatcher {
+        TreeWatcher {
             files: files.into_stream(),
             task,
             _debouncer: debouncer,
-        })
+        }
     }
 }

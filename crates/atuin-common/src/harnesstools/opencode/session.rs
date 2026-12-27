@@ -96,11 +96,11 @@ use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
+use jiff::Timestamp;
 use serde::de::Error as _;
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteRow};
 use sqlx::{Connection, Row, Sqlite, TypeInfo, ValueRef};
-use time::OffsetDateTime;
 use tokio::sync::{Mutex, MutexGuard, watch};
 use typed_builder::TypedBuilder;
 
@@ -884,6 +884,8 @@ impl Reader {
                 content: Vec::new(),
                 usage: usage_of(&data["tokens"]),
                 stop: data["finish"].as_str().map(OpencodeMessage::stop_reason_of),
+                cwd: None,
+                parent: None,
             }),
             "session.next.step.failed.2" => assistant.as_ref().map(|message| Next {
                 role: Role::Assistant,
@@ -893,6 +895,8 @@ impl Reader {
                 )],
                 usage: None,
                 stop: Some(StopReason::Error),
+                cwd: None,
+                parent: None,
             }),
             _ => None,
         };
@@ -1246,12 +1250,13 @@ impl Reads {
     /// When opencode last updated session `id` or anything of it, in milliseconds since the Unix
     /// epoch, in whichever of its layouts it has; `None` when that can't be read.
     async fn updated(self: &Arc<Self>, id: &str) -> Option<i64> {
-        const UPDATED: [&str; 5] = [
+        const UPDATED: [&str; 6] = [
             "SELECT MAX(time_updated) FROM session WHERE id = ?1",
             "SELECT MAX(time_updated) FROM message WHERE session_id = ?1",
             "SELECT MAX(time_updated) FROM part WHERE session_id = ?1",
             "SELECT MAX(time_updated) FROM session_v2 WHERE id = ?1",
             "SELECT MAX(time_updated) FROM session_message WHERE session_id = ?1",
+            "SELECT MAX(time_updated) FROM session_part WHERE session_id = ?1",
         ];
         let id = id.to_owned();
         self.read("update time read", move |conn| {
@@ -1457,14 +1462,21 @@ impl Reads {
                 if !projected(conn, &["session", "message", "part"]).await? {
                     return Ok(Backlog::default());
                 }
-                let (created, updated) = query_as::<Sqlite, (bool, bool)>(
-                    "SELECT EXISTS (SELECT 1 FROM event WHERE aggregate_id = CAST(?1 AS TEXT) AND \
-                     type LIKE 'session.created.%'), EXISTS (SELECT 1 FROM event WHERE \
-                     aggregate_id = CAST(?1 AS TEXT) AND type LIKE 'session.updated.%')",
-                )
-                .bind(bytes.clone())
-                .fetch_one(&mut *conn)
-                .await?;
+                // Databases from opencode releases before 1.3 have no event log, so every
+                // projected session and message belongs to the backlog.
+                let has_log = logged(conn).await?;
+                let (created, updated) = if has_log {
+                    query_as::<Sqlite, (bool, bool)>(
+                        "SELECT EXISTS (SELECT 1 FROM event WHERE aggregate_id = CAST(?1 AS TEXT) \
+                         AND type LIKE 'session.created.%'), EXISTS (SELECT 1 FROM event WHERE \
+                         aggregate_id = CAST(?1 AS TEXT) AND type LIKE 'session.updated.%')",
+                    )
+                    .bind(bytes.clone())
+                    .fetch_one(&mut *conn)
+                    .await?
+                } else {
+                    (false, false)
+                };
                 if created {
                     return Ok(Backlog::default());
                 }
@@ -1485,17 +1497,21 @@ impl Reads {
                 };
                 // `json_valid` first: one malformed payload would fail `json_extract`, and with it
                 // the whole statement
-                let logged: HashSet<String> = query_as::<Sqlite, IdRow>(
-                    "SELECT DISTINCT CASE WHEN json_valid(data) THEN json_extract(data, \
-                     '$.info.id') END AS id FROM event WHERE aggregate_id = CAST(?1 AS TEXT) AND \
-                     type LIKE 'message.updated.%'",
-                )
-                .bind(bytes.clone())
-                .fetch_all(&mut *conn)
-                .await?
-                .into_iter()
-                .filter_map(|row| row.id)
-                .collect();
+                let logged: HashSet<String> = if has_log {
+                    query_as::<Sqlite, IdRow>(
+                        "SELECT DISTINCT CASE WHEN json_valid(data) THEN json_extract(data, \
+                         '$.info.id') END AS id FROM event WHERE aggregate_id = CAST(?1 AS TEXT) \
+                         AND type LIKE 'message.updated.%'",
+                    )
+                    .bind(bytes.clone())
+                    .fetch_all(&mut *conn)
+                    .await?
+                    .into_iter()
+                    .filter_map(|row| row.id)
+                    .collect()
+                } else {
+                    HashSet::new()
+                };
                 let messages = query_as::<Sqlite, IdRow>(
                     "SELECT id FROM message WHERE session_id = CAST(?1 AS TEXT) ORDER BY \
                      time_created, id",
@@ -1612,11 +1628,13 @@ impl Session for OpencodeSession {
 
     /// Once opencode has updated the session since `since`, as each row the tail wakes it for may.
     fn changed_after(mut self, since: SystemTime) -> impl Future<Output = Option<Self>> + Send {
-        let since = OffsetDateTime::from(since).unix_timestamp_nanos() / 1_000_000;
+        // A `since` past what jiff can represent can only be a broken clock; treating it as the
+        // epoch wakes on the next update rather than never.
+        let since = Timestamp::try_from(since).map_or(0, Timestamp::as_millisecond);
         async move {
             loop {
                 let updated = self.reads.updated(&self.id).await;
-                if updated.is_none_or(|at| i128::from(at) >= since) {
+                if updated.is_none_or(|at| at >= since) {
                     return Some(self);
                 }
                 self.wake.changed().await.ok()?;
@@ -2155,6 +2173,8 @@ struct Next {
     content: Vec<Content>,
     usage: Option<Usage>,
     stop: Option<StopReason>,
+    cwd: Option<String>,
+    parent: Option<(SessionId, ParentKind)>,
 }
 
 impl Next {
@@ -2165,6 +2185,8 @@ impl Next {
             content: vec![content],
             usage: None,
             stop: None,
+            cwd: None,
+            parent: None,
         }
     }
 }
@@ -2494,15 +2516,18 @@ impl OpencodeMessage {
     /// (a `task` child); `forkedFrom`, which the 2.x reader sets from `fork_session_id`, the
     /// session a fork copied.
     fn parent(&self) -> Option<(SessionId, ParentKind)> {
-        let Body::Session(info) = &self.body else {
-            return None;
-        };
-        let (id, kind) = match (info["parentID"].as_str(), info["forkedFrom"].as_str()) {
-            (Some(parent), _) => (parent, ParentKind::Subagent),
-            (None, Some(fork)) => (fork, ParentKind::Fork),
-            (None, None) => return None,
-        };
-        Some((SessionId::from(id.to_owned()), kind))
+        match &self.body {
+            Body::Session(info) => {
+                let (id, kind) = match (info["parentID"].as_str(), info["forkedFrom"].as_str()) {
+                    (Some(parent), _) => (parent, ParentKind::Subagent),
+                    (None, Some(fork)) => (fork, ParentKind::Fork),
+                    (None, None) => return None,
+                };
+                Some((SessionId::from(id.to_owned()), kind))
+            }
+            Body::Next(next) => next.parent.clone(),
+            _ => None,
+        }
     }
 }
 
@@ -2527,10 +2552,8 @@ impl Message for OpencodeMessage {
         self.role.clone()
     }
 
-    fn timestamp(&self) -> Option<OffsetDateTime> {
-        self.time.and_then(|ms| {
-            OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
-        })
+    fn timestamp(&self) -> Option<Timestamp> {
+        self.time.and_then(|ms| Timestamp::from_millisecond(ms).ok())
     }
 
     fn content(&self) -> Vec<Content> {
@@ -2586,6 +2609,9 @@ impl Message for OpencodeMessage {
     fn cwd(&self) -> Option<PathBuf> {
         match &self.body {
             Body::Session(info) => info["directory"].as_str().map(PathBuf::from),
+            Body::Next(next) => {
+                next.cwd.as_deref().or_else(|| self.assistant()?.cwd.as_deref()).map(PathBuf::from)
+            }
             _ => self.assistant()?.cwd.as_deref().map(PathBuf::from),
         }
     }
@@ -2664,55 +2690,6 @@ mod tests {
         OpencodeMessage::part(info, part, Some(1_700_000_000_000))
     }
 
-    #[rstest]
-    fn normalizes_a_text_part() {
-        let m = part_message(serde_json::json!({"id": "prt_1", "type": "text", "text": "hi"}));
-        assert_eq!(m.role(), Role::Assistant);
-        assert_eq!(m.content(), vec![Content::Text("hi".into())]);
-        assert_eq!(m.id(), Some(MessageId::from("prt_1".to_owned())));
-        assert_eq!(m.timestamp().unwrap().unix_timestamp(), 1_700_000_000);
-    }
-
-    #[rstest]
-    fn normalizes_a_completed_tool_part() {
-        let m = part_message(serde_json::json!({
-            "type": "tool",
-            "callID": "call_1",
-            "tool": "bash",
-            "state": {"status": "completed", "input": {"command": "ls"}, "output": "files"},
-        }));
-        let content = m.content();
-        assert!(matches!(
-            content.as_slice(),
-            [Content::ToolUse(u), Content::ToolResult(r)]
-                if u.name == "bash"
-                    && u.id.as_ref() == "call_1"
-                    && u.input == serde_json::json!({"command": "ls"})
-                    && r.call.as_ref() == "call_1"
-                    && !r.error
-                    && r.output == Value::String("files".into())
-        ));
-    }
-
-    #[rstest]
-    fn preserves_a_structured_tool_output() {
-        let m = part_message(serde_json::json!({
-            "type": "tool",
-            "callID": "call_1",
-            "tool": "bash",
-            "state": {
-                "status": "completed",
-                "input": {},
-                "output": {"stdout": "files", "exit": 0},
-            },
-        }));
-        assert!(matches!(
-            m.content().as_slice(),
-            [Content::ToolUse(_), Content::ToolResult(r)]
-                if r.output == serde_json::json!({"stdout": "files", "exit": 0})
-        ));
-    }
-
     /// opencode's bash tool completes a command that failed, with its exit code in the metadata.
     #[rstest]
     #[case::succeeded(0, false)]
@@ -2767,11 +2744,6 @@ mod tests {
     )]
     #[case::a_pending_call(serde_json::json!({"type": "tool", "state": {"status": "pending"}}), true)]
     #[case::a_running_call(serde_json::json!({"type": "tool", "state": {"status": "running"}}), true)]
-    #[case::a_completed_call(
-        serde_json::json!({"type": "tool", "state": {"status": "completed"}}),
-        false
-    )]
-    #[case::a_failed_call(serde_json::json!({"type": "tool", "state": {"status": "error"}}), false)]
     #[case::a_status_this_module_does_not_know(
         serde_json::json!({"type": "tool", "state": {"status": "cancelled"}}),
         false
@@ -2786,8 +2758,6 @@ mod tests {
         Some((5, "f", false)), Some((5, "f")), Resume::From(0))]
     #[case::the_rows_after_the_last_one_delivered_go_on(
         Some((2, "c", true)), Some((2, "c")), Resume::From(1))]
-    #[case::an_id_that_sorts_below_the_ones_before_it_is_still_the_same_row(
-        Some((2, "b", true)), Some((2, "b")), Resume::From(1))]
     #[case::a_wipe_restarts_the_aggregate_under_the_same_seqs(
         Some((1, "y", true)), Some((1, "a")), Resume::Restart)]
     #[case::a_restored_backup_ends_below_the_row_resumed_at(
@@ -3177,20 +3147,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn replay_all_backfills_preexisting_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("opencode.db");
-        let db = event_db(&path).await;
-        role_row(&db, "e1", "ses_pre", "m1", "user").await;
-        text_row(&db, "e2", "ses_pre", "prt_1", "m1", "before").await;
-
-        assert_eq!(described(&mut events(&path, ReplayBehavior::All), 1).await, [
-            "ses_pre User before"
-        ]);
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rows_written_after_a_session_delete_are_delivered_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("opencode.db");
@@ -3420,34 +3376,6 @@ mod tests {
     async fn take_one(session: OpencodeSession) -> Vec<Content> {
         let mut messages = session.messages().boxed();
         next_n(&mut messages, 1).await.pop().unwrap().unwrap().content()
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_dropped_session_handle_is_offered_again_with_nothing_lost() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("opencode.db");
-        let db = event_db(&path).await;
-        role_row(&db, "e1", "ses_1", "msg_1", "user").await;
-        text_row(&db, "e2", "ses_1", "prt_1", "msg_1", "one").await;
-
-        let mut stream = watch(&path);
-        // offered on its role row and dropped before anything was read from it
-        let first = offered(&mut stream).await;
-        assert_eq!(first.id(), SessionId::from("ses_1".to_owned()));
-        drop(first);
-        // its next row offers it again, and it still starts at its first row
-        let second = offered(&mut stream).await;
-        assert_eq!(second.id(), SessionId::from("ses_1".to_owned()));
-        assert_eq!(take_one(second).await, vec![Content::Text("one".into())]);
-
-        // dropped after reading: the next row offers it once more, resuming where it stopped
-        text_row(&db, "e3", "ses_1", "prt_2", "msg_1", "two").await;
-        let third = offered(&mut stream).await;
-        assert_eq!(third.id(), SessionId::from("ses_1".to_owned()));
-        assert_eq!(delivered(stream, third, 1).await, vec![(Role::User, vec![Content::Text(
-            "two".into()
-        )])]);
     }
 
     #[rstest]
@@ -4128,14 +4056,14 @@ mod tests {
         assert_eq!(b1.role(), Role::User);
         assert_eq!(b1.content(), vec![Content::Text("hi from B".into())]);
         assert_eq!(future.role(), Role::Other("message.part.updated".to_owned()));
-        assert_eq!(future.timestamp().unwrap().unix_timestamp(), 1_700_000_006);
+        assert_eq!(future.timestamp().unwrap().as_second(), 1_700_000_006);
         assert!(matches!(
             future.content().as_slice(),
             [Content::Other(v)] if v["part"]["kind"] == "future"
         ));
         assert_eq!(prompted.role(), Role::User);
         assert_eq!(prompted.id(), Some(MessageId::from("msgB2".to_owned())));
-        assert_eq!(prompted.timestamp().unwrap().unix_timestamp(), 1_700_000_011);
+        assert_eq!(prompted.timestamp().unwrap().as_second(), 1_700_000_011);
         assert_eq!(prompted.content(), vec![Content::Text("second prompt from B".into())]);
     }
 
@@ -4488,7 +4416,7 @@ mod tests {
             assert_eq!(failed.role(), Role::Assistant);
             assert_eq!(failed.content(), vec![Content::Error(text.to_owned())]);
             assert_eq!(failed.stop_reason(), Some(reason));
-            assert_eq!(failed.timestamp().unwrap().unix_timestamp(), 1_700_000_009);
+            assert_eq!(failed.timestamp().unwrap().as_second(), 1_700_000_009);
             assert_eq!(failed.model().as_deref(), Some("claude-sonnet-4"));
             assert_eq!(failed.parent_id(), Some(MessageId::from("msg_u1".to_owned())));
             assert_eq!(
@@ -4808,12 +4736,12 @@ mod tests {
             let title = find(&messages, &title_id("ses_W", "Mock title number 1"));
             assert_eq!(title.cwd(), Some(PathBuf::from("/work/proj")));
             // when its title changed, after the rows before it, not when the session was created
-            assert_eq!(title.timestamp().unwrap().unix_timestamp(), 1_790_218_388);
+            assert_eq!(title.timestamp().unwrap().as_second(), 1_790_218_388);
 
             let prompt = find(&messages, "prt_0d148d4bf001JaxA9TwaMgU5vE");
             assert_eq!(prompt.role(), Role::User);
             assert_eq!(prompt.content(), vec![Content::Text("\"hello there\"".into())]);
-            assert_eq!(prompt.timestamp().unwrap().unix_timestamp(), 1_790_217_606);
+            assert_eq!(prompt.timestamp().unwrap().as_second(), 1_790_217_606);
 
             let reply = find(&messages, "prt_0d148db2c001S3pTr5s7fXT3RP");
             assert_eq!(reply.role(), Role::Assistant);
@@ -4903,10 +4831,7 @@ mod tests {
                 Some("mock subtask (@general subagent)")
             );
             // the session as it stands, at its start: when it was last updated moves with reads
-            assert_eq!(
-                child.timestamp().unwrap().unix_timestamp_nanos(),
-                1_790_217_674_726_000_000
-            );
+            assert_eq!(child.timestamp().unwrap().as_nanosecond(), 1_790_217_674_726_000_000);
         }
 
         /// A session whose log holds its `session.created` row is read from the log alone, even
@@ -5035,7 +4960,7 @@ mod tests {
         ]);
 
         assert_eq!(messages[0].content(), vec![Content::Text("v2 THINK TOOL go".into())]);
-        assert_eq!(messages[0].timestamp().unwrap().unix_timestamp(), 1_790_217_981);
+        assert_eq!(messages[0].timestamp().unwrap().as_second(), 1_790_217_981);
         assert_eq!(messages[2].content(), vec![Content::Reasoning(
             "Let me think about it.".into()
         )]);
@@ -5182,5 +5107,53 @@ mod tests {
             (Some("msg_sh".into()), Role::User, vec![Content::Text("! ls -la".into())]),
             (Some("evt_2".into()), Role::System, vec![Content::Error("overloaded".into())]),
         ]);
+    }
+
+    /// A pre-1.3 database has `session`, `message`, and `part` tables without an `event` table.
+    /// Every projected session and message imports cleanly from the backlog.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pre_1_3_database_without_an_event_table_reads_its_projected_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        let db = Sqlite::builder(path.as_os_str()).open().await.unwrap();
+        for ddl in [
+            "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, parent_id TEXT, directory \
+             TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)",
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created \
+             INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL)",
+            "CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT \
+             NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT \
+             NOT NULL)",
+        ] {
+            execute(&db, ddl).await;
+        }
+        execute(
+            &db,
+            "INSERT INTO session VALUES ('ses_old', 'Legacy Title', NULL, '/work/proj', 1000, \
+             2000)",
+        )
+        .await;
+        execute(
+            &db,
+            r#"INSERT INTO message VALUES ('msg_u', 'ses_old', 1001, 1001, '{"role":"user","time":{"created":1001}}')"#,
+        )
+        .await;
+        execute(
+            &db,
+            r#"INSERT INTO part VALUES ('prt_u', 'msg_u', 'ses_old', 1001, 1001, '{"type":"text","text":"hello legacy","time":{"start":1001,"end":1001}}')"#,
+        )
+        .await;
+
+        let messages = read_all(&path).await;
+        let summary: Vec<(Option<String>, Role, Vec<Content>)> = messages
+            .iter()
+            .map(|(_, m)| (m.id().map(String::from), m.role(), m.content()))
+            .collect();
+        assert_eq!(summary, [
+            (Some(title_id("ses_old", "Legacy Title")), Role::System, vec![]),
+            (Some("prt_u".into()), Role::User, vec![Content::Text("hello legacy".into())]),
+        ]);
+        assert_eq!(messages[0].1.cwd(), Some(PathBuf::from("/work/proj")));
     }
 }

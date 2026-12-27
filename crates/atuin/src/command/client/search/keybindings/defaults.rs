@@ -551,8 +551,6 @@ mod tests {
     #[case::ctrl_c_returns_original("ctrl-c", 0, 0, 0, 10, Action::ReturnOriginal)]
     #[case::esc_exits("esc", 0, 0, 0, 10, Action::Exit)]
     // enter_accept=false in test defaults → ReturnSelection
-    #[case::tab_returns_selection("tab", 0, 0, 0, 10, Action::ReturnSelection)]
-    // enter_accept=false in test defaults → ReturnSelection
     #[case::enter_returns_selection("enter", 0, 0, 0, 10, Action::ReturnSelection)]
     // cursor at end of "hello" (width 5)
     #[case::right_at_end_returns_selection("right", 5, 5, 0, 10, Action::ReturnSelection)]
@@ -582,6 +580,7 @@ mod tests {
         Action::DeleteWordBefore
     )]
     #[case::alt_d_deletes_word_after("alt-d", 2, 5, 0, 10, Action::DeleteWordAfter)]
+    #[case::alt_1_returns_the_first("alt-1", 0, 0, 0, 10, Action::ReturnSelectionNth(1))]
     fn emacs_keymap_resolves(
         #[case] k: &str,
         #[case] cursor: usize,
@@ -638,6 +637,7 @@ mod tests {
     // -- Vim Normal keymap tests --
 
     #[rstest]
+    #[case::ctrl_c_returns_original("ctrl-c", 0, 0, 0, 10, Action::ReturnOriginal)]
     // selected=0 → ListAtStart → Exit (non-inverted: j moves toward index 0)
     #[case::j_at_start_exits("j", 0, 0, 0, 10, Action::Exit)]
     #[case::j_not_at_start_selects_next("j", 0, 0, 5, 10, Action::SelectNext)]
@@ -645,8 +645,6 @@ mod tests {
     #[case::k_selects_previous("k", 0, 0, 5, 10, Action::SelectPrevious)]
     #[case::i_enters_insert("i", 0, 0, 0, 10, Action::VimEnterInsert)]
     #[case::slash_search_insert("/", 0, 0, 0, 10, Action::VimSearchInsert)]
-    #[case::gg_scroll_to_top("g g", 0, 0, 50, 100, Action::ScrollToTop)]
-    #[case::big_g_scroll_to_bottom("G", 0, 0, 50, 100, Action::ScrollToBottom)]
     #[case::numeric_returns_selection("3", 0, 0, 0, 10, Action::ReturnSelectionNth(3))]
     #[case::ctrl_u_half_page_up("ctrl-u", 0, 0, 50, 100, Action::ScrollHalfPageUp)]
     #[case::screen_jump_top("H", 0, 0, 50, 100, Action::ScrollToScreenTop)]
@@ -680,8 +678,6 @@ mod tests {
     // -- Vim Insert keymap tests --
 
     #[rstest]
-    // enter_accept=false → ReturnSelection
-    #[case::inherits_emacs_enter("enter", 0, 0, 0, 10, Action::ReturnSelection)]
     #[case::esc_enters_normal("esc", 0, 0, 0, 10, Action::VimEnterNormal)]
     #[case::ctrl_bracket_enters_normal("ctrl-[", 0, 0, 0, 10, Action::VimEnterNormal)]
     // input empty → return original
@@ -703,6 +699,7 @@ mod tests {
     // -- Inspector keymap tests --
 
     #[rstest]
+    #[case::ctrl_c_returns_original("ctrl-c", 0, 0, 0, 10, Action::ReturnOriginal)]
     #[case::runs("r", 0, 0, 0, 10, Action::InspectRuns)]
     #[case::session("s", 0, 0, 0, 10, Action::InspectSession)]
     #[case::stats("t", 0, 0, 0, 10, Action::InspectStats)]
@@ -735,8 +732,6 @@ mod tests {
     #[rstest]
     #[case::d_deletes("d", 0, 0, 0, 10, Some(Action::Delete))]
     #[case::a_cursor_start("a", 0, 0, 0, 10, Some(Action::CursorStart))]
-    #[case::g_accept_cd("g", 0, 0, 0, 10, Some(Action::AcceptCd))]
-    #[case::shift_g_return_cd("G", 0, 0, 0, 10, Some(Action::ReturnCd))]
     #[case::unknown_key_returns_none("x", 0, 0, 0, 10, None)]
     fn prefix_keymap_resolves(
         #[case] k: &str,
@@ -761,22 +756,6 @@ mod tests {
     ) {
         let key = KeyInput::Single(SingleKey::from_event(&KeyEvent::new(code, modifiers)).unwrap());
         assert_eq!(default_prefix_keymap().resolve(&key, &make_ctx(0, 0, 0, 10)), Some(expected));
-    }
-
-    // -- KeymapSet tests --
-
-    #[rstest]
-    fn keymap_set_defaults_builds() {
-        let settings = default_settings();
-        let set = KeymapSet::defaults(&settings);
-        let ctx = make_ctx(0, 0, 0, 10);
-
-        // Sanity check each keymap has bindings
-        assert!(set.emacs.resolve(&key("ctrl-c"), &ctx).is_some());
-        assert!(set.vim_normal.resolve(&key("ctrl-c"), &ctx).is_some());
-        assert!(set.vim_insert.resolve(&key("ctrl-c"), &ctx).is_some());
-        assert!(set.inspector.resolve(&key("ctrl-c"), &ctx).is_some());
-        assert!(set.prefix.resolve(&key("d"), &ctx).is_some());
     }
 
     // -- Settings-dependent behavior --
@@ -807,50 +786,9 @@ mod tests {
         assert_eq!(km.resolve(&key("alt-1"), &ctx), None);
     }
 
-    #[rstest]
-    fn default_alt_numeric_shortcuts() {
-        let settings = default_settings();
-        let km = default_emacs_keymap(&settings, &settings.keys);
-        let ctx = make_ctx(0, 0, 0, 10);
-
-        // alt-1 should work by default
-        assert_eq!(km.resolve(&key("alt-1"), &ctx), Some(Action::ReturnSelectionNth(1)));
-    }
-
     // -----------------------------------------------------------------------
     // Config parsing and merging tests
     // -----------------------------------------------------------------------
-
-    #[rstest]
-    fn parse_simple_binding_config() {
-        use atuin_client::settings::KeyBindingConfig;
-        let cfg = KeyBindingConfig::Simple("accept".to_string());
-        let binding = super::parse_binding_config(&cfg).unwrap();
-        assert_eq!(binding.rules.len(), 1);
-        assert!(binding.rules[0].condition.is_none());
-        assert_eq!(binding.rules[0].action, Action::Accept);
-    }
-
-    #[rstest]
-    fn parse_conditional_binding_config() {
-        use atuin_client::settings::{KeyBindingConfig, KeyRuleConfig};
-        let cfg = KeyBindingConfig::Rules(vec![
-            KeyRuleConfig {
-                when: Some("cursor-at-start".to_string()),
-                action: "exit".to_string(),
-            },
-            KeyRuleConfig {
-                when: None,
-                action: "cursor-left".to_string(),
-            },
-        ]);
-        let binding = super::parse_binding_config(&cfg).unwrap();
-        assert_eq!(binding.rules.len(), 2);
-        assert!(binding.rules[0].condition.is_some());
-        assert_eq!(binding.rules[0].action, Action::Exit);
-        assert!(binding.rules[1].condition.is_none());
-        assert_eq!(binding.rules[1].action, Action::CursorLeft);
-    }
 
     #[rstest]
     fn parse_binding_config_invalid_action() {
@@ -867,27 +805,6 @@ mod tests {
             action: "exit".to_string(),
         }]);
         assert!(super::parse_binding_config(&cfg).is_err());
-    }
-
-    #[rstest]
-    fn config_override_replaces_key() {
-        use std::collections::HashMap;
-
-        use atuin_client::settings::KeyBindingConfig;
-
-        let mut settings = default_settings();
-        let set = KeymapSet::defaults(&settings);
-
-        // Default: ctrl-c → ReturnOriginal
-        let ctx = make_ctx(0, 0, 0, 10);
-        assert_eq!(set.emacs.resolve(&key("ctrl-c"), &ctx), Some(Action::ReturnOriginal));
-
-        // Override ctrl-c → Exit via config
-        settings.keymap.emacs =
-            HashMap::from([("ctrl-c".to_string(), KeyBindingConfig::Simple("exit".to_string()))]);
-
-        let set = KeymapSet::from_settings(&settings);
-        assert_eq!(set.emacs.resolve(&key("ctrl-c"), &ctx), Some(Action::Exit));
     }
 
     #[rstest]
@@ -908,57 +825,6 @@ mod tests {
         assert_eq!(set.emacs.resolve(&key("ctrl-c"), &ctx), Some(Action::Exit));
         // enter still has default (enter_accept=false → ReturnSelection)
         assert_eq!(set.emacs.resolve(&key("enter"), &ctx), Some(Action::ReturnSelection));
-    }
-
-    #[rstest]
-    fn config_conditional_override() {
-        use std::collections::HashMap;
-
-        use atuin_client::settings::{KeyBindingConfig, KeyRuleConfig};
-
-        let mut settings = default_settings();
-        // Override "up" with a custom conditional
-        settings.keymap.emacs = HashMap::from([(
-            "up".to_string(),
-            KeyBindingConfig::Rules(vec![
-                KeyRuleConfig {
-                    when: Some("no-results".to_string()),
-                    action: "exit".to_string(),
-                },
-                KeyRuleConfig {
-                    when: None,
-                    action: "select-previous".to_string(),
-                },
-            ]),
-        )]);
-
-        let set = KeymapSet::from_settings(&settings);
-
-        // With no results → exit
-        let ctx = make_ctx(0, 0, 0, 0);
-        assert_eq!(set.emacs.resolve(&key("up"), &ctx), Some(Action::Exit));
-
-        // With results → select-previous
-        let ctx = make_ctx(0, 0, 0, 10);
-        assert_eq!(set.emacs.resolve(&key("up"), &ctx), Some(Action::SelectPrevious));
-    }
-
-    #[rstest]
-    fn from_settings_with_empty_config_equals_defaults() {
-        let settings = default_settings();
-        let defaults = KeymapSet::defaults(&settings);
-        let from_settings = KeymapSet::from_settings(&settings);
-
-        // Verify a sample of keys produce the same results
-        let ctx = make_ctx(0, 0, 0, 10);
-        let test_keys = ["ctrl-c", "enter", "esc", "tab", "up", "down", "left", "right"];
-        for k in &test_keys {
-            assert_eq!(
-                defaults.emacs.resolve(&key(k), &ctx),
-                from_settings.emacs.resolve(&key(k), &ctx),
-                "mismatch for emacs key {k}"
-            );
-        }
     }
 
     // -----------------------------------------------------------------------

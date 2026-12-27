@@ -153,15 +153,41 @@ where
 /// 0.104), and giving up would lose a command that only exists in the daemon's memory.
 const START_HISTORY_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub async fn start_history(settings: &Settings, history: History) -> Result<HistoryId> {
+pub async fn start_history(settings: &Settings, history: History) -> Result<Option<HistoryId>> {
     // Not through `try_with_restart`: the shell hook keeps quiet, so it has no use for the daemon's
     // messages.
-    let start = async { ready_client(settings).await?.start_history(history).await };
+    let start = async {
+        ready_client(settings).await?.start_history_with_settings(history, settings).await
+    };
     let resp = tokio::time::timeout(START_HISTORY_TIMEOUT, start)
         .await
         .wrap_err("timed out waiting for the daemon")??;
-    let id = resp.id.ok_or_else(|| eyre::eyre!("daemon reply is missing the history id"))?;
-    Ok(HistoryId::try_from(id)?)
+    resp.id.map(HistoryId::try_from).transpose().map_err(Into::into)
+}
+
+/// How long `atuin hook` waits on the daemon to hear that an agent started a session. The agent
+/// waits on its `SessionStart` hook before it takes the first prompt.
+#[cfg(feature = "ai")]
+const THREAD_STARTED_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Tell the daemon, starting it if need be, that an agent started `thread` in `dir`, so who it
+/// will be shared with can be told before its first message is captured.
+#[cfg(feature = "ai")]
+pub async fn thread_started(
+    settings: &Settings,
+    thread: atuin_client::ai_session::HarnessSession,
+    dir: &std::path::Path,
+) -> Result<()> {
+    // Not through `try_with_restart`: the hook keeps quiet, as the agent reads what it prints.
+    let tell = async {
+        ActiveService::ready(settings).await?;
+        let mut client = atuin_daemon::ThreadsClient::from_settings(settings).await?;
+        client.thread_started(thread, dir).await?;
+        Ok(())
+    };
+    tokio::time::timeout(THREAD_STARTED_TIMEOUT, tell)
+        .await
+        .wrap_err("timed out waiting for the daemon")?
 }
 
 pub async fn end_history(
@@ -193,6 +219,7 @@ pub async fn rebuild_history(settings: &Settings) -> Result<()> {
 /// Have the daemon rebuild its AI sessions from the record store (see
 /// `AiClient::rebuild_sessions`), first starting or replacing it as the other AI session commands
 /// do, and show here what it tells the user meanwhile.
+#[cfg(feature = "ai")]
 pub async fn rebuild_ai_sessions(settings: &Settings) -> Result<()> {
     let service = ActiveService::ready(settings).await?;
     let mut client = atuin_daemon::AiClient::from_settings(settings).await?;
@@ -224,6 +251,7 @@ const PROJECT_SYNCED_WAIT: Duration = Duration::from_secs(10);
 /// finish on its own. Never starts or replaces one, though launchd starts its agent for the
 /// connection: a daemon started later, or replacing one too old to be asked, projects them as it
 /// starts.
+#[cfg(feature = "ai")]
 pub async fn project_synced_ai_sessions(settings: &Settings) -> Result<()> {
     let Some(service) = running_daemon_of_our_build(settings).await else {
         return Ok(());
@@ -272,6 +300,7 @@ enum StatusReport {
         pid: u32,
         version: String,
         healthy: bool,
+        threads_starting: bool,
         address: DaemonAddress,
     },
     /// A daemon of another build, which this client can't use.
@@ -283,11 +312,12 @@ impl StatusReport {
         if let Err(reason) = service.ensure_our_build() {
             return Ok(Self::OtherBuild(reason));
         }
-        let status = service.history_client().status().await?;
+        let (status, threads_starting) = service.history_client().status_with_threads().await?;
         Ok(Self::Running {
             pid: status.pid,
             version: status.version,
             healthy: status.healthy,
+            threads_starting,
             address: service.address().clone(),
         })
     }
@@ -301,6 +331,7 @@ impl fmt::Display for StatusReport {
                 pid,
                 version,
                 healthy,
+                threads_starting,
                 address,
             } => {
                 writeln!(f, "Daemon running")?;
@@ -308,6 +339,9 @@ impl fmt::Display for StatusReport {
                 writeln!(f, "  Version:  {version}")?;
                 writeln!(f, "  Build:    {BUILD_STR}")?;
                 writeln!(f, "  Healthy:  {healthy}")?;
+                if *threads_starting {
+                    writeln!(f, "  Threads:  migrating database, please try again shortly")?;
+                }
                 write!(f, "  Address:  {address}")
             }
             Self::OtherBuild(reason) if reason.peer_is_newer() => {
@@ -395,6 +429,9 @@ async fn run(settings: Arc<Settings>, force: bool, launch: Launch) -> Result<()>
     let history_db = Sqlite::new(&settings.db_path, settings.local_timeout).await?;
     let store = SqliteStore::new(&settings.record_store_path, settings.local_timeout).await?;
 
+    #[cfg(feature = "ai")]
+    tokio::spawn(super::mcp::keep_octavo_tools_cached(Arc::clone(&settings)));
+
     atuin_daemon::boot(settings, listener, store, history_db).await?;
 
     Ok(())
@@ -425,11 +462,8 @@ mod tests {
         // not a socket with nothing behind it to give up on.
         let info = PidfileInfo::current(&settings.daemon, RunMode::DaemonizeForked);
         let _stopped = Pidfile::new(&settings.daemon.pidfile_path).acquire(&info).unwrap();
-        let history = History::import()
-            .timestamp(time::OffsetDateTime::now_utc())
-            .command("true")
-            .cwd("/")
-            .build();
+        let history =
+            History::import().timestamp(jiff::Timestamp::now()).command("true").cwd("/").build();
 
         let started = std::time::Instant::now();
         let err = start_history(&settings, history.into()).await.unwrap_err();

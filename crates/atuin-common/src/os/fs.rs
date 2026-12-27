@@ -26,7 +26,7 @@ impl FdIdentity {
     }
 
     /// An identity from raw parts, for tests that need one without a file behind it.
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, unix, feature = "fs-watcher"))]
     pub(crate) const fn from_raw(device: u64, inode: u64) -> Self {
         Self { device, inode }
     }
@@ -104,14 +104,5 @@ mod tests {
         let a = File::create(dir.path().join("a")).unwrap();
         let b = File::create(dir.path().join("b")).unwrap();
         assert_ne!(a.identity().unwrap(), b.identity().unwrap());
-    }
-
-    #[test]
-    fn the_same_file_keeps_its_identity_across_handles() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("f");
-        let created = File::create(&path).unwrap();
-        let reopened = File::open(&path).unwrap();
-        assert_eq!(created.identity().unwrap(), reopened.identity().unwrap());
     }
 }

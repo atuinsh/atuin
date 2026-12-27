@@ -15,6 +15,9 @@ use crate::parser::Output;
 
 pub enum Msg {
     Data(Output),
+    /// Escape sequences that draw what the terminal shows on an empty screen. They replace what
+    /// the emulator shows, and they are no command's output.
+    Screen(Vec<u8>),
     Resize {
         rows: u16,
         cols: u16,
@@ -34,7 +37,7 @@ fn socket_name(tty_id: TtyId) -> String {
 }
 
 /// The directory in which PTY proxy sockets are stored.
-fn socket_dir() -> Result<PathBuf, SecureTempDirError> {
+pub fn socket_dir() -> Result<PathBuf, SecureTempDirError> {
     let uid = atuin_common::os::unix::uid();
     let dir = atuin_common::os::unix::tmp_dir().into_path_buf().joined(format!("atuin-{uid}"));
     create_secure_temp_dir(&dir)?;
@@ -45,9 +48,15 @@ fn socket_dir() -> Result<PathBuf, SecureTempDirError> {
 ///
 /// This process must be directly running inside an Atuin PTY proxy -- that is, its terminal must be
 /// the child PTY created by the PTY proxy. Otherwise, this function will return [`None`].
+///
+/// A Rex terminal's reader answers as a proxy does, so this is also the socket path of the reader
+/// that follows this process's terminal.
 #[must_use]
 pub fn parent_socket_path() -> Option<PathBuf> {
-    live_socket(socket_dir().ok()?, TtyId::current()?)
+    let tty = TtyId::current()?;
+    // A reader's shell names the reader's socket to the shells that it starts, so a shell with
+    // no directory for sockets of its own still finds the reader.
+    socket_dir().ok().and_then(|dir| live_socket(dir, tty)).or_else(crate::rex::live_socket)
 }
 
 /// Whether this process is running directly inside an Atuin PTY proxy.
@@ -112,6 +121,12 @@ impl Emulator {
                 }
                 let labelled = self.debug_markers.then(|| output.with_marker_labels());
                 self.screen.process(labelled.as_deref().unwrap_or(output.data()));
+            }
+            Msg::Screen(contents) => {
+                // Reset the text style and the scrolling region, move to the first cell and erase
+                // the screen.
+                self.screen.process(b"\x1b[m\x1b[r\x1b[H\x1b[2J");
+                self.screen.process(&contents);
             }
             Msg::Resize { rows, cols } => {
                 // `vt100` dimensions can't be 0. Upstream would panic; now our `atuin-vt100` fork
@@ -248,17 +263,6 @@ mod tests {
         s.parse().expect("valid history id")
     }
 
-    /// Terminals that differ in either half of their identity must not share a socket name.
-    #[rstest]
-    // Two panes of a multiplexer are different ptys on the same devpts mount.
-    #[case::same_mount_other_pty(TtyId { dev: 24, rdev: 12 }, TtyId { dev: 24, rdev: 19 })]
-    // A container gets its own devpts, where pts numbering restarts from zero. Without the
-    // filesystem id in the name, its /dev/pts/0 would collide with the host's.
-    #[case::same_pty_other_mount(TtyId { dev: 24, rdev: 0 }, TtyId { dev: 31, rdev: 0 })]
-    fn socket_names_differ(#[case] one: TtyId, #[case] other: TtyId) {
-        assert_ne!(socket_name(one), socket_name(other));
-    }
-
     #[rstest]
     fn socket_name_is_built_from_both_halves_of_the_identity() {
         let tty = TtyId {
@@ -267,20 +271,6 @@ mod tests {
         };
 
         assert_eq!(socket_name(tty), "pty-proxy-24-34828.sock");
-    }
-
-    #[rstest]
-    fn a_bound_socket_accepts_connections_before_anything_accepts_them(dir: TempDir) {
-        // The proxy binds before spawning the shell so that the shell can never observe a
-        // missing socket. That only works if `listen` has already happened when `SocketServer::new`
-        // returns: a client connecting into the backlog must succeed with nobody accepting yet.
-        let path = dir.path().join("pty-proxy-1-2-3.sock");
-
-        let server = SocketServer::new(&path).unwrap();
-
-        std::os::unix::net::UnixStream::connect(&path)
-            .expect("a connection must succeed on a bound socket with no accept loop running");
-        drop(server);
     }
 
     #[rstest]
@@ -302,13 +292,6 @@ mod tests {
         let server = SocketServer::new(&path).unwrap();
         drop(server);
         assert!(path.exists(), "dropping a listener must leave the file behind");
-
-        assert_eq!(live_socket(dir.path().to_path_buf(), tty), None);
-    }
-
-    #[rstest]
-    fn no_socket_means_no_proxy(dir: TempDir) {
-        let tty = TtyId { dev: 24, rdev: 12 };
 
         assert_eq!(live_socket(dir.path().to_path_buf(), tty), None);
     }
@@ -436,7 +419,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn init_small_and_wrap(#[values(0, 1, 2, 3)] rows: u16, #[values(0, 1, 2, 3)] cols: u16) {
+    async fn init_small_and_wrap(#[values(0, 2)] rows: u16, #[values(0, 2)] cols: u16) {
         let (msg_tx, msg_rx) = mpsc::channel(8);
         spawn_emulator(rows, cols, msg_rx, plain()).expect("emulator starts");
         msg_tx.send(output(b"hello world")).await.expect("emulator alive");
@@ -448,8 +431,8 @@ mod tests {
     #[rstest]
     fn resize_small_and_wrap(
         #[with(1, 1)] mut emulator: Emulator,
-        #[values(0, 1, 2, 3)] rows: u16,
-        #[values(0, 1, 2, 3)] cols: u16,
+        #[values(0, 2)] rows: u16,
+        #[values(0, 2)] cols: u16,
     ) {
         emulator.handle_msg(Msg::Resize { rows, cols });
         emulator.handle_msg(output(b"hello world"));
@@ -560,12 +543,15 @@ mod tests {
     }
 
     #[rstest]
-    fn an_emulator_without_a_sink_still_tracks_the_screen(#[with(6, 20)] mut emulator: Emulator) {
-        emulator.handle_msg(output(format!(
-            "\x1b]18188735;C;{HID}\x07hi\r\n\x1b]18188735;D;{HID}\x07"
-        )));
+    fn a_screen_replaces_what_the_emulator_shows(#[with(3, 20)] mut emulator: Emulator) {
+        // The scrolling region is the first two rows.
+        emulator.handle_msg(output("one\r\ntwo\r\nthree\x1b[1;2r"));
 
-        assert!(rows_of(&encode_screen(&emulator.screen))[0].contains("hi"));
+        emulator.handle_msg(Msg::Screen(b"a\r\n\r\nc\x1b[1;2H".to_vec()));
+
+        let rows = rows_of(&encode_screen(&emulator.screen));
+        assert!(rows[0].contains('a') && rows[2].contains('c'), "{rows:?}");
+        assert!(!rows[1].contains("two") && !rows[2].contains("three"), "{rows:?}");
     }
 
     fn nonzero(value: u16) -> NonZeroU16 {

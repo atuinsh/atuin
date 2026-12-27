@@ -1,0 +1,189 @@
+syntax = "proto3";
+package ai.interrupt;
+
+import "ai/agent.proto";
+
+enum EventKind {
+  EVENT_KIND_UNSPECIFIED = 0;
+  EVENT_KIND_SESSION_START = 1;
+  EVENT_KIND_PROMPT = 2;
+  EVENT_KIND_TOOL_EDIT = 3;
+  EVENT_KIND_TOOL_ERROR = 4;
+  EVENT_KIND_TURN_COMPLETE = 5;
+}
+
+enum TriggerKind {
+  TRIGGER_KIND_UNSPECIFIED = 0;
+  TRIGGER_KIND_TURN_COMPLETE = 1;
+  TRIGGER_KIND_TOOL_ERROR = 2;
+  TRIGGER_KIND_TIMER = 3;
+}
+
+enum DeliveryKind {
+  DELIVERY_KIND_UNSPECIFIED = 0;
+  DELIVERY_KIND_TOAST = 1;
+  DELIVERY_KIND_INTERRUPT = 2;
+  DELIVERY_KIND_AGENT_MESSAGE = 3;
+}
+
+enum ControlAction {
+  CONTROL_ACTION_UNSPECIFIED = 0;
+  CONTROL_ACTION_STATUS = 1;
+  CONTROL_ACTION_ON = 2;
+  CONTROL_ACTION_OFF = 3;
+}
+
+message PendingDelivery {
+  string id = 1;
+  DeliveryKind kind = 2;
+  string text = 3;
+  string markdown = 4;
+  optional string thread_id = 5;
+  int64 created_at_ms = 6;
+}
+
+message SessionMetrics {
+  uint64 evaluations_run = 1;
+  uint64 retrieve_latency_ms = 2;
+  uint64 judge_calls = 3;
+  uint64 judge_skipped = 4;
+  uint64 judge_latency_ms = 5;
+  uint64 judge_input_tokens = 6;
+  uint64 judge_cache_read_tokens = 7;
+  uint64 judge_output_tokens = 8;
+  double judge_cost_usd = 9;
+  uint64 toasts_delivered = 10;
+  uint64 interrupts_delivered = 11;
+  repeated string delivered_thread_ids = 12;
+}
+
+message IngestEventRequest {
+  string session_id = 1;
+  string harness = 2;
+  EventKind kind = 3;
+  optional string cwd = 4;
+  optional string text = 5;
+  optional string file_path = 6;
+  optional string tool = 7;
+  optional string target = 8;
+  optional string error = 9;
+  bool is_aborted = 10;
+  bool external_judge = 11;
+  optional string conversation_id = 12;
+  optional string project_id = 13;
+}
+
+message IngestEventReply {
+  bool queued_evaluation = 1;
+  uint32 pending_count = 2;
+  bool enabled = 3;
+}
+
+message DrainRequest {
+  string session_id = 1;
+  // When false (CLI harnesses), medium-signal toasts are dropped to protect prompt prefix caching.
+  bool include_toasts = 2;
+  // Agent messages can be enabled independently of background interrupts.
+  LiveHook live = 3;
+  bool skip_interrupts = 4;
+}
+
+message DrainReply {
+  repeated PendingDelivery deliveries = 1;
+}
+
+// Only a hook can open a turn or collect its messages.
+message LiveHook {
+  enum Stage {
+    STAGE_UNSPECIFIED = 0;
+    STAGE_PROMPT = 1;
+    STAGE_TOOL = 2;
+    STAGE_STOP = 3;
+    STAGE_CLOSE = 4;
+  }
+  ai.agent.HarnessKind harness = 1;
+  Stage stage = 2;
+  string cwd = 3;
+  optional string prompt = 4;
+}
+
+message LiveThread {
+  // This address expires when the turn ends.
+  string live_id = 1;
+  ai.agent.HarnessKind harness = 2;
+  string cwd = 3;
+  optional string preview = 4;
+  // The existing Atuin id, when this thread has been captured.
+  optional string session_id = 5;
+}
+
+message ListLiveThreadsRequest {
+  ai.agent.HarnessSession caller = 1;
+}
+
+message ListLiveThreadsReply {
+  repeated LiveThread threads = 1;
+}
+
+message SendMessageRequest {
+  ai.agent.HarnessSession caller = 1;
+  string live_id = 2;
+  string message = 3;
+}
+
+message SendMessageReply {}
+
+message PrepareRequest {
+  string session_id = 1;
+  string harness = 2;
+  TriggerKind trigger = 3;
+  optional string cwd = 4;
+}
+
+message PrepareReply {
+  bool should_judge = 1;
+  string reason = 2;
+  optional string judge_prompt = 3;
+  bool used_octavo_tools = 4;
+  uint32 candidate_threads = 5;
+  uint32 candidate_history = 6;
+  // Echo this single-use ID in VerdictRequest when should_judge is true.
+  string evaluation_id = 7;
+}
+
+message VerdictRequest {
+  string session_id = 1;
+  string raw_output = 2;
+  bool used_octavo_tools = 3;
+  string evaluation_id = 4;
+}
+
+message VerdictReply {
+  PendingDelivery delivery = 1;
+  optional string debug_log = 2;
+}
+
+message ControlRequest {
+  ControlAction action = 1;
+  optional string session_id = 2;
+}
+
+message ControlReply {
+  bool enabled = 1;
+  string text = 2;
+  SessionMetrics metrics = 3;
+  uint32 active_sessions = 4;
+  string atuin_mode = 5;
+  repeated string org_slugs = 6;
+  string judge_backend = 7;
+}
+
+service Interrupt {
+  rpc IngestEvent(IngestEventRequest) returns (IngestEventReply);
+  rpc Drain(DrainRequest) returns (DrainReply);
+  rpc ListLiveThreads(ListLiveThreadsRequest) returns (ListLiveThreadsReply);
+  rpc SendMessage(SendMessageRequest) returns (SendMessageReply);
+  rpc Prepare(PrepareRequest) returns (PrepareReply);
+  rpc RecordVerdict(VerdictRequest) returns (VerdictReply);
+  rpc Control(ControlRequest) returns (ControlReply);
+}

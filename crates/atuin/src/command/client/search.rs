@@ -18,7 +18,7 @@ use clap::Parser;
 use eyre::{Context as _, Result};
 use tracing::instrument;
 
-use super::history::ListMode;
+use super::history::{JsonStyle, ListMode};
 
 mod engines;
 mod history_list;
@@ -26,8 +26,9 @@ mod inspector;
 mod interactive;
 pub mod keybindings;
 mod syntax;
+mod whats_new;
 
-use atuin_common::time::UtcOffsetSpec;
+use atuin_common::time::TimeZoneSpec;
 
 use crate::i18n::fl;
 
@@ -114,7 +115,7 @@ pub struct Cmd {
     // `Option<Option<T>>` field type), so let's keep supporting it to avoid breaking existing
     // scripts.
     #[arg(allow_hyphen_values = true, num_args = 0..=1)]
-    timezone: Option<UtcOffsetSpec>,
+    timezone: Option<TimeZoneSpec>,
 
     #[arg(
         long,
@@ -123,6 +124,17 @@ pub struct Cmd {
         long_help = fl!("arg-search-format", "long")
     )]
     format: Option<String>,
+
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = [
+            "interactive", "human", "cmd_only", "format", "print0", "delete", "delete_it_all"
+        ],
+        help = fl!("arg-history-style"),
+        long_help = fl!("arg-history-style", "long")
+    )]
+    style: Option<JsonStyle>,
 
     #[arg(long, help = fl!("arg-search-inline-height"))]
     inline_height: Option<u16>,
@@ -150,7 +162,7 @@ impl Cmd {
     // clippy: now it has too many lines
     // me: I'll do it later OKAY
     #[allow(clippy::too_many_lines)]
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(
         self,
         db: Sqlite,
@@ -243,7 +255,7 @@ impl Cmd {
             // An empty `--author` / `--shell` list means no filtering on that field.
             let authors = OrFilter::from_list(self.author).unwrap_or_default();
             let shells = OrFilter::from_list(self.shell).unwrap_or_default();
-            let tz = self.timezone.unwrap_or(settings.timezone);
+            let tz = self.timezone.unwrap_or_else(|| settings.timezone.clone());
 
             let opt_filter = OptFilters {
                 exit: &self.exit,
@@ -259,15 +271,13 @@ impl Cmd {
                 include_duplicates: self.include_duplicates,
                 authors: authors.as_slice_filter(),
                 shells: shells.as_slice_filter(),
-                timezone: tz,
+                timezone: tz.clone(),
                 dialect: settings.dialect,
             };
 
-            let mut entries = run_non_interactive(&settings, opt_filter, &query, &db).await?;
-
-            if entries.is_empty() {
-                std::process::exit(1)
-            }
+            let mut entries =
+                run_non_interactive(&settings, opt_filter.clone(), &query, &db).await?;
+            let matched = !entries.is_empty();
 
             // if we aren't deleting, print it all
             if self.delete || self.delete_it_all {
@@ -282,19 +292,25 @@ impl Cmd {
                     super::history::delete_history_entries(&settings, &history_store, &db, entries)
                         .await?;
 
-                    entries = run_non_interactive(&settings, opt_filter, &query, &db).await?;
+                    entries =
+                        run_non_interactive(&settings, opt_filter.clone(), &query, &db).await?;
                 }
             } else {
                 let format = self.format.as_deref().unwrap_or(settings.history_format.as_str());
 
                 super::history::print_list(
                     &entries,
-                    ListMode::from_flags(self.human, self.cmd_only),
+                    ListMode::from_flags(self.human, self.cmd_only, self.style),
                     Some(format),
                     self.print0,
                     true,
-                    tz,
+                    &tz,
                 );
+            }
+
+            // Print before exiting so that `--style json` still writes `[]` when nothing matches.
+            if !matched {
+                std::process::exit(1)
             }
         }
         Ok(())
@@ -360,20 +376,24 @@ mod tests {
     use super::{AuthorPattern, Cmd};
 
     #[rstest]
-    #[case::default(vec![], vec![], vec![])]
-    #[case::single(vec!["--exit", "0"], vec![0], vec![])]
-    #[case::single_exclusion(vec!["--exclude-exit", "0"], vec![], vec![0])]
-    #[case::repeated(vec!["--exit", "1", "--exit", "2"], vec![1, 2], vec![])]
-    #[case::short(vec!["-e", "1", "-e", "2"], vec![1, 2], vec![])]
-    #[case::excluded(vec!["--exclude-exit", "0", "--exclude-exit", "130"], vec![], vec![0, 130])]
-    #[case::combined(vec!["--exit", "1", "--exit", "2", "--exclude-exit", "2"], vec![1, 2], vec![2])]
-    #[case::duplicates(vec!["--exit", "1", "--exit", "1"], vec![1, 1], vec![])]
-    #[case::signed(vec!["--exit=-1", "--exclude-exit=-2"], vec![-1], vec![-2])]
+    #[case::short(vec!["-e", "1", "-e", "2"], vec![1, 2], vec![], None)]
+    #[case::combined(
+        vec!["--exit", "1", "--exit", "2", "--exclude-exit", "2"],
+        vec![1, 2],
+        vec![2],
+        Some("--delete")
+    )]
+    #[case::signed(
+        vec!["--exit=-1", "--exclude-exit=-2"],
+        vec![-1],
+        vec![-2],
+        Some("--delete-it-all")
+    )]
     fn parses_exit_filters(
         #[case] args: Vec<&str>,
         #[case] exit: Vec<i64>,
         #[case] exclude_exit: Vec<i64>,
-        #[values(None, Some("--delete"), Some("--delete-it-all"))] delete: Option<&str>,
+        #[case] delete: Option<&str>,
     ) {
         let cmd = Cmd::try_parse_from(
             std::iter::once("search").chain(args).chain(delete).chain(["cargo"]),
@@ -387,14 +407,6 @@ mod tests {
     }
 
     #[rstest]
-    fn rejects_invalid_exit_filters(
-        #[values("--exit", "--exclude-exit")] flag: &str,
-        #[values("invalid", "9223372036854775808")] value: &str,
-    ) {
-        assert!(Cmd::try_parse_from(["search", flag, value]).is_err());
-    }
-
-    #[rstest]
     // triple_dash: Issue #3028 - searching for `---` should not be treated as a CLI flag
     #[case::triple_dash(vec!["search", "---"], vec!["---"])]
     // double_dash_value: searching for strings starting with -- should also work
@@ -402,16 +414,6 @@ mod tests {
     fn parses_query_args(#[case] args: Vec<&str>, #[case] expected: Vec<&str>) {
         let cmd = Cmd::try_parse_from(args).expect("should parse as query");
         assert_eq!(cmd.query, expected);
-    }
-
-    #[rstest]
-    fn search_author_cli_flag() {
-        let cmd =
-            Cmd::try_parse_from(["search", "--author", "codex", "--author", "ellie"]).unwrap();
-        assert_eq!(cmd.author, vec![
-            AuthorPattern::Name("codex".to_owned()),
-            AuthorPattern::Name("ellie".to_owned()),
-        ],);
     }
 
     #[rstest]

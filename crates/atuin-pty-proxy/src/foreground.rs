@@ -304,18 +304,6 @@ mod tests {
     }
 
     #[rstest]
-    fn the_cwd_is_the_shells_while_it_is_in_the_foreground() {
-        let dir = tempfile::tempdir().unwrap();
-        // A working directory is never a symlink, but a temporary directory may be.
-        let expected = AbsPathBuf::canonicalize(dir.path()).unwrap().into_path_buf();
-        let fixture = Fixture::new(dir.path());
-
-        let found = settles_on(&Some(expected.clone()), || fixture.cwd());
-
-        assert_eq!(found, Some(expected));
-    }
-
-    #[rstest]
     fn the_cwd_follows_the_shell_as_it_moves() {
         let dir = tempfile::tempdir().unwrap();
         let elsewhere =

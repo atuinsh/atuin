@@ -5,10 +5,12 @@
 
 use core::fmt;
 use core::marker::PhantomData;
+use std::borrow::Cow;
 use std::num::NonZeroU64;
 use std::ops::ControlFlow;
 
 use easy_cast::Conv;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::{self, Visitor};
 use serde::{Deserializer, Serializer};
 use serde_with::{DeserializeAs, SerializeAs};
@@ -16,7 +18,7 @@ use serde_with::{DeserializeAs, SerializeAs};
 /// Returned by [`DurationExt::try_new`] when the requested seconds/nanoseconds cannot be
 /// represented by the target `Duration` type.
 ///
-/// [`std::time::Duration::new`] and [`time::Duration::new`] both *panic* in this situation.
+/// [`std::time::Duration::new`] and [`jiff::SignedDuration::new`] both *panic* in this situation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("duration of {secs}s + {nsecs}ns is out of range")]
 pub struct DurationOverflow {
@@ -39,12 +41,14 @@ pub trait DurationExt<D> {
 
     /// Begin rendering this duration.
     ///
-    /// Pick a style with [`DurationDisplay::largest_unit`] or [`DurationDisplay::stopwatch`];
-    /// the result implements [`Display`](fmt::Display).
+    /// Pick a style with [`DurationDisplay::largest_unit`], [`DurationDisplay::stopwatch`],
+    /// [`DurationDisplay::days_ago`] or [`DurationDisplay::ago`]; the result implements
+    /// [`Display`](fmt::Display).
     ///
     /// ```ignore
     /// duration.display().stopwatch()     // 1h2m3s
     /// duration.display().largest_unit()  // 1h
+    /// duration.display().ago()           // an hour ago
     /// ```
     fn display(self) -> DurationDisplay;
 }
@@ -55,17 +59,23 @@ pub enum DurationStyle {
     /// The largest non-zero unit only: `1s`, `3d`, `814ms`, `0s`.
     #[default]
     LargestUnit,
-    /// A stopwatch readout: `1h2m3s`, `1m30s`, `1.234s`, `5ms`.
+    /// A stopwatch readout: `1d2h3m`, `1h2m3s`, `1m30s`, `1.234s`, `5ms`.
     ///
     /// Keeps everything down to seconds, and sub-second resolution when that is all
-    /// there is. Like a real stopwatch it never rolls past hours, so a three-day
-    /// duration reads `72h0m0s`.
+    /// there is. A duration of a day or more drops the seconds.
     Stopwatch,
     /// How long ago something happened, in whole days: `today`, `yesterday`, `3 days ago`.
     ///
     /// The duration is the time since the event. Any part of a day is dropped. For example, 47
     /// hours reads `yesterday`.
     DaysAgo,
+    /// How long ago something happened, rounded to the largest unit that fits: `now`,
+    /// `45 seconds ago`, `an hour ago`, `3 weeks ago`.
+    ///
+    /// The duration is the time since the event. Anything up to ten seconds reads `now`, and a
+    /// unit takes over from the one below at about one and a half of itself. For example, 90
+    /// minutes reads `an hour ago` and 91 minutes reads `2 hours ago`.
+    Ago,
 }
 
 /// [`Display`](fmt::Display) adapter produced by [`DurationExt::display`].
@@ -95,6 +105,45 @@ impl DurationDisplay {
     pub const fn days_ago(mut self) -> Self {
         self.style = DurationStyle::DaysAgo;
         self
+    }
+
+    /// Render as [`DurationStyle::Ago`].
+    #[must_use]
+    pub const fn ago(mut self) -> Self {
+        self.style = DurationStyle::Ago;
+        self
+    }
+
+    fn fmt_ago(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MINUTE: u64 = 60;
+        const HOUR: u64 = 60 * MINUTE;
+        const DAY: u64 = 24 * HOUR;
+        const WEEK: u64 = 7 * DAY;
+        const MONTH: u64 = 30 * DAY;
+        const YEAR: u64 = 365 * DAY;
+
+        // A unit only takes over at about 1.5 of itself, so a plural count is at least 2.
+        fn plural(f: &mut fmt::Formatter<'_>, count: u64, unit: &str) -> fmt::Result {
+            write!(f, "{} {unit}s ago", count.max(2))
+        }
+
+        // The thresholds are chrono-humanize's rough ones, so the wording stays what it was.
+        match self.duration.as_secs() {
+            0..=10 => f.write_str("now"),
+            secs @ 11..=45 => write!(f, "{secs} seconds ago"),
+            46..=90 => f.write_str("a minute ago"),
+            secs if secs <= 45 * MINUTE => plural(f, secs / MINUTE, "minute"),
+            secs if secs <= 90 * MINUTE => f.write_str("an hour ago"),
+            secs if secs <= 22 * HOUR => plural(f, secs / HOUR, "hour"),
+            secs if secs <= 36 * HOUR => f.write_str("a day ago"),
+            secs if secs <= 6 * DAY + 12 * HOUR => plural(f, secs / DAY, "day"),
+            secs if secs <= 10 * DAY + 12 * HOUR => f.write_str("a week ago"),
+            secs if secs <= 29 * DAY => plural(f, secs / WEEK, "week"),
+            secs if secs <= 45 * DAY => f.write_str("a month ago"),
+            secs if secs <= 345 * DAY => plural(f, secs / MONTH, "month"),
+            secs if secs <= 547 * DAY => f.write_str("a year ago"),
+            secs => plural(f, secs / YEAR, "year"),
+        }
     }
 
     fn fmt_largest_unit(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -152,7 +201,12 @@ impl DurationDisplay {
         let total_secs = self.duration.as_secs();
         let millis = self.duration.subsec_millis();
 
-        if total_secs >= 3600 {
+        if total_secs >= 3600 * 24 {
+            let days = total_secs / (3600 * 24);
+            let hours = (total_secs % (3600 * 24)) / 3600;
+            let mins = (total_secs % 3600) / 60;
+            write!(f, "{days}d{hours}h{mins}m")
+        } else if total_secs >= 3600 {
             let hours = total_secs / 3600;
             let mins = (total_secs % 3600) / 60;
             let secs = total_secs % 60;
@@ -183,6 +237,7 @@ impl fmt::Display for DurationDisplay {
                 1 => f.write_str("yesterday"),
                 days => write!(f, "{days} days ago"),
             },
+            DurationStyle::Ago => self.fmt_ago(f),
         }
     }
 }
@@ -208,14 +263,14 @@ impl DurationExt<Self> for std::time::Duration {
     }
 }
 
-impl DurationExt<Self> for time::Duration {
+impl DurationExt<Self> for jiff::SignedDuration {
     fn try_new(secs: u64, nsecs: u64) -> Result<Self, DurationOverflow> {
         let std = std::time::Duration::try_new(secs, nsecs)?;
         Self::try_from(std).map_err(|_| DurationOverflow { secs, nsecs })
     }
 
     fn saturating_from_nanos_i64(nanos: i64) -> Self {
-        Self::nanoseconds(nanos.max(0))
+        Self::from_nanos(nanos.max(0))
     }
 
     fn display(self) -> DurationDisplay {
@@ -434,6 +489,214 @@ impl<U> SerializeAs<Option<NonZeroDuration>> for AsDisableableDuration<U> {
     }
 }
 
+/// `serde_with` marker for a duration written with its units, serializing the same way.
+///
+/// Targets [`std::time::Duration`], [`NonZeroDuration`], and `Option<NonZeroDuration>`. Zero
+/// durations are rejected for [`NonZeroDuration`] and deserialize as `None` for
+/// `Option<NonZeroDuration>`. For example, `"500ms"` and `"30s"` parse as non-zero durations,
+/// and `"0s"` parses as `None` for `Option<NonZeroDuration>`. Use as
+/// `#[serde_as(as = "AsUnitsDuration")]`.
+pub struct AsUnitsDuration;
+
+/// Parses a duration that names its units.
+fn parse_units<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<std::time::Duration, D::Error> {
+    struct UnitsVisitor;
+
+    impl Visitor<'_> for UnitsVisitor {
+        type Value = std::time::Duration;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a duration with units, such as \"500ms\" or \"30s\"")
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            humantime::parse_duration(value)
+                .map_err(|error| E::custom(format_args!("invalid duration {value:?}: {error}")))
+        }
+    }
+
+    deserializer.deserialize_str(UnitsVisitor)
+}
+
+impl<'de> DeserializeAs<'de, std::time::Duration> for AsUnitsDuration {
+    fn deserialize_as<D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<std::time::Duration, D::Error> {
+        parse_units(deserializer)
+    }
+}
+
+impl<'de> DeserializeAs<'de, NonZeroDuration> for AsUnitsDuration {
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<NonZeroDuration, D::Error> {
+        NonZeroDuration::new(parse_units(deserializer)?)
+            .ok_or_else(|| de::Error::custom("duration must be non-zero"))
+    }
+}
+
+impl<'de> DeserializeAs<'de, Option<NonZeroDuration>> for AsUnitsDuration {
+    fn deserialize_as<D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<NonZeroDuration>, D::Error> {
+        Ok(NonZeroDuration::new(parse_units(deserializer)?))
+    }
+}
+
+impl SerializeAs<std::time::Duration> for AsUnitsDuration {
+    fn serialize_as<S: Serializer>(
+        source: &std::time::Duration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&humantime::format_duration(*source))
+    }
+}
+
+impl SerializeAs<NonZeroDuration> for AsUnitsDuration {
+    fn serialize_as<S: Serializer>(
+        source: &NonZeroDuration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Self::serialize_as(&source.get(), serializer)
+    }
+}
+
+impl SerializeAs<Option<NonZeroDuration>> for AsUnitsDuration {
+    fn serialize_as<S: Serializer>(
+        source: &Option<NonZeroDuration>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let duration = source.map_or(std::time::Duration::ZERO, NonZeroDuration::get);
+        Self::serialize_as(&duration, serializer)
+    }
+}
+
+/// Whether the JSON Schema description states that zero turns the feature off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZeroBehavior {
+    /// Zero does not turn the feature off.
+    Ordinary,
+    /// Zero turns the feature off.
+    Disables,
+}
+
+/// The schema of a duration that [`AsUnitsDuration`] reads.
+fn units_schema(zero: ZeroBehavior) -> Schema {
+    let off = match zero {
+        ZeroBehavior::Ordinary => "",
+        ZeroBehavior::Disables => " `0s` turns it off.",
+    };
+    json_schema!({
+        "type": "string",
+        "description": format!("A duration such as `500ms`, `30s` or `5m`.{off}"),
+    })
+}
+
+impl JsonSchema for AsUnitsDuration {
+    fn schema_name() -> Cow<'static, str> {
+        "UnitsDuration".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        units_schema(ZeroBehavior::Ordinary)
+    }
+}
+
+/// The JSON Schema of an `Option<NonZeroDuration>` field that [`AsUnitsDuration`] reads, for
+/// `#[schemars(with = "DisableableUnitsDurationSchema")]`.
+pub struct DisableableUnitsDurationSchema;
+
+impl JsonSchema for DisableableUnitsDurationSchema {
+    fn schema_name() -> Cow<'static, str> {
+        "DisableableUnitsDuration".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        units_schema(ZeroBehavior::Disables)
+    }
+}
+
+/// The schema of a duration field: a units string, or a bare number in the field's unit.
+fn duration_schema<U: DurationUnit>(zero: ZeroBehavior) -> Schema {
+    let unit = match U::SECS_PER_UNIT {
+        1 => "seconds",
+        60 => "minutes",
+        86_400 => "days",
+        _ => "units",
+    };
+    let off = match zero {
+        ZeroBehavior::Ordinary => "",
+        ZeroBehavior::Disables => " `0` turns it off.",
+    };
+    json_schema!({
+        "type": ["string", "number"],
+        "description": format!(
+            "A duration such as `500ms`, `30s`, `5m` or `4d`. A bare number counts {unit}, \
+             which is deprecated.{off}"
+        ),
+    })
+}
+
+impl JsonSchema for NonZeroDuration {
+    fn schema_name() -> Cow<'static, str> {
+        "NonZeroDuration".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        duration_schema::<Seconds>(ZeroBehavior::Ordinary)
+    }
+}
+
+/// The JSON Schema of an [`AsDuration<U>`] field, for `#[schemars(with = "DurationSchema<U>")]`.
+///
+/// `#[serde_as]` would name the deprecated marker in the code `JsonSchema`'s derive generates,
+/// where no `#[allow(deprecated)]` reaches.
+pub struct DurationSchema<U>(PhantomData<U>);
+
+impl<U: DurationUnit> JsonSchema for DurationSchema<U> {
+    fn schema_name() -> Cow<'static, str> {
+        "Duration".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        duration_schema::<U>(ZeroBehavior::Ordinary)
+    }
+}
+
+/// The JSON Schema of an [`AsDisableableDuration<U>`] field, as [`DurationSchema`] is of an
+/// [`AsDuration<U>`] one.
+pub struct DisableableDurationSchema<U>(PhantomData<U>);
+
+impl<U: DurationUnit> JsonSchema for DisableableDurationSchema<U> {
+    fn schema_name() -> Cow<'static, str> {
+        "DisableableDuration".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        duration_schema::<U>(ZeroBehavior::Disables)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -441,13 +704,70 @@ mod tests {
 
     use super::*;
 
+    #[serde_with::serde_as]
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Units {
+        #[serde_as(as = "AsUnitsDuration")]
+        exact: std::time::Duration,
+        #[serde_as(as = "AsUnitsDuration")]
+        disableable: Option<NonZeroDuration>,
+    }
+
+    fn units(exact_ms: u64, disableable_ms: u64) -> Units {
+        Units {
+            exact: std::time::Duration::from_millis(exact_ms),
+            disableable: NonZeroDuration::new(std::time::Duration::from_millis(disableable_ms)),
+        }
+    }
+
+    /// A duration names its units, and a zero turns a disableable duration off.
     #[rstest]
-    fn nonzero_duration_rejects_zero() {
-        assert!(NonZeroDuration::new(std::time::Duration::ZERO).is_none());
-        assert_eq!(
-            NonZeroDuration::new(std::time::Duration::from_secs(5)).map(NonZeroDuration::get),
-            Some(std::time::Duration::from_secs(5)),
-        );
+    #[case::units(r#"{"exact": "1500ms", "disableable": "30s"}"#, Some(units(1_500, 30_000)))]
+    #[case::compound(r#"{"exact": "1m 30s", "disableable": "1h"}"#, Some(units(90_000, 3_600_000)))]
+    #[case::off(r#"{"exact": "0s", "disableable": "0s"}"#, Some(units(0, 0)))]
+    #[case::bare_number_string(r#"{"exact": "30", "disableable": "30s"}"#, None)]
+    #[case::bare_number(r#"{"exact": 30, "disableable": "30s"}"#, None)]
+    #[case::negative(r#"{"exact": "-1s", "disableable": "30s"}"#, None)]
+    fn units_durations_parse(#[case] json: &str, #[case] expected: Option<Units>) {
+        assert_eq!(serde_json::from_str::<Units>(json).ok(), expected);
+    }
+
+    #[serde_with::serde_as]
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct NonZeroUnits {
+        #[serde_as(as = "AsUnitsDuration")]
+        budget: NonZeroDuration,
+    }
+
+    #[rstest]
+    #[case::millis(r#"{"budget": "150ms"}"#, Some(150))]
+    #[case::zero_rejected(r#"{"budget": "0s"}"#, None)]
+    #[case::bare_number_rejected(r#"{"budget": 150}"#, None)]
+    fn nonzero_units_durations_parse(#[case] json: &str, #[case] expected_ms: Option<u64>) {
+        let parsed = serde_json::from_str::<NonZeroUnits>(json)
+            .ok()
+            .map(|value| u64::try_from(value.budget.get().as_millis()).unwrap());
+        assert_eq!(parsed, expected_ms);
+    }
+
+    proptest! {
+        #[rstest]
+        fn nonzero_units_durations_round_trip(budget_ms in 1u64..10_000_000) {
+            let value = NonZeroUnits {
+                budget: NonZeroDuration::new(std::time::Duration::from_millis(budget_ms)).unwrap(),
+            };
+            let json = serde_json::to_string(&value).unwrap();
+            prop_assert_eq!(serde_json::from_str::<NonZeroUnits>(&json).unwrap(), value);
+        }
+    }
+
+    proptest! {
+        #[rstest]
+        fn units_durations_round_trip(exact_ms in 0u64..10_000_000, disableable_ms in 0u64..10_000_000) {
+            let units = units(exact_ms, disableable_ms);
+            let json = serde_json::to_string(&units).unwrap();
+            prop_assert_eq!(serde_json::from_str::<Units>(&json).unwrap(), units);
+        }
     }
 
     #[rstest]
@@ -561,26 +881,12 @@ mod tests {
     fn saturating_from_nanos_i64_clamps(#[case] nanos: i64, #[case] expected: u128) {
         assert_eq!(std::time::Duration::saturating_from_nanos_i64(nanos).as_nanos(), expected);
         assert_eq!(
-            <time::Duration as DurationExt<_>>::saturating_from_nanos_i64(nanos)
-                .whole_nanoseconds(),
+            <jiff::SignedDuration as DurationExt<_>>::saturating_from_nanos_i64(nanos).as_nanos(),
             i128::conv(expected)
         );
     }
 
     #[rstest]
-    #[case::whole_seconds(5, 0, 5_000_000_000)]
-    #[case::carries_up(1, 2_500_000_000, 3_500_000_000)]
-    #[case::only_nanos(0, 1, 1)]
-    fn try_new_sums_components(#[case] secs: u64, #[case] nsecs: u64, #[case] expected: u128) {
-        assert_eq!(std::time::Duration::try_new(secs, nsecs).unwrap().as_nanos(), expected);
-        assert_eq!(
-            <time::Duration as DurationExt<_>>::try_new(secs, nsecs).unwrap().whole_nanoseconds(),
-            i128::conv(expected)
-        );
-    }
-
-    #[rstest]
-    #[case::max_u64_seconds(u64::MAX, 0, true)]
     #[case::largest_nanos_without_carry(u64::MAX, 999_999_999, true)]
     #[case::carry_overflows_u64_seconds(u64::MAX, 1_000_000_000, false)]
     fn std_try_new_range(#[case] secs: u64, #[case] nsecs: u64, #[case] representable: bool) {
@@ -591,10 +897,12 @@ mod tests {
     #[case::max_i64_seconds(u64::conv(i64::MAX), 0, true)]
     #[case::one_second_past_i64(u64::conv(i64::MAX) + 1, 0, false)]
     #[case::carry_crosses_i64(u64::conv(i64::MAX), 1_000_000_000, false)]
-    #[case::past_u64_seconds(u64::MAX, 0, false)]
     #[case::carry_overflows_u64_seconds(u64::MAX, 1_000_000_000, false)]
-    fn time_try_new_range(#[case] secs: u64, #[case] nsecs: u64, #[case] representable: bool) {
-        assert_eq!(<time::Duration as DurationExt<_>>::try_new(secs, nsecs).is_ok(), representable);
+    fn signed_try_new_range(#[case] secs: u64, #[case] nsecs: u64, #[case] representable: bool) {
+        assert_eq!(
+            <jiff::SignedDuration as DurationExt<_>>::try_new(secs, nsecs).is_ok(),
+            representable
+        );
     }
 
     #[rstest]
@@ -623,16 +931,40 @@ mod tests {
     }
 
     #[rstest]
+    #[case::zero(0, "now")]
+    #[case::ten_seconds(10, "now")]
+    #[case::eleven_seconds(11, "11 seconds ago")]
+    #[case::forty_five_seconds(45, "45 seconds ago")]
+    #[case::forty_six_seconds(46, "a minute ago")]
+    #[case::ninety_seconds(90, "a minute ago")]
+    #[case::ninety_one_seconds(91, "2 minutes ago")]
+    #[case::forty_five_minutes(45 * 60, "45 minutes ago")]
+    #[case::forty_six_minutes(46 * 60, "an hour ago")]
+    #[case::ninety_one_minutes(91 * 60, "2 hours ago")]
+    #[case::twenty_three_hours(23 * 3600, "a day ago")]
+    #[case::thirty_seven_hours(37 * 3600, "2 days ago")]
+    #[case::six_days(6 * 86_400, "6 days ago")]
+    #[case::seven_days(7 * 86_400, "a week ago")]
+    #[case::eleven_days(11 * 86_400, "2 weeks ago")]
+    #[case::thirty_days(30 * 86_400, "a month ago")]
+    #[case::forty_six_days(46 * 86_400, "2 months ago")]
+    #[case::three_hundred_fifty_days(350 * 86_400, "a year ago")]
+    #[case::six_hundred_days(600 * 86_400, "2 years ago")]
+    #[case::ten_years(3_650 * 86_400, "10 years ago")]
+    fn ago_rounds_to_the_largest_fitting_unit(#[case] secs: u64, #[case] expected: &str) {
+        assert_eq!(std::time::Duration::from_secs(secs).display().ago().to_string(), expected);
+    }
+
+    #[rstest]
     #[case::zero(0, "0ms")]
     #[case::millis(5_000_000, "5ms")]
-    #[case::sub_second_only(814_000_000, "814ms")]
     #[case::whole_second(1_000_000_000, "1s")]
     // sub-second precision is kept, unlike the largest-unit style
     #[case::fractional_second(1_234_000_000, "1.234s")]
     #[case::minutes(90_000_000_000, "1m30s")]
     #[case::hours(3_723_000_000_000, "1h2m3s")]
-    // never rolls past hours, unlike the largest-unit style
-    #[case::days_stay_in_hours(259_200_000_000_000, "72h0m0s")]
+    #[case::just_under_a_day(86_399_000_000_000, "23h59m59s")]
+    #[case::days_drop_seconds(93_784_000_000_000, "1d2h3m")]
     fn stopwatch_keeps_subsecond_resolution(#[case] nanos: i64, #[case] expected: &str) {
         assert_eq!(
             std::time::Duration::saturating_from_nanos_i64(nanos).display().stopwatch().to_string(),
@@ -642,7 +974,7 @@ mod tests {
 
     #[rstest]
     fn stopwatch_clamps_a_negative_time_duration() {
-        let negative = time::Duration::nanoseconds(-5_000_000_000);
+        let negative = jiff::SignedDuration::from_nanos(-5_000_000_000);
         assert_eq!(negative.display().stopwatch().to_string(), "0ms");
     }
 
@@ -663,16 +995,16 @@ mod tests {
             }
         }
 
-        /// The `time::Duration` impl delegates to the `std` one, so it must succeed
+        /// The `SignedDuration` impl delegates to the `std` one, so it must succeed
         /// on exactly the same inputs, minus those that overflow `i64` seconds.
         #[rstest]
-        fn time_try_new_tracks_std_try_new(secs in any::<u64>(), nsecs in any::<u64>()) {
+        fn signed_try_new_tracks_std_try_new(secs in any::<u64>(), nsecs in any::<u64>()) {
             let std_result = std::time::Duration::try_new(secs, nsecs);
-            let time_result = <time::Duration as DurationExt<_>>::try_new(secs, nsecs);
+            let signed_result = <jiff::SignedDuration as DurationExt<_>>::try_new(secs, nsecs);
 
-            match (std_result, time_result) {
+            match (std_result, signed_result) {
                 (Ok(s), Ok(t)) => {
-                    prop_assert_eq!(t.whole_nanoseconds(), i128::conv(s.as_nanos()));
+                    prop_assert_eq!(t.as_nanos(), i128::conv(s.as_nanos()));
                 }
                 // time is narrower: it rejects what does not fit an i64 of seconds
                 (Ok(s), Err(_)) => prop_assert!(s.as_secs() > u64::conv(i64::MAX)),

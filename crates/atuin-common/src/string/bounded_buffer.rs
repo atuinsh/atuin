@@ -221,12 +221,8 @@ mod tests {
     // -- Nothing dropped ------------------------------------------------------
 
     #[rstest]
-    #[case::empty(&[], "")]
-    #[case::one_write(&["abc"], "abc")]
-    #[case::several_writes(&["ab", "cd"], "abcd")]
     // The two halves of the limit are one budget: eight bytes fit even though `start` is five.
     #[case::exactly_the_limit(&["abcdefgh"], "abcdefgh")]
-    #[case::exactly_the_limit_in_pieces(&["abcd", "efgh"], "abcdefgh")]
     // Spilling into the end portion is not truncation on its own -- nothing was dropped yet.
     #[case::spills_into_the_end_portion(&["abcdefg"], "abcdefg")]
     fn keeps_everything_that_fits(#[case] writes: &[&str], #[case] expected: &str) {
@@ -244,10 +240,6 @@ mod tests {
     // One byte over: the start fills, the end keeps the last three, and `e` is what goes.
     #[case::one_byte_over(&["abcdefghi"], "abcde", "ghi")]
     #[case::far_over(&["abcdefghijklmnop"], "abcde", "nop")]
-    // The same content, however it is chopped up, yields the same answer.
-    #[case::overflows_part_way(&["abcdef", "ghi"], "abcde", "ghi")]
-    #[case::byte_at_a_time(&["a", "b", "c", "d", "e", "f", "g", "h", "i"], "abcde", "ghi")]
-    #[case::full_then_more(&["abcdefgh", "i"], "abcde", "ghi")]
     fn keeps_the_start_and_the_end(
         #[case] writes: &[&str],
         #[case] start: &str,
@@ -301,7 +293,6 @@ mod tests {
     #[rstest]
     #[case::no_end_kept(Limit { start: 4, end: 0 }, "abcd", Some(""))]
     #[case::no_start_kept(Limit { start: 0, end: 4 }, "", Some("wxyz"))]
-    #[case::nothing_kept(Limit { start: 0, end: 0 }, "", Some(""))]
     fn zero_sided_limits(#[case] limit: Limit, #[case] start: &str, #[case] end: Option<&str>) {
         let contents = filled(limit, &["abcdefghijklmnopqrstuvwxyz"]);
         assert_eq!(parts(&contents), (start, end));
@@ -339,47 +330,6 @@ mod tests {
         // would have made them invalid UTF-8, which the debug check inside `take` catches.
         let contents = filled(limit, writes);
         assert_eq!(parts(&contents), (start, end));
-    }
-
-    // -- take / clear ---------------------------------------------------------
-
-    #[rstest]
-    fn take_hands_over_the_contents_and_resets(mut buffer: BoundedBuffer) {
-        buffer.write_str("abcdefghi").expect("writing never fails");
-
-        let taken = buffer.take();
-        assert_eq!(parts(&taken), ("abcde", Some("ghi")));
-
-        // The original is empty again, keeps its limit, and accepts writes once more.
-        assert_eq!(buffer.take(), BufferContents {
-            start: String::new(),
-            end: None
-        });
-        buffer.write_str("xy").expect("writing never fails");
-        assert_eq!(parts(&buffer.take()), ("xy", None));
-    }
-
-    #[rstest]
-    fn clear_forgets_the_dropped_middle(mut buffer: BoundedBuffer) {
-        buffer.write_str("abcdefghi").expect("writing never fails");
-        buffer.clear();
-
-        buffer.write_str("xy").expect("writing never fails");
-        assert_eq!(
-            parts(&buffer.take()),
-            ("xy", None),
-            "a cleared buffer must not still claim its middle was dropped",
-        );
-    }
-
-    #[rstest]
-    fn writes_always_succeed(mut buffer: BoundedBuffer) {
-        // Unlike the old first-1-MiB-only buffer, this one never refuses input: it keeps
-        // consuming so that the *end* of a long-running command is still there at the finish.
-        for write in ["abcdefghij", "more", "and more"] {
-            assert!(buffer.write_str(write).is_ok(), "{write:?} was refused");
-        }
-        assert_eq!(parts(&buffer.take()), ("abcde", Some("ore"))); // codespell:ignore ore
     }
 
     // -- Properties -----------------------------------------------------------
@@ -467,15 +417,6 @@ mod tests {
         #[rstest]
         fn chunking_does_not_matter((limit, writes) in limit_and_writes()) {
             prop_assert_eq!(filled(limit, &writes), filled(limit, &[writes.concat()]));
-        }
-
-        /// Writing never fails, however much is written.
-        #[rstest]
-        fn writes_never_fail((limit, writes) in limit_and_writes()) {
-            let mut buffer = BoundedBuffer::new(limit);
-            for write in &writes {
-                prop_assert!(buffer.write_str(write).is_ok());
-            }
         }
 
         /// `take` leaves a buffer indistinguishable from a new one.

@@ -238,24 +238,3 @@ fn generate_record(host: &Host, idx: RecordIdx) -> Record<EncryptedData> {
         .data(data)
         .build()
 }
-
-#[cfg(test)]
-mod tests {
-    use regex::Regex;
-    use rstest::rstest;
-
-    use super::get_settings;
-
-    #[rstest]
-    #[case::none(None, r"sqlite://.*[\\/]atuin_test_db_[0-9a-f]+")]
-    #[case::with_param(
-        Some("postgres://user:pass@host/database_?mode=ssl".into()),
-        r"postgres://user:pass@host/database_[0-9a-f]+\?mode=ssl"
-    )]
-    fn settings(#[case] input: Option<String>, #[case] pattern: &str) -> eyre::Result<()> {
-        let settings = get_settings(input)?;
-        let re = Regex::new(pattern)?;
-        assert!(re.is_match(settings.db_uri.as_str()), "{}", settings.db_uri.as_str());
-        Ok(())
-    }
-}

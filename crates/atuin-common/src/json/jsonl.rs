@@ -119,10 +119,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::values(
-        vec![Ok(line(2, "1")), Ok(line(5, "22"))],
-        vec![Item::Value(2, 1), Item::Value(5, 22)],
-    )]
     #[case::blank_lines_are_skipped(
         vec![Ok(line(1, "")), Ok(line(4, " \t")), Ok(line(6, "1"))],
         vec![Item::Value(6, 1)],

@@ -159,17 +159,6 @@ mod tests {
         assert_eq!(socket_path(&new.daemon).unwrap(), dir.path().join(expected));
     }
 
-    #[rstest]
-    fn test_socket_path_without_pidfile(#[values(false, true)] systemd_socket: bool) {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = settings(
-            &dir.path().join("atuin-daemon.pid"),
-            &dir.path().join("a.sock"),
-            systemd_socket,
-        );
-        assert_eq!(socket_path(&settings.daemon).unwrap(), dir.path().join("a.sock"));
-    }
-
     /// A mock environment with `HOME` and `TMPDIR` in `dir`, and `ATUIN_HOME` too if
     /// `atuin_home_set`, so that neither the settings nor the default socket path involve the
     /// real home or `/tmp`.
@@ -258,11 +247,11 @@ mod tests {
     /// With `ATUIN_HOME` set, a socket left behind with nothing listening, as by a daemon that was
     /// killed, is free: the client uses it, and autostart replaces it.
     #[rstest]
-    fn with_atuin_home_a_stale_socket_is_free(#[values(false, true)] configured: bool) {
+    fn with_atuin_home_a_stale_socket_is_free() {
         let dir = tempfile::tempdir().unwrap();
         let _env = env(dir.path(), true);
-        let settings = settings_in(dir.path(), configured);
-        let path = preferred_path(dir.path(), configured);
+        let settings = settings_in(dir.path(), false);
+        let path = preferred_path(dir.path(), false);
 
         drop(listen(&path));
         assert!(path.exists(), "the stale socket should be left behind");

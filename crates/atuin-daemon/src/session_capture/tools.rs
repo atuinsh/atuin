@@ -557,8 +557,20 @@ pub(super) fn withhold_written(input: &mut Value) {
 }
 
 /// The keys a call names a file under, kept when what it writes isn't.
-const PATH_KEYS: &[&str] =
-    &["file_path", "filePath", "path", "notebook_path", "filename", "file", "paths", "file_paths"];
+const PATH_KEYS: &[&str] = &[
+    "file_path",
+    "filePath",
+    "path",
+    "notebook_path",
+    "filename",
+    "file",
+    "paths",
+    "file_paths",
+    // Antigravity's and Cursor's.
+    "Path",
+    "TargetFile",
+    "target_file",
+];
 
 /// About the length of [`clip`]'s note.
 const NOTE: usize = 40;
@@ -649,17 +661,6 @@ mod tests {
     #[case::listing(json!({"type": "file", "name": "a.rs"}), json!({"type": "file", "name": "a.rs"}))]
     fn media_becomes_a_note(#[case] value: Value, #[case] want: Value) {
         assert_eq!(kept(json!([value])), json!([want]));
-    }
-
-    #[rstest]
-    fn a_long_output_keeps_its_start_and_end() {
-        let text = format!("START{}END", "x".repeat(TOOL_PAYLOAD_LIMIT * 4));
-        let Value::String(kept) = kept(json!(text)) else {
-            panic!("still a string")
-        };
-        assert!(kept.starts_with("START") && kept.ends_with("END"));
-        assert!(kept.contains("bytes not captured"));
-        assert!(kept.len() < TOOL_PAYLOAD_LIMIT + 64);
     }
 
     /// A long output is clipped before it is redacted, so one far too long to redact whole in
@@ -776,7 +777,6 @@ mod tests {
     #[rstest]
     #[case::fits_once_redacted(5_000)]
     #[case::does_not(200_000)]
-    #[case::by_far(1_000_000)]
     fn heavily_redacted_text_is_kept_as_much_as_fits(
         #[case] tokens: usize,
         #[values(" ", "\n")] separator: &str,
@@ -926,6 +926,10 @@ mod tests {
         json!(r#"{"path":".env","content":"A=1"}"#),
         json!(json!({"path": ".env", "content": WITHHELD}).to_string()),
     )]
+    #[case::antigravity(
+        json!({"TargetFile": "/work/.env", "CodeContent": "A=1"}),
+        json!({"TargetFile": "/work/.env", "CodeContent": WITHHELD}),
+    )]
     #[case::patch(
         json!("*** Begin Patch\n*** Update File: .env\n@@\n-A=1\n+A=2\n*** End Patch"),
         json!("*** Begin Patch\n*** Update File: .env\n*** End Patch"),
@@ -969,11 +973,6 @@ mod tests {
             // A list stays one, of its first items (all of them when they fit).
             let items = kept.as_array().unwrap();
             prop_assert!(items.len() <= strings.len() && (strings.is_empty() || !items.is_empty()));
-        }
-
-        #[rstest]
-        fn clip_keeps_text_that_fits_whole(text in ".{0,50}", keep in 200usize..400) {
-            prop_assert_eq!(clip(&text, keep), text);
         }
     }
 

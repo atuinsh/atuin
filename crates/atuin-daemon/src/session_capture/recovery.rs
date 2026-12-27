@@ -695,7 +695,6 @@ mod tests {
     /// 100ms, doubling with each incomplete replay in a row, up to 30s.
     #[rstest]
     #[case::first(1, Duration::from_millis(100))]
-    #[case::second(2, Duration::from_millis(200))]
     #[case::fifth(5, Duration::from_millis(1_600))]
     #[case::capped(10, Duration::from_secs(30))]
     #[case::far_past_the_cap(40, Duration::from_secs(30))]

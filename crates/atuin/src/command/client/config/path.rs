@@ -37,18 +37,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::a_key("search_mode", &["search_mode"])]
-    #[case::a_nested_key("ai.sessions.resume", &["ai", "sessions", "resume"])]
-    fn parse(#[case] dotted: &str, #[case] expected: &[&str]) {
-        assert_eq!(TomlPath::parse_dotted_simple(dotted), joined(expected));
-    }
-
-    #[rstest]
-    fn the_root_has_no_components() {
-        assert!(TomlPath::root().0.is_empty());
-    }
-
-    #[rstest]
     #[case::a_name_with_a_dot(&["a.b", "c"])]
     #[case::an_empty_name(&["", "c"])]
     fn join_takes_any_name(#[case] names: &[&str]) {

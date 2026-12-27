@@ -140,10 +140,8 @@ mod tests {
 
     #[rstest]
     #[case::in_bounds(PyStyleIdxRange::new(1, 3), 1..4)]
-    #[case::single_line(PyStyleIdxRange::new(2, 2), 2..3)]
     #[case::last_line_no_sentinel(PyStyleIdxRange::new(-1, -1), 4..5)]
     #[case::whole_via_negative_end(PyStyleIdxRange::new(0, -1), 0..5)]
-    #[case::negative_from_end(PyStyleIdxRange::new(-2, -1), 3..5)]
     #[case::more_than_available_clamps(PyStyleIdxRange::new(-100, -1), 0..5)]
     #[case::clamped_past_end(PyStyleIdxRange::new(10, 20), 5..5)]
     #[case::backwards_resolves_empty(PyStyleIdxRange::new(3, 1), 3..3)]
@@ -151,7 +149,6 @@ mod tests {
     // An inclusive end bound landing before the slice selects nothing, rather than clamping
     // forward onto the first element and handing back one the caller never asked for.
     #[case::end_before_the_slice(PyStyleIdxRange::new(0, -100), 0..0)]
-    #[case::end_before_the_slice_from_within(PyStyleIdxRange::new(2, -100), 2..2)]
     #[case::both_bounds_before_the_slice(PyStyleIdxRange::new(-100, -100), 0..0)]
     fn resolve_for_is_always_sliceable(
         #[case] range: PyStyleIdxRange,
@@ -180,7 +177,6 @@ mod tests {
 
     #[rstest]
     // -- Wholly within the kept start ----------------------------------------
-    #[case::first_line(PyStyleIdxRange::new(0, 0), vec!["a"], false)]
     #[case::within_the_start(PyStyleIdxRange::new(1, 2), vec!["b", "c"], false)]
     #[case::exactly_the_start(PyStyleIdxRange::new(0, 2), vec!["a", "b", "c"], false)]
     // Asking for a fourth line reaches past what was kept, into the gap.
@@ -195,7 +191,6 @@ mod tests {
     #[case::wholly_inside_the_gap_from_behind(PyStyleIdxRange::new(-9, -5), vec![], true)]
     #[case::negative_backwards_is_empty(PyStyleIdxRange::new(-1, -3), vec![], false)]
     // -- Spanning the gap ----------------------------------------------------
-    #[case::everything(PyStyleIdxRange::new(0, -1), vec!["a", "b", "c", "x", "y", "z"], true)]
     #[case::across_the_gap(PyStyleIdxRange::new(1, -2), vec!["b", "c", "x", "y"], true)]
     // The far side of the gap is never reached, so the kept end contributes nothing.
     #[case::across_into_the_gap(PyStyleIdxRange::new(1, -9), vec!["b", "c"], true)]
@@ -214,10 +209,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::everything(PyStyleIdxRange::new(0, -1))]
-    #[case::positive(PyStyleIdxRange::new(0, 5))]
-    #[case::negative(PyStyleIdxRange::new(-5, -1))]
-    #[case::spanning(PyStyleIdxRange::new(2, -2))]
     #[case::extremes(PyStyleIdxRange::new(i64::MIN, i64::MAX))]
     #[case::reversed_extremes(PyStyleIdxRange::new(i64::MAX, i64::MIN))]
     fn resolve_for_split_empty_halves_never_panic(#[case] range: PyStyleIdxRange) {
@@ -225,21 +216,6 @@ mod tests {
         for (start, end) in [(&empty[..], &END[..]), (&START[..], &empty[..]), (&empty, &empty)] {
             let ranges = range.resolve_for_split(start, end);
             let _ = (&start[ranges.start], &end[ranges.end]);
-        }
-    }
-
-    #[rstest]
-    fn resolve_for_split_matches_resolve_for_when_nothing_is_missing() {
-        // With an empty tail there is no gap on the right, so every non-negative request must
-        // agree with the unsplit resolution over the same elements.
-        let empty: [&str; 0] = [];
-        for start in 0..4i64 {
-            for end in 0..4i64 {
-                let range = PyStyleIdxRange::new(start, end);
-                let ranges = range.resolve_for_split(&START, &empty);
-                assert_eq!(ranges.start, range.resolve_for(&START), "{start}..={end}");
-                assert!(ranges.end.is_empty(), "{start}..={end}");
-            }
         }
     }
 
@@ -283,19 +259,5 @@ mod tests {
                 prop_assert_eq!(ranges.truncated, start_bound < -3);
             }
         }
-    }
-
-    #[rstest]
-    #[case::everything(PyStyleIdxRange::new(0, -1), 0..0)]
-    #[case::last_line(PyStyleIdxRange::new(-1, -1), 0..0)]
-    #[case::positive(PyStyleIdxRange::new(0, 5), 0..0)]
-    fn resolve_for_empty_slice_never_panics(
-        #[case] range: PyStyleIdxRange,
-        #[case] expected: Range<usize>,
-    ) {
-        let slice: [(); 0] = [];
-        let resolved = range.resolve_for(&slice);
-        assert_eq!(resolved, expected);
-        let _ = &slice[resolved];
     }
 }

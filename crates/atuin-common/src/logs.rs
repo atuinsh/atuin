@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// Log level for file logging. Maps to tracing's LevelFilter.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
     Trace,
@@ -71,14 +73,6 @@ pub struct LogConfig {
 }
 
 impl LogConfig {
-    #[must_use]
-    pub fn file_only(file: FileConfig) -> Self {
-        Self {
-            file: Some(file),
-            stderr: None,
-        }
-    }
-
     #[must_use]
     pub fn stderr_only() -> Self {
         Self {

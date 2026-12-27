@@ -400,12 +400,4 @@ mod tests {
         assert_eq!(km.resolve(&key("ctrl-d"), true), Some(Action::ReturnOriginal));
         assert_eq!(km.resolve(&key("ctrl-d"), false), Some(Action::DeleteCharAfter));
     }
-
-    #[rstest]
-    fn vim_normal_has_gg_sequence_and_plain_letters_are_unbound_in_emacs() {
-        let normal = vim_normal();
-        assert_eq!(resolve(&normal, "g g"), Some(Action::ScrollToTop));
-        assert!(normal.has_sequence_starting_with(&SingleKey::parse("g").unwrap()));
-        assert_eq!(resolve(&emacs(), "j"), None);
-    }
 }

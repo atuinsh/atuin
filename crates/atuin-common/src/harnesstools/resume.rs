@@ -7,8 +7,10 @@
 //!
 //! [`Harness::resume`]: super::Harness::resume
 
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+
+use crate::path::ShellExpanded;
+use crate::quote;
 
 /// A session to resume, as the harness recorded it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,10 +94,10 @@ impl ResumePlan {
     /// The program and its arguments, quoted for the shell, without the `cd`.
     #[must_use]
     pub fn command(&self) -> String {
-        let mut out = String::from(quote(&self.program));
+        let mut out = String::from(quote::sh(&self.program));
         for arg in &self.args {
             out.push(' ');
-            out.push_str(&quote(arg));
+            out.push_str(&quote::sh(arg));
         }
         out
     }
@@ -107,7 +109,7 @@ impl ResumePlan {
         match &self.cwd {
             Some(cwd) => {
                 let cwd = cwd.to_str().ok_or_else(|| ResumeError::NonUtf8Path(cwd.clone()))?;
-                Ok(format!("cd -- {} && {command}", quote(cwd)))
+                Ok(format!("cd -- {} && {command}", quote::sh(cwd)))
             }
             None => Ok(command),
         }
@@ -117,17 +119,16 @@ impl ResumePlan {
     /// `{id}`, `{path}` and `{cwd}` stand for the target's session id, native transcript path and
     /// directory.
     ///
-    /// The template is split into words the way a POSIX shell would (so a literal word with a
-    /// space in it can be quoted), and each placeholder is then substituted inside its word. A
-    /// placeholder is therefore never quoted in the template itself: `--dir {cwd}` stays one
-    /// word whatever the directory holds. A placeholder whose value is unknown is an error.
+    /// Atuin expands the template's words before it fills in the placeholders. Each value
+    /// stays in its word even if it contains spaces, quotes, `$` or `~`. A placeholder whose
+    /// value is unknown is an error.
     pub fn with_template(
         mut self,
         template: &str,
         target: &ResumeTarget,
     ) -> Result<Self, ResumeError> {
-        let words = shlex::split(template)
-            .ok_or_else(|| ResumeError::InvalidTemplate("unbalanced quotes".into()))?;
+        let words = ShellExpanded::expand_words(template)
+            .map_err(|err| ResumeError::InvalidTemplate(err.to_string()))?;
         let mut words = words.into_iter().map(|word| substitute(&word, target));
         let program = words
             .next()
@@ -185,42 +186,6 @@ pub enum ResumeError {
 
     #[error("the resume command template uses {{{0}}}, which this session does not have")]
     TemplateValueMissing(&'static str),
-}
-
-/// Quote `word` so that zsh, bash and fish all read it as that one word.
-///
-/// A word of only unremarkable characters is left bare. Anything else goes in single quotes,
-/// inside which none of the three shells expands anything; the two characters fish still treats
-/// specially there, `'` and `\`, are left outside the quotes and backslash-escaped, which reads
-/// the same in all three: `it's` is `'it'\''s'`.
-#[must_use]
-pub fn quote(word: &str) -> Cow<'_, str> {
-    let bare = |c: char| c.is_ascii_alphanumeric() || "_-./:@,+".contains(c);
-    // `=` too, but not first: zsh expands a leading `=cmd` to the command's path.
-    if !word.is_empty() && word.chars().all(|c| bare(c) || c == '=') && !word.starts_with('=') {
-        return Cow::Borrowed(word);
-    }
-    let mut out = String::with_capacity(word.len() + 2);
-    let mut open = false;
-    for c in word.chars() {
-        let special = c == '\'' || c == '\\';
-        if open == special {
-            // Close the quotes before a special character, reopen them after it.
-            out.push('\'');
-            open = !open;
-        }
-        if special {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    if open {
-        out.push('\'');
-    }
-    if out.is_empty() {
-        out.push_str("''");
-    }
-    Cow::Owned(out)
 }
 
 /// A plan to run `program` with `args` for `target`, which needs its directory as `cwd`
@@ -287,28 +252,8 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::env::MockEnv;
     use crate::path::{AbsPathBuf, PathBufExt as _};
-
-    #[rstest]
-    #[case::bare("abc-123_x.y/z", "abc-123_x.y/z")]
-    #[case::uuid("0199aaaa-bbbb-4ccc-8ddd-eeeeffff0000", "0199aaaa-bbbb-4ccc-8ddd-eeeeffff0000")]
-    #[case::empty("", "''")]
-    #[case::space("/home/u/my project", "'/home/u/my project'")]
-    #[case::single_quote("it's", r"'it'\''s'")]
-    #[case::only_quote("'", r"\'")]
-    #[case::backslash(r"a\b", r"'a'\\'b'")]
-    #[case::double_backslash_quote(r"a\\'", r"'a'\\\\\'")]
-    #[case::leading_equals("=ls", "'=ls'")]
-    #[case::inner_equals("a=b", "a=b")]
-    #[case::dollar("$HOME", "'$HOME'")]
-    #[case::glob("*?[x]", "'*?[x]'")]
-    #[case::tilde("~/x", "'~/x'")]
-    #[case::unicode("/tmp/プロジェクト ü", "'/tmp/プロジェクト ü'")]
-    #[case::newline("a\nb", "'a\nb'")]
-    #[case::bang("hi!", "'hi!'")]
-    fn quote_words(#[case] word: &str, #[case] expected: &str) {
-        assert_eq!(quote(word), expected);
-    }
 
     // These run the real shells, which only means anything for the POSIX shells' quoting on Unix: on
     // Windows the script reaches `bash -c` through the Windows command line, which mangles it.
@@ -359,7 +304,7 @@ mod tests {
     #[cfg(unix)]
     /// `shell` reads each of `words`, quoted, back as that same word.
     fn assert_reads_back(shell: &str, words: &[&str]) {
-        let quoted: Vec<_> = words.iter().map(|word| quote(word)).collect();
+        let quoted: Vec<_> = words.iter().map(|word| quote::sh(word)).collect();
         let script = format!("printf '<%s>' {}", quoted.join(" "));
         let expected: String = words.iter().map(|word| format!("<{word}>")).collect();
         if let Some(got) = run_in(shell, &script) {
@@ -419,14 +364,6 @@ mod tests {
     }
 
     #[rstest]
-    fn render_puts_cd_first() {
-        let target = ResumeTarget::new("s1").with_cwd("/w/my proj");
-        let plan =
-            plan(&target, CwdRequirement::Preferred, "claude", ["--resume".into(), "s1".into()]);
-        assert_eq!(plan.render().unwrap(), "cd -- '/w/my proj' && claude --resume s1");
-    }
-
-    #[rstest]
     fn prepare_rejects_a_required_cwd_that_is_gone() {
         let target = ResumeTarget::new("s1").with_cwd("/no/such/dir");
         let err = plan(&target, CwdRequirement::Required, "pi", []).prepare().unwrap_err();
@@ -475,6 +412,45 @@ mod tests {
         assert_eq!(
             plan.render().unwrap(),
             r"cd -- '/w/it'\''s here' && my-agent --resume=abc 'literal word' '/s/x y.jsonl' --dir '/w/it'\''s here'"
+        );
+    }
+
+    #[rstest]
+    fn template_expands_the_command_before_substituting_session_values() {
+        let env = MockEnv::install();
+        env.set("HOME", "/home/a user");
+        env.set("SCRIPTS", "/my scripts");
+        let target =
+            ResumeTarget::new("$HOME").with_cwd("~/project").with_native_path("$SCRIPTS/a b");
+        let plan = plan(&target, CwdRequirement::None, "x", [])
+            .with_template("~/bin/rex run -c {cwd} -- $SCRIPTS/start-agent.sh {id} {path}", &target)
+            .unwrap();
+        assert_eq!(plan.program, "/home/a user/bin/rex");
+        assert_eq!(plan.args, [
+            "run",
+            "-c",
+            "~/project",
+            "--",
+            "/my scripts/start-agent.sh",
+            "$HOME",
+            "$SCRIPTS/a b",
+        ]);
+        assert_eq!(
+            plan.command(),
+            "'/home/a user/bin/rex' run -c '~/project' -- '/my scripts/start-agent.sh' '$HOME' \
+             '$SCRIPTS/a b'"
+        );
+    }
+
+    #[rstest]
+    fn template_reports_the_missing_variable() {
+        let _env = MockEnv::install();
+        let target = ResumeTarget::new("abc");
+        let err = plan(&target, CwdRequirement::None, "x", [])
+            .with_template("agent $MISSING {id}", &target)
+            .unwrap_err();
+        assert!(
+            matches!(err, ResumeError::InvalidTemplate(message) if message.contains("$MISSING"))
         );
     }
 
@@ -662,18 +638,6 @@ mod tests {
         }
 
         #[rstest]
-        fn pi_finds_a_session_by_its_file_name_and_header(root: TempDir) {
-            let root = root.path();
-            touch(&root.join("--w--/2026-09-18T10-00-00-000Z_other.jsonl"), &pi_header("other"));
-            let want = touch(
-                &root.join("--w x--/2026-09-18T11-00-00-000Z_0199.jsonl"),
-                &pi_header("0199"),
-            );
-            assert_eq!(pi::session::locate(root, "0199"), Some(want));
-            assert_eq!(pi::session::locate(root, "missing"), None);
-        }
-
-        #[rstest]
         fn pi_trusts_the_header_over_the_file_name(root: TempDir) {
             let root = root.path();
             // Named for `0199`, but its header says otherwise.
@@ -686,49 +650,33 @@ mod tests {
         }
 
         #[rstest]
+        #[case::v1(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT)",
+            "INSERT INTO session VALUES ('ses_1', '/w')"
+        )]
+        #[case::v2(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY)",
+            "INSERT INTO session_v2 VALUES ('ses_1')"
+        )]
         #[tokio::test]
-        async fn opencode_finds_a_session_in_its_database(#[from(root)] dir: TempDir) {
+        async fn opencode_finds_a_session_in_its_database(
+            #[from(root)] dir: TempDir,
+            #[case] create: &'static str,
+            #[case] insert: &'static str,
+        ) {
             use sqlx::Connection;
             let db = dir.path().join("opencode.db");
             let opts =
                 sqlx::sqlite::SqliteConnectOptions::new().filename(&db).create_if_missing(true);
             let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
-            crate::db::query::<sqlx::Sqlite>(
-                "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT)",
-            )
-            .execute(&mut conn)
-            .await
-            .unwrap();
-            crate::db::query::<sqlx::Sqlite>("INSERT INTO session VALUES ('ses_1', '/w')")
-                .execute(&mut conn)
-                .await
-                .unwrap();
+            for statement in [create, insert] {
+                crate::db::query::<sqlx::Sqlite>(statement).execute(&mut conn).await.unwrap();
+            }
             conn.close().await.unwrap();
 
             assert_eq!(opencode::session::locate(&db, "ses_1").await, Some(db.clone()));
             assert_eq!(opencode::session::locate(&db, "ses_2").await, None);
             assert_eq!(opencode::session::locate(&dir.path().join("none.db"), "ses_1").await, None);
-        }
-
-        #[rstest]
-        #[tokio::test]
-        async fn opencode_finds_a_2_0_session(#[from(root)] dir: TempDir) {
-            use sqlx::Connection;
-            let db = dir.path().join("opencode.db");
-            let opts =
-                sqlx::sqlite::SqliteConnectOptions::new().filename(&db).create_if_missing(true);
-            let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
-            crate::db::query::<sqlx::Sqlite>("CREATE TABLE session_v2 (id TEXT PRIMARY KEY)")
-                .execute(&mut conn)
-                .await
-                .unwrap();
-            crate::db::query::<sqlx::Sqlite>("INSERT INTO session_v2 VALUES ('ses_2')")
-                .execute(&mut conn)
-                .await
-                .unwrap();
-            conn.close().await.unwrap();
-
-            assert_eq!(opencode::session::locate(&db, "ses_2").await, Some(db.clone()));
         }
     }
 }

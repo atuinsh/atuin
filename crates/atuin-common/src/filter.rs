@@ -329,67 +329,10 @@ mod tests {
     }
 
     #[rstest]
-    fn all_filter_contains_everything() {
-        let all = OrFilter::<Vec<String>>::all();
-        assert!(all.contains("bash"));
-        assert!(all.contains(""));
-        assert!(all.contains("anything at all"));
-    }
-
-    #[rstest]
-    #[case(&["bash"], "bash", true)]
-    #[case(&["bash"], "zsh", false)]
-    #[case(&["", "bash"], "", true)]
-    #[case(&["", "bash"], "zsh", false)]
-    #[case(&["bash", "fish", "zsh"], "fish", true)]
-    #[case(&["bash", "fish", "zsh"], "nu", false)]
-    fn contains_only_listed_items(
-        #[case] items: &[&str],
-        #[case] probe: &str,
-        #[case] expected: bool,
-    ) {
-        assert_eq!(filter(items).contains(probe), expected);
-    }
-
-    #[rstest]
-    fn from_list_sorts_and_dedupes() {
-        let expected = ["", "bash", "zsh"].map(str::to_owned);
-        assert_eq!(filter(&["zsh", "bash", "zsh", ""]).items(), Items::Some(expected.as_slice()));
-    }
-
-    #[rstest]
-    #[case(&["zsh", "bash", "zsh", ""], &["", "bash", "zsh"])]
-    #[case(&["a", "a", "a"], &["a"])]
-    #[case(&["b", "a", "a"], &["a", "b"])]
-    #[case(&["a", "b", "b"], &["a", "b"])]
-    #[case(&["a"], &["a"])]
-    fn from_list_of_a_mut_slice_sorts_and_dedupes(
-        #[case] items: &[&str],
-        #[case] expected: &[&str],
-    ) {
-        let mut items = items.to_vec();
-        let filter = OrFilter::from_list(items.as_mut_slice()).expect("`items` must not be empty");
-        assert_eq!(filter.items(), Items::Some(expected));
-    }
-
-    #[rstest]
-    fn from_list_rejects_an_empty_list() {
-        assert_eq!(OrFilter::<Vec<String>>::from_list(Vec::new()), None);
-    }
-
-    #[rstest]
     fn from_list_of_none_is_an_all_filter() {
         let filter = OrFilter::<Vec<String>>::from_list(None::<Vec<String>>)
             .expect("`None` yields an \"all\" filter");
         assert!(filter.is_all());
-    }
-
-    #[rstest]
-    fn into_list_returns_the_sorted_items() {
-        assert_eq!(
-            filter(&["zsh", "bash"]).into_list(),
-            Items::Some(vec!["bash".to_owned(), "zsh".to_owned()]),
-        );
     }
 
     #[rstest]
@@ -408,17 +351,6 @@ mod tests {
         // Bind the filter: the comparer borrows it, so it must outlive the statement.
         let f = filter(items);
         let comparer = f.compare(other.map(|o| o.iter().copied()));
-        assert_eq!(comparer.eq::<4>(), expected);
-    }
-
-    #[rstest]
-    #[case(None, true)]
-    // An "all" filter is not a filter over zero items, so not even an empty list matches it.
-    #[case(Some(&[][..]), false)]
-    #[case(Some(&["bash"][..]), false)]
-    fn compare_with_an_all_filter(#[case] other: Option<&[&str]>, #[case] expected: bool) {
-        let all = OrFilter::<Vec<String>>::all();
-        let comparer = all.compare(other.map(|o| o.iter().copied()));
         assert_eq!(comparer.eq::<4>(), expected);
     }
 

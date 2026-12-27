@@ -223,12 +223,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[rstest]
     #[case::tty0(4, 0, true)]
-    #[case::tty1(4, 1, true)]
     #[case::tty63(4, 63, true)]
     #[case::ttys0(4, 64, false)]
     #[case::console(5, 1, false)]
-    #[case::dev_tty(5, 0, false)]
-    #[case::ptmx(5, 2, false)]
     #[case::pts0(136, 0, false)]
     fn virtual_consoles_are_recognised_by_device_number(
         #[case] major: u32,

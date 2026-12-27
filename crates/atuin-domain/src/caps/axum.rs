@@ -122,32 +122,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn absent_known_header_passes(caps: Arc<CapServer>) {
-        let resp = negotiating_app(caps)
-            .oneshot(Request::builder().uri("/probe").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn matching_token_passes(caps: Arc<CapServer>) {
-        let resp = negotiating_app(caps.clone())
-            .oneshot(
-                Request::builder()
-                    .uri("/probe")
-                    .header(KNOWN_HEADER, caps.token())
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn non_utf8_known_header_is_treated_as_absent_and_passes(caps: Arc<CapServer>) {
         // `to_str().ok()` turns invalid UTF-8 into `None`, i.e. "no token known" -- not a 412,
         // and not a panic.

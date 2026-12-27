@@ -87,9 +87,9 @@ use crate::db::sqlite::TransientResultCode;
 use crate::db::sqlite::observe::{ObserveError, ReplayBehavior};
 use crate::db::{query_as, query_scalar};
 use crate::harnesstools::session::model::{
-    Content, Role, StopReason, ToolCallId, ToolResult, ToolUse,
+    Content, ParentKind, Role, StopReason, ToolCallId, ToolResult, ToolUse,
 };
-use crate::harnesstools::session::{Checkpoint, Message as _, MessageError};
+use crate::harnesstools::session::{Checkpoint, Message as _, MessageError, SessionId};
 use crate::os::fs::FdIdentity;
 
 /// Light rows a pass reads at a time.
@@ -305,9 +305,13 @@ impl Pass<'_> {
                             Some(said) => said.title != info.title,
                             None => reader.mark.is_some(),
                         };
-                        let message = info.message(renamed);
+                        // Emit a session row only when a title exists so live capture and cold
+                        // import agree when a session starts untitled and receives a title later.
+                        let message = info.title.is_some().then(|| info.message(renamed));
                         reader.info = Some(info);
-                        return Some((reader.mark, Ok(message)));
+                        if let Some(message) = message {
+                            return Some((reader.mark, Ok(message)));
+                        }
                     }
                 }
                 Stage::Rows => {
@@ -358,7 +362,9 @@ impl Pass<'_> {
             reader.passed(row.seq, &row.id, self.gap);
             return None;
         }
-        let Some(full) = reader.reads.row(&reader.session, row.seq, self.state.legacy).await else {
+        let Some(full) =
+            reader.reads.row(&reader.session, row.seq, self.state.legacy, self.state.parts).await
+        else {
             reader.failed = true;
             self.stage = Stage::Done;
             return None;
@@ -395,6 +401,8 @@ struct State {
     moves: Vec<Moved>,
     /// Whether the database keeps opencode 1.x's `message` table, whose copies are skipped.
     legacy: bool,
+    /// Whether the database has a `session_part` table (see [`data_of`]).
+    parts: bool,
 }
 
 impl State {
@@ -456,6 +464,15 @@ impl SessionInfo {
     fn says(&self, other: &Self) -> bool {
         (&self.title, &self.parent, &self.fork, &self.directory)
             == (&other.title, &other.parent, &other.fork, &other.directory)
+    }
+
+    /// The parent session and relationship recorded on this session row.
+    fn parent_link(&self) -> Option<(SessionId, ParentKind)> {
+        if let Some(parent) = &self.parent {
+            Some((SessionId::from(parent.clone()), ParentKind::Subagent))
+        } else {
+            self.fork.as_ref().map(|fork| (SessionId::from(fork.clone()), ParentKind::Fork))
+        }
     }
 
     /// The session info as the message a 1.x `session.updated.1` row would be: its title, its
@@ -594,6 +611,7 @@ impl Full {
             }
         };
         let session = info.id.as_str();
+        let parent = info.parent_link();
         let time = epoch_millis(&data["time"]["created"]).or(self.created);
         let said = |role: Role, content: Vec<Content>| Next {
             role,
@@ -601,6 +619,8 @@ impl Full {
             content,
             usage: None,
             stop: None,
+            cwd: None,
+            parent: None,
         };
         let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();
         let (mut next, info) = match self.kind.as_str() {
@@ -662,6 +682,8 @@ impl Full {
         if let Some(source) = written_from(&data, session)["source"].as_str() {
             source.clone_into(&mut next.id);
         }
+        next.cwd = state.cwd_at(self.seq);
+        next.parent = parent;
         Some(Ok(OpencodeMessage {
             role: next.role.clone(),
             body: Body::Next(next),
@@ -703,11 +725,13 @@ impl Full {
                     }));
                     match state["status"].as_str() {
                         Some("completed") => {
-                            let patch = tool_patch(&call, &state["metadata"]);
+                            let metadata = &state["metadata"];
+                            let patch = tool_patch(&call, metadata);
                             content.push(Content::ToolResult(ToolResult {
                                 call,
                                 output: state["content"].clone(),
-                                error: exited_non_zero(&state["metadata"]),
+                                error: exited_non_zero(metadata)
+                                    || (item["name"] == "execute" && code_mode_failed(metadata)),
                             }));
                             content.extend(patch.map(Content::Patch));
                         }
@@ -738,6 +762,8 @@ impl Full {
             content,
             usage: usage_of(&data["tokens"]),
             stop,
+            cwd: None,
+            parent: None,
         };
         (next, self.learned(data, &data["model"], "assistant", state))
     }
@@ -756,9 +782,19 @@ impl Full {
             content,
             usage: usage_of(&data["tokens"]),
             stop,
+            cwd: None,
+            parent: None,
         };
         (next, self.learned(data, &data["model"], "compaction", state))
     }
+}
+
+/// Code Mode completes even when the script catches a failed tool call.
+fn code_mode_failed(metadata: &Value) -> bool {
+    metadata["error"] == true
+        || metadata["toolCalls"]
+            .as_array()
+            .is_some_and(|calls| calls.iter().any(|call| call["status"] == "error"))
 }
 
 /// A completed compaction's summary: its `summary`, or, for a provider's own compaction, which
@@ -810,10 +846,28 @@ fn written_from<'a>(data: &'a Value, session: &str) -> &'a Value {
 async fn tables(conn: &mut SqliteConnection) -> Result<Vec<String>, sqlx::Error> {
     query_scalar::<Sqlite, String>(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_v2', \
-         'session_message', 'event_sequence', 'message')",
+         'session_message', 'session_part', 'event_sequence', 'message')",
     )
     .fetch_all(conn)
     .await
+}
+
+/// A `session_message` row's data (`m`), with, for an assistant's message whose parts opencode
+/// keeps as `session_part` rows (2.4+), those parts ahead of any it holds inline as its content,
+/// as opencode reads it (`withParts` in `session/history.ts`). `json()` keeps the array JSON
+/// through the subquery, which SQLite 3.50+ would otherwise hand `json_set` as a string.
+fn data_of(parts: bool) -> &'static str {
+    if parts {
+        "CASE WHEN m.type != 'assistant' OR json_valid(m.data) = 0 OR NOT EXISTS (SELECT 1 FROM \
+         session_part p WHERE p.message_id = m.id) THEN m.data ELSE json_set(m.data, '$.content', \
+         json((SELECT json_group_array(CASE WHEN j THEN json(v) ELSE v END) FROM (SELECT 0 AS k, \
+         p.ordinal AS o, p.data AS v, 1 AS j FROM session_part p WHERE p.message_id = m.id AND \
+         json_valid(p.data) UNION ALL SELECT 1, c.key, c.value, c.type IN ('object', 'array') FROM \
+         json_each(m.data, '$.content') c WHERE json_type(m.data, '$.content') = 'array' ORDER BY \
+         k, o)))) END AS data"
+    } else {
+        "m.data"
+    }
 }
 
 /// A 2.0 session as opencode holds it now, for sync (see `projection`).
@@ -852,16 +906,20 @@ pub(super) async fn held(
     conn: &mut SqliteConnection,
     id: &str,
 ) -> Result<Option<Held>, sqlx::Error> {
-    const PLAIN: &str = "SELECT id, seq, type, time_created, data, 0 AS migrated FROM \
-                         session_message WHERE session_id = ?1 ORDER BY seq";
-    // as `Reads::row` tells a copy of a 1.x message
-    const LEGACY: &str = "SELECT m.id, m.seq, m.type, m.time_created, m.data, EXISTS (SELECT 1 \
-                          FROM message l WHERE l.session_id = m.session_id AND (l.id = m.id OR \
-                          (m.type = 'synthetic' AND substr(l.id, 1, 16) = substr(m.id, 1, 16)))) \
-                          AS migrated FROM session_message m WHERE m.session_id = ?1 ORDER BY \
-                          m.seq";
     let tables = tables(&mut *conn).await?;
     let has = |name: &str| tables.iter().any(|table| table == name);
+    let data = data_of(has("session_part"));
+    let plain = format!(
+        "SELECT m.id, m.seq, m.type, m.time_created, {data}, 0 AS migrated FROM session_message m \
+         WHERE m.session_id = ?1 ORDER BY m.seq"
+    );
+    // as `Reads::row` tells a copy of a 1.x message
+    let legacy_sql = format!(
+        "SELECT m.id, m.seq, m.type, m.time_created, {data}, EXISTS (SELECT 1 FROM message l \
+         WHERE l.session_id = m.session_id AND (l.id = m.id OR (m.type = 'synthetic' AND \
+         substr(l.id, 1, 16) = substr(m.id, 1, 16)))) AS migrated FROM session_message m WHERE \
+         m.session_id = ?1 ORDER BY m.seq"
+    );
     if !has("session_v2") || !has("session_message") {
         return Ok(None);
     }
@@ -880,19 +938,23 @@ pub(super) async fn held(
             .bind(id)
             .fetch_one(&mut *conn)
             .await?;
-    let updated = query_scalar::<Sqlite, Option<i64>>(
+    let updated = query_scalar::<Sqlite, Option<i64>>(if has("session_part") {
         "SELECT MAX(t) FROM (SELECT time_updated AS t FROM session_v2 WHERE id = ?1 UNION ALL \
-         SELECT time_updated FROM session_message WHERE session_id = ?1)",
-    )
+         SELECT time_updated FROM session_message WHERE session_id = ?1 UNION ALL SELECT \
+         time_updated FROM session_part WHERE session_id = ?1)"
+    } else {
+        "SELECT MAX(t) FROM (SELECT time_updated AS t FROM session_v2 WHERE id = ?1 UNION ALL \
+         SELECT time_updated FROM session_message WHERE session_id = ?1)"
+    })
     .bind(id)
     .fetch_one(&mut *conn)
     .await?;
     let legacy = has("message");
-    let rows = query_as::<Sqlite, Full>(if legacy {
-        LEGACY
+    let rows = query_as::<Sqlite, Full>(sqlx::AssertSqlSafe(if legacy {
+        legacy_sql
     } else {
-        PLAIN
-    })
+        plain
+    }))
     .bind(id)
     .fetch_all(&mut *conn)
     .await?;
@@ -1024,6 +1086,7 @@ impl Reads {
                     restart,
                     moves,
                     legacy: has("message"),
+                    parts: has("session_part"),
                 })
             })
         })
@@ -1057,15 +1120,25 @@ impl Reads {
 
     /// The row of `session` at `seq`, whole, and whether it is a copy of a 1.x message when the
     /// database keeps 1.x's `message` table (`legacy`). `Some(None)` for a row gone since.
-    async fn row(self: &Arc<Self>, session: &str, seq: i64, legacy: bool) -> Option<Option<Full>> {
-        const PLAIN: &str = "SELECT id, seq, type, time_created, data, 0 AS migrated FROM \
-                             session_message WHERE session_id = ?1 AND seq = ?2";
+    async fn row(
+        self: &Arc<Self>,
+        session: &str,
+        seq: i64,
+        legacy: bool,
+        parts: bool,
+    ) -> Option<Option<Full>> {
+        let data = data_of(parts);
+        let plain = format!(
+            "SELECT m.id, m.seq, m.type, m.time_created, {data}, 0 AS migrated FROM \
+             session_message m WHERE m.session_id = ?1 AND m.seq = ?2"
+        );
         // `syntheticID` keeps the first 16 characters of the 1.x message it splits off
-        const LEGACY: &str = "SELECT m.id, m.seq, m.type, m.time_created, m.data, EXISTS (SELECT \
-                              1 FROM message l WHERE l.session_id = m.session_id AND (l.id = m.id \
-                              OR (m.type = 'synthetic' AND substr(l.id, 1, 16) = substr(m.id, 1, \
-                              16)))) AS migrated FROM session_message m WHERE m.session_id = ?1 \
-                              AND m.seq = ?2";
+        let legacy_sql = format!(
+            "SELECT m.id, m.seq, m.type, m.time_created, {data}, EXISTS (SELECT 1 FROM message l \
+             WHERE l.session_id = m.session_id AND (l.id = m.id OR (m.type = 'synthetic' AND \
+             substr(l.id, 1, 16) = substr(m.id, 1, 16)))) AS migrated FROM session_message m \
+             WHERE m.session_id = ?1 AND m.seq = ?2"
+        );
         // whether the call a turn ended on carries an error (see `Full::reported`)
         const REPORTED: &str = "SELECT json_type(data, '$.error') = 'object' FROM session_message \
                                 WHERE session_id = ?1 AND seq < ?2 AND type IN ('user', \
@@ -1073,15 +1146,16 @@ impl Reads {
         let session = session.to_owned();
         self.read("2.0 row read", move |conn| {
             Box::pin(async move {
-                let full = query_as::<Sqlite, Full>(if legacy {
-                    LEGACY
+                let sql = if legacy {
+                    legacy_sql
                 } else {
-                    PLAIN
-                })
-                .bind(&session)
-                .bind(seq)
-                .fetch_optional(&mut *conn)
-                .await?;
+                    plain
+                };
+                let full = query_as::<Sqlite, Full>(sqlx::AssertSqlSafe(sql))
+                    .bind(&session)
+                    .bind(seq)
+                    .fetch_optional(&mut *conn)
+                    .await?;
                 let Some(mut full) = full else {
                     return Ok(None);
                 };

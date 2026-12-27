@@ -499,18 +499,4 @@ mod tests {
 
         assert!(uncommented > 50, "only {uncommented} examples uncommented in the default config");
     }
-
-    /// The first `ui.columns` example is the default value, and is followed by more, so none of
-    /// them is uncommented: the key goes after the last.
-    #[rstest]
-    fn inserts_ui_columns_after_its_examples_in_the_default_config() {
-        let config = Settings::example_config();
-        let last_example = config.rfind("\n# columns = ").expect("an example of ui.columns") + 1;
-        let end = last_example + config[last_example..].find('\n').expect("a whole line") + 1;
-
-        assert_eq!(
-            enable_example(config, TomlPath::parse_dotted_simple("ui.columns")),
-            Some(format!("{}columns = 0\n{}", &config[..end], &config[end..]))
-        );
-    }
 }

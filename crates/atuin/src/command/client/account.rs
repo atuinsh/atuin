@@ -7,9 +7,9 @@ use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::Settings;
 use atuin_common::env::var_nonempty;
 use clap::{Args, Subcommand};
-use eyre::{Context, Result};
-use secrecy::SecretString;
+use eyre::{Context, Result, bail};
 use secrecy::zeroize::Zeroizing;
+use secrecy::{ExposeSecret, SecretString};
 use tracing::instrument;
 
 use crate::i18n::fl;
@@ -20,6 +20,7 @@ pub mod link;
 pub mod login;
 pub mod logout;
 pub mod register;
+mod reset_store;
 
 const PASSWORD_ENV: &str = "ATUIN_PASSWORD";
 
@@ -63,6 +64,36 @@ impl PasswordArg {
     }
 }
 
+/// A password that a command is about to set, typed twice so that a typo can't lock the user
+/// out.
+#[derive(Clone, Copy, Debug)]
+enum NewPassword {
+    /// The password of the account that `atuin register` creates.
+    Register,
+    /// The password that `atuin account change-password` replaces the current one with.
+    Change,
+}
+
+impl NewPassword {
+    /// Prompt on the tty for the password, then again for its confirmation.
+    fn read(self) -> Result<SecretString> {
+        let (prompt, repeat_prompt) = match self {
+            Self::Register => (fl!("prompt-password"), fl!("prompt-repeat-password")),
+            Self::Change => (fl!("prompt-new-password"), fl!("prompt-repeat-new-password")),
+        };
+        let password = login::read_secret(&prompt);
+        let repeated = login::read_secret(&repeat_prompt);
+        Self::confirmed(password, &repeated)
+    }
+
+    fn confirmed(password: SecretString, repeated: &SecretString) -> Result<SecretString> {
+        if password.expose_secret() != repeated.expose_secret() {
+            bail!(fl!("account-passwords-differ"));
+        }
+        Ok(password)
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct Cmd {
     #[command(subcommand)]
@@ -91,7 +122,7 @@ pub enum Commands {
 }
 
 impl Cmd {
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(self, settings: &Arc<Settings>, store: SqliteStore) -> Result<()> {
         match self.command {
             Commands::Login(l) => l.run(settings, &store).await,
@@ -124,5 +155,19 @@ mod tests {
         let arg: PasswordArg = arg.parse().unwrap();
         let password = PasswordArg::resolve(Some(&arg), stdin.as_bytes()).unwrap();
         assert_eq!(password.as_ref().map(ExposeSecret::expose_secret), Some(expected));
+    }
+
+    #[rstest]
+    #[case::identical("hunter2", "hunter2", Some("hunter2"))]
+    #[case::typo("hunter2", "hunter3", None)]
+    #[case::different_case("hunter2", "Hunter2", None)]
+    #[case::trailing_space("hunter2", "hunter2 ", None)]
+    fn new_password_is_confirmed_only_by_an_identical_entry(
+        #[case] password: &str,
+        #[case] repeated: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let confirmed = NewPassword::confirmed(password.into(), &repeated.into()).ok();
+        assert_eq!(confirmed.as_ref().map(ExposeSecret::expose_secret), expected);
     }
 }

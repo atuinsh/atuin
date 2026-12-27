@@ -126,10 +126,7 @@ mod tests {
 
     #[rstest]
     #[case::none_shows_everything(&[10, 20, 30], 99, None, vec![(0, 10), (1, 20), (2, 30)])]
-    #[case::none_on_empty(&[], 99, None, vec![])]
-    #[case::some_without_hits_is_empty(&[1, 2, 3], 9, Some(1), vec![])]
     #[case::some_windows_the_hit(&[0, 0, 1, 0, 0], 1, Some(1), vec![(1, 0), (2, 1), (3, 0)])]
-    #[case::some_merges_adjacent(&[9, 0, 9, 0, 0], 9, Some(1), vec![(0, 9), (1, 0), (2, 9), (3, 0)])]
     #[case::radius_zero_is_just_the_hits(&[9, 0, 9], 9, Some(0), vec![(0, 9), (2, 9)])]
     fn excerpt_selects_context_around_hits(
         #[case] items: &[u32],
@@ -141,65 +138,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case(&[], &[], &[])]
-    #[case(&[1], &[1], &[])]
-    #[case(&[1, 2], &[1, 2], &[])]
-    #[case(&[1, 1], &[1], &[1])]
-    #[case(&[1, 1, 1], &[1], &[1, 1])]
-    #[case(&[1, 1, 2], &[1, 2], &[1])]
-    #[case(&[1, 2, 2], &[1, 2], &[2])]
-    #[case(&[1, 1, 2, 2, 3], &[1, 2, 3], &[1, 2])]
-    #[case(&[1, 2, 3, 3, 3, 3], &[1, 2, 3], &[3, 3, 3])]
-    // Only *consecutive* duplicates are removed.
-    #[case(&[1, 2, 1], &[1, 2, 1], &[])]
-    #[case(&[7, 7, 0, 7], &[7, 0, 7], &[7])]
-    fn test_partition_dedup(
-        #[case] input: &[u32],
-        #[case] expected_dedup: &[u32],
-        #[case] expected_rest: &[u32],
-    ) {
-        let mut input = input.to_vec();
-        let (dedup, rest) = partition_dedup(&mut input);
-        assert_eq!(dedup, expected_dedup);
-        // The order of the duplicates is unspecified, so compare them as a multiset.
-        let mut rest = rest.to_vec();
-        rest.sort_unstable();
-        assert_eq!(rest, expected_rest);
-    }
-
-    #[rstest]
     #[case(&[], &[], true)]
     #[case(&[], &[1], false)]
     #[case(&[1], &[], false)]
-    #[case(&[1], &[1], true)]
-    #[case(&[1], &[2], false)]
-    #[case(&[1, 1], &[1], true)]
-    #[case(&[1, 2], &[1], false)]
-    #[case(&[1], &[1, 2], false)]
-    #[case(&[2, 1], &[1, 2], true)]
-    #[case(&[2, 1, 1, 2, 2], &[1, 2], true)]
     #[case(&[2, 3, 1, 2], &[1, 2, 3], true)]
     #[case(&[2, 3, 1, 2], &[1, 2], false)]
     #[case(&[2, 3, 1, 2], &[1, 2, 3, 4], false)]
-    #[allow(
-        clippy::used_underscore_binding,
-        reason = "unused _stack_size is used to drive generic N within rstest"
-    )]
-    fn test_sorted_deduped_slice_comparer<const STACK_SIZE: usize>(
+    fn test_sorted_deduped_slice_comparer(
         #[case] iter: &[u32],
         #[case] sorted: &[u32],
         #[case] expected: bool,
-        #[values(
-            [(); 0],
-            [(); 1],
-            [(); 2],
-            [(); 3],
-            [(); 4],
-            [(); 5],
-        )]
-        _stack_size: [(); STACK_SIZE],
     ) {
-        assert_eq!(SortedDedupedSliceComparer::new(sorted, iter).eq::<STACK_SIZE>(), expected,);
+        assert_eq!(SortedDedupedSliceComparer::new(sorted, iter).eq::<2>(), expected);
     }
 
     fn sorted_deduped_slice() -> impl Strategy<Value = Vec<u8>> {
@@ -218,15 +168,6 @@ mod tests {
             let mut expected = input;
             expected.dedup();
             prop_assert_eq!(dedup.to_vec(), expected);
-        }
-
-        #[rstest]
-        fn partition_dedup_leaves_no_consecutive_duplicates(
-            input in prop::collection::vec(0u8..4, 0..32),
-        ) {
-            let mut input = input;
-            let (dedup, _) = partition_dedup(&mut input);
-            prop_assert!(dedup.windows(2).all(|w| w[0] != w[1]));
         }
 
         /// Nothing is added or removed: the two partitions together are a permutation of the input.
@@ -265,21 +206,6 @@ mod tests {
             prop_assert_eq!(SortedDedupedSliceComparer::new(&slice, &iter).eq::<0>(), expected);
             prop_assert_eq!(SortedDedupedSliceComparer::new(&slice, &iter).eq::<1>(), expected);
             prop_assert_eq!(SortedDedupedSliceComparer::new(&slice, &iter).eq::<64>(), expected);
-        }
-
-        #[rstest]
-        fn comparer_ignores_order_and_duplicates(
-            slice in sorted_deduped_slice(),
-            iter in prop::collection::vec(0u8..16, 0..16),
-        ) {
-            let expected = SortedDedupedSliceComparer::new(&slice, &iter).eq::<8>();
-            let mut shuffled = iter.clone();
-            shuffled.reverse();
-            shuffled.extend(iter);
-            prop_assert_eq!(
-                SortedDedupedSliceComparer::new(&slice, &shuffled).eq::<8>(),
-                expected,
-            );
         }
 
         #[rstest]

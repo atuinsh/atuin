@@ -556,7 +556,7 @@ impl Cmd {
         }
     }
 
-    #[instrument(level = "trace", skip_all, err)]
+    #[instrument(level = "trace", skip_all, err(level = "debug"))]
     pub async fn run(
         self,
         settings: &Settings,

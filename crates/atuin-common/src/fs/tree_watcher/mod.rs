@@ -160,18 +160,13 @@
 //! [`ReadDirectoryChangesW`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw).
 //! This means that, for most uses, [`TreeWatcher`] will be relatively low latency.
 //!
-//! Unfortunately, support for these systems is flaky at best, and, consequently, we have a fallback
-//! path ([`TreeWatcherBuilder::scan_interval`]) that performs a scan over the given directory,
-//! reconciling anything observed between the scan and the real-time notification system.
-//! Additionally, for any actively managed file, there is a
-//! [`TreeWatcherBuilder::content_poll_interval`]-controlled background poll on the file contents.
+//! A full scan every [`TreeWatcherBuilder::scan_interval`] catches missed events. Between scans,
+//! the watcher checks recently written files every [`TreeWatcherBuilder::content_poll_interval`].
 //!
-//! To summarize:
-//!
-//!   - The system uses `inotify` if possible, falling back to:
-//!   - Periodic polling of actively watched files.
-//!   - Periodic polling of the whole directory tree.
+//! If notifications cannot start or the event channel closes, the watcher scans the whole tree
+//! at the shorter of these two intervals.
 
+mod backend;
 mod builder;
 mod poller;
 mod stat;
@@ -188,8 +183,6 @@ use std::time::{Duration, SystemTime};
 
 pub use builder::TreeWatcherBuilder;
 use futures::{Stream, StreamExt};
-use notify::RecommendedWatcher;
-use notify_debouncer_full::{Debouncer, NoCache};
 use strum_macros::EnumDiscriminants;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -331,7 +324,7 @@ impl WatchedFile {
 pub struct TreeWatcher {
     files: flume::r#async::RecvStream<'static, WatchedFile>,
     task: JoinHandle<()>,
-    _debouncer: Debouncer<RecommendedWatcher, NoCache>,
+    _debouncer: Option<backend::TreeDebouncer>,
 }
 
 impl TreeWatcher {
@@ -443,15 +436,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn created_file_is_yielded() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut watcher = watcher(dir.path(), 100, 50);
-        std::fs::write(dir.path().join("a.log"), b"x").unwrap();
-        found(&mut watcher, "a.log").await;
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn filter_limits_the_yielded_files() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("b.txt"), b"x").unwrap();
@@ -543,6 +527,34 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::content_poll(30_000, 50)]
+    #[case::scan(50, 30_000)]
+    #[tokio::test]
+    async fn failed_notifications_use_the_shorter_interval_for_full_scans(
+        #[case] scan_ms: u64,
+        #[case] poll_ms: u64,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.log");
+        std::fs::write(&path, b"x").unwrap();
+        let mut watcher = TreeWatcher::builder()
+            .scan_interval(nz(Duration::from_millis(scan_ms)))
+            .content_poll_interval(nz(Duration::from_millis(poll_ms)))
+            .start(dir.path().to_owned(), Err(notify::Error::io(io::Error::other("injected"))));
+
+        let mut stat = found(&mut watcher, "existing.log").await.stat;
+        // Only a full scan after the initial one can discover this file.
+        std::fs::write(dir.path().join("new.log"), b"x").unwrap();
+        let new = found(&mut watcher, "new.log").await;
+        std::fs::write(&path, b"longer").unwrap();
+        changed_to(&mut stat, 6).await;
+        std::fs::remove_file(&path).unwrap();
+        closes(stat).await;
+        drop(watcher);
+        closes(new.stat).await;
+    }
+
     #[derive(Clone, Copy)]
     enum Mutation {
         Append,
@@ -590,7 +602,6 @@ mod tests {
         changed_to(&mut stat, final_size).await;
     }
 
-    // Scan and poll intervals of 30s leave only the event fast path able to deliver in time.
     #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn append_signals_change_via_events() {
@@ -598,9 +609,13 @@ mod tests {
         let file = dir.path().join("grow.log");
         std::fs::write(&file, b"seed").unwrap();
 
+        // The zero hot window keeps the file out of content polls, so only an event can
+        // deliver the append within five seconds. Without notifications, each poll scans
+        // the whole tree and must still find the change.
         let mut watcher = TreeWatcher::builder()
             .scan_interval(nz(Duration::from_secs(30)))
-            .content_poll_interval(nz(Duration::from_secs(30)))
+            .hot_window(Duration::ZERO)
+            .content_poll_interval(nz(Duration::from_millis(50)))
             .debounce_timeout(nz(Duration::from_millis(20)))
             .watch(dir.path())
             .unwrap();

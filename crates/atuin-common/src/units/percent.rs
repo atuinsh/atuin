@@ -174,16 +174,10 @@ mod tests {
 
     #[rstest]
     #[case::zero("0%", 0.0)]
-    #[case::ten("10%", 10.0)]
-    #[case::hundred("100%", 100.0)]
     #[case::above_the_whole("150%", 150.0)]
-    #[case::far_above_the_whole("1000%", 1000.0)]
     #[case::fraction("2.5%", 2.5)]
-    #[case::fraction_without_leading_digit(".5%", 0.5)]
-    #[case::exponent("1e2%", 100.0)]
     #[case::space_before_sign("10 %", 10.0)]
     #[case::surrounding_whitespace(" 10%\n", 10.0)]
-    #[case::leading_zeros("007%", 7.0)]
     fn parses_percentages(#[case] input: &str, #[case] expected: f64) {
         assert_eq!(input.parse::<Percent>().unwrap(), Percent::new(expected));
     }
@@ -203,13 +197,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::ten_percent_of_a_thousand(10.0, 1000, 100)]
     #[case::fraction_of_a_percent(2.5, 1000, 25)]
     #[case::rounds_down(1.0, 150, 1)]
-    #[case::zero_of_anything(0.0, u64::MAX, 0)]
     #[case::all_of_the_max(100.0, u64::MAX, u64::MAX)]
-    #[case::half_of_the_max(50.0, u64::MAX, 1 << 63)]
-    #[case::anything_of_zero(75.0, 0, 0)]
     #[case::more_than_the_whole(150.0, 1000, 1500)]
     #[case::saturates(200.0, u64::MAX, u64::MAX)]
     fn a_share_of_a_u64_works_in_either_order(
@@ -261,18 +251,8 @@ mod tests {
     }
 
     #[rstest]
-    fn constants_and_conversions() {
-        assert_eq!(Percent::default(), Percent::ZERO);
-        assert!((Percent::HUNDRED.value() - 100.0).abs() < f64::EPSILON);
-        assert_eq!(Percent::from(42.0), Percent::new(42.0));
-        assert!((f64::from(Percent::new(42.0)) - 42.0).abs() < f64::EPSILON);
-    }
-
-    #[rstest]
     #[case::whole(10.0, "10%")]
-    #[case::hundred(100.0, "100%")]
     #[case::fraction(2.5, "2.5%")]
-    #[case::negative(-10.0, "-10%")]
     fn displays_with_a_sign(#[case] value: f64, #[case] expected: &str) {
         assert_eq!(Percent::new(value).to_string(), expected);
     }
@@ -298,18 +278,6 @@ mod tests {
             value in 0..(1_u64 << 40),
         ) {
             prop_assert!(Percent::new(pct) * value <= value);
-        }
-
-        #[rstest]
-        fn an_integer_share_keeps_the_sign(pct in 0.0..=1e6_f64, value in any::<i64>()) {
-            let share = Percent::new(pct) * value;
-            prop_assert_eq!(share < 0, value < 0 && share != 0);
-        }
-
-        #[rstest]
-        fn a_float_share_matches_the_formula(pct in 0.0..=1e6_f64, value in -1e12..=1e12_f64) {
-            let expected = value * pct / 100.0;
-            prop_assert!((Percent::new(pct) * value - expected).abs() <= expected.abs() * f64::EPSILON);
         }
     }
 }

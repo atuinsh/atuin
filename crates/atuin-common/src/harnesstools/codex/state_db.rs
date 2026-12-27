@@ -19,7 +19,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
 use sqlx::{Connection, Sqlite, SqliteConnection};
 
 use crate::db::{query, query_scalar};
-use crate::path::AbsPathBuf;
+use crate::fs::same_file;
 
 /// What [`point_at`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,11 +151,6 @@ pub async fn point_at(
         return Err(StateDbError::Elsewhere(stored_path.to_path_buf()));
     }
     Ok(Pointed::Repointed)
-}
-
-fn same_file(a: &Path, b: &Path) -> bool {
-    a == b
-        || matches!((AbsPathBuf::canonicalize(a), AbsPathBuf::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 #[cfg(test)]

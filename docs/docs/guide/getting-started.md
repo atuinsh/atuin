@@ -1,69 +1,64 @@
-# Getting Started
+# Get started with shell history
 
-This guide walks through setting Atuin up properly, one step at a time. If you
-just want the commands, the [quickstart on the home page](../index.md#quickstart)
-has them.
-
-Setup takes four steps, and only the first is required:
-
-1. [Install Atuin](installation.md) and its shell plugin
-2. [Import your existing history](import.md)
-3. [Set up sync](sync.md), if you want your history on more than one machine
-4. [Learn the TUI](basic-usage.md)
+Atuin replaces your shell's history search. Press ++ctrl+r++ to find a command
+by typing any part of it.
 
 ## 1. Install
 
-The install script handles the binary and the shell plugin, and walks you
-through the rest:
+On macOS or Linux, run:
 
-```shell
+```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://setup.atuin.sh | sh
 ```
 
-Then restart your shell. Prefer a package manager, or want to install the pieces
-yourself? See [Installation](installation.md).
+The installer runs `atuin setup`. Enable shell integration and import your
+existing history when prompted. You can skip sync and Threads.
 
-At this point Atuin is recording new commands. Press ++ctrl+r++ or the ++up++
-arrow to search them.
+If you [installed Atuin another way](installation.md), run `atuin setup` yourself.
+
+For Nushell, xonsh or a zsh plugin manager, follow the
+[shell plugin instructions](installation.md#installing-the-shell-plugin).
+
+Restart your shell. If you skipped the import, run a command first. Press
+++ctrl+r++ and type part of a command you've run before. Press ++tab++ to
+put it on the command line for editing. By default, ++enter++ runs it immediately.
 
 ## 2. Import your existing history
 
-Atuin only records commands run after it's installed, so bring the old ones in:
+If you skipped the import during setup, you can still import commands from
+your shell's history file. Atuin leaves the file untouched.
 
 ```shell
 atuin import auto
 ```
 
-This detects your shell and imports from its history file, which stays untouched — your shell keeps writing to it as usual. See [Import existing history](import.md) for
-importing from a specific shell or a non-default file.
+See [Import existing history](import.md) for importing from a specific shell or a
+non-default file.
 
 ## 3. Set up sync (optional)
 
 Sync backs your history up and shares it between machines, end-to-end encrypted.
 You can use our server or [host your own](../self-hosting/server-setup.md).
 
+If you skipped sync during setup, you can sign in to Atuin Cloud later:
+
 ```shell
-atuin register -u <USERNAME> -e <EMAIL>
-atuin sync
+atuin setup --sync cloud
 ```
 
-Registration generates an encryption key. **Save it somewhere safe** — you'll
-need it to log in on any other machine, and it can't be recovered. See
-[Setting up sync](sync.md) for the details, including logging in elsewhere.
-
-Skipping this step is fine. Your history stays on this machine, not backed up
-and not synchronized.
+Atuin encrypts your history with a key that it keeps on this machine. Run
+`atuin key` to show the key. **Save the key somewhere safe** — you'll need it to
+sign in on any other machine, and it can't be recovered. See
+[Setting up sync](sync.md) for the details, including signing in elsewhere.
 
 ## 4. Make it yours
 
-Once you're up and running:
-
-- [Basic usage](basic-usage.md) — what Atuin records, and how to drive the TUI
+- [Basic usage](basic-usage.md) — what Atuin records and how to search it
 - [Filter and search modes](advanced-usage.md) — narrow searches to this
   directory, this machine, or this session
 - [Key bindings](../configuration/key-binding.md) — including how to
   [disable the up arrow binding](../configuration/key-binding.md#disable-up-arrow)
-  if it isn't for you
+  with `atuin setup --only --no-up-arrow` if it isn't for you
 - [Config](../configuration/config.md) — every setting, including an
   [inline window](../configuration/config.md#inline_height) instead of full screen
 

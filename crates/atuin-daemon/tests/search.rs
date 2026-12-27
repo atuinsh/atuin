@@ -36,7 +36,7 @@ mod unix {
         shell: Option<&str>,
     ) -> History {
         let mut history: History = History::import()
-            .timestamp(time::OffsetDateTime::now_utc())
+            .timestamp(jiff::Timestamp::now())
             .command(command)
             .cwd(cwd)
             .cmd_origin(
@@ -90,7 +90,7 @@ mod unix {
         let scripts_db =
             atuin_scripts::database::Database::in_memory(Duration::from_secs(5)).await.unwrap();
 
-        let search_component = SearchComponent::new();
+        let search_component = SearchComponent::default();
         // This test exercises command search only; there is no output store, so the searcher is a
         // nop.
         let search_service = search_component.grpc_service(OutputCaptureEngine::nop().store());
@@ -257,6 +257,27 @@ mod unix {
         query_id += 1;
         let results = search(&mut client, query_id, "echo", FilterMode::Session, ctx(), &[]).await;
         assert_eq!(sorted(results), ids_of(&[&alpha, &gamma]), "session");
+
+        // Session preload: this session started after every seeded command. It finds all of them,
+        // even though none of them ran in the session. The first search uses the database query.
+        // The second search uses the cache.
+        let new_session = atuin_common::utils::uuid_v7().as_simple().to_string();
+        let new_ctx = || context("/work/repo", "host-a", &new_session, None);
+        for attempt in ["query", "cache"] {
+            query_id += 1;
+            let results =
+                search(&mut client, query_id, "echo", FilterMode::SessionPreload, new_ctx(), &[])
+                    .await;
+            assert_eq!(
+                sorted(results),
+                ids_of(&[&alpha, &beta, &gamma]),
+                "session preload, from the {attempt}"
+            );
+        }
+        query_id += 1;
+        let results =
+            search(&mut client, query_id, "echo", FilterMode::Session, new_ctx(), &[]).await;
+        assert!(results.is_empty(), "the new session has no commands of its own");
 
         // Unknown filter targets match nothing rather than erroring.
         query_id += 1;

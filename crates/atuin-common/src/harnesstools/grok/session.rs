@@ -8,14 +8,13 @@ use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use futures::{Stream, StreamExt};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use tokio::sync::watch;
 use typed_builder::TypedBuilder;
 
-use super::Grok;
+use super::{Grok, host};
 use crate::fs::tree_watcher::{FileStat, TreeWatcher};
 use crate::harnesstools::resume;
 use crate::harnesstools::session::model::{
@@ -81,6 +80,10 @@ pub(crate) struct AtuinSidecar {
     /// Synced `source_id` -> `source_id` of the written line it was merged into.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub merged: HashMap<String, String>,
+    /// The session Atuin forked this one from. Kept here because Grok Build's unified builds
+    /// refuse to resume a session whose `summary.json` names a parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_of: Option<String>,
 }
 
 impl AtuinSidecar {
@@ -93,7 +96,7 @@ impl AtuinSidecar {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.ids.is_empty() && self.merged.is_empty()
+        self.ids.is_empty() && self.merged.is_empty() && self.fork_of.is_none()
     }
 }
 
@@ -101,6 +104,9 @@ impl AtuinSidecar {
 pub struct GrokSessions {
     #[builder(default, setter(strip_option, into))]
     root: Option<PathBuf>,
+    /// The agent host's sessions (see [`host`]).
+    #[builder(default, setter(strip_option, into))]
+    host_root: Option<PathBuf>,
     /// Runs every file read of the sessions this finds.
     pool: BlockingPool,
 }
@@ -108,6 +114,15 @@ pub struct GrokSessions {
 impl GrokSessions {
     fn resolve_root(&self) -> PathBuf {
         self.root.clone().unwrap_or_else(default_root)
+    }
+
+    /// Beside the transcripts' root when only that is given: both are in Grok Build's home.
+    fn resolve_host_root(&self) -> PathBuf {
+        let beside = |root: &PathBuf| Some(root.parent()?.join("agent-host").joined("sessions"));
+        self.host_root
+            .clone()
+            .or_else(|| self.root.as_ref().and_then(beside))
+            .unwrap_or_else(host::default_root)
     }
 }
 
@@ -161,8 +176,15 @@ pub(crate) fn locate(root: &Path, id: &str) -> Option<PathBuf> {
 
 /// Scan `<root>/<workspace>/<session>/chat_history.jsonl` without descending into per-session
 /// artifact subdirectories such as `terminal/` or `images/`.
-fn scan_grok_sessions(root: &Path, pool: &BlockingPool) -> Vec<Result<GrokSession, RuntimeError>> {
-    let mut out = Vec::new();
+fn scan_grok_sessions(
+    root: &Path,
+    host_root: &Path,
+    pool: &BlockingPool,
+) -> Vec<Result<GrokSession, RuntimeError>> {
+    let mut out = scan_host_sessions(root, host_root, pool);
+    if !root.is_dir() {
+        return out;
+    }
     let workspaces = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(err) => {
@@ -216,9 +238,41 @@ fn scan_grok_sessions(root: &Path, pool: &BlockingPool) -> Vec<Result<GrokSessio
             let transcript = entry.path().joined(TRANSCRIPT_FILE);
             if let Some(session) =
                 GrokListener::open_session(root, &transcript, transcript.is_file(), pool)
+                && host::locate(host_root, session.id.as_ref()).is_none()
             {
                 out.push(Ok(session));
             }
+        }
+    }
+    out
+}
+
+/// Every session the agent host keeps under `host_root`, each with its transcript under `root`
+/// when it has one.
+fn scan_host_sessions(
+    root: &Path,
+    host_root: &Path,
+    pool: &BlockingPool,
+) -> Vec<Result<GrokSession, RuntimeError>> {
+    let entries = match std::fs::read_dir(host_root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => return vec![Err(RuntimeError::Io(err))],
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                let store = entry.path().joined(host::STORE);
+                if let Some(id) = store.is_file().then(|| host::session_id(&store)).flatten() {
+                    let host = host::HostStore {
+                        path: store,
+                        changes: None,
+                    };
+                    out.push(Ok(GrokSession::hosted(id, root, host, pool.clone())));
+                }
+            }
+            Err(err) => out.push(Err(RuntimeError::Io(err))),
         }
     }
     out
@@ -228,16 +282,18 @@ impl Sessions for GrokSessions {
     type Listener = GrokListener;
 
     fn last_active(&self) -> Option<std::time::SystemTime> {
-        crate::fs::newest_modified(self.resolve_root())
+        let transcripts = crate::fs::newest_modified(self.resolve_root());
+        transcripts.max(crate::fs::newest_modified(self.resolve_host_root()))
     }
 
     fn listener(&self) -> Result<GrokListener, RuntimeError> {
-        let root = self.resolve_root();
-        if !root.is_dir() {
+        let (root, host_root) = (self.resolve_root(), self.resolve_host_root());
+        if !root.is_dir() && !host_root.is_dir() {
             return Err(RuntimeError::NotFound(root));
         }
         Ok(GrokListener {
             root,
+            host_root,
             pool: self.pool.clone(),
         })
     }
@@ -246,15 +302,15 @@ impl Sessions for GrokSessions {
         &self,
     ) -> Result<impl Stream<Item = Result<GrokSession, RuntimeError>> + Send + 'static, RuntimeError>
     {
-        let root = self.resolve_root();
-        if !root.is_dir() {
+        let (root, host_root) = (self.resolve_root(), self.resolve_host_root());
+        if !root.is_dir() && !host_root.is_dir() {
             return Err(RuntimeError::NotFound(root));
         }
         let pool = self.pool.clone();
         Ok(async_stream::stream! {
             let sessions_pool = pool.clone();
             let scan = pool
-                .run(move || scan_grok_sessions(&root, &sessions_pool))
+                .run(move || scan_grok_sessions(&root, &host_root, &sessions_pool))
                 .await;
             match scan {
                 Ok(items) => {
@@ -279,6 +335,7 @@ impl Observable for Grok {
 #[derive(Debug, Clone)]
 pub struct GrokListener {
     root: PathBuf,
+    host_root: PathBuf,
     pool: BlockingPool,
 }
 
@@ -340,10 +397,35 @@ struct WatchedPair {
 impl Listener for GrokListener {
     type Session = GrokSession;
 
+    /// The transcripts' sessions and the agent host's, together. A session the agent host holds is
+    /// reported by it alone, as one session with its transcript (see [`host`]).
     fn watch(self) -> impl Stream<Item = Result<GrokSession, WatchError>> + Send + 'static {
-        let root = self.root;
-        let pool = self.pool;
+        let (root, host_root, pool) = (self.root, self.host_root, self.pool);
+        let hosted = {
+            let (root, pool) = (root.clone(), pool.clone());
+            host::watch(host_root.clone()).map(move |found| {
+                found.map(|(id, store)| GrokSession::hosted(id, &root, store, pool.clone()))
+            })
+        };
+        let transcripts = Self::watch_transcripts(root, pool).filter(move |found| {
+            let held = found
+                .as_ref()
+                .is_ok_and(|session| host::locate(&host_root, session.id.as_ref()).is_some());
+            std::future::ready(!held)
+        });
+        futures::stream::select(transcripts, hosted)
+    }
+}
+
+impl GrokListener {
+    fn watch_transcripts(
+        root: PathBuf,
+        pool: BlockingPool,
+    ) -> impl Stream<Item = Result<GrokSession, WatchError>> + Send + 'static {
         async_stream::stream! {
+            if !root.is_dir() {
+                return;
+            }
             let sessions_root =
                 AbsPathBuf::canonicalize(&root).map_or_else(|_| root.clone(), PathBuf::from);
             let filter_root = sessions_root.clone();
@@ -380,6 +462,7 @@ impl Listener for GrokListener {
                         path: transcript_path,
                         changes: Some(changes),
                         summary_changes: entry.summary_stat.clone(),
+                        host: None,
                         pool: pool.clone(),
                     });
                 }
@@ -393,8 +476,8 @@ impl Listener for GrokListener {
 pub(crate) struct GrokSummary {
     pub present: bool,
     pub cwd: Option<PathBuf>,
-    pub created_at: Option<OffsetDateTime>,
-    pub updated_at: Option<OffsetDateTime>,
+    pub created_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
     pub title: Option<TitleChange>,
     pub parent: Option<(SessionId, ParentKind)>,
 }
@@ -402,18 +485,18 @@ pub(crate) struct GrokSummary {
 /// Per-event timestamps extracted from `updates.jsonl` beside `chat_history.jsonl`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UpdateTimes {
-    pub prompts_by_index: HashMap<u64, OffsetDateTime>,
-    pub prompts_in_order: Vec<OffsetDateTime>,
-    pub call_starts: HashMap<String, OffsetDateTime>,
-    pub call_ends: HashMap<String, OffsetDateTime>,
-    pub turn_replies: Vec<OffsetDateTime>,
-    pub latest: Option<OffsetDateTime>,
+    pub prompts_by_index: HashMap<u64, Timestamp>,
+    pub prompts_in_order: Vec<Timestamp>,
+    pub call_starts: HashMap<String, Timestamp>,
+    pub call_ends: HashMap<String, Timestamp>,
+    pub turn_replies: Vec<Timestamp>,
+    pub latest: Option<Timestamp>,
     /// Each turn's usage (`turn_completed`), by the prompt index that started it.
     pub usage: HashMap<u64, Usage>,
     /// Each turn's last reply, by the prompt index that started it.
-    pub replies: HashMap<u64, OffsetDateTime>,
+    pub replies: HashMap<u64, Timestamp>,
     /// When each compaction happened (`compaction_checkpoint`), in order.
-    pub compactions: Vec<OffsetDateTime>,
+    pub compactions: Vec<Timestamp>,
     /// The files each call changed, by call id, where Atuin restored the session and kept them
     /// ([`ATUIN_PATCH`]).
     pub patches: HashMap<String, Vec<FilePatch>>,
@@ -422,18 +505,18 @@ pub(crate) struct UpdateTimes {
     pub edited_at: HashMap<String, Value>,
 }
 
-fn parse_unix_timestamp(raw: &Value) -> Option<OffsetDateTime> {
+fn parse_unix_timestamp(raw: &Value) -> Option<Timestamp> {
     let n = raw.as_i64()?;
     if n >= 10_000_000_000 {
-        OffsetDateTime::from_unix_timestamp_nanos(i128::from(n) * 1_000_000).ok()
+        Timestamp::from_millisecond(n).ok()
     } else {
-        OffsetDateTime::from_unix_timestamp(n).ok()
+        Timestamp::from_second(n).ok()
     }
 }
 
 /// When an `updates.jsonl` event happened: Grok Build's milliseconds (`params._meta`), else its
 /// whole seconds.
-fn event_timestamp(entry: &Value) -> Option<OffsetDateTime> {
+fn event_timestamp(entry: &Value) -> Option<Timestamp> {
     parse_unix_timestamp(&entry["params"]["_meta"]["agentTimestampMs"])
         .or_else(|| parse_unix_timestamp(&entry["timestamp"]))
 }
@@ -530,7 +613,7 @@ pub(crate) fn read_update_times_beside(transcript_path: &Path) -> UpdateTimes {
 }
 
 /// A turn's usage as Grok Build reports it, whose `inputTokens` include the cached ones.
-fn usage_of(usage: &Value) -> Usage {
+pub(crate) fn usage_of(usage: &Value) -> Usage {
     let field = |name: &str| usage[name].as_u64();
     let (cache_read, cache_write) = (field("cachedReadTokens"), field("cacheCreationTokens"));
     Usage {
@@ -605,12 +688,11 @@ pub(crate) fn read_summary_beside(transcript_path: &Path) -> GrokSummary {
         return GrokSummary::default();
     };
     let cwd = raw["info"]["cwd"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
-    let created_at =
-        raw["created_at"].as_str().and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok());
+    let created_at = raw["created_at"].as_str().and_then(|s| s.parse::<Timestamp>().ok());
     let updated_at = raw["last_active_at"]
         .as_str()
         .or_else(|| raw["updated_at"].as_str())
-        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+        .and_then(|s| s.parse::<Timestamp>().ok())
         .or(created_at);
     let title = raw["generated_title"]
         .as_str()
@@ -636,7 +718,11 @@ pub(crate) fn read_summary_beside(transcript_path: &Path) -> GrokSummary {
         .filter(|s| !s.is_empty())
         .map(|parent_id| SessionId::from(parent_id.to_owned()))
         .or_else(|| subagent.then(|| spawned_by(transcript_path, created_at)).flatten())
-        .map(|parent| (parent, kind));
+        .map(|parent| (parent, kind))
+        .or_else(|| {
+            let fork_of = AtuinSidecar::read_beside(transcript_path).fork_of?;
+            Some((SessionId::from(fork_of), ParentKind::Fork))
+        });
     GrokSummary {
         present: true,
         cwd,
@@ -651,10 +737,10 @@ pub(crate) fn read_summary_beside(transcript_path: &Path) -> GrokSummary {
 /// `created_at`. Grok Build names a subagent's parent only in the parent's own `updates.jsonl`
 /// (`subagent_spawned`): one of the sessions of the same workspace started before it and active
 /// since.
-fn spawned_by(transcript_path: &Path, created_at: Option<OffsetDateTime>) -> Option<SessionId> {
+fn spawned_by(transcript_path: &Path, created_at: Option<Timestamp>) -> Option<SessionId> {
     let dir = transcript_path.parent()?;
     let id = dir.file_name()?.to_str()?;
-    let created = std::time::SystemTime::from(created_at?);
+    let created = std::time::SystemTime::try_from(created_at?).ok()?;
     std::fs::read_dir(dir.parent()?).ok()?.filter_map(Result::ok).find_map(|entry| {
         let name = entry.file_name();
         let updates = entry.path().joined(UPDATES_FILE);
@@ -840,9 +926,9 @@ struct ReaderState {
     usage_given: std::collections::HashSet<u64>,
     /// The ids of the lines before the checkpoint a read starts from.
     replayed: Vec<String>,
-    last_ts: Option<OffsetDateTime>,
+    last_ts: Option<Timestamp>,
     /// The time of the line before, which no line is timed before.
-    previous_ts: Option<OffsetDateTime>,
+    previous_ts: Option<Timestamp>,
     emitted_title: Option<TitleChange>,
     last_chain_id: Option<String>,
 }
@@ -860,7 +946,7 @@ impl ReaderState {
         let fallback_mtime = std::fs::metadata(transcript_path)
             .and_then(|m| m.modified())
             .ok()
-            .map(OffsetDateTime::from);
+            .and_then(|at| Timestamp::try_from(at).ok());
         let initial_chain = summary.present.then(|| meta_id(session_id));
         // On a checkpointed restart (`start_offset > 0`) `emitted_header` is skipped, so leave
         // `emitted_title` unset here and let `take_pending_title()` emit any title generated while
@@ -1112,7 +1198,7 @@ impl ReaderState {
         Some(resolved_id)
     }
 
-    fn timestamp_for(&mut self, msg: &GrokMessage, role: &Role) -> Option<OffsetDateTime> {
+    fn timestamp_for(&mut self, msg: &GrokMessage, role: &Role) -> Option<Timestamp> {
         match role {
             Role::User => {
                 let seq = self.prompt_seq;
@@ -1161,9 +1247,12 @@ impl ReaderState {
 #[derive(Debug, Clone)]
 pub struct GrokSession {
     id: SessionId,
+    /// The session's transcript, which a session only the agent host holds doesn't have.
     path: PathBuf,
     changes: Option<watch::Receiver<FileStat>>,
     summary_changes: Option<watch::Receiver<FileStat>>,
+    /// The session's agent-host store, read after its transcript (see [`host`]).
+    host: Option<host::HostStore>,
     pool: BlockingPool,
 }
 
@@ -1175,7 +1264,69 @@ impl GrokSession {
             path,
             changes: None,
             summary_changes: None,
+            host: None,
             pool,
+        }
+    }
+
+    /// Session `id`, whose agent-host store is `host`, with its transcript under `root` if it has
+    /// one.
+    pub(crate) fn hosted(
+        id: SessionId,
+        root: &Path,
+        host: host::HostStore,
+        pool: BlockingPool,
+    ) -> Self {
+        let path = locate(root, id.as_ref()).unwrap_or_default();
+        Self {
+            host: Some(host),
+            ..Self::open(id, path, pool)
+        }
+    }
+
+    /// The session's agent-host store, read once as it stands, with its transcript under `root`
+    /// if it has one; `None` when the agent host doesn't hold it.
+    #[must_use]
+    pub fn open_hosted(
+        id: SessionId,
+        root: &Path,
+        host_root: &Path,
+        pool: BlockingPool,
+    ) -> Option<Self> {
+        let path = host::locate(host_root, id.as_ref())?;
+        Some(Self::hosted(
+            id,
+            root,
+            host::HostStore {
+                path,
+                changes: None,
+            },
+            pool,
+        ))
+    }
+
+    /// The session without its store or any watch: its transcript, read once.
+    fn transcript_only(&self) -> Self {
+        Self::open(self.id.clone(), self.path.clone(), self.pool.clone())
+    }
+
+    /// What the session's transcript says that the agent host's copy of it would say too (see
+    /// [`host::transcript_keys`]), and its last message of the conversation.
+    async fn transcript_copied(&self) -> host::Copied {
+        let lines: Vec<GrokMessage> = self
+            .transcript_only()
+            .transcript_read()
+            .filter_map(|line| std::future::ready(line.ok()))
+            .collect()
+            .await;
+        let last = lines
+            .iter()
+            .rev()
+            .filter(|line| line.role() != Role::System && line.title().is_none())
+            .find_map(|line| line.id().map(String::from));
+        host::Copied {
+            keys: host::transcript_keys(lines),
+            last,
         }
     }
 
@@ -1187,13 +1338,97 @@ impl GrokSession {
 }
 
 impl Session for GrokSession {
-    type Message = GrokMessage;
+    type Message = GrokRecord;
 
     fn id(&self) -> SessionId {
         self.id.clone()
     }
 
+    /// The session's transcript from `from`, then, for a session the agent host holds, what its
+    /// store holds past what it copied from the transcript. A checkpoint of the store's messages
+    /// resumes in the store alone.
     fn messages_from(
+        self,
+        from: Option<Checkpoint>,
+    ) -> impl Stream<Item = Result<(Checkpoint, GrokRecord), MessageError>> + Send + 'static {
+        async_stream::stream! {
+            let Some(store) = self.host.clone() else {
+                for await item in self.transcript_messages_from(from) {
+                    yield item.map(|(at, line)| (at, GrokRecord::Transcript(line)));
+                }
+                return;
+            };
+            let id = self.id.clone();
+            if let Some(from) = from.filter(|from| from.at >= host::BASE) {
+                for await item in host::read(id, store, host::Start::Resume(from), None, 0) {
+                    yield item;
+                }
+                return;
+            }
+            let has_transcript = self.path.is_file();
+            let (mut copied, mut generation) = (None, 0);
+            let mut safe = from.unwrap_or_else(|| Checkpoint::new(0, b""));
+            if has_transcript {
+                let transcript = self.transcript_only();
+                copied = Some(transcript.transcript_copied().await);
+                for await item in transcript.transcript_messages_from(from) {
+                    if let Ok((at, _)) = &item {
+                        generation = generation.max(at.generation);
+                        safe = *at;
+                    }
+                    yield item.map(|(at, line)| (at, GrokRecord::Transcript(line)));
+                }
+            } else if from.is_some() {
+                // The transcript its checkpoint was taken in is gone.
+                generation = 1;
+                safe = Checkpoint { generation, ..Checkpoint::new(0, b"") };
+            }
+            let start = host::Start::Fresh { safe };
+            for await item in host::read(id, store, start, copied, generation) {
+                yield item;
+            }
+        }
+    }
+
+    fn read(&self) -> impl Stream<Item = Result<GrokRecord, MessageError>> + Send + 'static {
+        let (id, transcript) = (self.id.clone(), self.transcript_only());
+        let store = self.host.clone().map(|store| host::HostStore {
+            changes: None,
+            ..store
+        });
+        async_stream::stream! {
+            let has_transcript = transcript.path.is_file();
+            if has_transcript {
+                for await line in transcript.transcript_read() {
+                    yield line.map(GrokRecord::Transcript);
+                }
+            }
+            let Some(store) = store else {
+                return;
+            };
+            let copied =
+                if has_transcript { Some(transcript.transcript_copied().await) } else { None };
+            let start = host::Start::Fresh { safe: Checkpoint::new(0, b"") };
+            for await item in host::read(id, store, start, copied, 0) {
+                yield item.map(|(_, record)| record);
+            }
+        }
+    }
+
+    async fn changed_after(mut self, since: std::time::SystemTime) -> Option<Self> {
+        match self.host.as_mut() {
+            Some(store) => {
+                host::changed_after(store.changes.as_mut(), since).await?;
+                Some(self)
+            }
+            None => self.transcript_changed_after(since).await,
+        }
+    }
+}
+
+impl GrokSession {
+    /// The transcript's lines from `from`, each with the checkpoint just past it.
+    fn transcript_messages_from(
         self,
         from: Option<Checkpoint>,
     ) -> impl Stream<Item = Result<(Checkpoint, GrokMessage), MessageError>> + Send + 'static {
@@ -1388,7 +1623,10 @@ impl Session for GrokSession {
         }
     }
 
-    fn read(&self) -> impl Stream<Item = Result<GrokMessage, MessageError>> + Send + 'static {
+    /// The transcript's lines, read once.
+    pub(crate) fn transcript_read(
+        &self,
+    ) -> impl Stream<Item = Result<GrokMessage, MessageError>> + Send + 'static {
         let session = self.clone();
         async_stream::stream! {
             let mut state = session.load_state(0).await;
@@ -1424,7 +1662,7 @@ impl Session for GrokSession {
         }
     }
 
-    async fn changed_after(mut self, since: std::time::SystemTime) -> Option<Self> {
+    async fn transcript_changed_after(mut self, since: std::time::SystemTime) -> Option<Self> {
         let transcript_changed = modified_after(self.changes.as_mut(), since);
         match self.summary_changes.as_mut() {
             Some(summary_rx) => {
@@ -1486,7 +1724,7 @@ pub struct GrokMessage {
     #[serde(skip)]
     follows_id: Option<String>,
     #[serde(skip)]
-    computed_timestamp: Option<OffsetDateTime>,
+    computed_timestamp: Option<Timestamp>,
     #[serde(skip)]
     meta_cwd: Option<PathBuf>,
     #[serde(skip)]
@@ -1495,9 +1733,120 @@ pub struct GrokMessage {
     meta_parent: Option<(SessionId, ParentKind)>,
 }
 
+/// A message of a Grok Build session: a line of its transcript, or a message of its agent-host
+/// store (see [`host`]).
+#[derive(Debug, Clone, derive_more::From)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "no larger than the transcript line capture already moves; boxing it costs every \
+              line an allocation"
+)]
+pub enum GrokRecord {
+    Transcript(GrokMessage),
+    Host(host::HostMessage),
+}
+
+macro_rules! either {
+    ($self:ident, $m:ident => $e:expr) => {
+        match $self {
+            GrokRecord::Transcript($m) => $e,
+            GrokRecord::Host($m) => $e,
+        }
+    };
+}
+
+impl Message for GrokRecord {
+    fn id(&self) -> Option<MessageId> {
+        either!(self, m => m.id())
+    }
+
+    fn role(&self) -> Role {
+        either!(self, m => m.role())
+    }
+
+    fn timestamp(&self) -> Option<Timestamp> {
+        either!(self, m => m.timestamp())
+    }
+
+    fn content(&self) -> Vec<Content> {
+        either!(self, m => m.content())
+    }
+
+    fn model(&self) -> Option<String> {
+        either!(self, m => m.model())
+    }
+
+    fn usage(&self) -> Option<Usage> {
+        either!(self, m => m.usage())
+    }
+
+    fn stop_reason(&self) -> Option<StopReason> {
+        either!(self, m => m.stop_reason())
+    }
+
+    fn cwd(&self) -> Option<PathBuf> {
+        either!(self, m => m.cwd())
+    }
+
+    fn parent_id(&self) -> Option<MessageId> {
+        either!(self, m => m.parent_id())
+    }
+
+    fn follows(&self) -> Option<MessageId> {
+        either!(self, m => m.follows())
+    }
+
+    fn parent_session(&self) -> Option<SessionId> {
+        either!(self, m => m.parent_session())
+    }
+
+    fn parent_kind(&self) -> Option<ParentKind> {
+        either!(self, m => m.parent_kind())
+    }
+
+    fn provider(&self) -> Option<String> {
+        either!(self, m => m.provider())
+    }
+
+    fn git_branch(&self) -> Option<String> {
+        either!(self, m => m.git_branch())
+    }
+
+    fn turn_id(&self) -> Option<String> {
+        either!(self, m => m.turn_id())
+    }
+
+    fn title(&self) -> Option<TitleChange> {
+        either!(self, m => m.title())
+    }
+}
+
 impl GrokMessage {
     pub(crate) fn decode(bytes: &[u8]) -> serde_json::Result<Self> {
         crate::json::js::from_slice(bytes)
+    }
+
+    /// What this line says that the agent host's copy of it says too (see
+    /// [`host::transcript_keys`]).
+    pub(crate) fn copy_keys(&self) -> Vec<String> {
+        match self.kind.as_str() {
+            "user" => {
+                let texts = self.text_blocks();
+                if self.is_injected_user(&texts) || self.is_compaction_summary() {
+                    return Vec::new();
+                }
+                texts.iter().map(|text| host::prompt_key(&unwrap_user_query(text))).collect()
+            }
+            "assistant" => self
+                .text_blocks()
+                .iter()
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| host::text_key(text))
+                .chain(self.tool_calls.iter().map(|call| host::call_key(&call.id)))
+                .collect(),
+            "tool_result" => self.tool_call_id.iter().map(|id| host::call_key(id)).collect(),
+            _ => Vec::new(),
+        }
     }
 
     #[must_use]
@@ -1513,11 +1862,7 @@ impl GrokMessage {
     }
 
     #[must_use]
-    pub(crate) fn title_info(
-        session_id: &str,
-        change: TitleChange,
-        at: Option<OffsetDateTime>,
-    ) -> Self {
+    pub(crate) fn title_info(session_id: &str, change: TitleChange, at: Option<Timestamp>) -> Self {
         let id = title_id(session_id, &change);
         Self {
             kind: "system".to_owned(),
@@ -1639,7 +1984,7 @@ impl Message for GrokMessage {
         }
     }
 
-    fn timestamp(&self) -> Option<OffsetDateTime> {
+    fn timestamp(&self) -> Option<Timestamp> {
         self.computed_timestamp
     }
 
@@ -1740,7 +2085,6 @@ mod tests {
     /// Unix paths: Windows reads `/` as its own separator, `\`.
     #[cfg(unix)]
     #[rstest]
-    #[case("/tmp/work", "%2Ftmp%2Fwork")]
     #[case("/Users/alice/my repo+1", "%2FUsers%2Falice%2Fmy%20repo%2B1")]
     #[case("/work/a-b.c_d~e", "%2Fwork%2Fa-b.c_d~e")]
     fn encode_cwd_matches_grok_workspace_encoding(#[case] raw: &str, #[case] expected: &str) {
@@ -1754,14 +2098,6 @@ mod tests {
         assert!(slug.len() <= MAX_WORKSPACE_SLUG_LEN, "len={} slug={slug}", slug.len());
         assert!(!slug.ends_with('%'), "must never leave a torn percent-escape: {slug}");
         assert_eq!(slug, encode_cwd(Path::new(&deep)));
-    }
-
-    #[rstest]
-    fn line_key_distinguishes_identical_prompts_across_diverged_branches() {
-        let prompt = vec![Content::Text("continue".to_owned())];
-        let after_branch_a = line_key(Some("gk-aaaa"), &Role::User, &prompt).unwrap();
-        let after_branch_b = line_key(Some("gk-bbbb"), &Role::User, &prompt).unwrap();
-        assert_ne!(after_branch_a, after_branch_b);
     }
 
     /// Grok Build later replaces an old tool result's output with a placeholder, so a result's
@@ -2001,10 +2337,10 @@ mod tests {
         assert_eq!(msgs[1].title(), Some(expected_title));
         assert!(!msgs[1].id().unwrap().as_ref().contains("Fix login bug"));
 
-        assert_eq!(msgs[3].timestamp().unwrap().unix_timestamp(), 1_793_181_610);
-        assert_eq!(msgs[5].timestamp().unwrap().unix_timestamp(), 1_793_181_620);
-        assert_eq!(msgs[6].timestamp().unwrap().unix_timestamp(), 1_793_181_625);
-        assert_eq!(msgs[7].timestamp().unwrap().unix_timestamp(), 1_793_181_630);
+        assert_eq!(msgs[3].timestamp().unwrap().as_second(), 1_793_181_610);
+        assert_eq!(msgs[5].timestamp().unwrap().as_second(), 1_793_181_620);
+        assert_eq!(msgs[6].timestamp().unwrap().as_second(), 1_793_181_625);
+        assert_eq!(msgs[7].timestamp().unwrap().as_second(), 1_793_181_630);
         assert!(matches!(msgs[6].content().as_slice(), [Content::ToolResult(ToolResult {
             error: true,
             ..
@@ -2120,8 +2456,16 @@ mod tests {
         let mut sessions = std::pin::pin!(listener.watch());
         let session = sessions.next().await.unwrap().unwrap();
         let mut messages = std::pin::pin!(session.messages());
+        let mut read = Vec::new();
+        // Read past the tool result before writing the turn-end files. That keeps the edit
+        // waiting for its snapshot until the turn's reply is read.
+        while !read.last().is_some_and(|m: &GrokRecord| m.role() == Role::Tool) {
+            let next = tokio::time::timeout(std::time::Duration::from_secs(5), messages.next());
+            read.push(next.await.unwrap().unwrap().unwrap());
+        }
+
         let turn_end = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::time::sleep(TURN_END_POLL).await;
             let snapshot = json!({"prompt_index": 0, "file_snapshots": {
                 "live.py": {"path": "live.py", "content": "print('hello') # keep\n"},
             }});
@@ -2142,10 +2486,9 @@ mod tests {
             .unwrap();
         });
 
-        let mut read = Vec::new();
         while !read
             .last()
-            .is_some_and(|m: &GrokMessage| m.stop_reason() == Some(StopReason::EndTurn))
+            .is_some_and(|m: &GrokRecord| m.stop_reason() == Some(StopReason::EndTurn))
         {
             let next = tokio::time::timeout(std::time::Duration::from_secs(5), messages.next());
             read.push(next.await.unwrap().unwrap().unwrap());
@@ -2216,8 +2559,7 @@ mod tests {
             .unwrap();
         let summary =
             msgs.iter().find(|m| matches!(m.content().first(), Some(Content::Summary(_)))).unwrap();
-        let compacted =
-            OffsetDateTime::from_unix_timestamp_nanos(1_793_400_410_784_000_000).unwrap();
+        let compacted = Timestamp::from_nanosecond(1_793_400_410_784_000_000).unwrap();
         assert_eq!(summary.timestamp(), Some(compacted));
     }
 

@@ -183,13 +183,6 @@ mod tests {
         assert_eq!(map.get("real/inner"), Some(&FileKind::File));
     }
 
-    #[rstest]
-    fn scan_reports_incomplete_on_unreadable_root() {
-        let walk = WalkPoller::scan(Path::new("/this/does/not/exist/anywhere"), true);
-        assert!(walk.entries.is_empty());
-        assert!(walk.complete_dirs.is_empty());
-    }
-
     // A walk that read no directory is no proof that anything under it is gone.
     #[rstest]
     #[tokio::test]

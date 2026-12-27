@@ -30,9 +30,10 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
+use itertools::Either;
 use regex::{Regex, RegexSet};
 
 #[cfg(test)]
@@ -48,11 +49,61 @@ pub const REDACTED: &str = "****";
 /// The capture group each pattern uses to name the span [`redact`] should replace.
 const SECRET_GROUP: &str = "secret";
 
+/// Substring check that guards a pattern before its regex is compiled.
+///
+/// Every match of the pattern must contain at least one of these literals (verified by tests), so
+/// an input matching none of them can be skipped without compiling or running the regex.
+#[derive(Clone, Copy)]
+pub(super) enum Literals {
+    /// Any of these exact substrings must appear in the input.
+    Exact(&'static [&'static str]),
+    /// Any of these lowercase ASCII substrings must appear in the input, matched
+    /// ASCII-case-insensitively.
+    AsciiCaseInsensitive(&'static [&'static str]),
+    /// No cheap literal prefilter (used only by structural redaction patterns).
+    None,
+}
+
+impl Literals {
+    fn could_match(self, haystack: &str) -> bool {
+        match self {
+            Self::Exact(needles) => needles.iter().any(|needle| {
+                memchr::memmem::find(haystack.as_bytes(), needle.as_bytes()).is_some()
+            }),
+            Self::AsciiCaseInsensitive(needles) => needles
+                .iter()
+                .any(|needle| contains_ascii_ignore_case(haystack.as_bytes(), needle.as_bytes())),
+            Self::None => true,
+        }
+    }
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let Some((&first, rest)) = needle_lower.split_first() else {
+        return true;
+    };
+    let upper = first.to_ascii_uppercase();
+    let mut pos = 0;
+    while let Some(offset) = memchr::memchr2(first, upper, &haystack[pos..]) {
+        let start = pos + offset;
+        let end = start + needle_lower.len();
+        if end > haystack.len() {
+            return false;
+        }
+        if haystack[start + 1..end].eq_ignore_ascii_case(rest) {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
 struct Pattern {
     name: &'static str,
     /// Must name a [`SECRET_GROUP`] capture group; see the module docs.
     regex: &'static str,
     prefilter: Option<&'static str>,
+    literals: Literals,
     /// See [`Test`].
     #[cfg(test)]
     tests: &'static [Test],
@@ -130,6 +181,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "AWS Access Key ID",
         regex: "(?<secret>A[KS]IA[0-9A-Z]{16})",
         prefilter: None,
+        literals: Literals::Exact(&["AKIA", "ASIA"]),
         #[cfg(test)]
         tests: &[Test {
             input: "AKIAIOSFODNN7EXAMPLE",
@@ -140,6 +192,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "AWS Secret Access Key env var",
         regex: assigned!("AWS_SECRET_ACCESS_KEY"),
         prefilter: Some("AWS_SECRET_ACCESS_KEY"),
+        literals: Literals::Exact(&["AWS_SECRET_ACCESS_KEY"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -157,6 +210,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "AWS Session Token env var",
         regex: assigned!("AWS_SESSION_TOKEN"),
         prefilter: Some("AWS_SESSION_TOKEN"),
+        literals: Literals::Exact(&["AWS_SESSION_TOKEN"]),
         #[cfg(test)]
         tests: &[Test {
             input: "AWS_SESSION_TOKEN=KEYDATA",
@@ -169,6 +223,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         // spanning both -- which would leave the first value exposed.
         regex: assigned!(r"AZURE_.*?_KEY"),
         prefilter: Some(r"AZURE_.*?_KEY"),
+        literals: Literals::Exact(&["AZURE_"]),
         #[cfg(test)]
         tests: &[Test {
             input: "export AZURE_STORAGE_ACCOUNT_KEY=KEYDATA",
@@ -179,6 +234,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "Google cloud platform key env var",
         regex: assigned!("GOOGLE_SERVICE_ACCOUNT_KEY"),
         prefilter: Some("GOOGLE_SERVICE_ACCOUNT_KEY"),
+        literals: Literals::Exact(&["GOOGLE_SERVICE_ACCOUNT_KEY"]),
         #[cfg(test)]
         tests: &[Test {
             input: "export GOOGLE_SERVICE_ACCOUNT_KEY=KEYDATA",
@@ -191,6 +247,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "Atuin login password",
         regex: login_flag!("p|-password"),
         prefilter: Some(r"atuin\s+login"),
+        literals: Literals::Exact(&["atuin"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -208,6 +265,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "Atuin login key",
         regex: login_flag!("k|-key"),
         prefilter: Some(r"atuin\s+login"),
+        literals: Literals::Exact(&["atuin"]),
         #[cfg(test)]
         tests: &[Test {
             input: "atuin login -k \"lots of random words\"",
@@ -218,6 +276,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "GitHub PAT (old)",
         regex: "(?<secret>ghp_[a-zA-Z0-9]{36})",
         prefilter: None,
+        literals: Literals::Exact(&["ghp_"]),
         // legit, I expired it
         #[cfg(test)]
         tests: &[Test {
@@ -230,6 +289,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         regex: "(?<secret>gh1_[A-Za-z0-9]{21}_[A-Za-z0-9]{59}\
                 |github_pat_[0-9][A-Za-z0-9]{21}_[A-Za-z0-9]{59})",
         prefilter: None,
+        literals: Literals::Exact(&["gh1_", "github_pat_"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -247,6 +307,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "GitHub OAuth Access Token",
         regex: "(?<secret>gho_[A-Za-z0-9]{36})",
         prefilter: None,
+        literals: Literals::Exact(&["gho_"]),
         // not a real token
         #[cfg(test)]
         tests: &[Test {
@@ -258,6 +319,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "GitHub OAuth Access Token (user)",
         regex: "(?<secret>ghu_[A-Za-z0-9]{36})",
         prefilter: None,
+        literals: Literals::Exact(&["ghu_"]),
         // not a real token
         #[cfg(test)]
         tests: &[Test {
@@ -269,6 +331,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "GitHub App Installation Access Token",
         regex: "(?<secret>ghs_[A-Za-z0-9._-]{36,})",
         prefilter: None,
+        literals: Literals::Exact(&["ghs_"]),
         #[cfg(test)]
         tests: &[
             // not a real token
@@ -287,6 +350,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "GitHub Refresh Token",
         regex: "(?<secret>ghr_[A-Za-z0-9]{76})",
         prefilter: None,
+        literals: Literals::Exact(&["ghr_"]),
         // not a real token
         #[cfg(test)]
         tests: &[Test {
@@ -298,6 +362,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "GitHub App Installation Access Token v1",
         regex: r"(?<secret>v1\.[0-9A-Fa-f]{40})",
         prefilter: None,
+        literals: Literals::Exact(&["v1."]),
         // not a real token
         #[cfg(test)]
         tests: &[Test {
@@ -309,6 +374,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "GitLab PAT",
         regex: "(?<secret>glpat-[a-zA-Z0-9_]{20})",
         prefilter: None,
+        literals: Literals::Exact(&["glpat-"]),
         #[cfg(test)]
         tests: &[Test {
             input: "glpat-RkE_BG5p_bbjML21WSfy",
@@ -319,6 +385,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "Slack OAuth v2 bot",
         regex: "(?<secret>xoxb-[0-9]{11}-[0-9]{11}-[0-9a-zA-Z]{24})",
         prefilter: None,
+        literals: Literals::Exact(&["xoxb-"]),
         #[cfg(test)]
         tests: &[Test {
             input: "xoxb-17653672481-19874698323-pdFZKVeTuE8sk7oOcBrzbqgy",
@@ -329,6 +396,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "Slack OAuth v2 user token",
         regex: "(?<secret>xoxp-[0-9]{11}-[0-9]{11}-[0-9a-zA-Z]{24})",
         prefilter: None,
+        literals: Literals::Exact(&["xoxp-"]),
         #[cfg(test)]
         tests: &[Test {
             input: "xoxp-17653672481-19874698323-pdFZKVeTuE8sk7oOcBrzbqgy",
@@ -339,6 +407,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "Slack webhook",
         regex: "(?<secret>T[a-zA-Z0-9_]{8}/B[a-zA-Z0-9_]{8}/[a-zA-Z0-9_]{24})",
         prefilter: None,
+        literals: Literals::Exact(&["/B"]),
         #[cfg(test)]
         tests: &[
             Test {
@@ -355,6 +424,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "Stripe test key",
         regex: "(?<secret>sk_test_[0-9a-zA-Z]{24,})",
         prefilter: None,
+        literals: Literals::Exact(&["sk_test_"]),
         // Split so the literal is not a contiguous `sk_test_...` token in this file: at the
         // correct length for the pattern, GitHub push protection rejects it as a real key.
         #[cfg(test)]
@@ -367,6 +437,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "Stripe live key",
         regex: "(?<secret>sk_live_[0-9a-zA-Z]{24,})",
         prefilter: None,
+        literals: Literals::Exact(&["sk_live_"]),
         // See the note on the test key above.
         #[cfg(test)]
         tests: &[Test {
@@ -378,6 +449,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "Netlify authentication token",
         regex: "(?<secret>nf[pcoub]_[0-9a-zA-Z]{36})",
         prefilter: None,
+        literals: Literals::Exact(&["nfp_", "nfc_", "nfo_", "nfu_", "nfb_"]),
         #[cfg(test)]
         tests: &[Test {
             input: "nfp_nBh7BdJxUwyaBBwFzpyD29MMFT6pZ9wq5634",
@@ -388,6 +460,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "npm token",
         regex: "(?<secret>npm_[A-Za-z0-9]{36})",
         prefilter: None,
+        literals: Literals::Exact(&["npm_"]),
         #[cfg(test)]
         tests: &[Test {
             input: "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",
@@ -398,6 +471,7 @@ static SECRET_PATTERNS: &[Pattern] = &[
         name: "Pulumi personal access token",
         regex: "(?<secret>pul-[0-9a-f]{40})",
         prefilter: None,
+        literals: Literals::Exact(&["pul-"]),
         #[cfg(test)]
         tests: &[Test {
             input: "pul-683c2770662c51d960d72ec27613be7653c5cb26",
@@ -419,10 +493,12 @@ fn redaction_patterns() -> impl Iterator<Item = &'static Pattern> {
     history_patterns().chain(structural::STRUCTURAL_PATTERNS).chain(structural::NAMED_PATTERNS)
 }
 
-static PREFILTER: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new(SECRET_PATTERNS.iter().map(|pattern| pattern.prefilter.unwrap_or(pattern.regex)))
-        .expect("failed to build secrets regex set")
-});
+/// Per-pattern lazily compiled regexes for [`contains_secret`]'s `SECRET_PATTERNS` pass.
+///
+/// Each slot holds `pattern.prefilter.unwrap_or(pattern.regex)`, compiled only after
+/// `pattern.literals` matches an input.
+static SECRET_MATCH_REGEXES: [OnceLock<Regex>; SECRET_PATTERNS.len()] =
+    [const { OnceLock::new() }; SECRET_PATTERNS.len()];
 
 /// Which values a pattern's matches are kept for, though it finds them.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -435,6 +511,52 @@ enum Spare {
     Words,
 }
 
+enum TableRegexes {
+    Eager(Vec<Regex>),
+    Lazy {
+        patterns: &'static [Pattern],
+        slots: &'static [OnceLock<Regex>],
+    },
+}
+
+impl TableRegexes {
+    fn len(&self) -> usize {
+        match self {
+            Self::Eager(regexes) => regexes.len(),
+            Self::Lazy { slots, .. } => slots.len(),
+        }
+    }
+
+    fn match_for(&self, i: usize, haystack: &str) -> Option<&Regex> {
+        match self {
+            Self::Eager(regexes) => Some(&regexes[i]),
+            Self::Lazy { patterns, slots } => {
+                let pattern = &patterns[i];
+                pattern
+                    .literals
+                    .could_match(haystack)
+                    .then(|| slots[i].get_or_init(|| compile(pattern)))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn get_or_compile(&self, i: usize) -> &Regex {
+        match self {
+            Self::Eager(regexes) => &regexes[i],
+            Self::Lazy { patterns, slots } => slots[i].get_or_init(|| compile(&patterns[i])),
+        }
+    }
+
+    #[cfg(test)]
+    fn shares_slots(&self, target: &'static [OnceLock<Regex>]) -> bool {
+        match self {
+            Self::Eager(_) => false,
+            Self::Lazy { slots, .. } => std::ptr::eq(slots.as_ptr(), target.as_ptr()),
+        }
+    }
+}
+
 /// Patterns compiled to find what [`redact`] takes out.
 struct Table {
     /// Finds which of `regexes` can match, in one pass, where that is fast: for a handful of
@@ -443,7 +565,7 @@ struct Table {
     /// is run on its own instead, which, for the many that begin with a literal (`glpat-`), is a
     /// fast search for it.
     set: Option<RegexSet>,
-    regexes: Cow<'static, [Regex]>,
+    regexes: TableRegexes,
     spare: Vec<Spare>,
 }
 
@@ -456,7 +578,7 @@ impl Table {
         });
         Self {
             set,
-            regexes: patterns.iter().map(|pattern| compile(pattern)).collect(),
+            regexes: TableRegexes::Eager(patterns.iter().map(|pattern| compile(pattern)).collect()),
             spare,
         }
     }
@@ -465,34 +587,44 @@ impl Table {
     fn vendors() -> Self {
         Self {
             set: None,
-            regexes: Cow::Borrowed(VENDOR_REGEXES.as_slice()),
+            regexes: TableRegexes::Lazy {
+                patterns: vendors::VENDOR_PATTERNS,
+                slots: &VENDOR_REGEXES,
+            },
             spare: vec![Spare::Nothing; VENDOR_REGEXES.len()],
         }
     }
 
     /// Where in `s` this table's `i`th pattern finds something to take out.
     fn spans<'s>(&'s self, i: usize, s: &'s str) -> impl Iterator<Item = Range<usize>> + 's {
-        self.regexes[i].captures_iter(s).filter_map(move |caps| {
-            let secret = caps.name(SECRET_GROUP)?;
-            let spared = match self.spare[i] {
-                Spare::Nothing => false,
-                Spare::Placeholders => structural::is_placeholder(secret.as_str()),
-                Spare::Words => structural::is_word(secret.as_str()),
-            };
-            (!spared).then(|| secret.range())
-        })
+        self.regexes
+            .match_for(i, s)
+            .into_iter()
+            .flat_map(move |regex| regex.captures_iter(s))
+            .filter_map(move |caps| {
+                let secret = caps.name(SECRET_GROUP)?;
+                let spared = match self.spare[i] {
+                    Spare::Nothing => false,
+                    Spare::Placeholders => structural::is_placeholder(secret.as_str()),
+                    Spare::Words => structural::is_word(secret.as_str()),
+                };
+                (!spared).then(|| secret.range())
+            })
     }
 }
 
-fn compile(pattern: &Pattern) -> Regex {
-    Regex::new(pattern.regex)
-        .unwrap_or_else(|e| panic!("failed to compile regex for {}: {e}", pattern.name))
+fn compile_str(regex: &str, name: &str) -> Regex {
+    Regex::new(regex).unwrap_or_else(|e| panic!("failed to compile regex for {name}: {e}"))
 }
 
-/// The vendor formats, each compiled on its own (see [`Table::set`]), for [`contains_secret`] and
-/// [`redact`].
-static VENDOR_REGEXES: LazyLock<Vec<Regex>> =
-    LazyLock::new(|| vendors::VENDOR_PATTERNS.iter().map(compile).collect());
+fn compile(pattern: &Pattern) -> Regex {
+    compile_str(pattern.regex, pattern.name)
+}
+
+/// The vendor formats, each compiled lazily on its own once its literal prefilter matches, shared
+/// between [`contains_secret`] and [`redact`].
+static VENDOR_REGEXES: [OnceLock<Regex>; vendors::VENDOR_PATTERNS.len()] =
+    [const { OnceLock::new() }; vendors::VENDOR_PATTERNS.len()];
 
 /// The tables [`redact`] scans with: the original credential formats, in a set; the vendor formats
 /// and the structural patterns, each on its own.
@@ -623,7 +755,16 @@ fn shell_scripts(command: &str) -> Vec<String> {
 /// Whether `s` contains anything that looks like it involves a credential.
 #[must_use]
 pub fn contains_secret(s: &str) -> bool {
-    PREFILTER.is_match(s) || VENDOR_REGEXES.iter().any(|regex| regex.is_match(s))
+    SECRET_PATTERNS.iter().zip(&SECRET_MATCH_REGEXES).any(|(pattern, slot)| {
+        pattern.literals.could_match(s)
+            && slot
+                .get_or_init(|| {
+                    compile_str(pattern.prefilter.unwrap_or(pattern.regex), pattern.name)
+                })
+                .is_match(s)
+    }) || vendors::VENDOR_PATTERNS.iter().zip(&VENDOR_REGEXES).any(|(pattern, slot)| {
+        pattern.literals.could_match(s) && slot.get_or_init(|| compile(pattern)).is_match(s)
+    })
 }
 
 fn is_multiline_opener(value: &str) -> bool {
@@ -638,29 +779,59 @@ fn is_multiline_opener(value: &str) -> bool {
 /// Redaction ran past its deadline (see [`Redactor::redact_within`]).
 struct TooSlow;
 
-/// A single pass over `s`, replacing every credential `redactor`'s patterns can locate with
-/// [`REDACTED`]; [`TooSlow`] once `deadline` passes, checked between patterns.
+/// How many patterns [`redact_once`] runs per read of the clock. Reading the clock costs more
+/// than running most patterns on a short line.
+const DEADLINE_STRIDE: usize = 16;
+
+/// The deadline of one [`redact_once`] pass, which reads the clock before every
+/// [`DEADLINE_STRIDE`]th pattern, starting with the first.
+struct Deadline {
+    at: Option<Instant>,
+    patterns_run: usize,
+}
+
+impl Deadline {
+    const fn new(at: Option<Instant>) -> Self {
+        Self {
+            at,
+            patterns_run: 0,
+        }
+    }
+
+    /// Counts a pattern that is about to run, and returns [`TooSlow`] if the clock is due to be
+    /// read and the deadline has passed.
+    fn check(&mut self) -> Result<(), TooSlow> {
+        let due = self.patterns_run.is_multiple_of(DEADLINE_STRIDE);
+        self.patterns_run += 1;
+        if due && self.at.is_some_and(|at| Instant::now() >= at) {
+            Err(TooSlow)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// A single pass over `s`, replacing every credential that `redactor`'s patterns can locate with
+/// [`REDACTED`]; returns [`TooSlow`] once `deadline` passes.
 fn redact_once<'a>(
     s: &'a str,
     redactor: &Redactor,
     deadline: Option<Instant>,
 ) -> Result<Cow<'a, str>, TooSlow> {
-    let late = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    let mut deadline = Deadline::new(deadline);
     let mut spans: Vec<Range<usize>> = Vec::new();
-    let tables: &[Table] = if redactor.builtin {
+    let tables: &[Table] = if matches!(redactor.builtin, BuiltinSecrets::On) {
         &*REDACTION
     } else {
         &[]
     };
     for table in tables {
-        let candidates: Vec<usize> = match &table.set {
-            Some(set) => set.matches(s).into_iter().collect(),
-            None => (0..table.regexes.len()).collect(),
+        let candidates = match &table.set {
+            Some(set) => Either::Left(set.matches(s).into_iter()),
+            None => Either::Right(0..table.regexes.len()),
         };
         for i in candidates {
-            if late() {
-                return Err(TooSlow);
-            }
+            deadline.check()?;
             // A YAML or shell block opener (`|`, `<<EOF`) is where a value starts, not the
             // value.
             spans.extend(table.spans(i, s).filter(|span| !is_multiline_opener(&s[span.clone()])));
@@ -668,9 +839,7 @@ fn redact_once<'a>(
     }
     // The user's own: the `secret` group where one names it, else the whole match.
     for regex in &redactor.extra {
-        if late() {
-            return Err(TooSlow);
-        }
+        deadline.check()?;
         spans.extend(
             regex.captures_iter(s).filter_map(|caps| {
                 caps.name(SECRET_GROUP).or_else(|| caps.get(0)).map(|m| m.range())
@@ -709,7 +878,7 @@ fn redact_once<'a>(
 /// Returns [`Cow::Borrowed`] if and only if nothing was replaced, so
 /// `matches!(redact(s), Cow::Owned(_))` is an exact test for "something was taken out". Note that
 /// this is a stronger condition than [`contains_secret`]: everything replaced was recognised, but
-/// a pattern can also match text that holds no value to remove, and the structural patterns
+/// a pattern can also match text that doesn't hold a value to remove, and the structural patterns
 /// replace what [`contains_secret`] doesn't recognise.
 ///
 /// Best-effort; in particular it cannot see through SGR escape sequences.
@@ -728,31 +897,37 @@ pub const REDACT_BUDGET: Duration = if cfg!(debug_assertions) {
     Duration::from_millis(250)
 };
 
+/// Whether a [`Redactor`] also removes the secrets that Atuin recognizes by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum BuiltinSecrets {
+    On,
+    Off,
+}
+
 /// [`redact`], taking out what the user's own patterns (`[security] redact_patterns`) match too:
 /// a pattern's `secret` group where it names one, else all it matches.
 #[derive(Clone, Debug)]
 pub struct Redactor {
     extra: Vec<Regex>,
-    /// Whether the built-in patterns apply (`secrets_filter`), or only `extra`.
-    builtin: bool,
+    builtin: BuiltinSecrets,
 }
 
 impl Default for Redactor {
     fn default() -> Self {
-        Self::new(Vec::new(), true)
+        Self::new(Vec::new(), BuiltinSecrets::On)
     }
 }
 
 impl Redactor {
     #[must_use]
-    pub const fn new(extra: Vec<Regex>, builtin: bool) -> Self {
+    pub const fn new(extra: Vec<Regex>, builtin: BuiltinSecrets) -> Self {
         Self { extra, builtin }
     }
 
     /// Whether this redacts anything at all.
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        self.builtin || !self.extra.is_empty()
+        matches!(self.builtin, BuiltinSecrets::On) || !self.extra.is_empty()
     }
 
     /// See [`redact`].
@@ -764,9 +939,20 @@ impl Redactor {
         }
     }
 
+    /// [`Self::redact`] for an owned string, which keeps the string's allocation when nothing in
+    /// it needs redacting.
+    #[must_use]
+    pub fn redact_owned(&self, s: String) -> String {
+        match self.redact(&s) {
+            Cow::Borrowed(_) => s,
+            Cow::Owned(redacted) => redacted,
+        }
+    }
+
     /// [`Self::redact`], or `None` once it has taken `budget`: text that can't be redacted
     /// quickly (a hostile line, a pathological pattern of the user's) is better not kept than
-    /// kept slowly. Checked between patterns, so it can overrun by one pattern's scan.
+    /// kept slowly. Checked between patterns, so it can overrun by the scans of up to 16
+    /// patterns.
     #[must_use]
     pub fn redact_within<'a>(&self, s: &'a str, budget: Duration) -> Option<Cow<'a, str>> {
         self.redact_by(s, Some(Instant::now() + budget)).ok()
@@ -813,14 +999,16 @@ impl Redactor {
 mod tests {
     use std::borrow::Cow;
     use std::sync::LazyLock;
+    use std::time::{Duration, Instant};
 
     use proptest::prelude::*;
     use regex::RegexSet;
     use rstest::rstest;
 
     use super::{
-        REDACTED, REDACTION, Redactor, SECRET_GROUP, VENDOR_REGEXES, contains_secret,
-        history_patterns, output_unsafe, redact, redaction_patterns, vendors,
+        BuiltinSecrets, DEADLINE_STRIDE, Deadline, REDACTED, REDACTION, Redactor, SECRET_GROUP,
+        TooSlow, VENDOR_REGEXES, contains_secret, history_patterns, output_unsafe, redact,
+        redaction_patterns, vendors,
     };
 
     pub(super) struct Test {
@@ -900,7 +1088,7 @@ mod tests {
 
     /// The expressions `should_save` matched before this module existed, verbatim from
     /// `atuin-client/src/secrets.rs` at 7baae5c23. FROZEN. A pattern edit that makes
-    /// `contains_secret` disagree with this set changes which commands atuin drops from history,
+    /// `contains_secret` disagree with this set changes which commands Atuin drops from history,
     /// and needs its own review — it is not a redaction tweak.
     const OLD_PATTERNS: &[&str] = &[
         "A[KS]IA[0-9A-Z]{16}",
@@ -961,7 +1149,9 @@ mod tests {
     /// is the credential and which is the variable name holding it.
     #[rstest]
     fn every_pattern_names_its_secret_group() {
-        let regexes = REDACTION.iter().flat_map(|table| &*table.regexes);
+        let regexes = REDACTION
+            .iter()
+            .flat_map(|table| (0..table.regexes.len()).map(|i| table.regexes.get_or_compile(i)));
         for (pattern, regex) in redaction_patterns().zip(regexes) {
             assert!(
                 regex.capture_names().any(|name| name == Some(SECRET_GROUP)),
@@ -976,9 +1166,67 @@ mod tests {
     #[rstest]
     fn redaction_shares_the_vendor_regexes() {
         assert!(
-            REDACTION.iter().any(|table| table.regexes.as_ptr() == VENDOR_REGEXES.as_ptr()),
+            REDACTION.iter().any(|table| table.regexes.shares_slots(&VENDOR_REGEXES)),
             "no redaction table borrows VENDOR_REGEXES"
         );
+    }
+
+    /// Every pattern `contains_secret` checks must have a non-empty literal prefilter that matches
+    /// all of its own test cases (so normal commands skip regex compilation completely without
+    /// missing any credential).
+    #[rstest]
+    fn every_history_pattern_has_sound_literals() {
+        for pattern in history_patterns() {
+            match pattern.literals {
+                super::Literals::Exact(needles) => {
+                    assert!(!needles.is_empty(), "{} has empty literal list", pattern.name);
+                    assert!(
+                        needles.iter().all(|n| !n.is_empty()),
+                        "{} has an empty literal needle",
+                        pattern.name
+                    );
+                }
+                super::Literals::AsciiCaseInsensitive(needles) => {
+                    assert!(!needles.is_empty(), "{} has empty literal list", pattern.name);
+                    assert!(
+                        needles.iter().all(|n| !n.is_empty()
+                            && n.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase())),
+                        "{} has non-lowercase-ASCII needle",
+                        pattern.name
+                    );
+                }
+                super::Literals::None => {
+                    panic!("{} is missing a literal prefilter", pattern.name);
+                }
+            }
+            for test in pattern.tests {
+                assert!(
+                    pattern.literals.could_match(test.input),
+                    "{} literal prefilter missed its own test input: {}",
+                    pattern.name,
+                    test.input
+                );
+            }
+        }
+    }
+
+    /// Ordinary shell commands must not trigger any pattern's literal prefilter, so
+    /// `contains_secret` compiles zero regexes on the hot path.
+    #[rstest]
+    #[case("ls -la /tmp")]
+    #[case("git status")]
+    #[case("git commit -m 'fix perf regression'")]
+    #[case("cargo test --workspace")]
+    #[case("cd ~/src/project")]
+    #[case("echo hello world")]
+    fn ordinary_commands_skip_all_regex_compilation(#[case] command: &str) {
+        for pattern in history_patterns() {
+            assert!(
+                !pattern.literals.could_match(command),
+                "{} prefilter unexpectedly matched ordinary command {command:?}",
+                pattern.name
+            );
+        }
     }
 
     #[rstest]
@@ -1028,6 +1276,10 @@ mod tests {
     #[case::mere_mention_with_no_value("echo $AWS_SECRET_ACCESS_KEY", true)]
     #[case::login_without_arguments("atuin login", true)]
     #[case::bare_credential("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", true)]
+    #[case::kubectl_secret_literal(
+        "kubectl create secret generic mysecret --from-literal=password=hunter2",
+        true
+    )]
     #[case::ordinary_command("ls -la /tmp", false)]
     #[case::empty("", false)]
     #[case::the_marker_itself("****", false)]
@@ -1156,7 +1408,7 @@ mod tests {
     }
 
     /// Borrowed means "nothing was taken out". Note this is weaker than [`contains_secret`] being
-    /// false: a pattern can match text that holds no value to remove.
+    /// false: a pattern can match text that doesn't hold a value to remove.
     #[rstest]
     #[case::ordinary_command("ls -la /tmp")]
     #[case::empty("")]
@@ -1311,7 +1563,12 @@ mod tests {
         fn text_with_nothing_recognisable_is_returned_as_is(
             s in credential_dense().prop_filter("contains a secret", |s| {
                 !contains_secret(s)
-                    && !REDACTION.iter().flat_map(|table| &*table.regexes).any(|r| r.is_match(s))
+                    && !REDACTION
+                        .iter()
+                        .flat_map(|table| {
+                            (0..table.regexes.len()).map(|i| table.regexes.get_or_compile(i))
+                        })
+                        .any(|r| r.is_match(s))
             }),
         ) {
             prop_assert!(matches!(redact(&s), Cow::Borrowed(_)));
@@ -1534,8 +1791,41 @@ mod tests {
         assert!(matches!(redact(input), Cow::Owned(_)), "{input:?} should be redacted");
     }
 
-    /// A HashiCorp token has no format to recognise, so a command is kept out of history by where
-    /// the token sits, and only when a literal sits there: a reference holds no token.
+    /// Commands that sit close to a credential's shape and hold none. Recognising one would drop it
+    /// from history without a word.
+    #[rstest]
+    #[case::path("export PATH=\"$PATH:~/bin/\"")]
+    #[case::wrapper("export RUSTC_WRAPPER=sccache")]
+    #[case::referenced("echo $ANTHROPIC_API_KEY")]
+    #[case::unset("unset GITHUB_TOKEN")]
+    #[case::url_without_userinfo("psql 'postgres://localhost:5432/atuin_dev'")]
+    #[case::url_without_a_password("psql 'postgres://ellie@localhost:5432/atuin_dev'")]
+    #[case::bearer_referenced(
+        "curl -H \"Authorization: Bearer $FIRECRAWL_API\" http://localhost:4000"
+    )]
+    #[case::bearer_braced(
+        "curl -i -H \"Authorization: Bearer ${GITHUB_TEST}\" https://api.github.com/repos/atuinsh/infra"
+    )]
+    #[case::kubectl_reads_a_secret("kubectl -n hub get secret hub-secret -o yaml")]
+    #[case::kubectl_patches_another_kind(
+        "kubectl patch pvc server-volume-0 -n monitoring -p '{\"spec\":{}}'"
+    )]
+    #[case::kubectl_configmap_literal("kubectl create configmap demo --from-literal=color=blue")]
+    #[case::user_and_group("docker run -u 1000:1000 --rm alpine")]
+    #[case::commit_message("git commit -m 'create secret scanning for the new endpoint'")]
+    #[case::ssh_remote("git clone git@github.com:nixpulvis/oursh.git")]
+    #[case::cargo("cargo run -p atuin -- search -i")]
+    #[case::sk_inside_a_word("pip install flask-restful-swagger-documentation-generator")]
+    #[case::re_inside_a_word("cat store_metadata_5f4dcc3b5aa765d61d8327deb882cf99.json")]
+    #[case::tid_inside_a_word("grep clientid_from_the_environment_or_config_file src")]
+    #[case::fc_inside_a_word("tar xf build-9a8b7fc-d41d8cd98f00b204e9800998ecf8427e.tar.gz")]
+    #[case::slack_shaped_path("ls Templates/Backgrounds/some_really_long_file_name_here.png")]
+    fn ordinary_commands_are_not_recognised(#[case] command: &str) {
+        assert!(!contains_secret(command), "{command:?} should not be recognised");
+    }
+
+    /// A HashiCorp token lacks a format to recognise, so a command is kept out of history by where
+    /// the token sits, and only when a literal sits there: a reference doesn't hold a token.
     #[rstest]
     #[case::prefixed("CONSUL_HTTP_TOKEN=00000000-0000-0000-0000-000000000000 consul members", true)]
     #[case::spaced_out("$env:VAULT_TOKEN = \"s.Kq3vX9ZbT2mLwR8yNc4pHd7J\"", true)]
@@ -1694,19 +1984,81 @@ mod tests {
         #[case] input: &str,
         #[case] expected: &str,
     ) {
-        let redactor = Redactor::new(vec![regex::Regex::new(pattern).unwrap()], true);
+        let redactor = Redactor::new(vec![regex::Regex::new(pattern).unwrap()], BuiltinSecrets::On);
         assert_eq!(redactor.redact(input), expected);
     }
 
+    fn users_patterns_only() -> Redactor {
+        Redactor::new(vec![regex::Regex::new(r"ACME-[0-9]{6}").unwrap()], BuiltinSecrets::Off)
+    }
+
+    /// Owned text redacts as borrowed text does, and keeps its allocation when nothing in it
+    /// needs redacting.
     #[rstest]
-    fn redaction_past_its_budget_gives_up() {
-        let line = "atuin login ".repeat(87_381);
-        assert!(Redactor::default().redact_within(&line, std::time::Duration::ZERO).is_none());
-        let clean = "nothing to see";
-        assert_eq!(
-            Redactor::default().redact_within(clean, std::time::Duration::from_secs(5)),
-            Some(Cow::Borrowed(clean))
-        );
+    #[case::redacted("id ACME-123456", "id ****", false)]
+    #[case::clean("nothing to see", "nothing to see", true)]
+    fn owned_redaction_keeps_clean_text(
+        #[case] text: &str,
+        #[case] expected: &str,
+        #[case] kept: bool,
+    ) {
+        let owned = text.to_owned();
+        let pointer = owned.as_ptr();
+
+        let redacted = users_patterns_only().redact_owned(owned);
+        assert_eq!(redacted, expected);
+        assert_eq!(redacted.as_ptr() == pointer, kept);
+    }
+
+    /// A zero budget gives up before the first pattern runs, on short text as on long text.
+    #[rstest]
+    #[case::long_line(Redactor::default(), "atuin login ".repeat(87_381))]
+    #[case::short_text(Redactor::default(), "short text".to_owned())]
+    #[case::users_patterns_only(users_patterns_only(), "ACME-123456".to_owned())]
+    fn redaction_past_its_budget_gives_up(#[case] redactor: Redactor, #[case] text: String) {
+        assert!(redactor.redact_within(&text, Duration::ZERO).is_none());
+    }
+
+    /// Redaction that finishes within its budget returns the redacted text. A redactor without
+    /// patterns never reads the clock, so it finishes even with a zero budget.
+    #[rstest]
+    #[case::users_patterns_only(
+        users_patterns_only(),
+        "id ACME-123456",
+        Duration::from_secs(5),
+        Cow::Owned("id ****".to_owned())
+    )]
+    #[case::clean(
+        Redactor::default(),
+        "nothing to see",
+        Duration::from_secs(5),
+        Cow::Borrowed("nothing to see")
+    )]
+    #[case::without_patterns(
+        Redactor::new(Vec::new(), BuiltinSecrets::Off),
+        "anything",
+        Duration::ZERO,
+        Cow::Borrowed("anything")
+    )]
+    fn redaction_within_its_budget_finishes(
+        #[case] redactor: Redactor,
+        #[case] text: &str,
+        #[case] budget: Duration,
+        #[case] expected: Cow<'_, str>,
+    ) {
+        assert_eq!(redactor.redact_within(text, budget), Some(expected));
+    }
+
+    /// The clock is read before every `DEADLINE_STRIDE`th pattern, starting with the first, so a
+    /// deadline that has passed stops the pass at the first pattern or at the next stride.
+    #[rstest]
+    fn the_deadline_is_checked_once_per_stride() {
+        let mut deadline = Deadline::new(Some(Instant::now()));
+        assert!(matches!(deadline.check(), Err(TooSlow)));
+        for _ in 1..DEADLINE_STRIDE {
+            assert!(deadline.check().is_ok());
+        }
+        assert!(matches!(deadline.check(), Err(TooSlow)));
     }
 
     /// What a structural pattern finds that is plainly not a credential stays.

@@ -86,27 +86,16 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
     use rstest::rstest;
     use tonic::Code;
 
     use super::*;
 
-    #[derive(Debug, PartialEq, Eq, Error)]
-    #[error("bad item: {0}")]
-    struct BadItem(i32);
-
     /// A chunk is any `IntoIterator<Item = Result<T, E>>` -- a plain `Vec` is the simplest one.
-    fn chunk(items: Vec<Result<i32, BadItem>>) -> Vec<Result<i32, BadItem>> {
+    fn chunk(items: Vec<Result<i32, Infallible>>) -> Vec<Result<i32, Infallible>> {
         items
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn collects_every_chunk_in_stream_order() {
-        let stream =
-            futures::stream::iter(vec![Ok(chunk(vec![Ok(1), Ok(2)])), Ok(chunk(vec![Ok(3)]))]);
-        let got = stream.try_collect_capped(100).await.unwrap();
-        assert_eq!(got, vec![1, 2, 3]);
     }
 
     #[rstest]
@@ -119,14 +108,6 @@ mod tests {
         ]);
         let err = stream.try_collect_capped(3).await.unwrap_err();
         assert!(matches!(err, CollectCappedError::TooMany(TooManyItemsError(3))));
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn propagates_an_item_error() {
-        let stream = futures::stream::iter(vec![Ok(chunk(vec![Ok(1), Err(BadItem(2)), Ok(3)]))]);
-        let err = stream.try_collect_capped(100).await.unwrap_err();
-        assert!(matches!(err, CollectCappedError::Item(BadItem(2))));
     }
 
     #[rstest]

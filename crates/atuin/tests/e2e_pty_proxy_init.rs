@@ -15,8 +15,12 @@
 //! sits waiting on the terminal for input instead of running them.
 //!
 //! Nor may it exec the proxy unless `atuin` ran by name and said this terminal has none: an init
-//! loaded by absolute path may find no `atuin` on `PATH`, or a shim that fails, and a failed
+//! loaded by absolute path may find no `atuin` in `PATH`, or a shim that fails, and a failed
 //! `exec` ends a Bash or Zsh still reading its rc.
+//!
+//! Nor may it exec anything in a terminal that Rex runs. Rex leaves work for the shell it starts,
+//! such as a program to run again after a restart, and the work is lost with that shell. A
+//! terminal that has a Rex terminal's environment and no Rex server is not one that Rex runs.
 
 #![cfg(all(unix, feature = "pty-proxy"))]
 
@@ -31,6 +35,7 @@ mod shell;
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -281,9 +286,9 @@ enum Preamble {
     AfterInit,
 }
 
-/// What `atuin` names on the shell's `PATH`.
+/// What `atuin` names in the shell's `PATH`.
 #[derive(Clone, Copy, Debug)]
-enum OnPath {
+enum InPath {
     Atuin,
     Nothing,
     /// A version-manager shim with no version selected, which fails whatever it is asked.
@@ -291,10 +296,17 @@ enum OnPath {
 }
 
 #[rstest]
+#[case::standalone(Preamble::Standalone, InPath::Atuin)]
+#[case::standalone_without_atuin(Preamble::Standalone, InPath::Nothing)]
+#[case::standalone_with_failing_shim(Preamble::Standalone, InPath::FailingShim)]
+#[case::twice(Preamble::Twice, InPath::Atuin)]
+#[case::twice_with_failing_shim(Preamble::Twice, InPath::FailingShim)]
+#[case::after_init(Preamble::AfterInit, InPath::Atuin)]
+#[case::after_init_without_atuin(Preamble::AfterInit, InPath::Nothing)]
 fn proxy_starts_only_when_atuin_runs_by_name(
     #[values("bash", "zsh", "fish")] name: &str,
-    #[values(Preamble::Standalone, Preamble::Twice, Preamble::AfterInit)] preamble: Preamble,
-    #[values(OnPath::Atuin, OnPath::Nothing, OnPath::FailingShim)] on_path: OnPath,
+    #[case] preamble: Preamble,
+    #[case] in_path: InPath,
 ) {
     const SYSTEM_PATH: &str = "/usr/bin:/bin";
 
@@ -330,10 +342,10 @@ fn proxy_starts_only_when_atuin_runs_by_name(
     std::fs::create_dir_all(rc.parent().unwrap()).unwrap();
     std::fs::write(rc, format!("{load}{prompt}")).unwrap();
 
-    let path = match on_path {
-        OnPath::Atuin => env.path_var(),
-        OnPath::Nothing => SYSTEM_PATH.to_string(),
-        OnPath::FailingShim => {
+    let path = match in_path {
+        InPath::Atuin => env.path_var(),
+        InPath::Nothing => SYSTEM_PATH.to_string(),
+        InPath::FailingShim => {
             let shims = env.home().join("shims");
             std::fs::create_dir_all(&shims).unwrap();
             let shim = shims.join("atuin");
@@ -343,14 +355,63 @@ fn proxy_starts_only_when_atuin_runs_by_name(
             format!("{}:{SYSTEM_PATH}", shims.display())
         }
     };
-    let expected = match on_path {
-        OnPath::Atuin => "proxy=1",
-        OnPath::Nothing | OnPath::FailingShim => "proxy=0",
+    let expected = match in_path {
+        InPath::Atuin => "proxy=1",
+        InPath::Nothing | InPath::FailingShim => "proxy=0",
     };
 
     let vars = BTreeMap::from([("PATH".to_string(), path)]);
     let pty = PtyShell::spawn(&shell, &["-i".to_string()], &env, &vars);
     pty.wait_for_prompt();
     pty.send_line(r#"test -n "$ATUIN_PTY_PROXY_ACTIVE" && echo proxy=1 || echo proxy=0"#);
+    pty.wait_for_line(expected);
+}
+
+#[rstest]
+// Rex may run the terminal, so the shell stays, though no reader follows the terminal.
+#[case::rex_does_not_answer(true, "starts=1")]
+// The shell inherited a Rex terminal's environment, as a shell in a multiplexer's pane does.
+#[case::no_rex_server(false, "starts=2")]
+fn only_a_shell_with_no_rex_server_is_replaced(
+    #[case] listening: bool,
+    #[case] expected: &str,
+    #[values("bash", "zsh", "fish")] name: &str,
+) {
+    let Some(shell) = find_shell(name) else {
+        return;
+    };
+
+    let env = FreshEnv::new();
+    let atuin = env!("CARGO_BIN_EXE_atuin");
+    let (rc, load, prompt) = match name {
+        "fish" => (
+            ".config/fish/config.fish".to_string(),
+            format!("'{atuin}' pty-proxy init fish | source\n"),
+            FISH_PROMPT.replace("{prompt}", PROMPT),
+        ),
+        _ => (
+            format!(".{name}rc"),
+            format!("eval \"$('{atuin}' pty-proxy init {name})\"\n"),
+            format!("PS1='{PROMPT} '\n"),
+        ),
+    };
+    let rc = env.home().join(rc);
+    std::fs::create_dir_all(rc.parent().unwrap()).unwrap();
+    // A shell that takes this one's place reads the file again.
+    std::fs::write(rc, format!("echo started >> ~/starts\n{load}{prompt}")).unwrap();
+
+    let server = env.home().join("rex.sock");
+    if listening {
+        // This server closes every connection without a word.
+        let listener = UnixListener::bind(&server).unwrap();
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+    }
+    let vars = BTreeMap::from([
+        ("REX_BLOCK".to_string(), "block".to_string()),
+        ("REX_SERVER".to_string(), server.display().to_string()),
+    ]);
+    let pty = PtyShell::spawn(&shell, &["-i".to_string()], &env, &vars);
+    pty.wait_for_prompt();
+    pty.send_line(r#"echo "starts=$(grep -c started ~/starts)""#);
     pty.wait_for_line(expected);
 }
