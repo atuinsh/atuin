@@ -127,7 +127,7 @@ pub(crate) async fn rehydrate_into(
 ) -> Result<PathBuf, RehydrateError> {
     let (sessions, session) = (root.to_path_buf(), session.clone());
     let thread = session::resume_id(&session.id).to_owned();
-    let written = tokio::task::spawn_blocking(move || write(&sessions, &session))
+    let written = crate::sync::spawn_blocking(move || write(&sessions, &session))
         .await
         .map_err(|err| RehydrateError::Other(err.to_string()))?;
     let path = match written {

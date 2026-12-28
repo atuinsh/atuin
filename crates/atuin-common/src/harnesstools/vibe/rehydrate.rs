@@ -48,7 +48,7 @@ pub(crate) async fn rehydrate(
     session: &RehydrateSession,
 ) -> Result<PathBuf, RehydrateError> {
     let (root, session) = (root.to_path_buf(), session.clone());
-    tokio::task::spawn_blocking(move || write(&root, &session))
+    crate::sync::spawn_blocking(move || write(&root, &session))
         .await
         .map_err(|e| RehydrateError::Other(e.to_string()))?
 }

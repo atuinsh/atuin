@@ -7,7 +7,8 @@ use serde::de::DeserializeOwned;
 /// original's when that does not help either.
 pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
     serde_json::from_slice(bytes).or_else(|err| match well_formed(bytes) {
-        Some(repaired) => serde_json::from_str(&repaired).map_err(|_| err),
+        // As bytes too: `from_str` would build a second deserializer of `T`.
+        Some(repaired) => serde_json::from_slice(repaired.as_bytes()).map_err(|_| err),
         None => Err(err),
     })
 }

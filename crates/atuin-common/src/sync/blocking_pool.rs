@@ -1,9 +1,12 @@
 //! A cap on how much blocking work runs at once on tokio's blocking pool.
 
+use std::any::Any;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use tokio::sync::Semaphore;
+
+use super::{ErasedWork, erased, unerased};
 
 /// Runs blocking closures on tokio's blocking pool, at most `max_workers` at a time.
 ///
@@ -39,6 +42,11 @@ impl BlockingPool {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
+        self.run_erased(erased(f)).await.map(unerased)
+    }
+
+    /// [`Self::run`], once for every closure type.
+    async fn run_erased(&self, f: ErasedWork) -> Result<Box<dyn Any + Send>, BlockingCancelled> {
         let worker = Arc::clone(&self.workers)
             .acquire_owned()
             .await

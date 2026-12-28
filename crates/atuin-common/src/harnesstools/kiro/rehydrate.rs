@@ -144,7 +144,7 @@ const REDACTED: &str = "...";
 /// [`Harness::locate`]: crate::harnesstools::Harness::locate
 pub async fn rehydrate(session: &RehydrateSession) -> Result<PathBuf, RehydrateError> {
     let (home, session) = (kiro_home(), session.clone());
-    tokio::task::spawn_blocking(move || rehydrate_into(&home, &session))
+    crate::sync::spawn_blocking(move || rehydrate_into(&home, &session))
         .await
         .map_err(|e| RehydrateError::Other(e.to_string()))?
 }
