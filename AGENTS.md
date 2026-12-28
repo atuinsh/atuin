@@ -84,14 +84,14 @@ screenshots gives the files to the person to drag in.
 - Crate placement: anything client-facing -- domain types users' code touches and the stores over
   them -- lives in `atuin-client`. `atuin-common` is for low-level, cross-crate utilities only; do
   not put client-facing domain types there.
-- Rust 2024 edition, toolchain 1.98.0.
+- Rust 2024 edition, toolchain 1.101.0.
 - Errors: `eyre::Result` in binaries, `thiserror` for typed errors in libraries.
 - Derive boilerplate: `derive_more` (workspace dep) for `Display`, `From`, `Into`, `AsRef`, `Deref`, `Debug` on newtypes and simple enums. Prefer `derive_more` over manual `impl` when the formatting/conversion is a straight delegation. Use `thiserror` (not `derive_more`) for error types. Use `#[as_ref(str)]` on string newtypes for `AsRef<str>`.
 - Async: tokio. Client uses `current_thread`; server uses `multi_thread`.
 - `#![deny(unsafe_code)]` on client/common, `#![forbid(unsafe_code)]` on server.
 - Clippy: `pedantic` + `nursery` on main crate. CI enforces `-D warnings`, on both the default targets and `--tests`.
 - Rustdoc: CI runs `cargo doc --document-private-items --no-deps --workspace` with `RUSTDOCFLAGS=-D warnings`. Broken intra-doc links fail the build.
-- Format: `cargo +nightly fmt`. `.rustfmt.toml` uses nightly-only options, so formatting requires the nightly toolchain even though the project builds on stable 1.97.0.
+- Format: `cargo +nightly fmt`. `.rustfmt.toml` uses nightly-only options, so formatting requires the nightly toolchain even though the project builds on stable 1.101.0.
 - IDs: UUIDv7 (time-ordered), newtype wrappers (`HistoryId`, `RecordId`, `HostId`).
 - Paths: when the original owned `PathBuf` isn't needed afterwards, use
   `atuin_common::path::PathBufExt::joined` (import `PathBufExt as _`) instead of `.join()`. This

@@ -1,5 +1,6 @@
 #![warn(clippy::pedantic, clippy::nursery)]
 #![allow(clippy::use_self, clippy::missing_const_for_fn)] // not 100% reliable
+#![allow(clippy::assert_is_empty, reason = "comparing with a typed empty array is harder to read")]
 
 use clap::Parser;
 use clap::builder::Styles;

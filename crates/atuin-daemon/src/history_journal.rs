@@ -816,7 +816,7 @@ mod tests {
             .command(cmd)
             .cwd("/tmp")
             .session(uuid_v7().as_simple().to_string())
-            .cmd_origin(CmdOrigin::try_from("test-host:test-user").unwrap())
+            .cmd_origin("test-host:test-user".parse::<CmdOrigin>().unwrap())
             .shell("bash")
             .author("test-user")
             .build()

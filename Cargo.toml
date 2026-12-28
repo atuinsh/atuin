@@ -6,6 +6,8 @@ exclude = ["ui/backend"]
 [workspace.package]
 version = "18.29.0"
 authors = ["Ellie Huxtable <ellie@atuin.sh>"]
+# Windows needs 1.101: the daemon's autostart calls `CommandExt::inherit_handles`. This field can't
+# differ by platform, and Linux distributions build Atuin with an older Rust.
 rust-version = "1.95.0"
 license = "MIT"
 homepage = "https://atuin.sh"

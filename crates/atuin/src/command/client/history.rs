@@ -1412,7 +1412,7 @@ mod tests {
                 command: "git status".to_owned(),
                 cwd: "/tmp/repo".to_owned(),
                 session: "session-id".to_owned(),
-                cmd_origin: CmdOrigin::try_from("host:ellie").unwrap(),
+                cmd_origin: "host:ellie".parse::<CmdOrigin>().unwrap(),
                 author: "claude".to_owned(),
                 intent: Some("inspect repository state".to_owned()),
                 deleted_at: None,

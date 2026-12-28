@@ -11,6 +11,7 @@ use crate::command::client::wrapped::player::playback::Outcome;
 
 /// What a signal asks of the film.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(windows, allow(dead_code, reason = "Windows has no such signals"))]
 pub enum Signalled {
     /// End the film, as a quit does.
     End,

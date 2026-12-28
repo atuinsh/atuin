@@ -86,6 +86,19 @@ impl Backend for Subproc {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
+        // The shell waits until every copy of its hook's pipe is closed, so a daemon that inherited
+        // the pipe would block the first command. `CREATE_NO_WINDOW` gives the daemon a hidden
+        // console of its own, which the console programs that the daemon starts share. Without a
+        // console to share, each of those programs would open a window.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+            service.creation_flags(CREATE_NO_WINDOW).inherit_handles(false);
+        }
+
         // Prevent the daemon from inheriting open file descriptors. Bash 5.3 saves stdout to fd 254
         // while expanding `${ ...; }` in PS0, which is exactly when our shell hook runs and
         // autostarts the daemon. This causes pty-proxy to wait on this open fd forever and prevent

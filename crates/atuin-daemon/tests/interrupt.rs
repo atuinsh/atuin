@@ -369,7 +369,7 @@ async fn in_process_daemon_retriever_searches_local_threads_and_history_with_tai
         .command("sqlite3 threads.db 'PRAGMA wal_checkpoint_starvation'")
         .cwd("/repo")
         .session(uuid_v7().as_simple().to_string())
-        .cmd_origin(CmdOrigin::try_from("host:user").unwrap())
+        .cmd_origin("host:user".parse::<CmdOrigin>().unwrap())
         .shell("zsh")
         .author("user")
         .build()

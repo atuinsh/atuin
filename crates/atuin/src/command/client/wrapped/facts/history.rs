@@ -152,7 +152,7 @@ impl AuthorStats {
     #[must_use]
     #[allow(clippy::cast_precision_loss, reason = "counts are far below 2^52")]
     pub fn failure_rate(&self) -> Option<f64> {
-        (self.with_exit > 0).then(|| self.failures as f64 / self.with_exit as f64)
+        (self.with_exit > 0).then_some(self.failures as f64 / self.with_exit as f64)
     }
 
     /// The average number of commands per day of the year.

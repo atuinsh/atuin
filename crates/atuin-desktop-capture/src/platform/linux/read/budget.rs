@@ -20,7 +20,7 @@ impl ListingBudget {
     /// Takes `elements` from the budget, until the reservation is dropped without being kept.
     pub fn reserve(&self, elements: usize) -> Option<Reservation<'_>> {
         self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(elements))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(elements))
             .ok()?;
         Some(Reservation {
             budget: self,

@@ -37,7 +37,7 @@ impl DiskUsage {
     }
 
     pub fn sub(&self, bytes: u64) {
-        let _ = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |usage| {
+        let _ = self.0.try_update(Ordering::Relaxed, Ordering::Relaxed, |usage| {
             Some(usage.saturating_sub(bytes))
         });
     }

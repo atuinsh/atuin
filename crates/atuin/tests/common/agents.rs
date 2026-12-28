@@ -199,8 +199,7 @@ pub struct Transcript {
 fn tick() -> Timestamp {
     static LAST: AtomicI64 = AtomicI64::new(0);
     let now = Timestamp::now().as_millisecond();
-    let last =
-        LAST.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(now.max(last + 1)));
+    let last = LAST.try_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(now.max(last + 1)));
     let ms = now.max(last.unwrap() + 1);
     Timestamp::from_millisecond(ms).unwrap()
 }

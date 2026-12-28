@@ -198,7 +198,6 @@ regex = { workspace = true }
 rpassword = { workspace = true }
 runtime-format = { workspace = true }
 rust-embed = { workspace = true }
-rustix = { workspace = true }
 rustrict = { workspace = true, optional = true }
 secrecy = { workspace = true }
 semver = { workspace = true }
@@ -238,6 +237,9 @@ xxhash-rust = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-bash = { workspace = true }
 tree-sitter-fish = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # Only Windows highlights PowerShell: the grammar is ~1.1 MB of the binary.

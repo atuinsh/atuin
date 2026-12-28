@@ -1563,7 +1563,7 @@ mod test {
 
     fn new_context() -> Context {
         Context {
-            cmd_origin: CmdOrigin::try_from("test:host").unwrap(),
+            cmd_origin: "test:host".parse::<CmdOrigin>().unwrap(),
             session: "beepboopiamasession".to_string(),
             cwd: "/home/ellie".to_string(),
             host_id: "test-host".to_string(),

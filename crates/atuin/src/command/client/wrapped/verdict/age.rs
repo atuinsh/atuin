@@ -307,7 +307,7 @@ impl WeightedMean {
     }
 
     fn mean(&self) -> Option<f64> {
-        (self.weight > 0.0).then(|| self.sum / self.weight)
+        (self.weight > 0.0).then_some(self.sum / self.weight)
     }
 }
 
