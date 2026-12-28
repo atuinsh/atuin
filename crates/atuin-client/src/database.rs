@@ -827,11 +827,12 @@ impl Sqlite {
                 let mut is_or = false;
                 for token in QueryTokenizer::new(query) {
                     // TODO smart case mode could be made configurable like in fzf
-                    let (is_glob, glob) = if token.has_uppercase() {
-                        (true, "*")
+                    let op = if token.has_uppercase() {
+                        PatternOp::Glob
                     } else {
-                        (false, "%")
+                        PatternOp::Like
                     };
+                    let any = op.any();
                     let param = match token {
                         QueryToken::Regex(r) => {
                             regexes.push(String::from(r));
@@ -839,31 +840,31 @@ impl Sqlite {
                         }
                         QueryToken::Or => {
                             if is_or {
-                                format!("{glob}|{glob}")
+                                format!("{any}|{any}")
                             } else {
                                 is_or = true;
                                 continue;
                             }
                         }
                         QueryToken::MatchStart(term, _) => {
-                            format!("{term}{glob}")
+                            format!("{}{any}", op.escape(term))
                         }
                         QueryToken::MatchEnd(term, _) => {
-                            format!("{glob}{term}")
+                            format!("{any}{}", op.escape(term))
                         }
                         QueryToken::MatchFull(term, _) => {
-                            format!("{glob}{term}{glob}")
+                            format!("{any}{}{any}", op.escape(term))
                         }
                         QueryToken::Match(term, _) => {
                             if search_mode == DbSearchMode::FullText {
-                                format!("{glob}{term}{glob}")
+                                format!("{any}{}{any}", op.escape(term))
                             } else {
-                                term.split("").join(glob)
+                                term.split("").map(|c| op.escape(c)).join(any)
                             }
                         }
                     };
 
-                    sql.fuzzy_condition("command", param, token.is_inverse(), is_glob, is_or);
+                    sql.fuzzy_condition("command", param, token.is_inverse(), op, is_or);
                     is_or = false;
                 }
 
@@ -1390,13 +1391,43 @@ impl Paged {
     }
 }
 
+/// The SQLite operator that matches a search term.
+#[derive(Clone, Copy)]
+enum PatternOp {
+    /// Ignores ASCII case.
+    Like,
+    /// Respects case.
+    Glob,
+}
+
+impl PatternOp {
+    /// The wildcard that matches any sequence of characters.
+    const fn any(self) -> &'static str {
+        match self {
+            Self::Like => "%",
+            Self::Glob => "*",
+        }
+    }
+
+    /// Escape `term` so that each of its characters matches literally.
+    fn escape(self, term: &str) -> String {
+        match self {
+            // The escape character goes first, or the later replacements' backslashes get escaped.
+            Self::Like => term.replace('\\', r"\\").replace('%', r"\%").replace('_', r"\_"),
+            // `GLOB` has no escape character, but a wildcard is literal inside brackets. `[` goes
+            // first, or the brackets that the later replacements add get escaped.
+            Self::Glob => term.replace('[', "[[]").replace('*', "[*]").replace('?', "[?]"),
+        }
+    }
+}
+
 trait SqlBuilderExt {
     fn fuzzy_condition<S: ToString, T: ToString>(
         &mut self,
         field: S,
         mask: T,
         inverse: bool,
-        glob: bool,
+        op: PatternOp,
         is_or: bool,
     ) -> &mut Self;
 }
@@ -1408,20 +1439,22 @@ impl SqlBuilderExt for SqlBuilder {
         field: S,
         mask: T,
         inverse: bool,
-        glob: bool,
+        op: PatternOp,
         is_or: bool,
     ) -> &mut Self {
         let mut cond = field.to_string();
         if inverse {
             cond.push_str(" NOT");
         }
-        if glob {
-            cond.push_str(" GLOB '");
-        } else {
-            cond.push_str(" LIKE '");
-        }
+        cond.push_str(match op {
+            PatternOp::Like => " LIKE '",
+            PatternOp::Glob => " GLOB '",
+        });
         cond.push_str(&esc(mask.to_string()));
-        cond.push('\'');
+        cond.push_str(match op {
+            PatternOp::Like => r"' ESCAPE '\'",
+            PatternOp::Glob => "'",
+        });
         if is_or {
             self.or_where(cond)
         } else {
@@ -2259,6 +2292,61 @@ mod test {
         assert_search_eq(&db, DbSearchMode::Fuzzy, FilterMode::Global, query, expected)
             .await
             .unwrap();
+    }
+
+    // A term with an uppercase letter is matched with `GLOB`, where `[`, `*` and `?` are special.
+    // Other terms are matched with `LIKE`, where `%` and `_` are special. All of these characters
+    // must match literally in both kinds of term.
+    #[rstest]
+    #[case::fulltext_brackets(DbSearchMode::FullText, "ARR[0]", vec!["echo ${ARR[0]}"])]
+    #[case::fulltext_brackets_lowercase(DbSearchMode::FullText, "arr[0]", vec!["echo ${ARR[0]}"])]
+    #[case::fulltext_star(DbSearchMode::FullText, "*.TXT", vec!["ls *.TXT"])]
+    #[case::fulltext_star_lowercase(DbSearchMode::FullText, "*.txt", vec!["ls *.TXT"])]
+    #[case::fulltext_question_mark(DbSearchMode::FullText, "WHY?", vec!["echo WHY?"])]
+    #[case::fulltext_exact_brackets(DbSearchMode::FullText, "'ARR[0]", vec!["echo ${ARR[0]}"])]
+    #[case::fuzzy_brackets(DbSearchMode::Fuzzy, "ARR[0]", vec!["echo ${ARR[0]}"])]
+    #[case::fuzzy_brackets_lowercase(DbSearchMode::Fuzzy, "arr[0]", vec!["echo ${ARR[0]}"])]
+    #[case::fulltext_negated_brackets(
+        DbSearchMode::FullText,
+        "echo !ARR[0]",
+        vec!["echo WHYS", "echo WHY?", "echo ARR0"],
+    )]
+    #[case::fuzzy_negated_brackets(
+        DbSearchMode::Fuzzy,
+        "echo !ARR[0]",
+        vec!["echo WHYS", "echo WHY?", "echo ARR0"],
+    )]
+    #[case::fulltext_underscore(DbSearchMode::FullText, "foo_bar", vec!["cat foo_bar"])]
+    #[case::fulltext_negated_underscore(DbSearchMode::FullText, "cat !foo_bar", vec!["cat fooXbar"])]
+    #[case::fulltext_suffix_underscore(DbSearchMode::FullText, "foo_bar$", vec!["cat foo_bar"])]
+    #[case::fuzzy_underscore(DbSearchMode::Fuzzy, "foo_bar", vec!["cat foo_bar"])]
+    #[case::fulltext_percent(DbSearchMode::FullText, "a%20b", vec!["curl a%20b"])]
+    #[case::fuzzy_percent(DbSearchMode::Fuzzy, "a%20b", vec!["curl a%20b"])]
+    #[case::fulltext_backslash(DbSearchMode::FullText, r"c\d", vec![r"dir c\d"])]
+    #[case::fuzzy_backslash(DbSearchMode::Fuzzy, r"c\d", vec![r"dir c\d"])]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_matches_wildcards_literally(
+        #[case] mode: DbSearchMode,
+        #[case] query: &str,
+        #[case] expected: Vec<&str>,
+    ) {
+        let db = db_with(&[
+            "echo ${ARR[0]}",
+            "echo ARR0",
+            "ls *.TXT",
+            "ls a.TXT",
+            "echo WHY?",
+            "echo WHYS",
+            "cat foo_bar",
+            "cat fooXbar",
+            "curl a%20b",
+            "curl a1120b",
+            r"dir c\d",
+            "dir cd",
+        ])
+        .await;
+
+        assert_search_commands(&db, mode, FilterMode::Global, query, expected).await;
     }
 
     #[rstest]
