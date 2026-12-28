@@ -37,6 +37,10 @@ pub struct Script {
     pub straight: bool,
 }
 
+/// How deep lists and objects can nest in a call's arguments. Each level is a level of recursion,
+/// and the script comes from a file that can hold anything. `serde_json` has the same limit.
+const MAX_DEPTH: usize = 128;
+
 /// Where a script uses `tools`, however it reads (`tools.x`, `tools [`), in strings and
 /// comments too.
 static TOOLS: LazyLock<Regex> =
@@ -50,6 +54,7 @@ pub fn calls(script: &str) -> Script {
         at: 0,
         bindings: Map::new(),
         reads: Vec::new(),
+        depth: 0,
         whole: closed,
     };
     let mut calls = Vec::new();
@@ -286,6 +291,8 @@ struct Parser<'a> {
     bindings: Map<String, Value>,
     /// The names read for their values, once each time.
     reads: Vec<String>,
+    /// How many lists and objects are being read, each inside the last.
+    depth: usize,
     /// Whether every use of `tools` so far was a call whose arguments were literals.
     whole: bool,
 }
@@ -389,7 +396,7 @@ impl Parser<'_> {
 
     /// A literal value, or a name bound to one, strings joined by `+` joined. An object or list
     /// holding something else is read as far as it is literal, the rest `null`, and the script no
-    /// longer `whole`.
+    /// longer `whole`. A list or object nested deeper than [`MAX_DEPTH`] counts as something else.
     fn value(&mut self) -> Option<Value> {
         let mut value = self.operand()?;
         while let Value::String(text) = &mut value
@@ -423,8 +430,19 @@ impl Parser<'_> {
                     value
                 }
             },
-            Token::Punct('{') => self.object(),
-            Token::Punct('[') => self.list(),
+            Token::Punct(open @ ('{' | '[')) => {
+                if self.depth == MAX_DEPTH {
+                    return None;
+                }
+                self.depth += 1;
+                let value = if open == '{' {
+                    self.object()
+                } else {
+                    self.list()
+                };
+                self.depth -= 1;
+                value
+            }
             Token::Punct(_) => return None,
         })
     }
@@ -605,6 +623,36 @@ mod tests {
         std::thread::spawn(move || send.send(calls(script).whole));
         let whole = receive.recv_timeout(std::time::Duration::from_secs(5)).expect("the read ends");
         assert!(!whole);
+    }
+
+    /// `depth` lists or objects around a value.
+    fn nested(open: &str, close: &str, depth: usize) -> String {
+        format!("tools.x({}1{}); tools.y('ls')", open.repeat(depth), close.repeat(depth))
+    }
+
+    #[rstest]
+    fn arguments_nest_up_to_the_limit(
+        #[values(("[", "]"), ("{a: ", "}"))] (open, close): (&str, &str),
+    ) {
+        let found = calls(&nested(open, close, MAX_DEPTH));
+        assert!(found.whole);
+        assert_eq!(found.calls.len(), 2);
+    }
+
+    /// Reading on would overflow the stack, which ends the process. The calls after it are still
+    /// read.
+    #[rstest]
+    #[case::just_past(MAX_DEPTH + 1)]
+    #[case::far_past(100_000)]
+    fn arguments_nested_too_deep_are_not_whole(
+        #[case] depth: usize,
+        #[values(("[", "]"), ("{a: ", "}"), ("[", ""))] (open, close): (&str, &str),
+    ) {
+        let found = calls(&nested(open, close, depth));
+        assert!(!found.whole);
+        if !close.is_empty() {
+            assert_eq!(found.calls.last(), Some(&call("y", json!("ls"))));
+        }
     }
 
     /// A name is only trusted where nothing else can change what it holds at the call: the
