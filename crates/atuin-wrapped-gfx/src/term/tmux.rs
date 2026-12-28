@@ -96,12 +96,13 @@ struct Enabled {
 }
 
 impl Enabled {
-    /// Puts the old value back. Only the first call does.
+    /// Puts the old value back, unless an earlier call did.
     fn restore(&self) -> Result<(), TmuxError> {
-        if self.restored.swap(true, Ordering::AcqRel) {
-            return Ok(());
+        if !self.restored.load(Ordering::Acquire) {
+            self.control.set_passthrough(&self.pane, self.old.as_deref())?;
+            self.restored.store(true, Ordering::Release);
         }
-        self.control.set_passthrough(&self.pane, self.old.as_deref())
+        Ok(())
     }
 }
 
@@ -250,7 +251,11 @@ mod tests {
 
     /// Records the values that `allow-passthrough` is set to.
     #[derive(Debug, Default)]
-    struct FakeTmux(Mutex<Vec<Option<String>>>);
+    struct FakeTmux {
+        set: Mutex<Vec<Option<String>>>,
+        /// Whether the next attempt to set it times out.
+        fail_next: AtomicBool,
+    }
 
     impl TmuxControl for FakeTmux {
         fn pane_facts(&self, _pane: &str) -> Result<PaneFacts, TmuxError> {
@@ -262,21 +267,29 @@ mod tests {
         }
 
         fn set_passthrough(&self, _pane: &str, value: Option<&str>) -> Result<(), TmuxError> {
-            self.0.lock().push(value.map(str::to_owned));
+            if self.fail_next.swap(false, Ordering::Relaxed) {
+                return Err(TmuxError::Timeout(DEADLINE));
+            }
+            self.set.lock().push(value.map(str::to_owned));
             Ok(())
         }
     }
 
-    /// The panic hook and the guard's drop both run when a panic unwinds.
+    /// The panic hook and the guard's drop both run when a panic unwinds. The drop tries again if
+    /// the hook's attempt failed.
     #[cfg(unix)]
     #[rstest]
-    fn the_old_value_is_put_back_once(#[values(false, true)] panicked: bool) {
+    #[case::no_panic(false, false)]
+    #[case::hook_succeeds(true, false)]
+    #[case::hook_fails(true, true)]
+    fn the_old_value_is_put_back_once(#[case] panicked: bool, #[case] hook_fails: bool) {
         let tmux = Arc::new(FakeTmux::default());
+        tmux.fail_next.store(hook_fails, Ordering::Relaxed);
         let guard = PassthroughGuard::new(tmux.clone(), "%1".to_owned(), Some("off".to_owned()));
         if panicked {
             PassthroughGuard::restore_on_panic(Duration::from_secs(1));
         }
         drop(guard);
-        assert_eq!(*tmux.0.lock(), [Some("off".to_owned())]);
+        assert_eq!(*tmux.set.lock(), [Some("off".to_owned())]);
     }
 }
