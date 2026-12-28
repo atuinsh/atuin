@@ -56,3 +56,13 @@
     echo "$RUNNER_TEMP/$arch-linux-musl/bin" >> "$GITHUB_PATH"
     echo "CARGO_TARGET_${arch^^}_UNKNOWN_LINUX_MUSL_LINKER=$arch-linux-musl-gcc" >> "$GITHUB_ENV"
     echo "RUSTFLAGS=-Clink-arg=-lgcc" >> "$GITHUB_ENV"
+# See dist-cargo.sh. dist can't run a shell script as `cargo` on Windows, so
+# both binaries unwind there.
+- name: Build atuin-server with unwinding
+  shell: bash
+  run: |
+    if [ "$RUNNER_OS" = Windows ]; then
+      echo "CARGO_PROFILE_DIST_PANIC=unwind" >> "$GITHUB_ENV"
+    else
+      echo "CARGO=$GITHUB_WORKSPACE/.github/dist-cargo.sh" >> "$GITHUB_ENV"
+    fi

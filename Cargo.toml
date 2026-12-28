@@ -265,6 +265,10 @@ inherits = "release"
 lto = "fat"
 strip = "symbols"
 codegen-units = 1
+# Saves space. A panic doesn't run any `Drop` and can't be caught, so use
+# `atuin_common::panic` for a cleanup that a panic can't skip.
+# `atuin-server` has to unwind: .github/dist-cargo.sh builds it that way.
+panic = "abort"
 
 [profile.profiling]
 inherits = "dist"

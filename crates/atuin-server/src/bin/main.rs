@@ -1,5 +1,11 @@
 #![forbid(unsafe_code)]
 
+#[cfg(panic = "abort")]
+compile_error!(
+    "atuin-server must unwind, or a panic in one request ends the server for everyone. Set \
+     `CARGO_PROFILE_<PROFILE>_PANIC=unwind`, for example `CARGO_PROFILE_DIST_PANIC=unwind`."
+);
+
 use std::net::SocketAddr;
 
 use atuin_common::cli_reference::CommandReference;
