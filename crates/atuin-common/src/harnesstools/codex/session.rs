@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use futures::{Stream, StreamExt};
 use jiff::Timestamp;
 use serde::Deserialize;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 use typed_builder::TypedBuilder;
 
@@ -462,42 +462,37 @@ impl Session for CodexSession {
             let mut checkpoint = from.filter(|_| start > 0).unwrap_or_else(|| {
                 Checkpoint::new(0, b"").started_over(over)
             });
-            let (drained, idle) = oneshot::channel();
-            let mut drained = Some(drained);
+            let (drained, mut idle) = watch::channel(());
             let changes = self.changes.filter(|_| !is_compressed(&self.path) || self.live_names.is_some());
             let messages = Self::lines(&self.path, start, changes, self.pool, move || {
-                if let Some(drained) = drained.take() {
-                    let _ = drained.send(());
-                }
+                let _ = drained.send(());
             }).json::<CodexMessage>();
-            let id = self.id.clone();
-            let names = async_stream::stream! {
-                let Some(mut names) = self.live_names else { return };
-                // Read the rollout first so its historical title events precede the indexed name.
-                if idle.await.is_err() {
-                    return;
-                }
-                let mut last_name = None;
-                loop {
-                    let name = names.borrow_and_update().get(thread_of(&id)).cloned();
-                    if let Some(name) = name.filter(|name| Some(name) != last_name.as_ref()) {
-                        last_name = Some(name.clone());
-                        yield name;
-                    }
-                    if names.changed().await.is_err() {
-                        break;
-                    }
-                }
-            };
-            futures::pin_mut!(messages, names);
-            let mut names_done = false;
+            futures::pin_mut!(messages);
+            let mut live_names = self.live_names;
+            let mut last_name = None;
+            // Read each rollout to the end so its historical titles precede the indexed name.
+            let mut waiting_for_idle = true;
             loop {
+                let name_changed = async {
+                    match &mut live_names {
+                        None => std::future::pending().await,
+                        Some(_) if waiting_for_idle => idle.changed().await,
+                        Some(names) => names.changed().await,
+                    }
+                };
                 tokio::select! {
                     biased;
                     item = messages.next() => match item {
                         Some(Ok((line, mut message))) => {
                             stamper.stamp(&line, &mut message).await;
-                            checkpoint = Checkpoint::after(&line).started_over(over);
+                            let next = Checkpoint::after(&line).started_over(over);
+                            if next.generation != checkpoint.generation {
+                                // Capture clears the title when the rollout starts over.
+                                idle.borrow_and_update();
+                                waiting_for_idle = true;
+                                last_name = None;
+                            }
+                            checkpoint = next;
                             yield Ok((checkpoint, message));
                         }
                         Some(Err(err)) => yield Err(MessageError::from(err)),
@@ -508,9 +503,20 @@ impl Session for CodexSession {
                             break;
                         }
                     },
-                    title = names.next(), if !names_done => match title {
-                        Some(name) => yield Ok((checkpoint, CodexMessage::from_index(&self.id, &name, checkpoint))),
-                        None => names_done = true,
+                    changed = name_changed => {
+                        if changed.is_err() {
+                            live_names = None;
+                            continue;
+                        }
+                        waiting_for_idle = false;
+                        if let Some(names) = &mut live_names {
+                            let name = names.borrow_and_update().get(thread_of(&self.id)).cloned();
+                            if let Some(name) = name.filter(|name| Some(name) != last_name.as_ref()) {
+                                let message = CodexMessage::from_index(&self.id, &name, checkpoint);
+                                last_name = Some(name);
+                                yield Ok((checkpoint, message));
+                            }
+                        }
                     }
                 }
             }
@@ -3178,15 +3184,22 @@ mod tests {
         // Signalled by hand: a watcher may instead end the stream of a file replaced at its
         // path and start a new one, which would not show this reader carrying on.
         let (changed, changes) = watch::channel(*watched.changes.as_ref().unwrap().borrow());
+        let name = Name {
+            thread_name: "Keep this name".to_owned(),
+            updated_at: Timestamp::UNIX_EPOCH,
+        };
+        let (_index, names) = watch::channel(Names::from([(sid.to_owned(), name)]));
         let session = CodexSession {
             changes: Some(changes),
+            live_names: Some(names),
             ..watched
         };
         let mut messages = std::pin::pin!(session.messages());
         let mut before = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..6 {
             before.push(messages.next().await.unwrap().unwrap());
         }
+        assert!(before[5].is_index_title());
         assert_eq!(texts(&before), [(Role::User, "the subagent's own task".to_owned())]);
         assert_eq!(before[4].usage(), None, "the record already counted this call");
 
@@ -3201,7 +3214,7 @@ mod tests {
         }
         changed.send_modify(|_| {});
         let mut reread = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let next = tokio::time::timeout(std::time::Duration::from_secs(10), messages.next())
                 .await
                 .expect("the rewritten rollout was not read again within 10s");
@@ -3209,6 +3222,7 @@ mod tests {
         }
         assert_eq!(texts(&reread), [(Role::User, "new".to_owned())]);
         assert_eq!(reread[1].usage().and_then(|u| u.output), Some(2));
+        assert_eq!(reread[2].title().unwrap().text.as_deref(), Some("Keep this name"));
     }
 
     /// Compaction as codex 0.156.1 writes it: the `compacted` line's `message` is the summary
