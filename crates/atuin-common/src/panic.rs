@@ -29,6 +29,10 @@ pub fn message(panic: &(dyn Any + Send)) -> &str {
 ///
 /// The cleanup runs on the thread that panicked, before the panic is reported. That thread may
 /// hold any lock, so the cleanup must not wait for one without a timeout.
+///
+/// The cleanup must not panic. A panic inside a panic hook aborts at once, which loses the older
+/// cleanups and the report of the first panic. For example, `eprintln!` panics if stderr is
+/// closed, and logging can fall back to it.
 #[must_use = "the cleanup is forgotten as soon as this is dropped"]
 pub struct AbortCleanup {
     cleanups: &'static Cleanups,
@@ -98,13 +102,19 @@ impl Cleanups {
         AbortCleanup { cleanups: self, id }
     }
 
-    /// Runs each cleanup once, the newest first, as `Drop` would.
+    /// Runs each cleanup once, the newest first, as `Drop` would. One that a cleanup adds is left
+    /// alone, so that cleanups can't keep this from returning.
     fn run(&self) {
         let Some(_running) = self.running.try_lock_for(Self::WAIT) else {
             return;
         };
+        let end = self.next_id.load(Ordering::Relaxed);
         // Unlocked before each cleanup, because a cleanup may hold a guard with one of its own.
-        let next = || self.pending.try_lock_for(Self::WAIT)?.pop();
+        let next = || {
+            let mut pending = self.pending.try_lock_for(Self::WAIT)?;
+            let index = pending.iter().rposition(|(id, _)| *id < end)?;
+            Some(pending.remove(index))
+        };
         while let Some((_, cleanup)) = next() {
             cleanup();
         }
@@ -142,6 +152,30 @@ mod tests {
         cleanups.run();
 
         assert_eq!(*ran.lock(), ["last", "first"]);
+    }
+
+    #[rstest]
+    fn a_cleanup_can_add_and_drop_others(cleanups: &'static Cleanups) {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let add = |name: &'static str| {
+            let ran = Arc::clone(&ran);
+            cleanups.add(move || ran.lock().push(name))
+        };
+        let _oldest = add("oldest");
+        let held = add("held by the next one");
+        let added = Arc::new(Mutex::new(None));
+        let _newest = cleanups.add({
+            let (ran, added) = (Arc::clone(&ran), Arc::clone(&added));
+            move || {
+                drop(held);
+                *added.lock() = Some(cleanups.add(|| panic!("added during the run")));
+                ran.lock().push("newest");
+            }
+        });
+
+        cleanups.run();
+
+        assert_eq!(*ran.lock(), ["newest", "oldest"]);
     }
 
     /// Tests are always built to unwind, where a panic that something catches must not undo what

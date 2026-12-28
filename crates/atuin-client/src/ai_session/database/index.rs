@@ -196,7 +196,10 @@ impl Cache {
     /// read the database, and the daemon builds a new one.
     pub(super) fn discard_on_abort(path: &Path) -> AbortCleanup {
         let path = path.to_owned();
-        AbortCleanup::new(move || worker::retire(&Self::directory(&path), None))
+        AbortCleanup::new(move || {
+            // Logging could panic, or wait for a lock that the panicking thread holds.
+            worker::retire_with(&Self::directory(&path), None, |_| {});
+        })
     }
 
     /// Let go of the index, whose files take up space for as long as they are open.

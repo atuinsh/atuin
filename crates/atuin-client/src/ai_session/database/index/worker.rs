@@ -360,7 +360,16 @@ struct RemovedMessages {
     messages: HashSet<(i64, i64)>,
 }
 
-pub(super) fn retire(root: &Path, current: Option<&Commit>) {
+fn retire(root: &Path, current: Option<&Commit>) {
+    retire_with(root, current, |err| warn!(?err, "could not retire a thread search index"));
+}
+
+/// [`retire`], telling `on_error` of each index that can't be deleted.
+pub(super) fn retire_with(
+    root: &Path,
+    current: Option<&Commit>,
+    on_error: impl Fn(std::io::Error),
+) {
     let keep = current.map(|c| c.path(root));
     let Ok(entries) = root.read_dir() else {
         return;
@@ -375,7 +384,7 @@ pub(super) fn retire(root: &Path, current: Option<&Commit>) {
             && Uuid::parse_str(id).is_ok()
             && let Err(err) = fs::remove_dir_all(path)
         {
-            warn!(?err, "could not retire a thread search index");
+            on_error(err);
         }
     }
 }
