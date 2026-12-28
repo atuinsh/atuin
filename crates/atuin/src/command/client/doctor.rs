@@ -244,9 +244,8 @@ impl SystemInfo {
 }
 
 /// Describes how the configured sync target is authenticated.
-///
-/// This reads the raw token state instead of calling `resolve_sync_auth()`, which has side effects
-/// (token migration cleanup) that a diagnostic command should not trigger.
+// This reads the raw token state instead of calling `resolve_sync_auth()`, which has side effects
+// (token migration cleanup) that a diagnostic command should not trigger.
 async fn auth_state(is_hub_sync: bool, meta: Option<&MetaStore>) -> &'static str {
     let has_hub_token = match meta {
         Some(m) => m
