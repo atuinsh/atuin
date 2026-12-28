@@ -283,6 +283,10 @@ mod tests {
     #[case::hook_succeeds(true, false)]
     #[case::hook_fails(true, true)]
     fn the_old_value_is_put_back_once(#[case] panicked: bool, #[case] hook_fails: bool) {
+        /// The cases share [`ENABLED`], so they take turns.
+        static TURN: Mutex<()> = parking_lot::const_mutex(());
+        let _turn = TURN.lock();
+
         let tmux = Arc::new(FakeTmux::default());
         tmux.fail_next.store(hook_fails, Ordering::Relaxed);
         let guard = PassthroughGuard::new(tmux.clone(), "%1".to_owned(), Some("off".to_owned()));
