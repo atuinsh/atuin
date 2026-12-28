@@ -345,7 +345,7 @@ async fn follow_block(
 
     let (msg_tx, msg_rx) = mpsc::channel::<Msg>(64);
     let (rows, cols) = attached.size;
-    let _emulator = screen::spawn_emulator(rows, cols, msg_rx, EmulatorOptions {
+    screen::spawn_emulator(rows, cols, msg_rx, EmulatorOptions {
         command_capture,
         debug_markers: false,
     })?;

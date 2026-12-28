@@ -1,7 +1,10 @@
-//! Utilities for panics: what a caught one said, and what to undo when one aborts the process.
+//! Utilities for panics: what a caught one said, what to undo when one aborts the process, and how
+//! to keep one from aborting it.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::fmt;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -9,6 +12,11 @@ use parking_lot::{Mutex, Once};
 
 /// The cleanups to run if a panic aborts this process.
 static CLEANUPS: Cleanups = Cleanups::new();
+
+thread_local! {
+    /// What to run if this thread panics, if a [`PanicContainment`] covers it.
+    static CONTAINED: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
 
 /// What a panic said, when it said it as text.
 #[must_use]
@@ -41,17 +49,7 @@ pub struct AbortCleanup {
 
 impl AbortCleanup {
     pub fn new(cleanup: impl FnOnce() + Send + 'static) -> Self {
-        static HOOK: Once = Once::new();
-
-        if cfg!(panic = "abort") {
-            HOOK.call_once(|| {
-                let previous = std::panic::take_hook();
-                std::panic::set_hook(Box::new(move |info| {
-                    CLEANUPS.run();
-                    previous(info);
-                }));
-            });
-        }
+        Cleanups::install_hook();
         CLEANUPS.add(cleanup)
     }
 }
@@ -70,6 +68,41 @@ impl Drop for AbortCleanup {
 impl fmt::Debug for AbortCleanup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("AbortCleanup").field(&self.id).finish()
+    }
+}
+
+/// Keeps a panic on the current thread from ending the process while this is alive.
+///
+/// With `panic = "abort"`, a panic on the thread runs `on_panic`, is reported, and then the thread
+/// sleeps forever. No [`AbortCleanup`] runs, because the process goes on. With `panic = "unwind"`,
+/// this does nothing, because the panic ends only the thread.
+///
+/// The sleeping thread never drops what it owns, and never releases a lock that it holds. So
+/// `on_panic` must let go of what other threads wait for, such as a channel's receiver, and nothing
+/// may join the thread. The thread also stays inside the panic hook, so `std::panic::set_hook`
+/// blocks from then on.
+///
+/// `on_panic` must not panic, as in [`AbortCleanup`]. A thread can have one of these at a time.
+#[must_use = "a panic is contained only until this is dropped"]
+#[derive(Debug)]
+pub struct PanicContainment {
+    /// Belongs to the thread that made it.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl PanicContainment {
+    pub fn new(on_panic: impl FnOnce() + 'static) -> Self {
+        Cleanups::install_hook();
+        CONTAINED.set(Some(Box::new(on_panic)));
+        Self {
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl Drop for PanicContainment {
+    fn drop(&mut self) {
+        CONTAINED.set(None);
     }
 }
 
@@ -93,6 +126,30 @@ impl Cleanups {
             next_id: AtomicU64::new(0),
             pending: parking_lot::const_mutex(Vec::new()),
             running: parking_lot::const_mutex(()),
+        }
+    }
+
+    /// Makes a panic run [`CLEANUPS`], or put its thread to sleep if a [`PanicContainment`] covers
+    /// it. Does nothing if panics unwind.
+    fn install_hook() {
+        static HOOK: Once = Once::new();
+
+        if cfg!(panic = "abort") {
+            HOOK.call_once(|| {
+                let previous = std::panic::take_hook();
+                std::panic::set_hook(Box::new(move |info| {
+                    // Fails if the thread is ending and has dropped its thread-locals.
+                    let Some(on_panic) = CONTAINED.try_with(Cell::take).ok().flatten() else {
+                        CLEANUPS.run();
+                        return previous(info);
+                    };
+                    on_panic();
+                    previous(info);
+                    loop {
+                        std::thread::park();
+                    }
+                }));
+            });
         }
     }
 

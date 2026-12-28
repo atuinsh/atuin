@@ -183,7 +183,7 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
         .ok();
 
     let (msg_tx, msg_rx) = mpsc::channel::<Msg>(64);
-    let _emulator_handle = screen::spawn_emulator(rows, cols, msg_rx, screen::EmulatorOptions {
+    screen::spawn_emulator(rows, cols, msg_rx, screen::EmulatorOptions {
         command_capture: (options.command_capture)(),
         debug_markers: options.debug_markers,
     })?;

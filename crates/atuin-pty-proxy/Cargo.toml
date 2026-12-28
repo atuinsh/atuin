@@ -26,6 +26,7 @@ futures-util = { workspace = true }
 i18n-embed = { workspace = true }
 libc = { workspace = true }
 memchr = { workspace = true }
+parking_lot = { workspace = true }
 percent-encoding = { workspace = true }
 portable-pty = { workspace = true }
 rust-embed = { workspace = true }
@@ -38,7 +39,6 @@ tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 
 [dev-dependencies]
-parking_lot = { workspace = true }
 proptest = { workspace = true }
 regex = { workspace = true }
 rstest = { workspace = true }

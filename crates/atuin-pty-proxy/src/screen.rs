@@ -1,12 +1,15 @@
 use std::num::NonZeroU16;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use std::thread::JoinHandle;
+use std::sync::Arc;
+use std::task::Poll;
 
 use atuin_common::os::unix::tty::TtyId;
 use atuin_common::os::unix::{SecureTempDirError, create_secure_temp_dir};
+use atuin_common::panic::PanicContainment;
 use atuin_common::path::PathBufExt as _;
 use easy_cast::Conv;
+use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{mpsc, oneshot};
 
@@ -150,28 +153,47 @@ impl Emulator {
 ///
 /// Emulation is the one CPU-bound job in the proxy, and on the I/O runtime it would hold up the
 /// forwarding of keystrokes and output behind it.
+///
+/// If the emulator panics, `screen_rx` closes and the proxy goes on without it: the user keeps the
+/// shell, and loses the snapshots of the screen and the capture of output.
 pub fn spawn_emulator(
     rows: u16,
     cols: u16,
-    mut screen_rx: mpsc::Receiver<Msg>,
+    screen_rx: mpsc::Receiver<Msg>,
     options: EmulatorOptions,
-) -> std::io::Result<JoinHandle<()>> {
+) -> std::io::Result<()> {
     // No drivers: the emulator does no I/O and sets no timers, so the runtime sleeps on a condvar
     // between messages.
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let screen_rx = Arc::new(Mutex::new(Some(screen_rx)));
+    let close = {
+        let screen_rx = Arc::clone(&screen_rx);
+        move || drop(screen_rx.lock().take())
+    };
     let emulate = async move {
         // `vt100` dimensions can't be 0. Upstream would panic; now our `atuin-vt100` fork requires
         // dimensions to be `NonZeroU16` to ensure we don't hit those panics. Clamp dimensions to 1.
         let rows = NonZeroU16::new(rows).unwrap_or(NonZeroU16::MIN);
         let cols = NonZeroU16::new(cols).unwrap_or(NonZeroU16::MIN);
         let mut emulator = Emulator::new(rows, cols, options);
-        while let Some(msg) = screen_rx.recv().await {
+        // Locked only to take a message, because `close` needs the lock if handling one panics.
+        let next = || {
+            std::future::poll_fn(|cx| match &mut *screen_rx.lock() {
+                Some(screen_rx) => screen_rx.poll_recv(cx),
+                None => Poll::Ready(None),
+            })
+        };
+        while let Some(msg) = next().await {
             emulator.handle_msg(msg);
         }
     };
     std::thread::Builder::new()
         .name("atuin-pty-emulator".into())
-        .spawn(move || runtime.block_on(emulate))
+        .spawn(move || {
+            let _contained = PanicContainment::new(close);
+            runtime.block_on(emulate);
+        })
+        .map(drop)
 }
 
 /// The PTY proxy server.
@@ -200,8 +222,12 @@ impl SocketServer {
             if msg_tx.send(Msg::ScreenRequest(reply_tx)).await.is_err() {
                 return Ok(());
             }
-            if let Ok(data) = reply_rx.await {
-                let _ = stream.write_all(&data).await;
+            tokio::select! {
+                Ok(data) = reply_rx => {
+                    let _ = stream.write_all(&data).await;
+                }
+                // The emulator panicked, and its thread may hold on to the reply forever.
+                () = msg_tx.closed() => return Ok(()),
             }
         }
     }
@@ -510,6 +536,51 @@ mod tests {
         assert_eq!(captures.len(), 1);
         assert_eq!(untruncated(&captures[0].1), "hi");
         assert_eq!(captures[0].0, hid(HID));
+    }
+
+    /// A panic closes the channel, which also drops the requests that wait in it. The capture sink
+    /// stands in for a bug in the emulator.
+    #[rstest]
+    #[tokio::test]
+    async fn a_panic_ends_the_emulator_and_not_the_proxy() {
+        let (msg_tx, msg_rx) = mpsc::channel(8);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let command = format!("\x1b]18188735;C;{HID}\x07hi\r\n\x1b]18188735;D;{HID}\x07");
+        msg_tx.send(output(command)).await.expect("room in the channel");
+        msg_tx.send(Msg::ScreenRequest(reply_tx)).await.expect("room in the channel");
+        spawn_emulator(24, 80, msg_rx, EmulatorOptions {
+            command_capture: Some(CaptureConfig {
+                sink: Box::new(|_, _| panic!("a bug")),
+                max_output_bytes: 1024 * 1024,
+            }),
+            debug_markers: false,
+        })
+        .expect("emulator starts");
+
+        tokio::time::timeout(TIMEOUT, msg_tx.closed()).await.expect("the channel closes");
+        let reply = tokio::time::timeout(TIMEOUT, reply_rx).await.expect("the request ends");
+        reply.expect_err("no screen");
+    }
+
+    /// A client gets no screen, instead of waiting forever, if the emulator dies as it answers.
+    #[rstest]
+    #[tokio::test]
+    async fn a_client_is_let_go_if_the_emulator_dies_with_its_request() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("sock");
+        let (msg_tx, mut msg_rx) = mpsc::channel(8);
+        let serving = tokio::spawn(SocketServer::new(&path).expect("binds").serve(msg_tx));
+        let mut client = tokio::net::UnixStream::connect(&path).await.expect("connects");
+
+        // The sleeping thread of an emulator that panicked holds on to the reply.
+        let _held = msg_rx.recv().await.expect("a request");
+        drop(msg_rx);
+
+        let mut screen = Vec::new();
+        let read = tokio::io::AsyncReadExt::read_to_end(&mut client, &mut screen);
+        tokio::time::timeout(TIMEOUT, read).await.expect("let go").expect("reads");
+        assert!(screen.is_empty());
+        serving.await.expect("no panic").expect("no error");
     }
 
     #[rstest]
