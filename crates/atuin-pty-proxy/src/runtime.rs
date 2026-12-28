@@ -10,6 +10,7 @@ use std::time::Duration;
 use atuin_common::os::umask::Umask;
 use atuin_common::os::unix::io::{ReadRetryingExt as _, WriteAllExt as _};
 use atuin_common::os::unix::tty::{Access, AsyncTty, TtyId};
+use atuin_common::panic::AbortCleanup;
 use atuin_common::userio;
 use crossterm::terminal;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -66,7 +67,6 @@ pub fn main(options: RuntimeOptions) {
     match result {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            let _ = terminal::disable_raw_mode();
             eprintln!("atuin pty-proxy: {e:#}");
             std::process::exit(1);
         }
@@ -245,7 +245,7 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
     let mut title = TerminalTitle::new();
     let mut sigchld = signal(SignalKind::child())?;
     spawn_resize_handler(pair.master, msg_tx.clone())?;
-    terminal::enable_raw_mode()?;
+    let raw_mode = RawMode::enable()?;
 
     let debug_markers = options.debug_markers;
     let output = tokio::spawn(async move {
@@ -327,9 +327,34 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
     };
     let _ = output.await;
 
-    let _ = terminal::disable_raw_mode();
+    drop(raw_mode);
     drop(socket_path); // delete the socket
     Ok(process_exit_code(status.exit_code()))
+}
+
+/// The user's terminal in raw mode, until dropped or until a panic aborts the proxy.
+struct RawMode {
+    _on_abort: AbortCleanup,
+}
+
+impl RawMode {
+    fn enable() -> std::io::Result<Self> {
+        let on_abort = AbortCleanup::new(Self::disable);
+        terminal::enable_raw_mode()?;
+        Ok(Self {
+            _on_abort: on_abort,
+        })
+    }
+
+    fn disable() {
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        Self::disable();
+    }
 }
 
 /// Where the user's input comes from.

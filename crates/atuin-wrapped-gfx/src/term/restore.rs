@@ -511,7 +511,8 @@ fn chain_hook() {
     }));
 }
 
-/// 11 §11.7 steps 1-6; the caller runs the previous hook (step 7).
+/// 11 §11.7 steps 1-6, then tmux's passthrough, which the bytes of those steps may need. The
+/// caller runs the previous hook (step 7).
 fn restore_on_panic() {
     let Some(state) = RESTORE.try_lock_for(HOOK_SLOT_WAIT).and_then(|slot| slot.clone()) else {
         return;
@@ -521,4 +522,5 @@ fn restore_on_panic() {
     // rest again on drop.
     let _ = state.finish(state.tty.as_fd(), HOOK_ANSWER_WAIT);
     state.restore_termios();
+    super::tmux::PassthroughGuard::restore_on_panic(HOOK_SLOT_WAIT);
 }

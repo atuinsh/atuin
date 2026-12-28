@@ -8,6 +8,8 @@ use std::time::Duration;
 use rustix::io::Errno;
 use rustix::process::{self, Pid, Signal};
 
+use crate::panic::AbortCleanup;
+
 mod close_fds;
 
 /// Extension trait for [`std::process::Command`].
@@ -23,26 +25,37 @@ impl CommandExt for std::process::Command {
     }
 }
 
-/// Kills a process group with `SIGKILL` when dropped, unless [`Self::disarm`] is called first.
+/// Kills a process group with `SIGKILL` when dropped or when a panic aborts this process, unless
+/// [`Self::disarm`] is called first.
 #[must_use = "the group is killed as soon as the guard is dropped"]
 #[derive(Debug)]
-pub struct KillGroupOnDrop(Option<Pid>);
+pub struct KillGroupOnDrop {
+    group: Option<Pid>,
+    _on_abort: AbortCleanup,
+}
 
 impl KillGroupOnDrop {
-    pub const fn new(group: Pid) -> Self {
-        Self(Some(group))
+    pub fn new(group: Pid) -> Self {
+        Self {
+            group: Some(group),
+            _on_abort: AbortCleanup::new(move || Self::kill(group)),
+        }
     }
 
     /// Consume the guard without killing the process group.
     pub fn disarm(mut self) {
-        self.0 = None;
+        self.group = None;
+    }
+
+    fn kill(group: Pid) {
+        let _ = process::kill_process_group(group, Signal::KILL);
     }
 }
 
 impl Drop for KillGroupOnDrop {
     fn drop(&mut self) {
-        if let Some(group) = self.0 {
-            let _ = process::kill_process_group(group, Signal::KILL);
+        if let Some(group) = self.group {
+            Self::kill(group);
         }
     }
 }

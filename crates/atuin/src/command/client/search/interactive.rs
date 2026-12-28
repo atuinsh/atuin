@@ -11,6 +11,7 @@ use atuin_client::settings::{
     CursorStyle, ExitMode, FilterMode, KeymapMode, PreviewStrategy, RequestedSearchMode,
     SearchMode, Settings, UiColumn,
 };
+use atuin_common::panic::AbortCleanup;
 use atuin_common::shell::Shell;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
 use atuin_common::userio::log::{Held, Message, Severity};
@@ -1687,13 +1688,50 @@ enum TerminalWriter {
     #[cfg(unix)]
     Tty(std::fs::File),
     #[cfg(windows)]
-    ConOut(std::io::LineWriter<std::fs::File>, u32),
+    ConOut(std::io::LineWriter<std::fs::File>, OutputCodePage),
+}
+
+/// The console's output code page set to UTF-8, and back to what it was on drop.
+#[cfg(windows)]
+struct OutputCodePage {
+    /// `None` if it was UTF-8 already.
+    initial: Option<u32>,
+    _on_abort: Option<AbortCleanup>,
+}
+
+#[cfg(windows)]
+impl OutputCodePage {
+    const UTF8: u32 = 65001;
+
+    fn utf8() -> Self {
+        let initial = Some(unsafe { GetConsoleOutputCP() }).filter(|&cp| cp != Self::UTF8);
+        let on_abort = initial.map(|cp| AbortCleanup::new(move || Self::set(cp)));
+        if initial.is_some() {
+            Self::set(Self::UTF8);
+        }
+        Self {
+            initial,
+            _on_abort: on_abort,
+        }
+    }
+
+    fn set(cp: u32) {
+        unsafe {
+            SetConsoleOutputCP(cp);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OutputCodePage {
+    fn drop(&mut self) {
+        if let Some(cp) = self.initial {
+            Self::set(cp);
+        }
+    }
 }
 
 impl TerminalWriter {
-    #[cfg(windows)]
-    const CP_UTF8: u32 = 65001;
-
     fn new() -> std::io::Result<Self> {
         let stdout = stdout();
         if stdout.is_terminal() {
@@ -1717,14 +1755,7 @@ impl TerminalWriter {
         {
             let file = std::fs::File::options().read(true).write(true).open("CONOUT$")?;
 
-            let initial_console_output_cp = unsafe { GetConsoleOutputCP() };
-            if initial_console_output_cp != Self::CP_UTF8 {
-                unsafe {
-                    SetConsoleOutputCP(Self::CP_UTF8);
-                }
-            }
-
-            Ok(TerminalWriter::ConOut(std::io::LineWriter::new(file), initial_console_output_cp))
+            Ok(TerminalWriter::ConOut(std::io::LineWriter::new(file), OutputCodePage::utf8()))
         }
 
         #[cfg(not(any(unix, windows)))]
@@ -1753,19 +1784,6 @@ impl Write for TerminalWriter {
             TerminalWriter::Tty(file) => file.flush(),
             #[cfg(windows)]
             TerminalWriter::ConOut(writer, _) => writer.flush(),
-        }
-    }
-}
-
-impl Drop for TerminalWriter {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        if let TerminalWriter::ConOut(_, initial_console_output_cp) = self
-            && *initial_console_output_cp != Self::CP_UTF8
-        {
-            unsafe {
-                SetConsoleOutputCP(*initial_console_output_cp);
-            }
         }
     }
 }
@@ -1884,10 +1902,17 @@ struct Stdout {
     writer: TerminalWriter,
     inline_mode: bool,
     no_mouse: bool,
+    _on_abort: AbortCleanup,
 }
 
 impl Stdout {
     pub fn new(inline_mode: bool, no_mouse: bool) -> std::io::Result<Self> {
+        let on_abort = AbortCleanup::new(move || {
+            if let Ok(mut writer) = TerminalWriter::new() {
+                // Logging could wait for a lock that the panicking thread holds.
+                Self::restore(&mut writer, inline_mode, no_mouse, |_, _| {});
+            }
+        });
         terminal::enable_raw_mode()?;
 
         let mut writer = TerminalWriter::new()?;
@@ -1916,36 +1941,46 @@ impl Stdout {
             writer,
             inline_mode,
             no_mouse,
+            _on_abort: on_abort,
         })
+    }
+
+    /// Give the terminal back as [`Self::new`] found it, telling `on_error` of each step that
+    /// failed.
+    fn restore(
+        writer: &mut TerminalWriter,
+        inline_mode: bool,
+        no_mouse: bool,
+        on_error: impl Fn(&'static str, std::io::Error),
+    ) {
+        #[cfg(not(target_os = "windows"))]
+        if let Err(e) = execute!(writer, PopKeyboardEnhancementFlags) {
+            on_error("pop keyboard enhancement flags", e);
+        }
+
+        if !inline_mode && let Err(e) = execute!(writer, terminal::LeaveAlternateScreen) {
+            on_error("leave alt screen mode", e);
+        }
+
+        if !no_mouse && let Err(e) = execute!(writer, event::DisableMouseCapture) {
+            on_error("disable mouse capture", e);
+        }
+
+        if let Err(e) = execute!(writer, event::DisableBracketedPaste) {
+            on_error("disable bracketed paste", e);
+        }
+
+        if let Err(e) = terminal::disable_raw_mode() {
+            on_error("disable raw mode", e);
+        }
     }
 }
 
 impl Drop for Stdout {
     fn drop(&mut self) {
-        #[cfg(not(target_os = "windows"))]
-        if let Err(e) = execute!(self.writer, PopKeyboardEnhancementFlags) {
-            tracing::error!(?e, "Failed to pop keyboard enhancement flags");
-        }
-
-        if !self.inline_mode
-            && let Err(e) = execute!(self.writer, terminal::LeaveAlternateScreen)
-        {
-            tracing::error!(?e, "Failed to leave alt screen mode");
-        }
-
-        if !self.no_mouse
-            && let Err(e) = execute!(self.writer, event::DisableMouseCapture)
-        {
-            tracing::error!(?e, "Failed to disable mouse capture");
-        }
-
-        if let Err(e) = execute!(self.writer, event::DisableBracketedPaste) {
-            tracing::error!(?e, "Failed to disable bracketed paste");
-        }
-
-        if let Err(e) = terminal::disable_raw_mode() {
-            tracing::error!(?e, "Failed to disable raw mode");
-        }
+        Self::restore(&mut self.writer, self.inline_mode, self.no_mouse, |failed, e| {
+            tracing::error!(?e, "Failed to {failed}");
+        });
     }
 }
 

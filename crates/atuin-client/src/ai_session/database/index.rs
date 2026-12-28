@@ -17,6 +17,7 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
+use atuin_common::panic::AbortCleanup;
 use atuin_common::path::AbsPathBuf;
 use itertools::Itertools as _;
 use parking_lot::Mutex;
@@ -185,6 +186,17 @@ impl Cache {
         AbsPathBuf::canonicalize(path)
             .map_or_else(|_| path.to_owned(), Into::into)
             .with_added_extension("search")
+    }
+
+    /// Delete the index of the database at `path` if a panic aborts the process while the guard is
+    /// held.
+    ///
+    /// Tantivy panics on some damage, and a build that aborts can't catch that. Each search would
+    /// then end its process until the daemon next checks the index. Without an index, searches
+    /// read the database, and the daemon builds a new one.
+    pub(super) fn discard_on_abort(path: &Path) -> AbortCleanup {
+        let path = path.to_owned();
+        AbortCleanup::new(move || worker::retire(&Self::directory(&path), None))
     }
 
     /// Let go of the index, whose files take up space for as long as they are open.

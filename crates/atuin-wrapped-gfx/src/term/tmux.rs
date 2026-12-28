@@ -2,8 +2,11 @@
 
 use std::process::ExitStatus;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::{fmt, io};
+
+use parking_lot::Mutex;
 
 /// How long a tmux command may take before its fact counts as unknown.
 pub const DEADLINE: Duration = Duration::from_millis(500);
@@ -80,27 +83,69 @@ pub trait TmuxControl: fmt::Debug + Send + Sync {
     fn set_passthrough(&self, pane: &str, value: Option<&str>) -> Result<(), TmuxError>;
 }
 
+/// The passthrough that the active session turned on, for the panic hook.
+static ENABLED: Mutex<Option<Arc<Enabled>>> = parking_lot::const_mutex(None);
+
+/// A pane whose `allow-passthrough` we changed.
+#[derive(Debug)]
+struct Enabled {
+    control: Arc<dyn TmuxControl>,
+    pane: String,
+    old: Option<String>,
+    restored: AtomicBool,
+}
+
+impl Enabled {
+    /// Puts the old value back. Only the first call does.
+    fn restore(&self) -> Result<(), TmuxError> {
+        if self.restored.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.control.set_passthrough(&self.pane, self.old.as_deref())
+    }
+}
+
 /// Puts our pane's `allow-passthrough` back when dropped (`TmuxPassthrough::EnableForPane`).
 ///
 /// [`TmuxPassthrough::EnableForPane`]: super::TmuxPassthrough::EnableForPane
 #[derive(Debug)]
 pub struct PassthroughGuard {
-    control: Arc<dyn TmuxControl>,
-    pane: String,
-    old: Option<String>,
+    enabled: Arc<Enabled>,
 }
 
 impl PassthroughGuard {
     #[must_use]
     pub fn new(control: Arc<dyn TmuxControl>, pane: String, old: Option<String>) -> Self {
-        Self { control, pane, old }
+        let enabled = Arc::new(Enabled {
+            control,
+            pane,
+            old,
+            restored: AtomicBool::new(false),
+        });
+        *ENABLED.lock() = Some(Arc::clone(&enabled));
+        Self { enabled }
+    }
+
+    /// Puts our pane's `allow-passthrough` back before a panic is reported, because a panic that
+    /// aborts the process drops no guard. Waits up to `slot_wait` for the pane.
+    #[cfg(unix)]
+    pub(super) fn restore_on_panic(slot_wait: Duration) {
+        if let Some(enabled) = ENABLED.try_lock_for(slot_wait).and_then(|slot| slot.clone()) {
+            // The hook has no one to tell of an error.
+            let _ = enabled.restore();
+        }
     }
 }
 
 impl Drop for PassthroughGuard {
     fn drop(&mut self) {
-        if let Err(err) = self.control.set_passthrough(&self.pane, self.old.as_deref()) {
-            tracing::debug!(?err, pane = self.pane, "failed to restore tmux allow-passthrough");
+        if let Err(err) = self.enabled.restore() {
+            let pane = &self.enabled.pane;
+            tracing::debug!(?err, pane, "failed to restore tmux allow-passthrough");
+        }
+        let mut slot = ENABLED.lock();
+        if slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, &self.enabled)) {
+            *slot = None;
         }
     }
 }
@@ -194,5 +239,44 @@ impl TmuxControl for TmuxCommand {
         args.extend(["-t", pane, "allow-passthrough"]);
         args.extend(value);
         self.run(&args).map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// Records the values that `allow-passthrough` is set to.
+    #[derive(Debug, Default)]
+    struct FakeTmux(Mutex<Vec<Option<String>>>);
+
+    impl TmuxControl for FakeTmux {
+        fn pane_facts(&self, _pane: &str) -> Result<PaneFacts, TmuxError> {
+            Err(TmuxError::Timeout(DEADLINE))
+        }
+
+        fn passthrough(&self, _pane: &str) -> Result<Option<String>, TmuxError> {
+            Ok(None)
+        }
+
+        fn set_passthrough(&self, _pane: &str, value: Option<&str>) -> Result<(), TmuxError> {
+            self.0.lock().push(value.map(str::to_owned));
+            Ok(())
+        }
+    }
+
+    /// The panic hook and the guard's drop both run when a panic unwinds.
+    #[cfg(unix)]
+    #[rstest]
+    fn the_old_value_is_put_back_once(#[values(false, true)] panicked: bool) {
+        let tmux = Arc::new(FakeTmux::default());
+        let guard = PassthroughGuard::new(tmux.clone(), "%1".to_owned(), Some("off".to_owned()));
+        if panicked {
+            PassthroughGuard::restore_on_panic(Duration::from_secs(1));
+        }
+        drop(guard);
+        assert_eq!(*tmux.0.lock(), [Some("off".to_owned())]);
     }
 }

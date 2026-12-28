@@ -160,7 +160,9 @@ pub(super) fn refresh(
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     Writer::configure(&conn)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    let on_abort = Cache::discard_on_abort(path);
     let result = update(&conn, root, validate, stop);
+    drop(on_abort);
     if result.is_err() && Commit::read(&conn)?.is_none_or(|published| published.through == 0) {
         // Nobody can use what a failed build leaves behind, and the disk may be full of it.
         retire(root, None);
@@ -358,7 +360,7 @@ struct RemovedMessages {
     messages: HashSet<(i64, i64)>,
 }
 
-fn retire(root: &Path, current: Option<&Commit>) {
+pub(super) fn retire(root: &Path, current: Option<&Commit>) {
     let keep = current.map(|c| c.path(root));
     let Ok(entries) = root.read_dir() else {
         return;

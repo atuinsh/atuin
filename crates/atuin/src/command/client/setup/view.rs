@@ -10,6 +10,7 @@ use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::tui::background::Background;
 use atuin_client::tui::cursor::Cursor;
 use atuin_common::env::var_nonempty;
+use atuin_common::panic::AbortCleanup;
 use atuin_common::userio::log::{Held, SINK};
 use crossterm::cursor::MoveTo;
 use crossterm::event::{
@@ -351,18 +352,28 @@ fn leaves(key: KeyEvent) -> bool {
 }
 
 /// The mouse, which the terminal sends to setup instead of using itself while this lives.
-struct MouseCaptured;
+struct MouseCaptured {
+    _on_abort: AbortCleanup,
+}
 
 impl MouseCaptured {
     fn new() -> io::Result<Self> {
+        // ratatui's panic hook leaves the screen, and doesn't know of the mouse.
+        let on_abort = AbortCleanup::new(Self::release);
         crossterm::execute!(io::stdout(), EnableMouseCapture)?;
-        Ok(Self)
+        Ok(Self {
+            _on_abort: on_abort,
+        })
+    }
+
+    fn release() {
+        let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
     }
 }
 
 impl Drop for MouseCaptured {
     fn drop(&mut self) {
-        let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
+        Self::release();
     }
 }
 

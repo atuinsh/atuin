@@ -1,6 +1,14 @@
-//! Utilities for caught panics.
+//! Utilities for panics: what a caught one said, and what to undo when one aborts the process.
 
 use std::any::Any;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use parking_lot::{Mutex, Once};
+
+/// The cleanups to run if a panic aborts this process.
+static CLEANUPS: Cleanups = Cleanups::new();
 
 /// What a panic said, when it said it as text.
 #[must_use]
@@ -12,13 +20,143 @@ pub fn message(panic: &(dyn Any + Send)) -> &str {
         .unwrap_or("(not text)")
 }
 
+/// Runs a cleanup if a panic aborts the process while this is alive.
+///
+/// With `panic = "abort"`, a panic doesn't run any [`Drop`]. A guard whose `Drop` undoes something
+/// that outlives the process, such as a terminal mode, holds one of these to undo it on a panic
+/// too. With `panic = "unwind"`, the cleanup never runs, because the panic runs the guard's `Drop`
+/// or is caught.
+///
+/// The cleanup runs on the thread that panicked, before the panic is reported. That thread may
+/// hold any lock, so the cleanup must not wait for one without a timeout.
+#[must_use = "the cleanup is forgotten as soon as this is dropped"]
+pub struct AbortCleanup {
+    cleanups: &'static Cleanups,
+    id: u64,
+}
+
+impl AbortCleanup {
+    pub fn new(cleanup: impl FnOnce() + Send + 'static) -> Self {
+        static HOOK: Once = Once::new();
+
+        if cfg!(panic = "abort") {
+            HOOK.call_once(|| {
+                let previous = std::panic::take_hook();
+                std::panic::set_hook(Box::new(move |info| {
+                    CLEANUPS.run();
+                    previous(info);
+                }));
+            });
+        }
+        CLEANUPS.add(cleanup)
+    }
+}
+
+impl Drop for AbortCleanup {
+    fn drop(&mut self) {
+        let mut pending = self.cleanups.pending.lock();
+        let index = pending.iter().position(|(id, _)| *id == self.id);
+        let forgotten = index.map(|index| pending.remove(index));
+        // What the cleanup captured may take the lock as it drops.
+        drop(pending);
+        drop(forgotten);
+    }
+}
+
+impl fmt::Debug for AbortCleanup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("AbortCleanup").field(&self.id).finish()
+    }
+}
+
+type Cleanup = Box<dyn FnOnce() + Send>;
+
+struct Cleanups {
+    next_id: AtomicU64,
+    /// Oldest first.
+    pending: Mutex<Vec<(u64, Cleanup)>>,
+    /// Held while the cleanups run.
+    running: Mutex<()>,
+}
+
+impl Cleanups {
+    /// How long a second thread that panics waits for the first one's cleanups. The process ends
+    /// as soon as either thread's hook returns.
+    const WAIT: Duration = Duration::from_secs(2);
+
+    const fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(0),
+            pending: parking_lot::const_mutex(Vec::new()),
+            running: parking_lot::const_mutex(()),
+        }
+    }
+
+    fn add(&'static self, cleanup: impl FnOnce() + Send + 'static) -> AbortCleanup {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.pending.lock().push((id, Box::new(cleanup)));
+        AbortCleanup { cleanups: self, id }
+    }
+
+    /// Runs each cleanup once, the newest first, as `Drop` would.
+    fn run(&self) {
+        let Some(_running) = self.running.try_lock_for(Self::WAIT) else {
+            return;
+        };
+        // Unlocked before each cleanup, because a cleanup may hold a guard with one of its own.
+        let next = || self.pending.try_lock_for(Self::WAIT)?.pop();
+        while let Some((_, cleanup)) = next() {
+            cleanup();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::panic::catch_unwind;
+    use std::sync::Arc;
 
-    use rstest::rstest;
+    use rstest::{fixture, rstest};
 
     use super::*;
+
+    /// Cleanups apart from the process's, which other tests add to.
+    #[fixture]
+    fn cleanups() -> &'static Cleanups {
+        Box::leak(Box::new(Cleanups::new()))
+    }
+
+    #[rstest]
+    fn an_abort_runs_the_cleanups_still_held_newest_first(cleanups: &'static Cleanups) {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let add = |name: &'static str| {
+            let ran = Arc::clone(&ran);
+            cleanups.add(move || ran.lock().push(name))
+        };
+        let _first = add("first");
+        let dropped = add("dropped");
+        let _last = add("last");
+        drop(dropped);
+
+        cleanups.run();
+        cleanups.run();
+
+        assert_eq!(*ran.lock(), ["last", "first"]);
+    }
+
+    /// Tests are always built to unwind, where a panic that something catches must not undo what
+    /// the rest of the process is still using.
+    #[rstest]
+    fn a_caught_panic_leaves_the_cleanups_alone() {
+        let ran = Arc::new(Mutex::new(false));
+        let cleanup = AbortCleanup::new({
+            let ran = Arc::clone(&ran);
+            move || *ran.lock() = true
+        });
+        catch_unwind(|| panic!("caught")).expect_err("a panic");
+        assert!(!*ran.lock());
+        drop(cleanup);
+    }
 
     #[rstest]
     fn reads_the_text_of_a_panic() {
