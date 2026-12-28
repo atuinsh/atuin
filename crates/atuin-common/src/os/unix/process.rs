@@ -122,7 +122,7 @@ pub fn is_alive_u32(pid: u32) -> bool {
 /// Get when the process was started in seconds.
 pub fn process_start_time(pid: Pid) -> Option<u64> {
     let pid = sysinfo::Pid::from_u32(pid.as_raw_nonzero().get().unsigned_abs());
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     if system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true) > 0 {
         system.process(pid).map(sysinfo::Process::start_time)
     } else {
@@ -148,7 +148,7 @@ pub fn cwd(pid: Pid) -> Option<PathBuf> {
 #[must_use]
 pub fn name(pid: Pid) -> Option<OsString> {
     let pid = sysinfo::Pid::from_u32(u32::try_from(pid.as_raw_pid()).ok()?);
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     if system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::Some(&[pid]),
         true,
@@ -202,7 +202,7 @@ fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
 /// Linux has a specific, more efficient implementation.
 fn exe_generic(pid: u32) -> Option<PathBuf> {
     let pid = sysinfo::Pid::from_u32(pid);
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     if system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::Some(&[pid]),
         true,
@@ -219,7 +219,7 @@ fn exe_generic(pid: u32) -> Option<PathBuf> {
 /// Linux has a specific, more efficient implementation.
 fn cwd_generic(pid: u32) -> Option<PathBuf> {
     let pid = sysinfo::Pid::from_u32(pid);
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     if system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::Some(&[pid]),
         true,

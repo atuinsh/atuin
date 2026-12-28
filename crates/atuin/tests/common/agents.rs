@@ -1788,8 +1788,9 @@ fn secs(at: Timestamp) -> f64 {
 }
 
 fn sha256_hex(text: impl AsRef<[u8]>) -> String {
+    use atuin_common::slice::ByteSliceExt as _;
     use sha2::Digest as _;
-    format!("{:x}", sha2::Sha256::digest(text.as_ref()))
+    sha2::Sha256::digest(text.as_ref()).to_hex()
 }
 
 /// What `hermes [-p <profile>] atuin import <file>` does with atuin's plugin installed, as the

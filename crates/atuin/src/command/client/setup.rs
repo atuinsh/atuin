@@ -38,6 +38,7 @@ use colored::Colorize;
 #[cfg(feature = "ai")]
 use easy_cast::Conv;
 use eyre::Result;
+use strum::IntoEnumIterator as _;
 use tokio::sync::mpsc;
 use toml_edit::Value;
 use tracing::instrument;
@@ -376,7 +377,7 @@ fn planned_keys(plan: &Plan, scope: Scope<'_>) -> KeySet {
         Key::UpArrow => scope.covers::<UpArrow>(),
         Key::AiResume => plan.threads.0 && scope.covers::<AiResume>(),
     };
-    KeySet::all().iter().filter(|&key| plan.shell.0 && covered(key)).collect()
+    Key::iter().filter(|&key| plan.shell.0 && covered(key)).collect()
 }
 
 /// The keybindings that will be enabled once setup applies `plan`. Setup writes these to the config
@@ -391,17 +392,17 @@ fn planned_keys(plan: &Plan, scope: Scope<'_>) -> KeySet {
 fn keys_after(plan: &Plan, found: &Found, scope: Scope<'_>) -> Keybindings {
     let planned = planned_keys(plan, scope);
     Keybindings {
-        ctrl_r: if planned.contains(Key::CtrlR) {
+        ctrl_r: if planned.contains(&Key::CtrlR) {
             plan.ctrl_r.0
         } else {
             found.keys.ctrl_r
         },
-        up_arrow: if planned.contains(Key::UpArrow) {
+        up_arrow: if planned.contains(&Key::UpArrow) {
             plan.up_arrow.0
         } else {
             found.keys.up_arrow
         },
-        ai_resume: if planned.contains(Key::AiResume) {
+        ai_resume: if planned.contains(&Key::AiResume) {
             plan.ai_resume.0
         } else {
             found.keys.ai_resume
@@ -1229,12 +1230,12 @@ fn config_changes(
     let planned = planned_keys(plan, scope);
     let strips = found.strips_flags(scope);
     let in_settings = Keybindings::from_settings(settings);
-    for key in KeySet::all() {
+    for key in Key::iter() {
         let differs = keys.get(key) != in_settings.get(key);
         // Either the user decided the key, or an init flag removed by setup decided it. A key that
         // an environment variable chooses is written even if `settings`, which holds the variable's
         // value, agrees, to ensure that Atuin will bind the key as requested without the variable.
-        if (planned.contains(key) || strips) && (differs || found.keys_set_by_env.contains(key)) {
+        if (planned.contains(&key) || strips) && (differs || found.keys_set_by_env.contains(&key)) {
             changes.push((key.setting(), Value::from(keys.get(key))));
         }
     }
@@ -2999,7 +3000,7 @@ mod tests {
                 ai_resume: true,
             },
             flags_movable: true,
-            keys_set_by_env: KeySet::empty(),
+            keys_set_by_env: KeySet::new(),
             threads: false,
             output: false,
             desktop_capture: false,
@@ -3444,12 +3445,12 @@ mod tests {
     #[case::key_from_a_variable(&["--only", "--up-arrow"], |found: &mut Found, _: &mut Settings| {
         found.inits = vec![Shell::Zsh];
         found.flags_movable = false;
-        found.keys_set_by_env = Key::UpArrow.into();
+        found.keys_set_by_env = KeySet::from([Key::UpArrow]);
     }, &[("bind_up_arrow", "true")])]
     #[case::key_from_a_variable_out_of_scope(&["--only", "--no-output-capture"], |found: &mut Found, _: &mut Settings| {
         found.inits = vec![Shell::Zsh];
         found.flags_movable = false;
-        found.keys_set_by_env = Key::UpArrow.into();
+        found.keys_set_by_env = KeySet::from([Key::UpArrow]);
     }, &[])]
     #[case::key(&["--only", "--no-up-arrow"], |found: &mut Found, _: &mut Settings| found.inits = vec![Shell::Zsh], &[
         ("bind_up_arrow", "false"),

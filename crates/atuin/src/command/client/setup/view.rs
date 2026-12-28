@@ -2251,7 +2251,7 @@ mod tests {
                 ai_resume: true,
             },
             flags_movable: true,
-            keys_set_by_env: KeySet::empty(),
+            keys_set_by_env: KeySet::new(),
             threads: false,
             output: false,
             desktop_capture: false,

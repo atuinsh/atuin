@@ -1403,9 +1403,9 @@ mod tests {
         use std::f64::consts::TAU;
         use std::ops::Range;
 
-        use rand::Rng as _;
+        use rand::RngExt as _;
         use rand::rngs::StdRng;
-        use rand::seq::SliceRandom as _;
+        use rand::seq::IndexedRandom as _;
 
         use crate::command::client::wrapped::content::tool_years::{TOOL_YEARS, ToolYear};
         use crate::command::client::wrapped::facts::history::ToolUsage;
@@ -1568,23 +1568,23 @@ mod tests {
                 .iter()
                 .filter_map(|tool| {
                     let share = share_of_users(tool, era);
-                    rng.gen_bool(share).then(|| (tool.tool.to_owned(), uses(rng, share)))
+                    rng.random_bool(share).then(|| (tool.tool.to_owned(), uses(rng, share)))
                 })
                 .collect();
             let shell =
                 SHELLS.choose_weighted(rng, |shell| shell.share).expect("the shares are positive");
             let shells = HashMap::from([(shell.tool.to_owned(), count(rng, SHELL_USES))]);
-            let agent_tools = if rng.gen_bool(AGENT_SHARE) {
-                rng.gen_range(AGENT_TOOL_COUNTS)
+            let agent_tools = if rng.random_bool(AGENT_SHARE) {
+                rng.random_range(AGENT_TOOL_COUNTS)
             } else {
                 0
             };
             let agent = AGENT_TOOLS
-                .choose_multiple(rng, agent_tools)
+                .sample(rng, agent_tools)
                 .map(|&tool| (tool.to_owned(), count(rng, AGENT_USES)))
                 .collect();
-            let slang = rng.gen_bool(SLANG_SHARE).then(|| slang(rng));
-            let threads = if agent_tools > 0 && rng.gen_bool(THREAD_SHARE) {
+            let slang = rng.random_bool(SLANG_SHARE).then(|| slang(rng));
+            let threads = if agent_tools > 0 && rng.random_bool(THREAD_SHARE) {
                 threads(rng)
             } else {
                 HashMap::new()
@@ -1618,10 +1618,10 @@ mod tests {
             let first = agent();
             let second = agent();
             let total = count(rng, THREADS);
-            if first == second || !rng.gen_bool(SECOND_AGENT_SHARE) {
+            if first == second || !rng.random_bool(SECOND_AGENT_SHARE) {
                 return HashMap::from([(first, total)]);
             }
-            let split = (total as f64 * rng.gen_range(0.5..0.9)) as u64;
+            let split = (total as f64 * rng.random_range(0.5..0.9)) as u64;
             HashMap::from([(first, split), (second, total - split)])
         }
 
@@ -1644,7 +1644,7 @@ mod tests {
             reason = "the count is positive and far below u64::MAX"
         )]
         fn uses(rng: &mut StdRng, share: f64) -> u64 {
-            (10_f64.powf(rng.gen_range(TOOL_USES)) * 3.0f64.mul_add(share, 1.0)) as u64
+            (10_f64.powf(rng.random_range(TOOL_USES)) * 3.0f64.mul_add(share, 1.0)) as u64
         }
 
         /// A count whose power of 10 is uniform over `powers`.
@@ -1654,7 +1654,7 @@ mod tests {
             reason = "the count is positive and far below u64::MAX"
         )]
         fn count(rng: &mut StdRng, powers: Range<f64>) -> u64 {
-            10_f64.powf(rng.gen_range(powers)) as u64
+            10_f64.powf(rng.random_range(powers)) as u64
         }
 
         /// A few prompts of mild slang, as likely to sound young as old, among many more prompts
@@ -1665,14 +1665,14 @@ mod tests {
             reason = "the prompt counts are positive and capped"
         )]
         fn slang(rng: &mut StdRng) -> SlangTally {
-            let exponential = -MEAN_SLANG_PROMPTS * (1.0 - rng.r#gen::<f64>()).ln();
+            let exponential = -MEAN_SLANG_PROMPTS * (1.0 - rng.random::<f64>()).ln();
             let prompts = (exponential as u32 + 1).min(MOST_SLANG_PROMPTS);
             let skew_years = (0..prompts)
                 .map(|_| {
-                    if rng.gen_bool(0.5) {
-                        rng.gen_range(YOUNG_SKEWS)
+                    if rng.random_bool(0.5) {
+                        rng.random_range(YOUNG_SKEWS)
                     } else {
-                        rng.gen_range(OLD_SKEWS)
+                        rng.random_range(OLD_SKEWS)
                     }
                 })
                 .sum();
@@ -1687,8 +1687,8 @@ mod tests {
 
         /// A sample from the normal distribution, by the Box-Muller transform.
         fn normal(rng: &mut StdRng, mean: f64, deviation: f64) -> f64 {
-            let radius = (-2.0 * (1.0 - rng.r#gen::<f64>()).ln()).sqrt();
-            let angle = TAU * rng.r#gen::<f64>();
+            let radius = (-2.0 * (1.0 - rng.random::<f64>()).ln()).sqrt();
+            let angle = TAU * rng.random::<f64>();
             deviation.mul_add(radius * angle.cos(), mean)
         }
     }

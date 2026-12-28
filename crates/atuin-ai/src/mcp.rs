@@ -292,6 +292,7 @@ impl Remote {
     async fn list(&self) -> Result<Vec<Tool>> {
         let octavo = self.connect(None).await?;
         let tools = tokio::time::timeout(CALL_TIMEOUT, octavo.list_all_tools()).await??;
+        drop(octavo);
         // Written aside and renamed, so another session never reads half of it.
         let dir = self.cache.parent().unwrap_or(&self.cache);
         let mut file = BufWriter::new(tempfile::NamedTempFile::new_in(dir)?);
@@ -626,7 +627,7 @@ pub async fn run(
         }
         None => None,
     };
-    let server = AtuinMcp {
+    AtuinMcp {
         db: db.clone(),
         settings,
         own_session,
@@ -635,8 +636,9 @@ pub async fn run(
         desktop: DesktopTools::default(),
     }
     .serve(rmcp::transport::stdio())
+    .await?
+    .waiting()
     .await?;
-    server.waiting().await?;
     Ok(())
 }
 
@@ -1157,6 +1159,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    #[expect(clippy::significant_drop_tightening, reason = "`refresh` consumes the last handle")]
     async fn a_failed_call_ages_the_cache_and_a_failed_refresh_drops_it() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("octavo_mcp_tools.json");

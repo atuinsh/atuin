@@ -97,7 +97,7 @@ mod tests {
     #[rstest]
     fn a_large_batch_splits_between_threads_without_losing_any_targets() {
         use rand::SeedableRng as _;
-        use rand::distributions::{Alphanumeric, DistString as _};
+        use rand::distr::{Alphanumeric, SampleString as _};
 
         use crate::ai_session::AiSessionRecord;
 

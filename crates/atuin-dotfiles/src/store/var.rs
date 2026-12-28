@@ -195,8 +195,8 @@ impl VarStore {
 mod tests {
     use atuin_client::record::sqlite_store::SqliteStore;
     use atuin_domain::record::RecordVersion;
+    use crypto_secretbox::aead::OsRng;
     use crypto_secretbox::{KeyInit, XSalsa20Poly1305};
-    use rand::rngs::OsRng;
     use rstest::*;
 
     use super::{VarRecord, VarStore};

@@ -53,7 +53,7 @@ pub enum ShellLookupError {
 impl Shell {
     #[must_use]
     pub fn current() -> Self {
-        let sys = System::new_all();
+        let sys = System::new_all().expect("Failed to read the process table");
 
         let process = sys
             .process(get_current_pid().expect("Failed to get current PID"))
@@ -146,11 +146,13 @@ impl From<&OsStr> for Shell {
 
 #[must_use]
 pub fn shell_name(parent: Option<&Process>) -> String {
-    let sys = System::new_all();
+    let sys;
 
     let parent = if let Some(parent) = parent {
         parent
     } else {
+        sys = System::new_all().expect("Failed to read the process table");
+
         let process = sys
             .process(get_current_pid().expect("Failed to get current PID"))
             .expect("Process with current pid does not exist");

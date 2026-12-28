@@ -3,6 +3,7 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 
 use argon2::password_hash::SaltString;
+use argon2::password_hash::rand_core::OsRng;
 use argon2::{
     Algorithm, Argon2, Params, PasswordHash, PasswordHasher as _, PasswordVerifier as _, Version,
 };
@@ -11,7 +12,6 @@ use atuin_domain::record::{
     EncryptedData, Host, HostId, Record, RecordIdx, RecordSeriesKey, RecordTag, RecordVersion,
 };
 use easy_cast::Conv;
-use rand::rngs::OsRng;
 use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::Row;
 
