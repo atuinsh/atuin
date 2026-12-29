@@ -4,6 +4,8 @@ use std::io::{self, Write};
 
 use atuin_client::settings::Settings;
 use atuin_client::tui::cursor::Cursor;
+#[cfg(unix)]
+use atuin_common::panic::OnPanicAbort;
 use atuin_common::string::wrap;
 use colored::Colorize;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -226,6 +228,7 @@ fn key_presses() -> impl Iterator<Item = io::Result<KeyEvent>> + Send {
 struct TtyMode {
     tty: std::fs::File,
     was: rustix::termios::Termios,
+    _on_abort: OnPanicAbort,
 }
 
 #[cfg(unix)]
@@ -239,16 +242,27 @@ impl TtyMode {
         keys.output_modes |= OutputModes::OPOST | OutputModes::ONLCR;
         keys.special_codes[SpecialCodeIndex::VMIN] = 1;
         keys.special_codes[SpecialCodeIndex::VTIME] = 0;
+        let on_abort = OnPanicAbort::new(Box::new({
+            let (tty, was) = (tty.try_clone().ok()?, was.clone());
+            move || Self::restore(&tty, &was)
+        }));
         rustix::termios::tcsetattr(&tty, OptionalActions::Now, &keys).ok()?;
-        Some(Self { tty, was })
+        Some(Self {
+            tty,
+            was,
+            _on_abort: on_abort,
+        })
+    }
+
+    fn restore(tty: &std::fs::File, was: &rustix::termios::Termios) {
+        let _ = rustix::termios::tcsetattr(tty, rustix::termios::OptionalActions::Now, was);
     }
 }
 
 #[cfg(unix)]
 impl Drop for TtyMode {
     fn drop(&mut self) {
-        let now = rustix::termios::OptionalActions::Now;
-        let _ = rustix::termios::tcsetattr(&self.tty, now, &self.was);
+        Self::restore(&self.tty, &self.was);
     }
 }
 

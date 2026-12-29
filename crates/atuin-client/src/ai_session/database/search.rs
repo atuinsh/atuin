@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use rusqlite::{Connection, OpenFlags, Row, Statement, params_from_iter};
 use tracing::warn;
 
 use super::damage::CheckDamage as _;
-use super::index::{Cache, Candidates, Scope, Snapshot};
+use super::index::{Cache, Candidates, IndexDir, Scope, Snapshot};
 use super::{
     AiSessionDatabase, Bind, DAY_MILLIS, Damage, DbError, QueryTerms, RECENCY_DAYS, SNIPPET_TOKENS,
     SessionRow, TITLE_WEIGHT, fts_tokens,
@@ -544,6 +545,7 @@ impl AiSessionDatabase {
     ) -> Result<Vec<SessionMatch>, DbError> {
         let search = |index| Self::search_with(conn, index, terms, filter, limit, detail_limit);
         // Tantivy trusts its files between two checks by the daemon, and panics on some damage.
+        let _on_abort = conn.path().map(|path| IndexDir::of(Path::new(path)).retire_on_abort());
         panic::catch_unwind(AssertUnwindSafe(|| search(Some(index)))).unwrap_or_else(|_| {
             warn!("the thread search index is damaged; searching without it");
             index.clear();

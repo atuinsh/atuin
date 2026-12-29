@@ -21,7 +21,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::super::{AiSessionDatabase, Writer, folded_tokens, fts_fold};
-use super::{Cache, Commit, FIELDS, FORMAT, sort_order};
+use super::{Cache, Commit, FIELDS, FORMAT, IndexDir, sort_order};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
@@ -82,7 +82,7 @@ impl Indexer {
     }
 
     async fn run(path: PathBuf, readers: Cache, mut pending: watch::Receiver<()>) {
-        let root = Cache::directory(&path);
+        let root = IndexDir::of(&path);
         let mut last_check = None;
         let mut retry = Self::FIRST_RETRY;
         while pending.has_changed().is_ok() {
@@ -142,7 +142,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_mins(10);
 
 pub(super) fn refresh(
     path: &Path,
-    root: &Path,
+    root: &IndexDir,
     validate: bool,
     stop: &watch::Receiver<()>,
 ) -> Result<(), Error> {
@@ -160,17 +160,19 @@ pub(super) fn refresh(
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     Writer::configure(&conn)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    let on_abort = root.retire_on_abort();
     let result = update(&conn, root, validate, stop);
+    drop(on_abort);
     if result.is_err() && Commit::read(&conn)?.is_none_or(|published| published.through == 0) {
         // Nobody can use what a failed build leaves behind, and the disk may be full of it.
-        retire(root, None);
+        root.retire(None);
     }
     result
 }
 
 fn update(
     conn: &Connection,
-    root: &Path,
+    root: &IndexDir,
     validate: bool,
     stop: &watch::Receiver<()>,
 ) -> Result<(), Error> {
@@ -200,7 +202,7 @@ fn update(
         (held, index)
     } else {
         // A damaged index, or one of another generation, takes space that the next one needs.
-        retire(root, None);
+        root.retire(None);
         if through == 0 {
             conn.execute("DELETE FROM search_commit", [])?;
             return Ok(());
@@ -256,7 +258,7 @@ fn update(
         }
         writer.wait_merging_threads()?;
     }
-    retire(root, Some(&commit));
+    root.retire(Some(&commit));
     Ok(())
 }
 
@@ -356,26 +358,6 @@ fn remove_documents(
 struct RemovedMessages {
     sessions: HashSet<i64>,
     messages: HashSet<(i64, i64)>,
-}
-
-fn retire(root: &Path, current: Option<&Commit>) {
-    let keep = current.map(|c| c.path(root));
-    let Ok(entries) = root.read_dir() else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if Some(&path) == keep.as_ref() {
-            continue;
-        }
-        let name = entry.file_name();
-        if let Some(id) = name.to_str().and_then(|n| n.strip_prefix("index-"))
-            && Uuid::parse_str(id).is_ok()
-            && let Err(err) = fs::remove_dir_all(path)
-        {
-            warn!(?err, "could not retire a thread search index");
-        }
-    }
 }
 
 pub(super) fn normalize(text: &str) -> String {

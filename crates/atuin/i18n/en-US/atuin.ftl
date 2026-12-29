@@ -544,7 +544,6 @@ doctor-bash-plugin = [Shell] If you are using Bash, Atuin requires that either b
 doctor-blesh-integration = [Shell] Atuin and ble.sh seem to be loaded in the session, but the integration does not seem to be working. Please check the setup in .bashrc.
 info-shadowed-config = { shadowed-config }
 info-shadowed-data-dir = { shadowed-data-dir }
-history-output-failed = history output failed with: { $error }
 history-output-write-failed = failed to write history output: { $error }
 history-format-error = format string caused a formatting error
 history-format-error-special-chars = This may be due to an unsupported format string containing special characters.

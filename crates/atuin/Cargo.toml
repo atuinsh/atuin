@@ -146,7 +146,7 @@ atuin-ai = { workspace = true, optional = true }
 # Keep inline tables on one line: i18n-embed-fl's `fl!` parses this manifest
 # with a TOML 1.0 parser (find-crate -> toml 0.5).
 atuin-client = { path = "../atuin-client", version = "18.29.0", optional = true, default-features = false }
-atuin-common = { workspace = true, features = ["cli-reference", "clipboard", "db", "os", "unicode"] }
+atuin-common = { workspace = true, features = ["cli-reference", "clipboard", "db", "os", "terminal", "unicode"] }
 atuin-daemon = { workspace = true, optional = true }
 atuin-desktop-capture = { workspace = true, optional = true, features = ["link"] }
 atuin-domain = { workspace = true }
@@ -244,7 +244,6 @@ rustix = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 # Only Windows highlights PowerShell: the grammar is ~1.1 MB of the binary.
 tree-sitter-powershell = { workspace = true }
-windows-sys = { workspace = true }
 
 [dev-dependencies]
 atuin-common = { workspace = true, features = ["test-utils"] }

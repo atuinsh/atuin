@@ -375,7 +375,6 @@ dependencies = [
  "unicode-width 0.2.3",
  "url",
  "uuid",
- "windows-sys 0.61.2",
  "xxhash-rust",
 ]
 
@@ -519,6 +518,7 @@ dependencies = [
  "clap",
  "colored",
  "config",
+ "crossterm",
  "crypto_secretbox",
  "derive_more",
  "dirs 6.0.0",

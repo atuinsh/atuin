@@ -27,6 +27,10 @@ reason = "unsound; in tests, use atuin_common::env::MockEnv"
 path = "std::env::remove_var"
 reason = "unsound; in tests, use atuin_common::env::MockEnv"
 
+[[disallowed-methods]]
+path = "crossterm::terminal::enable_raw_mode"
+reason = "use atuin_common::terminal::RawModeGuard, which also ends raw mode if a panic aborts"
+
 [[disallowed-types]]
 path = "std::sync::Mutex"
 reason = "use parking_lot::Mutex which is faster"

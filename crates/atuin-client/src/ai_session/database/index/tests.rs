@@ -9,7 +9,7 @@ use tempfile::TempDir;
 
 use super::super::tests::{host, message_in, sample_handle, search, search_in, tree_row};
 use super::super::{AiSessionDatabase, QueryTerms};
-use super::{Cache, Candidates, Commit, FIELDS, FORMAT, Scope, worker};
+use super::{Cache, Candidates, Commit, FIELDS, FORMAT, IndexDir, Scope, worker};
 use crate::ai_session::{SearchTerms, SessionFilter, ThreadDeletion};
 
 #[fixture]
@@ -35,7 +35,7 @@ async fn refresh(home: &TempDir, validate: bool) -> Commit {
 /// Run the worker once. An empty database has no index.
 async fn try_refresh(home: &TempDir, validate: bool) -> Option<Commit> {
     let path = home.path().join("threads.db");
-    let root = path.with_added_extension("search");
+    let root = IndexDir::of(&path);
     atuin_common::fs::private::ensure_private_dir(&root).await.unwrap();
     let (_wake, stop) = tokio::sync::watch::channel(());
     worker::refresh(&path, &root, validate, &stop).unwrap();
@@ -338,7 +338,7 @@ async fn an_unusable_index_is_replaced_from_sqlite(home: TempDir, #[case] failur
     let db = writer(&home).await;
     db.append(&message_in(&sample_handle(), 1, "woodland")).await.unwrap();
     let first = publish(&home).await;
-    let dir = first.path(&home.path().join("threads.db.search"));
+    let dir = first.path(&IndexDir::of(&home.path().join("threads.db")));
     let conn = rusqlite::Connection::open(home.path().join("threads.db")).unwrap();
     match failure {
         "version" => conn.execute_batch("UPDATE search_commit SET version='older'").unwrap(),
@@ -406,7 +406,7 @@ async fn forgetting_a_host_invalidates_cached_readers_and_retires_its_index(home
     assert_eq!(search(&reader, "aspen").await.len(), 1);
     let new = publish(&home).await;
     assert_ne!(new.directory, old.directory);
-    assert!(!old.path(&home.path().join("threads.db.search")).exists());
+    assert!(!old.path(&IndexDir::of(&home.path().join("threads.db"))).exists());
     assert_eq!(search(&reader, "aspen").await.len(), 1);
     assert!(search(&reader, "willow").await.is_empty());
 }
@@ -681,9 +681,9 @@ async fn readers_find_the_index_through_a_link_and_without_write_access(home: Te
     let path = home.path().join("threads.db");
     let link = home.path().join("link.db");
     symlink(&path, &link).unwrap();
-    assert_eq!(Cache::directory(&link), Cache::directory(&path));
+    assert_eq!(IndexDir::of(&link), IndexDir::of(&path));
 
-    let dir = commit.path(&Cache::directory(&path));
+    let dir = commit.path(&IndexDir::of(&path));
     for entry in std::fs::read_dir(&dir).unwrap() {
         let file = entry.unwrap().path();
         // Lock files are what a reader would need to write.
@@ -707,7 +707,7 @@ async fn a_failed_build_leaves_nothing_behind(home: TempDir) {
     let db = writer(&home).await;
     db.append(&message_in(&sample_handle(), 1, "woodland")).await.unwrap();
     let path = home.path().join("threads.db");
-    let root = Cache::directory(&path);
+    let root = IndexDir::of(&path);
     atuin_common::fs::private::ensure_private_dir(&root).await.unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
@@ -733,7 +733,7 @@ async fn a_search_survives_postings_that_make_tantivy_panic(home: TempDir) {
     for i in 1..=300 {
         db.append(&message_in(&sample_handle(), i, &format!("woodland {i}"))).await.unwrap();
     }
-    let dir = publish(&home).await.path(&Cache::directory(&home.path().join("threads.db")));
+    let dir = publish(&home).await.path(&IndexDir::of(&home.path().join("threads.db")));
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|ext| ext == "idx") {
@@ -776,7 +776,7 @@ async fn a_build_waits_for_a_long_vacuum(home: TempDir) {
 #[tokio::test]
 async fn the_worker_tries_again_soon_after_a_failure(home: TempDir) {
     let path = home.path().join("threads.db");
-    let root = Cache::directory(&path);
+    let root = IndexDir::of(&path);
     std::fs::write(&root, "not a directory").unwrap();
     let db = AiSessionDatabase::open(&path).await.unwrap();
     db.append(&message_in(&sample_handle(), 1, "telescope")).await.unwrap();
