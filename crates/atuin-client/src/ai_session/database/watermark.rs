@@ -261,6 +261,7 @@ impl AiSessionDatabase {
             "DELETE FROM deleted_messages",
             "DELETE FROM deleted_tool_calls",
             "DELETE FROM deleted_threads",
+            "DELETE FROM harness_replay",
             "DELETE FROM session_terms",
             "DELETE FROM msg_meta",
             "DELETE FROM messages",

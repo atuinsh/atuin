@@ -811,6 +811,24 @@ impl AiSessionDatabase {
         Ok(())
     }
 
+    /// Records that a harness migration queued for replay, in their original order.
+    pub(super) async fn harness_replay(&self) -> Result<Vec<RecordId>, DbError> {
+        let ids: Vec<Vec<u8>> = db::query_scalar("SELECT id FROM harness_replay ORDER BY seq")
+            .fetch_all(self.db.pool())
+            .await
+            .checked(&self.damage)?;
+        ids.into_iter()
+            .map(|id| {
+                uuid::Uuid::from_slice(&id).map(RecordId).map_err(|_| DbError::InvalidRecordId)
+            })
+            .collect()
+    }
+
+    /// Regroups every session and clears the replay queue (see [`Self::finish_replay`]).
+    pub(super) async fn finish_harness_replay(&self) -> Result<(), DbError> {
+        self.write(Self::finish_replay).await
+    }
+
     /// Whether the database holds any session.
     pub async fn has_sessions(&self) -> Result<bool, DbError> {
         let found: bool = db::query_scalar("SELECT EXISTS (SELECT 1 FROM sessions)")
@@ -2248,6 +2266,7 @@ impl AiSessionDatabase {
             10 => Ok(HarnessKind::Hermes),
             11 => Ok(HarnessKind::Vibe),
             12 => Ok(HarnessKind::Antigravity),
+            13 => Ok(HarnessKind::Kimi),
             other => Err(DbError::UnknownHarness(other)),
         }
     }
@@ -6305,7 +6324,7 @@ mod tests {
     }
 
     /// The newest schema. Only a packed database runs migrations 14 and 15 on the way there.
-    const SCHEMA_VERSION: i64 = 19;
+    const SCHEMA_VERSION: i64 = 21;
 
     #[rstest]
     #[case::per_row(ContentFormat::PerRow)]

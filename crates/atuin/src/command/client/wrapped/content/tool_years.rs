@@ -200,6 +200,7 @@ pub const TOOL_YEARS: &[ToolYear] = &[
     tool("codex", 2025),
     tool("copilot", 2025),
     tool("gemini", 2025),
+    tool("kimi", 2025),
     // The Kiro CLI, which replaced the Amazon Q Developer CLI in November 2025.
     tool("kiro-cli", 2025),
     tool("opencode", 2025),
@@ -273,6 +274,7 @@ pub const fn harness_tool(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Copilot => Some("copilot"),
         HarnessKind::Grok => Some("grok"),
         HarnessKind::Hermes => Some("hermes"),
+        HarnessKind::Kimi => Some("kimi"),
         HarnessKind::Kiro => Some("kiro-cli"),
         HarnessKind::Omp => Some("omp"),
         HarnessKind::Opencode => Some("opencode"),
