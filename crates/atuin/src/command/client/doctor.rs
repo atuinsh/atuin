@@ -3,6 +3,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use atuin_client::database::Sqlite;
+use atuin_client::meta::MetaStore;
 use atuin_client::settings::{DbLocation, Settings, SyncMode};
 use atuin_common::path::{AbsPathBuf, PathExt};
 use atuin_common::shell::{Shell, shell_name};
@@ -244,6 +245,32 @@ impl SystemInfo {
     }
 }
 
+/// Describes how the configured sync target is authenticated.
+// This reads the raw token state instead of calling `resolve_sync_auth()`, which has side effects
+// (token migration cleanup) that a diagnostic command should not trigger.
+async fn auth_state(is_hub_sync: bool, meta: Option<&MetaStore>) -> &'static str {
+    let has_hub_token = match meta {
+        Some(m) => m
+            .hub_session_token()
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|t| atuin_client::meta::is_hub_token(&t)),
+        None => false,
+    };
+    let has_cli_token = match meta {
+        Some(m) => m.session_token().await.ok().flatten().is_some(),
+        None => false,
+    };
+
+    match (is_hub_sync, has_hub_token, has_cli_token) {
+        (true, true, _) => "Hub (authenticated)",
+        (true, false, true) => "Hub (legacy token \u{2014} run 'atuin login' to upgrade)",
+        (false, _, true) => "Self-hosted (authenticated)",
+        _ => "Not authenticated",
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct SyncInfo {
     pub auth_state: String,
@@ -255,33 +282,8 @@ struct SyncInfo {
 
 impl SyncInfo {
     pub async fn new(settings: &Settings) -> Self {
-        // Build auth state description from raw token state without calling
-        // resolve_sync_auth(), which has side effects (token migration cleanup)
-        // that a diagnostic command should not trigger.
         let meta = settings.meta_store().await.ok();
-        let has_hub_token = match &meta {
-            Some(m) => m
-                .hub_session_token()
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|t| atuin_client::meta::is_hub_token(&t)),
-            None => false,
-        };
-        let has_cli_token = match &meta {
-            Some(m) => m.session_token().await.ok().flatten().is_some(),
-            None => false,
-        };
-
-        let auth_state = if has_hub_token {
-            "Hub (authenticated)".into()
-        } else if settings.is_hub_sync() && has_cli_token {
-            "Hub (legacy token \u{2014} run 'atuin login' to upgrade)".into()
-        } else if !settings.is_hub_sync() && has_cli_token {
-            "Self-hosted (authenticated)".into()
-        } else {
-            "Not authenticated".into()
-        };
+        let auth_state = auth_state(settings.is_hub_sync(), meta).await.into();
 
         Self {
             auth_state,
@@ -487,9 +489,42 @@ pub async fn run(settings: &Settings) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
+    use std::time::Duration;
 
-    use super::BuildFeatures;
+    use atuin_client::meta::MetaStore;
+    use rstest::rstest;
+    use secrecy::SecretString;
+
+    use super::{BuildFeatures, auth_state};
+
+    const LEGACY: &str = "Hub (legacy token \u{2014} run 'atuin login' to upgrade)";
+
+    #[rstest]
+    #[case::self_hosted(false, false, true, "Self-hosted (authenticated)")]
+    #[case::self_hosted_with_leftover_hub_token(false, true, true, "Self-hosted (authenticated)")]
+    #[case::self_hosted_with_only_a_hub_token(false, true, false, "Not authenticated")]
+    #[case::self_hosted_logged_out(false, false, false, "Not authenticated")]
+    #[case::hub(true, true, false, "Hub (authenticated)")]
+    #[case::hub_with_both_tokens(true, true, true, "Hub (authenticated)")]
+    #[case::hub_with_only_a_legacy_token(true, false, true, LEGACY)]
+    #[case::hub_logged_out(true, false, false, "Not authenticated")]
+    #[tokio::test]
+    async fn auth_state_follows_the_sync_target(
+        #[case] is_hub_sync: bool,
+        #[case] hub_token: bool,
+        #[case] cli_token: bool,
+        #[case] expected: &str,
+    ) {
+        let meta = MetaStore::in_memory(Duration::from_secs(1)).await.unwrap();
+        if hub_token {
+            meta.save_hub_session(&SecretString::from("atapi_test"), None).await.unwrap();
+        }
+        if cli_token {
+            meta.save_session(&SecretString::from("test-session")).await.unwrap();
+        }
+
+        assert_eq!(auth_state(is_hub_sync, Some(&meta)).await, expected);
+    }
 
     #[rstest]
     #[case::plain_name("client", cfg!(feature = "client"))]
