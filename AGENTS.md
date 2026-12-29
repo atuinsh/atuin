@@ -171,6 +171,8 @@ Comments:
 - Criterion, in each crate's `benches/`. Buildkite runs them through CodSpeed, which comments on the
   PR.
 - Keep the inputs deterministic: use fixed seeds and timestamps.
+  `atuin_common::test_utils::corpus` generates shell commands.
+- Add each new benchmark to the build command of the Benchmarks step in `.buildkite/pipeline.yml`.
 - Put the full name in the benchmark ID, because CodSpeed leaves out the name of a Criterion group.
   Start with the crate and the feature. For example, `daemon_search/10000_lines/global/git`.
 - CodSpeed simulates the CPU and leaves out system calls. Benchmark only CPU-bound code there, and

@@ -62,12 +62,15 @@ impl DbError {
         match self {
             // Values that Atuin didn't write.
             Self::UnknownHarness(_) | Self::InvalidRecordId | Self::InvalidAtuinId => true,
-            Self::Query(err) => matches!(
-                err,
-                sqlx::Error::ColumnDecode { .. }
-                    | sqlx::Error::Decode(_)
-                    | sqlx::Error::RowNotFound
-            ),
+            Self::Query(err)
+            | Self::Migrate(MigrateError::Execute(err) | MigrateError::ExecuteMigration(err, _)) => {
+                matches!(
+                    err,
+                    sqlx::Error::ColumnDecode { .. }
+                        | sqlx::Error::Decode(_)
+                        | sqlx::Error::RowNotFound
+                )
+            }
             Self::Write(err) => matches!(
                 err,
                 rusqlite::Error::FromSqlConversionFailure(..)

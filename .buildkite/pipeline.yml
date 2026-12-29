@@ -359,7 +359,7 @@ steps:
       - *restore
       - *toolchain
       - *save-toolchain
-      - 'section ":hammer: Build the benchmarks" cargo codspeed build -p atuin-daemon --bench search'
+      - 'section ":hammer: Build the benchmarks" cargo codspeed build -p atuin-client -p atuin-daemon -p atuin-history --bench client --bench search --bench smart_sort'
       # Simulation counts instructions and cache misses, so the load on the
       # agent doesn't affect the results.
       - 'section ":chart_with_upwards_trend: codspeed run" codspeed run --mode simulation -- cargo codspeed run'

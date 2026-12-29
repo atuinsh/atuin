@@ -624,6 +624,21 @@ async fn a_damaged_database_is_replaced(
     }
 }
 
+#[rstest]
+#[tokio::test]
+async fn an_unreadable_list_of_migrations_is_damage(#[future(awt)] machine: Machine) {
+    machine.turn_on().await;
+    {
+        let conn = rusqlite::Connection::open(machine.packed()).unwrap();
+        conn.execute("UPDATE _sqlx_migrations SET checksum = 1", []).unwrap();
+    }
+
+    Damaged::use_until_sound(&machine).await;
+
+    assert_eq!(machine.files().state().unwrap(), SmolqliteState::Off);
+    machine.assert_rebuilds("after the damage").await;
+}
+
 /// Using a damaged database the way the daemon and the commands do.
 struct Damaged;
 

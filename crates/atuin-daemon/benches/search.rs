@@ -12,14 +12,11 @@ use std::num::NonZeroU64;
 
 use atuin_client::history::History;
 use atuin_common::path::DisplayRichExt as _;
+use atuin_common::test_utils::corpus::Corpus;
 use atuin_daemon::search::{IndexFilterMode, SearchIndex};
 use criterion::{Criterion, criterion_group, criterion_main};
 use easy_cast::Conv;
 use jiff::{SignedDuration, Timestamp};
-
-mod corpus;
-
-use corpus::Corpus;
 
 /// How many lines of history to index.
 ///

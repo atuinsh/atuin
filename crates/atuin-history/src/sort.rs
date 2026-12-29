@@ -12,6 +12,7 @@ pub fn sort(query: &str, input: Vec<History>) -> Vec<History> {
     // We also need to balance sorting db-side with sorting here. SQLite can do a lot,
     // but some things are just much easier/more doable in Rust.
 
+    let now = jiff::Timestamp::now().as_second();
     let mut scored = input
         .into_iter()
         .map(|h| {
@@ -25,7 +26,6 @@ pub fn sort(query: &str, input: Vec<History>) -> Vec<History> {
             };
 
             // calculate how long ago the history was, in seconds
-            let now = jiff::Timestamp::now().as_second();
             let time = h.timestamp.as_second();
             let diff = std::cmp::max(1, now - time); // no /0 please
 

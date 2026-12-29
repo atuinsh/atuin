@@ -17,6 +17,7 @@ pub struct Corpus(u64);
 
 impl Corpus {
     /// The seed is non-zero because xorshift never leaves the zero state.
+    #[must_use]
     pub const fn new(seed: NonZeroU64) -> Self {
         Self(seed.get())
     }
