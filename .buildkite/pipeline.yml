@@ -320,10 +320,49 @@ steps:
       - *restore
       - *toolchain
       - *save-toolchain
-      # All features, and the union of what `cargo clippy` (lib + bins) and
-      # `cargo clippy --tests` lint, in one run. This also type-checks
+      # All features, and the union of what `cargo clippy` (lib + bins),
+      # `cargo clippy --tests` and `cargo clippy --benches` lint, in one run.
+      # No other step builds the benchmarks on every PR. This also type-checks
       # everything `cargo check --all-features` did.
-      - 'section ":paperclip: clippy (all features; lib, bins, tests)" cargo clippy --all-features --lib --bins --tests -- -D warnings'
+      - 'section ":paperclip: clippy (all features; lib, bins, tests, benches)" cargo clippy --all-features --lib --bins --tests --benches -- -D warnings'
+      - *prune
+      - *save-target
+
+  # CodSpeed comments on the PR with how its benchmarks compare to main's. The
+  # step passes even when a benchmark got slower. Only the nightly builds
+  # measure main here, so a PR is compared to a main of up to a day ago.
+  - label: ":chart_with_upwards_trend: Benchmarks"
+    key: benchmarks
+    # Not mono: CodSpeed's token is for atuinsh/atuin. Not forks: they must not
+    # get the token.
+    if: |
+      pipeline.slug == "atuin" && !build.pull_request.repository.fork &&
+        (build.pull_request.id != null || build.branch == pipeline.default_branch)
+    if_changed:
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "crates/atuin-client/**"
+      - "crates/atuin-common/**"
+      - "crates/atuin-daemon/**"
+      - "crates/atuin-domain/**"
+      - "crates/atuin-history/**"
+      - ".buildkite/pipeline.yml"
+      - ".buildkite/scripts/toolchain.sh"
+    agents: *linux-large
+    timeout_in_minutes: 45
+    secrets:
+      CODSPEED_TOKEN: CODSPEED_TOKEN
+    env:
+      CARGO_TOOLS: codspeed
+    command:
+      - *restore
+      - *toolchain
+      - *save-toolchain
+      - 'section ":hammer: Build the benchmarks" cargo codspeed build -p atuin-daemon --bench search'
+      # Simulation counts instructions and cache misses, so the load on the
+      # agent doesn't affect the results.
+      - 'section ":chart_with_upwards_trend: codspeed run" codspeed run --mode simulation -- cargo codspeed run'
       - *prune
       - *save-target
 

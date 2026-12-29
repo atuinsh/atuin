@@ -6,7 +6,8 @@
 #                    "none" for steps that only run prebuilt tests
 #   RUST_COMPONENTS  extra rustup components, e.g. "clippy"
 #   CARGO_TOOLS      prebuilt tools to install: "nextest", "deny", "bktec",
-#                    and "pnpm" (with Node) for a build with --all-features
+#                    "codspeed" (Linux only), and "pnpm" (with Node) for a
+#                    build with --all-features
 #   APT_PACKAGES     extra apt packages on Linux (libssl-dev + pkg-config always)
 #   BREW_PACKAGES    Homebrew packages on macOS
 #
@@ -27,6 +28,12 @@ CARGO_DENY_SHA256=9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d
 BKTEC_VERSION=3.1.0
 BKTEC_LINUX_SHA256=05d1007c40afce8a58d73128c9725d7a1da05a084d34496ef6550e6c7d9ad03f
 BKTEC_MACOS_SHA256=b4cc70f051862144bf656e565e8b6dec6af2b98f3ebfe4c24a5feb5aa317b8cf
+# CodSpeed's runner, and the cargo subcommand that builds benchmarks for it.
+# The latter's version must match codspeed-criterion-compat's in Cargo.lock.
+CODSPEED_VERSION=5.8.3
+CODSPEED_SHA256=e0d80dd1e494946ad28fca1e028c54d7104ef2538258bdbb4671ebfcab79b137
+CARGO_CODSPEED_VERSION=6.2.0
+CARGO_CODSPEED_SHA256=3b1863f95f05e5285c01e23d078fdc22eee3479e0e39a57e129cd22bdbf26c4f
 # The ai-harness feature builds atuin's agent plugin (integrations/ai-harness)
 # from crates/atuin/build.rs with pnpm, which runs on Node.
 NODE_VERSION=24.22.3
@@ -109,6 +116,23 @@ for tool in ${CARGO_TOOLS:-}; do
       fetch_verified "https://github.com/buildkite/test-engine-client/releases/download/v${BKTEC_VERSION}/bktec_${BKTEC_VERSION}_${bktec_asset}" \
         "$bktec_sha256" "$CARGO_HOME/bin/bktec"
       chmod +x "$CARGO_HOME/bin/bktec"
+      ;;
+    codspeed)
+      codspeed_dir="codspeed-runner-x86_64-unknown-linux-musl"
+      fetch_verified "https://github.com/CodSpeedHQ/codspeed/releases/download/v${CODSPEED_VERSION}/${codspeed_dir}.tar.gz" \
+        "$CODSPEED_SHA256" /tmp/codspeed.tgz
+      tar -xzf /tmp/codspeed.tgz -C /tmp
+      mv "/tmp/${codspeed_dir}/codspeed" "$CARGO_HOME/bin/"
+      fetch_verified "https://github.com/CodSpeedHQ/codspeed-rust/releases/download/v${CARGO_CODSPEED_VERSION}/cargo-codspeed-x86_64-unknown-linux-musl" \
+        "$CARGO_CODSPEED_SHA256" "$CARGO_HOME/bin/cargo-codspeed"
+      chmod +x "$CARGO_HOME/bin/cargo-codspeed"
+      # The runner starts Valgrind through `setarch --addr-no-randomize`, which the
+      # seccomp filter of the hosted agents' container blocks. Valgrind lays out
+      # the memory of the benchmarks itself, so the counts are the same without it.
+      if ! setarch "$(uname -m)" --addr-no-randomize true 2>/dev/null; then
+        printf '%s\n' '#!/bin/sh' 'shift 2' 'exec "$@"' >"$TOOLS_BIN/setarch"
+        chmod +x "$TOOLS_BIN/setarch"
+      fi
       ;;
     pnpm)
       node_dir="$HOME/node-v${NODE_VERSION}-${node_asset}"

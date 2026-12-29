@@ -54,6 +54,8 @@ colored = "3"
 config = { version = "0.15", default-features = false, features = ["toml"] }
 const_format = "0.2"
 core-foundation = "0.10"
+# Criterion, unless `cargo codspeed` builds it. Then CodSpeed does the measuring.
+criterion = { package = "codspeed-criterion-compat", version = "6.2", default-features = false, features = ["cargo_bench_support"] }
 crossterm = "0.29"
 crypto_secretbox = "0.1"
 daemonix = "0.1"
@@ -338,6 +340,10 @@ debug-assertions = true
 # git URL because git-sourced patches break crates.io publishing. Drop this
 # once the change is upstreamed and released.
 axoasset = { path = "vendor/axoasset" }
+
+[workspace.lints.rust]
+# `cargo codspeed build` sets it.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(codspeed)"] }
 
 [workspace.lints.clippy]
 as_ptr_cast_mut = "warn"

@@ -89,7 +89,8 @@ screenshots gives the files to the person to drag in.
 - Derive boilerplate: `derive_more` (workspace dep) for `Display`, `From`, `Into`, `AsRef`, `Deref`, `Debug` on newtypes and simple enums. Prefer `derive_more` over manual `impl` when the formatting/conversion is a straight delegation. Use `thiserror` (not `derive_more`) for error types. Use `#[as_ref(str)]` on string newtypes for `AsRef<str>`.
 - Async: tokio. Client uses `current_thread`; server uses `multi_thread`.
 - `#![deny(unsafe_code)]` on client/common, `#![forbid(unsafe_code)]` on server.
-- Clippy: `pedantic` + `nursery` on main crate. CI enforces `-D warnings`, on both the default targets and `--tests`.
+- Clippy: `pedantic` + `nursery` on main crate. CI enforces `-D warnings`, on the default targets,
+  `--tests` and `--benches`.
 - Rustdoc: CI runs `cargo doc --document-private-items --no-deps --workspace` with `RUSTDOCFLAGS=-D warnings`. Broken intra-doc links fail the build.
 - Format: `cargo +nightly fmt`. `.rustfmt.toml` uses nightly-only options, so formatting requires the nightly toolchain even though the project builds on stable 1.101.0.
 - IDs: UUIDv7 (time-ordered), newtype wrappers (`HistoryId`, `RecordId`, `HostId`).
@@ -165,13 +166,29 @@ Comments:
 - Use `":memory:"` SQLite for unit tests needing a database.
 - Runner: `cargo nextest`.
 
+## Benchmarks
+
+- Criterion, in each crate's `benches/`. Buildkite runs them through CodSpeed, which comments on the
+  PR.
+- Keep the inputs deterministic: use fixed seeds and timestamps.
+- Put the full name in the benchmark ID, because CodSpeed leaves out the name of a Criterion group.
+  Start with the crate and the feature. For example, `daemon_search/10000_lines/global/git`.
+- CodSpeed simulates the CPU and leaves out system calls. Benchmark only CPU-bound code there, and
+  keep it to one thread.
+- Compare a change with a saved baseline:
+
+  ```sh
+  cargo bench -p atuin-daemon --bench search -- --save-baseline before
+  cargo bench -p atuin-daemon --bench search -- --baseline before
+  ```
+
 ## Build and check
 
 ```sh
 cargo build
 cargo test
 cargo clippy -- -D warnings
-cargo clippy --tests -- -D warnings
+cargo clippy --tests --benches -- -D warnings
 cargo +nightly fmt --check
 RUSTDOCFLAGS="-D warnings" cargo doc --document-private-items --no-deps --workspace
 ```
