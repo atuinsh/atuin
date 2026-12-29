@@ -13,6 +13,7 @@ use atuin_common::harnesstools::session::any::{
 use atuin_common::harnesstools::session::{
     AnyMessage, CaptureError, Checkpoint, RuntimeError, SessionEvent, SessionId, TitleChange,
 };
+use atuin_common::panic::PanicExt as _;
 use atuin_common::sync::BlockingPool;
 use futures::{FutureExt, Stream, StreamExt};
 use parking_lot::Mutex;
@@ -99,7 +100,7 @@ where
             }
             Err(panic) => {
                 tracing::error!(
-                    panic = atuin_common::panic::message(&*panic),
+                    panic = panic.message(),
                     ?kind,
                     ?delay,
                     "ai-session capture panicked; restarting it"
@@ -224,7 +225,7 @@ async fn capture(
                 };
                 if let Err(panic) = AssertUnwindSafe(line).catch_unwind().await {
                     tracing::error!(
-                        panic = atuin_common::panic::message(&*panic),
+                        panic = panic.message(),
                         ?kind,
                         %session,
                         "capturing an ai-session line panicked; passing over it"
@@ -926,7 +927,7 @@ mod tests {
             let fail = point == Point::CapturePushing
                 && self
                     .0
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                     .is_ok();
             Box::pin(async move {
                 if fail {

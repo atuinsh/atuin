@@ -8,6 +8,7 @@
 //! such an index as it is: the rows of a search come from SQLite, which leaves out a message that
 //! the snapshot doesn't hold yet.
 
+mod dir;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -17,7 +18,7 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use atuin_common::path::AbsPathBuf;
+pub(super) use dir::IndexDir;
 use itertools::Itertools as _;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension as _};
@@ -133,7 +134,7 @@ impl Commit {
         })
     }
 
-    fn path(&self, root: &Path) -> PathBuf {
+    fn path(&self, root: &IndexDir) -> PathBuf {
         root.join(format!("index-{}", self.directory))
     }
 
@@ -178,15 +179,6 @@ impl std::fmt::Debug for Cache {
 }
 
 impl Cache {
-    /// Where the index of the database at `path` is.
-    ///
-    /// SQLite follows a link to a database, so the index is beside the file that the link leads to.
-    pub(super) fn directory(path: &Path) -> PathBuf {
-        AbsPathBuf::canonicalize(path)
-            .map_or_else(|_| path.to_owned(), Into::into)
-            .with_added_extension("search")
-    }
-
     /// Let go of the index, whose files take up space for as long as they are open.
     pub(super) fn clear(&self) {
         *self.0.lock() = None;
@@ -217,7 +209,7 @@ impl Cache {
         let Some(path) = conn.path() else {
             return Ok(Snapshot::default());
         };
-        let directory = commit.path(&Self::directory(Path::new(path)));
+        let directory = commit.path(&IndexDir::of(Path::new(path)));
         match Index::open_in_dir(directory).and_then(|index| commit.open(&index)) {
             Ok(Some((held, segments))) => {
                 let snapshot = Snapshot {

@@ -66,7 +66,7 @@ impl SessionSync for Ccode {
 
     async fn is_live(&self, id: &str, _cwd: Option<&Path>) -> Liveness {
         let (sessions, id) = (sessions_dir(), id.to_owned());
-        tokio::task::spawn_blocking(move || {
+        crate::sync::spawn_blocking(move || {
             liveness(&sessions, &id, &Processes::here(), &pid_domain())
         })
         .await

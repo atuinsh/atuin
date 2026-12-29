@@ -741,12 +741,12 @@ mod writing {
             let call = wire::fields(wire::bytes(&tool, kind).unwrap()).unwrap();
             let result = wire::fields(wire::bytes(&call, 2).unwrap()).unwrap();
             let ended = result.first().unwrap().number;
-            tools.push((Some(kind), wire::string(&tool, 57).unwrap().clone(), ended));
+            tools.push((Some(kind), wire::string(&tool, 57).unwrap(), ended));
             if kind == 12 {
                 let call = wire::fields(wire::bytes(&tool, 12).unwrap()).unwrap();
                 let result = wire::fields(wire::bytes(&call, 2).unwrap()).unwrap();
                 let edited = wire::fields(wire::bytes(&result, 1).unwrap()).unwrap();
-                diffs.push(wire::string(&edited, 5).unwrap().clone());
+                diffs.push(wire::string(&edited, 5).unwrap());
             }
         }
         (tools, diffs)

@@ -16,6 +16,7 @@ use toml_edit::{DocumentMut, Item, Table, TableLike};
 use crate::harnesstools::InstallHookError;
 use crate::harnesstools::json_hooks::invokes_atuin_hook;
 use crate::path::{AbsPathBuf, PathBufExt as _};
+use crate::slice::ByteSliceExt as _;
 
 /// The events Codex runs atuin's hooks for, as `hooks.json` and the trust key name them.
 const EVENTS: &[(&str, &str)] = &[
@@ -185,7 +186,7 @@ fn hash(event: &str, matcher: &Value, command: &str) -> String {
     if !matcher.is_null() {
         hook.insert("matcher".to_owned(), matcher.clone());
     }
-    format!("sha256:{:x}", Sha256::digest(Value::Object(hook).to_string()))
+    format!("sha256:{}", Sha256::digest(Value::Object(hook).to_string()).to_hex())
 }
 
 #[cfg(test)]

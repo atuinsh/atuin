@@ -1,7 +1,21 @@
 __atuin_initialized=true
 
 if [[ -z "${ATUIN_SESSION:-}" || "${ATUIN_SHLVL:-}" != "$SHLVL" ]]; then
-    ATUIN_SESSION=$(atuin uuid)
+    # Build a UUIDv7 in-shell on Bash 5.1+ to avoid spawning `atuin uuid`.
+    # Stripping non-digits leaves microseconds in any decimal locale.
+    if ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))) && [[ -n ${EPOCHREALTIME-} && -n ${SRANDOM-} ]]; then
+        __atuin_us=${EPOCHREALTIME//[!0123456789]/}
+        __atuin_r=$SRANDOM
+        printf -v ATUIN_SESSION '%012x7%03x%02x%08x%06x' \
+            "$((10#$__atuin_us / 1000))" \
+            "$((__atuin_r & 0xfff))" \
+            "$(((__atuin_r >> 12 & 0x3f) | 0x80))" \
+            "$SRANDOM" \
+            "$((SRANDOM & 0xffffff))"
+        unset -v __atuin_us __atuin_r
+    else
+        ATUIN_SESSION=$(atuin uuid)
+    fi
     export ATUIN_SESSION
     export ATUIN_SHLVL=$SHLVL
 fi

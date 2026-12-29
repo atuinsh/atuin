@@ -41,6 +41,23 @@ fn fresh_history_list_is_empty_and_bootstraps_data_dir(env: FreshEnv) {
     assert!(!env.home().join(".config/atuin").exists());
 }
 
+/// `io::Write::write_fmt` panics when a `Display` fails, which a build with `panic = "abort"` can't
+/// catch.
+#[rstest]
+fn an_unknown_placeholder_is_an_error_and_not_a_panic(env: FreshEnv) {
+    std::fs::write(env.home().join(".bash_history"), "echo hello\n").unwrap();
+    env.run(&["import", "bash"]);
+
+    let mut command = env.atuin(&["history", "list", "--format", "{command} {bogus}"]);
+    command.env("ATUIN_SESSION", SESSION);
+    let out = Process::spawn(command).wait();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("format string caused a formatting error"), "stderr: {stderr}");
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+}
+
 #[rstest]
 #[case::import(false)]
 #[case::rebuild(true)]

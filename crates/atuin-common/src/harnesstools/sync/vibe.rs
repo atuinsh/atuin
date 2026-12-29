@@ -86,7 +86,7 @@ impl SessionSync for Vibe {
         let current = tokio::fs::read(dir.join("CURRENT")).await?;
         let modified = {
             let dir = dir.clone();
-            tokio::task::spawn_blocking(move || crate::fs::newest_modified(dir))
+            crate::sync::spawn_blocking(move || crate::fs::newest_modified(dir))
                 .await
                 .ok()
                 .flatten()

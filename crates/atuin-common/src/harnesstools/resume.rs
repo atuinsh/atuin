@@ -244,7 +244,7 @@ pub(crate) fn find_file(root: &Path, accept: impl Fn(&Path) -> bool) -> Option<P
 pub(crate) async fn blocking<T: Send + 'static>(
     search: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> Option<T> {
-    tokio::task::spawn_blocking(search).await.ok().flatten()
+    crate::sync::spawn_blocking(search).await.ok().flatten()
 }
 
 #[cfg(test)]

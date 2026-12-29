@@ -80,6 +80,10 @@ impl<W: Write> TerminalGuard<W> {
     }
 
     /// Takes the terminal over full screen again after [`TerminalGuard::suspend`].
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this guard, and ratatui's panic hook, end the raw mode that ratatui started"
+    )]
     pub fn resume(&mut self) -> io::Result<()> {
         enable_raw_mode()?;
         enter_full_screen(&mut self.out)?;

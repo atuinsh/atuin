@@ -12,8 +12,10 @@ use atuin_client::settings::{
     SearchMode, Settings, Shells, UiColumn,
 };
 use atuin_common::filter::Items;
+use atuin_common::panic::OnPanicAbort;
 use atuin_common::shell::Shell;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
+use atuin_common::terminal::{RawModeGuard, Writer};
 use atuin_common::userio::log::{Held, Message, Severity};
 use easy_cast::Conv;
 use eyre::Result;
@@ -22,7 +24,7 @@ use futures_util::{FutureExt, Stream, StreamExt as _};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ratatui::backend::{CrosstermBackend, FromCrossterm};
-use ratatui::crossterm::cursor::SetCursorStyle;
+use ratatui::crossterm::cursor::{SetCursorStyle, Show};
 use ratatui::crossterm::event::{self, Event, KeyEvent, MouseEvent};
 #[cfg(not(target_os = "windows"))]
 use ratatui::crossterm::event::{
@@ -37,8 +39,6 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Ta
 use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 use semver::Version;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-#[cfg(windows)]
-use windows_sys::Win32::System::Console::{GetConsoleOutputCP, SetConsoleOutputCP};
 
 use super::cursor::Cursor;
 use super::engines::{AnySearchEngine, SearchEngine, SearchState};
@@ -1799,95 +1799,6 @@ impl State {
     }
 }
 
-/// The writer used for terminal output - either stdout or /dev/tty
-enum TerminalWriter {
-    Stdout(std::io::Stdout),
-    #[cfg(unix)]
-    Tty(std::fs::File),
-    #[cfg(windows)]
-    ConOut(std::io::LineWriter<std::fs::File>, u32),
-}
-
-impl TerminalWriter {
-    #[cfg(windows)]
-    const CP_UTF8: u32 = 65001;
-
-    fn new() -> std::io::Result<Self> {
-        let stdout = stdout();
-        if stdout.is_terminal() {
-            return Ok(TerminalWriter::Stdout(stdout));
-        }
-
-        // If stdout is not a terminal (e.g., captured by command substitution),
-        // fall back to /dev/tty so the TUI can still render.
-        // This allows usage like: VAR=$(atuin search -i)
-        #[cfg(unix)]
-        {
-            Ok(TerminalWriter::Tty(
-                std::fs::File::options().read(true).write(true).open("/dev/tty")?,
-            ))
-        }
-
-        // On Windows, use CONOUT$ which is the equivalent of /dev/tty, but this
-        // requires setting the current console output code page to UTF-8 for the
-        // TUI to render properly. We'll set it back to its previous value upon exit.
-        #[cfg(windows)]
-        {
-            let file = std::fs::File::options().read(true).write(true).open("CONOUT$")?;
-
-            let initial_console_output_cp = unsafe { GetConsoleOutputCP() };
-            if initial_console_output_cp != Self::CP_UTF8 {
-                unsafe {
-                    SetConsoleOutputCP(Self::CP_UTF8);
-                }
-            }
-
-            Ok(TerminalWriter::ConOut(std::io::LineWriter::new(file), initial_console_output_cp))
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Interactive mode requires a terminal",
-        ))
-    }
-}
-
-impl Write for TerminalWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            TerminalWriter::Stdout(stdout) => stdout.write(buf),
-            #[cfg(unix)]
-            TerminalWriter::Tty(file) => file.write(buf),
-            #[cfg(windows)]
-            TerminalWriter::ConOut(writer, _) => writer.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            TerminalWriter::Stdout(stdout) => stdout.flush(),
-            #[cfg(unix)]
-            TerminalWriter::Tty(file) => file.flush(),
-            #[cfg(windows)]
-            TerminalWriter::ConOut(writer, _) => writer.flush(),
-        }
-    }
-}
-
-impl Drop for TerminalWriter {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        if let TerminalWriter::ConOut(_, initial_console_output_cp) = self
-            && *initial_console_output_cp != Self::CP_UTF8
-        {
-            unsafe {
-                SetConsoleOutputCP(*initial_console_output_cp);
-            }
-        }
-    }
-}
-
 /// Screen state captured from atuin pty-proxy's screen server.
 #[cfg(unix)]
 struct SavedScreen {
@@ -1999,16 +1910,24 @@ fn restore_popup_area(saved: &SavedScreen, popup_rect: Rect, scroll_offset: u16)
 }
 
 struct Stdout {
-    writer: TerminalWriter,
+    writer: Writer,
     inline_mode: bool,
     no_mouse: bool,
+    _on_abort: OnPanicAbort,
+    _raw_mode: RawModeGuard,
 }
 
 impl Stdout {
     pub fn new(inline_mode: bool, no_mouse: bool) -> std::io::Result<Self> {
-        terminal::enable_raw_mode()?;
+        let raw_mode = RawModeGuard::enable()?;
+        let on_abort = OnPanicAbort::new(Box::new(move || {
+            if let Ok(mut writer) = Writer::new() {
+                // Logging could wait for a lock that the panicking thread holds.
+                Self::restore(&mut writer, inline_mode, no_mouse, |_, _| {});
+            }
+        }));
 
-        let mut writer = TerminalWriter::new()?;
+        let mut writer = Writer::new()?;
 
         if !inline_mode {
             execute!(writer, terminal::EnterAlternateScreen)?;
@@ -2034,36 +1953,48 @@ impl Stdout {
             writer,
             inline_mode,
             no_mouse,
+            _on_abort: on_abort,
+            _raw_mode: raw_mode,
         })
+    }
+
+    /// Undo what [`Self::new`] did to the terminal, except for raw mode, telling `on_error` of each
+    /// step that failed.
+    fn restore(
+        writer: &mut Writer,
+        inline_mode: bool,
+        no_mouse: bool,
+        on_error: impl Fn(&'static str, std::io::Error),
+    ) {
+        #[cfg(not(target_os = "windows"))]
+        if let Err(e) = execute!(writer, PopKeyboardEnhancementFlags) {
+            on_error("pop keyboard enhancement flags", e);
+        }
+
+        if !inline_mode && let Err(e) = execute!(writer, terminal::LeaveAlternateScreen) {
+            on_error("leave alt screen mode", e);
+        }
+
+        if !no_mouse && let Err(e) = execute!(writer, event::DisableMouseCapture) {
+            on_error("disable mouse capture", e);
+        }
+
+        if let Err(e) = execute!(writer, event::DisableBracketedPaste) {
+            on_error("disable bracketed paste", e);
+        }
+
+        // Ratatui hides the cursor on some screens, and shows it again only as it drops.
+        if let Err(e) = execute!(writer, Show) {
+            on_error("show the cursor", e);
+        }
     }
 }
 
 impl Drop for Stdout {
     fn drop(&mut self) {
-        #[cfg(not(target_os = "windows"))]
-        if let Err(e) = execute!(self.writer, PopKeyboardEnhancementFlags) {
-            tracing::error!(?e, "Failed to pop keyboard enhancement flags");
-        }
-
-        if !self.inline_mode
-            && let Err(e) = execute!(self.writer, terminal::LeaveAlternateScreen)
-        {
-            tracing::error!(?e, "Failed to leave alt screen mode");
-        }
-
-        if !self.no_mouse
-            && let Err(e) = execute!(self.writer, event::DisableMouseCapture)
-        {
-            tracing::error!(?e, "Failed to disable mouse capture");
-        }
-
-        if let Err(e) = execute!(self.writer, event::DisableBracketedPaste) {
-            tracing::error!(?e, "Failed to disable bracketed paste");
-        }
-
-        if let Err(e) = terminal::disable_raw_mode() {
-            tracing::error!(?e, "Failed to disable raw mode");
-        }
+        Self::restore(&mut self.writer, self.inline_mode, self.no_mouse, |failed, e| {
+            tracing::error!(?e, "Failed to {failed}");
+        });
     }
 }
 

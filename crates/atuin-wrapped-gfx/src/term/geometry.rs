@@ -145,8 +145,8 @@ pub fn place(
 pub fn cell_from(size: WindowSize) -> Option<CellSize> {
     let px = size.px?;
     Some(CellSize {
-        width: NonZeroU16::new(px.width().get() / size.grid.cols.get())?,
-        height: NonZeroU16::new(px.height().get() / size.grid.rows.get())?,
+        width: NonZeroU16::new(px.width().get() / size.grid.cols)?,
+        height: NonZeroU16::new(px.height().get() / size.grid.rows)?,
     })
 }
 

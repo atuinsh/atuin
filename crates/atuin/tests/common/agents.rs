@@ -199,8 +199,7 @@ pub struct Transcript {
 fn tick() -> Timestamp {
     static LAST: AtomicI64 = AtomicI64::new(0);
     let now = Timestamp::now().as_millisecond();
-    let last =
-        LAST.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(now.max(last + 1)));
+    let last = LAST.try_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(now.max(last + 1)));
     let ms = now.max(last.unwrap() + 1);
     Timestamp::from_millisecond(ms).unwrap()
 }
@@ -1788,8 +1787,9 @@ fn secs(at: Timestamp) -> f64 {
 }
 
 fn sha256_hex(text: impl AsRef<[u8]>) -> String {
+    use atuin_common::slice::ByteSliceExt as _;
     use sha2::Digest as _;
-    format!("{:x}", sha2::Sha256::digest(text.as_ref()))
+    sha2::Sha256::digest(text.as_ref()).to_hex()
 }
 
 /// What `hermes [-p <profile>] atuin import <file>` does with atuin's plugin installed, as the

@@ -14,7 +14,9 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 #[must_use]
 pub fn parent_runs_code_from_args() -> bool {
     let pid = Pid::from_u32(std::os::unix::process::parent_id());
-    let mut system = System::new();
+    let Ok(mut system) = System::new() else {
+        return false;
+    };
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         false,

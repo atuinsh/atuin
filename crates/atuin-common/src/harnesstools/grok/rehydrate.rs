@@ -68,7 +68,7 @@ pub async fn rehydrate(session: &RehydrateSession) -> Result<PathBuf, RehydrateE
         return Err(RehydrateError::AlreadyExists(store));
     }
     let (root, grok_home, session) = (default_root(), super::home(), session.clone());
-    tokio::task::spawn_blocking(move || rehydrate_into(&root, &grok_home, &session))
+    crate::sync::spawn_blocking(move || rehydrate_into(&root, &grok_home, &session))
         .await
         .map_err(|err| RehydrateError::Other(err.to_string()))?
 }

@@ -776,7 +776,7 @@ impl History {
     ///     .command("ls -la")
     ///     .cwd("/home/user")
     ///     .session("018deb6e8287781f9973ef40e0fde76b")
-    ///     .cmd_origin(atuin_domain::record::CmdOrigin::try_from("computer:ellie").unwrap())
+    ///     .cmd_origin("computer:ellie".parse::<atuin_domain::record::CmdOrigin>().unwrap())
     ///     .build()
     ///     .into();
     /// ```
@@ -1069,7 +1069,7 @@ mod tests {
         command: "git status".to_owned(),
         cwd: "/Users/conrad.ludgate/Documents/code/atuin".to_owned(),
         session: "b97d9a306f274473a203d2eba41f9457".to_owned(),
-        cmd_origin: CmdOrigin::try_from("fvfg936c0kpf:conrad.ludgate").unwrap(),
+        cmd_origin: "fvfg936c0kpf:conrad.ludgate".parse::<CmdOrigin>().unwrap(),
         author: "conrad.ludgate".to_owned(),
         intent: None,
         deleted_at: None,
@@ -1084,7 +1084,7 @@ mod tests {
         command: "git status".to_owned(),
         cwd: "/Users/conrad.ludgate/Documents/code/atuin".to_owned(),
         session: "b97d9a306f274473a203d2eba41f9457".to_owned(),
-        cmd_origin: CmdOrigin::try_from("fvfg936c0kpf:conrad.ludgate").unwrap(),
+        cmd_origin: "fvfg936c0kpf:conrad.ludgate".parse::<CmdOrigin>().unwrap(),
         author: "conrad.ludgate".to_owned(),
         intent: None,
         deleted_at: Some("2023-11-19T20:18:00+00:00".parse::<Timestamp>().unwrap()),
@@ -1099,7 +1099,7 @@ mod tests {
         command: "git status".to_owned(),
         cwd: "/Users/conrad.ludgate/Documents/code/atuin".to_owned(),
         session: "b97d9a306f274473a203d2eba41f9457".to_owned(),
-        cmd_origin: CmdOrigin::try_from("fvfg936c0kpf:conrad.ludgate").unwrap(),
+        cmd_origin: "fvfg936c0kpf:conrad.ludgate".parse::<CmdOrigin>().unwrap(),
         author: "claude".to_owned(),
         intent: Some("check repository status".to_owned()),
         deleted_at: None,
@@ -1150,7 +1150,7 @@ mod tests {
             command: "git status".to_owned(),
             cwd: "/Users/conrad.ludgate/Documents/code/atuin".to_owned(),
             session: "b97d9a306f274473a203d2eba41f9457".to_owned(),
-            cmd_origin: CmdOrigin::try_from("fvfg936c0kpf:conrad.ludgate").unwrap(),
+            cmd_origin: "fvfg936c0kpf:conrad.ludgate".parse::<CmdOrigin>().unwrap(),
             author: "conrad.ludgate".to_owned(),
             intent: Some("sample intent".to_owned()),
             deleted_at: Some(jiff::Timestamp::from_second(1_784_080_673).unwrap()),

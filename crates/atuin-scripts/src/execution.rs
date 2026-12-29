@@ -72,6 +72,7 @@ pub fn template_variables(script: &Script) -> Result<HashSet<String>> {
 }
 
 /// Build a [`tokio::process::Command`] for `program` that runs with `child_umask`, if given.
+#[cfg_attr(windows, allow(unused_mut, reason = "only Unix sets the umask"))]
 fn script_command(
     program: impl AsRef<OsStr>,
     child_umask: Option<Umask>,

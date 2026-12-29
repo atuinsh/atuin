@@ -554,16 +554,26 @@ impl AiSessionDatabase {
         let db = Sqlite::builder(path.as_os_str())
             .restrict_permissions()
             .page_size(PAGE_SIZE)
+            // `Self::close` does it for a packed database, which has to be closed for sure before
+            // the daemon can replace it.
+            .optimize_on_close(format == ContentFormat::PerRow)
             .open()
             .await?;
         // The pool opening it checked the path is UTF-8, and created the file.
         let location = path.to_string_lossy().into_owned();
         let damage = Damage::of(format, path);
-        let writer = Writer::open(&location, damage.clone())?;
+        // On an error, close the database before the caller can move the file aside, which Windows
+        // refuses while it is open.
+        let writer = match Writer::open(&location, damage.clone()) {
+            Ok(writer) => writer,
+            Err(err) => {
+                db.close().await;
+                return Err(err);
+            }
+        };
         let reader = Reader::new(location, false, damage.clone());
         let db = Self::from_sqlite(db, format, Some(writer.clone()), reader, damage);
         if let Err(err) = db.migrate().await {
-            // Before the caller can move the file aside, which Windows refuses while it is open.
             db.close().await;
             return Err(match err {
                 DbError::Migrate(
@@ -595,6 +605,12 @@ impl AiSessionDatabase {
         }
         if let Some(indexer) = self.indexer.and_then(Arc::into_inner) {
             indexer.stop().await;
+        }
+        if self.format == ContentFormat::Smolqlite
+            && self.writer.is_some()
+            && let Err(err) = db::query("PRAGMA optimize").execute(self.db.pool()).await
+        {
+            warn!(?err, "failed to optimize the threads database");
         }
         self.db.close().await;
     }

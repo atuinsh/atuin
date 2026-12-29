@@ -27,6 +27,7 @@ use sqlx::SqliteConnection;
 use sqlx::sqlite::SqliteConnectOptions;
 
 use crate::db::{query_as, query_scalar};
+use crate::slice::ByteSliceExt as _;
 
 /// A blob's id: the SHA-256 of its data.
 pub type BlobId = [u8; 32];
@@ -37,12 +38,7 @@ const BLOB_KEY: &str = "agentKv:blob:";
 /// `id` as the store writes it: lowercase hex.
 #[must_use]
 pub fn hex(id: &BlobId) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(64);
-    for b in id {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    id.to_hex()
 }
 
 /// A blob id written as hex.

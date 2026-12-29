@@ -39,7 +39,7 @@ mod tests {
 
     proptest! {
         /// `atuin config get` prints a string that `atuin config set` wrote as the string itself,
-        /// even when toml_edit writes it as a literal or multi-line string.
+        /// even when `toml_edit` writes it as a literal or multi-line string.
         #[test]
         fn a_string_reads_back_as_set(value in any::<String>()) {
             let config = super::super::update_config("", [("key", Value::from(value.as_str()))])

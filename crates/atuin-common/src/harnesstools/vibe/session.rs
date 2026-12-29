@@ -90,6 +90,7 @@ use crate::harnesstools::session::{
     Sessions, WatchError,
 };
 use crate::path::PathBufExt as _;
+use crate::slice::ByteSliceExt as _;
 use crate::sync::BlockingPool;
 
 /// The store's directory under the session root.
@@ -569,7 +570,7 @@ pub(crate) fn revision(meta: &[u8], transcript: &[u8]) -> String {
         digest.update(bytes);
         digest.update(b"\0");
     }
-    format!("{:x}", digest.finalize())
+    digest.finalize().to_hex()
 }
 
 /// How many of the rows atuin wrote to the legacy folder `dir` its version `revision` holds;

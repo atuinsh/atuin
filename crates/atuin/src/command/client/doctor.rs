@@ -178,7 +178,9 @@ impl ShellInfo {
     pub fn new() -> Self {
         // TODO: rework to use atuin_common::Shell
 
-        let sys = System::new_all();
+        let Ok(sys) = System::new_all() else {
+            return Self::unknown();
+        };
 
         let Some(process) = get_current_pid().ok().and_then(|pid| sys.process(pid)) else {
             return Self::unknown();
@@ -225,8 +227,8 @@ impl SystemInfo {
     pub fn new() -> Self {
         let disks = Disks::new_with_refreshed_list();
         let disks = disks
-            .list()
             .iter()
+            .flat_map(|disks| disks.iter())
             .map(|d| DiskInfo {
                 name: d.name().to_os_string().into_string().unwrap(),
                 filesystem: d.file_system().to_os_string().into_string().unwrap(),
@@ -234,9 +236,9 @@ impl SystemInfo {
             .collect();
 
         Self {
-            os: System::name().unwrap_or_else(|| "unknown".to_string()),
+            os: System::name().unwrap_or_else(|_| "unknown".to_string()),
             arch: System::cpu_arch().nonempty_or_else(|| "unknown".into()),
-            version: System::os_version().unwrap_or_else(|| "unknown".to_string()),
+            version: System::os_version().unwrap_or_else(|_| "unknown".to_string()),
             disks,
         }
     }

@@ -4,17 +4,18 @@
 //!
 //! Also the picker's input: [`Events`] reads terminal events on a thread of its own.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use atuin_common::terminal::{RawModeGuard, Writer};
 use crossterm::event::Event;
 #[cfg(not(target_os = "windows"))]
 use crossterm::event::{
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
-use crossterm::{event, execute, terminal};
+use crossterm::{cursor, event, execute, terminal};
 use parking_lot::{Mutex, Once};
 use tokio::sync::mpsc;
 
@@ -88,48 +89,6 @@ impl Drop for Events {
     }
 }
 
-/// Stdout, or `/dev/tty` when stdout is captured (`cmd=$(atuin threads resume)`).
-enum Writer {
-    Stdout(io::Stdout),
-    #[cfg(unix)]
-    Tty(std::fs::File),
-}
-
-impl Writer {
-    fn new() -> io::Result<Self> {
-        let stdout = io::stdout();
-        if stdout.is_terminal() {
-            return Ok(Self::Stdout(stdout));
-        }
-        #[cfg(unix)]
-        {
-            Ok(Self::Tty(std::fs::File::options().read(true).write(true).open("/dev/tty")?))
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(Self::Stdout(stdout))
-        }
-    }
-}
-
-impl Write for Writer {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Stdout(s) => s.write(buf),
-            #[cfg(unix)]
-            Self::Tty(f) => f.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Stdout(s) => s.flush(),
-            #[cfg(unix)]
-            Self::Tty(f) => f.flush(),
-        }
-    }
-}
-
 /// How the terminal was set up, while it is: what a panic has to undo.
 static SETUP: Mutex<Option<(bool, bool)>> = Mutex::new(None);
 
@@ -149,12 +108,15 @@ fn restore_on_panic() {
                 && let Ok(mut writer) = Writer::new()
             {
                 restore(&mut writer, inline_mode, no_mouse);
+                // The guard's drop would come after the report.
+                let _ = terminal::disable_raw_mode();
             }
             previous(info);
         }));
     });
 }
 
+/// Undo what [`TuiStdout::new`] did to the terminal, except for raw mode.
 fn restore(writer: &mut Writer, inline_mode: bool, no_mouse: bool) {
     #[cfg(not(target_os = "windows"))]
     let _ = execute!(writer, PopKeyboardEnhancementFlags);
@@ -165,20 +127,22 @@ fn restore(writer: &mut Writer, inline_mode: bool, no_mouse: bool) {
         let _ = execute!(writer, event::DisableMouseCapture);
     }
     let _ = execute!(writer, event::DisableBracketedPaste);
-    let _ = terminal::disable_raw_mode();
+    // Ratatui hides the cursor on some screens, and shows it again only as it drops.
+    let _ = execute!(writer, cursor::Show);
 }
 
 pub struct TuiStdout {
     writer: Writer,
     inline_mode: bool,
     no_mouse: bool,
+    _raw_mode: RawModeGuard,
 }
 
 impl TuiStdout {
     pub fn new(inline_mode: bool, no_mouse: bool) -> io::Result<Self> {
         restore_on_panic();
         *SETUP.lock() = Some((inline_mode, no_mouse));
-        terminal::enable_raw_mode()?;
+        let raw_mode = RawModeGuard::enable()?;
         let mut writer = Writer::new()?;
         if !inline_mode {
             execute!(writer, terminal::EnterAlternateScreen)?;
@@ -200,6 +164,7 @@ impl TuiStdout {
             writer,
             inline_mode,
             no_mouse,
+            _raw_mode: raw_mode,
         })
     }
 }

@@ -272,40 +272,29 @@ pub fn print_list(
     let flush_each_line = print0;
 
     let tz = tz.time_zone();
+    let mut entry = String::new();
     for history in iterator {
         let fh = FmtHistory {
             history,
             cmd_format: CmdFormat::for_output(&w),
             tz: &tz,
         };
-        let args = parsed_fmt.with_args(&fh);
-
-        // Check for formatting errors before attempting to write
-        if let Err(err) = args.status() {
-            userio::log::error!("history-output-failed", error = err.to_string());
+        // Formatted on its own first, because `io::Write::write_fmt` panics when a `Display` fails,
+        // as it does for a placeholder that doesn't exist.
+        entry.clear();
+        if fmt::write(&mut entry, format_args!("{}{entry_terminator}", parsed_fmt.with_args(&fh)))
+            .is_err()
+        {
+            userio::log::error!("history-format-error");
+            userio::log::info!("history-format-error-special-chars");
+            userio::log::info!("history-format-error-check-syntax");
             std::process::exit(1);
         }
-
-        let write_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            write!(w, "{args}{entry_terminator}")
-        }));
-
-        match write_result {
-            Ok(Ok(())) => {
-                // Write succeeded
-            }
-            Ok(Err(err)) => {
-                if err.kind() != io::ErrorKind::BrokenPipe {
-                    userio::log::error!("history-output-write-failed", error = err.to_string());
-                    std::process::exit(1);
-                }
-            }
-            Err(_) => {
-                userio::log::error!("history-format-error");
-                userio::log::info!("history-format-error-special-chars");
-                userio::log::info!("history-format-error-check-syntax");
-                std::process::exit(1);
-            }
+        if let Err(err) = w.write_all(entry.as_bytes())
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            userio::log::error!("history-output-write-failed", error = err.to_string());
+            std::process::exit(1);
         }
         if flush_each_line {
             check_for_write_errors(w.flush());
@@ -1412,7 +1401,7 @@ mod tests {
                 command: "git status".to_owned(),
                 cwd: "/tmp/repo".to_owned(),
                 session: "session-id".to_owned(),
-                cmd_origin: CmdOrigin::try_from("host:ellie").unwrap(),
+                cmd_origin: "host:ellie".parse::<CmdOrigin>().unwrap(),
                 author: "claude".to_owned(),
                 intent: Some("inspect repository state".to_owned()),
                 deleted_at: None,

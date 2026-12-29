@@ -235,7 +235,7 @@ mod tests {
         fn into_importer(self) -> Mcfly {
             Mcfly {
                 pool: self.pool,
-                cmd_origin: CmdOrigin::try_from("box:user").unwrap(),
+                cmd_origin: "box:user".parse::<CmdOrigin>().unwrap(),
             }
         }
 
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(history.command, "cargo build");
         assert_eq!(history.cwd, "/home/user");
         assert_eq!(history.exit, 101);
-        assert_eq!(history.cmd_origin, CmdOrigin::try_from("box:user").unwrap());
+        assert_eq!(history.cmd_origin, "box:user".parse::<CmdOrigin>().unwrap());
     }
 
     #[rstest]
