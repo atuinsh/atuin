@@ -262,9 +262,55 @@ zune-core.opt-level = 3
 # The profile that 'cargo dist' will build with
 [profile.dist]
 inherits = "release"
+opt-level = "z"
 lto = "fat"
 strip = "symbols"
 codegen-units = 1
+
+# The hot paths. If these are at "z" too, decrypting the record store takes 50% longer and imports
+# take 10% longer.
+[profile.dist.package]
+atuin-client.opt-level = 3
+atuin-common.opt-level = 3
+atuin-domain.opt-level = 3
+atuin-history.opt-level = 3
+atuin-pty-proxy.opt-level = 3
+atuin-vt100.opt-level = 3
+atuin-vte.opt-level = 3
+atuin-wrapped-gfx.opt-level = 3
+libsqlite3-sys.opt-level = 3
+sqlx-core.opt-level = 3
+sqlx-sqlite.opt-level = 3
+smolqlite.opt-level = 3
+fjall.opt-level = 3
+lsm-tree.opt-level = 3
+chacha20.opt-level = 3
+blake2.opt-level = 3
+rusty_paseto.opt-level = 3
+rusty_paserk.opt-level = 3
+base64.opt-level = 3
+frizbee.opt-level = 3
+memchr.opt-level = 3
+regex.opt-level = 3
+regex-automata.opt-level = 3
+regex-syntax.opt-level = 3
+aho-corasick.opt-level = 3
+zstd.opt-level = 3
+zstd-safe.opt-level = 3
+zstd-sys.opt-level = 3
+serde.opt-level = 3
+serde_core.opt-level = 3
+serde_json.opt-level = 3
+rmp.opt-level = 3
+rmp-serde.opt-level = 3
+tokio.opt-level = 3
+hashbrown.opt-level = 3
+bytes.opt-level = 3
+smallvec.opt-level = 3
+uuid.opt-level = 3
+time.opt-level = 3
+unicode-segmentation.opt-level = 3
+unicode-width.opt-level = 3
 
 [profile.profiling]
 inherits = "dist"
