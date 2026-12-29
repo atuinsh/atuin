@@ -46,7 +46,7 @@ pub enum AtuinCmd {
     #[couture(category = "advanced")]
     PtyProxy(atuin_pty_proxy::PtyProxy),
 
-    // Plumbing: every shell init calls `atuin uuid` to seed ATUIN_SESSION; not for interactive use.
+    // Plumbing: seeds ATUIN_SESSION for shells that don't make their own; not for interactive use.
     #[command(hide = true, about = fl!("cmd-uuid"))]
     Uuid,
 
