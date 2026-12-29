@@ -363,6 +363,12 @@ const fn code_words_starting_with(first: u8) -> &'static [&'static str] {
 /// The number of characters on each side of a number in which a code word counts.
 const CODE_WORD_REACH: usize = 40;
 
+/// How many times [`scrub_one_time_codes`] reads a text at most.
+///
+/// Ordinary text settles after two passes. The limit keeps the work linear for a page that is
+/// crafted so that each pass reveals only one more code.
+const MAX_CODE_PASSES: usize = 16;
+
 /// Replaces the one-time login codes in `text` with [`ONE_TIME_CODE`].
 ///
 /// A code is a run of 4 to 8 digits that a code word such as "verification" or "login"
@@ -370,7 +376,20 @@ const CODE_WORD_REACH: usize = 40;
 /// word right before it, or "is your" and a code word after it. Messages, notifications, and
 /// mail carry such codes, and they must not leave capture.
 #[must_use]
-pub fn scrub_one_time_codes(text: String) -> String {
+pub fn scrub_one_time_codes(mut text: String) -> String {
+    // Replacing a code can reveal another one: in "482913PIN", "PIN" becomes a word of its own
+    // only once the digits before it are gone.
+    for _ in 0..MAX_CODE_PASSES {
+        let Some(scrubbed) = replace_codes(&text) else {
+            break;
+        };
+        text = scrubbed;
+    }
+    text
+}
+
+/// Replaces the codes that are recognizable in `text` as it stands. `None` when there are none.
+fn replace_codes(text: &str) -> Option<String> {
     let mut scrubbed: Option<String> = None;
     let mut copied = 0;
     let mut at = 0;
@@ -379,9 +398,9 @@ pub fn scrub_one_time_codes(text: String) -> String {
             at += 1;
             continue;
         }
-        let Scan { code, next } = scan_number(&text, at);
+        let Scan { code, next } = scan_number(text, at);
         at = next;
-        let Some(code) = code.filter(|code| has_code_word(&text, code)) else {
+        let Some(code) = code.filter(|code| has_code_word(text, code)) else {
             continue;
         };
         let scrubbed = scrubbed.get_or_insert_with(|| String::with_capacity(text.len()));
@@ -389,13 +408,9 @@ pub fn scrub_one_time_codes(text: String) -> String {
         scrubbed.push_str(ONE_TIME_CODE);
         copied = code.end;
     }
-    match scrubbed {
-        Some(mut scrubbed) => {
-            scrubbed.push_str(&text[copied..]);
-            scrubbed
-        }
-        None => text,
-    }
+    let mut scrubbed = scrubbed?;
+    scrubbed.push_str(&text[copied..]);
+    Some(scrubbed)
 }
 
 /// The byte range of a code candidate, including its letter prefix.
@@ -999,6 +1014,14 @@ mod tests {
     #[case::two_codes(
         "Code 111111, then code 222222",
         "Code [one-time code], then code [one-time code]"
+    )]
+    #[case::adjacent_codes(
+        "codeéloginis yourG-482913PIN,,#G-482913G-482913",
+        "codeéloginis [one-time code]PIN,,#[one-time code][one-time code]"
+    )]
+    #[case::code_word_within_reach_after_a_long_prefix(
+        "code 771204 abcdefghijklmnopqrstuvwxyz-482913 5512",
+        "code [one-time code] [one-time code] [one-time code]"
     )]
     #[case::at_start_and_end("123456 code 654321", "[one-time code] code [one-time code]")]
     #[case::mixed_case("YOUR VeRiFiCaTiOn is 482913", "YOUR VeRiFiCaTiOn is [one-time code]")]
