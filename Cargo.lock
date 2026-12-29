@@ -510,6 +510,7 @@ dependencies = [
 name = "atuin-common"
 version = "18.29.0"
 dependencies = [
+ "aho-corasick",
  "arboard",
  "async-stream",
  "base64 0.23.1",

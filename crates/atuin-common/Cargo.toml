@@ -51,6 +51,7 @@ test-utils = []
 unicode = ["dep:unicode-width", "dep:unicode-segmentation"]
 
 [dependencies]
+aho-corasick = { workspace = true }
 async-stream = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
