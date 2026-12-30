@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use atuin_client::database::Sqlite;
-use atuin_client::history::{History, HistoryId, ShellSession};
+use atuin_client::history::{AuthorPattern, History, HistoryId, ShellSession};
 use atuin_common::filter::OrFilter;
 use easy_cast::Conv;
 use fixedbitset::FixedBitSet;
@@ -91,6 +91,8 @@ pub struct PendingSearch {
     session: ShellSession,
     /// The index that the search began on.
     index: IndexIdentity,
+    /// The author filter of that index. The database query applies the same filter.
+    authors: OrFilter<Vec<AuthorPattern>>,
     /// The shell filter of that index. The database query applies the same filter.
     shells: OrFilter<Vec<String>>,
     /// The [changes](SearchIndex::changes) of that index when the search began.
@@ -111,6 +113,7 @@ impl PendingSearch {
             limit,
             session,
             index: index.identity.clone(),
+            authors: index.settings.authors.clone(),
             shells: index.settings.shells.clone(),
             changes: index.changes,
         }
@@ -130,6 +133,7 @@ impl PendingSearch {
                         "flooring to a second stays in range: Timestamp::MIN is a whole second",
                     ),
                 self.session.start,
+                self.authors.as_slice_filter(),
                 self.shells.as_slice_filter(),
             )
             .await

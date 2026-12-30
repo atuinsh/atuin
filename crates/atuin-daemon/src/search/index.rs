@@ -1,9 +1,9 @@
 //! The search index. A [`SearchIndex`] holds the commands that searches match against. A
 //! [`SharedSearchIndex`] shares a [`SearchIndex`] between tasks.
 
-use atuin_client::history::History;
+use atuin_client::history::{AuthorPattern, History, all_user_author_filter};
 use atuin_client::settings::Search;
-use atuin_common::filter::OrFilter;
+use atuin_common::filter::{Items, OrFilter};
 
 mod core;
 mod shared;
@@ -17,6 +17,8 @@ pub use shared::{AddPermit, RebuildSettings, RebuiltIndex, SharedSearchIndex};
 pub struct SearchIndexSettings {
     /// The multipliers used when computing frecency.
     pub frecency_multipliers: FrecencyMultipliers,
+    /// Controls which authors' commands are included.
+    pub authors: OrFilter<Vec<AuthorPattern>>,
     /// Controls which shells' commands are included.
     pub shells: OrFilter<Vec<String>>,
 }
@@ -26,21 +28,29 @@ impl SearchIndexSettings {
     ///
     /// It leaves out:
     ///
-    /// * entries that an agent ran
+    /// * entries from authors that it doesn't include
     /// * tombstones from older versions, which have `deleted_at` set
     /// * entries from shells that it doesn't include
     fn includes(&self, history: &History) -> bool {
-        !history.is_agent()
+        self.includes_author(history)
             && history.deleted_at.is_none()
             && self.shells.contains(history.shell.as_deref().unwrap_or_default())
+    }
+
+    fn includes_author(&self, history: &History) -> bool {
+        match self.authors.items() {
+            Items::All => true,
+            Items::Some(authors) => authors.iter().any(|author| author.matches(history)),
+        }
     }
 }
 
 impl Default for SearchIndexSettings {
-    /// The default frecency multipliers, with every shell included.
+    /// The default frecency multipliers, with every shell included and agents left out.
     fn default() -> Self {
         Self {
             frecency_multipliers: FrecencyMultipliers::default(),
+            authors: all_user_author_filter().to_vec_filter(),
             shells: OrFilter::all(),
         }
     }

@@ -1,8 +1,10 @@
 use atuin_client::history::ShellSession;
+use atuin_common::path::DisplayRichExt;
 use lasso::{Rodeo, Spur};
 use uuid::Uuid;
 
 use crate::search::index::core::{CommandData, SearchIndex, SessionPreload};
+use crate::search::{FilterMode, SearchContext};
 
 /// Filter mode for search queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +56,27 @@ impl CompiledFilter<'_> {
 }
 
 impl IndexFilterMode {
+    /// The filter for `mode` in `context`. Without a context, every mode is global.
+    #[must_use]
+    pub fn new(mode: FilterMode, context: Option<&SearchContext>) -> Self {
+        let Some(context) = context else {
+            return Self::Global;
+        };
+        let directory = |dir: &str| dir.display_rich().trailing_slash(true).to_string();
+        match mode {
+            FilterMode::Global => Self::Global,
+            FilterMode::Directory => Self::Directory(directory(&context.cwd)),
+            // Fall back to the directory outside of a repository.
+            FilterMode::Workspace => context.vcs_root.as_deref().map_or_else(
+                || Self::Directory(directory(&context.cwd)),
+                |root| Self::Workspace(directory(root)),
+            ),
+            FilterMode::Host => Self::Host(context.hostname.clone()),
+            FilterMode::Session => Self::Session(context.session_id.clone()),
+            FilterMode::SessionPreload => Self::SessionPreload(context.session_id.clone()),
+        }
+    }
+
     /// "Compile" this filter for `index` by interning and parsing its strings.
     ///
     /// A [`Self::SessionPreload`] filter needs a database query first if its session isn't cached.

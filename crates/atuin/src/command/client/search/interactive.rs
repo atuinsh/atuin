@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use atuin_client::database::{Context, Sqlite, current_context};
 use atuin_client::history::store::HistoryStore;
-use atuin_client::history::{History, HistoryId};
+use atuin_client::history::{AuthorPattern, History, HistoryId};
 use atuin_client::settings::{
     CursorStyle, ExitMode, FilterMode, KeymapMode, PreviewStrategy, RequestedSearchMode,
-    SearchMode, Settings, UiColumn,
+    SearchMode, Settings, Shells, UiColumn,
 };
+use atuin_common::filter::OrFilter;
 use atuin_common::panic::OnPanicAbort;
 use atuin_common::shell::Shell;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
@@ -1927,7 +1928,7 @@ fn compute_popup_placement(
 
 // for now, it works. But it'd be great if it were more easily readable, and
 // modular. I'd like to add some more stats and stuff at some point
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity, clippy::too_many_arguments)]
 pub async fn history(
     query: &[String],
     settings: &Arc<Settings>,
@@ -1935,6 +1936,8 @@ pub async fn history(
     history_store: &HistoryStore,
     theme: &Theme,
     held: &Held,
+    authors: OrFilter<Vec<AuthorPattern>>,
+    shells: Shells,
 ) -> Result<String> {
     let inline_height = if settings.shell_up_key_binding {
         settings.inline_height_shell_up_key_binding.unwrap_or(settings.inline_height)
@@ -2096,7 +2099,8 @@ pub async fn history(
             filter_mode: default_filter_mode,
             context: initial_context.clone(),
             custom_context: None,
-            shells: settings.search.shells.clone(),
+            authors,
+            shells,
         },
         engine: engines::engine(search_mode_state.mode(), settings),
         search_mode_state,
@@ -2539,7 +2543,7 @@ mod tests {
     use std::sync::Arc;
 
     use atuin_client::database::Context;
-    use atuin_client::history::History;
+    use atuin_client::history::{History, all_user_author_filter};
     #[cfg(unix)]
     use atuin_client::settings::RequestedSearchMode;
     use atuin_client::settings::{
@@ -2612,6 +2616,7 @@ mod tests {
                     vcs_root: None,
                 },
                 custom_context: None,
+                authors: all_user_author_filter().to_vec_filter(),
                 shells: Shells::all(),
             },
             engine: engines::engine(SearchMode::Fuzzy, &Arc::new(Settings::utc())),

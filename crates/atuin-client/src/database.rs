@@ -27,7 +27,7 @@ use super::ordering;
 use super::settings::{Dialect, FilterMode, SearchMode, Settings};
 use crate::history::{
     AuthorKind, AuthorPattern, CommandRuns, FirstAgentCommand, HistoryId, HistoryImported,
-    HistoryStats, KNOWN_AGENTS, ShellSession, all_agent_author_filter, all_user_author_filter,
+    HistoryStats, KNOWN_AGENTS, ShellSession, all_agent_author_filter,
 };
 
 #[derive(Clone)]
@@ -1064,16 +1064,16 @@ impl Sqlite {
             .boxed())
     }
 
-    /// Get each distinct user-run command that was run at or after `since` and was also run before
-    /// `before`.
+    /// Get each distinct command that was run at or after `since` and was also run before `before`.
     ///
-    /// Only considers user-run commands that match the given shell filter. Returns a vector of
+    /// Only considers runs that match the given author and shell filters. Returns a vector of
     /// command strings.
     #[instrument(level = "trace", skip_all, err)]
     pub async fn commands_run_since_and_before(
         &self,
         since: Timestamp,
         before: Timestamp,
+        authors: OrFilter<&[AuthorPattern]>,
         shells: OrFilter<&[String]>,
     ) -> Result<Vec<String>> {
         let (Ok(since), Ok(before)) =
@@ -1090,7 +1090,7 @@ impl Sqlite {
             .and_where("command = h.command")
             .and_where_lt("timestamp", before)
             .and_where_is_null("deleted_at");
-        apply_author_filter(&mut earlier, all_user_author_filter());
+        apply_author_filter(&mut earlier, authors);
         apply_shell_filter(&mut earlier, shells);
         let earlier =
             earlier.sql().expect("bug in commands_run_since_and_before query. please report");
@@ -1104,7 +1104,7 @@ impl Sqlite {
             .and_where_ge("timestamp", since)
             .and_where_is_null("deleted_at")
             .and_where(format!("EXISTS ({earlier})"));
-        apply_author_filter(&mut sql, all_user_author_filter());
+        apply_author_filter(&mut sql, authors);
         apply_shell_filter(&mut sql, shells);
         let sql = sql.sql().expect("bug in commands_run_since_and_before query. please report");
 
@@ -1185,6 +1185,22 @@ impl Sqlite {
         db::query_as::<_, History>(sqlx::AssertSqlSafe(query))
             .bind(command)
             .fetch(self.sqlite.pool())
+    }
+
+    /// Stream every live entry that matches both filters, in no particular order.
+    #[must_use = "the stream reads nothing until polled"]
+    pub fn history_matching(
+        &self,
+        authors: OrFilter<&[AuthorPattern]>,
+        shells: OrFilter<&[String]>,
+    ) -> BoxStream<'_, Result<History>> {
+        let mut sql = SqlBuilder::select_from("history");
+        sql.field(HISTORY_COLUMNS).and_where_is_null("deleted_at");
+        apply_author_filter(&mut sql, authors);
+        apply_shell_filter(&mut sql, shells);
+        let sql = sql.sql().expect("bug in history matching query. please report");
+
+        db::query_as::<_, History>(sqlx::AssertSqlSafe(sql)).fetch(self.sqlite.pool())
     }
 
     /// The time of the first live command that each agent ran, over all of history.
@@ -1717,12 +1733,15 @@ mod test {
 
     /// A command is returned only if it has a counting run at or after `since`. It must also have a
     /// counting run before `before`. A single run between the two bounds counts for both. Runs by
-    /// an agent, runs in another shell, and deleted runs don't count.
+    /// another author, runs in another shell, and deleted runs don't count.
     #[rstest]
-    #[case::same_bound(0, &["before_and_after"])]
-    #[case::since_earlier(30, &["before_and_after", "between"])]
+    #[case::same_bound(all_user_author_filter(), 0, &["before_and_after"])]
+    #[case::since_earlier(all_user_author_filter(), 30, &["before_and_after", "between"])]
+    #[case::agents(all_agent_author_filter(), 30, &[])]
+    #[case::every_author(OrFilter::all(), 0, &["agent_before", "before_and_after"])]
     #[tokio::test]
     async fn commands_run_since_and_before_needs_a_counting_run_on_each_side(
+        #[case] authors: OrFilter<&[AuthorPattern]>,
         #[case] since_secs_before: u64,
         #[case] expected: &[&str],
         #[future] empty_db: Sqlite,
@@ -1760,8 +1779,10 @@ mod test {
         }
 
         let shells = OrFilter::from_list(vec!["zsh".to_string()]).unwrap();
-        let mut commands =
-            db.commands_run_since_and_before(since, start, shells.as_slice_filter()).await.unwrap();
+        let mut commands = db
+            .commands_run_since_and_before(since, start, authors, shells.as_slice_filter())
+            .await
+            .unwrap();
         commands.sort_unstable();
         assert_eq!(commands, expected);
     }

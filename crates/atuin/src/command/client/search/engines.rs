@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use atuin_client::database::{Context, DbSearchMode, OptFilters, Sqlite};
-use atuin_client::history::{History, HistoryId, all_user_author_filter};
+use atuin_client::history::{AuthorPattern, History, HistoryId};
 use atuin_client::settings::{FilterMode, SearchMode, Settings, Shells};
+use atuin_common::filter::OrFilter;
 use enum_dispatch::enum_dispatch;
 use eyre::Result;
 use futures_util::{Stream, TryStreamExt as _};
@@ -36,6 +37,7 @@ pub struct SearchState {
     pub filter_mode: FilterMode,
     pub context: Context,
     pub custom_context: Option<HistoryId>,
+    pub authors: OrFilter<Vec<AuthorPattern>>,
     pub shells: Shells,
 }
 
@@ -53,7 +55,7 @@ impl SearchState {
             "",
             &OptFilters {
                 limit: Some(i64::from(RECENT_LIMIT)),
-                authors: all_user_author_filter(),
+                authors: self.authors.as_slice_filter(),
                 shells: shells.as_filter(),
                 ..Default::default()
             },

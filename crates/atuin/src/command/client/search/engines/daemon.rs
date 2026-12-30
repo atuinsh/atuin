@@ -5,7 +5,10 @@ use atuin_client::history::{History, HistoryId, all_user_author_filter};
 use atuin_client::settings::Settings;
 use atuin_common::string::StrExt as _;
 use atuin_daemon::client::{FromSettingsError, SearchClient, SearchParams};
-use atuin_daemon::search::truncate_query;
+use atuin_daemon::search::{
+    FrecencyMultipliers, IndexFilterMode, RESULTS_LIMIT, SearchIndex, SearchIndexSettings,
+    truncate_query,
+};
 use easy_cast::Conv;
 use eyre::Result;
 use tracing::{Level, debug, instrument, span};
@@ -70,8 +73,33 @@ impl LazyClient {
     }
 }
 
+/// A search index in this process, loaded the first time that it is needed.
+///
+/// The daemon's index leaves out commands that agents ran. A search for other authors uses this one,
+/// so that it matches and ranks the way the daemon does.
+#[derive(Default)]
+struct LocalIndex(Option<SearchIndex>);
+
+impl LocalIndex {
+    /// Get an index with `settings`, loading it from `db` unless the current one has them already.
+    #[instrument(skip_all, level = Level::TRACE, name = "get_local_index", err)]
+    async fn get(&mut self, settings: SearchIndexSettings, db: &Sqlite) -> Result<&SearchIndex> {
+        let index = match self.0.take() {
+            Some(index) if *index.settings() == settings => index,
+            _ => SearchIndex::from_db(settings, db).await?,
+        };
+        Ok(self.0.insert(index))
+    }
+
+    /// Load the index again the next time that it is needed.
+    fn invalidate(&mut self) {
+        self.0 = None;
+    }
+}
+
 pub struct Search {
     client: LazyClient,
+    local_index: LocalIndex,
     settings: Arc<Settings>,
     query_id: u64,
 }
@@ -80,6 +108,7 @@ impl Search {
     pub fn new(settings: Arc<Settings>) -> Self {
         Search {
             client: LazyClient::default(),
+            local_index: LocalIndex::default(),
             settings,
             query_id: 0,
         }
@@ -112,7 +141,7 @@ impl Search {
                 state.input.as_str(),
                 OptFilters {
                     limit: Some(200),
-                    authors: all_user_author_filter(),
+                    authors: state.authors.as_slice_filter(),
                     shells: shells.as_filter(),
                     ..Default::default()
                 },
@@ -122,15 +151,69 @@ impl Search {
             .collect())
     }
 
+    /// Search the [`LocalIndex`] for the commands that `state.authors` ran.
+    async fn search_local_index(
+        &mut self,
+        state: &SearchState,
+        db: &Sqlite,
+    ) -> Result<Vec<History>> {
+        let ids = self.local_ids(state, db).await?;
+        let results = self.hydrate_from_db(db, &ids).await?;
+        if results.len() == ids.len() {
+            return Ok(results);
+        }
+
+        // The index holds only the latest run of each command. When that run is deleted, an older
+        // one takes its place, and only a new load can find it.
+        debug!("[local-index] a result was deleted, loading the index again");
+        self.local_index.invalidate();
+        let ids = self.local_ids(state, db).await?;
+        self.hydrate_from_db(db, &ids).await
+    }
+
+    /// The ids of the runs in the [`LocalIndex`] that match `state`, best match first.
+    async fn local_ids(&mut self, state: &SearchState, db: &Sqlite) -> Result<Vec<HistoryId>> {
+        let settings = SearchIndexSettings {
+            frecency_multipliers: FrecencyMultipliers::from(&self.settings.search),
+            authors: state.authors.clone(),
+            shells: state.shells.to_filter().to_vec_filter(),
+        };
+        let filter =
+            IndexFilterMode::new(state.filter_mode.into(), Some(&state.context.clone().into()));
+
+        let index = self.local_index.get(settings, db).await?;
+        let pending = match index.search(state.input.as_str(), &filter, RESULTS_LIMIT) {
+            Ok(ids) => return Ok(ids.collect()),
+            Err(pending) => pending,
+        };
+        let loaded = pending.load(db).await;
+        Ok(index.finish_search(loaded).collect())
+    }
+
     #[instrument(skip_all, level = Level::TRACE, name = "hydrate_from_db", fields(count = ids.len()))]
     async fn hydrate_from_db(&self, db: &Sqlite, ids: &[HistoryId]) -> Result<Vec<History>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let placeholders: Vec<String> = ids.iter().map(|id| format!("'{id}'")).collect();
         let sql_query = format!(
             "SELECT {} FROM history WHERE id IN ({})",
             atuin_client::database::HISTORY_COLUMNS,
             placeholders.join(",")
         );
-        Ok(db.query_history(&sql_query).await?)
+        let mut results = db.query_history(&sql_query).await?;
+
+        // Reorder to match the index's relevance ranking. `swap_remove` moves each hit out rather
+        // than cloning it; the scan stays O(n^2) but `ids` is capped at 200, where that beats a map.
+        Ok(span!(Level::TRACE, "reorder_results").in_scope(|| {
+            ids.iter()
+                .filter_map(|id| {
+                    let pos = results.iter().position(|h| h.id == *id)?;
+                    Some(results.swap_remove(pos))
+                })
+                .collect()
+        }))
     }
 
     /// Tell the daemon to build the search index.
@@ -153,6 +236,10 @@ impl SearchEngine for Search {
         if Self::contains_regex_pattern(&query) {
             debug!(query = %query, "[daemon-client] regex detected, falling back to db");
             return self.fallback_to_db_search(state, db).await;
+        }
+
+        if state.authors != all_user_author_filter() {
+            return self.search_local_index(state, db).await;
         }
 
         let query_id = self.next_query_id();
@@ -201,32 +288,15 @@ impl SearchEngine for Search {
             .await?;
         drop(span);
 
-        if ids.is_empty() {
-            debug!(query = %query, results = 0, "[daemon-client] empty results");
-            return Ok(Vec::new());
-        }
-
-        // Hydrate from local database.
-        let mut results = self.hydrate_from_db(db, &ids).await?;
-
-        // Reorder to match the daemon's relevance ranking. `swap_remove` moves each hit out rather
-        // than cloning it; the scan stays O(n^2) but `ids` is capped at 200, where that beats a map.
-        let ordered_results = span!(Level::TRACE, "reorder_results").in_scope(|| {
-            ids.iter()
-                .filter_map(|id| {
-                    let pos = results.iter().position(|h| h.id == *id)?;
-                    Some(results.swap_remove(pos))
-                })
-                .collect::<Vec<History>>()
-        });
+        let results = self.hydrate_from_db(db, &ids).await?;
 
         debug!(
             query = %query,
-            results = ordered_results.len(),
+            results = results.len(),
             "[daemon-client]"
         );
 
-        Ok(ordered_results)
+        Ok(results)
     }
 
     #[instrument(skip_all, level = Level::TRACE, name = "daemon_highlight")]
@@ -280,9 +350,188 @@ impl SearchEngine for Search {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
+    use std::time::Duration;
+
+    use atuin_client::database::Context;
+    use atuin_client::history::AuthorPattern;
+    use atuin_client::settings::{FilterMode, Shells};
+    use atuin_common::filter::OrFilter;
+    use atuin_domain::record::CmdOrigin;
+    use jiff::Timestamp;
+    use rstest::{fixture, rstest};
 
     use super::*;
+
+    /// The session of [`codex_state`].
+    const SESSION: &str = "0199b2f0aaaa7000800000000000000a";
+
+    #[fixture]
+    async fn db() -> Sqlite {
+        Sqlite::in_memory(Duration::from_secs(2)).await.unwrap()
+    }
+
+    /// An engine that fails if it needs the daemon.
+    #[fixture]
+    fn engine() -> Search {
+        let mut settings = Settings::utc();
+        settings.daemon.autostart = false;
+        Search::new(Arc::new(settings))
+    }
+
+    /// A search for the commands that Codex ran in Zsh.
+    #[fixture]
+    fn codex_state() -> SearchState {
+        SearchState {
+            input: String::new().into(),
+            filter_mode: FilterMode::Global,
+            context: Context {
+                session: SESSION.into(),
+                cwd: "/tmp".into(),
+                cmd_origin: CmdOrigin::default(),
+                host_id: "host".into(),
+                vcs_root: None,
+            },
+            custom_context: None,
+            authors: OrFilter::from_list(vec![AuthorPattern::from("codex")]).unwrap(),
+            shells: Shells::Fixed(OrFilter::from_list(vec!["zsh".to_owned()]).unwrap()),
+        }
+    }
+
+    /// A command that Codex ran in Zsh at `second`.
+    fn codex_run(command: &str, second: i64) -> History {
+        History::import()
+            .timestamp(Timestamp::from_second(second).unwrap())
+            .command(command)
+            .cwd("/tmp")
+            .author("codex")
+            .shell("zsh")
+            .build()
+            .into()
+    }
+
+    #[rstest]
+    #[case::fuzzy("gts", &["git status"])]
+    #[case::regex("r/^git s/", &["git status"])]
+    #[case::empty("", &["echo déjà", "echo noop", "git status"])]
+    #[case::accented("deja", &["echo déjà"])]
+    #[case::inverse_accented("!deja", &["echo noop", "git status"])]
+    #[case::whitespace(" ", &["echo déjà", "echo noop", "git status"])]
+    #[tokio::test]
+    async fn author_filter_keeps_the_daemons_matching(
+        #[case] query: &str,
+        #[case] expected: &[&str],
+        #[future(awt)] mut db: Sqlite,
+        mut engine: Search,
+        mut codex_state: SearchState,
+    ) {
+        for (command, author, shell) in [
+            ("git status", "codex", "zsh"),
+            ("git status bash", "codex", "bash"),
+            ("git status user", "alice", "zsh"),
+            ("git status claude", "claude", "zsh"),
+            ("echo noop", "codex", "zsh"),
+            ("echo déjà", "codex", "zsh"),
+        ] {
+            let mut history = codex_run(command, 0);
+            history.author = author.to_owned();
+            history.shell = Some(shell.to_owned());
+            db.save(&history).await.unwrap();
+        }
+
+        codex_state.input = query.to_owned().into();
+        let mut commands: Vec<_> = engine
+            .query(&codex_state, &mut db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|history| history.command)
+            .collect();
+        commands.sort();
+        assert_eq!(commands, expected);
+    }
+
+    #[rstest]
+    #[case::global(FilterMode::Global, &["git status here", "git status there"])]
+    #[case::directory(FilterMode::Directory, &["git status here"])]
+    #[case::session(FilterMode::Session, &["git status there"])]
+    #[case::session_preload(FilterMode::SessionPreload, &["git status here", "git status there"])]
+    #[tokio::test]
+    async fn author_filter_combines_with_the_filter_mode(
+        #[case] filter_mode: FilterMode,
+        #[case] expected: &[&str],
+        #[future(awt)] mut db: Sqlite,
+        mut engine: Search,
+        mut codex_state: SearchState,
+    ) {
+        db.save(&codex_run("git status here", 0)).await.unwrap();
+        let mut there = codex_run("git status there", 0);
+        there.cwd = "/there".to_owned();
+        there.session = SESSION.to_owned();
+        db.save(&there).await.unwrap();
+
+        codex_state.input = "gts".to_owned().into();
+        codex_state.filter_mode = filter_mode;
+        let mut commands: Vec<_> = engine
+            .query(&codex_state, &mut db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|history| history.command)
+            .collect();
+        commands.sort();
+        assert_eq!(commands, expected);
+    }
+
+    /// The limit applies after ranking. If the newest runs were taken first, `best` would be cut off:
+    /// as many newer commands match the query. One case matches better than those commands, and the
+    /// other was run more often.
+    #[rstest]
+    #[case::better_match("gts", 1)]
+    #[case::frequent("git status 000", 5)]
+    #[tokio::test]
+    async fn author_filter_ranks_before_the_limit(
+        #[case] best: &str,
+        #[case] runs: usize,
+        #[future(awt)] mut db: Sqlite,
+        mut engine: Search,
+        mut codex_state: SearchState,
+    ) {
+        // An older command comes first, so that the order of the rows can't put `best` on top.
+        let commands = std::iter::once("git status old".to_owned())
+            .chain(std::iter::repeat_n(best.to_owned(), runs))
+            .chain((1..=RESULTS_LIMIT).map(|i| format!("git status {i:03}")));
+        for (second, command) in (0..).zip(commands) {
+            db.save(&codex_run(&command, second)).await.unwrap();
+        }
+
+        codex_state.input = "gts".to_owned().into();
+        let results = engine.query(&codex_state, &mut db).await.unwrap();
+
+        assert_eq!(results.len(), RESULTS_LIMIT);
+        assert_eq!(results[0].command, best);
+    }
+
+    /// GUARD: the index is loaded once and holds only the latest run of each command. When the user
+    /// deletes that run, the command must stay in the results with its older run.
+    #[rstest]
+    #[tokio::test]
+    async fn author_filter_finds_the_older_run_of_a_deleted_command(
+        #[future(awt)] mut db: Sqlite,
+        mut engine: Search,
+        mut codex_state: SearchState,
+    ) {
+        let (older, latest) = (codex_run("git status", 0), codex_run("git status", 1));
+        db.save(&older).await.unwrap();
+        db.save(&latest).await.unwrap();
+        codex_state.input = "gts".to_owned().into();
+
+        let before = engine.query(&codex_state, &mut db).await.unwrap();
+        assert_eq!(before, std::slice::from_ref(&latest));
+
+        db.delete(latest).await.unwrap();
+        let after = engine.query(&codex_state, &mut db).await.unwrap();
+        assert_eq!(after, [older]);
+    }
 
     /// Regression test: the daemon truncates queries before frizbee sees
     /// them, but highlighting used the raw input — a pasted query with an

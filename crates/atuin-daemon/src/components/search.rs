@@ -13,7 +13,6 @@ use atuin_client::history::HistoryId;
 use atuin_client::settings::Settings;
 use atuin_common::filter::OrFilter;
 use atuin_common::futures::Backoff;
-use atuin_common::path::DisplayRichExt;
 use atuin_common::shell::Shell;
 use eyre::Result;
 use futures::StreamExt;
@@ -27,12 +26,11 @@ use crate::output_capture::OutputStore;
 use crate::search::search_server::{Search as SearchSvc, SearchServer};
 use crate::search::{
     FilterMode, FrecencyMultipliers, IndexFilterMode, OutputSearchLine, OutputSearchMatch,
-    PrepareIndexRequest, PrepareIndexResponse, RebuildIndexRequest, RebuildIndexResponse,
-    RebuiltIndex, SearchCommandOutputRequest, SearchIndex, SearchIndexSettings, SearchRequest,
-    SearchResponse, SharedSearchIndex,
+    PrepareIndexRequest, PrepareIndexResponse, RESULTS_LIMIT, RebuildIndexRequest,
+    RebuildIndexResponse, RebuiltIndex, SearchCommandOutputRequest, SearchIndex,
+    SearchIndexSettings, SearchRequest, SearchResponse, SharedSearchIndex,
 };
 
-const RESULTS_LIMIT: usize = 200;
 /// How often to rebuild the frecency map (in seconds).
 const FRECENCY_REFRESH_INTERVAL_SECS: u64 = 60;
 /// How long daemon startup waits for [`startup_shell`] before falling back to an "all" filter.
@@ -87,6 +85,7 @@ impl SearchComponent {
         Self::with_settings(SearchIndexSettings {
             frecency_multipliers,
             shells,
+            ..SearchIndexSettings::default()
         })
     }
 
@@ -377,7 +376,7 @@ impl SearchSvc for SearchGrpcService {
                 );
 
                 // Convert proto FilterMode + context to IndexFilterMode
-                let index_filter = convert_filter_mode(filter_mode, proto_context.as_ref());
+                let index_filter = IndexFilterMode::new(filter_mode, proto_context.as_ref());
 
                 // An empty list in `SearchRequest::shells` means "all".
                 let shells = OrFilter::from_list(search_req.shells).unwrap_or_default();
@@ -500,33 +499,5 @@ impl SearchSvc for SearchGrpcService {
             });
 
         Ok(Response::new(Box::pin(matches)))
-    }
-}
-
-/// Convert proto FilterMode and context to IndexFilterMode.
-fn convert_filter_mode(
-    mode: FilterMode,
-    context: Option<&crate::search::SearchContext>,
-) -> IndexFilterMode {
-    match (mode, context) {
-        (FilterMode::Global, _) => IndexFilterMode::Global,
-        (FilterMode::Directory, Some(ctx)) => {
-            IndexFilterMode::Directory(ctx.cwd.display_rich().trailing_slash(true).to_string())
-        }
-        (FilterMode::Workspace, Some(ctx)) => {
-            if let Some(ref vcs_root) = ctx.vcs_root {
-                IndexFilterMode::Workspace(vcs_root.display_rich().trailing_slash(true).to_string())
-            } else {
-                // Fall back to directory if no repo root
-                IndexFilterMode::Directory(ctx.cwd.display_rich().trailing_slash(true).to_string())
-            }
-        }
-        (FilterMode::Host, Some(ctx)) => IndexFilterMode::Host(ctx.hostname.clone()),
-        (FilterMode::Session, Some(ctx)) => IndexFilterMode::Session(ctx.session_id.clone()),
-        (FilterMode::SessionPreload, Some(ctx)) => {
-            IndexFilterMode::SessionPreload(ctx.session_id.clone())
-        }
-        // If no context provided, fall back to global
-        _ => IndexFilterMode::Global,
     }
 }
