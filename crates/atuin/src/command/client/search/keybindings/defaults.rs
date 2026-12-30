@@ -349,6 +349,7 @@ pub fn default_inspector_keymap(settings: &Settings, keys: &Keys) -> Keymap {
     km.bind(key("ctrl-["), Action::Exit);
     km.bind(key("tab"), Action::ReturnSelection);
     km.bind(key("ctrl-o"), Action::ToggleTab);
+    km.bind(key("ctrl-y"), Action::Copy);
 
     // Prefix key: ctrl-<prefix_char> → enter prefix mode
     let prefix_char = keys.prefix.chars().next().unwrap_or('a');
@@ -704,6 +705,7 @@ mod tests {
     #[case::session("s", 0, 0, 0, 10, Action::InspectSession)]
     #[case::stats("t", 0, 0, 0, 10, Action::InspectStats)]
     #[case::output("o", 0, 0, 0, 10, Action::InspectOutput)]
+    #[case::ctrl_y_copies("ctrl-y", 0, 0, 0, 10, Action::Copy)]
     #[case::ctrl_d_deletes("ctrl-d", 0, 0, 0, 10, Action::Delete)]
     #[case::up_inspects_previous("up", 0, 0, 0, 10, Action::InspectPrevious)]
     #[case::down_inspects_next("down", 0, 0, 0, 10, Action::InspectNext)]

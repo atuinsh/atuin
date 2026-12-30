@@ -32,6 +32,7 @@ start pty-proxy.
 Press ++ctrl+o++ in search to open the
 [inspector](../configuration/key-binding.md#inspector), pick a run, and press
 ++enter++ (or ++o++) to open its output. Colours and formatting are kept.
+Press ++ctrl+y++ to copy the captured output as plain text.
 
 ### From the command line
 

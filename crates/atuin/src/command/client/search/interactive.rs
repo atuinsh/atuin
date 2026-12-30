@@ -2194,6 +2194,12 @@ pub async fn history(
                         had_input |= whats_new::dismisses(&event);
                         match app.handle_input(settings, &event) {
                             InputAction::Continue => {},
+                            InputAction::Copy(_) if app.tab_index == 1
+                                && app.inspecting_state.browser.view == InspectorView::Output => {
+                                if let Some(text) = app.inspecting_state.browser.output_to_copy() {
+                                    copy_to_clipboard(&text);
+                                }
+                            },
                             InputAction::DeleteInspecting => {
                                 if let Some(id) = app.inspecting_state.current {
                                     if let Some(entry) = db.load(id).await? {
@@ -2438,10 +2444,8 @@ pub async fn history(
                 // No results, e.g. the query matches nothing.
                 None
             };
-            if let Some(cmd) = cmd
-                && let Err(e) = atuin_common::clipboard::copy(&cmd)
-            {
-                tracing::warn!(?e, "failed to copy to clipboard");
+            if let Some(cmd) = cmd {
+                copy_to_clipboard(&cmd);
             }
             Ok(String::new())
         }
@@ -2459,6 +2463,12 @@ pub async fn history(
         | InputAction::SwitchContext(_) => {
             unreachable!("should have been handled!")
         }
+    }
+}
+
+fn copy_to_clipboard(text: &str) {
+    if let Err(e) = atuin_common::clipboard::copy(text) {
+        tracing::warn!(?e, "failed to copy to clipboard");
     }
 }
 

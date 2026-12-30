@@ -365,6 +365,7 @@ By default, **Enter** opens output instead of executing the command, regardless 
 | ---------------- | ------ |
 | r / s / t | Switch to Runs / Session / Stats |
 | Enter / o | Open captured output |
+| Ctrl + y | Copy the output as plain text in the output view, or the command in other views |
 | ↑ / ↓ or mouse wheel | Select a row or scroll output |
 | j / k | Navigate in vim mode |
 | Page Up / Page Down | Scroll output a page (one row in lists) |
