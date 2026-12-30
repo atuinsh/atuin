@@ -3364,6 +3364,29 @@ mod tests {
         ]
     }
 
+    /// A lookup of a model call's rows reads the turn index, which holds only the rows with a
+    /// `turn_id`: comparing `turn_id` rules out the rows without one.
+    #[rstest]
+    #[case::by_call("SELECT session FROM messages WHERE harness = ? AND turn_id = ?")]
+    #[case::by_shared_call(
+        "SELECT o.session FROM messages m CROSS JOIN messages o ON o.harness = m.harness AND \
+         o.turn_id = m.turn_id WHERE m.session = ?"
+    )]
+    #[tokio::test]
+    async fn a_call_is_looked_up_through_the_turn_index(
+        #[case] sql: &str,
+        #[values(ContentFormat::PerRow, ContentFormat::Smolqlite)] format: ContentFormat,
+    ) {
+        let db = AiSessionDatabase::in_memory_as(format).await.unwrap();
+        let plan: Vec<(i64, i64, i64, String)> =
+            db::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .fetch_all(db.db.pool())
+                .await
+                .unwrap();
+        let plan: Vec<&str> = plan.iter().map(|(_, _, _, detail)| detail.as_str()).collect();
+        assert!(plan.iter().any(|d| d.contains("INDEX messages_harness_turn_session")), "{plan:?}");
+    }
+
     #[rstest]
     fn shared_calls_are_attributed_the_same_in_any_order() {
         let shuffled = proptest::strategy::Strategy::prop_shuffle(proptest::strategy::Just(
@@ -6347,7 +6370,7 @@ mod tests {
     }
 
     /// The newest schema. Only a packed database runs migrations 14 and 15 on the way there.
-    const SCHEMA_VERSION: i64 = 22;
+    const SCHEMA_VERSION: i64 = 23;
 
     #[rstest]
     #[case::per_row(ContentFormat::PerRow)]
