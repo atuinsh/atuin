@@ -1,4 +1,5 @@
-//! Benchmarks of ranking fuzzy search results, and of preparing history records for sync.
+//! Benchmarks of searching the history database, of ranking fuzzy search results, and of preparing
+//! history records for sync.
 
 #![allow(
     clippy::disallowed_methods,
@@ -8,11 +9,13 @@
 
 use std::hint::black_box;
 use std::num::NonZeroU64;
+use std::time::Duration;
 
-use atuin_client::database::{DbSearchMode, ranking_terms};
+use atuin_client::database::{Context, DbSearchMode, OptFilters, Sqlite, ranking_terms};
 use atuin_client::history::store::HistoryRecord;
-use atuin_client::history::{History, HistoryId, Version};
+use atuin_client::history::{History, HistoryId, Version, all_user_author_filter};
 use atuin_client::ordering::reorder_fuzzy;
+use atuin_client::settings::FilterMode;
 use atuin_common::encryption::paseto_v4;
 use atuin_common::test_utils::corpus::Corpus;
 use atuin_domain::record::{
@@ -25,6 +28,9 @@ use uuid::Uuid;
 
 /// The number of results that the interactive search asks for.
 const RESULTS: usize = 200;
+
+/// The number of commands in the database that a search reads.
+const HISTORY_LINES: usize = 10_000;
 
 /// The number of records in a page of a sync.
 const RECORDS: usize = 100;
@@ -81,6 +87,67 @@ fn reorder(c: &mut Criterion) {
                 |results| reorder_fuzzy(DbSearchMode::Fuzzy, black_box(&terms), results),
                 BatchSize::SmallInput,
             );
+        });
+    }
+}
+
+/// A search of a directory that holds half of the history, and of the whole history.
+///
+/// sqlx always runs SQLite on a thread of its own, so this is the only benchmark here that uses two
+/// threads. CodSpeed counts the work of both, and its counts differ by about 2% at most between
+/// runs.
+fn search(c: &mut Criterion) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the runtime can start");
+    let entries: Vec<_> = Corpus::new(SEED)
+        .take(HISTORY_LINES)
+        .enumerate()
+        .map(|(i, command)| {
+            let mut entry = history(i, command);
+            if i % 2 == 1 {
+                entry.cwd = format!("/home/user/src/project-{}", i % 100);
+            }
+            entry
+        })
+        .collect();
+    let db = runtime.block_on(async {
+        let db = Sqlite::in_memory(Duration::from_secs(5)).await.expect("the database opens");
+        db.save_bulk(&entries).await.expect("the history is valid");
+        db
+    });
+    let context = Context {
+        session: entries[0].session.clone(),
+        cwd: entries[0].cwd.clone(),
+        cmd_origin: entries[0].cmd_origin.clone(),
+        host_id: String::new(),
+        vcs_root: None,
+    };
+
+    for (name, filter, limit) in [
+        ("directory", FilterMode::Directory, Some(RESULTS)),
+        ("directory_no_limit", FilterMode::Directory, None),
+        ("global", FilterMode::Global, Some(RESULTS)),
+    ] {
+        let limit = limit.map(i64::conv);
+        c.bench_function(&format!("client_search/{HISTORY_LINES}_lines/{name}"), |b| {
+            b.iter(|| {
+                let filters = OptFilters {
+                    limit,
+                    authors: all_user_author_filter(),
+                    ..OptFilters::default()
+                };
+                runtime
+                    .block_on(db.search(
+                        DbSearchMode::Fuzzy,
+                        filter,
+                        &context,
+                        black_box(""),
+                        filters,
+                    ))
+                    .expect("the search succeeds")
+            });
         });
     }
 }
@@ -156,5 +223,5 @@ fn encryption(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, reorder, serialization, encryption);
+criterion_group!(benches, search, reorder, serialization, encryption);
 criterion_main!(benches);
