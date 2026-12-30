@@ -3774,6 +3774,22 @@ mod tests {
         assert!(search(&db, "ENOSPC").await.is_empty(), "tool output is not indexed");
     }
 
+    /// A query without a letter or digit has nothing to search for, with a filter or without one.
+    #[rstest]
+    #[tokio::test]
+    async fn search_for_punctuation_matches_nothing(
+        #[values("--", "???", "*", "🚀")] query: &str,
+        #[values(None, Some(HarnessKind::ClaudeCode))] harness: Option<HarnessKind>,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        db.append(&sample_message()).await.unwrap();
+        let filter = SessionFilter {
+            harness,
+            ..SessionFilter::default()
+        };
+        assert!(search_with(&db, query, &filter, 0).await.is_empty());
+    }
+
     /// A session is found by the files its calls changed, a moved file by both its names; not
     /// by the lines changed.
     #[rstest]

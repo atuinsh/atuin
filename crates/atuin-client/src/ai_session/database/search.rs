@@ -1092,6 +1092,9 @@ impl AiSessionDatabase {
         role_binds: &[Bind],
         mut on_hit: impl FnMut(GroupKey, i64, i64),
     ) -> Result<(), DbError> {
+        if query_terms.phrases.is_empty() {
+            return Ok(());
+        }
         let sql = format!(
             "SELECT m.seq, msg.content, msg.content_z FROM msg_meta m JOIN messages msg ON \
              msg.seq = m.seq WHERE m.session = ?{roles_clause} ORDER BY m.seq DESC"
