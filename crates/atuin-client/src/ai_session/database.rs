@@ -1178,21 +1178,22 @@ impl AiSessionDatabase {
         session: &HarnessSession,
         checkpoint: Checkpoint,
     ) -> Result<(), DbError> {
-        db::query(
-            "INSERT OR REPLACE INTO checkpoints (harness, session_id, \"offset\", digest) VALUES \
-             (?, ?, ?, ?)",
-        )
-        .bind(session.harness as i64)
-        .bind(session.session.as_ref())
-        // Both are kept bit for bit: a checkpoint may use every bit of either (opencode's packs
-        // two places into `at`, its top bit set).
-        .bind(checkpoint.at.cast_signed())
-        .bind(checkpoint.digest.cast_signed())
-        .execute(self.db.pool())
+        let (harness, session) = (session.harness as i64, session.session.to_string());
+        self.write(move |conn| {
+            query::query(
+                "INSERT OR REPLACE INTO checkpoints (harness, session_id, \"offset\", digest) \
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(harness)
+            .bind(session)
+            // Both are kept bit for bit: a checkpoint may use every bit of either (opencode's
+            // packs two places into `at`, its top bit set).
+            .bind(checkpoint.at.cast_signed())
+            .bind(checkpoint.digest.cast_signed())
+            .execute(conn)?;
+            Ok(())
+        })
         .await
-        .checked(&self.damage)?;
-
-        Ok(())
     }
 
     /// The newest stored message of a session, by timestamp then record id.
@@ -2681,7 +2682,7 @@ mod tests {
     use atuin_common::harnesstools::session::{
         Checkpoint, Content, ParentKind, Role, ToolCallId, ToolResult, ToolUse, UnknownBlock, Usage,
     };
-    use atuin_domain::record::{HostId, RecordId};
+    use atuin_domain::record::{HostId, RecordId, RecordSeriesKey, RecordTag};
     use bytesize::ByteSize;
     use futures::TryStreamExt;
     use jiff::Timestamp;
@@ -2696,7 +2697,7 @@ mod tests {
     };
     use crate::ai_session::{
         ContentBlocks, HarnessKind, HarnessSession, Message, MessageRole, NativeSessionId,
-        SearchTerms, Session, SessionFilter, SessionMatch, SourceId, ThreadDeletion,
+        SearchTerms, Session, SessionFilter, SessionMatch, SourceId, ThreadDeletion, Watermark,
     };
 
     fn harness_filter(harness: HarnessKind) -> SessionFilter {
@@ -3028,6 +3029,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body, "survives");
+    }
+
+    /// A `VACUUM` of a big database holds the write lock for longer than SQLite waits for it.
+    #[rstest]
+    #[tokio::test]
+    async fn recovery_and_checkpoints_wait_for_a_long_vacuum() {
+        const LONGER_THAN_THE_BUSY_TIMEOUT: Duration = Duration::from_secs(6);
+        let dir = tempfile::tempdir().unwrap();
+        let db = AiSessionDatabase::open(dir.path().join("threads.db")).await.unwrap();
+        let generation = db.projection_generation().await.unwrap();
+        let series = RecordSeriesKey::new(
+            HostId(atuin_common::utils::uuid_v7()),
+            RecordTag::from("ai-session"),
+        );
+        let mark = Watermark {
+            idx: 1,
+            record_id: RecordId(atuin_common::utils::uuid_v7()),
+        };
+        let checkpoint = Checkpoint::new(1, b"line");
+
+        let (locked, lock) = tokio::sync::oneshot::channel();
+        let vacuum = tokio::spawn({
+            let db = db.clone();
+            async move {
+                db.write(move |conn| {
+                    conn.execute_batch("BEGIN IMMEDIATE")?;
+                    locked.send(()).unwrap();
+                    std::thread::sleep(LONGER_THAN_THE_BUSY_TIMEOUT);
+                    Ok(conn.execute_batch("COMMIT")?)
+                })
+                .await
+            }
+        });
+        lock.await.unwrap();
+        let handle = sample_handle();
+        let (advanced, checkpointed) = tokio::join!(
+            db.advance_reproject_watermark(&series, generation, None, mark),
+            db.set_checkpoint(&handle, checkpoint),
+        );
+        assert!(advanced.unwrap());
+        checkpointed.unwrap();
+        vacuum.await.unwrap().unwrap();
+
+        assert!(db.check_projection_key("k4.lid.a").await.unwrap());
+        assert!(!db.check_projection_key("k4.lid.a").await.unwrap());
+        assert!(db.reproject_watermarks().await.unwrap().is_empty());
     }
 
     #[rstest]
