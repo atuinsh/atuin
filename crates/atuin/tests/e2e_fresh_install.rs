@@ -527,3 +527,34 @@ fn zsh_gets_a_session_id(env: FreshEnv, #[case] setup: &str) {
     let id = uuid::Uuid::parse_str(id).unwrap_or_else(|err| panic!("{err}: {stdout:?}"));
     assert_eq!(id.get_version_num(), 7);
 }
+
+/// The reader of a pipe can leave early, as `head` does.
+#[rstest]
+fn a_closed_stdout_is_not_a_crash(
+    env: FreshEnv,
+    #[values(
+        &["doctor"],
+        &["init", "zsh"],
+        &["info"],
+        &["config", "print"],
+        &["stats"],
+        &["store", "status"],
+        &["default-config"],
+        &["gen-completions", "--shell", "zsh"],
+        &["contributors"],
+        &["history", "list"],
+        &["--help"]
+    )]
+    args: &[&str],
+) {
+    std::fs::write(env.home().join(".bash_history"), "echo hello\n").unwrap();
+    env.run(&["import", "bash"]);
+
+    let mut command = env.atuin(args);
+    command.env("ATUIN_SESSION", SESSION);
+    let out = Process::spawn_with_closed_stdout(command).wait();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(matches!(out.status.code(), Some(0 | 141)), "{:?}: {stderr}", out.status);
+    assert!(!stderr.contains("Broken pipe"), "stderr: {stderr}");
+}

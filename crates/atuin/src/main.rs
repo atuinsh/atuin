@@ -2,6 +2,7 @@
 #![allow(clippy::use_self, clippy::missing_const_for_fn)] // not 100% reliable
 #![allow(clippy::assert_is_empty, reason = "comparing with a typed empty array is harder to read")]
 
+use atuin_common::panic::ExitOnClosedStdout;
 use clap::Parser;
 use clap::builder::Styles;
 use clap::builder::styling::{AnsiColor, Effects};
@@ -53,5 +54,6 @@ impl Atuin {
 }
 
 fn main() -> Result<(), CliError> {
+    ExitOnClosedStdout::install();
     Ok(Atuin::couture_parse().run()?)
 }
