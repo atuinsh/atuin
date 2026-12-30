@@ -105,6 +105,18 @@ pub enum AuthorPattern {
     Name(String),
 }
 
+impl AuthorPattern {
+    /// Whether this pattern matches the author of `history`.
+    #[must_use]
+    pub fn matches(&self, history: &History) -> bool {
+        match self {
+            Self::AllUser => !history.is_agent(),
+            Self::AllAgent => history.is_agent(),
+            Self::Name(name) => history.author == *name,
+        }
+    }
+}
+
 impl From<String> for AuthorPattern {
     fn from(value: String) -> Self {
         match value.as_str() {

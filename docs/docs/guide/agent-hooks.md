@@ -54,7 +54,7 @@ Today this default is built into the search UI rather than configurable via `con
 
 - `$all-user` — any entry that's **not** agent-run
 
-For explicit author filtering, use the CLI `atuin search --author ...` flag. Special values:
+For explicit author filtering, use the CLI `atuin search --author ...` flag. It also works with `atuin search -i`. Special values:
 
 | Value | Meaning |
 |-------|---------|
@@ -76,6 +76,11 @@ atuin search -- ''
 ```shell
 # Show only agent commands
 atuin search --author '$all-agent' -- ''
+```
+
+```shell
+# Search agent commands interactively
+atuin search -i --author '$all-agent'
 ```
 
 Currently recognized agent names are: `amp`, `claude-code`, `codex`, `copilot`, `grok`, `hermes`, `kiro`, `omp`, `opencode`, and `pi`.

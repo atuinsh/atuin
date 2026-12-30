@@ -131,6 +131,26 @@ impl SearchIndex {
         &self.settings
     }
 
+    /// Build an index with `settings` from the history in `db`. Frecency is computed as of now.
+    ///
+    /// Only the rows that `settings` includes are read.
+    #[instrument(skip_all, level = tracing::Level::TRACE, name = "index_from_db", err)]
+    pub async fn from_db(
+        settings: SearchIndexSettings,
+        db: &Sqlite,
+    ) -> Result<Self, LoadFromDbError> {
+        let now = Timestamp::now().as_second();
+        let mut rows = db.history_matching(
+            settings.authors.as_slice_filter(),
+            settings.shells.as_slice_filter(),
+        );
+        let mut index = Self::new(settings);
+        while let Some(history) = rows.try_next().await.map_err(|e| LoadFromDbError(e.into()))? {
+            index.add(&history, now);
+        }
+        Ok(index)
+    }
+
     /// Number of history rows loaded per page when (re)building an index from the database.
     pub const HISTORY_LOAD_PAGE_SIZE: usize = 5000;
 
@@ -223,7 +243,7 @@ impl SearchIndex {
     ///
     /// Returns whether the entry was indexed. Some entries are skipped:
     ///
-    /// * entries that an agent ran
+    /// * entries from authors that the index doesn't include
     /// * tombstones from older versions, which have `deleted_at` set
     /// * entries from shells that the index doesn't include
     /// * entries with invalid session UUIDs
@@ -400,10 +420,10 @@ impl SearchIndex {
         query: &str,
         filter_mode: &IndexFilterMode,
         limit: usize,
-    ) -> Result<impl Iterator<Item = HistoryId> + use<'_>, PendingSearch> {
+    ) -> Result<impl Iterator<Item = HistoryId> + use<'_>, Box<PendingSearch>> {
         let filter = filter_mode
             .compile(self)
-            .map_err(|session| PendingSearch::new(self, query, limit, session))?;
+            .map_err(|session| Box::new(PendingSearch::new(self, query, limit, session)))?;
         Ok(self.search_compiled(query, &filter, limit))
     }
 
@@ -641,7 +661,7 @@ impl PartialOrd for Score {
 pub(super) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use atuin_client::history::AuthorKind;
+    use atuin_client::history::{AuthorKind, AuthorPattern, all_agent_author_filter};
     use atuin_common::filter::OrFilter;
     use atuin_common::path::DisplayRichExt;
     use rstest::{fixture, rstest};
@@ -706,16 +726,6 @@ pub(super) mod tests {
     }
 
     impl SearchIndex {
-        /// Build a fresh index with `settings`, and populate it from `db`.
-        pub(super) async fn from_db(
-            settings: SearchIndexSettings,
-            db: &Sqlite,
-        ) -> Result<Self, LoadFromDbError> {
-            let mut new_index = Self::new(settings);
-            new_index.load_from_db(db).await?;
-            Ok(new_index)
-        }
-
         /// Load every history entry from `db` into this index. Frecency is computed as of now.
         pub(super) async fn load_from_db(&mut self, db: &Sqlite) -> Result<(), LoadFromDbError> {
             self.load_from_db_at(db, Timestamp::now(), |_| {}).await
@@ -1066,6 +1076,47 @@ pub(super) mod tests {
 
         let results: Vec<_> = index.search_compiled("echo", &CompiledFilter::All, 100).collect();
         assert_eq!(results.len(), expected_count, "{results:?}");
+    }
+
+    /// A load reads the commands of the authors in the settings, and an add doesn't let any others in.
+    #[rstest]
+    #[case::default(SearchIndexSettings::default().authors, &["echo user"])]
+    #[case::agents(all_agent_author_filter().to_vec_filter(), &["echo claude", "echo codex"])]
+    #[case::name(
+        OrFilter::from_list(vec![AuthorPattern::from("codex")]).unwrap(),
+        &["echo codex"],
+    )]
+    #[case::all(OrFilter::all(), &["echo claude", "echo codex", "echo user"])]
+    #[tokio::test]
+    async fn index_holds_only_the_authors_in_its_settings(
+        #[future(awt)] db: Sqlite,
+        #[case] authors: OrFilter<Vec<AuthorPattern>>,
+        #[case] expected: &[&str],
+    ) {
+        let histories: Vec<_> = ["user", "codex", "claude"]
+            .into_iter()
+            .map(|author| {
+                let mut history = make_history(&format!("echo {author}"), "/tmp", Timestamp::now());
+                history.author = author.to_owned();
+                history.author_kind = (author != "user").then_some(AuthorKind::Agent);
+                history
+            })
+            .collect();
+        for history in &histories {
+            db.save(history).await.unwrap();
+        }
+
+        let settings = SearchIndexSettings {
+            authors,
+            ..SearchIndexSettings::default()
+        };
+        let loaded = SearchIndex::from_db(settings.clone(), &db).await.unwrap();
+        let mut added = SearchIndex::new(settings);
+        added.add_history(&histories);
+
+        for index in [&loaded, &added] {
+            assert_eq!(snapshot(index).into_keys().collect::<Vec<_>>(), expected);
+        }
     }
 
     /// An index loaded with `histories` the way a load from the database would: newest id first.

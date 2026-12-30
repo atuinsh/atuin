@@ -55,6 +55,9 @@ impl TryFrom<OutputSearchMatch> for OutputMatch {
     }
 }
 
+/// How many results a search returns at most.
+pub const RESULTS_LIMIT: usize = 200;
+
 /// Longest query the fuzzy matcher will see. Frizbee's `u16` scores overflow (and panic) somewhere
 /// past ~2700 needle chars; no real query is anywhere near either limit, so longer input is
 /// truncated.
