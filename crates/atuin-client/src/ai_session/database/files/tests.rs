@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use atuin_common::harnesstools::session::{Content, Role, ToolCallId, ToolUse};
-use atuin_common::path::PathBufExt as _;
 use atuin_domain::record::RecordId;
 use futures::TryStreamExt as _;
 use jiff::{SignedDuration, Timestamp};
@@ -18,7 +17,7 @@ use proptest::prelude::*;
 use rstest::{fixture, rstest};
 use tokio::sync::{Notify, watch};
 
-use super::{Cache, DbFile, SmolqliteState, Steps, ThreadsFiles};
+use super::{DbFile, IndexDir, SmolqliteState, Steps, ThreadsFiles};
 use crate::ai_session::{
     AiSessionDatabase, ContentFormat, ConversionProgress, ConversionStage, ConvertError, Converted,
     DbError, HarnessKind, HarnessSession, Message, NativeSessionId, SearchTerms, Session,
@@ -287,7 +286,7 @@ async fn the_database_from_before_is_deleted_once_the_copy_is_in_use(
     for suffix in DbFile::BESIDE {
         assert!(!replaced.with_suffix(suffix).exists(), "{suffix}");
     }
-    assert!(!Cache::directory(&replaced.0).exists(), "the words of the threads are gone too");
+    assert!(!IndexDir::of(&replaced.0).exists(), "the words of the threads are gone too");
 }
 
 /// The index of a database that was set aside holds the words of its threads, and nothing would
@@ -296,14 +295,14 @@ async fn the_database_from_before_is_deleted_once_the_copy_is_in_use(
 #[tokio::test]
 async fn a_replaced_database_leaves_no_search_index(#[future(awt)] machine: Machine) {
     machine.turn_on().await;
-    let index = Cache::directory(&machine.packed());
+    let index = IndexDir::of(&machine.packed());
     assert!(index.exists());
     std::fs::write(machine.packed(), "not a database").unwrap();
 
     machine.assert_rebuilds("after the damage").await;
 
     assert!(!index.exists());
-    assert!(!Cache::directory(&machine.files().set_aside_file().0).exists());
+    assert!(!IndexDir::of(&machine.files().set_aside_file().0).exists());
 }
 
 /// A caller moves or deletes the file after it closes the database, so nothing may still use it.
@@ -315,7 +314,7 @@ async fn closing_stops_the_search_index(#[future(awt)] machine: Machine) {
     db.append(&message).await.unwrap();
     db.close().await;
 
-    let lock = Cache::directory(&machine.files().current()).joined("writer.lock");
+    let lock = IndexDir::of(&machine.files().current()).join("writer.lock");
     let _unused = ThreadsFiles::CONVERSION_LOCK.try_open(&lock).expect("the index has stopped");
     assert!(!machine.files().per_row().with_suffix("-wal").exists(), "a connection is open");
 }
@@ -625,6 +624,21 @@ async fn a_damaged_database_is_replaced(
     }
 }
 
+#[rstest]
+#[tokio::test]
+async fn an_unreadable_list_of_migrations_is_damage(#[future(awt)] machine: Machine) {
+    machine.turn_on().await;
+    {
+        let conn = rusqlite::Connection::open(machine.packed()).unwrap();
+        conn.execute("UPDATE _sqlx_migrations SET checksum = 1", []).unwrap();
+    }
+
+    Damaged::use_until_sound(&machine).await;
+
+    assert_eq!(machine.files().state().unwrap(), SmolqliteState::Off);
+    machine.assert_rebuilds("after the damage").await;
+}
+
 /// Using a damaged database the way the daemon and the commands do.
 struct Damaged;
 
@@ -691,6 +705,31 @@ async fn damage_that_a_command_finds_reaches_the_daemon(#[future(awt)] machine: 
     assert_eq!(machine.files().state().unwrap(), SmolqliteState::Off);
     assert!(machine.files().set_aside_file().exists(), "kept for a look at what happened");
     machine.turn_on().await;
+}
+
+/// Bytes that go bad in the schema can leave a table that SQLite accepts, without a column that a
+/// statement names.
+#[rstest]
+#[tokio::test]
+async fn a_column_renamed_by_damage_is_replaced(#[future(awt)] machine: Machine) {
+    machine.turn_on().await;
+    {
+        let conn = rusqlite::Connection::open(machine.packed()).unwrap();
+        conn.pragma_update(None, "writable_schema", true).unwrap();
+        let renamed = conn
+            .execute(
+                "UPDATE sqlite_schema SET sql = replace(sql, 'meta TEXT', 'mXta TEXT') WHERE name \
+                 = 'session_terms' AND sql LIKE '%meta TEXT%'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(renamed, 1);
+    }
+
+    Damaged::use_until_sound(&machine).await;
+
+    assert_eq!(machine.files().state().unwrap(), SmolqliteState::Off);
+    assert!(machine.files().set_aside_file().exists(), "kept for a look at what happened");
 }
 
 /// SQLite would replay a WAL that it finds beside a database into it, regardless of which database

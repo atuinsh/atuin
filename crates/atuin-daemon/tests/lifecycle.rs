@@ -203,7 +203,7 @@ async fn end_history_without_duration_derives_from_start(#[future(awt)] env: Tes
         .command("sleep 0".to_string())
         .cwd("/tmp".to_string())
         .session("no-duration-session".to_string())
-        .cmd_origin(atuin_domain::record::CmdOrigin::try_from("test-host:ellie").unwrap())
+        .cmd_origin("test-host:ellie".parse::<atuin_domain::record::CmdOrigin>().unwrap())
         .build()
         .into();
 
@@ -267,7 +267,7 @@ async fn test_tail_history_streams_started_and_ended_events(#[future(awt)] env: 
         .command("git status".to_string())
         .cwd("/tmp/repo".to_string())
         .session("tail-session".to_string())
-        .cmd_origin(atuin_domain::record::CmdOrigin::try_from("test-host:ellie").unwrap())
+        .cmd_origin("test-host:ellie".parse::<atuin_domain::record::CmdOrigin>().unwrap())
         .author("claude".to_string())
         .intent("inspect repository state".to_string())
         .shell("bash")

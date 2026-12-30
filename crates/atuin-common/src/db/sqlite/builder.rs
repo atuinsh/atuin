@@ -93,6 +93,7 @@ pub struct SqliteBuilder<'a> {
     secure_delete: bool,
     access: Access,
     page_size: Option<PageSize>,
+    optimize_on_close: bool,
 }
 
 impl<'a> SqliteBuilder<'a> {
@@ -146,6 +147,7 @@ impl<'a> SqliteBuilder<'a> {
             secure_delete: false,
             access: Access::ReadWrite,
             page_size: None,
+            optimize_on_close: true,
         }
     }
 
@@ -215,6 +217,16 @@ impl<'a> SqliteBuilder<'a> {
         self
     }
 
+    /// Whether each connection runs `PRAGMA optimize` before it closes, which is the default.
+    ///
+    /// **Be warned**: if that fails, as it can on a damaged database, sqlx doesn't wait for the
+    /// connection to close, so [`Sqlite::close`] can return with the file still open.
+    #[must_use]
+    pub fn optimize_on_close(mut self, optimize: bool) -> Self {
+        self.optimize_on_close = optimize;
+        self
+    }
+
     pub async fn open(self) -> Result<Sqlite, SqliteOpenOrCreateError> {
         match self.access {
             Access::ReadWrite => self.open_as(Mode::ReadWrite).await,
@@ -258,7 +270,7 @@ impl<'a> SqliteBuilder<'a> {
 
         let mut opts = SqliteConnectOptions::from_str(path_str)
             .map_err(SqliteOpenOrCreateError::ConenctOptionsParsing)?
-            .optimize_on_close(!read_only, None)
+            .optimize_on_close(self.optimize_on_close && !read_only, None)
             .synchronous(self.synchronous)
             .foreign_keys(self.foreign_keys)
             .read_only(read_only)

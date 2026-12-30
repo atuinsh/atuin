@@ -41,6 +41,23 @@ fn fresh_history_list_is_empty_and_bootstraps_data_dir(env: FreshEnv) {
     assert!(!env.home().join(".config/atuin").exists());
 }
 
+/// `io::Write::write_fmt` panics when a `Display` fails, which a build with `panic = "abort"` can't
+/// catch.
+#[rstest]
+fn an_unknown_placeholder_is_an_error_and_not_a_panic(env: FreshEnv) {
+    std::fs::write(env.home().join(".bash_history"), "echo hello\n").unwrap();
+    env.run(&["import", "bash"]);
+
+    let mut command = env.atuin(&["history", "list", "--format", "{command} {bogus}"]);
+    command.env("ATUIN_SESSION", SESSION);
+    let out = Process::spawn(command).wait();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("format string caused a formatting error"), "stderr: {stderr}");
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+}
+
 #[rstest]
 #[case::import(false)]
 #[case::rebuild(true)]
@@ -351,6 +368,88 @@ fn unusual_path_settings_keep_the_shell_integration(
     );
 }
 
+/// Running setup again replaces the existing Copilot history registrations instead of adding
+/// a second set, and uninstall removes the new registrations.
+#[cfg(feature = "ai")]
+#[rstest]
+fn setup_migrates_copilot_history_hooks(env: FreshEnv) {
+    use serde_json::json;
+
+    env.write_config("auto_sync = false\n[daemon]\nenabled = false\n");
+    let path = env.home().join(".copilot/hooks/atuin.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let legacy = json!({"matcher": "^Bash$", "hooks": [{"type": "command", "exec": "/opt/atuin/bin/atuin", "args": ["hook", "copilot"]}]});
+    std::fs::write(
+        &path,
+        json!({"version": 1, "hooks": {
+            "PreToolUse": [legacy], "PostToolUse": [legacy], "PostToolUseFailure": [legacy]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    // A fake executable is enough for setup's discovery; no real Copilot session is started.
+    std::os::unix::fs::symlink("/bin/true", env.home().join("bin/copilot")).unwrap();
+
+    let read =
+        || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+    let setup = ["setup", "--only", "--agent-history", "--agents", "copilot"];
+    env.run(&setup);
+    let config = read();
+    let hooks = config["hooks"].as_object().unwrap();
+    assert_eq!(hooks.len(), 3);
+    for stage in ["preToolUse", "postToolUse", "postToolUseFailure"] {
+        let entries = hooks[stage].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["args"], json!(["hook", "copilot"]));
+        assert_eq!(entries[0]["matcher"], "bash|powershell");
+        assert!(entries[0]["exec"].is_string());
+    }
+    env.run(&setup);
+    assert_eq!(read(), config);
+    env.run(&["setup", "--only", "--no-agent-history", "--agents", "copilot"]);
+    assert!(!path.exists());
+}
+
+/// Native Copilot payloads have to record completed commands, not merely exit successfully.
+#[cfg(feature = "ai")]
+#[rstest]
+fn copilot_hooks_record_native_and_legacy_commands(env: FreshEnv) {
+    use serde_json::json;
+
+    env.write_config("auto_sync = false\nstore_failed = true\n[daemon]\nenabled = false\n");
+    let session = "25e51fe0-710a-4dfe-973e-caf8e2629ad7";
+    let events = [
+        json!({"sessionId": session, "toolName": "bash", "toolArgs": {"command": "echo native"}}),
+        json!({"sessionId": session, "toolName": "bash", "toolArgs": {"command": "echo native"}, "toolResult": {"resultType": "success", "textResultForLlm": "native\n<shellId: 0 completed with exit code 0>"}}),
+        json!({"sessionId": session, "toolName": "powershell", "toolArgs": {"command": "Write-Output failure"}}),
+        json!({"sessionId": session, "toolName": "powershell", "toolArgs": {"command": "Write-Output failure"}, "error": "Exit code 7"}),
+        json!({"session_id": session, "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "echo legacy"}}),
+        json!({"session_id": session, "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "echo legacy"}, "tool_result": {"result_type": "success", "text_result_for_llm": "legacy\n<shellId: 0 completed with exit code 0>"}}),
+        json!({"sessionId": session, "toolName": "view", "toolArgs": {"path": "notes.txt"}}),
+        json!({"sessionId": session, "toolName": "bash", "toolArgs": {"command": "sleep 30", "mode": "async"}}),
+    ];
+    let sent = env.home().join("event.json");
+    for event in events {
+        std::fs::write(&sent, event.to_string()).unwrap();
+        let mut hook = env.atuin(&["hook", "copilot"]);
+        hook.stdin(std::fs::File::open(&sent).unwrap());
+        let out = Process::spawn(hook).wait();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stdout.is_empty(), "a history hook should not make a tool decision");
+    }
+
+    let mut list = env.atuin(&["history", "list", "--format", "{command}\t{exit}\t{author}"]);
+    list.env("ATUIN_SESSION", SESSION);
+    let list = common::output(list);
+    let mut rows: Vec<_> = list.lines().collect();
+    rows.sort_unstable();
+    assert_eq!(rows, [
+        "Write-Output failure\t7\tcopilot",
+        "echo legacy\t0\tcopilot",
+        "echo native\t0\tcopilot"
+    ]);
+}
+
 #[rstest]
 fn doctor_runs_on_fresh_install(env: FreshEnv) {
     let out = Process::spawn(env.atuin(&["doctor"])).wait();
@@ -402,4 +501,60 @@ fn gen_completions_out_dir_follows_the_callers_umask(env: FreshEnv) {
     ]
     .map(|(path, mode)| (path, mode.to_owned()));
     assert_eq!(modes, expected);
+}
+
+/// Before Zsh 5.3, `printf -v` prints its arguments and succeeds.
+#[rstest]
+#[case::with_printf_v("")]
+#[case::without_printf_v("printf() { print -r -- \"$@\"; }\n")]
+fn zsh_gets_a_session_id(env: FreshEnv, #[case] setup: &str) {
+    let script = format!("{setup}eval \"$(atuin init zsh)\"\nprint -r -- \"id=$ATUIN_SESSION\"");
+    let mut command = std::process::Command::new("zsh");
+    command.args(["-fc", &script]).env_clear().envs(env.env_vars());
+    let out = match command.output() {
+        Ok(out) => out,
+        Err(err) => {
+            let required = atuin_common::env::var_os("ATUIN_E2E_REQUIRE_SHELLS").is_some();
+            assert!(!required, "Zsh did not start: {err}");
+            eprintln!("skipping: Zsh did not start: {err}");
+            return;
+        }
+    };
+
+    let stdout = stdout(&out);
+    let id = stdout.trim_end().strip_prefix("id=");
+    let id = id.unwrap_or_else(|| panic!("the shell printed more than its id: {stdout:?}"));
+    let id = uuid::Uuid::parse_str(id).unwrap_or_else(|err| panic!("{err}: {stdout:?}"));
+    assert_eq!(id.get_version_num(), 7);
+}
+
+/// The reader of a pipe can leave early, as `head` does.
+#[rstest]
+fn a_closed_stdout_is_not_a_crash(
+    env: FreshEnv,
+    #[values(
+        &["doctor"],
+        &["init", "zsh"],
+        &["info"],
+        &["config", "print"],
+        &["stats"],
+        &["store", "status"],
+        &["default-config"],
+        &["gen-completions", "--shell", "zsh"],
+        &["contributors"],
+        &["history", "list"],
+        &["--help"]
+    )]
+    args: &[&str],
+) {
+    std::fs::write(env.home().join(".bash_history"), "echo hello\n").unwrap();
+    env.run(&["import", "bash"]);
+
+    let mut command = env.atuin(args);
+    command.env("ATUIN_SESSION", SESSION);
+    let out = Process::spawn_with_closed_stdout(command).wait();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(matches!(out.status.code(), Some(0 | 141)), "{:?}: {stderr}", out.status);
+    assert!(!stderr.contains("Broken pipe"), "stderr: {stderr}");
 }

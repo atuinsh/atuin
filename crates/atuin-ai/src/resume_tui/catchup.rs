@@ -470,6 +470,14 @@ pub async fn fork_from(
     session: &HarnessSession,
     head: Option<&SourceId>,
 ) -> Result<ForkFrom, NotResumable> {
+    if session.harness == HarnessKind::Kimi {
+        if head.is_some() {
+            return Err(NotResumable::Fork(
+                "Kimi Code can only fork the active local branch".into(),
+            ));
+        }
+        return Ok(ForkFrom::default());
+    }
     let rows = branch_rows(source, session, head, writes_one_branch(session.harness))
         .await
         .map_err(|e| NotResumable::Fork(format!("{e:#}")))?;
@@ -494,7 +502,9 @@ pub fn writes_one_branch(harness: HarnessKind) -> bool {
 /// branch's messages land in another's. When `one_branch` is set, any session follows its newest
 /// head, along [`Analysis::branch_rows`]. That is for a harness that resumes one branch alone, as
 /// [`writes_one_branch`] says: a turn undone on one machine is no divergence, but isn't the branch
-/// the harness resumes. `None` for any other session, or one whose branches aren't known:
+/// the harness resumes. A Kimi continuation follows the exact path to the requested tip or
+/// the newest stored head. It fails if the path is unavailable.
+/// `None` for any other session, or one whose branches aren't known:
 /// it is written out from every row synced of it, as it always was, rows off every branch
 /// included. With the rows, the head followed, when it is one of the session's.
 pub async fn branch_rows(
@@ -503,14 +513,32 @@ pub async fn branch_rows(
     head: Option<&SourceId>,
     one_branch: bool,
 ) -> eyre::Result<Option<(Vec<RehydrateMessage>, Option<Head>)>> {
+    let kimi = session.harness == HarnessKind::Kimi;
     let Some(analysis) = source.analyse(session).await? else {
+        eyre::ensure!(!kimi, "the Kimi branch is unavailable");
         return Ok(None);
     };
-    let newest = (analysis.diverged() || one_branch).then(|| analysis.heads().first()).flatten();
+    let newest =
+        (analysis.diverged() || one_branch || kimi).then(|| analysis.heads().first()).flatten();
     let Some(head) = head.or(newest.map(|h| &h.source_id)) else {
+        eyre::ensure!(!kimi, "the Kimi branch is empty");
         return Ok(None);
     };
-    let rows = if one_branch {
+    let rows = if kimi {
+        let path = analysis.path_to(head);
+        eyre::ensure!(!path.is_empty(), "the Kimi branch tip hasn't been captured");
+        // Branch analysis can infer a missing parent from the preceding row.
+        // In Kimi that row can belong to a turn the user withdrew.
+        let mut previous = None;
+        for row in &path {
+            eyre::ensure!(
+                row.parent_source_id.as_ref() == previous,
+                "the Kimi branch is missing a parent message"
+            );
+            previous = Some(&row.source_id);
+        }
+        path
+    } else if one_branch {
         analysis.branch_rows(head)
     } else {
         analysis.rows_for(head)

@@ -18,7 +18,6 @@ atuin-domain = { workspace = true }
 
 crypto_secretbox = { workspace = true }
 eyre = { workspace = true }
-rand = { workspace = true }
 rmp = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }

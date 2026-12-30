@@ -426,6 +426,7 @@ mod tests {
             Just(HarnessKind::Hermes),
             Just(HarnessKind::Vibe),
             Just(HarnessKind::Antigravity),
+            Just(HarnessKind::Kimi),
         ]
     }
 

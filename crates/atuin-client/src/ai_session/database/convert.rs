@@ -623,6 +623,7 @@ struct WorkDir(PathBuf);
 
 impl WorkDir {
     /// Make an empty directory at `path`, in place of what a conversion that was killed left there.
+    #[cfg_attr(windows, allow(unused_mut, reason = "only Unix sets the mode"))]
     fn create(path: PathBuf) -> Result<Self, ConvertError> {
         let io = |source| ConvertError::Io {
             path: path.clone(),

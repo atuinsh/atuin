@@ -17,7 +17,7 @@ use atuin_common::url::UrlAppendExt;
 use atuin_common::userio;
 use atuin_domain::api::{
     ATUIN_CARGO_VERSION, ATUIN_HEADER_VERSION, CliCodeRequest, CliCodeResponse, CliVerifyResponse,
-    ErrorResponse, LinkAccountRequest,
+    ErrorResponse, LinkAccountRequest, MeResponse,
 };
 use atuin_domain::record::CmdHost;
 use eyre::{Context, Result};
@@ -27,6 +27,8 @@ use reqwest::{StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 
+use crate::extra_headers::{client_builder, extra_headers_map};
+use crate::meta::{HUB_TOKEN_PREFIX, is_hub_token};
 use crate::settings::Settings;
 
 static APP_USER_AGENT: &str = concat!("atuin/", env!("CARGO_PKG_VERSION"));
@@ -76,8 +78,21 @@ pub enum HubError {
     },
     #[error("hub request failed: {0}")]
     Request(reqwest::Error),
+    #[error("{0}")]
+    ExtraHeaders(eyre::Report),
     #[error("invalid hub URL: {0}")]
     Url(#[from] atuin_common::url::UrlAppendError),
+}
+
+/// Why [`verify_token`] didn't accept a token.
+#[derive(Debug, Error)]
+pub enum VerifyTokenError {
+    #[error("this isn't an Atuin Hub API token: API tokens start with `{HUB_TOKEN_PREFIX}`")]
+    NotAnApiToken,
+    #[error("Atuin Hub rejected the API token: check that it's complete and hasn't been revoked")]
+    Rejected,
+    #[error("could not verify the API token: {0}")]
+    Hub(#[from] HubError),
 }
 
 impl From<reqwest::Error> for HubError {
@@ -282,6 +297,25 @@ pub async fn save_session(session: &NewHubSession, settings: &Settings) -> Resul
         .context("Failed to save hub session")
 }
 
+/// Check that `token` is an API token that the Hub accepts.
+pub async fn verify_token(
+    settings: &Settings,
+    token: &SecretString,
+) -> Result<(), VerifyTokenError> {
+    if !is_hub_token(token) {
+        return Err(VerifyTokenError::NotAnApiToken);
+    }
+
+    match whoami(settings, token).await {
+        Ok(_) => Ok(()),
+        Err(HubError::Status {
+            status: StatusCode::UNAUTHORIZED,
+            ..
+        }) => Err(VerifyTokenError::Rejected),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Delete the hub session token (logout from Hub)
 pub async fn delete_session(settings: &Settings) -> Result<()> {
     settings.meta_store().await?.delete_hub_session().await.context("Failed to delete hub session")
@@ -388,6 +422,32 @@ async fn handle_resp_error(resp: reqwest::Response) -> Result<reqwest::Response,
     Err(HubError::Status { status, reason })
 }
 
+/// Ask the Hub whose API token `token` is
+async fn whoami(settings: &Settings, token: &SecretString) -> Result<MeResponse, HubError> {
+    let url = settings.hub_endpoint().append_path("api/v0/me")?;
+
+    let builder = match settings.hub_extra_headers() {
+        Some(extra) => client_builder(extra)
+            .default_headers(extra_headers_map(extra).map_err(HubError::ExtraHeaders)?),
+        None => reqwest::Client::builder(),
+    };
+    let client = builder
+        .connect_timeout(settings.network_connect_timeout)
+        .timeout(settings.network_timeout)
+        .build()?;
+
+    let resp = client
+        .get(url)
+        .header(USER_AGENT, APP_USER_AGENT)
+        .header(ATUIN_HEADER_VERSION, ATUIN_CARGO_VERSION)
+        .bearer_auth(token.expose_secret())
+        .send()
+        .await?;
+    let resp = handle_resp_error(resp).await?;
+
+    Ok(resp.json().await?)
+}
+
 /// Request a CLI auth code from the Atuin Hub
 async fn request_code(address: &Url) -> Result<CliCodeResponse, HubError> {
     let url = address.append_path("auth/cli/code")?;
@@ -434,9 +494,123 @@ async fn verify_code(address: &Url, code: &SecretString) -> Result<CliVerifyResp
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use rstest::rstest;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::settings::SyncProtocol;
+
+    const API_TOKEN: &str = "atapi_0123456789abcdef";
+
+    /// Verify `token` against a Hub that answers `GET /api/v0/me` for [`API_TOKEN`] with `answer`,
+    /// and expect the Hub to get `requests` requests.
+    async fn verify_against_hub(
+        token: &str,
+        answer: ResponseTemplate,
+        requests: u64,
+    ) -> Result<(), VerifyTokenError> {
+        let hub = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/me"))
+            .and(header("authorization", format!("Bearer {API_TOKEN}")))
+            .respond_with(answer)
+            .expect(requests)
+            .mount(&hub)
+            .await;
+        let settings = Settings {
+            sync_address: hub.uri().parse().unwrap(),
+            sync_protocol: SyncProtocol::Hub,
+            ..Settings::utc()
+        };
+
+        verify_token(&settings, &token.into()).await
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_token_that_the_hub_accepts_is_verified() {
+        let answer = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "username": "ellie",
+        }));
+        verify_against_hub(API_TOKEN, answer, 1).await.unwrap();
+    }
+
+    /// A gateway in front of a self-hosted Hub turns away a request without its headers, and the
+    /// Hub needs the token even if the user configured an `Authorization` header.
+    #[rstest]
+    #[tokio::test]
+    async fn verifying_sends_the_extra_headers_and_the_token() {
+        let hub = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/me"))
+            .and(header("authorization", format!("Bearer {API_TOKEN}")))
+            .and(header("cf-access-client-secret", "s3cret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "username": "ellie",
+            })))
+            .expect(1)
+            .mount(&hub)
+            .await;
+        let settings = Settings {
+            sync_address: hub.uri().parse().unwrap(),
+            sync_protocol: SyncProtocol::Hub,
+            extra_headers: HashMap::from([
+                ("CF-Access-Client-Secret".to_owned(), "s3cret".into()),
+                ("Authorization".to_owned(), "Basic Z2F0ZXdheQ==".into()),
+            ]),
+            ..Settings::utc()
+        };
+
+        verify_token(&settings, &API_TOKEN.into()).await.unwrap();
+    }
+
+    #[rstest]
+    #[case::self_hosted_hub("https://hub.example.com", SyncProtocol::Hub, true)]
+    #[case::hub_itself("https://hub.atuin.sh", SyncProtocol::Auto, true)]
+    #[case::other_official_address("https://api.atuin.sh", SyncProtocol::Auto, false)]
+    #[case::legacy_server("https://sync.example.com", SyncProtocol::Legacy, false)]
+    fn the_hub_gets_extra_headers_only_as_the_sync_server(
+        #[case] sync_address: &str,
+        #[case] sync_protocol: SyncProtocol,
+        #[case] sent: bool,
+    ) {
+        let settings = Settings {
+            sync_address: sync_address.parse().unwrap(),
+            sync_protocol,
+            ..Settings::utc()
+        };
+        assert_eq!(settings.hub_extra_headers().is_some(), sent);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_revoked_token_is_rejected() {
+        let answer = ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "reason": "invalid token",
+        }));
+        let err = verify_against_hub(API_TOKEN, answer, 1).await.unwrap_err();
+        assert!(matches!(err, VerifyTokenError::Rejected), "{err:?}");
+    }
+
+    /// An outage says nothing about the token, so the error must not blame the token.
+    #[rstest]
+    #[tokio::test]
+    async fn an_outage_is_not_a_rejection() {
+        let err = verify_against_hub(API_TOKEN, ResponseTemplate::new(503), 1).await.unwrap_err();
+        assert!(matches!(err, VerifyTokenError::Hub(HubError::Status { .. })), "{err:?}");
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::cli_session("0123456789abcdef")]
+    #[tokio::test]
+    async fn other_credentials_never_reach_the_hub(#[case] token: &str) {
+        let err = verify_against_hub(token, ResponseTemplate::new(200), 0).await.unwrap_err();
+        assert!(matches!(err, VerifyTokenError::NotAnApiToken), "{err:?}");
+    }
 
     #[rstest]
     fn debug_omits_the_auth_code() {

@@ -82,8 +82,12 @@ plist = { workspace = true }
 rustix = { workspace = true }
 service-manager = { workspace = true }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { workspace = true }
+
 [dev-dependencies]
 atuin-common = { workspace = true, features = ["test-utils"] }
+criterion = { workspace = true }
 proptest = { workspace = true }
 regex = { workspace = true }
 rstest = { workspace = true }
@@ -93,6 +97,10 @@ tokio = { workspace = true, features = ["test-util"] }
 [build-dependencies]
 protox = { workspace = true }
 tonic-prost-build = { workspace = true }
+
+[[bench]]
+name = "search"
+harness = false
 
 [lints]
 workspace = true

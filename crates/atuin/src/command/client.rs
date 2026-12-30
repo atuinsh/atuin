@@ -95,7 +95,7 @@ pub enum Cmd {
     // Variant order sets the `--help` command list order, so keep the commands users reach for
     // most (search, sync, stats) at the top and the plumbing/config commands lower down.
     #[command(about = fl!("cmd-search"))]
-    Search(search::Cmd),
+    Search(Box<search::Cmd>),
 
     /// Work with captured command output
     #[cfg(feature = "daemon")]
@@ -664,6 +664,7 @@ mod tests {
     #[cfg_attr(feature = "sync", case::login(&["login", "-u", "u", "--password", SECRET]))]
     #[cfg_attr(feature = "sync", case::login_key(&["login", "-u", "u", "--key", SECRET]))]
     #[cfg_attr(feature = "sync", case::login_totp(&["login", "-u", "u", "--totp-code", SECRET]))]
+    #[cfg_attr(feature = "sync", case::login_token(&["login", "--token", SECRET]))]
     #[cfg_attr(feature = "sync", case::register(&["register", "-u", "u", "--password", SECRET]))]
     #[cfg_attr(feature = "sync", case::account_login(&["account", "login", "--password", SECRET]))]
     #[cfg_attr(feature = "sync", case::delete(&["account", "delete", "--password", SECRET]))]
@@ -680,6 +681,18 @@ mod tests {
         let cli = Cli::try_parse_from(std::iter::once("atuin").chain(args.iter().copied()))
             .expect("the argv parses");
         assert!(!format!("{:?}", cli.cmd).contains(SECRET));
+    }
+
+    /// A token already names the account, so credentials for another one are a mistake.
+    #[cfg(feature = "sync")]
+    #[rstest]
+    #[case::username(&["--username", "u"])]
+    #[case::password(&["--password", SECRET])]
+    #[case::totp_code(&["--totp-code", "123456"])]
+    fn login_token_conflicts_with_credentials(#[case] credentials: &[&str]) {
+        let args = ["atuin", "login", "--token", SECRET].iter().chain(credentials);
+        let err = Cli::try_parse_from(args).expect_err("the flags conflict");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     /// `--style` decides the whole output, so a flag that shapes the template output conflicts.

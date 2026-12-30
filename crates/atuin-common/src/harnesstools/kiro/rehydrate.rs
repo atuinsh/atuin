@@ -107,6 +107,7 @@ use crate::harnesstools::resume;
 use crate::harnesstools::session::synthetic::SYNTHETIC;
 use crate::harnesstools::session::{Content, Role, StopReason, ToolCallId, ToolResult, ToolUse};
 use crate::path::PathBufExt as _;
+use crate::slice::ByteSliceExt as _;
 
 /// The header's `schemaVersion`, the one Kiro CLI 2.36.0 writes and the only one it opens.
 const SCHEMA_VERSION: &str = "1.0.0";
@@ -143,7 +144,7 @@ const REDACTED: &str = "...";
 /// [`Harness::locate`]: crate::harnesstools::Harness::locate
 pub async fn rehydrate(session: &RehydrateSession) -> Result<PathBuf, RehydrateError> {
     let (home, session) = (kiro_home(), session.clone());
-    tokio::task::spawn_blocking(move || rehydrate_into(&home, &session))
+    crate::sync::spawn_blocking(move || rehydrate_into(&home, &session))
         .await
         .map_err(|e| RehydrateError::Other(e.to_string()))?
 }
@@ -201,7 +202,7 @@ pub(crate) fn workspace_hash(cwd: &Path) -> String {
     if cfg!(windows) {
         path = path.to_lowercase();
     }
-    format!("{:x}", sha2::Sha256::digest(path.as_bytes()))[..16].to_owned()
+    sha2::Sha256::digest(path.as_bytes())[..8].to_hex()
 }
 
 /// Append the session's `add` line to `session-index/<bucket>.jsonl` beside the sessions

@@ -4,8 +4,10 @@ members = ["crates/*"]
 exclude = ["ui/backend"]
 
 [workspace.package]
-version = "18.29.0"
+version = "18.30.0"
 authors = ["Ellie Huxtable <ellie@atuin.sh>"]
+# Windows needs 1.101: the daemon's autostart calls `CommandExt::inherit_handles`. This field can't
+# differ by platform, and Linux distributions build Atuin with an older Rust.
 rust-version = "1.95.0"
 license = "MIT"
 homepage = "https://atuin.sh"
@@ -13,25 +15,25 @@ repository = "https://github.com/atuinsh/atuin"
 readme = "README.md"
 
 [workspace.dependencies]
-atuin-ai = { path = "crates/atuin-ai", version = "18.29.0", default-features = false }
-atuin-client = { path = "crates/atuin-client", version = "18.29.0" }
-atuin-common = { path = "crates/atuin-common", version = "18.29.0" }
-atuin-daemon = { path = "crates/atuin-daemon", version = "18.29.0", default-features = false }
-atuin-desktop-capture = { path = "crates/atuin-desktop-capture", version = "18.29.0", default-features = false }
-atuin-domain = { path = "crates/atuin-domain", version = "18.29.0" }
-atuin-dotfiles = { path = "crates/atuin-dotfiles", version = "18.29.0" }
-atuin-history = { path = "crates/atuin-history", version = "18.29.0" }
-atuin-kv = { path = "crates/atuin-kv", version = "18.29.0" }
-atuin-octavo = { path = "crates/atuin-octavo", version = "18.29.0" }
-atuin-pty-proxy = { path = "crates/atuin-pty-proxy", version = "18.29.0", default-features = false }
-atuin-scripts = { path = "crates/atuin-scripts", version = "18.29.0" }
-atuin-server = { path = "crates/atuin-server", version = "18.29.0" }
+atuin-ai = { path = "crates/atuin-ai", version = "18.30.0", default-features = false }
+atuin-client = { path = "crates/atuin-client", version = "18.30.0" }
+atuin-common = { path = "crates/atuin-common", version = "18.30.0" }
+atuin-daemon = { path = "crates/atuin-daemon", version = "18.30.0", default-features = false }
+atuin-desktop-capture = { path = "crates/atuin-desktop-capture", version = "18.30.0", default-features = false }
+atuin-domain = { path = "crates/atuin-domain", version = "18.30.0" }
+atuin-dotfiles = { path = "crates/atuin-dotfiles", version = "18.30.0" }
+atuin-history = { path = "crates/atuin-history", version = "18.30.0" }
+atuin-kv = { path = "crates/atuin-kv", version = "18.30.0" }
+atuin-octavo = { path = "crates/atuin-octavo", version = "18.30.0" }
+atuin-pty-proxy = { path = "crates/atuin-pty-proxy", version = "18.30.0", default-features = false }
+atuin-scripts = { path = "crates/atuin-scripts", version = "18.30.0" }
+atuin-server = { path = "crates/atuin-server", version = "18.30.0" }
 atuin-vt100 = "0.19"
 atuin-vte = "0.15"
-atuin-wrapped-film = { path = "crates/atuin-wrapped-gfx/film", version = "18.29.0" }
-atuin-wrapped-gfx = { path = "crates/atuin-wrapped-gfx", version = "18.29.0" }
+atuin-wrapped-film = { path = "crates/atuin-wrapped-gfx/film", version = "18.30.0" }
+atuin-wrapped-gfx = { path = "crates/atuin-wrapped-gfx", version = "18.30.0" }
 
-ansi-to-tui = { version = "8", default-features = false }
+ansi-to-tui = { version = "9", default-features = false }
 arboard = { version = "3", default-features = false }
 # held at 0.5: rusty_paserk 0.5.0 pins argon2 0.5; bumping would add a 2nd copy
 argon2 = "0.5"
@@ -39,13 +41,12 @@ async-stream = "0.3"
 async-trait = "0.1"
 axoupdater = "0.10"
 axum = "0.8"
-# held at 0.22: sqlx-postgres 0.9 pins base64 0.22; bumping would add a 2nd copy
-base64 = "0.22"
+base64 = "0.23"
 blake3 = "1.8"
 block2 = "0.6"
 bytes = "1"
 bytesize = { version = "2", features = ["serde"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 clap-couture = { version = "0.1", default-features = false, features = ["derive", "markdown", "interactive-inquire"] }
 clap_complete = "4"
 clap_complete_nushell = "4"
@@ -53,11 +54,14 @@ colored = "3"
 config = { version = "0.15", default-features = false, features = ["toml"] }
 const_format = "0.2"
 core-foundation = "0.10"
+# Criterion, unless `cargo codspeed` builds it. Then CodSpeed does the measuring.
+criterion = { package = "codspeed-criterion-compat", version = "6.2", default-features = false, features = ["cargo_bench_support"] }
 crossterm = "0.29"
 crypto_secretbox = "0.1"
 daemonix = "0.1"
 dashmap = "6"
 derive_more = { version = "2", features = ["add", "add_assign", "as_ref", "deref", "display", "error", "from", "into", "debug"] }
+# held at 6: shellexpand 3 requires dirs <7; bumping would add another copy
 dirs = "6"
 dispatch2 = "0.3"
 # easy-cast 0.5.5+ raises its MSRV to 1.96.
@@ -67,7 +71,6 @@ dispatch2 = "0.3"
 # which was released in 0.6.0
 easy-cast = { version = "0.5", features = ["assert_nonzero"] }
 enum_dispatch = "0.3"
-enumset = "1"
 eyre = "0.6"
 fjall = { version = "3" }
 fixedbitset = "0.5"
@@ -90,34 +93,36 @@ imara-diff = "0.2"
 indicatif = "0.18"
 interim = { version = "0.2", features = ["time_0_3"] }
 ipnet = { version = "2.12", features = ["serde"] }
+# held at 0.15: prost-derive 0.14 requires itertools <=0.15; bumping would add another copy
 itertools = "0.15"
 jiff = { version = "1.0.1", features = ["serde"] }
 lasso = "0.7"
 libc = "0.2"
-# Version range mirrors sqlx-sqlite's so cargo unifies both to a single
+# The version range mirrors sqlx-sqlite's so cargo unifies both to a single
 # `links = "sqlite3"` package (one bundled SQLite).
-libsqlite3-sys = ">=0.30.1, <0.38.0"
+libsqlite3-sys = ">=0.30.1, <0.41.0"
 listenfd = "1"
 locked-tripwire = "0.1"
 memchr = "2"
-metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 minijinja = "3"
 minspan = "0.1"
 mlua = { version = "0.12", features = ["luau", "serde", "error-send"] }
 native-tls = "0.2"
 norm = { version = "0.1", features = ["fzf-v2"] }
-notify = "8"
-notify-debouncer-full = "0.7"
+notify = "9"
+notify-debouncer-full = "0.8"
 num-traits = "0.2"
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSURL"] }
 objc2-service-management = { version = "0.3", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
-opentelemetry = "0.32"
-opentelemetry-otlp = "0.32"
-opentelemetry_sdk = "0.32"
+opentelemetry = "0.33"
+opentelemetry-otlp = "0.33"
+opentelemetry_sdk = "0.33"
 palette = { version = "0.7", features = ["serializing"] }
+# held at 0.12: crossterm 0.29 pins parking_lot 0.12; bumping would add a 2nd copy
 parking_lot = "0.12"
 percent-encoding = "2"
 portable-pty = "0.9"
@@ -126,9 +131,11 @@ pretty_assertions = "1"
 proptest = "1"
 prost = "0.14"
 prost-types = "0.14"
+# held at 0.9: protox 0.10 needs logos 0.16, but interim 0.2 pins logos 0.15; bumping would add a
+# 2nd copy
 protox = "0.9"
 pulldown-cmark = "0.13"
-rand = { version = "0.8", features = ["std"] }
+rand = { version = "0.10", features = ["std"] }
 ratatui = "0.30"
 ref-cast = "1"
 regex = "1"
@@ -137,12 +144,16 @@ reqwest-middleware = "0.5"
 rmcp = { version = "3", default-features = false, features = ["server", "transport-io", "schemars", "client", "transport-streamable-http-client-reqwest", "reqwest-native-tls"] }
 rmp = "0.8"
 rmp-serde = "1"
+# held at 7: rpassword 8 needs windows-sys 0.101; bumping would add another copy
 rpassword = "7"
-rstest = "0.27"
+rstest = "0.29"
 runtime-format = "0.1"
 # The AI session sidecar's synchronous writer. Kept on the libsqlite3-sys that sqlx uses (one
 # bundled SQLite), with unlock_notify as sqlx has it, for shared-cache in-memory databases.
-rusqlite = { version = "0.39", features = ["unlock_notify"] }
+# Held at 0.43: rusqlite 0.44 needs libsqlite3-sys 0.41, which sqlx-sqlite 0.9 forbids. 0.43 pulls
+# hashlink 0.12 next to sqlx's 0.11, which every rusqlite with a fix for RUSTSEC-2026-0459 does.
+# No defaults: `ffi-sqlite-wasm-rs` locks two crates that only WASM builds use.
+rusqlite = { version = "0.43", default-features = false, features = ["cache", "unlock_notify"] }
 rust-embed = { version = "8", features = ["debug-embed"] }
 rustix = { version = "1", features = ["event", "fs", "net", "param", "process", "pty", "stdio", "termios"] }
 rustrict = { version = "0.7", default-features = false, features = ["censor"] }
@@ -159,16 +170,16 @@ serde_regex = "1"
 # schemars_1 lets `#[serde_as]` fields describe themselves in the config JSON Schema.
 serde_with = { version = "3", features = ["schemars_1"] }
 service-manager = { package = "atuin-service-manager", version = "0.12", default-features = false }
-sha2 = "0.10"
+sha2 = "0.11"
 shellexpand = "3"
 shlex = "2"
-smolqlite = "0.1.2"
+smolqlite = "0.1.3"
 sql-builder = "3"
 sqlx = { version = "0.9", features = ["runtime-tokio", "uuid"] }
 strsim = "0.11"
-strum = { version = "0.27", features = ["strum_macros"] }
+strum = { version = "0.28", features = ["strum_macros"] }
 strum_macros = "0.28"
-sysinfo = "0.39"
+sysinfo = "0.40"
 tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression"] }
 tempfile = { version = "3" }
 terminal-colorsaurus = "1"
@@ -195,13 +206,14 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["trace"] }
 tracing-appender = "0.2"
 tracing-futures = { version = "0.2", features = ["futures-03"] }
-tracing-opentelemetry = "0.33"
+tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = ["ansi", "fmt", "registry", "env-filter", "json"] }
 tracing-tree = "0.4"
 tree-sitter = "0.27"
 tree-sitter-bash = "0.25"
 tree-sitter-fish = "3"
 tree-sitter-powershell = "0.26"
+# held at 0.23: typed-builder 0.24 raises its MSRV to 1.100
 typed-builder = "0.23"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
@@ -210,11 +222,12 @@ url = { version = "2", features = ["serde"] }
 # Explicitly 1.6 is necessary because the v7 UUID was only added then.
 uuid = { version = "1.6", features = ["v5", "v4", "v7", "serde"] }
 whoami = "2"
+# held at 0.61: mio 1 pins windows-sys 0.61; bumping would add another copy
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_System_Threading", "Win32_Foundation", "Win32_Storage_FileSystem"] }
 wiremock = "0.6"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-# held at 0.11: 0.12 pulls hashlink 0.12 (a 2nd copy vs sqlx's 0.11) + an encoding_rs/multiversion subtree
-yaml-rust2 = "0.11"
+# No defaults: `encoding` pulls encoding_rs, and Atuin only parses YAML from strings.
+yaml-rust2 = { version = "0.13", default-features = false }
 zbus = { version = "6.2", default-features = false, features = ["tokio"] }
 zeroize = "1"
 # No defaults: `legacy` links decoders for pre-1.0 zstd frames, which nothing atuin reads was
@@ -251,9 +264,61 @@ zune-core.opt-level = 3
 # The profile that 'cargo dist' will build with
 [profile.dist]
 inherits = "release"
+opt-level = "z"
 lto = "fat"
 strip = "symbols"
 codegen-units = 1
+# Saves space. A panic doesn't run any `Drop` and can't be caught, so use
+# `atuin_common::panic` for a cleanup that a panic can't skip.
+# `atuin-server` has to unwind: .github/dist-cargo.sh builds it that way.
+panic = "abort"
+
+# The hot paths. If these are at "z" too, decrypting the record store takes 50% longer and imports
+# take 10% longer.
+[profile.dist.package]
+atuin-client.opt-level = 3
+atuin-common.opt-level = 3
+# The fuzzy search. It's as fast as at 3, and the binary is 2 MB smaller.
+atuin-daemon.opt-level = "s"
+atuin-domain.opt-level = 3
+atuin-history.opt-level = 3
+atuin-pty-proxy.opt-level = 3
+atuin-vt100.opt-level = 3
+atuin-vte.opt-level = 3
+atuin-wrapped-gfx.opt-level = 3
+libsqlite3-sys.opt-level = 3
+sqlx-core.opt-level = 3
+sqlx-sqlite.opt-level = 3
+smolqlite.opt-level = 3
+fjall.opt-level = 3
+lsm-tree.opt-level = 3
+chacha20.opt-level = 3
+blake2.opt-level = 3
+rusty_paseto.opt-level = 3
+rusty_paserk.opt-level = 3
+base64.opt-level = 3
+frizbee.opt-level = 3
+memchr.opt-level = 3
+regex.opt-level = 3
+regex-automata.opt-level = 3
+regex-syntax.opt-level = 3
+aho-corasick.opt-level = 3
+zstd.opt-level = 3
+zstd-safe.opt-level = 3
+zstd-sys.opt-level = 3
+serde.opt-level = 3
+serde_core.opt-level = 3
+serde_json.opt-level = 3
+rmp.opt-level = 3
+rmp-serde.opt-level = 3
+tokio.opt-level = 3
+hashbrown.opt-level = 3
+bytes.opt-level = 3
+smallvec.opt-level = 3
+uuid.opt-level = 3
+time.opt-level = 3
+unicode-segmentation.opt-level = 3
+unicode-width.opt-level = 3
 
 [profile.profiling]
 inherits = "dist"
@@ -281,6 +346,10 @@ debug-assertions = true
 # git URL because git-sourced patches break crates.io publishing. Drop this
 # once the change is upstreamed and released.
 axoasset = { path = "vendor/axoasset" }
+
+[workspace.lints.rust]
+# `cargo codspeed build` sets it.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(codspeed)"] }
 
 [workspace.lints.clippy]
 as_ptr_cast_mut = "warn"

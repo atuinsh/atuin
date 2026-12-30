@@ -17,7 +17,7 @@ use tracing::{info, warn};
 
 use super::damage::CheckDamage as _;
 use super::query::{FromRow, query, query_as, query_scalar};
-use super::watermark::{BUMP_GENERATION, CLAMP_CHECKPOINTS, HAS_CHECKPOINTS};
+use super::watermark::BUMP_GENERATION;
 use super::{
     AiSessionDatabase, Appended, COMPRESS_THRESHOLD, CallRow, Claimant, ContentFormat, Damage,
     DbError, Generation, IdKey, Inflater, SessionKey, Tokens, WAL_CHECKPOINT_BYTES, ZSTD_LEVEL,
@@ -471,6 +471,19 @@ impl AiSessionDatabase {
             tx.commit()?;
             Ok((Some(new), true))
         })
+    }
+
+    /// Group every session afresh and clear the harness replay queue. A replayed session can be
+    /// the parent of sessions that still name the root it had before the replay.
+    pub(super) fn finish_replay(conn: &mut Connection) -> Result<(), DbError> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::regroup_all(&tx)?;
+        for (harness, turn) in Self::take_regrouped_calls(&tx)? {
+            Self::attribute_call(&tx, harness, &turn)?;
+        }
+        query("DELETE FROM harness_replay").execute(&tx)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Append `msg` in its own transaction: see [`Self::append`].
@@ -1404,9 +1417,6 @@ impl AiSessionDatabase {
             "DELETE FROM sessions WHERE id IN (SELECT value FROM json_each(?))",
         ] {
             query(sql).bind(&going).execute(&tx)?;
-        }
-        if query_scalar::<bool>(HAS_CHECKPOINTS).fetch_one(&tx)? {
-            query(CLAMP_CHECKPOINTS).execute(&tx)?;
         }
         // Sessions left grouped under a root that went.
         let orphaned: i64 = query_scalar(

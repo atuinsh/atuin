@@ -156,7 +156,7 @@ mod tests {
             session_start: 0.0,
         };
 
-        let hist = entry.into_hist_with_cmd_origin(CmdOrigin::try_from("box:user").unwrap());
+        let hist = entry.into_hist_with_cmd_origin("box:user".parse::<CmdOrigin>().unwrap());
         assert_eq!(hist.timestamp, Timestamp::UNIX_EPOCH);
         assert_eq!(hist.command, "echo hello");
     }
@@ -166,7 +166,7 @@ mod tests {
         let connection_str = "tests/data/xonsh-history.sqlite";
         let xonsh_sqlite = XonshSqlite {
             pool: SqlitePool::connect(connection_str).await.unwrap(),
-            cmd_origin: CmdOrigin::try_from("box:user").unwrap(),
+            cmd_origin: "box:user".parse::<CmdOrigin>().unwrap(),
         };
 
         let mut loader = TestLoader::default();
@@ -190,7 +190,7 @@ mod tests {
                 .cwd("/home/user/Documents/code/atuin".to_string())
                 .exit(0)
                 .duration(2_628_564)
-                .cmd_origin(CmdOrigin::try_from("box:user").unwrap())
+                .cmd_origin("box:user".parse::<CmdOrigin>().unwrap())
                 .build()
                 .into(),
             History::import()
@@ -199,7 +199,7 @@ mod tests {
                 .cwd("/home/user/Documents/code/atuin".to_string())
                 .exit(0)
                 .duration(9_371_519)
-                .cmd_origin(CmdOrigin::try_from("box:user").unwrap())
+                .cmd_origin("box:user".parse::<CmdOrigin>().unwrap())
                 .build()
                 .into(),
             History::import()
@@ -208,7 +208,7 @@ mod tests {
                 .cwd("/home/user/Documents/code/atuin".to_string())
                 .exit(1)
                 .duration(17_337_560)
-                .cmd_origin(CmdOrigin::try_from("box:user").unwrap())
+                .cmd_origin("box:user".parse::<CmdOrigin>().unwrap())
                 .build()
                 .into(),
             History::import()
@@ -217,7 +217,7 @@ mod tests {
                 .cwd("/home/user/Documents/code/atuin".to_string())
                 .exit(0)
                 .duration(4_599_094)
-                .cmd_origin(CmdOrigin::try_from("box:user").unwrap())
+                .cmd_origin("box:user".parse::<CmdOrigin>().unwrap())
                 .build()
                 .into(),
         ]

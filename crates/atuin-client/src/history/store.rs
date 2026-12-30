@@ -648,7 +648,7 @@ mod tests {
             command: "ls".to_owned(),
             cwd: "/".to_owned(),
             session: "018cd4fead897597852527a31c998059".to_owned(),
-            cmd_origin: CmdOrigin::try_from("test:test").unwrap(),
+            cmd_origin: "test:test".parse::<CmdOrigin>().unwrap(),
             author: "test".to_owned(),
             intent: None,
             deleted_at: None,
@@ -696,7 +696,7 @@ mod tests {
             command: "ls".to_owned(),
             cwd: "/Users/ellie/src/github.com/atuinsh/atuin".to_owned(),
             session: "018cd4fead897597852527a31c998059".to_owned(),
-            cmd_origin: CmdOrigin::try_from("boop:ellie").unwrap(),
+            cmd_origin: "boop:ellie".parse::<CmdOrigin>().unwrap(),
             author: "ellie".to_owned(),
             intent: None,
             deleted_at: None,
@@ -820,7 +820,7 @@ mod tests {
         Context {
             session: "018cd4fead897597852527a31c998059".to_owned(),
             cwd: "/".to_owned(),
-            cmd_origin: CmdOrigin::try_from("test:test").unwrap(),
+            cmd_origin: "test:test".parse::<CmdOrigin>().unwrap(),
             host_id: "test".to_owned(),
             vcs_root: None,
         }

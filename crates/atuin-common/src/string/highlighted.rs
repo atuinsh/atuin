@@ -634,7 +634,7 @@ mod tests {
                     if v.len() % 2 == 1 {
                         v.pop();
                     }
-                    v.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).collect::<Vec<_>>()
+                    v.as_chunks::<2>().0.iter().copied().map(<(_, _)>::from).collect::<Vec<_>>()
                 });
                 (Just(markers), Just(chars), spans)
             })

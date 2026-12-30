@@ -109,6 +109,7 @@ macro_rules! __atuin_db_migrate {
         let pool = $pool;
         let migrator = $migrator;
         async move {
+            let _lock = $crate::db::lock_migrations(pool, &migrator).await?;
             migrator.run(pool).await?;
             let mut conn = ::sqlx::Acquire::acquire(pool)
                 .await
@@ -128,6 +129,24 @@ macro_rules! __atuin_db_migrate {
 }
 
 pub use __atuin_db_migrate as migrate;
+
+/// Keep other processes from migrating the database of `pool` until the returned file is dropped.
+///
+/// sqlx takes such a lock itself on Postgres and MySQL, so this locks only a SQLite database.
+#[doc(hidden)]
+#[cfg_attr(not(feature = "sqlite"), allow(clippy::unused_async))]
+pub async fn lock_migrations<DB: Database>(
+    pool: &sqlx::Pool<DB>,
+    migrator: &sqlx::migrate::Migrator,
+) -> Result<Option<std::fs::File>, sqlx::migrate::MigrateError> {
+    #[cfg(feature = "sqlite")]
+    if let Some(pool) = (pool as &dyn std::any::Any).downcast_ref::<sqlx::SqlitePool>() {
+        return sqlite::migration_lock::lock(pool, migrator).await;
+    }
+    #[cfg(not(feature = "sqlite"))]
+    let _ = (pool, migrator);
+    Ok(None)
+}
 
 /// A sqlite connection string.
 #[derive(Clone, PartialEq, Eq)]

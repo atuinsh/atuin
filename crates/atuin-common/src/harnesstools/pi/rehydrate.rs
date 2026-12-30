@@ -70,7 +70,7 @@ pub async fn rehydrate(
     session: &RehydrateSession,
 ) -> Result<PathBuf, RehydrateError> {
     let session = session.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::sync::spawn_blocking(move || {
         let dir = new_session_dir(flavour, &session.cwd);
         let start = StartModel::configured(flavour);
         rehydrate_into(flavour, &default_root(flavour), &dir, &session, start.as_ref())

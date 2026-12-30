@@ -43,6 +43,8 @@ responsibility = ["os"]
 rmp-frame = ["dep:rmp-serde"]
 # Enables `atuin_common::db::sqlite`.
 sqlite = ["db", "sqlx/sqlite", "sqlx/regexp", "dep:libsqlite3-sys", "dep:tokio-util"]
+# Enables `atuin_common::terminal`.
+terminal = ["dep:crossterm", "dep:windows-sys"]
 # Enables `atuin_common::test_utils` and `atuin_common::env::MockEnv`, for use in tests.
 test-utils = []
 # Enables various items in `atuin_common::string` that require Unicode data.
@@ -56,6 +58,7 @@ clap = { workspace = true, optional = true }
 bytesize = { workspace = true }
 colored = { workspace = true }
 config = { workspace = true, optional = true }
+crossterm = { workspace = true, optional = true }
 crypto_secretbox = { workspace = true }
 derive_more = { workspace = true }
 dirs = { workspace = true }

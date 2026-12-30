@@ -72,7 +72,7 @@ const MAX_PROJECT_NAME: usize = 200;
 /// [`Harness::locate`]: crate::harnesstools::Harness::locate
 pub async fn rehydrate(session: &RehydrateSession) -> Result<PathBuf, RehydrateError> {
     let (root, session) = (default_root(), session.clone());
-    tokio::task::spawn_blocking(move || rehydrate_into(&root, &session))
+    crate::sync::spawn_blocking(move || rehydrate_into(&root, &session))
         .await
         .map_err(|e| RehydrateError::Other(e.to_string()))?
 }

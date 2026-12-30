@@ -176,7 +176,7 @@ mod tests {
                     ts: (1e30, 1e30),
                 }],
             }],
-            cmd_origin: CmdOrigin::try_from("box:user").unwrap(),
+            cmd_origin: "box:user".parse::<CmdOrigin>().unwrap(),
         };
 
         let mut loader = TestLoader::default();
@@ -191,7 +191,7 @@ mod tests {
     async fn test_import() {
         let dir = PathBuf::from("tests/data/xonsh");
         let sessions = load_sessions(&dir).unwrap();
-        let cmd_origin = CmdOrigin::try_from("box:user").unwrap();
+        let cmd_origin = "box:user".parse::<CmdOrigin>().unwrap();
         let xonsh = Xonsh {
             sessions,
             cmd_origin,
@@ -219,7 +219,7 @@ mod tests {
                 .cwd("/home/user/Documents/code/atuin".to_string())
                 .exit(0)
                 .duration(4_651_069)
-                .cmd_origin(CmdOrigin::try_from("box:user").unwrap())
+                .cmd_origin("box:user".parse::<CmdOrigin>().unwrap())
                 .build()
                 .into(),
             History::import()
@@ -228,7 +228,7 @@ mod tests {
                 .cwd("/home/user/Documents/code/atuin".to_string())
                 .exit(0)
                 .duration(21_288_633)
-                .cmd_origin(CmdOrigin::try_from("box:user").unwrap())
+                .cmd_origin("box:user".parse::<CmdOrigin>().unwrap())
                 .build()
                 .into(),
             History::import()
@@ -237,7 +237,7 @@ mod tests {
                 .cwd("/home/user/Documents/code/atuin/atuin-client".to_string())
                 .exit(1)
                 .duration(10_269_403)
-                .cmd_origin(CmdOrigin::try_from("box:user").unwrap())
+                .cmd_origin("box:user".parse::<CmdOrigin>().unwrap())
                 .build()
                 .into(),
             History::import()
@@ -246,7 +246,7 @@ mod tests {
                 .cwd("/home/user/Documents/code/atuin/atuin-client".to_string())
                 .exit(0)
                 .duration(4_259_347)
-                .cmd_origin(CmdOrigin::try_from("box:user").unwrap())
+                .cmd_origin("box:user".parse::<CmdOrigin>().unwrap())
                 .build()
                 .into(),
         ]

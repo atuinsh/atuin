@@ -12,8 +12,8 @@ use jiff::Timestamp;
 use serde_json::error::Category;
 
 use super::wire::{
-    HermesEventName, HermesTerminalOutcome, HermesToolName, HookEventName, WireHermesEvent,
-    WireHookEvent, WireToolName,
+    HermesEventName, HermesTerminalOutcome, HermesToolName, HookEventName, WireCopilotEvent,
+    WireHermesEvent, WireHookEvent, WireToolName,
 };
 use crate::i18n::fl;
 
@@ -249,6 +249,8 @@ impl HookEvent {
             AnyHarness::Hermes(_) => {
                 serde_json::from_str::<WireHermesEvent>(input).map(Self::reduce_hermes)
             }
+            AnyHarness::Copilot(_) => serde_json::from_str::<WireCopilotEvent>(input)
+                .map(|wire| wire.into_hook_event().and_then(|event| Self::reduce(event, harness))),
             _ => {
                 serde_json::from_str::<WireHookEvent>(input).map(|wire| Self::reduce(wire, harness))
             }
@@ -590,6 +592,97 @@ mod tests {
     /// The harness only decides what a bare `tool_response` says, which none of these have.
     fn parses_agent_event(#[case] input: serde_json::Value, #[case] expected: Option<HookEvent>) {
         assert_eq!(HookEvent::from_json_str(&input.to_string(), CLAUDE).unwrap(), expected);
+    }
+
+    #[rstest]
+    #[case::start(
+        json!({
+            "sessionId": "25e51fe0-710a-4dfe-973e-caf8e2629ad7",
+            "timestamp": 1_793_125_531_292_i64,
+            "cwd": "/tmp/copilot-play",
+            "toolName": "bash",
+            "toolArgs": {"command": "echo probe-hello; false", "description": "Run probe echo command"}
+        }),
+        Some(HookEvent::Start {
+            command: non_nul("echo probe-hello; false"),
+            intent: Some("Run probe echo command".into()),
+            tool_use_id: copilot_key("echo probe-hello; false"),
+            cwd: None,
+            at: None,
+        })
+    )]
+    #[case::end(
+        json!({
+            "sessionId": "25e51fe0-710a-4dfe-973e-caf8e2629ad7",
+            "timestamp": 1_793_125_531_430_i64,
+            "cwd": "/tmp/copilot-play",
+            "toolName": "bash",
+            "toolArgs": {"command": "echo probe-hello; false"},
+            "toolResult": {"resultType": "success", "textResultForLlm": "probe-hello\n<shellId: 0 completed with exit code 1>"}
+        }),
+        Some(HookEvent::End { tool_use_id: copilot_key("echo probe-hello; false"), exit: Some(1), transcript: None, duration: None })
+    )]
+    #[case::powershell_failure(
+        json!({
+            "sessionId": "25e51fe0-710a-4dfe-973e-caf8e2629ad7",
+            "toolName": "powershell",
+            "toolArgs": {"command": "Write-Output probe"},
+            "error": "Exit code 7"
+        }),
+        Some(HookEvent::End { tool_use_id: copilot_key("Write-Output probe"), exit: Some(7), transcript: None, duration: None })
+    )]
+    #[case::powershell_start(
+        json!({
+            "sessionId": "25e51fe0-710a-4dfe-973e-caf8e2629ad7",
+            "toolName": "powershell",
+            "toolArgs": {"command": "Write-Output probe"}
+        }),
+        Some(HookEvent::Start {
+            command: non_nul("Write-Output probe"),
+            intent: None,
+            tool_use_id: copilot_key("Write-Output probe"),
+            cwd: None,
+            at: None,
+        })
+    )]
+    #[case::serialized_args(
+        json!({
+            "sessionId": "25e51fe0-710a-4dfe-973e-caf8e2629ad7",
+            "toolName": "bash",
+            "toolArgs": r#"{"command":"echo hello"}"#
+        }),
+        Some(HookEvent::Start {
+            command: non_nul("echo hello"),
+            intent: None,
+            tool_use_id: copilot_key("echo hello"),
+            cwd: None,
+            at: None,
+        })
+    )]
+    #[case::opaque_non_json_args(
+        json!({"sessionId": "session", "toolName": "bash", "toolArgs": "not structured arguments"}),
+        None
+    )]
+    #[case::non_shell(
+        json!({"sessionId": "session", "toolName": "view", "toolArgs": {"path": "notes.txt"}}),
+        None
+    )]
+    #[case::background(
+        json!({"sessionId": "session", "toolName": "bash", "toolArgs": {"command": "sleep 30", "mode": "async"}}),
+        None
+    )]
+    #[case::missing_command(
+        json!({"sessionId": "session", "toolName": "bash", "toolArgs": {"description": "No command"}}),
+        None
+    )]
+    fn parses_native_copilot_tool_event(
+        #[case] input: serde_json::Value,
+        #[case] expected: Option<HookEvent>,
+    ) {
+        let harness = AnyHarness::Copilot(atuin_common::harnesstools::copilot::Copilot);
+        let input = input.to_string();
+        assert_eq!(HookEvent::from_json_str(&input, harness).unwrap(), expected);
+        assert_eq!(HookEvent::from_json_str(&input, CLAUDE).unwrap(), None);
     }
 
     #[rstest]

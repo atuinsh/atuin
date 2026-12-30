@@ -45,7 +45,6 @@ pub use cli::Sidecar;
 
 /// The film tools for people and CI, `examples/studio.rs`: `--help` lists them.
 #[doc(hidden)]
-#[must_use]
 pub fn studio() -> std::process::ExitCode {
     cli::studio()
 }

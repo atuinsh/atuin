@@ -41,6 +41,7 @@ mod codex;
 mod copilot;
 mod grok;
 mod hermes;
+mod kimi;
 mod kiro;
 pub mod liveness;
 mod opencode;
@@ -289,14 +290,14 @@ const fn require_idle(liveness: Liveness) -> Result<(), SyncError> {
 
 /// `f`, a liveness read on the blocking pool; [`Liveness::Unknown`] when it can't be run.
 async fn blocking_liveness(f: impl FnOnce() -> Liveness + Send + 'static) -> Liveness {
-    tokio::task::spawn_blocking(f).await.unwrap_or(Liveness::Unknown)
+    crate::sync::spawn_blocking(f).await.unwrap_or(Liveness::Unknown)
 }
 
 /// Run `f` on the blocking pool.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, SyncError> + Send + 'static,
 ) -> Result<T, SyncError> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| SyncError::Other(e.to_string()))?
+    crate::sync::spawn_blocking(f).await.map_err(|e| SyncError::Other(e.to_string()))?
 }
 
 /// The non-empty lines of a JSONL transcript, as its readers split it.

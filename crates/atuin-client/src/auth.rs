@@ -139,12 +139,12 @@ impl LegacyAuthClient {
     fn authenticated_client(&self) -> Result<reqwest::Client> {
         let token = self.session_token.clone().ok_or_else(|| eyre::eyre!("Not logged in"))?;
 
-        let mut headers = crate::api_client::extra_headers_map(&self.extra_headers)?;
+        let mut headers = crate::extra_headers::extra_headers_map(&self.extra_headers)?;
         headers.insert(reqwest::header::AUTHORIZATION, AuthToken::Token(token).to_header_value()?);
         headers.insert(USER_AGENT, APP_USER_AGENT.parse()?);
         headers.insert(ATUIN_HEADER_VERSION, ATUIN_CARGO_VERSION.parse()?);
 
-        Ok(crate::api_client::client_builder(&self.extra_headers)
+        Ok(crate::extra_headers::client_builder(&self.extra_headers)
             .default_headers(headers)
             .connect_timeout(self.connect_timeout)
             .timeout(self.timeout)

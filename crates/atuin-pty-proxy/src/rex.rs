@@ -1038,7 +1038,6 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&address.server).expect("a socket");
         let rex = async {
             let (stream, _) = listener.accept().await.expect("a connection");
-            #[expect(clippy::result_large_err, reason = "tungstenite sets the callback's type")]
             let named = |_: &Request, mut response: Response| {
                 let protocol = HeaderValue::from_static(CONTROL_PROTOCOL);
                 response.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, protocol);

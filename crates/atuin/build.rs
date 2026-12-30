@@ -37,6 +37,25 @@ fn main() {
 
     println!("cargo:rustc-env=ATUIN_FEATURES={}", features.join(","));
 
+    // dyld looks up every weak symbol that an executable exports in every loaded image, on every
+    // start. Luau's C++ has a few hundred weak symbols, and the frameworks that Atuin links load
+    // about 600 images. Hiding the symbols is safe because nothing looks them up in `atuin`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a build script reads the environment that Cargo gives it, which no test mocks"
+    )]
+    let (target_os, target_env) =
+        (env::var_os("CARGO_CFG_TARGET_OS"), env::var_os("CARGO_CFG_TARGET_ENV"));
+    if target_os.is_some_and(|os| os == "macos") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-no_exported_symbols");
+    }
+    // Windows gives the main thread 1 MiB of stack, which the search TUI can overflow. Linux gives
+    // it 8 MiB. This is set here because a `RUSTFLAGS` variable, which release builds have,
+    // overrides the flags in `.cargo/config.toml`.
+    if target_env.is_some_and(|env| env == "msvc") {
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
+
     if features.contains(&"ai-harness") {
         embed_ai_harness();
     }

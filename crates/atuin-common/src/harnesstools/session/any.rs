@@ -13,6 +13,7 @@ use crate::harnesstools::codex::session::{CodexListener, CodexSession, CodexSess
 use crate::harnesstools::copilot::session::{CopilotListener, CopilotSession, CopilotSessions};
 use crate::harnesstools::grok::session::{GrokListener, GrokSession, GrokSessions};
 use crate::harnesstools::hermes::session::{HermesListener, HermesSession, HermesSessions};
+use crate::harnesstools::kimi::session::{KimiListener, KimiSession, KimiSessions};
 use crate::harnesstools::kiro::session::{KiroListener, KiroSession, KiroSessions};
 use crate::harnesstools::opencode::session::{OpencodeListener, OpencodeSession, OpencodeSessions};
 use crate::harnesstools::pi::session::{PiListener, PiSession, PiSessions};
@@ -87,6 +88,7 @@ pub enum AnySessions {
     Grok(GrokSessions),
     Hermes(HermesSessions),
     Antigravity(AntigravitySessions),
+    Kimi(KimiSessions),
     Kiro(KiroSessions),
     Opencode(OpencodeSessions),
     Pi(PiSessions),
@@ -141,6 +143,7 @@ pub enum AnyListener {
     Grok(GrokListener),
     Hermes(HermesListener),
     Antigravity(AntigravityListener),
+    Kimi(KimiListener),
     Kiro(KiroListener),
     Opencode(OpencodeListener),
     Pi(PiListener),
@@ -188,6 +191,7 @@ pub enum AnySession {
     Grok(GrokSession),
     Hermes(HermesSession),
     Antigravity(AntigravitySession),
+    Kimi(KimiSession),
     Kiro(KiroSession),
     Opencode(OpencodeSession),
     Pi(PiSession),

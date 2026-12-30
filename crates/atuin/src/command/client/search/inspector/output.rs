@@ -337,13 +337,13 @@ mod tests {
         for row in &rows[..3] {
             assert_eq!(row.spans[0].style.fg, Some(Color::Red));
         }
-        assert_eq!(rows[3].spans[0].style.fg, Some(Color::Reset));
+        assert_eq!(rows[3].spans[0].style.fg, None);
         let rows = output.rows(80);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].spans[0].content, "fgh");
         assert_eq!(rows[1].spans[0].style.fg, Some(Color::Red));
         assert_eq!(rows[1].spans[1].content, "i");
-        assert_eq!(rows[1].spans[1].style.fg, Some(Color::Reset));
+        assert_eq!(rows[1].spans[1].style.fg, None);
     }
 
     #[rstest]

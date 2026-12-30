@@ -87,7 +87,8 @@ If you don't wish to use the installer, the manual installation steps are as fol
     Atuin requires a recent Rust toolchain. The minimum supported version is
     set by `rust-version` in the workspace
     [`Cargo.toml`](https://github.com/atuinsh/atuin/blob/main/Cargo.toml)
-    (currently {{ msrv }}). Distribution package managers often ship an older Rust,
+    (currently {{ msrv }}). Windows needs Rust 1.101 or later. Distribution package
+    managers often ship an older Rust,
     so it's best to use [rustup](https://rustup.rs/) to set up an up-to-date
     toolchain, then you can run:
 
@@ -171,7 +172,8 @@ If you don't wish to use the installer, the manual installation steps are as fol
     promises regarding older versions. The minimum supported version is set by
     `rust-version` in the workspace
     [`Cargo.toml`](https://github.com/atuinsh/atuin/blob/main/Cargo.toml)
-    (currently {{ msrv }}). We recommend using [rustup](https://rustup.rs/).
+    (currently {{ msrv }}). Windows needs Rust 1.101 or later. We recommend using
+    [rustup](https://rustup.rs/).
 
     ```shell
     git clone https://github.com/atuinsh/atuin.git

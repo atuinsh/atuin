@@ -85,6 +85,7 @@
 //! retracted downstream, and opencode writes one removal per message and part when the next
 //! prompt commits the revert, not when it is made.
 
+use std::any::Any;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
@@ -95,7 +96,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, TryFutureExt as _};
 use jiff::Timestamp;
 use serde::de::Error as _;
 use serde_json::Value;
@@ -1246,6 +1247,15 @@ struct Reads {
     conn: Mutex<Option<Open>>,
 }
 
+/// A [`Reads::read`] statement with its result type erased, so that every statement shares one
+/// tokio task type.
+type ErasedRead = Box<
+    dyn for<'c> FnOnce(
+            &'c mut SqliteConnection,
+        ) -> BoxFuture<'c, Result<Box<dyn Any + Send>, sqlx::Error>>
+        + Send,
+>;
+
 impl Reads {
     /// When opencode last updated session `id` or anything of it, in milliseconds since the Unix
     /// epoch, in whichever of its layouts it has; `None` when that can't be read.
@@ -1332,6 +1342,19 @@ impl Reads {
             + Send
             + 'static,
     {
+        let run: ErasedRead = Box::new(move |conn| {
+            Box::pin(run(conn).map_ok(|value| Box::new(value) as Box<dyn Any + Send>))
+        });
+        let value = self.read_erased(what, run).await?;
+        Some(*value.downcast().expect("an erased read returns its closure's value"))
+    }
+
+    /// [`Self::read`], as one task type for every statement.
+    async fn read_erased(
+        self: &Arc<Self>,
+        what: &'static str,
+        run: ErasedRead,
+    ) -> Option<Box<dyn Any + Send>> {
         let reads = Arc::clone(self);
         let read = tokio::spawn(async move {
             let mut guard = reads.open().await?;

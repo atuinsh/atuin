@@ -13,7 +13,7 @@ version.workspace = true
 
 [dependencies]
 # a path, not `workspace = true`: the workspace table gains the entry when atuin depends on it
-atuin-wrapped-film = { path = "film", version = "18.29.0" }
+atuin-wrapped-film = { path = "film", version = "18.30.0" }
 base64 = { workspace = true }
 bytemuck = { version = "1", features = ["derive"] }
 clap = { workspace = true }
@@ -41,7 +41,7 @@ zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 # pollster blocks on wgpu's adapter and device futures; no async runtime in the side-car
-pollster = "0.4"
+pollster = "1"
 # mm and shm: kitty's shared-memory transfer (t=s) needs shm_open(3) and mmap(2)
 rustix = { workspace = true, features = ["mm", "shm"] }
 # signal flags, a conditional default action and a self-pipe for the input thread
