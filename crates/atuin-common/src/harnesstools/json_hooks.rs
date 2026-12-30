@@ -12,6 +12,7 @@ use super::{HookChange, HookChanges, HookSet, InstallHookError};
 /// The tool events that Atuin records a shell command's start and end from, each under the matcher
 /// of the harness's shell tool.
 const HOOK_EVENT_TYPES: [&str; 3] = ["PreToolUse", "PostToolUse", "PostToolUseFailure"];
+const COPILOT_TOOL_EVENT_TYPES: [&str; 3] = ["preToolUse", "postToolUse", "postToolUseFailure"];
 
 /// The event for the prompts that the user submits.
 const PROMPT_EVENT_TYPE: &str = "UserPromptSubmit";
@@ -63,6 +64,15 @@ pub fn tool_events(matcher: &str) -> [HookEvent<'_>; 3] {
     HOOK_EVENT_TYPES.map(|name| HookEvent::matching(name, matcher))
 }
 
+/// Native Copilot's history events match the runtime shell tool names, not Claude's aliases.
+pub fn copilot_tool_events() -> [HookEvent<'static>; 3] {
+    COPILOT_TOOL_EVENT_TYPES.map(|name| HookEvent::matching(name, "bash|powershell"))
+}
+
+fn is_native_copilot_event(harness: &str, name: &str) -> bool {
+    harness == "copilot" && COPILOT_TOOL_EVENT_TYPES.contains(&name)
+}
+
 /// Every event that an Atuin hook can sit in, which taking Atuin's hooks out looks through.
 fn every_event() -> impl Iterator<Item = &'static str> {
     HOOK_EVENT_TYPES
@@ -74,8 +84,10 @@ fn every_event() -> impl Iterator<Item = &'static str> {
 
 /// The events that Atuin's history hooks can sit in: every event of an Atuin hook except the
 /// prompt's, because a config can hold the prompt hook alone.
-fn recording_events() -> impl Iterator<Item = &'static str> {
-    every_event().filter(|event| *event != PROMPT_EVENT_TYPE)
+fn recording_events(harness: &str) -> impl Iterator<Item = &'static str> {
+    every_event()
+        .filter(|event| *event != PROMPT_EVENT_TYPE)
+        .chain(COPILOT_TOOL_EVENT_TYPES.into_iter().filter(move |_| harness == "copilot"))
 }
 
 /// How a hook entry tells the harness to run `atuin`.
@@ -153,7 +165,7 @@ pub async fn change(
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .ok_or(InstallHookError::Malformed("`hooks` is not an object"))?;
-    let cleared = cleared_stages(history, changes.history, outcome.runs);
+    let cleared = cleared_stages(history, changes.history, outcome.runs, config.harness);
     let mut changed = remove_from_stages(entries, cleared, config.harness);
     if installing {
         let atuin = crate::atuin_exe::launch_path().await?;
@@ -212,8 +224,9 @@ fn cleared_stages<'a>(
     history: &'a [HookEvent<'a>],
     change: HookChange,
     runs: HookSet,
+    harness: &'a str,
 ) -> impl Iterator<Item = &'static str> + 'a {
-    let recording = recording_events().filter(move |stage| match change {
+    let recording = recording_events(harness).filter(move |stage| match change {
         HookChange::Install => !history.iter().any(|event| event.name == *stage),
         HookChange::Remove => true,
         HookChange::Keep => false,
@@ -280,10 +293,15 @@ fn atuins_hooks(root: &Value, harness: &str) -> HookSet {
     };
     let runs_in = |stage: &str| {
         let entries = stages.get(stage).and_then(Value::as_array);
-        entries.is_some_and(|entries| entries.iter().any(runs_atuin))
+        entries.is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                runs_atuin(entry)
+                    || (is_native_copilot_event(harness, stage) && is_atuins(entry, harness, &ours))
+            })
+        })
     };
     HookSet {
-        history: recording_events().any(runs_in),
+        history: recording_events(harness).any(runs_in),
         prompt: runs_in(PROMPT_EVENT_TYPE),
     }
 }
@@ -303,14 +321,18 @@ fn add_hook_entries<'a>(
 ) -> Result<bool, InstallHookError> {
     let mut changed = false;
     for HookEvent { name, matcher } in events {
-        let installed = match matcher {
-            Some(m) => json!({
-                "matcher": m,
-                "hooks": [hook],
-            }),
-            None => json!({
-                "hooks": [hook],
-            }),
+        let installed = if is_native_copilot_event(harness, name) {
+            // Native Copilot's matcher is part of the flat command entry.
+            let mut entry = hook.clone();
+            if let Some(matcher) = matcher {
+                entry["matcher"] = json!(matcher);
+            }
+            entry
+        } else {
+            match matcher {
+                Some(m) => json!({"matcher": m, "hooks": [hook]}),
+                None => json!({"hooks": [hook]}),
+            }
         };
         changed |= add_hook_entry(hooks, name, installed, harness)?;
     }
@@ -350,7 +372,15 @@ fn add_hook_entry(
         }
     }
     let before_entries = entries.len();
+    let ours = this_atuins(harness);
+    let mut at = 0;
     entries.retain(|entry| {
+        let keep = Some(at) == kept;
+        at += 1;
+        if !keep && is_native_copilot_event(harness, event_type) && is_atuins(entry, harness, &ours)
+        {
+            return false;
+        }
         entry.get("hooks").and_then(Value::as_array).is_none_or(|hooks| !hooks.is_empty())
     });
     if entries.len() != before_entries {
@@ -439,6 +469,9 @@ fn remove_from_stages<'a>(
         }
         let before_entries = entries.len();
         entries.retain(|entry| {
+            if is_native_copilot_event(harness, stage) && is_atuins(entry, harness, &ours) {
+                return false;
+            }
             entry.get("hooks").and_then(Value::as_array).is_none_or(|hooks| !hooks.is_empty())
         });
         if entries.len() != before_entries {
@@ -468,7 +501,18 @@ fn this_atuins(harness: &str) -> Vec<Value> {
 /// Whether `hook` runs `atuin hook <harness>`: an executable named `atuin`, or this one, regardless
 /// of what it is called, as one of `ours`.
 fn is_atuins(hook: &Value, harness: &str, ours: &[Value]) -> bool {
-    hook_invokes_atuin(hook, harness) || ours.contains(hook)
+    if hook_invokes_atuin(hook, harness) || ours.contains(hook) {
+        return true;
+    }
+    // A native Copilot entry has the matcher beside the executable and arguments.
+    if harness == "copilot" && hook.get("matcher").is_some() {
+        let mut command = hook.clone();
+        if let Some(command) = command.as_object_mut() {
+            command.shift_remove("matcher");
+        }
+        return ours.contains(&command);
+    }
+    false
 }
 
 /// Whether `config_path` already registers `atuin hook <harness>` across every tool event, so an

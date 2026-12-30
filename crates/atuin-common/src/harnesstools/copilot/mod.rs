@@ -63,17 +63,12 @@ impl Harness for Copilot {
         HookSet::ALL
     }
 
-    /// Copilot reads every `*.json` in its hooks directory. Under PascalCase event names it
-    /// takes Claude Code's entries and sends Claude Code's payload (`hook_event_name`,
-    /// `tool_name` `Bash`, `tool_input.command`), so atuin's hook reads it as Claude Code's
-    /// (verified against Copilot CLI 1.0.104).
+    /// Install native Copilot tool events. They carry camelCase payloads and match the actual
+    /// shell tool names. Atuin still accepts legacy PascalCase payloads from older installs.
     ///
-    /// The hook is registered as `exec` and `args` rather than a `command` string: on Windows
-    /// Copilot runs commands through PowerShell, which cannot parse a quoted executable path at
-    /// the start of one.
-    ///
-    /// The hooks go in their own file, which goes with them unless something else was put in it.
-    /// The prompt hook is `UserPromptSubmit` beside the other hooks.
+    /// The hook uses `exec` and `args` to avoid shell quoting, including Windows executable paths.
+    /// Keep the optional `UserPromptSubmit` hook in the legacy format because native
+    /// `userPromptSubmitted` command hooks do not forward its desktop context.
     async fn change_hooks(&self, changes: HookChanges) -> Result<HookSet, InstallHookError> {
         let path = config_path();
         let config = HookConfig {
@@ -84,7 +79,7 @@ impl Harness for Copilot {
                 skeleton: skeleton(),
             },
         };
-        let history = json_hooks::tool_events("^Bash$");
+        let history = json_hooks::copilot_tool_events();
         json_hooks::change(&config, &history, changes).await
     }
 
@@ -168,6 +163,71 @@ mod tests {
 
         assert_eq!(read_json(&config_path()), before);
         assert_eq!(Copilot.hooks().await.unwrap(), HookSet::HISTORY);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn migrates_history_hooks_without_touching_other_hooks(
+        home: (tempfile::TempDir, MockEnv),
+    ) {
+        let (_dir, _env) = home;
+        let path = config_path();
+        let old =
+            json!({"type": "command", "exec": "/opt/Atuin/bin/atuin", "args": ["hook", "copilot"]});
+        let other = json!({"type": "command", "exec": "other"});
+        let prompt = json!({"hooks": [old]});
+        let settings = json!({
+            "version": 1,
+            "hooks": {
+                "PreToolUse": [{"matcher": "^Bash$", "hooks": [old, other]}],
+                "PostToolUse": [{"matcher": "^Bash$", "hooks": [old]}],
+                "PostToolUseFailure": [{"matcher": "^Bash$", "hooks": [old]}],
+                "preToolUse": [other, old, old],
+                "UserPromptSubmit": [prompt]
+            }
+        });
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, settings.to_string()).unwrap();
+        assert_eq!(Copilot.hooks().await.unwrap(), HookSet::ALL);
+        let changes = HookChanges {
+            history: super::super::HookChange::Install,
+            prompt: super::super::HookChange::Keep,
+        };
+        assert_eq!(Copilot.change_hooks(changes).await.unwrap(), HookSet::ALL);
+        let migrated = read_json(&path);
+        let native = migrated["hooks"]["preToolUse"][1].clone();
+        assert_eq!(native["type"], "command");
+        assert_eq!(native["matcher"], "bash|powershell");
+        assert_eq!(native["args"], json!(["hook", "copilot"]));
+        assert!(native["exec"].is_string());
+        assert_eq!(migrated["hooks"]["postToolUse"], json!([native]));
+        assert_eq!(migrated["hooks"]["postToolUseFailure"], json!([native]));
+        assert_eq!(
+            migrated["hooks"]["PreToolUse"],
+            json!([{"matcher": "^Bash$", "hooks": [other]}])
+        );
+        assert!(migrated["hooks"].get("PostToolUse").is_none());
+        assert!(migrated["hooks"].get("PostToolUseFailure").is_none());
+        assert_eq!(migrated["hooks"]["preToolUse"][0], other);
+        assert_eq!(migrated["hooks"]["UserPromptSubmit"], json!([prompt]));
+        assert_eq!(Copilot.hooks().await.unwrap(), HookSet::ALL);
+        assert_eq!(Copilot.change_hooks(changes).await.unwrap(), HookSet::ALL);
+        assert_eq!(read_json(&path), migrated);
+
+        assert_eq!(
+            Copilot.change_hooks(HookChanges::exactly(HookSet::NONE)).await.unwrap(),
+            HookSet::NONE
+        );
+        assert_eq!(
+            read_json(&path),
+            json!({
+                "version": 1,
+                "hooks": {
+                    "PreToolUse": [{"matcher": "^Bash$", "hooks": [other]}],
+                    "preToolUse": [other]
+                }
+            })
+        );
     }
 
     #[rstest]
