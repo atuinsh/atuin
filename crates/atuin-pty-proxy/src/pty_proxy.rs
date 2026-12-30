@@ -213,13 +213,15 @@ const BASH_ZSH_INIT: &str = r#"if [[ "$-" == *i* ]] && [[ -t 0 ]] && [[ -t 1 ]];
     __atuin_pty_proxy_owns_tty=-1
   fi
 
-  # Ghostty's temporary ZDOTDIR is gone after re-exec. Restore its integration in the inner
-  # shell; Ghostty's shell-local state guard makes repeated sourcing safe.
+  # Ghostty's temporary ZDOTDIR is gone after re-exec. If the outer shell had Ghostty's
+  # integration, restore it in the inner shell; Ghostty's shell-local state guard makes repeated
+  # sourcing safe.
   if [[ -n ${ZSH_VERSION-} ]] && [[ $__atuin_pty_proxy_owns_tty = 1 ]] &&
-     [[ -n ${GHOSTTY_RESOURCES_DIR-} ]] &&
+     [[ -n ${__atuin_pty_proxy_ghostty-} ]] && [[ -n ${GHOSTTY_RESOURCES_DIR-} ]] &&
      [[ -r "$GHOSTTY_RESOURCES_DIR/shell-integration/zsh/ghostty-integration" ]]; then
     builtin source "$GHOSTTY_RESOURCES_DIR/shell-integration/zsh/ghostty-integration"
   fi
+  unset -v __atuin_pty_proxy_ghostty
 
   # Check if we're allowed to spawn a PTY proxy in this shell. If false, this is most commonly
   # because the shell was started with `-ic <command>` or `-i <file>`, and spawning a proxy would
@@ -303,6 +305,9 @@ const BASH_ZSH_INIT: &str = r#"if [[ "$-" == *i* ]] && [[ -t 0 ]] && [[ -t 1 ]];
     __atuin_pty_proxy_args=(--shell "$__atuin_pty_proxy_zsh")
     if [[ -o login ]]; then
       __atuin_pty_proxy_args+=(--shell -l)
+    fi
+    if [[ -n ${_ghostty_state-} ]]; then
+      export __atuin_pty_proxy_ghostty=1
     fi
     exec atuin pty-proxy "${__atuin_pty_proxy_args[@]}"
   else

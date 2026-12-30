@@ -480,7 +480,9 @@ preexec_functions+=(_ghostty_preexec)
 #[case(None, true)]
 #[case(Some("missing"), true)]
 #[case(Some("present"), false)]
-fn zsh_skips_ghostty_without_resources_or_proxy(
+// Ghostty sets the resources variable even if the user has turned its shell integration off.
+#[case(Some("present"), true)]
+fn zsh_skips_ghostty_unless_the_outer_shell_had_it(
     #[case] resources: Option<&str>,
     #[case] proxied: bool,
 ) {
