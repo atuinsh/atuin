@@ -55,6 +55,7 @@ pub enum Action {
     Redraw,
     CycleFilterMode,
     CycleSearchMode,
+    ToggleShells,
     SwitchContext,
     ClearContext,
     ToggleTab,
@@ -141,6 +142,7 @@ impl Action {
             "redraw" => Ok(Action::Redraw),
             "cycle-filter-mode" => Ok(Action::CycleFilterMode),
             "cycle-search-mode" => Ok(Action::CycleSearchMode),
+            "toggle-shells" => Ok(Action::ToggleShells),
             "switch-context" => Ok(Action::SwitchContext),
             "clear-context" => Ok(Action::ClearContext),
             "toggle-tab" => Ok(Action::ToggleTab),
@@ -214,6 +216,7 @@ impl Action {
             Action::Redraw => "redraw".to_string(),
             Action::CycleFilterMode => "cycle-filter-mode".to_string(),
             Action::CycleSearchMode => "cycle-search-mode".to_string(),
+            Action::ToggleShells => "toggle-shells".to_string(),
             Action::SwitchContext => "switch-context".to_string(),
             Action::ClearContext => "clear-context".to_string(),
             Action::ToggleTab => "toggle-tab".to_string(),
@@ -268,6 +271,7 @@ mod tests {
     #[case::cursor_left("cursor-left", Action::CursorLeft)]
     #[case::accept("accept", Action::Accept)]
     #[case::noop("noop", Action::Noop)]
+    #[case::toggle_shells("toggle-shells", Action::ToggleShells)]
     #[case::select_previous("select-previous", Action::SelectPrevious)]
     #[case::vim_enter_normal("vim-enter-normal", Action::VimEnterNormal)]
     #[case::accept_nth_1("accept-1", Action::AcceptNth(1))]
@@ -298,6 +302,7 @@ mod tests {
     #[case(Action::ReturnCd)]
     #[case(Action::VimSearchInsert)]
     #[case(Action::ScrollToScreenMiddle)]
+    #[case(Action::ToggleShells)]
     fn round_trip(#[case] action: Action) {
         assert_eq!(Action::from_str(&action.as_str()).unwrap(), action);
     }

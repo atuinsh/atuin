@@ -59,7 +59,7 @@ pub struct KeymapSet {
 // ---------------------------------------------------------------------------
 
 /// Add the bindings that are common to all search-tab keymaps:
-/// ctrl-c, ctrl-g, ctrl-o, and tab.
+/// ctrl-c, ctrl-g, ctrl-o, ctrl-t, and tab.
 ///
 /// Note: `esc`/`ctrl-[` are NOT included here because their behavior differs
 /// between emacs (exit), vim-normal (exit), and vim-insert (enter normal mode).
@@ -67,6 +67,7 @@ fn add_common_bindings(km: &mut Keymap) {
     km.bind(key("ctrl-c"), Action::ReturnOriginal);
     km.bind(key("ctrl-g"), Action::ReturnOriginal);
     km.bind(key("ctrl-o"), Action::ToggleTab);
+    km.bind(key("ctrl-t"), Action::ToggleShells);
 
     // Tab: always returns selection without executing (unlike Enter which respects enter_accept)
     km.bind(key("tab"), Action::ReturnSelection);

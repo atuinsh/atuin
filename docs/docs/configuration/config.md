@@ -817,6 +817,8 @@ Filter interactive search results by the shell that was used to run each command
 
 The current shell is detected from the `ATUIN_SHELL` environment variable (set by the shell init script).
 
+Interactive search shows the active shell filter next to the tabs (or in the help row if the tabs are hidden). In `"auto"` mode, the shell name also includes commands with no recorded shell. If commands synced from another shell are missing, press `ctrl-t` to temporarily search all shells. Press `ctrl-t` again to restore the initial filter. When the initial setting is `"all"`, `ctrl-t` switches to `"auto"`. This only affects the current search session.
+
 ```toml
 [search]
 # Default: show commands from the current shell. Atuin will show Bash commands

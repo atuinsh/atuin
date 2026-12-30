@@ -271,6 +271,47 @@ fn assert_filters_switch(setup: &Path, workspace: bool) {
     run_echo_marker(pty, &format!("{marker}-resumed"));
 }
 
+#[rstest]
+fn shell_filter_toggle_refreshes_before_queued_selection(
+    #[files("tests/shells/bash-preexec.toml")] setup: PathBuf,
+) {
+    let Some(shell) =
+        Shell::start(&setup, Some("search_mode = 'fuzzy'\n[search]\nshells = ['bash']\n"))
+    else {
+        return;
+    };
+    let (env, pty) = (&shell.env, &shell.pty);
+    let marker = marker();
+    let bash = format!("echo {marker}-bash");
+    let zsh = format!("echo {marker}-zsh");
+    for (name, command) in [("bash", &bash), ("zsh", &zsh)] {
+        let mut start = env.atuin(&["history", "start", "--", command]);
+        start.env("ATUIN_SESSION", SESSION).env("ATUIN_SHELL", name);
+        let id = output(start);
+        env.run(&["history", "end", "--exit", "0", id.trim()]);
+    }
+
+    pty.send_line("clear");
+    pty.send_ctrl_r();
+    pty.wait_for(": exit");
+    pty.send_str(&marker[marker.len() - 12..]);
+    pty.wait_for_screen("configured shell filter", |screen| {
+        screen.contains("shell: bash") && screen.contains(&bash) && !screen.contains(&zsh)
+    });
+    pty.send(b"\x14");
+    pty.wait_for_screen("all shells", |screen| {
+        screen.contains("shell: all") && screen.contains(&bash) && screen.contains(&zsh)
+    });
+
+    // The tab key has to select from the restored filter, even if both keys arrive in one read.
+    pty.send(b"\x14\t");
+    pty.wait_for_screen("selected command from restored shell filter", |screen| {
+        !screen.contains(": exit")
+            && screen.lines().any(|line| line.contains(PROMPT) && line.contains(&bash))
+            && !executed_line(screen, &format!("{marker}-bash"))
+    });
+}
+
 /// The `atuin threads resume` widget hands its pick back through a pipe, as the history widgets do,
 /// and must not hand that pipe down: a process `atuin` leaves running (one an import started)
 /// would hold it open, and the prompt would hang until it exited. Stands in for `atuin` with a
