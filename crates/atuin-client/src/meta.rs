@@ -32,7 +32,7 @@ const KEY_WHATS_NEW_SEEN: &str = "whats_new_seen";
 /// Present when sync is [`SyncChoice::Disabled`], so a missing key means that sync is enabled.
 const KEY_SYNC_TURNED_OFF: &str = "sync_turned_off";
 
-const HUB_TOKEN_PREFIX: &str = "atapi_";
+pub(crate) const HUB_TOKEN_PREFIX: &str = "atapi_";
 
 /// The longest to wait for another process's commit to the store before failing.
 const LOCK_WAIT: Duration = Duration::from_mins(1);

@@ -15,6 +15,7 @@ macOS, with Homebrew Bash on macOS.
 - `e2e_daemon`: startup, concurrent writers, persistence, and restart.
 - `e2e_sync`: `atuin sync` with a running daemon, between two machines on an
   in-process sync server: what it downloads is in the daemon's search at once.
+- `e2e_login_token`: `ATUIN_API_TOKEN` for `atuin login`.
 - `e2e_reset_store`: `atuin login --reset-store` on an in-process sync server: a
   machine whose key can't read the synced data deletes that data and starts the
   account over with its own key.

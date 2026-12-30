@@ -1,5 +1,5 @@
 use std::convert::Infallible;
-use std::io::Read;
+use std::io::{self, Read};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -24,43 +24,47 @@ mod reset_store;
 
 const PASSWORD_ENV: &str = "ATUIN_PASSWORD";
 
-/// A `--password` value: the password itself, or `-` to read it from stdin.
+/// The value of a flag that takes a secret: the secret itself, or `-` to read it from stdin.
 #[derive(Clone, Debug)]
-pub enum PasswordArg {
+pub enum SecretArg {
     Stdin,
     Value(SecretString),
 }
 
-impl FromStr for PasswordArg {
+impl FromStr for SecretArg {
     type Err = Infallible;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {
             "-" => Self::Stdin,
-            password => Self::Value(password.into()),
+            secret => Self::Value(secret.into()),
         })
     }
 }
 
-impl PasswordArg {
-    /// Resolve `arg`, falling back to `ATUIN_PASSWORD`, if set.
-    ///
-    /// [`Self::Stdin`] reads `stdin` to its end and drops the trailing newline.
-    pub fn resolve(arg: Option<&Self>, mut stdin: impl Read) -> Result<Option<SecretString>> {
+impl SecretArg {
+    /// Get the secret, reading `stdin` to its end and dropping the trailing newline if the flag was
+    /// `-`.
+    pub fn read(&self, mut stdin: impl Read) -> io::Result<SecretString> {
+        match self {
+            Self::Value(secret) => Ok(secret.clone()),
+            Self::Stdin => {
+                let mut buf = Zeroizing::new(String::new());
+                stdin.read_to_string(&mut buf)?;
+                Ok(buf.trim_end_matches(['\r', '\n']).into())
+            }
+        }
+    }
+
+    /// [`Self::read`] the password in `arg`, falling back to `ATUIN_PASSWORD`, if set.
+    pub fn resolve_password(arg: Option<&Self>, stdin: impl Read) -> Result<Option<SecretString>> {
         let Some(arg) = arg else {
             return Ok(var_nonempty(PASSWORD_ENV)
                 .and_then(|password| password.into_string().ok())
                 .map(SecretString::from));
         };
 
-        match arg {
-            Self::Value(password) => Ok(Some(password.clone())),
-            Self::Stdin => {
-                let mut buf = Zeroizing::new(String::new());
-                stdin.read_to_string(&mut buf).context(fl!("account-password-stdin-failed"))?;
-                Ok(Some(buf.trim_end_matches(['\r', '\n']).into()))
-            }
-        }
+        arg.read(stdin).map(Some).context(fl!("account-password-stdin-failed"))
     }
 }
 
@@ -147,14 +151,9 @@ mod tests {
     #[case::stdin("-", "hunter2\n", "hunter2")]
     #[case::stdin_crlf("-", "hunter2\r\n", "hunter2")]
     #[case::stdin_keeps_inner_whitespace("-", " hunter 2\n", " hunter 2")]
-    fn resolve_reads_value_or_stdin(
-        #[case] arg: &str,
-        #[case] stdin: &str,
-        #[case] expected: &str,
-    ) {
-        let arg: PasswordArg = arg.parse().unwrap();
-        let password = PasswordArg::resolve(Some(&arg), stdin.as_bytes()).unwrap();
-        assert_eq!(password.as_ref().map(ExposeSecret::expose_secret), Some(expected));
+    fn read_takes_value_or_stdin(#[case] arg: &str, #[case] stdin: &str, #[case] expected: &str) {
+        let arg: SecretArg = arg.parse().unwrap();
+        assert_eq!(arg.read(stdin.as_bytes()).unwrap().expose_secret(), expected);
     }
 
     #[rstest]

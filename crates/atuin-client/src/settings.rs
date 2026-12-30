@@ -1519,6 +1519,15 @@ impl Settings {
         }
     }
 
+    /// The [`Self::extra_headers`] to send to [`Self::hub_endpoint`].
+    ///
+    /// They often carry credentials for the server at `sync_address`, so there are none if the Hub
+    /// is another server.
+    #[cfg(feature = "hub")]
+    pub(crate) fn hub_extra_headers(&self) -> Option<&HashMap<String, SecretString>> {
+        (self.hub_endpoint().origin() == self.sync_address.origin()).then_some(&self.extra_headers)
+    }
+
     /// Examines the configured sync target and available tokens to determine
     /// the correct auth strategy. Also performs cleanup of mis-stored tokens
     /// (e.g. a CLI token incorrectly saved in the Hub session slot).

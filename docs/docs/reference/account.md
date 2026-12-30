@@ -46,6 +46,7 @@ atuin account login -u <USERNAME>
 | `--password`/`-p` | Omit and Atuin asks for it. Pass `-` to read it from `stdin` |
 | `--key`/`-k` | Your encryption key. Omit and Atuin asks for it |
 | `--totp-code`/`-t` | Your two-factor authentication code, if your account has 2FA |
+| `--token` | An Atuin Hub API token to log in with instead of a username and password. Pass `-` to read it from `stdin`. Falls back to `ATUIN_API_TOKEN` |
 | `--reset-store` | Delete all of your synced data and start over with a new key. Use this only if you've completely lost your key and can't recover it from any machine |
 
 Omitting `--password` and `--key` is recommended: Atuin asks for both,
@@ -60,6 +61,20 @@ ATUIN_ENCRYPTION_KEY="$KEY" atuin login -u <USERNAME> --password - < password.tx
 ```
 
 `atuin register` also reads `ATUIN_PASSWORD`.
+
+If you are using Atuin Hub, you can also authenticate via an API token. Create
+it in your [Hub settings](https://hub.atuin.sh/settings/access-tokens), and set
+`ATUIN_API_TOKEN` or pipe the token in with `--token -`:
+
+```shell
+ATUIN_API_TOKEN="$TOKEN" ATUIN_ENCRYPTION_KEY="$KEY" atuin login
+```
+
+!!! warning "Danger"
+
+    An API token gives full access to your account and doesn't expire. Revoke
+    it in your Hub settings when you no longer need it. `atuin logout` only
+    removes the token from the machine.
 
 ### `atuin account logout`
 

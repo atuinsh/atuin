@@ -7,6 +7,8 @@ extern crate tracing;
 pub mod api_client;
 #[cfg(feature = "sync")]
 pub mod auth;
+#[cfg(any(feature = "sync", feature = "hub"))]
+mod extra_headers;
 #[cfg(feature = "hub")]
 pub mod hub;
 

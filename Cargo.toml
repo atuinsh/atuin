@@ -46,7 +46,7 @@ blake3 = "1.8"
 block2 = "0.6"
 bytes = "1"
 bytesize = { version = "2", features = ["serde"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 clap-couture = { version = "0.1", default-features = false, features = ["derive", "markdown", "interactive-inquire"] }
 clap_complete = "4"
 clap_complete_nushell = "4"
