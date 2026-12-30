@@ -219,9 +219,9 @@ mod tests {
 
         let native = custom
             .join(DESKTOP)
-            .join("brain")
-            .join("c5efc5c4-6406-4ebd-9d32-2f4e90314063")
-            .join(".system_generated/logs/transcript_full.jsonl");
+            .joined("brain")
+            .joined("c5efc5c4-6406-4ebd-9d32-2f4e90314063")
+            .joined(".system_generated/logs/transcript_full.jsonl");
         let target =
             ResumeTarget::new("c5efc5c4-6406-4ebd-9d32-2f4e90314063").with_native_path(native);
         let plan = Antigravity.resume_plan(&target).unwrap().prepare().unwrap();
@@ -262,7 +262,7 @@ mod tests {
             }
         );
 
-        let path = custom.join("config").join("hooks.json");
+        let path = custom.join("config").joined("hooks.json");
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(saved["atuin"]["SessionStart"].is_array());
         assert!(!home.path().join(".gemini").exists());

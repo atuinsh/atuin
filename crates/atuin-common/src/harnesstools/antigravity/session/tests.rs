@@ -480,7 +480,7 @@ async fn gemini_home_overrides_session_root(home: (tempfile::TempDir, MockEnv)) 
     let (dir, env) = home;
     let custom = dir.path().join("custom-gemini");
     env.set("GEMINI_HOME", &custom);
-    let default_app = dir.path().join(".gemini").join("antigravity-cli");
+    let default_app = dir.path().join(".gemini").joined("antigravity-cli");
     let custom_app = custom.join("antigravity-cli");
     write_transcript(&default_app, "default-id", &[prompt(0, "ignored")]);
     let custom_path = write_transcript(&custom_app, ID, &[prompt(0, "custom")]);
