@@ -32,7 +32,7 @@ path = "src/bin/main.rs"
 vendored-tls = ["reqwest/native-tls-vendored"]
 
 [dependencies]
-atuin-common = { workspace = true, features = ["cli-reference", "db"] }
+atuin-common = { workspace = true, features = ["cli-reference", "db", "sqlite"] }
 atuin-domain = { workspace = true, features = ["axum"] }
 
 argon2 = { workspace = true }
