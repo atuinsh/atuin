@@ -7,7 +7,7 @@ use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::record::sync::{ClientSource, SyncError, SyncSession};
 use atuin_client::settings::{Settings, SyncAuth};
 use atuin_common::encryption::paseto_v4;
-use atuin_common::env::var_nonempty;
+use atuin_common::env::{var_nonempty, var_os};
 use atuin_common::userio;
 #[cfg(feature = "daemon")]
 use atuin_daemon::service::ActiveService;
@@ -23,6 +23,7 @@ use crate::error::CliError;
 use crate::i18n::fl;
 
 const KEY_ENV: &str = "ATUIN_ENCRYPTION_KEY";
+const TOKEN_ENV: &str = "ATUIN_API_TOKEN";
 
 #[derive(Parser, Debug)]
 pub struct Cmd {
@@ -40,7 +41,7 @@ pub struct Cmd {
 
     #[clap(
         long,
-        env = "ATUIN_API_TOKEN",
+        env = Cmd::token_env(),
         hide_env_values = true,
         help = fl!("arg-account-login-token"),
         conflicts_with_all = ["username", "password", "totp_code"]
@@ -82,6 +83,14 @@ fn get_input<T: for<'a> From<&'a str>>() -> Result<Option<T>> {
 }
 
 impl Cmd {
+    /// The variable that `--token` reads, unless the variable is empty.
+    ///
+    /// Clap counts an empty variable as a value, which would conflict with `--username`.
+    fn token_env() -> Option<&'static str> {
+        let empty = var_os(TOKEN_ENV).is_some_and(|token| token.is_empty());
+        (!empty).then_some(TOKEN_ENV)
+    }
+
     pub async fn run(&self, settings: &Arc<Settings>, store: &SqliteStore) -> Result<()> {
         // Deleting the synced data can't be undone, so only a user at a terminal who types
         // `delete` and the account's username can confirm it.
