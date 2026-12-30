@@ -707,6 +707,31 @@ async fn damage_that_a_command_finds_reaches_the_daemon(#[future(awt)] machine: 
     machine.turn_on().await;
 }
 
+/// Bytes that go bad in the schema can leave a table that SQLite accepts, without a column that a
+/// statement names.
+#[rstest]
+#[tokio::test]
+async fn a_column_renamed_by_damage_is_replaced(#[future(awt)] machine: Machine) {
+    machine.turn_on().await;
+    {
+        let conn = rusqlite::Connection::open(machine.packed()).unwrap();
+        conn.pragma_update(None, "writable_schema", true).unwrap();
+        let renamed = conn
+            .execute(
+                "UPDATE sqlite_schema SET sql = replace(sql, 'meta TEXT', 'mXta TEXT') WHERE name \
+                 = 'session_terms' AND sql LIKE '%meta TEXT%'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(renamed, 1);
+    }
+
+    Damaged::use_until_sound(&machine).await;
+
+    assert_eq!(machine.files().state().unwrap(), SmolqliteState::Off);
+    assert!(machine.files().set_aside_file().exists(), "kept for a look at what happened");
+}
+
 /// SQLite would replay a WAL that it finds beside a database into it, regardless of which database
 /// the WAL is from.
 #[rstest]

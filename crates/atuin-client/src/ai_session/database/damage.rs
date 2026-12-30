@@ -106,7 +106,10 @@ impl DbError {
 
     fn sqlite_failure(&self) -> Option<Failure> {
         let extended_code = match self {
-            Self::Write(rusqlite::Error::SqliteFailure(err, _)) => err.extended_code,
+            Self::Write(
+                rusqlite::Error::SqliteFailure(err, _)
+                | rusqlite::Error::SqlInputError { error: err, .. },
+            ) => err.extended_code,
             Self::Query(err)
             | Self::Open(SqliteOpenOrCreateError::PoolCreateError(err))
             | Self::Migrate(MigrateError::Execute(err) | MigrateError::ExecuteMigration(err, _)) => {
@@ -216,6 +219,15 @@ mod tests {
     #[case::out_of_memory(ffi::SQLITE_NOMEM, false)]
     fn trouble_around_the_database_is_not_damage(#[case] code: i32, #[case] expected: bool) {
         assert_eq!(failure(code, "").is_damage(), expected);
+    }
+
+    /// rusqlite reports an error at a known place in a statement as its own variant.
+    #[rstest]
+    fn a_statement_that_does_not_fit_the_schema_is_damage() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let err = conn.prepare("SELECT missing").unwrap_err();
+        assert!(matches!(err, rusqlite::Error::SqlInputError { .. }), "{err:?}");
+        assert!(DbError::Write(err).is_damage());
     }
 
     #[rstest]
