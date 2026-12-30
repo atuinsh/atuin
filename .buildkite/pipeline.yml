@@ -347,6 +347,7 @@ steps:
       - "crates/atuin-daemon/**"
       - "crates/atuin-domain/**"
       - "crates/atuin-history/**"
+      - "crates/atuin-server/**"
       - ".buildkite/pipeline.yml"
       - ".buildkite/scripts/toolchain.sh"
     agents: *linux-large
@@ -359,7 +360,7 @@ steps:
       - *restore
       - *toolchain
       - *save-toolchain
-      - 'section ":hammer: Build the benchmarks" cargo codspeed build -p atuin-client -p atuin-daemon -p atuin-history --bench client --bench search --bench smart_sort'
+      - 'section ":hammer: Build the benchmarks" cargo codspeed build -p atuin-client -p atuin-daemon -p atuin-history -p atuin-server --bench client --bench search --bench smart_sort --bench requests'
       # Simulation counts instructions and cache misses, so the load on the
       # agent doesn't affect the results.
       - 'section ":chart_with_upwards_trend: codspeed run" codspeed run --mode simulation -- cargo codspeed run'

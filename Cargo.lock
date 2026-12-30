@@ -878,6 +878,7 @@ dependencies = [
  "atuin-domain",
  "axum",
  "clap",
+ "codspeed-criterion-compat",
  "config",
  "derive_more",
  "easy-cast",
