@@ -2,6 +2,107 @@
 
 All notable changes to this project will be documented in this file.
 
+## 18.30.0
+
+### Upgrade Notes
+
+- After this version has opened your history, 18.29.0 can't open it anymore. If you might want to go back, first back up your Atuin data directory.
+- `%`, `_`, `*`, `?` and `[` match literally in fulltext and fuzzy search. For patterns, use a regex such as `r/^git (push|pull)/`.
+- `atuin search` rejects `--limit 0`, and negative values of `--limit` and `--offset`. To get every match, leave `--limit` out.
+- `[threads.resume]` templates now expand `~` and environment variables. If a template needs a literal `$`, as in `sh -c '... "$1"'`, put it in single quotes. A variable that isn't set is an error, unless you give it a default such as `${VAR:-default}`.
+- You can log in to Atuin Hub with an API token, for example on a server or in CI: `atuin login --token - < token.txt`, or set `ATUIN_API_TOKEN`. You still need your encryption key. A token gives full access to your account and doesn't expire, so keep it secret.
+
+
+### Bug Fixes
+
+- *(atuin-pty-proxy)* Restore Ghostty zsh integration inside the PTY proxy ([#4556](https://github.com/atuinsh/atuin/issues/4556))
+- *(common)* Lock SQLite migrations across processes ([#4736](https://github.com/atuinsh/atuin/issues/4736))
+- *(doctor)* Report the configured sync target in auth_state ([#5072](https://github.com/atuinsh/atuin/issues/5072))
+- *(hooks)* Support native Copilot tool events ([#5073](https://github.com/atuinsh/atuin/issues/5073))
+- *(login)* Ignore an empty ATUIN_API_TOKEN ([#5104](https://github.com/atuinsh/atuin/issues/5104))
+- *(pty-proxy)* Keep Ghostty's Zsh integration off if it was off ([#5103](https://github.com/atuinsh/atuin/issues/5103))
+- *(resume)* Expand shell syntax in resume templates ([#4984](https://github.com/atuinsh/atuin/issues/4984))
+- *(search)* Match `[`, `*` and `?` literally in uppercase terms ([#5024](https://github.com/atuinsh/atuin/issues/5024))
+- *(search)* Keep every match when paging a fuzzy search ([#5099](https://github.com/atuinsh/atuin/issues/5099))
+- *(threads)* Keep the summary and conversation when continuing a long thread in another agent ([#5044](https://github.com/atuinsh/atuin/issues/5044))
+- *(threads)* Capture Antigravity Desktop and Gemini for Mac sessions ([#5056](https://github.com/atuinsh/atuin/issues/5056))
+- *(threads)* Close a damaged database before replacing it on Windows
+- *(threads)* Limit how deep a Codex exec script can nest ([#5081](https://github.com/atuinsh/atuin/issues/5081))
+- *(threads)* Resolve a session id without listing every session ([#4935](https://github.com/atuinsh/atuin/issues/4935))
+- *(threads)* Limit redaction by size, not by time ([#5094](https://github.com/atuinsh/atuin/issues/5094))
+- *(threads)* Replace a smolqlite database whose schema is damaged ([#5097](https://github.com/atuinsh/atuin/issues/5097))
+- *(threads)* Wait for a VACUUM before recovering threads ([#5100](https://github.com/atuinsh/atuin/issues/5100))
+- *(threads)* Match nothing when a search has only punctuation ([#5102](https://github.com/atuinsh/atuin/issues/5102))
+- *(watchers)* Fall back to polling when file notifications fail ([#5054](https://github.com/atuinsh/atuin/issues/5054))
+- *(windows)* Give release builds an 8 MiB stack ([#5105](https://github.com/atuinsh/atuin/issues/5105))
+- *(zsh)* Set the session id before Zsh 5.3 ([#5101](https://github.com/atuinsh/atuin/issues/5101))
+- Stack overflow on Windows ([#5062](https://github.com/atuinsh/atuin/issues/5062))
+- Daemon autostart on Windows blocking first command ([#4328](https://github.com/atuinsh/atuin/issues/4328))
+- Support macOS 12 and stop editing smolqlite's checkpoints ([#5076](https://github.com/atuinsh/atuin/issues/5076))
+- Exit quietly when the reader of stdout goes away ([#5108](https://github.com/atuinsh/atuin/issues/5108))
+
+
+### Documentation
+
+- *(threads)* Put the installer and quickstart on the Threads page
+- Give shell history and Atuin Threads separate quickstarts ([#5036](https://github.com/atuinsh/atuin/issues/5036))
+- Leave Atuin Hub out of public docs until general availability ([#5038](https://github.com/atuinsh/atuin/issues/5038))
+
+
+### Features
+
+- *(login)* Log in to Atuin Hub with an API token ([#5095](https://github.com/atuinsh/atuin/issues/5095))
+- *(search)* Add --filter-modes for ordered multi-mode history search ([#3535](https://github.com/atuinsh/atuin/issues/3535))
+- *(search)* Support passing `--limit` to `atuin search --delete` ([#3184](https://github.com/atuinsh/atuin/issues/3184))
+- *(threads)* Replace SQLite FTS with a rebuildable Tantivy index ([#5011](https://github.com/atuinsh/atuin/issues/5011))
+- *(threads)* Sync personal thread and message deletions ([#5053](https://github.com/atuinsh/atuin/issues/5053))
+- *(threads)* Let active agents message each other locally ([#5055](https://github.com/atuinsh/atuin/issues/5055))
+- *(threads)* Support Kimi Code sessions ([#5040](https://github.com/atuinsh/atuin/issues/5040))
+
+
+### Miscellaneous Tasks
+
+- Refresh stable docs without cutting a CLI release ([#5037](https://github.com/atuinsh/atuin/issues/5037))
+- Abort on panic in the released client ([#5078](https://github.com/atuinsh/atuin/issues/5078))
+- Bump openssl-src to 400.1.1 and notify to 9.0.1 ([#5107](https://github.com/atuinsh/atuin/issues/5107))
+
+
+### Performance
+
+- *(bash)* Generate UUIDv7 ATUIN_SESSION in-shell on Bash 5.1+ ([#5084](https://github.com/atuinsh/atuin/issues/5084))
+- *(client)* Speed up live history count and user-filtered search ([#5028](https://github.com/atuinsh/atuin/issues/5028))
+- *(client)* Stop directory and session searches from rescanning their rows ([#5082](https://github.com/atuinsh/atuin/issues/5082))
+- *(daemon)* Build the fuzzy search at opt-level "s" ([#5106](https://github.com/atuinsh/atuin/issues/5106))
+- *(record)* Avoid full index scan in sqlite status ([#4998](https://github.com/atuinsh/atuin/issues/4998))
+- *(release)* Optimise cold crates for size ([#5083](https://github.com/atuinsh/atuin/issues/5083))
+- *(search)* Show recent commands as they load ([#5043](https://github.com/atuinsh/atuin/issues/5043))
+- *(search)* Find the shortest fuzzy match without a prefix table ([#5057](https://github.com/atuinsh/atuin/issues/5057))
+- *(search)* Avoid rescanning overlapping fuzzy matches ([#5059](https://github.com/atuinsh/atuin/issues/5059))
+- *(threads)* Reclaim free pages after large sidecar migrations ([#5010](https://github.com/atuinsh/atuin/issues/5010))
+- *(threads)* Build the harness tools' blocking and watcher code once
+- *(threads)* Index turn ids only on rows that have one ([#4972](https://github.com/atuinsh/atuin/issues/4972))
+- *(threads)* Store model calls without a rowid ([#4976](https://github.com/atuinsh/atuin/issues/4976))
+- *(zsh)* Generate UUIDv7 ATUIN_SESSION in-shell ([#5091](https://github.com/atuinsh/atuin/issues/5091))
+- Stop exporting symbols from the macOS binary ([#5074](https://github.com/atuinsh/atuin/issues/5074))
+
+
+### Refactor
+
+- *(deps)* Bump debian from bookworm-20261123-slim to bookworm-20261218-slim ([#5070](https://github.com/atuinsh/atuin/issues/5070))
+
+
+### Testing
+
+- *(wrapped)* Fix player tests under cargo test --release and one test thread ([#5050](https://github.com/atuinsh/atuin/issues/5050))
+
+
+### Bench
+
+- *(client)* Search the history database ([#5096](https://github.com/atuinsh/atuin/issues/5096))
+- *(daemon)* Fuzzy search with criterion and CodSpeed ([#5085](https://github.com/atuinsh/atuin/issues/5085))
+- Result ranking, history records and encryption ([#5086](https://github.com/atuinsh/atuin/issues/5086))
+
+
 ## 18.29.0
 
 ### Bug Fixes
