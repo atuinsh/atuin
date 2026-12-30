@@ -27,7 +27,7 @@ Jujutsu workspace of a repository, and worktrees that have since been deleted.
 Commands that an older version of Atuin recorded have no repository attached, so
 they still match by directory. Such a command matches when it ran under the
 repository root. For a Git worktree, the repository root is the main worktree's
-root. For a Jujutsu workspace, the repository root is the workspace's own root.
+root. For a Jujutsu workspace, the repository root is the root of that workspace.
 
 To change which mode searches start in, set
 [`filter_mode`](../configuration/config.md#filter_mode). To remove modes from the
