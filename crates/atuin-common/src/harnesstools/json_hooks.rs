@@ -416,7 +416,7 @@ fn windows_hook_command(executable: &str, harness: &str) -> String {
         return format!("{slashed} hook {harness}");
     }
     if harness == "codex" {
-        return format!("& \"{slashed}\" hook {harness}");
+        return format!("& {} hook {harness}", crate::quote::powershell(&slashed));
     }
     format!("\"{executable}\" hook {harness}")
 }
@@ -1062,7 +1062,7 @@ mod tests {
         let command =
             hook_command(Path::new(r"C:\Program Files\Atuin\atuin.exe"), "codex").unwrap();
 
-        assert_eq!(command, r#"& "C:/Program Files/Atuin/atuin.exe" hook codex"#);
+        assert_eq!(command, "& 'C:/Program Files/Atuin/atuin.exe' hook codex");
         assert!(invokes_atuin_hook(&command, "codex"));
     }
 
@@ -1077,7 +1077,19 @@ mod tests {
     #[case::spaces(
         r"C:\Program Files\Atuin\atuin.exe",
         "codex",
-        r#"& "C:/Program Files/Atuin/atuin.exe" hook codex"#
+        "& 'C:/Program Files/Atuin/atuin.exe' hook codex"
+    )]
+    #[case::dollar(r"C:\Tools\$apps\atuin.exe", "codex", "& 'C:/Tools/$apps/atuin.exe' hook codex")]
+    #[case::backtick(r"C:\Tools\a`b\atuin.exe", "codex", "& 'C:/Tools/a`b/atuin.exe' hook codex")]
+    #[case::single_quote(
+        r"C:\Users\O'Brien\atuin.exe",
+        "codex",
+        "& 'C:/Users/O''Brien/atuin.exe' hook codex"
+    )]
+    #[case::curly_quote(
+        r"C:\Users\O’Brien\atuin.exe",
+        "codex",
+        "& 'C:/Users/O’’Brien/atuin.exe' hook codex"
     )]
     #[case::claude_bare(
         r"C:\Users\me\atuin.exe",
@@ -1160,6 +1172,7 @@ mod tests {
     #[case::windows_quoted(r#""C:\Program Files\Atuin\atuin.exe" hook codex"#, true)]
     #[case::windows_bare("C:/Users/me/atuin.exe hook codex", true)]
     #[case::powershell_call(r#"& "C:/Program Files/Atuin/atuin.exe" hook codex"#, true)]
+    #[case::powershell_single_quoted("& 'C:/Tools/$apps/atuin.exe' hook codex", true)]
     #[case::wrapper("'/opt/atuin/bin/atuin.sh' hook codex", false)]
     #[case::backup("'/opt/atuin/bin/atuin.backup' hook codex", false)]
     #[case::different_harness("atuin hook claude-code", false)]
