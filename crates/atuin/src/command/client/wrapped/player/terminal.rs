@@ -3,6 +3,8 @@
 mod guard;
 mod keys;
 mod signals;
+#[cfg(test)]
+mod test_child;
 
 use std::pin::pin;
 use std::time::{Duration, Instant};
