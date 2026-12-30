@@ -15,6 +15,8 @@ version.workspace = true
 # is for the shell-integrated client.
 [package.metadata.dist]
 installers = ["shell", "powershell"]
+# The workspace's other dist features are for the client.
+features = ["vendored-tls"]
 
 [lib]
 name = "atuin_server"
@@ -30,7 +32,7 @@ path = "src/bin/main.rs"
 vendored-tls = ["reqwest/native-tls-vendored"]
 
 [dependencies]
-atuin-common = { workspace = true, features = ["cli-reference", "db"] }
+atuin-common = { workspace = true, features = ["cli-reference", "db", "sqlite"] }
 atuin-domain = { workspace = true, features = ["axum"] }
 
 argon2 = { workspace = true }
@@ -47,7 +49,6 @@ ipnet = { workspace = true }
 jiff = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
-rand = { workspace = true }
 reqwest = { workspace = true }
 rpassword = { workspace = true }
 rust-embed = { workspace = true }

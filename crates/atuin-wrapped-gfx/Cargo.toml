@@ -41,7 +41,7 @@ zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 # pollster blocks on wgpu's adapter and device futures; no async runtime in the side-car
-pollster = "0.4"
+pollster = "1"
 # mm and shm: kitty's shared-memory transfer (t=s) needs shm_open(3) and mmap(2)
 rustix = { workspace = true, features = ["mm", "shm"] }
 # signal flags, a conditional default action and a self-pipe for the input thread

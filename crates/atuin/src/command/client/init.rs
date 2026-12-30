@@ -1,9 +1,12 @@
+use std::collections::BTreeSet;
+
 use atuin_client::settings::{Settings, Tmux};
 use atuin_common::env::var_os;
 use atuin_common::userio;
 use clap::{Parser, ValueEnum};
-use enumset::{EnumSet, EnumSetType};
 use eyre::Result;
+use strum::IntoEnumIterator as _;
+use strum_macros::EnumIter;
 use tracing::instrument;
 
 use crate::i18n::fl;
@@ -53,10 +56,10 @@ pub struct Keybindings {
 }
 
 /// A set of the keys that `atuin init` can bind, regardless of whether each key is on or off.
-pub type KeySet = EnumSet<Key>;
+pub type KeySet = BTreeSet<Key>;
 
 /// One of the keys that `atuin init` can bind.
-#[derive(Debug, EnumSetType)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, EnumIter)]
 pub enum Key {
     CtrlR,
     UpArrow,
@@ -145,7 +148,7 @@ impl Keybindings {
 /// `ATUIN_BIND_CTRL_R=true` and `ATUIN_BIND_CTRL_R=false` will both put ctrl-r in the set.
 #[must_use]
 pub fn keys_set_by_env() -> KeySet {
-    KeySet::all().iter().filter(|key| var_os(key.env_var()).is_some()).collect()
+    Key::iter().filter(|key| var_os(key.env_var()).is_some()).collect()
 }
 
 impl KeyFlags {
@@ -323,10 +326,10 @@ mod tests {
 
     /// Each variable that chooses a key is found, regardless of its value.
     #[rstest]
-    #[case::none(None, KeySet::empty())]
-    #[case::ctrl_r(Some("ATUIN_BIND_CTRL_R"), Key::CtrlR.into())]
-    #[case::up_arrow(Some("ATUIN_BIND_UP_ARROW"), Key::UpArrow.into())]
-    #[case::ai_resume(Some("ATUIN_BIND_AI_RESUME"), Key::AiResume.into())]
+    #[case::none(None, KeySet::new())]
+    #[case::ctrl_r(Some("ATUIN_BIND_CTRL_R"), KeySet::from([Key::CtrlR]))]
+    #[case::up_arrow(Some("ATUIN_BIND_UP_ARROW"), KeySet::from([Key::UpArrow]))]
+    #[case::ai_resume(Some("ATUIN_BIND_AI_RESUME"), KeySet::from([Key::AiResume]))]
     fn a_key_variable_is_found(#[case] set: Option<&str>, #[case] expected: KeySet) {
         let env = atuin_common::env::MockEnv::install();
         if let Some(var) = set {

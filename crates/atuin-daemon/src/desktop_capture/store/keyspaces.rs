@@ -129,7 +129,7 @@ impl Keyspaces {
         } = *carried;
         #[cfg(test)]
         if failing_reopens
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1))
             .is_ok()
         {
             return Err(StoreError::Corrupt("a test fails this open"));
@@ -1079,7 +1079,7 @@ impl Writer<'_> {
         keyspaces.usage.add(self.inserted);
         keyspaces.usage.sub(self.freed);
         keyspaces.segments.fetch_add(self.segments_added, Ordering::Relaxed);
-        let _ = keyspaces.segments.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        let _ = keyspaces.segments.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
             Some(count.saturating_sub(self.segments_removed))
         });
         if self.evictable {

@@ -110,6 +110,7 @@ zstd = { workspace = true }
 [dev-dependencies]
 # This crate's tests require the `test-utils` feature in atuin-common.
 atuin-common = { workspace = true, features = ["test-utils"] }
+criterion = { workspace = true }
 minspan = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
@@ -121,6 +122,10 @@ toml = { workspace = true }
 # Collects the warnings atuin shows the user, to check them.
 tracing-subscriber = { workspace = true }
 wiremock = { workspace = true }
+
+[[bench]]
+name = "client"
+harness = false
 
 [lints]
 workspace = true

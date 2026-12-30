@@ -23,10 +23,13 @@ const DEFAULT_HOT_WINDOW: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_DEBOUNCE_TIMEOUT: NonZeroDuration =
     NonZeroDuration::new(Duration::from_millis(250)).unwrap();
 
+/// Which paths a watcher yields. Boxed, so the watcher is compiled once rather than per filter.
+type Filter = Box<dyn Fn(&Path) -> bool + Send>;
+
 /// Builder for a [`TreeWatcher`].
-pub struct TreeWatcherBuilder<F = fn(&Path) -> bool> {
+pub struct TreeWatcherBuilder {
     max_workers: NonZeroU8,
-    filter: F,
+    filter: Filter,
     recursive: bool,
     scan_interval: NonZeroDuration,
     content_poll_interval: NonZeroDuration,
@@ -39,7 +42,7 @@ impl TreeWatcherBuilder {
     pub fn new() -> Self {
         Self {
             max_workers: DEFAULT_MAX_WORKERS,
-            filter: |_| true,
+            filter: Box::new(|_| true),
             recursive: true,
             scan_interval: DEFAULT_SCAN_INTERVAL,
             content_poll_interval: DEFAULT_CONTENT_POLL_INTERVAL,
@@ -55,28 +58,15 @@ impl Default for TreeWatcherBuilder {
     }
 }
 
-impl<F> TreeWatcherBuilder<F>
-where
-    F: Fn(&Path) -> bool + Send + 'static,
-{
+impl TreeWatcherBuilder {
     /// Yield only the regular files whose path `filter` accepts (default: every file).
     ///
     /// `filter` runs on the watcher's task each time a file it has not accepted is seen, so it
     /// must be a cheap, non-blocking, pure function of the path.
     #[must_use]
-    pub fn filter<G>(self, filter: G) -> TreeWatcherBuilder<G>
-    where
-        G: Fn(&Path) -> bool + Send + 'static,
-    {
-        TreeWatcherBuilder {
-            max_workers: self.max_workers,
-            filter,
-            recursive: self.recursive,
-            scan_interval: self.scan_interval,
-            content_poll_interval: self.content_poll_interval,
-            hot_window: self.hot_window,
-            debounce_timeout: self.debounce_timeout,
-        }
+    pub fn filter(mut self, filter: impl Fn(&Path) -> bool + Send + 'static) -> Self {
+        self.filter = Box::new(filter);
+        self
     }
 
     /// Most filesystem operations the watcher runs at once (default: 1).
@@ -130,6 +120,10 @@ where
     /// If filesystem notifications are unavailable, full scans run at the shorter of the
     /// [scan interval](Self::scan_interval) and the [content poll interval](Self::content_poll_interval).
     pub fn watch(self, root: impl AsRef<Path>) -> Result<TreeWatcher, TreeWatcherError> {
+        self.watch_path(root.as_ref())
+    }
+
+    fn watch_path(self, root: &Path) -> Result<TreeWatcher, TreeWatcherError> {
         let root = AbsPathBuf::canonicalize(root)?.into_path_buf();
         if !root.is_dir() {
             return Err(TreeWatcherError::NotADirectory(root));

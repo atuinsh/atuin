@@ -215,6 +215,7 @@ impl AnyHarness {
             | Self::Copilot(_)
             | Self::Grok(_)
             | Self::Hermes(_)
+            | Self::Kimi(_)
             | Self::Kiro(_)
             | Self::Vibe(_) => None,
         }

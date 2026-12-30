@@ -435,7 +435,7 @@ fn csi_event(body: &[u8], last: u8) -> Option<Parsed> {
     }
     let fields = fields(params)?;
     let answer = match (prefix, intermediates, last) {
-        (None, b"", b'A' | b'B' | b'C' | b'D') if body.is_empty() => {
+        (None, b"", b'A'..=b'D') if body.is_empty() => {
             return arrow(last).map(Parsed::Key);
         }
         (None, b"", b'I') if body.is_empty() => Answer::Focus(Focus::In),

@@ -18,7 +18,7 @@ use rusqlite::{Connection, OpenFlags};
 use tracing::{error, info, warn};
 
 use super::damage::Damage;
-use super::index::Cache;
+use super::index::IndexDir;
 use super::{AiSessionDatabase, ContentFormat, DbError};
 use crate::ai_session::{LEGACY_SIDECAR, migrate_sidecar_name};
 use crate::settings::Settings;
@@ -329,11 +329,12 @@ impl DbFile {
 
     /// Delete the search index, which the daemon builds again from the database.
     fn remove_search_index(&self) -> Result<(), DbError> {
-        let path = Cache::directory(&self.0);
-        match std::fs::remove_dir_all(&path) {
-            Err(source) if source.kind() != io::ErrorKind::NotFound => {
-                Err(DbError::File { path, source })
-            }
+        let dir = IndexDir::of(&self.0);
+        match std::fs::remove_dir_all(&dir) {
+            Err(source) if source.kind() != io::ErrorKind::NotFound => Err(DbError::File {
+                path: dir.to_path_buf(),
+                source,
+            }),
             _ => Ok(()),
         }
     }

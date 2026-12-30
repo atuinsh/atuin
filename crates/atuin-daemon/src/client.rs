@@ -557,7 +557,7 @@ mod search_tests {
             context: Some(Context {
                 session: "session".to_string(),
                 cwd: "/work/repo/sub".to_string(),
-                cmd_origin: CmdOrigin::try_from("host:user").unwrap(),
+                cmd_origin: "host:user".parse::<CmdOrigin>().unwrap(),
                 host_id: "host-id".to_string(),
                 vcs_root: root.map(PathBuf::from),
             }),

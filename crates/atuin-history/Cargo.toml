@@ -21,7 +21,13 @@ serde = { workspace = true }
 unicode-segmentation = { workspace = true }
 
 [dev-dependencies]
+atuin-common = { workspace = true, features = ["test-utils"] }
+criterion = { workspace = true }
 rstest = { workspace = true }
+
+[[bench]]
+name = "smart_sort"
+harness = false
 
 [lints]
 workspace = true

@@ -1,3 +1,20 @@
+/// Extension methods for byte slices.
+pub trait ByteSliceExt {
+    /// The bytes as lowercase hex.
+    fn to_hex(&self) -> String;
+}
+
+impl ByteSliceExt for [u8] {
+    fn to_hex(&self) -> String {
+        use std::fmt::Write as _;
+
+        self.iter().fold(String::with_capacity(self.len() * 2), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+    }
+}
+
 /// Reimplementation of the standard library's `slice::partition_dedup`, which is currently
 /// unstable.
 // TODO: Replace this with the standard library implementation when it's stabilized.
@@ -119,6 +136,13 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::empty(&[], "")]
+    #[case::pads_small_bytes(&[0x00, 0x0a, 0xff], "000aff")]
+    fn to_hex_writes_two_lowercase_digits_per_byte(#[case] bytes: &[u8], #[case] expected: &str) {
+        assert_eq!(bytes.to_hex(), expected);
+    }
 
     fn excerpted(items: &[u32], hit: u32, radius: Option<usize>) -> Vec<(usize, u32)> {
         excerpt(items, |x| *x == hit, radius).map(|(i, x)| (i, *x)).collect()

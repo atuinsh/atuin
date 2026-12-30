@@ -8,6 +8,8 @@ use std::time::Duration;
 use rustix::io::Errno;
 use rustix::process::{self, Pid, Signal};
 
+use crate::panic::OnPanicAbort;
+
 mod close_fds;
 
 /// Extension trait for [`std::process::Command`].
@@ -23,26 +25,37 @@ impl CommandExt for std::process::Command {
     }
 }
 
-/// Kills a process group with `SIGKILL` when dropped, unless [`Self::disarm`] is called first.
+/// Kills a process group with `SIGKILL` when dropped or when a panic aborts this process, unless
+/// [`Self::disarm`] is called first.
 #[must_use = "the group is killed as soon as the guard is dropped"]
 #[derive(Debug)]
-pub struct KillGroupOnDrop(Option<Pid>);
+pub struct KillGroupOnDrop {
+    group: Option<Pid>,
+    _on_abort: OnPanicAbort,
+}
 
 impl KillGroupOnDrop {
-    pub const fn new(group: Pid) -> Self {
-        Self(Some(group))
+    pub fn new(group: Pid) -> Self {
+        Self {
+            group: Some(group),
+            _on_abort: OnPanicAbort::new(Box::new(move || Self::kill(group))),
+        }
     }
 
     /// Consume the guard without killing the process group.
     pub fn disarm(mut self) {
-        self.0 = None;
+        self.group = None;
+    }
+
+    fn kill(group: Pid) {
+        let _ = process::kill_process_group(group, Signal::KILL);
     }
 }
 
 impl Drop for KillGroupOnDrop {
     fn drop(&mut self) {
-        if let Some(group) = self.0 {
-            let _ = process::kill_process_group(group, Signal::KILL);
+        if let Some(group) = self.group {
+            Self::kill(group);
         }
     }
 }
@@ -122,7 +135,7 @@ pub fn is_alive_u32(pid: u32) -> bool {
 /// Get when the process was started in seconds.
 pub fn process_start_time(pid: Pid) -> Option<u64> {
     let pid = sysinfo::Pid::from_u32(pid.as_raw_nonzero().get().unsigned_abs());
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     if system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true) > 0 {
         system.process(pid).map(sysinfo::Process::start_time)
     } else {
@@ -148,7 +161,7 @@ pub fn cwd(pid: Pid) -> Option<PathBuf> {
 #[must_use]
 pub fn name(pid: Pid) -> Option<OsString> {
     let pid = sysinfo::Pid::from_u32(u32::try_from(pid.as_raw_pid()).ok()?);
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     if system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::Some(&[pid]),
         true,
@@ -202,7 +215,7 @@ fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
 /// Linux has a specific, more efficient implementation.
 fn exe_generic(pid: u32) -> Option<PathBuf> {
     let pid = sysinfo::Pid::from_u32(pid);
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     if system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::Some(&[pid]),
         true,
@@ -219,7 +232,7 @@ fn exe_generic(pid: u32) -> Option<PathBuf> {
 /// Linux has a specific, more efficient implementation.
 fn cwd_generic(pid: u32) -> Option<PathBuf> {
     let pid = sysinfo::Pid::from_u32(pid);
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().ok()?;
     if system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::Some(&[pid]),
         true,

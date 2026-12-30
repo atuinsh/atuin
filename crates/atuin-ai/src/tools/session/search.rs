@@ -272,6 +272,15 @@ mod tests {
         assert!(serde_json::from_value::<AtuinThreadsSearchToolCall>(input).is_err());
     }
 
+    #[rstest]
+    #[case::kimi("kimi", HarnessKind::Kimi)]
+    #[case::kimi_code("kimi-code", HarnessKind::Kimi)]
+    fn parses_kimi_names(#[case] name: &str, #[case] expected: HarnessKind) {
+        let input = json!({"terms": ["x"], "harness": name});
+        let call: AtuinThreadsSearchToolCall = serde_json::from_value(input).unwrap();
+        assert_eq!(HarnessKind::from(call.harness.unwrap()), expected);
+    }
+
     fn hit(id: &str) -> SessionMatch {
         SessionMatch {
             session: super::super::fixtures::session(id, None, jiff::Timestamp::UNIX_EPOCH),

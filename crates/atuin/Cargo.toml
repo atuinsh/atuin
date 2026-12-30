@@ -146,7 +146,7 @@ atuin-ai = { workspace = true, optional = true }
 # Keep inline tables on one line: i18n-embed-fl's `fl!` parses this manifest
 # with a TOML 1.0 parser (find-crate -> toml 0.5).
 atuin-client = { path = "../atuin-client", version = "18.29.0", optional = true, default-features = false }
-atuin-common = { workspace = true, features = ["cli-reference", "clipboard", "db", "os", "unicode"] }
+atuin-common = { workspace = true, features = ["cli-reference", "clipboard", "db", "os", "terminal", "unicode"] }
 atuin-daemon = { workspace = true, optional = true }
 atuin-desktop-capture = { workspace = true, optional = true, features = ["link"] }
 atuin-domain = { workspace = true }
@@ -176,7 +176,6 @@ crossterm = { workspace = true, features = ["use-dev-tty"] }
 derive_more = { workspace = true }
 easy-cast = { workspace = true }
 enum_dispatch = { workspace = true }
-enumset = { workspace = true }
 eyre = { workspace = true }
 frizbee = { workspace = true }
 fs-err = { workspace = true }
@@ -199,7 +198,6 @@ regex = { workspace = true }
 rpassword = { workspace = true }
 runtime-format = { workspace = true }
 rust-embed = { workspace = true }
-rustix = { workspace = true }
 rustrict = { workspace = true, optional = true }
 secrecy = { workspace = true }
 semver = { workspace = true }
@@ -207,8 +205,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 shlex = { workspace = true }
 strsim = { workspace = true }
+strum = { workspace = true }
+strum_macros = { workspace = true }
 sysinfo = { workspace = true }
-tachyonfx = { version = "0.25", default-features = false, features = ["std", "std-duration"] }
+# held below 0.25.2, which needs compact_str 0.10: ratatui-core uses 0.9
+tachyonfx = { version = ">=0.25, <0.25.2", default-features = false, features = ["std", "std-duration"] }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tiny-bip39 = { workspace = true }
@@ -237,10 +238,12 @@ tree-sitter = { workspace = true }
 tree-sitter-bash = { workspace = true }
 tree-sitter-fish = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 # Only Windows highlights PowerShell: the grammar is ~1.1 MB of the binary.
 tree-sitter-powershell = { workspace = true }
-windows-sys = { workspace = true }
 
 [dev-dependencies]
 atuin-common = { workspace = true, features = ["test-utils"] }

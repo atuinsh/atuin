@@ -575,7 +575,7 @@ impl AgentPlist {
 
     /// The `ATUIN_` variables that aren't settings: those a shell sets to describe itself and the
     /// command it runs, and secrets, which would be written to the plist.
-    const NOT_INHERITED: [&str; 23] = [
+    const NOT_INHERITED: [&str; 24] = [
         "ATUIN_SESSION",
         "ATUIN_HISTORY_ID",
         "ATUIN_SHLVL",
@@ -597,6 +597,7 @@ impl AgentPlist {
         "ATUIN_HISTORY_INTENT",
         "ATUIN_PASSWORD",
         "ATUIN_ENCRYPTION_KEY",
+        "ATUIN_API_TOKEN",
         "ATUIN_GITHUB_TOKEN",
         "ATUIN_DB_URI",
     ];
@@ -810,6 +811,7 @@ mod tests {
     #[case::shell_session("ATUIN_SESSION", false)]
     #[case::shell_command("ATUIN_HISTORY_ID", false)]
     #[case::secret("ATUIN_PASSWORD", false)]
+    #[case::api_token("ATUIN_API_TOKEN", false)]
     #[case::xdg("XDG_DATA_HOME", true)]
     #[case::tmpdir_set_separately("TMPDIR", false)]
     #[case::path("PATH", true)]

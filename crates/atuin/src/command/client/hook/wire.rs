@@ -81,6 +81,67 @@ pub struct WireHookEvent {
     pub agent_id: Option<String>,
 }
 
+/// Copilot sends either a legacy Claude-compatible event or its native tool event.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum WireCopilotEvent {
+    Legacy(WireHookEvent),
+    Native(WireNativeCopilotEvent),
+}
+
+/// Copilot's native command hooks omit the event name. A pre-tool event carries neither a result
+/// nor an error, a successful completion carries a result, and a failure carries an error.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireNativeCopilotEvent {
+    session_id: String,
+    tool_name: String,
+    tool_args: Value,
+    tool_result: Option<WireToolResult>,
+    error: Option<String>,
+}
+
+impl WireCopilotEvent {
+    /// Normalize native tool events to the shared history protocol without changing the other
+    /// harnesses' parsers or the legacy prompt hook.
+    pub fn into_hook_event(self) -> Option<WireHookEvent> {
+        let wire = match self {
+            Self::Legacy(wire) => return Some(wire),
+            Self::Native(wire) => wire,
+        };
+        if !matches!(wire.tool_name.as_str(), "bash" | "powershell") || wire.session_id.is_empty() {
+            return None;
+        }
+        let hook_event_name = if wire.error.is_some() {
+            HookEventName::PostToolUseFailure
+        } else if wire.tool_result.is_some() {
+            HookEventName::PostToolUse
+        } else {
+            HookEventName::PreToolUse
+        };
+        // Tool arguments are opaque in the native contract. Only record structured shell
+        // arguments, which may be serialized as JSON by the tool.
+        let tool_input = match wire.tool_args {
+            Value::String(args) => serde_json::from_str(&args).ok()?,
+            args => serde_json::from_value(args).ok()?,
+        };
+        Some(WireHookEvent {
+            hook_event_name,
+            tool_name: Some(WireToolName::Bash),
+            tool_use_id: None,
+            session_id: Some(wire.session_id),
+            cwd: None,
+            tool_input: Some(tool_input),
+            tool_response: None,
+            tool_result: wire.tool_result,
+            error: wire.error,
+            transcript_path: None,
+            input_kind: None,
+            agent_id: None,
+        })
+    }
+}
+
 /// The lifecycle stage an event represents.
 ///
 /// The wire values are `PascalCase` and match these variant names exactly.
@@ -171,7 +232,7 @@ fn trailing_exit_code(output: &str) -> Option<i64> {
 /// in `<shellId: 0 completed with exit code 1>` (Copilot CLI 1.0.104).
 #[derive(Debug, Deserialize)]
 pub struct WireToolResult {
-    #[serde(default)]
+    #[serde(default, alias = "textResultForLlm")]
     pub text_result_for_llm: Option<String>,
 }
 

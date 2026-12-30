@@ -17,7 +17,7 @@ use rpassword::prompt_password;
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 
-use super::PasswordArg;
+use super::SecretArg;
 use super::reset_store::{self, Outcome};
 use crate::error::CliError;
 use crate::i18n::fl;
@@ -30,13 +30,22 @@ pub struct Cmd {
     pub username: Option<String>,
 
     #[clap(long, short, help = fl!("arg-password"))]
-    pub password: Option<PasswordArg>,
+    pub password: Option<SecretArg>,
 
     #[clap(long, short, help = fl!("arg-account-login-key"))]
     pub key: Option<SecretString>,
 
     #[clap(long, short, help = fl!("arg-totp-code"))]
     pub totp_code: Option<SecretString>,
+
+    #[clap(
+        long,
+        env = "ATUIN_API_TOKEN",
+        hide_env_values = true,
+        help = fl!("arg-account-login-token"),
+        conflicts_with_all = ["username", "password", "totp_code"]
+    )]
+    pub token: Option<SecretArg>,
 
     #[clap(long, help = fl!("arg-account-login-reset-store"))]
     pub reset_store: bool,
@@ -78,6 +87,10 @@ impl Cmd {
         // `delete` and the account's username can confirm it.
         if self.reset_store && !io::stdin().is_terminal() {
             bail!(fl!("login-reset-needs-terminal"));
+        }
+
+        if self.token.is_some() && !settings.is_hub_sync() {
+            bail!(fl!("login-token-needs-hub", address = settings.sync_address.to_string()));
         }
 
         match settings.resolve_sync_auth().await {
@@ -127,15 +140,21 @@ impl Cmd {
             .or_else(|| var_nonempty(KEY_ENV)?.into_string().ok().map(SecretString::from))
     }
 
-    /// Hub login: use the browser flow unless the username was provided for headless use.
+    /// Hub login: use the browser flow unless a token or username was provided for headless use.
     async fn run_hub_login(&self, settings: &Settings, store: &SqliteStore) -> Result<()> {
         let endpoint = settings.hub_endpoint();
 
-        if let Some(username) = &self.username {
+        if let Some(token) = &self.token {
+            let token = token.read(io::stdin().lock()).context(fl!("login-token-stdin-failed"))?;
+            atuin_client::hub::verify_token(settings, &token).await?;
+
+            self.prompt_and_store_key(settings, store).await?;
+            settings.meta_store().await?.save_hub_session(&token, None).await?;
+        } else if let Some(username) = &self.username {
             // Headless login via v0 API (for CI / scripting).
             let client = auth::auth_client(settings).await;
 
-            let password = PasswordArg::resolve(self.password.as_ref(), io::stdin().lock())?
+            let password = SecretArg::resolve_password(self.password.as_ref(), io::stdin().lock())?
                 .unwrap_or_else(read_user_password);
 
             self.prompt_and_store_key(settings, store).await?;
@@ -198,7 +217,7 @@ impl Cmd {
     /// (or accept them via flags).
     async fn run_legacy_login(&self, settings: &Settings, store: &SqliteStore) -> Result<()> {
         let username = or_user_input(self.username.clone(), &fl!("prompt-username"));
-        let password = PasswordArg::resolve(self.password.as_ref(), io::stdin().lock())?
+        let password = SecretArg::resolve_password(self.password.as_ref(), io::stdin().lock())?
             .unwrap_or_else(read_user_password);
 
         self.prompt_and_store_key(settings, store).await?;

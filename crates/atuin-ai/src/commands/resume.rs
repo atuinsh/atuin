@@ -1141,7 +1141,9 @@ mod tests {
         let cli = Cli::try_parse_from(["resume", "7f3c9a12", "--in", "opencode"]).unwrap();
         assert_eq!(cli.cmd.continue_in, Some(HarnessArg::Opencode));
         assert!(Cli::try_parse_from(["resume", "7f3c9a12", "--in", "cursor"]).is_err());
-        assert!(Cli::try_parse_from(["resume", "7f3c9a12", "--in", "amp"]).is_err());
+        for name in ["amp", "kimi", "kimi-code"] {
+            assert!(Cli::try_parse_from(["resume", "7f3c9a12", "--in", name]).is_err());
+        }
     }
 
     /// `--in` takes the harness names the listings show, and `claude` for `claude-code`.

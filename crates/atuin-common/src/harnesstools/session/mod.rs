@@ -555,6 +555,7 @@ use crate::harnesstools::codex::session::CodexMessage;
 use crate::harnesstools::copilot::session::CopilotMessage;
 use crate::harnesstools::grok::session::GrokRecord;
 use crate::harnesstools::hermes::session::HermesMessage;
+use crate::harnesstools::kimi::session::KimiMessage;
 use crate::harnesstools::kiro::session::KiroMessage;
 use crate::harnesstools::opencode::session::OpencodeMessage;
 use crate::harnesstools::pi::session::PiMessage;
@@ -570,6 +571,7 @@ pub enum AnyMessage {
     Grok(GrokRecord),
     Hermes(HermesMessage),
     Antigravity(AntigravityMessage),
+    Kimi(KimiMessage),
     Kiro(KiroMessage),
     Opencode(OpencodeMessage),
     Pi(PiMessage),

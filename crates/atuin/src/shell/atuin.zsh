@@ -28,7 +28,23 @@ else
 fi
 
 if [[ -z "${ATUIN_SESSION:-}" || "${ATUIN_SHLVL:-}" != "$SHLVL" ]]; then
-    export ATUIN_SESSION=$(atuin uuid)
+    # Build a UUIDv7 in-shell to avoid spawning `atuin uuid`. The random bits
+    # aren't from $RANDOM, as shells started together can share its sequence.
+    __atuin_set_session() {
+        emulate -L zsh -o no_multibyte
+        local bytes hex
+        local -i i ms=$((EPOCHREALTIME * 1000))
+        # Without -u 0, an interactive shell reads the keyboard instead.
+        ((ms)) && read -r -k 10 -u 0 bytes </dev/urandom || return
+        for ((i = 1; i <= 10; i++)); do
+            printf -v hex '%s%02x' "$hex" "'${bytes[i]}"
+        done
+        printf -v ATUIN_SESSION '%012x7%s%x%s' "$ms" \
+            "${hex[1,3]}" "$((0x${hex[4]} & 3 | 8))" "${hex[5,19]}"
+    }
+    __atuin_set_session 2>/dev/null || ATUIN_SESSION=$(atuin uuid)
+    unset -f __atuin_set_session
+    export ATUIN_SESSION
     export ATUIN_SHLVL=$SHLVL
 fi
 ATUIN_HISTORY_ID=""

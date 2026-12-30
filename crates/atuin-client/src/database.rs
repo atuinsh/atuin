@@ -12,13 +12,13 @@ use atuin_common::{db, utils};
 use atuin_domain::record::{CmdOrigin, UNKNOWN_USER};
 use easy_cast::{CastFloat, Conv};
 use futures::stream::BoxStream;
-use futures::{TryStreamExt as _, future};
+use futures::{StreamExt as _, TryStreamExt as _, future};
 use itertools::Itertools;
 use jiff::Timestamp;
 use sql_builder::bind::Bind;
 use sql_builder::{SqlBuilder, SqlName, esc, quote};
 use sqlx::sqlite::{SqlitePool, SqliteRow};
-use sqlx::{Result, Row};
+use sqlx::{FromRow as _, Result, Row};
 use thiserror::Error;
 use tracing::instrument;
 
@@ -67,6 +67,28 @@ pub struct OptFilters<'a> {
     pub timezone: TimeZoneSpec,
     /// Date dialect (day/month order) for parsing `before`/`after`. Pass `settings.dialect`.
     pub dialect: Dialect,
+    /// Leave out the entry with this id. `limit` and `offset` count only the entries that are
+    /// left.
+    pub exclude_id: Option<HistoryId>,
+}
+
+impl OptFilters<'_> {
+    /// Whether a search reads the matching rows newest first and deduplicates them in Rust.
+    ///
+    /// SQLite deduplicates the other searches. It runs on a thread of its own, and passing each
+    /// matching row to Rust is slow on a machine that has few cores. A directory or session search
+    /// needs Rust because SQLite can read the whole directory or session again for each row. If the
+    /// search is reversed, the newest row of a command comes last, so SQLite must find it.
+    const fn dedupes_in_rust(&self, filter: FilterMode) -> bool {
+        let rereads_rows = match filter {
+            FilterMode::Directory | FilterMode::Session => true,
+            FilterMode::Global
+            | FilterMode::Host
+            | FilterMode::SessionPreload
+            | FilterMode::Workspace => false,
+        };
+        rereads_rows && !self.include_duplicates && !self.reverse
+    }
 }
 
 /// Build a query [`Context`] without requiring a live shell session.
@@ -172,6 +194,15 @@ fn apply_author_filter(sql: &mut SqlBuilder, authors: OrFilter<&[AuthorPattern]>
 
     // Note: `conditions` cannot be empty; `OrFilter::items` is always non-empty.
     sql.and_where(format!("({})", conditions.join(" OR ")));
+
+    // This predicate is implied by `NOT (is_agent())` and matches
+    // `idx_history_user_active_timestamp` so SQLite can use that partial index.
+    if authors.iter().all(|author| matches!(author, AuthorPattern::AllUser)) {
+        sql.and_where(format!(
+            "(author_kind IS NULL OR author_kind != {})",
+            AuthorKind::Agent.as_u8(),
+        ));
+    }
 }
 
 fn apply_shell_filter(sql: &mut SqlBuilder, shells: OrFilter<&[String]>) {
@@ -756,47 +787,41 @@ impl Sqlite {
         Ok(res)
     }
 
-    #[instrument(level = "trace", skip_all, fields(include_deleted), err)]
-    pub async fn history_count(&self, include_deleted: bool) -> Result<i64> {
-        let query = if include_deleted {
+    const fn history_count_sql(include_deleted: bool) -> &'static str {
+        if include_deleted {
             "select count(1) from history"
         } else {
-            "select count(1) from history where deleted_at is null"
-        };
+            // Force the partial index so SQLite counts the index entries.
+            "select count(1) from history indexed by idx_history_active_timestamp where deleted_at \
+             is null"
+        }
+    }
 
-        let res: (i64,) = db::query_as(query).fetch_one(self.sqlite.pool()).await?;
+    #[instrument(level = "trace", skip_all, fields(include_deleted), err)]
+    pub async fn history_count(&self, include_deleted: bool) -> Result<i64> {
+        let res: (i64,) = db::query_as(Self::history_count_sql(include_deleted))
+            .fetch_one(self.sqlite.pool())
+            .await?;
         Ok(res.0)
     }
 
-    #[instrument(level = "trace", skip_all, err)]
-    pub async fn search(
-        &self,
-        search_mode: DbSearchMode,
-        filter: FilterMode,
-        context: &Context,
-        query: &str,
-        filter_options: OptFilters<'_>,
-    ) -> Result<Vec<History>> {
-        let rows = self.search_rows(search_mode, filter, context, query, &filter_options)?;
-        let results = rows.try_collect().await?;
-        Ok(ordering::reorder_fuzzy(search_mode, &ranking_terms(query), results))
-    }
-
-    /// Stream matching entries in timestamp order. Use [`Self::search`] to rank fuzzy matches.
-    pub fn search_rows(
-        &self,
+    fn build_search_sql(
         search_mode: DbSearchMode,
         filter: FilterMode,
         context: &Context,
         query: &str,
         filter_options: &OptFilters<'_>,
-    ) -> Result<BoxStream<'_, Result<History>>> {
+    ) -> Result<(String, Option<[String; 2]>)> {
         // Build the inner query holding all of the user's filters (filter mode,
         // fuzzy/regex command matches, exit/cwd/date filters, author, deleted_at).
-        // Deduplication, ordering and limiting are applied by the outer query
-        // built below, so that the timestamp-ordered scan can early-terminate.
+        // Deduplication, ordering and limiting are applied outside of it, so that
+        // the timestamp-ordered scan can early-terminate.
         let mut sql = SqlBuilder::select_from("history");
         sql.field(HISTORY_COLUMNS);
+        // Break timestamp ties by the rowid. Every index ends in the rowid, so SQLite can
+        // read the rows in order from an index on the timestamp. A tie-break by id would
+        // need a sort.
+        sql.field("rowid AS row_id");
 
         let mut workspace_values = None;
         let session_start = ShellSession::parse(&context.session).map(|s| s.start_unix_nanos());
@@ -827,11 +852,12 @@ impl Sqlite {
                 let mut is_or = false;
                 for token in QueryTokenizer::new(query) {
                     // TODO smart case mode could be made configurable like in fzf
-                    let (is_glob, glob) = if token.has_uppercase() {
-                        (true, "*")
+                    let op = if token.has_uppercase() {
+                        PatternOp::Glob
                     } else {
-                        (false, "%")
+                        PatternOp::Like
                     };
+                    let any = op.any();
                     let param = match token {
                         QueryToken::Regex(r) => {
                             regexes.push(String::from(r));
@@ -839,31 +865,31 @@ impl Sqlite {
                         }
                         QueryToken::Or => {
                             if is_or {
-                                format!("{glob}|{glob}")
+                                format!("{any}|{any}")
                             } else {
                                 is_or = true;
                                 continue;
                             }
                         }
                         QueryToken::MatchStart(term, _) => {
-                            format!("{term}{glob}")
+                            format!("{}{any}", op.escape(term))
                         }
                         QueryToken::MatchEnd(term, _) => {
-                            format!("{glob}{term}")
+                            format!("{any}{}", op.escape(term))
                         }
                         QueryToken::MatchFull(term, _) => {
-                            format!("{glob}{term}{glob}")
+                            format!("{any}{}{any}", op.escape(term))
                         }
                         QueryToken::Match(term, _) => {
                             if search_mode == DbSearchMode::FullText {
-                                format!("{glob}{term}{glob}")
+                                format!("{any}{}{any}", op.escape(term))
                             } else {
-                                term.split("").join(glob)
+                                term.split("").map(|c| op.escape(c)).join(any)
                             }
                         }
                     };
 
-                    sql.fuzzy_condition("command", param, token.is_inverse(), is_glob, is_or);
+                    sql.fuzzy_condition("command", param, token.is_inverse(), op, is_or);
                     is_or = false;
                 }
 
@@ -914,12 +940,25 @@ impl Sqlite {
         apply_author_filter(&mut sql, filter_options.authors);
         apply_shell_filter(&mut sql, filter_options.shells);
 
+        if let Some(id) = filter_options.exclude_id {
+            sql.and_where_ne("id", quote(id.to_string()));
+        }
+
         sql.and_where_is_null("deleted_at");
 
         // sql_builder inlines every bound value, so the inner query carries no
         // positional parameters and is safe to embed (twice) as a derived table.
         let inner = sql.sql().expect("bug in search query. please report");
         let inner = inner.trim().trim_end_matches(';');
+
+        // `search_rows` deduplicates, skips and limits these rows.
+        if filter_options.dedupes_in_rust(filter) {
+            let query = format!(
+                "SELECT {HISTORY_COLUMNS} FROM ({inner}) f ORDER BY f.timestamp DESC, f.row_id \
+                 DESC"
+            );
+            return Ok((query, workspace_values));
+        }
 
         let order = if filter_options.reverse {
             "ASC"
@@ -935,28 +974,88 @@ impl Sqlite {
             (None, None) => String::new(),
         };
 
-        // Deduplicate by keeping, for each command, only its most recent entry
-        // within the filtered set. Expressed as a correlated NOT EXISTS rather
-        // than GROUP BY so that the timestamp-ordered scan can stop as soon as
-        // `limit` distinct commands have been emitted, instead of aggregating
-        // the entire table on every keystroke. The `(timestamp, id)` row-value
-        // comparison both breaks timestamp ties (one row per command) and stays
-        // a sargable range scan on the (command, timestamp) index.
         let query = if filter_options.include_duplicates {
             format!("SELECT {HISTORY_COLUMNS} FROM ({inner}) f ORDER BY f.timestamp {order}{tail}")
         } else {
+            // An entry is shown only if its command has no newer one. The correlated
+            // NOT EXISTS lets the scan stop at `limit`.
+            // On its own, SQLite can look for the newer entry in the filter's
+            // index, such as (cwd, timestamp), and read most of the directory for
+            // each entry. `INDEXED BY` makes it read only the entries of that
+            // command.
+            let newer = inner.replacen(
+                "FROM history",
+                "FROM history INDEXED BY idx_history_command_timestamp",
+                1,
+            );
             format!(
                 "SELECT {HISTORY_COLUMNS} FROM ({inner}) f WHERE NOT EXISTS ( SELECT 1 FROM \
-                 ({inner}) f2 WHERE f2.command = f.command AND (f2.timestamp, f2.id) > \
-                 (f.timestamp, f.id) ) ORDER BY f.timestamp {order}{tail}"
+                 ({newer}) f2 WHERE f2.command = f.command AND (f2.timestamp, f2.row_id) > \
+                 (f.timestamp, f.row_id) ) ORDER BY f.timestamp {order}, f.row_id {order}{tail}"
             )
         };
 
-        let mut query = db::query_as::<_, History>(sqlx::AssertSqlSafe(query));
+        Ok((query, workspace_values))
+    }
+
+    #[instrument(level = "trace", skip_all, err)]
+    pub async fn search(
+        &self,
+        search_mode: DbSearchMode,
+        filter: FilterMode,
+        context: &Context,
+        query: &str,
+        filter_options: OptFilters<'_>,
+    ) -> Result<Vec<History>> {
+        let rows = self.search_rows(search_mode, filter, context, query, &filter_options)?;
+        let results = rows.try_collect().await?;
+        Ok(ordering::reorder_fuzzy(search_mode, &ranking_terms(query), results))
+    }
+
+    /// Stream matching entries in timestamp order. Use [`Self::search`] to rank fuzzy matches.
+    pub fn search_rows(
+        &self,
+        search_mode: DbSearchMode,
+        filter: FilterMode,
+        context: &Context,
+        query: &str,
+        filter_options: &OptFilters<'_>,
+    ) -> Result<BoxStream<'_, Result<History>>> {
+        let (sql, workspace_values) =
+            Self::build_search_sql(search_mode, filter, context, query, filter_options)?;
+
+        let mut db_query = db::query(sqlx::AssertSqlSafe(sql));
         for value in workspace_values.into_iter().flatten() {
-            query = query.bind(value);
+            db_query = db_query.bind(value);
         }
-        Ok(query.fetch(self.sqlite.pool()))
+        let rows = db_query.fetch(self.sqlite.pool());
+        if !filter_options.dedupes_in_rust(filter) {
+            return Ok(rows.and_then(|row| future::ready(History::from_row(&row))).boxed());
+        }
+
+        // Deduplication keeps each command's most recent entry within the
+        // filtered set. If timestamps are equal, the entry that was saved last
+        // counts as the most recent. Newest first, that is the first entry of each
+        // command, so one ordered scan finds it and stops after `limit` distinct
+        // commands.
+        let mut seen = HashSet::new();
+        let newest = rows.try_filter_map(move |row| {
+            future::ready(row.try_get("command").and_then(|command: &str| {
+                if seen.contains(command) {
+                    return Ok(None);
+                }
+                seen.insert(command.to_owned());
+                History::from_row(&row).map(Some)
+            }))
+        });
+
+        // As in SQL, a negative limit means "no limit" and a negative offset means zero.
+        let offset = filter_options.offset.unwrap_or(0).max(0);
+        let limit = filter_options.limit.unwrap_or(-1);
+        Ok(newest
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .boxed())
     }
 
     /// Get each distinct user-run command that was run at or after `since` and was also run before
@@ -1390,13 +1489,43 @@ impl Paged {
     }
 }
 
+/// The SQLite operator that matches a search term.
+#[derive(Clone, Copy)]
+enum PatternOp {
+    /// Ignores ASCII case.
+    Like,
+    /// Respects case.
+    Glob,
+}
+
+impl PatternOp {
+    /// The wildcard that matches any sequence of characters.
+    const fn any(self) -> &'static str {
+        match self {
+            Self::Like => "%",
+            Self::Glob => "*",
+        }
+    }
+
+    /// Escape `term` so that each of its characters matches literally.
+    fn escape(self, term: &str) -> String {
+        match self {
+            // The escape character goes first, or the later replacements' backslashes get escaped.
+            Self::Like => term.replace('\\', r"\\").replace('%', r"\%").replace('_', r"\_"),
+            // `GLOB` has no escape character, but a wildcard is literal inside brackets. `[` goes
+            // first, or the brackets that the later replacements add get escaped.
+            Self::Glob => term.replace('[', "[[]").replace('*', "[*]").replace('?', "[?]"),
+        }
+    }
+}
+
 trait SqlBuilderExt {
     fn fuzzy_condition<S: ToString, T: ToString>(
         &mut self,
         field: S,
         mask: T,
         inverse: bool,
-        glob: bool,
+        op: PatternOp,
         is_or: bool,
     ) -> &mut Self;
 }
@@ -1408,20 +1537,22 @@ impl SqlBuilderExt for SqlBuilder {
         field: S,
         mask: T,
         inverse: bool,
-        glob: bool,
+        op: PatternOp,
         is_or: bool,
     ) -> &mut Self {
         let mut cond = field.to_string();
         if inverse {
             cond.push_str(" NOT");
         }
-        if glob {
-            cond.push_str(" GLOB '");
-        } else {
-            cond.push_str(" LIKE '");
-        }
+        cond.push_str(match op {
+            PatternOp::Like => " LIKE '",
+            PatternOp::Glob => " GLOB '",
+        });
         cond.push_str(&esc(mask.to_string()));
-        cond.push('\'');
+        cond.push_str(match op {
+            PatternOp::Like => r"' ESCAPE '\'",
+            PatternOp::Glob => "'",
+        });
         if is_or {
             self.or_where(cond)
         } else {
@@ -1551,6 +1682,8 @@ impl<'a> Iterator for QueryTokenizer<'a> {
 #[cfg(test)]
 mod test {
     use std::path::MAIN_SEPARATOR_STR;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use atuin_common::path::PathBufExt as _;
@@ -1563,7 +1696,7 @@ mod test {
 
     fn new_context() -> Context {
         Context {
-            cmd_origin: CmdOrigin::try_from("test:host").unwrap(),
+            cmd_origin: "test:host".parse::<CmdOrigin>().unwrap(),
             session: "beepboopiamasession".to_string(),
             cwd: "/home/ellie".to_string(),
             host_id: "test-host".to_string(),
@@ -1725,6 +1858,180 @@ mod test {
         assert_eq!(middle.len(), 201);
         assert_eq!(middle[100].id, entries[125].id);
         assert_eq!(db.inspector_session(&entries[125]).await.unwrap(), middle);
+    }
+
+    /// Runs of a few commands that are spread over several directories, sessions and hosts. Every
+    /// third run starts a new second, so many runs share a timestamp.
+    #[fixture]
+    async fn repeated_runs() -> (Sqlite, Vec<History>, Context) {
+        const SESSION_START_SECS: u64 = 20;
+        let session = |secs| {
+            let start = uuid::Timestamp::from_unix(uuid::NoContext, secs, 0);
+            uuid::Uuid::new_v7(start).as_simple().to_string()
+        };
+        let sessions = [session(SESSION_START_SECS), session(0)];
+        let src = Path::new("/repo").join("src").to_str().unwrap().to_owned();
+        let cwds = ["/repo", &src, "/repo-two", "/"];
+        let origins = ["here:me", "there:me"].map(|o| o.parse::<CmdOrigin>().unwrap());
+
+        let runs: Vec<History> = (0..180_usize)
+            .map(|i| {
+                History::import()
+                    .timestamp(Timestamp::from_second(i64::conv(i / 3)).unwrap())
+                    .command(format!("command {}", i * 7 % 23 % 11))
+                    .cwd(cwds[i * 5 % 7 % 4])
+                    .session(sessions[usize::from(i % 5 < 3)].clone())
+                    .cmd_origin(origins[usize::from(i % 7 < 4)].clone())
+                    .build()
+                    .into()
+            })
+            .collect();
+
+        let db = empty_db().await;
+        db.save_bulk(&runs).await.unwrap();
+        let context = Context {
+            session: sessions[0].clone(),
+            cwd: "/repo".to_owned(),
+            cmd_origin: origins[0].clone(),
+            host_id: String::new(),
+            vcs_root: Some(PathBuf::from("/repo")),
+        };
+        (db, runs, context)
+    }
+
+    /// A search shows the newest run of each command among the runs that pass the filter. Runs with
+    /// the same timestamp are ordered as they were saved. The offset and the limit count the runs
+    /// that are left.
+    #[rstest]
+    #[tokio::test]
+    async fn search_shows_the_newest_filtered_run_of_each_command(
+        #[future(awt)] repeated_runs: (Sqlite, Vec<History>, Context),
+        #[values(
+            FilterMode::Global,
+            FilterMode::Host,
+            FilterMode::Session,
+            FilterMode::SessionPreload,
+            FilterMode::Directory,
+            FilterMode::Workspace
+        )]
+        filter: FilterMode,
+        #[values("", "command 1")] query: &str,
+        #[values(false, true)] reverse: bool,
+        #[values(None, Some(-1), Some(0), Some(3))] limit: Option<i64>,
+        #[values(None, Some(-1), Some(2), Some(50))] offset: Option<i64>,
+    ) {
+        let (db, runs, context) = repeated_runs;
+        let session_start = ShellSession::parse(&context.session).unwrap().start_unix_nanos();
+        let mut expected: Vec<&History> = runs
+            .iter()
+            // The last saved comes first, and a stable sort keeps it there.
+            .rev()
+            .filter(|run| match filter {
+                FilterMode::Global => true,
+                FilterMode::Host => run.cmd_origin == context.cmd_origin,
+                FilterMode::Session => run.session == context.session,
+                FilterMode::SessionPreload => {
+                    run.session == context.session
+                        || i64::conv(run.timestamp.as_nanosecond()) < session_start
+                }
+                FilterMode::Directory => run.cwd == context.cwd,
+                FilterMode::Workspace => Path::new(&run.cwd).starts_with(&context.cwd),
+            })
+            .filter(|run| run.command.contains(query))
+            .sorted_by_key(|run| std::cmp::Reverse(run.timestamp))
+            .unique_by(|run| &run.command)
+            .collect();
+        assert!(expected.len() > 1, "the filter must leave something to deduplicate");
+        if reverse {
+            expected.reverse();
+        }
+        let expected: Vec<HistoryId> = expected
+            .into_iter()
+            .skip(offset.and_then(|n| usize::try_from(n).ok()).unwrap_or(0))
+            .take(limit.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX))
+            .map(|run| run.id)
+            .collect();
+
+        let found = db
+            .search(DbSearchMode::FullText, filter, &context, query, OptFilters {
+                limit,
+                offset,
+                reverse,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(found.iter().map(|run| run.id).collect::<Vec<_>>(), expected);
+    }
+
+    /// The work of a search must grow with the number of runs, and not with its square. A new
+    /// database has no planner statistics, so SQLite can pick an index that makes the search read
+    /// the whole directory or session again for each run.
+    #[rstest]
+    #[tokio::test]
+    async fn search_reads_each_run_a_bounded_number_of_times(
+        #[future(awt)] empty_db: Sqlite,
+        #[values(FilterMode::Directory, FilterMode::Session)] filter: FilterMode,
+        #[values(false, true)] reverse: bool,
+    ) {
+        const RUNS: usize = 2_000;
+        const COMMANDS: usize = 100;
+        const OPS_PER_CALLBACK: i32 = 100;
+        // A search takes about 50 SQLite instructions per run if it reads each run once.
+        const MAX_OPS_PER_RUN: usize = 200;
+
+        let context = new_context();
+        let runs: Vec<History> = (0..RUNS)
+            .map(|i| {
+                History::import()
+                    .timestamp(Timestamp::from_second(i64::conv(i)).unwrap())
+                    .command(format!("command {}", i % COMMANDS))
+                    .cwd(context.cwd.clone())
+                    .session(context.session.clone())
+                    .build()
+                    .into()
+            })
+            .collect();
+        empty_db.save_bulk(&runs).await.unwrap();
+
+        // A dropped connection returns to the pool in the background. If the search ran before
+        // that, the pool would open a new connection that doesn't count.
+        let pool = empty_db.sqlite.pool();
+        let all_idle = async || {
+            while pool.num_idle() < usize::conv(pool.size()) {
+                tokio::task::yield_now().await;
+            }
+        };
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        all_idle().await;
+        let mut conns = Vec::new();
+        while let Some(mut conn) = pool.try_acquire() {
+            let callbacks = Arc::clone(&callbacks);
+            conn.lock_handle().await.unwrap().set_progress_handler(OPS_PER_CALLBACK, move || {
+                callbacks.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+            conns.push(conn);
+        }
+        drop(conns);
+        all_idle().await;
+
+        let found = empty_db
+            .search(DbSearchMode::FullText, filter, &context, "", OptFilters {
+                reverse,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(found.len(), COMMANDS);
+
+        let ops = callbacks.load(Ordering::Relaxed) * usize::conv(OPS_PER_CALLBACK);
+        assert!(ops > 0, "the progress handler must count the search");
+        let ops_per_run = ops / RUNS;
+        assert!(
+            ops_per_run <= MAX_OPS_PER_RUN,
+            "the search took {ops_per_run} SQLite instructions per run"
+        );
     }
 
     async fn assert_search_eq(
@@ -2055,6 +2362,43 @@ mod test {
         assert_eq!(results.iter().map(|h| h.id).collect::<Vec<_>>(), matching_ids);
     }
 
+    /// `limit` and `offset` count only the entries that `exclude_id` leaves. History holds `cargo`
+    /// three times, and entry 2 is the newest. For example, leaving out entry 2 with a limit of 1
+    /// gives entry 1 and not an empty window.
+    #[rstest]
+    #[case::newest_with_limit(2, Some(1), None, &[1])]
+    #[case::newest_with_offset(2, None, Some(1), &[0])]
+    #[case::middle_with_limit(1, Some(2), None, &[2, 0])]
+    #[case::oldest_without_window(0, None, None, &[2, 1])]
+    #[tokio::test]
+    async fn search_exclude_id_is_left_out_before_the_window(
+        #[future(awt)] empty_db: Sqlite,
+        #[case] excluded: usize,
+        #[case] limit: Option<i64>,
+        #[case] offset: Option<i64>,
+        #[case] expected: &[usize],
+    ) {
+        let mut ids = Vec::new();
+        for timestamp in 1..=3 {
+            let mut entry = save_history_item(&empty_db, "cargo").await;
+            entry.timestamp = Timestamp::from_second(timestamp).unwrap();
+            empty_db.update(&entry).await.unwrap();
+            ids.push(entry.id);
+        }
+        let results = empty_db
+            .search(DbSearchMode::FullText, FilterMode::Global, &new_context(), "", OptFilters {
+                limit,
+                offset,
+                include_duplicates: true,
+                exclude_id: Some(ids[excluded]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let expected: Vec<_> = expected.iter().map(|&i| ids[i]).collect();
+        assert_eq!(results.iter().map(|h| h.id).collect::<Vec<_>>(), expected);
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_search_exit_filters_deletion_selection(#[future(awt)] exit_db: Sqlite) {
@@ -2259,6 +2603,61 @@ mod test {
         assert_search_eq(&db, DbSearchMode::Fuzzy, FilterMode::Global, query, expected)
             .await
             .unwrap();
+    }
+
+    // A term with an uppercase letter is matched with `GLOB`, where `[`, `*` and `?` are special.
+    // Other terms are matched with `LIKE`, where `%` and `_` are special. All of these characters
+    // must match literally in both kinds of term.
+    #[rstest]
+    #[case::fulltext_brackets(DbSearchMode::FullText, "ARR[0]", vec!["echo ${ARR[0]}"])]
+    #[case::fulltext_brackets_lowercase(DbSearchMode::FullText, "arr[0]", vec!["echo ${ARR[0]}"])]
+    #[case::fulltext_star(DbSearchMode::FullText, "*.TXT", vec!["ls *.TXT"])]
+    #[case::fulltext_star_lowercase(DbSearchMode::FullText, "*.txt", vec!["ls *.TXT"])]
+    #[case::fulltext_question_mark(DbSearchMode::FullText, "WHY?", vec!["echo WHY?"])]
+    #[case::fulltext_exact_brackets(DbSearchMode::FullText, "'ARR[0]", vec!["echo ${ARR[0]}"])]
+    #[case::fuzzy_brackets(DbSearchMode::Fuzzy, "ARR[0]", vec!["echo ${ARR[0]}"])]
+    #[case::fuzzy_brackets_lowercase(DbSearchMode::Fuzzy, "arr[0]", vec!["echo ${ARR[0]}"])]
+    #[case::fulltext_negated_brackets(
+        DbSearchMode::FullText,
+        "echo !ARR[0]",
+        vec!["echo WHYS", "echo WHY?", "echo ARR0"],
+    )]
+    #[case::fuzzy_negated_brackets(
+        DbSearchMode::Fuzzy,
+        "echo !ARR[0]",
+        vec!["echo WHYS", "echo WHY?", "echo ARR0"],
+    )]
+    #[case::fulltext_underscore(DbSearchMode::FullText, "foo_bar", vec!["cat foo_bar"])]
+    #[case::fulltext_negated_underscore(DbSearchMode::FullText, "cat !foo_bar", vec!["cat fooXbar"])]
+    #[case::fulltext_suffix_underscore(DbSearchMode::FullText, "foo_bar$", vec!["cat foo_bar"])]
+    #[case::fuzzy_underscore(DbSearchMode::Fuzzy, "foo_bar", vec!["cat foo_bar"])]
+    #[case::fulltext_percent(DbSearchMode::FullText, "a%20b", vec!["curl a%20b"])]
+    #[case::fuzzy_percent(DbSearchMode::Fuzzy, "a%20b", vec!["curl a%20b"])]
+    #[case::fulltext_backslash(DbSearchMode::FullText, r"c\d", vec![r"dir c\d"])]
+    #[case::fuzzy_backslash(DbSearchMode::Fuzzy, r"c\d", vec![r"dir c\d"])]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_matches_wildcards_literally(
+        #[case] mode: DbSearchMode,
+        #[case] query: &str,
+        #[case] expected: Vec<&str>,
+    ) {
+        let db = db_with(&[
+            "echo ${ARR[0]}",
+            "echo ARR0",
+            "ls *.TXT",
+            "ls a.TXT",
+            "echo WHY?",
+            "echo WHYS",
+            "cat foo_bar",
+            "cat fooXbar",
+            "curl a%20b",
+            "curl a1120b",
+            r"dir c\d",
+            "dir cd",
+        ])
+        .await;
+
+        assert_search_commands(&db, mode, FilterMode::Global, query, expected).await;
     }
 
     #[rstest]
@@ -3200,5 +3599,176 @@ mod test {
             at: at(seconds),
         };
         assert_eq!(found, [first("claude-code", 10), first("codex", 30)]);
+    }
+
+    async fn explain_query_plan(db: &Sqlite, sql: &str, binds: Option<[String; 2]>) -> Vec<String> {
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut q = db::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(explain));
+        for value in binds.into_iter().flatten() {
+            q = q.bind(value);
+        }
+        q.fetch_all(db.sqlite.pool())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, _, detail)| detail)
+            .collect()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn history_count_uses_active_partial_index(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        let at = |secs: i64| Timestamp::from_second(1_700_000_000 + secs).unwrap();
+        let mut rows: Vec<History> = (0..100_i64)
+            .map(|i| History::import().timestamp(at(i)).command(format!("echo {i}")).build().into())
+            .collect();
+        let mut deleted_row: History =
+            History::import().timestamp(at(100)).command("echo deleted").build().into();
+        deleted_row.deleted_at = Some(at(101));
+        rows.push(deleted_row);
+        db.save_bulk(&rows).await.unwrap();
+        db.analyze_history().await;
+
+        assert_eq!(db.history_count(false).await.unwrap(), 100);
+        assert_eq!(db.history_count(true).await.unwrap(), 101);
+
+        let plan = explain_query_plan(&db, Sqlite::history_count_sql(false), None).await;
+        assert!(
+            plan.iter().any(|step| step.contains("idx_history_active_timestamp")),
+            "expected live count to scan idx_history_active_timestamp, got {plan:?}",
+        );
+    }
+
+    #[rstest]
+    #[case::global(FilterMode::Global, "idx_history_user_active_timestamp")]
+    #[case::directory(FilterMode::Directory, "idx_history_cwd_timestamp")]
+    #[case::session(FilterMode::Session, "idx_history_session_timestamp")]
+    #[tokio::test]
+    async fn empty_user_search_uses_expected_index(
+        #[case] filter_mode: FilterMode,
+        #[case] expected_index: &str,
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        let at = |secs: i64| Timestamp::from_second(1_700_000_000 + secs).unwrap();
+        let mut rows = Vec::with_capacity(200);
+        for i in 0..200_i64 {
+            let is_agent = i % 10 != 0;
+            let row: History = History::import()
+                .timestamp(at(i))
+                .command(format!("cmd-{i}"))
+                .cwd(format!("/dir-{}", i % 20))
+                .session(format!("sess-{}", i % 10))
+                .author(if is_agent {
+                    "claude-code"
+                } else {
+                    "alice"
+                })
+                .author_kind(if is_agent {
+                    Some(AuthorKind::Agent)
+                } else {
+                    None
+                })
+                .build()
+                .into();
+            rows.push(row);
+        }
+        db.save_bulk(&rows).await.unwrap();
+        db.analyze_history().await;
+
+        let context = Context::from_history(&rows[0]);
+        let opts = OptFilters {
+            limit: Some(200),
+            authors: all_user_author_filter(),
+            ..Default::default()
+        };
+        let (sql, binds) =
+            Sqlite::build_search_sql(DbSearchMode::FullText, filter_mode, &context, "", &opts)
+                .unwrap();
+        let plan = explain_query_plan(&db, &sql, binds).await;
+        assert!(
+            plan.first().is_some_and(|step| step.contains(expected_index)),
+            "expected outer scan to use {expected_index}, got {plan:?}",
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn user_search_preserves_mixed_or_and_legacy_agent_semantics(
+        #[future(awt)]
+        #[from(empty_db)]
+        db: Sqlite,
+    ) {
+        let at = |secs: i64| Timestamp::from_second(1_700_000_000 + secs).unwrap();
+        let rows = [
+            History::import()
+                .timestamp(at(1))
+                .command("user-null-kind")
+                .author("alice")
+                .author_kind(None)
+                .build()
+                .into(),
+            History::import()
+                .timestamp(at(2))
+                .command("user-explicit-kind")
+                .author("alice")
+                .author_kind(Some(AuthorKind::User))
+                .build()
+                .into(),
+            History::import()
+                .timestamp(at(3))
+                .command("agent-explicit-kind")
+                .author("claude-code")
+                .author_kind(Some(AuthorKind::Agent))
+                .build()
+                .into(),
+            History::import()
+                .timestamp(at(4))
+                .command("agent-legacy-null-kind")
+                .author("claude-code")
+                .author_kind(None)
+                .build()
+                .into(),
+        ];
+        db.save_bulk(&rows).await.unwrap();
+
+        let context = Context::from_history(&rows[0]);
+
+        // Pure AllUser must include both human rows and exclude both explicit and legacy agent rows.
+        let user_only = db
+            .search(DbSearchMode::FullText, FilterMode::Global, &context, "", OptFilters {
+                authors: all_user_author_filter(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let user_cmds: Vec<&str> = user_only.iter().map(|h| h.command.as_str()).collect();
+        assert_eq!(user_cmds, ["user-explicit-kind", "user-null-kind"]);
+
+        // A mixed OR filter must keep explicitly requested agents in the results.
+        let mixed_patterns = OrFilter::from_list(vec![
+            AuthorPattern::AllUser,
+            AuthorPattern::Name("claude-code".to_owned()),
+        ])
+        .unwrap();
+        let mixed = db
+            .search(DbSearchMode::FullText, FilterMode::Global, &context, "", OptFilters {
+                authors: mixed_patterns.as_slice_filter(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mixed_cmds: Vec<&str> = mixed.iter().map(|h| h.command.as_str()).collect();
+        assert_eq!(mixed_cmds, [
+            "agent-legacy-null-kind",
+            "agent-explicit-kind",
+            "user-explicit-kind",
+            "user-null-kind",
+        ]);
     }
 }

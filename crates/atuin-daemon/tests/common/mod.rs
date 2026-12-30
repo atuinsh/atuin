@@ -63,7 +63,7 @@ pub fn history_at(cmd: &str, timestamp: jiff::Timestamp) -> History {
         .command(cmd)
         .cwd("/tmp")
         .session(uuid_v7().as_simple().to_string())
-        .cmd_origin(CmdOrigin::try_from("test-host:test-user").unwrap())
+        .cmd_origin("test-host:test-user".parse::<CmdOrigin>().unwrap())
         .shell("bash")
         // Explicit, so a developer shell exporting `ATUIN_HISTORY_AUTHOR` (e.g. to
         // `claude-code`) can't turn every harness entry into an agent entry the index skips

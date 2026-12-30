@@ -231,8 +231,8 @@ pub(crate) fn test_local_timeout() -> std::time::Duration {
 mod tests {
     use atuin_client::record::sqlite_store::SqliteStore;
     use atuin_domain::record::{RecordTag, RecordVersion};
+    use crypto_secretbox::aead::OsRng;
     use crypto_secretbox::{KeyInit, XSalsa20Poly1305};
-    use rand::rngs::OsRng;
     use rstest::*;
 
     use super::{AliasRecord, AliasStore, test_local_timeout};

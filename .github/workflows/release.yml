@@ -178,6 +178,14 @@ jobs:
           echo "CARGO_TARGET_${arch^^}_UNKNOWN_LINUX_MUSL_LINKER=$arch-linux-musl-gcc" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-Clink-arg=-lgcc" >> "$GITHUB_ENV"
         shell: "bash"
+      - name: "Build atuin-server with unwinding"
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            echo "CARGO_PROFILE_DIST_PANIC=unwind" >> "$GITHUB_ENV"
+          else
+            echo "CARGO=$GITHUB_WORKSPACE/.github/dist-cargo.sh" >> "$GITHUB_ENV"
+          fi
+        shell: "bash"
       - name: Install dist
         run: ${{ matrix.install_dist.run }}
       # Get the dist-manifest

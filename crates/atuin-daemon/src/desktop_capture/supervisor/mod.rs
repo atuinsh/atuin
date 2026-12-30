@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atuin_client::settings::Settings;
+use atuin_common::panic::PanicExt as _;
 use atuin_domain::record::HostId;
 use futures::FutureExt as _;
 use parking_lot::Mutex;
@@ -217,7 +218,7 @@ async fn supervise(task: Task, published: watch::Sender<Published>) {
     let Err(panic) = AssertUnwindSafe(task.run()).catch_unwind().await else {
         return;
     };
-    let message = atuin_common::panic::message(&*panic);
+    let message = panic.message().unwrap_or("(not text)");
     error!(panic = message, "the desktop capture supervisor panicked");
     published.send_modify(|published| {
         published.state = CaptureState::Failed {

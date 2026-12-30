@@ -10,6 +10,7 @@ use std::time::Duration;
 use atuin_common::os::umask::Umask;
 use atuin_common::os::unix::io::{ReadRetryingExt as _, WriteAllExt as _};
 use atuin_common::os::unix::tty::{Access, AsyncTty, TtyId};
+use atuin_common::terminal::RawModeGuard;
 use atuin_common::userio;
 use crossterm::terminal;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -66,7 +67,6 @@ pub fn main(options: RuntimeOptions) {
     match result {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            let _ = terminal::disable_raw_mode();
             eprintln!("atuin pty-proxy: {e:#}");
             std::process::exit(1);
         }
@@ -245,7 +245,7 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
     let mut title = TerminalTitle::new();
     let mut sigchld = signal(SignalKind::child())?;
     spawn_resize_handler(pair.master, msg_tx.clone())?;
-    terminal::enable_raw_mode()?;
+    let raw_mode = RawModeGuard::enable()?;
 
     let debug_markers = options.debug_markers;
     let output = tokio::spawn(async move {
@@ -327,7 +327,7 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
     };
     let _ = output.await;
 
-    let _ = terminal::disable_raw_mode();
+    drop(raw_mode);
     drop(socket_path); // delete the socket
     Ok(process_exit_code(status.exit_code()))
 }

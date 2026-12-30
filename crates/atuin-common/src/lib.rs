@@ -43,6 +43,8 @@ pub mod shell;
 pub mod slice;
 pub mod string;
 pub mod sync;
+#[cfg(feature = "terminal")]
+pub mod terminal;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
 pub mod time;

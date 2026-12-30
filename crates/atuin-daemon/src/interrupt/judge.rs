@@ -522,12 +522,12 @@ pub fn extract_claude_detailed(stdout: &str, latency_ms: u64) -> JudgeResult {
         let output_tokens =
             usage.and_then(|u| u.get("output_tokens")).and_then(Value::as_u64).unwrap_or(0);
         #[allow(clippy::cast_precision_loss)]
-        let cost_usd = parsed.get("total_cost_usd").and_then(Value::as_f64).unwrap_or_else(|| {
-            (input_tokens as f64 * 1.0
-                + cache_read_tokens as f64 * 0.1
-                + output_tokens as f64 * 5.0)
-                / 1_000_000.0
-        });
+        let estimated_cost_usd = (input_tokens as f64 * 1.0
+            + cache_read_tokens as f64 * 0.1
+            + output_tokens as f64 * 5.0)
+            / 1_000_000.0;
+        let cost_usd =
+            parsed.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(estimated_cost_usd);
         let duration_ms = parsed.get("duration_ms").and_then(Value::as_u64).unwrap_or(latency_ms);
         return JudgeResult {
             text: result.to_owned(),

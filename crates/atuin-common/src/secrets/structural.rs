@@ -569,10 +569,7 @@ pub(super) fn is_placeholder(value: &str) -> bool {
         "required",
         "optional",
     ];
-    if STAND_INS.contains(&lower.as_str()) {
-        return true;
-    }
-    false
+    STAND_INS.contains(&lower.as_str())
 }
 
 /// Whether a value starts with a URL's percent escape. A value that also ends with `%` is a
