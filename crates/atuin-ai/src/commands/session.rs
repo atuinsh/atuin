@@ -2517,6 +2517,7 @@ mod tests {
         );
     }
 
+    #[rstest]
     #[tokio::test]
     async fn search_filters_narrow_results_end_to_end() {
         #[derive(clap::Parser)]
