@@ -911,7 +911,7 @@ fn is_judge_thread_message(msg: &Message) -> bool {
 /// unless `threads.capture_tools` is off, `policy` withholds them, or they are over the size limit
 /// (then null, which keeps the wire format without storing them). Reasoning is kept only as a
 /// marker; raw blocks, and text on roles other than user and assistant, are dropped. Text is
-/// redacted as `policy` does, and text that takes too long to redact is not kept.
+/// redacted as `policy` does, and text too long to redact is not kept.
 fn sanitize(msg: &mut Message, tools: ToolCapture, policy: &CapturePolicy) {
     let redact = |text: &mut String| match policy.redact(text) {
         Some(Cow::Borrowed(_)) => {}
@@ -1163,6 +1163,7 @@ impl CaptureSetting {
                 return false;
             }
             *since = enabled.then(SystemTime::now);
+            tracing::info!(enabled, "thread capture switched");
             true
         });
     }
@@ -1788,6 +1789,24 @@ mod tests {
         sink.append(at(0, "later")).await.unwrap();
         let user = crate::octavo::UserId::new(crate::octavo::RecordingOctavoClient::USER);
         assert_eq!(octavo.considered(), [(user, msg.session)]);
+    }
+
+    /// The size of a conversation's text alone decides whether it is kept.
+    #[rstest]
+    #[case::at_the_limit(policy::REDACT_LIMIT, true)]
+    #[case::past_the_limit(policy::REDACT_LIMIT + 1, false)]
+    fn text_too_long_to_redact_is_not_kept(#[case] len: usize, #[case] kept: bool) {
+        let text = "x".repeat(len);
+        let mut msg = sample_message();
+        msg.content = vec![Content::Text(text.clone())];
+        sanitize(&mut msg, ToolCapture::Names, &CapturePolicy::default());
+
+        let want = if kept {
+            text
+        } else {
+            tools::NOT_REDACTED.to_owned()
+        };
+        assert!(msg.content == [Content::Text(want)], "a text of {len} bytes, kept: {kept}");
     }
 
     #[rstest]

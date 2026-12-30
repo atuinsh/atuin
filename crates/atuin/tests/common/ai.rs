@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+use atuin_daemon::AiClient;
+use atuin_daemon::grpc::ai::session::pb::TailSessionsEvent;
+use futures_util::{FutureExt as _, StreamExt as _};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -99,6 +102,52 @@ pub fn wait(what: &str, mut ready: impl FnMut() -> bool) {
             Err(String::new())
         }
     });
+}
+
+/// The daemon's stream of what it stores of sessions, as `atuin threads tail` follows it.
+pub struct Tail {
+    runtime: tokio::runtime::Runtime,
+    events: tonic::Streaming<TailSessionsEvent>,
+}
+
+impl Tail {
+    /// How long to go without an event before saying what the test is still waiting for.
+    const QUIET: Duration = Duration::from_secs(10);
+
+    /// Follow the daemon listening on `socket`, from now on.
+    pub fn follow(socket: &Path) -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let events = runtime
+            .block_on(async { AiClient::new(socket.to_owned()).await?.tail_sessions(None).await })
+            .unwrap();
+        Self { runtime, events }
+    }
+
+    /// Wait for `check` to give a value, checking again each time the daemon stores something.
+    ///
+    /// This has no deadline: nextest bounds the whole test. What `check` last said was missing is
+    /// printed whenever the daemon goes quiet, so a test stopped there says why.
+    pub fn wait_for<T>(mut self, what: &str, mut check: impl FnMut() -> Result<T, String>) -> T {
+        loop {
+            // The daemon sends an event after storing what it is about, and this follows it
+            // since before the first check, so nothing is stored unseen between two checks.
+            let why = match check() {
+                Ok(value) => return value,
+                Err(why) => why,
+            };
+            let next = self.runtime.block_on(async {
+                let next = tokio::time::timeout(Self::QUIET, self.events.next()).await;
+                // One check covers everything that has arrived by now.
+                while let Some(Some(Ok(_))) = self.events.next().now_or_never() {}
+                next
+            });
+            match next {
+                Ok(Some(Ok(_))) => {}
+                Ok(ended) => panic!("the daemon stopped, waiting for {what}: {ended:?}\n{why}"),
+                Err(_) => eprintln!("still waiting for {what}: {why}"),
+            }
+        }
+    }
 }
 
 /// One computer: a home, a daemon capturing sessions, and the agents' executables.
@@ -338,10 +387,25 @@ impl Machine {
         said_in(&self.show(id))
     }
 
-    /// Wait for `check` to give a value, as [`wait_for`], saying on failure what the daemon
-    /// logged as well.
-    fn wait_for<T>(&self, what: &str, mut check: impl FnMut() -> Result<T, String>) -> T {
-        wait_for(what, || check().map_err(|why| format!("{why}\ndaemon log:\n{}", self.logs())))
+    /// Wait for `check` to give a value, as [`Tail::wait_for`], saying what the daemon logged as
+    /// well.
+    pub fn wait_for<T>(&self, what: &str, mut check: impl FnMut() -> Result<T, String>) -> T {
+        Tail::follow(&self.env.socket()).wait_for(what, || {
+            check().map_err(|why| format!("{why}\ndaemon log:\n{}", self.logs()))
+        })
+    }
+
+    /// Wait for session `id` to hold each of `texts`, wherever in it.
+    pub fn wait_until_mentions(&self, id: &str, texts: &[&str]) {
+        self.wait_for(&format!("session {id} to mention {texts:?}"), || {
+            let show = self.show(id).to_string();
+            let missing: Vec<_> = texts.iter().filter(|text| !show.contains(**text)).collect();
+            if missing.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("it doesn't mention {missing:?}"))
+            }
+        });
     }
 
     /// What session `id` says in conversation, or why there's nothing to say.

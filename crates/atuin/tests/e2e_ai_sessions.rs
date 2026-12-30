@@ -29,7 +29,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 use agents::{Agent, GrokHostSession, Transcript, Turn, said, whole, word};
-use ai::{Machine, SyncServer, shared_dir, succeeded};
+use ai::{Machine, SyncServer, Tail, shared_dir, succeeded};
 use atuin_common::path::{AbsPathBuf, PathBufExt as _};
 use atuin_common::quote;
 use atuin_common::secrets::REDACTED;
@@ -289,7 +289,7 @@ fn a_renamed_session_is_listed_under_its_new_title(
 
     let title = format!("renamed {}", word());
     transcript.rename(&title);
-    ai::wait_for("the session to be listed under its new title", || {
+    machine.wait_for("the session to be listed under its new title", || {
         let listed = machine.session(&transcript.id).unwrap()["title"].clone();
         if listed == title.as_str() {
             Ok(())
@@ -333,18 +333,21 @@ fn capture_starts_when_the_config_turns_it_on(
     let resumed = Transcript::create(machine.home(), agent, project.path(), &old[..1]);
     let idle = [Turn::new()];
     let untouched = Transcript::create(machine.home(), agent, project.path(), &idle);
-    // Longer than the daemon takes to see a new transcript when capturing.
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    assert_eq!(machine.sessions(), Vec::<serde_json::Value>::new(), "captured while off");
+    // Written while capture was off, and long enough ago to be told from what is written next.
+    resumed.backdate();
+    untouched.backdate();
 
     let config = machine.env.config_file();
     let on = std::fs::read_to_string(&config).unwrap().replace("enabled = false", "enabled = true");
     std::fs::write(&config, on).unwrap();
-    // Longer than the daemon takes to see the config change.
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    ai::wait("capture to be switched on", || {
+        machine.logs().contains("thread capture switched enabled=true")
+    });
     let new = [Turn::new()];
     let started = Transcript::create(machine.home(), agent, project.path(), &new);
     machine.wait_until_said(&started.id, &said(&new));
+    let captured: Vec<_> = machine.sessions().iter().map(|s| s["session_id"].clone()).collect();
+    assert_eq!(captured, [started.id.as_str()], "history captured unasked");
 
     resumed.append(project.path(), &old[1..]);
     machine.wait_until_said(&resumed.id, &said(&old));
@@ -524,10 +527,15 @@ fn kimi_fork_needs_the_original_local_session(machine: Machine, project: TempDir
 fn wait_for_restorable(machine: &Machine, session: &Transcript, turns: &[Turn]) {
     machine.wait_until_said(&session.id, &said(turns));
     if session.agent == Agent::Kimi {
-        ai::wait("all Kimi turns to end", || {
+        machine.wait_for("all Kimi turns to end", || {
             let show = machine.show(&session.id);
             let messages = show["messages"].as_array().unwrap();
-            messages.iter().filter(|m| m["stop_reason"] == "end_turn").count() == turns.len()
+            let ended = messages.iter().filter(|m| m["stop_reason"] == "end_turn").count();
+            if ended == turns.len() {
+                Ok(())
+            } else {
+                Err(format!("{ended} of {} ended", turns.len()))
+            }
         });
     }
 }
@@ -849,10 +857,7 @@ fn a_diverged_grok_build_2_session_switches_to_the_other_branch(project: TempDir
     let (ours, theirs) = (Turn::new(), Turn::new());
     original.append(std::slice::from_ref(&ours));
     restored.append(project.path(), std::slice::from_ref(&theirs));
-    ai::wait("both branches", || {
-        let show = there.show(&original.id).to_string();
-        show.contains(&theirs.reply) && show.contains(&ours.reply)
-    });
+    there.wait_until_mentions(&original.id, &[&theirs.reply, &ours.reply]);
 
     let (_, stderr) =
         succeeded(&there.resume(&[&original.id, "--switch", "--print"], there.home()));
@@ -1330,10 +1335,7 @@ fn a_diverged_copy_resumes_only_as_chosen(
     let (ours, theirs) = (Turn::new(), Turn::new());
     restored.append(project.path(), std::slice::from_ref(&ours));
     original.append(project.path(), std::slice::from_ref(&theirs));
-    ai::wait("both branches", || {
-        let show = here.show(&original.id).to_string();
-        show.contains(&theirs.reply) && show.contains(&ours.reply)
-    });
+    here.wait_until_mentions(&original.id, &[&theirs.reply, &ours.reply]);
     let copy = restored.read();
     let resume =
         |flags: &[&str]| here.resume(&[&[original.id.as_str()][..], flags].concat(), here.home());
@@ -1524,7 +1526,7 @@ fn a_hermes_copy_is_forked_rather_than_caught_up(#[case] diverged: bool) {
         restored.append(project.path(), &[Turn::new()]);
     }
     original.append(project.path(), std::slice::from_ref(&theirs));
-    ai::wait("their turn here", || here.show(&original.id).to_string().contains(&theirs.reply));
+    here.wait_until_mentions(&original.id, &[&theirs.reply]);
     let copy = restored.read();
     let resume =
         |flags: &[&str]| here.resume(&[&[original.id.as_str()][..], flags].concat(), here.home());
@@ -1573,10 +1575,7 @@ fn continuing_a_diverged_session_carries_one_branch(#[case] from: Agent, #[case]
     let (ours, theirs) = (Turn::new(), Turn::new());
     restored.append(project.path(), std::slice::from_ref(&ours));
     original.append(project.path(), std::slice::from_ref(&theirs));
-    ai::wait("both branches", || {
-        let show = here.show(&original.id).to_string();
-        show.contains(&theirs.reply) && show.contains(&ours.reply)
-    });
+    here.wait_until_mentions(&original.id, &[&theirs.reply, &ours.reply]);
 
     let args = [original.id.as_str(), "--in", to.program(), "--print"];
     let stderr = ai::failed(&here.resume(&args, here.home()));
@@ -1745,24 +1744,14 @@ fn threads_setup_rejects_an_unavailable_agent(#[case] args: &[&str], #[case] exp
     assert!(!env.socket().exists());
 }
 
-fn mark_historical(transcript: &Transcript) {
-    // Live capture allows two seconds of clock skew when checking modification times.
-    std::fs::File::options()
-        .write(true)
-        .open(&transcript.path)
-        .unwrap()
-        .set_modified(std::time::SystemTime::UNIX_EPOCH)
-        .unwrap();
-}
-
 #[rstest]
 fn kimi_import_replays_history_once(project: TempDir) {
     let mut machine = Machine::new();
     let turns = [Turn::new(), Turn::new()];
     let session = Transcript::create(machine.home(), Agent::Kimi, project.path(), &turns);
     let other = Transcript::create(machine.home(), Agent::Claude, project.path(), &turns);
-    mark_historical(&session);
-    mark_historical(&other);
+    session.backdate();
+    other.backdate();
     machine.start_daemon();
     assert!(machine.sessions().is_empty());
 
@@ -1797,7 +1786,7 @@ impl SetupHome {
     fn existing(&self, agent: Agent) -> Transcript {
         let home = self.0.home();
         let transcript = Transcript::create(home, agent, home, &[Turn::new()]);
-        mark_historical(&transcript);
+        transcript.backdate();
         transcript
     }
 }
@@ -1826,7 +1815,7 @@ fn kimi_setup_uses_the_configured_home(setup_home: SetupHome) {
     let other = setup_home.existing(Agent::Kimi);
     let custom = env.home().join("custom");
     let session = Transcript::create(&custom, Agent::Kimi, env.home(), &[Turn::new()]);
-    mark_historical(&session);
+    session.backdate();
     let home = custom.joined(".kimi-code");
     let config = home.join("mcp.json");
     let server = json!({"command": "keep", "args": ["--local"], "enabled": false});
@@ -1913,7 +1902,7 @@ fn threads_setup_imports_and_connects(
     }
 
     let live = Transcript::create(home, Agent::Codex, home, &[Turn::new()]);
-    ai::wait_for("ongoing Codex capture", || {
+    Tail::follow(&env.socket()).wait_for("ongoing Codex capture", || {
         let sessions = env.run(&["threads", "list", "--style", "json"]);
         assert_eq!(sessions.contains(&codex.id), both, "{sessions}");
         if sessions.contains(&live.id) {
@@ -2121,7 +2110,7 @@ fn threads_setup_terminal(
         assert!(!again.screen().contains("[y/N]") && !again.screen().contains("[Y/n]"));
     } else {
         let live = Transcript::create(env.home(), Agent::Claude, env.home(), &[Turn::new()]);
-        ai::wait_for("capture after declining import", || {
+        Tail::follow(&env.socket()).wait_for("capture after declining import", || {
             let sessions = env.run(&["threads", "list", "--style", "json"]);
             assert!(!sessions.contains(&transcript.id), "{sessions}");
             sessions.contains(&live.id).then_some(()).ok_or(sessions)

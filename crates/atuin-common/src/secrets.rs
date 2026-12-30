@@ -887,16 +887,6 @@ pub fn redact(s: &str) -> Cow<'_, str> {
     Redactor::default().redact(s)
 }
 
-/// How long redacting one capture may take before what it redacts is better not kept (see
-/// [`Redactor::redact_within`]): typical output of a megabyte takes a few milliseconds. A debug
-/// build is many times slower, so tests on a busy machine would find ordinary text withheld; it
-/// waits longer.
-pub const REDACT_BUDGET: Duration = if cfg!(debug_assertions) {
-    Duration::from_secs(5)
-} else {
-    Duration::from_millis(250)
-};
-
 /// Whether a [`Redactor`] also removes the secrets that Atuin recognizes by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BuiltinSecrets {
@@ -947,6 +937,15 @@ impl Redactor {
             Cow::Borrowed(_) => s,
             Cow::Owned(redacted) => redacted,
         }
+    }
+
+    /// [`Self::redact`], or `None` if there is anything to look for and `s` is longer than `limit`
+    /// bytes.
+    ///
+    /// The same text always gives the same answer, on a slow machine as on a fast one.
+    #[must_use]
+    pub fn redact_up_to<'a>(&self, s: &'a str, limit: usize) -> Option<Cow<'a, str>> {
+        (s.len() <= limit || !self.is_active()).then(|| self.redact(s))
     }
 
     /// [`Self::redact`], or `None` once it has taken `budget`: text that can't be redacted
@@ -2008,6 +2007,24 @@ mod tests {
         let redacted = users_patterns_only().redact_owned(owned);
         assert_eq!(redacted, expected);
         assert_eq!(redacted.as_ptr() == pointer, kept);
+    }
+
+    /// Only the length of a text decides whether it is redacted, and a redactor without patterns
+    /// takes text of any length.
+    #[rstest]
+    #[case::at_the_limit(users_patterns_only(), 14, Some("id ****"))]
+    #[case::past_the_limit(users_patterns_only(), 13, None)]
+    #[case::without_patterns(
+        Redactor::new(Vec::new(), BuiltinSecrets::Off),
+        0,
+        Some("id ACME-123456")
+    )]
+    fn text_past_the_limit_is_not_redacted(
+        #[case] redactor: Redactor,
+        #[case] limit: usize,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(redactor.redact_up_to("id ACME-123456", limit).as_deref(), expected);
     }
 
     /// A zero budget gives up before the first pattern runs, on short text as on long text.

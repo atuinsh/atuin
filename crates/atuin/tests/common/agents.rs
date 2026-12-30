@@ -9,6 +9,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use atuin_common::path::PathBufExt as _;
 use jiff::Timestamp;
@@ -614,6 +615,45 @@ impl Transcript {
             Agent::Kiro => self.append_kiro(cwd, turns),
             Agent::Pi => self.append_pi(turns),
             Agent::Opencode => self.append_opencode(cwd, turns),
+        }
+    }
+
+    /// Make the session look last written an hour ago, as one from before capture started: capture
+    /// takes one written up to two seconds before it started for a new one.
+    pub fn backdate(&self) {
+        const AGO: Duration = Duration::from_hours(1);
+        match self.agent {
+            // Hermes says in the store when it wrote to a session.
+            Agent::Hermes => {
+                let mut db = hermes_open(&self.path);
+                let tx = db.transaction().unwrap();
+                for sql in [
+                    "UPDATE sessions SET started_at = started_at - ?2, last_activity_at = \
+                     last_activity_at - ?2, ended_at = ended_at - ?2 WHERE id = ?1",
+                    "UPDATE messages SET timestamp = timestamp - ?2 WHERE session_id = ?1",
+                ] {
+                    tx.execute(sql, rusqlite::params![self.id, AGO.as_secs_f64()]).unwrap();
+                }
+                tx.commit().unwrap();
+            }
+            Agent::Opencode => panic!("backdating opencode's sessions isn't supported"),
+            // The other agents' sessions are as old as their files.
+            Agent::Claude
+            | Agent::Codex
+            | Agent::Copilot
+            | Agent::Grok
+            | Agent::Kimi
+            | Agent::Kiro
+            | Agent::Pi => {
+                let at = SystemTime::now() - AGO;
+                for file in fs::read_dir(self.path.parent().unwrap()).unwrap() {
+                    let path = file.unwrap().path();
+                    if path.is_file() {
+                        let file = fs::File::options().write(true).open(path).unwrap();
+                        file.set_modified(at).unwrap();
+                    }
+                }
+            }
         }
     }
 

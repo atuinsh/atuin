@@ -10,10 +10,16 @@ use atuin_client::settings::output::CommandFilter;
 use atuin_common::harnesstools::access::Access;
 use atuin_common::harnesstools::session::ToolUse;
 use atuin_common::secrets::files::SensitiveFiles;
-use atuin_common::secrets::{self, BuiltinSecrets, REDACT_BUDGET, Redactor};
+use atuin_common::secrets::{self, BuiltinSecrets, Redactor};
 use regex::RegexSet;
 
 use super::tools;
+
+/// The longest text, in bytes, that capture redacts, and so the longest it keeps whole.
+///
+/// Redaction takes time proportional to the text. Text made to be slow to redact takes a few
+/// seconds at this length on a fast machine, and ordinary text about a tenth of a second.
+pub(super) const REDACT_LIMIT: usize = 16 * 1024 * 1024;
 
 /// What a call is kept with, from the most kept to the least.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -138,16 +144,16 @@ impl CapturePolicy {
         }
     }
 
-    /// `text` redacted, or `None` when that takes too long (see [`REDACT_BUDGET`]): then it is
-    /// better not kept.
+    /// `text` redacted, or `None` when it is longer than [`REDACT_LIMIT`]: then it is better not
+    /// kept.
     pub(crate) fn redact<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
-        self.redactor.redact_within(text, REDACT_BUDGET)
+        self.redactor.redact_up_to(text, REDACT_LIMIT)
     }
 
     /// [`Self::redact`] with the user's own patterns alone, which, unlike the built-in ones, can
     /// match across lines, any length.
     pub(super) fn redact_users<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
-        self.users.redact_within(text, REDACT_BUDGET)
+        self.users.redact_up_to(text, REDACT_LIMIT)
     }
 }
 
