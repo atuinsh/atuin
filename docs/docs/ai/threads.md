@@ -469,7 +469,9 @@ atuin threads search "flaky test"
   Unquoted, `atuin threads search flaky test` finds both words anywhere.
 - An empty query (`atuin threads search ""`) lists the newest threads
   first, rather than returning nothing.
-- `--harness` limits the search to one agent.
+- Narrow the search with `--harness`, `--workspace <DIR>`, `--since <TIME>`,
+  `--exclude-subagents`, `--this-host`, and `--role <ROLE>` (`user`,
+  `assistant`, `tool`, `harness`; repeatable or comma-separated).
 
 ## Deleting threads and messages
 

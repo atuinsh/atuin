@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::pin::Pin;
 
 use atuin_client::ai_session::{
-    AtuinSessionId, HarnessKind, HarnessSession, Message, SearchTerms, Session, SessionFilter,
-    SessionMatch,
+    AtuinSessionId, HarnessKind, HarnessSession, Message, MessageRole, SearchTerms, Session,
+    SessionFilter, SessionMatch,
 };
 use atuin_client::settings::Settings;
 use atuin_common::harnesstools::session::model::reasoning_label;
@@ -28,12 +28,14 @@ use atuin_daemon::grpc::ai::session::pb::{
     ImportSessionsEvent, import_sessions_event, tail_sessions_event,
 };
 use atuin_daemon::session_capture::Origin;
+use atuin_domain::record::HostId;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, eyre};
 use futures::{Stream, StreamExt, TryStreamExt};
 use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
 use serde::Serialize;
+use strum_macros::IntoStaticStr;
 
 mod delete;
 pub(super) mod octavo;
@@ -52,31 +54,80 @@ impl Output {
     }
 }
 
+/// Filters shared by `threads list` and `threads search`.
+#[derive(Args, Debug, Default)]
+pub struct ThreadFilters {
+    /// Only threads whose working directory is at or under this one.
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<PathBuf>,
+
+    /// Only threads active at or after this time, as RFC 3339 (`2026-11-27T18:00:00Z`).
+    #[arg(long, value_name = "TIME")]
+    since: Option<Timestamp>,
+
+    /// Leave out the threads of subagents.
+    #[arg(long)]
+    exclude_subagents: bool,
+
+    /// Only threads captured on this machine, with those from before atuin recorded where
+    /// each was, which can only be this machine's.
+    #[arg(long)]
+    this_host: bool,
+}
+
+impl ThreadFilters {
+    async fn into_session_filter(
+        self,
+        settings: &Settings,
+        harness: Option<HarnessArg>,
+        roles: Vec<RoleArg>,
+    ) -> Result<SessionFilter> {
+        let host = if self.this_host {
+            Some(settings.host_id().await?)
+        } else {
+            None
+        };
+        self.build_filter(host, harness, roles)
+    }
+
+    fn build_filter(
+        self,
+        host: Option<HostId>,
+        harness: Option<HarnessArg>,
+        roles: Vec<RoleArg>,
+    ) -> Result<SessionFilter> {
+        Ok(SessionFilter {
+            // The daemon compares it with the absolute directories threads ran in, as the
+            // shell names them: `..` folded, symlinks kept.
+            workspace: self
+                .workspace
+                .map(|dir| {
+                    AbsPathBuf::from_current_dir(dir)
+                        .map(|dir| dir.normalize_lexically().into_path_buf())
+                })
+                .transpose()?,
+            host,
+            or_unrecorded: self.this_host,
+            harness: harness.map(HarnessKind::from),
+            updated_since: self.since,
+            exclude_subagents: self.exclude_subagents,
+            roles: roles.into_iter().map(MessageRole::from).collect(),
+            ..SessionFilter::default()
+        })
+    }
+}
+
 /// `atuin threads`.
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
     /// List captured threads, newest first.
     List {
-        /// Only threads whose working directory is at or under this one.
-        #[arg(long, value_name = "DIR")]
-        workspace: Option<PathBuf>,
-
-        /// Only threads active at or after this time, as RFC 3339 (`2026-11-27T18:00:00Z`).
-        #[arg(long, value_name = "TIME")]
-        since: Option<Timestamp>,
+        #[command(flatten)]
+        filters: ThreadFilters,
 
         /// At most this many threads, the most recently active.
         #[arg(long, value_name = "N")]
         limit: Option<NonZeroUsize>,
-
-        /// Leave out the threads of subagents.
-        #[arg(long)]
-        exclude_subagents: bool,
-
-        /// Only threads captured on this machine, with those from before atuin recorded where
-        /// each was, which can only be this machine's.
-        #[arg(long)]
-        this_host: bool,
 
         #[command(flatten)]
         output: Output,
@@ -120,6 +171,16 @@ pub enum Cmd {
         query: Vec<String>,
         #[arg(long, value_enum, help = "Only search threads from this harness")]
         harness: Option<HarnessArg>,
+        #[command(flatten)]
+        filters: ThreadFilters,
+        #[arg(
+            long,
+            value_enum,
+            value_name = "ROLE",
+            value_delimiter = ',',
+            help = "Only match messages from these roles (repeat or comma-separate for several)"
+        )]
+        role: Vec<RoleArg>,
         #[arg(
             long,
             default_value_t = 10,
@@ -231,6 +292,38 @@ impl From<HarnessArg> for HarnessKind {
     }
 }
 
+/// Who a message is from, as `--role` and MCP `roles` filter it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    ValueEnum,
+    serde::Deserialize,
+    schemars::JsonSchema,
+    IntoStaticStr,
+)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
+pub enum RoleArg {
+    User,
+    Assistant,
+    Tool,
+    Harness,
+}
+
+impl From<RoleArg> for MessageRole {
+    fn from(value: RoleArg) -> Self {
+        match value {
+            RoleArg::User => Self::User,
+            RoleArg::Assistant => Self::Assistant,
+            RoleArg::Tool => Self::Tool,
+            RoleArg::Harness => Self::Harness,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, ValueEnum)]
 pub(super) enum Style {
     /// Pretty when writing to a terminal, plain otherwise.
@@ -296,34 +389,8 @@ pub async fn run(cmd: Cmd, settings: Settings) -> Result<()> {
     }
 
     let result = match cmd {
-        Cmd::List {
-            workspace,
-            since,
-            limit,
-            exclude_subagents,
-            this_host,
-            ..
-        } => {
-            let host = if this_host {
-                Some(settings.host_id().await?)
-            } else {
-                None
-            };
-            let filter = SessionFilter {
-                // The daemon compares it with the absolute directories threads ran in, as the
-                // shell names them: `..` folded, symlinks kept.
-                workspace: workspace
-                    .map(|dir| {
-                        AbsPathBuf::from_current_dir(dir)
-                            .map(|dir| dir.normalize_lexically().into_path_buf())
-                    })
-                    .transpose()?,
-                host,
-                or_unrecorded: this_host,
-                updated_since: since,
-                exclude_subagents,
-                ..SessionFilter::default()
-            };
+        Cmd::List { filters, limit, .. } => {
+            let filter = filters.into_session_filter(&settings, None, Vec::new()).await?;
             list(&mut client, &filter, limit, style).await
         }
         Cmd::Show { thread, .. } => show(&mut client, &thread, style).await,
@@ -332,11 +399,14 @@ pub async fn run(cmd: Cmd, settings: Settings) -> Result<()> {
         Cmd::Search {
             query,
             harness,
+            filters,
+            role,
             limit,
             ..
         } => {
+            let filter = filters.into_session_filter(&settings, harness, role).await?;
             let query = query.iter().map(String::as_str);
-            search(&mut client, query, harness.map(HarnessKind::from), limit, style).await
+            search(&mut client, query, &filter, limit, style).await
         }
         Cmd::Tail { .. } => tail(&mut client, style).await,
         Cmd::Import { harness, .. } => {
@@ -489,7 +559,7 @@ async fn show(client: &mut AiClient, selector: &str, style: Style) -> Result<()>
 async fn search(
     client: &mut AiClient,
     query: impl IntoIterator<Item = &str>,
-    harness: Option<HarnessKind>,
+    filter: &SessionFilter,
     limit: u32,
     style: Style,
 ) -> Result<()> {
@@ -497,10 +567,7 @@ async fn search(
     let matches: Vec<SessionMatch> = client
         .search_sessions(
             SearchTerms::All(query.iter().copied().map(str::to_owned).collect()),
-            &SessionFilter {
-                harness,
-                ..SessionFilter::default()
-            },
+            filter,
             limit,
         )
         .await?
@@ -2389,5 +2456,139 @@ mod tests {
         assert_eq!(v["title"]["matches"], title);
         assert_eq!(v["preview"]["text"], "the build broke");
         assert_eq!(v["preview"]["matches"], preview);
+    }
+
+    #[rstest]
+    fn search_parses_list_filters_and_roles() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: Cmd,
+        }
+
+        let since = "2026-11-27T18:00:00Z";
+        let cli = <Cli as clap::Parser>::try_parse_from([
+            "threads",
+            "search",
+            "--workspace",
+            "/work/app",
+            "--since",
+            since,
+            "--exclude-subagents",
+            "--this-host",
+            "--harness",
+            "codex",
+            "--role",
+            "user",
+            "--role",
+            "assistant,tool",
+            "flaky",
+            "test",
+        ])
+        .unwrap();
+
+        let Cmd::Search {
+            query,
+            harness,
+            filters,
+            role,
+            ..
+        } = cli.cmd
+        else {
+            panic!("not a search");
+        };
+        assert_eq!(query, ["flaky", "test"]);
+        assert_eq!(harness, Some(HarnessArg::Codex));
+        assert_eq!(role, [RoleArg::User, RoleArg::Assistant, RoleArg::Tool]);
+
+        let host = HostId(uuid::Uuid::from_u128(42));
+        let built = filters.build_filter(Some(host), harness, role).unwrap();
+        assert_eq!(built.workspace, Some(PathBuf::from("/work/app")));
+        assert_eq!(built.updated_since, Some(since.parse().unwrap()));
+        assert!(built.exclude_subagents);
+        assert_eq!(built.host, Some(host));
+        assert!(built.or_unrecorded);
+        assert_eq!(built.harness, Some(HarnessKind::Codex));
+        assert_eq!(built.roles, [MessageRole::User, MessageRole::Assistant, MessageRole::Tool]);
+
+        assert!(
+            <Cli as clap::Parser>::try_parse_from(["threads", "search", "--role", "bogus", "q"])
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn search_filters_narrow_results_end_to_end() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: Cmd,
+        }
+
+        let db = atuin_client::ai_session::AiSessionDatabase::in_memory().await.unwrap();
+        let t_old = Timestamp::from_second(1_700_000_000).unwrap();
+        let t_new = Timestamp::from_second(1_800_000_000).unwrap();
+
+        let mut user_in_app = msg(Role::User, vec![Content::Text("deploy failure".into())]);
+        user_in_app.session = handle(HarnessKind::ClaudeCode, "user-app");
+        user_in_app.cwd = Some(PathBuf::from("/work/app/sub"));
+        user_in_app.timestamp = t_new;
+        db.append(&user_in_app).await.unwrap();
+
+        let mut assistant_in_app =
+            msg(Role::Assistant, vec![Content::Text("deploy failure".into())]);
+        assistant_in_app.session = handle(HarnessKind::ClaudeCode, "assistant-app");
+        assistant_in_app.cwd = Some(PathBuf::from("/work/app"));
+        assistant_in_app.timestamp = t_new;
+        db.append(&assistant_in_app).await.unwrap();
+
+        let mut old_in_app = msg(Role::User, vec![Content::Text("deploy failure".into())]);
+        old_in_app.session = handle(HarnessKind::ClaudeCode, "old-app");
+        old_in_app.cwd = Some(PathBuf::from("/work/app"));
+        old_in_app.timestamp = t_old;
+        db.append(&old_in_app).await.unwrap();
+
+        let mut other_ws = msg(Role::User, vec![Content::Text("deploy failure".into())]);
+        other_ws.session = handle(HarnessKind::ClaudeCode, "other-ws");
+        other_ws.cwd = Some(PathBuf::from("/work/other"));
+        other_ws.timestamp = t_new;
+        db.append(&other_ws).await.unwrap();
+
+        let mut subagent = msg(Role::User, vec![Content::Text("deploy failure".into())]);
+        subagent.session = handle(HarnessKind::ClaudeCode, "sub-app");
+        subagent.cwd = Some(PathBuf::from("/work/app"));
+        subagent.timestamp = t_new;
+        subagent.parent = Some(handle(HarnessKind::ClaudeCode, "user-app"));
+        subagent.parent_kind = Some(ParentKind::Subagent);
+        db.append(&subagent).await.unwrap();
+
+        let cli = <Cli as clap::Parser>::try_parse_from([
+            "threads",
+            "search",
+            "--workspace",
+            "/work/app",
+            "--since",
+            &t_new.to_string(),
+            "--exclude-subagents",
+            "--role",
+            "user",
+            "deploy",
+        ])
+        .unwrap();
+        let Cmd::Search {
+            query,
+            harness,
+            filters,
+            role,
+            ..
+        } = cli.cmd
+        else {
+            panic!("not a search");
+        };
+        let filter = filters.build_filter(None, harness, role).unwrap();
+        let hits: Vec<SessionMatch> =
+            db.search(SearchTerms::All(query), &filter, 0).try_collect().await.unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.session.handle.session.as_ref()).collect();
+        assert_eq!(ids, ["user-app"]);
     }
 }
