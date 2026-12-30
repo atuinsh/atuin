@@ -12,13 +12,13 @@ use atuin_common::{db, utils};
 use atuin_domain::record::{CmdOrigin, UNKNOWN_USER};
 use easy_cast::{CastFloat, Conv};
 use futures::stream::BoxStream;
-use futures::{TryStreamExt as _, future};
+use futures::{StreamExt as _, TryStreamExt as _, future};
 use itertools::Itertools;
 use jiff::Timestamp;
 use sql_builder::bind::Bind;
 use sql_builder::{SqlBuilder, SqlName, esc, quote};
 use sqlx::sqlite::{SqlitePool, SqliteRow};
-use sqlx::{Result, Row};
+use sqlx::{FromRow as _, Result, Row};
 use thiserror::Error;
 use tracing::instrument;
 
@@ -70,6 +70,25 @@ pub struct OptFilters<'a> {
     /// Leave out the entry with this id. `limit` and `offset` count only the entries that are
     /// left.
     pub exclude_id: Option<HistoryId>,
+}
+
+impl OptFilters<'_> {
+    /// Whether a search reads the matching rows newest first and deduplicates them in Rust.
+    ///
+    /// SQLite deduplicates the other searches. It runs on a thread of its own, and passing each
+    /// matching row to Rust is slow on a machine that has few cores. A directory or session search
+    /// needs Rust because SQLite can read the whole directory or session again for each row. If the
+    /// search is reversed, the newest row of a command comes last, so SQLite must find it.
+    const fn dedupes_in_rust(&self, filter: FilterMode) -> bool {
+        let rereads_rows = match filter {
+            FilterMode::Directory | FilterMode::Session => true,
+            FilterMode::Global
+            | FilterMode::Host
+            | FilterMode::SessionPreload
+            | FilterMode::Workspace => false,
+        };
+        rereads_rows && !self.include_duplicates && !self.reverse
+    }
 }
 
 /// Build a query [`Context`] without requiring a live shell session.
@@ -795,10 +814,14 @@ impl Sqlite {
     ) -> Result<(String, Option<[String; 2]>)> {
         // Build the inner query holding all of the user's filters (filter mode,
         // fuzzy/regex command matches, exit/cwd/date filters, author, deleted_at).
-        // Deduplication, ordering and limiting are applied by the outer query
-        // built below, so that the timestamp-ordered scan can early-terminate.
+        // Deduplication, ordering and limiting are applied outside of it, so that
+        // the timestamp-ordered scan can early-terminate.
         let mut sql = SqlBuilder::select_from("history");
         sql.field(HISTORY_COLUMNS);
+        // Break timestamp ties by the rowid. Every index ends in the rowid, so SQLite can
+        // read the rows in order from an index on the timestamp. A tie-break by id would
+        // need a sort.
+        sql.field("rowid AS row_id");
 
         let mut workspace_values = None;
         let session_start = ShellSession::parse(&context.session).map(|s| s.start_unix_nanos());
@@ -928,6 +951,15 @@ impl Sqlite {
         let inner = sql.sql().expect("bug in search query. please report");
         let inner = inner.trim().trim_end_matches(';');
 
+        // `search_rows` deduplicates, skips and limits these rows.
+        if filter_options.dedupes_in_rust(filter) {
+            let query = format!(
+                "SELECT {HISTORY_COLUMNS} FROM ({inner}) f ORDER BY f.timestamp DESC, f.row_id \
+                 DESC"
+            );
+            return Ok((query, workspace_values));
+        }
+
         let order = if filter_options.reverse {
             "ASC"
         } else {
@@ -942,20 +974,24 @@ impl Sqlite {
             (None, None) => String::new(),
         };
 
-        // Deduplicate by keeping, for each command, only its most recent entry
-        // within the filtered set. Expressed as a correlated NOT EXISTS rather
-        // than GROUP BY so that the timestamp-ordered scan can stop as soon as
-        // `limit` distinct commands have been emitted, instead of aggregating
-        // the entire table on every keystroke. The `(timestamp, id)` row-value
-        // comparison both breaks timestamp ties (one row per command) and stays
-        // a sargable range scan on the (command, timestamp) index.
         let query = if filter_options.include_duplicates {
             format!("SELECT {HISTORY_COLUMNS} FROM ({inner}) f ORDER BY f.timestamp {order}{tail}")
         } else {
+            // An entry is shown only if its command has no newer one. The correlated
+            // NOT EXISTS lets the scan stop at `limit`.
+            // On its own, SQLite can look for the newer entry in the filter's
+            // index, such as (cwd, timestamp), and read most of the directory for
+            // each entry. `INDEXED BY` makes it read only the entries of that
+            // command.
+            let newer = inner.replacen(
+                "FROM history",
+                "FROM history INDEXED BY idx_history_command_timestamp",
+                1,
+            );
             format!(
                 "SELECT {HISTORY_COLUMNS} FROM ({inner}) f WHERE NOT EXISTS ( SELECT 1 FROM \
-                 ({inner}) f2 WHERE f2.command = f.command AND (f2.timestamp, f2.id) > \
-                 (f.timestamp, f.id) ) ORDER BY f.timestamp {order}{tail}"
+                 ({newer}) f2 WHERE f2.command = f.command AND (f2.timestamp, f2.row_id) > \
+                 (f.timestamp, f.row_id) ) ORDER BY f.timestamp {order}, f.row_id {order}{tail}"
             )
         };
 
@@ -988,11 +1024,38 @@ impl Sqlite {
         let (sql, workspace_values) =
             Self::build_search_sql(search_mode, filter, context, query, filter_options)?;
 
-        let mut db_query = db::query_as::<_, History>(sqlx::AssertSqlSafe(sql));
+        let mut db_query = db::query(sqlx::AssertSqlSafe(sql));
         for value in workspace_values.into_iter().flatten() {
             db_query = db_query.bind(value);
         }
-        Ok(db_query.fetch(self.sqlite.pool()))
+        let rows = db_query.fetch(self.sqlite.pool());
+        if !filter_options.dedupes_in_rust(filter) {
+            return Ok(rows.and_then(|row| future::ready(History::from_row(&row))).boxed());
+        }
+
+        // Deduplication keeps each command's most recent entry within the
+        // filtered set. If timestamps are equal, the entry that was saved last
+        // counts as the most recent. Newest first, that is the first entry of each
+        // command, so one ordered scan finds it and stops after `limit` distinct
+        // commands.
+        let mut seen = HashSet::new();
+        let newest = rows.try_filter_map(move |row| {
+            future::ready(row.try_get("command").and_then(|command: &str| {
+                if seen.contains(command) {
+                    return Ok(None);
+                }
+                seen.insert(command.to_owned());
+                History::from_row(&row).map(Some)
+            }))
+        });
+
+        // As in SQL, a negative limit means "no limit" and a negative offset means zero.
+        let offset = filter_options.offset.unwrap_or(0).max(0);
+        let limit = filter_options.limit.unwrap_or(-1);
+        Ok(newest
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .boxed())
     }
 
     /// Get each distinct user-run command that was run at or after `since` and was also run before
@@ -1619,6 +1682,8 @@ impl<'a> Iterator for QueryTokenizer<'a> {
 #[cfg(test)]
 mod test {
     use std::path::MAIN_SEPARATOR_STR;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use atuin_common::path::PathBufExt as _;
@@ -1793,6 +1858,180 @@ mod test {
         assert_eq!(middle.len(), 201);
         assert_eq!(middle[100].id, entries[125].id);
         assert_eq!(db.inspector_session(&entries[125]).await.unwrap(), middle);
+    }
+
+    /// Runs of a few commands that are spread over several directories, sessions and hosts. Every
+    /// third run starts a new second, so many runs share a timestamp.
+    #[fixture]
+    async fn repeated_runs() -> (Sqlite, Vec<History>, Context) {
+        const SESSION_START_SECS: u64 = 20;
+        let session = |secs| {
+            let start = uuid::Timestamp::from_unix(uuid::NoContext, secs, 0);
+            uuid::Uuid::new_v7(start).as_simple().to_string()
+        };
+        let sessions = [session(SESSION_START_SECS), session(0)];
+        let src = Path::new("/repo").join("src").to_str().unwrap().to_owned();
+        let cwds = ["/repo", &src, "/repo-two", "/"];
+        let origins = ["here:me", "there:me"].map(|o| o.parse::<CmdOrigin>().unwrap());
+
+        let runs: Vec<History> = (0..180_usize)
+            .map(|i| {
+                History::import()
+                    .timestamp(Timestamp::from_second(i64::conv(i / 3)).unwrap())
+                    .command(format!("command {}", i * 7 % 23 % 11))
+                    .cwd(cwds[i * 5 % 7 % 4])
+                    .session(sessions[usize::from(i % 5 < 3)].clone())
+                    .cmd_origin(origins[usize::from(i % 7 < 4)].clone())
+                    .build()
+                    .into()
+            })
+            .collect();
+
+        let db = empty_db().await;
+        db.save_bulk(&runs).await.unwrap();
+        let context = Context {
+            session: sessions[0].clone(),
+            cwd: "/repo".to_owned(),
+            cmd_origin: origins[0].clone(),
+            host_id: String::new(),
+            vcs_root: Some(PathBuf::from("/repo")),
+        };
+        (db, runs, context)
+    }
+
+    /// A search shows the newest run of each command among the runs that pass the filter. Runs with
+    /// the same timestamp are ordered as they were saved. The offset and the limit count the runs
+    /// that are left.
+    #[rstest]
+    #[tokio::test]
+    async fn search_shows_the_newest_filtered_run_of_each_command(
+        #[future(awt)] repeated_runs: (Sqlite, Vec<History>, Context),
+        #[values(
+            FilterMode::Global,
+            FilterMode::Host,
+            FilterMode::Session,
+            FilterMode::SessionPreload,
+            FilterMode::Directory,
+            FilterMode::Workspace
+        )]
+        filter: FilterMode,
+        #[values("", "command 1")] query: &str,
+        #[values(false, true)] reverse: bool,
+        #[values(None, Some(-1), Some(0), Some(3))] limit: Option<i64>,
+        #[values(None, Some(-1), Some(2), Some(50))] offset: Option<i64>,
+    ) {
+        let (db, runs, context) = repeated_runs;
+        let session_start = ShellSession::parse(&context.session).unwrap().start_unix_nanos();
+        let mut expected: Vec<&History> = runs
+            .iter()
+            // The last saved comes first, and a stable sort keeps it there.
+            .rev()
+            .filter(|run| match filter {
+                FilterMode::Global => true,
+                FilterMode::Host => run.cmd_origin == context.cmd_origin,
+                FilterMode::Session => run.session == context.session,
+                FilterMode::SessionPreload => {
+                    run.session == context.session
+                        || i64::conv(run.timestamp.as_nanosecond()) < session_start
+                }
+                FilterMode::Directory => run.cwd == context.cwd,
+                FilterMode::Workspace => Path::new(&run.cwd).starts_with(&context.cwd),
+            })
+            .filter(|run| run.command.contains(query))
+            .sorted_by_key(|run| std::cmp::Reverse(run.timestamp))
+            .unique_by(|run| &run.command)
+            .collect();
+        assert!(expected.len() > 1, "the filter must leave something to deduplicate");
+        if reverse {
+            expected.reverse();
+        }
+        let expected: Vec<HistoryId> = expected
+            .into_iter()
+            .skip(offset.and_then(|n| usize::try_from(n).ok()).unwrap_or(0))
+            .take(limit.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX))
+            .map(|run| run.id)
+            .collect();
+
+        let found = db
+            .search(DbSearchMode::FullText, filter, &context, query, OptFilters {
+                limit,
+                offset,
+                reverse,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(found.iter().map(|run| run.id).collect::<Vec<_>>(), expected);
+    }
+
+    /// The work of a search must grow with the number of runs, and not with its square. A new
+    /// database has no planner statistics, so SQLite can pick an index that makes the search read
+    /// the whole directory or session again for each run.
+    #[rstest]
+    #[tokio::test]
+    async fn search_reads_each_run_a_bounded_number_of_times(
+        #[future(awt)] empty_db: Sqlite,
+        #[values(FilterMode::Directory, FilterMode::Session)] filter: FilterMode,
+        #[values(false, true)] reverse: bool,
+    ) {
+        const RUNS: usize = 2_000;
+        const COMMANDS: usize = 100;
+        const OPS_PER_CALLBACK: i32 = 100;
+        // A search takes about 50 SQLite instructions per run if it reads each run once.
+        const MAX_OPS_PER_RUN: usize = 200;
+
+        let context = new_context();
+        let runs: Vec<History> = (0..RUNS)
+            .map(|i| {
+                History::import()
+                    .timestamp(Timestamp::from_second(i64::conv(i)).unwrap())
+                    .command(format!("command {}", i % COMMANDS))
+                    .cwd(context.cwd.clone())
+                    .session(context.session.clone())
+                    .build()
+                    .into()
+            })
+            .collect();
+        empty_db.save_bulk(&runs).await.unwrap();
+
+        // A dropped connection returns to the pool in the background. If the search ran before
+        // that, the pool would open a new connection that doesn't count.
+        let pool = empty_db.sqlite.pool();
+        let all_idle = async || {
+            while pool.num_idle() < usize::conv(pool.size()) {
+                tokio::task::yield_now().await;
+            }
+        };
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        all_idle().await;
+        let mut conns = Vec::new();
+        while let Some(mut conn) = pool.try_acquire() {
+            let callbacks = Arc::clone(&callbacks);
+            conn.lock_handle().await.unwrap().set_progress_handler(OPS_PER_CALLBACK, move || {
+                callbacks.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+            conns.push(conn);
+        }
+        drop(conns);
+        all_idle().await;
+
+        let found = empty_db
+            .search(DbSearchMode::FullText, filter, &context, "", OptFilters {
+                reverse,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(found.len(), COMMANDS);
+
+        let ops = callbacks.load(Ordering::Relaxed) * usize::conv(OPS_PER_CALLBACK);
+        assert!(ops > 0, "the progress handler must count the search");
+        let ops_per_run = ops / RUNS;
+        assert!(
+            ops_per_run <= MAX_OPS_PER_RUN,
+            "the search took {ops_per_run} SQLite instructions per run"
+        );
     }
 
     async fn assert_search_eq(
