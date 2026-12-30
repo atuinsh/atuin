@@ -777,9 +777,11 @@ pub(super) mod tests {
         #[case] expected: &[&str],
     ) {
         let at = "2024-01-01T10:00:00Z".parse::<Timestamp>().unwrap();
+        // The filter compares directories as strings, so they need the platform's separator.
+        let native = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
         let run = |name: &str, cwd: &str, workspace: Option<&str>| History {
             workspace: workspace.map(str::to_owned),
-            ..make_history(&format!("echo {name}"), cwd, at)
+            ..make_history(&format!("echo {name}"), &native(cwd), at)
         };
         let main = Some("/work/repo/.git");
         let submodule = Some("/work/repo/.git/modules/sub");
@@ -798,7 +800,7 @@ pub(super) mod tests {
         index.add_history(&runs);
 
         let filter = IndexFilterMode::Workspace {
-            prefix: "/work/repo".display_rich().trailing_slash(true).to_string(),
+            prefix: native("/work/repo").display_rich().trailing_slash(true).to_string(),
             id: id.map(str::to_owned),
         };
         let mut found: Vec<&str> = index
