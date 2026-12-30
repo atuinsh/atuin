@@ -278,6 +278,8 @@ panic = "abort"
 [profile.dist.package]
 atuin-client.opt-level = 3
 atuin-common.opt-level = 3
+# The fuzzy search. It's as fast as at 3, and the binary is 2 MB smaller.
+atuin-daemon.opt-level = "s"
 atuin-domain.opt-level = 3
 atuin-history.opt-level = 3
 atuin-pty-proxy.opt-level = 3
