@@ -11,19 +11,25 @@ use super::rehydrate::{RehydrateError, RehydrateSession, Rehydrated};
 use super::resume::{self, CwdRequirement, ResumeError, ResumePlan, ResumeTarget};
 use super::{Harness, HookChange, HookChanges, HookSet, InstallHookError, json_hooks};
 use crate::dirs::home_dir;
+use crate::env::var_nonempty;
 use crate::path::PathBufExt as _;
 
 pub mod rehydrate;
 pub mod session;
 
-/// Top-level hook name Atuin owns inside Antigravity's global `~/.gemini/config/hooks.json`.
+/// Top-level hook name Atuin owns inside Antigravity's `config/hooks.json`.
 const ATUIN_HOOK_NAME: &str = "atuin";
 
 const CLI: &str = "antigravity-cli";
 const DESKTOP: &str = "antigravity";
 
+/// Antigravity's `.gemini` root: `$GEMINI_HOME`, else `~/.gemini`.
+fn gemini_dir() -> PathBuf {
+    var_nonempty("GEMINI_HOME").map_or_else(|| home_dir().joined(".gemini"), PathBuf::from)
+}
+
 fn app_dir(name: &str) -> PathBuf {
-    home_dir().joined(".gemini").joined(name)
+    gemini_dir().joined(name)
 }
 
 /// The Antigravity CLI has its own store. The Antigravity desktop app and Gemini for Mac share one.
@@ -31,9 +37,10 @@ pub(crate) fn app_dirs() -> [PathBuf; 2] {
     [CLI, DESKTOP].map(app_dir)
 }
 
-/// Antigravity's global customization hooks file: `~/.gemini/config/hooks.json`.
+/// Antigravity's global customization hooks file: `$GEMINI_HOME/config/hooks.json`,
+/// else `~/.gemini/config/hooks.json`.
 fn hooks_path() -> PathBuf {
-    home_dir().joined(".gemini").joined("config").joined("hooks.json")
+    gemini_dir().joined("config").joined("hooks.json")
 }
 
 fn build_atuin_hook_spec(command: &str) -> Value {
@@ -126,7 +133,7 @@ impl Harness for Antigravity {
     }
 
     fn home_vars(&self) -> &'static [&'static str] {
-        &[]
+        &["GEMINI_HOME"]
     }
 
     async fn change_hooks(&self, changes: HookChanges) -> Result<HookSet, InstallHookError> {
@@ -200,6 +207,65 @@ mod tests {
         assert_eq!(plan.program, "agy");
         assert_eq!(plan.args, ["--conversation", "c5efc5c4-6406-4ebd-9d32-2f4e90314063"]);
         assert_eq!(plan.cwd.as_deref(), Some(dir.path()));
+    }
+
+    #[rstest]
+    fn resume_plan_passes_desktop_app_data_dir_under_gemini_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = crate::env::MockEnv::install();
+        env.set("HOME", dir.path());
+        let custom = dir.path().join("custom-gemini");
+        env.set("GEMINI_HOME", &custom);
+
+        let native = custom
+            .join(DESKTOP)
+            .join("brain")
+            .join("c5efc5c4-6406-4ebd-9d32-2f4e90314063")
+            .join(".system_generated/logs/transcript_full.jsonl");
+        let target =
+            ResumeTarget::new("c5efc5c4-6406-4ebd-9d32-2f4e90314063").with_native_path(native);
+        let plan = Antigravity.resume_plan(&target).unwrap().prepare().unwrap();
+        assert_eq!(
+            plan.args,
+            ["--app_data_dir=antigravity", "--conversation", "c5efc5c4-6406-4ebd-9d32-2f4e90314063"]
+        );
+    }
+
+    #[rstest]
+    fn gemini_dir_defaults_to_dot_gemini_unless_overridden() {
+        let home = tempfile::tempdir().unwrap();
+        let env = crate::env::MockEnv::install();
+        env.set("HOME", home.path());
+
+        assert_eq!(gemini_dir(), home.path().join(".gemini"));
+        env.set("GEMINI_HOME", "");
+        assert_eq!(gemini_dir(), home.path().join(".gemini"));
+        let custom = home.path().join("custom");
+        env.set("GEMINI_HOME", &custom);
+        assert_eq!(gemini_dir(), custom);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn hooks_install_under_gemini_home() {
+        let home = tempfile::tempdir().unwrap();
+        let env = crate::env::MockEnv::install();
+        env.set("HOME", home.path());
+        let custom = home.path().join("custom");
+        env.set("GEMINI_HOME", &custom);
+
+        assert_eq!(
+            Antigravity.change_hooks(HookChanges::exactly(HookSet::HISTORY)).await.unwrap(),
+            HookSet {
+                history: true,
+                prompt: false,
+            }
+        );
+
+        let path = custom.join("config").join("hooks.json");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved["atuin"]["SessionStart"].is_array());
+        assert!(!home.path().join(".gemini").exists());
     }
 
     #[rstest]
