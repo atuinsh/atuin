@@ -4404,34 +4404,34 @@ mod tests {
         assert!(db.contains_message(&first.session, &first.source_id).await.unwrap());
     }
 
-    /// A reset leaves no smolqlite checkpoint past the messages, so the messages written after it
-    /// don't count as idle since before the reset.
+    /// A message written after a reset takes the `seq` of a deleted one, and smolqlite doesn't count
+    /// it as idle since before the reset.
     #[rstest]
-    #[case::per_row(ContentFormat::PerRow)]
-    #[case::smolqlite(ContentFormat::Smolqlite)]
     #[tokio::test]
-    async fn a_reset_leaves_no_checkpoint_past_the_messages(#[case] format: ContentFormat) {
-        let db = AiSessionDatabase::in_memory_as(format).await.unwrap();
+    async fn a_message_written_after_a_reset_is_not_idle() {
+        let db = AiSessionDatabase::in_memory_as(ContentFormat::Smolqlite).await.unwrap();
         let session = sample_handle();
         for i in 0..3 {
             db.append(&message_in(&session, i, "text")).await.unwrap();
         }
-        let packed = format == ContentFormat::Smolqlite;
-        if packed {
-            db::query("INSERT INTO _smolqlite_1_checkpoints (time_ms, counter) VALUES (0, 3)")
-                .execute(db.db.pool())
-                .await
-                .unwrap();
-        }
+        db::query(
+            "INSERT INTO _smolqlite_1_checkpoints (time_ms, counter) SELECT 0, max(seq) FROM \
+             messages",
+        )
+        .execute(db.db.pool())
+        .await
+        .unwrap();
 
         db.reset().await.unwrap();
-        if packed {
-            let newest: i64 = db::query_scalar("SELECT max(counter) FROM _smolqlite_1_checkpoints")
-                .fetch_one(db.db.pool())
-                .await
-                .unwrap();
-            assert_eq!(newest, 0);
-        }
+        db.append(&message_in(&session, 0, "text")).await.unwrap();
+        let idle: i64 = db::query_scalar(
+            "SELECT count(*) FROM messages WHERE seq <= (SELECT max(counter) FROM \
+             _smolqlite_1_checkpoints)",
+        )
+        .fetch_one(db.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(idle, 0);
     }
 
     /// Text interned by a page that failed is gone with the rest of it: a later row with the

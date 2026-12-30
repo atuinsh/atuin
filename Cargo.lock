@@ -7007,9 +7007,9 @@ dependencies = [
 
 [[package]]
 name = "smolqlite"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8e327d0cd7b09889edd62fe8e6110ad80c6963a8b24ccd2dca70474620d90ff"
+checksum = "b5edda9830c3171e0a0605ead595207f3302794fdb91333631154860eda032dc"
 dependencies = [
  "cc",
  "glob",
