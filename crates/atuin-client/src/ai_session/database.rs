@@ -1494,6 +1494,10 @@ impl AiSessionDatabase {
             sql.push_str(" AND s.harness = ?");
             binds.push(Bind::Int(harness as i64));
         }
+        if let Some(session_id) = &filter.session_id {
+            sql.push_str(" AND s.session_id = ?");
+            binds.push(Bind::Text(session_id.clone()));
+        }
         if let Some(model) = &filter.model {
             sql.push_str(" AND instr(lower(s.model), lower(?)) > 0");
             binds.push(Bind::Text(model.clone()));
@@ -2903,6 +2907,25 @@ mod tests {
             .unwrap();
         let ids: Vec<_> = sessions.iter().map(|s| s.handle.session.as_ref()).collect();
         assert_eq!(ids, want);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn list_filters_by_session_id() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        for m in three_sessions_oldest_first() {
+            db.append(&m).await.unwrap();
+        }
+
+        let sessions = db
+            .list_sessions(&SessionFilter {
+                session_id: Some("session-1".to_owned()),
+                ..SessionFilter::default()
+            })
+            .await
+            .unwrap();
+        let ids: Vec<_> = sessions.iter().map(|s| s.handle.session.as_ref()).collect();
+        assert_eq!(ids, ["session-1"]);
     }
 
     #[rstest]
@@ -6324,7 +6347,7 @@ mod tests {
     }
 
     /// The newest schema. Only a packed database runs migrations 14 and 15 on the way there.
-    const SCHEMA_VERSION: i64 = 21;
+    const SCHEMA_VERSION: i64 = 22;
 
     #[rstest]
     #[case::per_row(ContentFormat::PerRow)]
