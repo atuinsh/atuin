@@ -6370,7 +6370,7 @@ mod tests {
     }
 
     /// The newest schema. Only a packed database runs migrations 14 and 15 on the way there.
-    const SCHEMA_VERSION: i64 = 23;
+    const SCHEMA_VERSION: i64 = 24;
 
     #[rstest]
     #[case::per_row(ContentFormat::PerRow)]
@@ -6844,10 +6844,11 @@ mod tests {
         assert_eq!(hits[0].message_index, 1);
     }
 
-    /// A sidecar at `path` migrated only as far as `version`, as an older build left it.
-    fn sidecar_at(path: &Path, version: i64) -> rusqlite::Connection {
-        #[allow(clippy::disallowed_macros)]
-        let migrator = sqlx::migrate!("./src/ai_session/migrations");
+    /// A sidecar at `path` in `format`, migrated only as far as `version`, as an older build left
+    /// it.
+    fn sidecar_at(path: &Path, format: ContentFormat, version: i64) -> rusqlite::Connection {
+        format.load().unwrap();
+        let migrator = format.migrator();
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute_batch(
             "CREATE TABLE _sqlx_migrations (
@@ -6888,7 +6889,7 @@ mod tests {
             _ => Uuid::from_u128(i).hyphenated().to_string(),
         };
         let pages_before: i64 = {
-            let conn = sidecar_at(&path, BEFORE_BINARY_IDS);
+            let conn = sidecar_at(&path, ContentFormat::PerRow, BEFORE_BINARY_IDS);
             let content = serde_json::to_string(&vec![Content::Text("hi".to_owned())]).unwrap();
             conn.execute_batch(
                 "INSERT INTO interned (id, value) VALUES (1, '\"User\"');
@@ -6986,7 +6987,7 @@ mod tests {
         let session = sample_handle();
         let forgotten = handle(HarnessKind::ClaudeCode, "forgotten");
         let before = {
-            let mut conn = sidecar_at(&path, INDEXED_IDS);
+            let mut conn = sidecar_at(&path, ContentFormat::PerRow, INDEXED_IDS);
             // Supply today's extra column while populating the legacy rows, then drop it.
             conn.execute_batch(
                 "ALTER TABLE messages ADD COLUMN parent_kind INTEGER;
@@ -7030,6 +7031,71 @@ mod tests {
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].message_index, u64::try_from(i).unwrap());
         }
+    }
+
+    /// Every value of every `calls` row, in key order.
+    fn call_rows(conn: &rusqlite::Connection) -> Vec<Vec<rusqlite::types::Value>> {
+        let mut stmt =
+            conn.prepare("SELECT * FROM calls ORDER BY harness, turn_id, scope").unwrap();
+        let columns = stmt.column_count();
+        stmt.query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Whether `calls` stores its rows without a rowid.
+    fn calls_without_rowid(conn: &rusqlite::Connection) -> bool {
+        conn.query_row("SELECT wr FROM pragma_table_list WHERE name = 'calls'", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    /// Opening a sidecar from before `calls` went without a rowid keeps every call as it was,
+    /// stored without the rowid, and a later row of a call counts it again as before.
+    #[rstest]
+    #[case::per_row(ContentFormat::PerRow)]
+    #[case::smolqlite(ContentFormat::Smolqlite)]
+    #[tokio::test]
+    async fn opening_an_older_sidecar_keeps_its_calls_without_a_rowid(
+        #[case] format: ContentFormat,
+    ) {
+        /// The newest schema that stores `calls` with a rowid.
+        const ROWID_CALLS: i64 = 23;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let mut rows = vec![
+            // Two rows of one call, and a fork that shares a call and a content-derived one.
+            call_row("a", None, "a0", 0, Some("call-0"), 10),
+            call_row("a", None, "a1", 1, Some("call-0"), 5),
+            call_row("b", Some("a"), "b0", 3, Some("call-1"), 12),
+            call_row("a", None, "a3", 4, Some("line:3"), 7),
+            call_row("b", Some("a"), "b1", 5, Some("line:3"), 7),
+        ];
+        rows.extend(
+            (2..20)
+                .map(|i| call_row("a", None, &format!("a{i}x"), i, Some(&format!("call-{i}")), 1)),
+        );
+        let before = {
+            let mut conn = sidecar_at(&path, format, ROWID_CALLS);
+            let mut interned = Interned::default();
+            for row in rows {
+                let row = PreparedMessage::new(row, format).unwrap();
+                AiSessionDatabase::append_one(&mut conn, &mut interned, &row).unwrap();
+            }
+            assert!(!calls_without_rowid(&conn));
+            call_rows(&conn)
+        };
+
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(call_rows(&conn), before);
+        assert!(calls_without_rowid(&conn));
+
+        let output = output_of(&db, "a").await;
+        db.append(&call_row("a", None, "a-late", 30, Some("call-0"), 100)).await.unwrap();
+        assert_eq!(output_of(&db, "a").await, output + 90);
     }
 
     /// Migration 10 preserves `sessions`, `messages`, `calls`, and `reproject_watermark` in place
